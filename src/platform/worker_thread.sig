@@ -53,6 +53,7 @@ const Win = struct {
     extern "ntdll" fn RtlReleaseSRWLockShared(*usize) callconv(.winapi) void;
     extern "ntdll" fn RtlWaitOnAddress(*const anyopaque, *const anyopaque, usize, *const i64) callconv(.winapi) i32;
     extern "ntdll" fn RtlWakeAddressAll(*const anyopaque) callconv(.winapi) void;
+    extern "ntdll" fn RtlWakeAddressSingle(*const anyopaque) callconv(.winapi) void;
     extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
     extern "kernel32" fn Sleep(u32) callconv(.winapi) void;
 };
@@ -245,6 +246,15 @@ pub fn wakeAll(word: *const std.atomic.Value(u32)) void {
     // SB0: parked waiters re-check their word within one backoff step.
 }
 
+/// Wake at most one thread waiting on `word` (macOS parks: all of them).
+pub fn wakeOne(word: *const std.atomic.Value(u32)) void {
+    if (builtin.os.tag == .windows) Win.RtlWakeAddressSingle(word)
+    else if (builtin.os.tag == .linux) {
+        _ = std.os.linux.futex_3arg(word, .{ .cmd = .WAKE, .private = true }, 1);
+    } else if (builtin.os.tag == .macos) Park.wake(word);
+    // SB0: parked waiters re-check their word within one backoff step.
+}
+
 /// Sleep the calling thread for about `us` microseconds (at least one
 /// scheduler tick on Windows, which rounds up to whole milliseconds).
 /// Interrupted sleeps resume. SB0 parks on the kernel timer.
@@ -304,12 +314,23 @@ pub const Mutex = struct {
     pub fn lock(self: *Mutex) void {
         if (builtin.os.tag == .windows) { Win.RtlAcquireSRWLockExclusive(&self.native); return; }
         if (self.native.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) return;
+        // Short critical sections usually end within a brief spin, sparing
+        // both this thread's sleep and the holder's wake syscall. Taking
+        // state 1 here is safe: a sleeper woken later re-marks state 2.
+        var spins: u32 = 0;
+        while (spins < mutex_spins) : (spins += 1) {
+            std.atomic.spinLoopHint();
+            if (self.native.load(.monotonic) == 0 and self.native.cmpxchgWeak(0, 1, .acquire, .monotonic) == null) return;
+        }
         while (self.native.swap(2, .acquire) != 0) waitForChange(&self.native, 2, 1000);
     }
     pub fn unlock(self: *Mutex) void {
         if (builtin.os.tag == .windows) { Win.RtlReleaseSRWLockExclusive(&self.native); return; }
-        if (self.native.swap(0, .release) == 2) wakeAll(&self.native);
+        // One waiter: it takes the lock in state 2, so its own unlock wakes
+        // the next. Waking every waiter made each unlock a thundering herd.
+        if (self.native.swap(0, .release) == 2) wakeOne(&self.native);
     }
+    const mutex_spins: u32 = if (spin_before_sleep) 256 else 0;
 };
 
 /// Caller-owned reader/writer gate. Linux writer intent prevents a stream of
@@ -415,6 +436,13 @@ const WorkerFlag = struct {
 /// a reader that sees no writer after publishing its slot cannot be missed by
 /// that writer's drain. An acquire/release-only store-buffering handshake would
 /// allow both sides to miss each other on weakly ordered machines.
+/// Spins before a ReaderSlotGate waiter sleeps (a few microseconds).
+// Spinning before a sleep is measured on Linux only. On macOS (3-CPU CI
+// machines, more reactors than CPUs) a spinner kept a just-woken thread off
+// its CPU for a scheduler quantum: lock waiters resumed after 5-33 ms.
+const spin_before_sleep = builtin.os.tag == .linux;
+const gate_spins: u32 = if (spin_before_sleep) 2048 else 0;
+
 pub fn ReaderSlotGate(comptime capacity: usize) type {
     if (capacity == 0) @compileError("reader slot gate needs at least one slot");
     return struct {
@@ -445,6 +473,14 @@ pub fn ReaderSlotGate(comptime capacity: usize) type {
 
         pub fn lockRead(self: *Self, slot: usize) void {
             if (self.tryLockRead(slot)) return;
+            // Writer sections are short (one statement under the gate): a
+            // reader that spins through one usually enters without the
+            // sleep and wake, which cost more than the section itself.
+            var spins: u32 = 0;
+            while (spins < gate_spins) : (spins += 1) {
+                std.atomic.spinLoopHint();
+                if (self.writers.load(.monotonic) == 0 and self.tryLockRead(slot)) return;
+            }
             _ = self.readers_waiting.fetchAdd(1, .seq_cst);
             defer _ = self.readers_waiting.fetchSub(1, .seq_cst);
             while (true) {
@@ -486,6 +522,14 @@ pub fn ReaderSlotGate(comptime capacity: usize) type {
         pub fn lockWrite(self: *Self) void {
             if (self.writers.fetchAdd(1, .seq_cst) == std.math.maxInt(u32)) @panic("writer count overflow");
             self.writer_mutex.lock();
+            // Readers in flight usually finish within a brief spin; while
+            // this writer waits, new readers queue behind it, so a shorter
+            // wait helps both sides.
+            var spins: u32 = 0;
+            while (spins < gate_spins) : (spins += 1) {
+                if (self.drained()) return;
+                std.atomic.spinLoopHint();
+            }
             while (true) {
                 const epoch = self.signal.epoch.load(.acquire);
                 if (self.drained()) return;
@@ -496,7 +540,12 @@ pub fn ReaderSlotGate(comptime capacity: usize) type {
         pub fn unlockWrite(self: *Self) void {
             if (self.writers.fetchSub(1, .seq_cst) == 0) @panic("invalid exclusive slot gate ownership");
             self.writer_mutex.unlock();
-            self.signal.notify();
+            // Only readers parked in lockRead wait on the signal here (other
+            // writers queue on writer_mutex). SC: a reader counts itself in
+            // readers_waiting before it sees `writers` nonzero, so after the
+            // decrement above this load sees it. No reader: no epoch RMW and
+            // no futex wake for each exclusive section.
+            if (self.readers_waiting.load(.seq_cst) != 0) self.signal.notify();
         }
 
         /// Same cooperative contract as RwLock.yieldWrite: the caller keeps
