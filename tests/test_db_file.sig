@@ -177,10 +177,47 @@ fn testReserveAhead(pid: u32) !void {
     try check(try trimmed.length() == appended + 100 + log.overhead);
 }
 
+/// Zeros written ahead of the appends become usable once a flush made them
+/// stable (no inline step-sized extension); a truncate restarts the region.
+fn testWriteAhead(pid: u32) !void {
+    var name: [256]u8 = undefined;
+    const path = try std.fmt.bufPrint(&name, "sig-out/db-file-contract-{d}.ahead", .{pid});
+    var file = try disk.File.createExclusive(path);
+    defer disk.remove(path) catch {};
+    defer file.close();
+    const step: u64 = 64 * 1024;
+    try file.reserveAhead(step);
+    const payload: [100]u8 = @splat('a');
+    var sequence: u64 = 0;
+    while (sequence < 4000) {
+        sequence += 1;
+        try log.appendKindUnsynced(&file, sequence, &payload, 2);
+        // Zeros stay written well ahead of the appends (one 256 KiB chunk
+        // per append until 1 MiB is ahead).
+        if (sequence > 8) try check(file.ahead >= file.logical + 1024 * 1024);
+        if (sequence % 16 == 0) try file.syncConcurrent();
+    }
+    // 4000 frames (~600 KiB) went past the first 64 KiB step: the stable
+    // region kept up through flushes, never through a second extension.
+    try check(file.logical > 8 * step);
+    // An inline extension stops at the next step boundary past the appends;
+    // a flushed write-ahead region reaches about 1 MiB past them.
+    try check(file.reserved > file.logical + step and file.reserved <= file.ahead);
+    const appended = file.logical;
+    try file.sync();
+    try check(try file.length() == appended);
+    try file.truncate(appended);
+    try check(file.reserved == appended and file.ahead == appended);
+    try log.appendKindUnsynced(&file, sequence + 1, &payload, 2);
+    try file.sync();
+    try check(try file.length() == appended + 100 + log.overhead);
+}
+
 pub fn main(init: std.process.Init) !void {
     const pid: u32 = if (builtin.os.tag == .windows) Win.GetCurrentProcessId() else if (builtin.os.tag == .macos) @intCast(std.c.getpid()) else @intCast(std.os.linux.getpid());
     try testStreamFile(pid);
     try testReserveAhead(pid);
+    try testWriteAhead(pid);
     var path_buffer: [256]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "sig-out/db-file-contract-{d}.wal", .{pid});
     var snapshot_buffer: [256]u8 = undefined;

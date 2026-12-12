@@ -82,6 +82,14 @@ pub const WriterLock = struct {
 /// Zeros written ahead of an append-only log (reserveAhead); static, no heap.
 const zero_block: [64 * 1024]u8 = @splat(0);
 
+/// Zeros written ahead per append once less than `ahead_low` remain; the
+/// next stable flush (sync / syncConcurrent) makes them usable.
+const ahead_chunk: u64 = 256 * 1024;
+const ahead_low: u64 = 1024 * 1024;
+/// ahead_written / ahead_stable pack (generation << 48 | offset).
+const ahead_shift = 48;
+const ahead_mask: u64 = (@as(u64, 1) << ahead_shift) - 1;
+
 pub const File = struct {
     handle: Handle = invalid,
     poisoned: bool = false,
@@ -90,6 +98,17 @@ pub const File = struct {
     reserve_step: u64 = 0,
     logical: u64 = 0,
     reserved: u64 = 0,
+    /// Zeros are written ahead in small chunks without a flush of their own
+    /// ([reserved, ahead) is zero but maybe not yet stable): the next stable
+    /// flush, the group-commit flusher's included, publishes them in
+    /// ahead_stable, so growing the region never stalls a commit for a whole
+    /// `step` (8 MiB written and flushed inline took ~30 ms on CI disks).
+    /// A truncate starts a new generation: a flush that began before it
+    /// cannot vouch for zeros written after it.
+    ahead: u64 = 0,
+    generation: u64 = 0,
+    ahead_written: std.atomic.Value(u64) = .init(0),
+    ahead_stable: std.atomic.Value(u64) = .init(0),
 
     /// Keep a stable, zero-filled region ahead of the appends, as PostgreSQL
     /// zero-fills WAL segments before use: a commit then overwrites
@@ -109,6 +128,47 @@ pub const File = struct {
         self.reserve_step = step;
         self.logical = size;
         self.reserved = size;
+        self.restartAhead(size);
+    }
+
+    fn restartAhead(self: *File, size: u64) void {
+        self.ahead = size;
+        self.generation = (self.generation + 1) & 0xffff;
+        const mark = (self.generation << ahead_shift) | (size & ahead_mask);
+        self.ahead_written.store(mark, .release);
+        self.ahead_stable.store(mark, .release);
+    }
+
+    /// Owner: zeros a finished flush made stable become appendable.
+    fn absorbStable(self: *File) void {
+        const mark = self.ahead_stable.load(.acquire);
+        if (mark >> ahead_shift != self.generation) return;
+        const stable = @min(mark & ahead_mask, self.ahead);
+        if (stable > self.reserved) self.reserved = stable;
+    }
+
+    /// Owner, after an append: keep `ahead_low` bytes of zeros written.
+    /// Best effort (a full device just stops it; extendReserve still runs).
+    fn writeAhead(self: *File) void {
+        if (self.ahead < self.reserved) self.ahead = self.reserved;
+        if (self.ahead >= self.logical + ahead_low) return;
+        if (self.ahead + ahead_chunk > ahead_mask) return;
+        var at = self.ahead;
+        const target = at + ahead_chunk;
+        while (at < target) {
+            const count: usize = @intCast(@min(@as(u64, zero_block.len), target - at));
+            self.writeAllAt(at, zero_block[0..count]) catch return;
+            at += count;
+        }
+        self.ahead = target;
+        self.ahead_written.store((self.generation << ahead_shift) | target, .release);
+    }
+
+    /// A flush makes every zero written before it stable.
+    fn flushAhead(self: *File) Error!void {
+        const mark = self.ahead_written.load(.acquire);
+        try self.flushStable();
+        _ = self.ahead_stable.fetchMax(mark, .acq_rel);
     }
 
     /// Refuse writes for the remaining lifetime of this writer lease.
@@ -239,7 +299,7 @@ pub const File = struct {
         if (self.handle == invalid) return;
         // Best effort: leave only appended bytes behind. A crash keeps the
         // zero region instead, which recovery reads as the end of the log.
-        if (self.reserve_step != 0 and !self.poisoned and self.reserved > self.logical) {
+        if (self.reserve_step != 0 and !self.poisoned and @max(self.reserved, self.ahead) > self.logical) {
             const size = self.logical;
             self.reserve_step = 0;
             if (self.truncate(size)) |_| self.flushStable() catch {} else |_| {}
@@ -311,6 +371,7 @@ pub const File = struct {
         errdefer self.poisoned = true;
         if (self.reserve_step != 0) {
             const end = self.logical + bytes.len;
+            self.absorbStable();
             if (end > self.reserved) self.extendReserve(end) catch {
                 // No room for another zero region (a nearly full device):
                 // give the reserve back and append as without one. Only a
@@ -320,6 +381,7 @@ pub const File = struct {
             if (self.reserve_step != 0) {
                 try self.writeAllAt(self.logical, bytes);
                 self.logical = end;
+                self.writeAhead();
                 return;
             }
         }
@@ -350,6 +412,10 @@ pub const File = struct {
         }
         try self.flushStable();
         self.reserved = target;
+        if (self.ahead < target) {
+            self.ahead = target;
+            self.ahead_written.store((self.generation << ahead_shift) | (target & ahead_mask), .release);
+        }
     }
 
     fn writeAllAt(self: *File, offset: u64, bytes: []const u8) Error!void {
@@ -414,15 +480,15 @@ pub const File = struct {
     pub fn sync(self: *File) Error!void {
         if (self.poisoned) return error.WriterPoisoned;
         errdefer self.poisoned = true;
-        return self.flushStable();
+        return self.flushAhead();
     }
 
     /// Group commit: the same stable flush as sync, callable by one flusher
     /// thread while the owner keeps appending under its own lock. It never
     /// reads or writes `poisoned`; on error the owner must poison the handle
     /// (under that lock) and treat every unflushed record as uncertain.
-    pub fn syncConcurrent(self: *const File) Error!void {
-        return self.flushStable();
+    pub fn syncConcurrent(self: *File) Error!void {
+        return self.flushAhead();
     }
 
     fn flushStable(self: *const File) Error!void {
@@ -460,6 +526,7 @@ pub const File = struct {
         if (self.reserve_step != 0) {
             self.logical = size;
             self.reserved = size;
+            self.restartAhead(size);
         }
         if (windows) {
             _ = try self.seek(size, 0);
