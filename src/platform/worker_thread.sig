@@ -330,7 +330,7 @@ pub const Mutex = struct {
         // the next. Waking every waiter made each unlock a thundering herd.
         if (self.native.swap(0, .release) == 2) wakeOne(&self.native);
     }
-    const mutex_spins: u32 = 256;
+    const mutex_spins: u32 = if (spin_before_sleep) 256 else 0;
 };
 
 /// Caller-owned reader/writer gate. Linux writer intent prevents a stream of
@@ -437,7 +437,11 @@ const WorkerFlag = struct {
 /// that writer's drain. An acquire/release-only store-buffering handshake would
 /// allow both sides to miss each other on weakly ordered machines.
 /// Spins before a ReaderSlotGate waiter sleeps (a few microseconds).
-const gate_spins: u32 = 2048;
+// Spinning before a sleep is measured on Linux only. On macOS (3-CPU CI
+// machines, more reactors than CPUs) a spinner kept a just-woken thread off
+// its CPU for a scheduler quantum: lock waiters resumed after 5-33 ms.
+const spin_before_sleep = builtin.os.tag == .linux;
+const gate_spins: u32 = if (spin_before_sleep) 2048 else 0;
 
 pub fn ReaderSlotGate(comptime capacity: usize) type {
     if (capacity == 0) @compileError("reader slot gate needs at least one slot");
