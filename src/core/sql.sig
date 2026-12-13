@@ -103,6 +103,8 @@ const expr_module = @import("sql/expr.sig");
 const exec_module = @import("sql/exec.sig");
 const dml_module = @import("sql/dml.sig");
 const mvcc_module = @import("sql/mvcc.sig");
+/// Reader exclusion for a statement writer (RamSQL phase 1).
+pub const reader_exclusion = @import("sql/exclusive.sig");
 const locks_module = @import("sql/locks.sig");
 const activity = @import("sql/activity.sig");
 const network = @import("sql/network.sig");
@@ -4556,6 +4558,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn copyState(self: *Self, source: *const Self) void {
+            reader_exclusion.require();
             if (self == source) return;
             self.activity_query = "";
             // The copy runs no statement: no DDL definition is bound in it
@@ -5170,6 +5173,8 @@ pub fn Database(comptime config: Config) type {
         /// Infallible publication: stamps every write, advances csn, releases
         /// every lock and frees the slot.
         pub fn publishCommit(self: *Self, slot: u16) void {
+            // Stamps, the csn advance, lock release and reclamation.
+            reader_exclusion.require();
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
             self.database_stats.xact_commit +%= 1;
@@ -5708,7 +5713,11 @@ pub fn Database(comptime config: Config) type {
             switch (parsed.*) {
                 .control => |command| return self.runControl(slot, original, command, snap, result),
                 .session => |*command| return self.runSession(slot, original, command, snap, result, mode),
-                else => {},
+                // Row writes and reads run beside detached readers; anything
+                // else (DDL, COPY, TRUNCATE, LOCK, cursors, NOTIFY, ...) keeps
+                // them out for the rest of the writer section.
+                .insert, .select, .query, .update, .delete, .merge, .set_constraints => {},
+                else => reader_exclusion.require(),
             }
             try self.serializableSnapshot(slot);
             // CREATE TEMP / pg_temp: the session's temporary schema (F531).
@@ -7152,6 +7161,9 @@ pub fn Database(comptime config: Config) type {
         /// snapshots. A pre-data lock wait may re-snapshot. Any new kind of
         /// held snapshot must be added here: horizon() derives from it.
         fn snapshotPoints(self: *const Self, points: *SnapshotPoints) void {
+            // Every horizon is computed with readers drained and their lazy
+            // snapshots registered: reclamation follows.
+            reader_exclusion.require();
             points.len = 0;
             points.add(self.csn);
             if (self.checkpoint_pin) |csn| points.add(csn);
@@ -20688,6 +20700,12 @@ pub fn Database(comptime config: Config) type {
 
         /// The table lock alone (LOCK TABLE); `nowait` is 55P03 on conflict.
         fn lockTableMode(self: *Self, slot: u16, table: usize, mode: locks_module.TableMode, nowait: bool) Error!void {
+            // Modes above ROW EXCLUSIVE conflict with readers' ACCESS SHARE:
+            // lazy blocks' shadow locks must be registered first.
+            switch (mode) {
+                .access_share, .row_share, .row_exclusive => {},
+                else => reader_exclusion.require(),
+            }
             const tx = &self.txs[slot];
             if (self.locks.holdsTableMode(table, slot, mode)) return;
             var waits: L.Set = .{};
