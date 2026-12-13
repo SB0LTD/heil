@@ -103,6 +103,8 @@ const expr_module = @import("sql/expr.sig");
 const exec_module = @import("sql/exec.sig");
 const dml_module = @import("sql/dml.sig");
 const mvcc_module = @import("sql/mvcc.sig");
+/// Reader exclusion for a statement writer (RamSQL phase 1).
+pub const reader_exclusion = @import("sql/exclusive.sig");
 const locks_module = @import("sql/locks.sig");
 const activity = @import("sql/activity.sig");
 const network = @import("sql/network.sig");
@@ -1557,6 +1559,18 @@ pub fn Database(comptime config: Config) type {
             /// unqualified names resolve in the temporary schema first.
             temp_view_text: [config.subqueries][2]usize = undefined,
             temp_view_count: usize = 0,
+            /// A statement parsed before its writer section (Database.preparse
+            /// into the caller's pool): the pool its nodes live in, for that
+            /// one statement only (statementBody resets it). Last, so the
+            /// fields readers use keep their places. Read contexts never
+            /// have one and use `nodes` directly.
+            override: ?*A.Pool = null,
+
+            /// The statement's node pool: its own, or a preparsed one
+            /// (const through a const workspace).
+            pub inline fn pool(self: anytype) @TypeOf(&self.nodes) {
+                return if (self.override) |other| other else &self.nodes;
+            }
         };
 
         /// A decoded identifier (quoted names keep case, others fold).
@@ -1648,7 +1662,7 @@ pub fn Database(comptime config: Config) type {
             const start = length.* + 1;
             @memcpy(workspace.expansion[start..][0..text.len], text);
             length.* = start + text.len;
-            return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, &workspace.nodes);
+            return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
         }
 
         /// Views are stored definitions expanded at bind time: every FROM
@@ -1701,7 +1715,7 @@ pub fn Database(comptime config: Config) type {
                 try text.quoted(member.name.slice());
             }
             length.* = text.len;
-            return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, &workspace.nodes);
+            return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
         }
 
         /// Bounded writer into the workspace expansion buffer (TextCapacity).
@@ -1751,7 +1765,7 @@ pub fn Database(comptime config: Config) type {
             workspace.view_qualifier_count = 0;
             workspace.temp_view_count = 0;
             const temp_namespace = db.ownTempNamespace();
-            const pool = &workspace.nodes;
+            const pool = workspace.pool();
             // Each appended query remembers the view and parent that introduced
             // it. A repeated sibling is legal; a repeated ancestor is recursive
             // expansion (42P17), not generic query-workspace exhaustion.
@@ -1923,7 +1937,7 @@ pub fn Database(comptime config: Config) type {
         /// returns a set or a record), for the binder to inline. SECURITY
         /// DEFINER and SET routines are not inlined (PostgreSQL neither).
         fn inlineBodies(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, snap: Snapshot, scanned: *usize) Error!void {
-            const pool = &workspace.nodes;
+            const pool = workspace.pool();
             while (scanned.* < pool.len) : (scanned.* += 1) {
                 const id = scanned.*;
                 const call = pool.nodes[id];
@@ -3633,6 +3647,11 @@ pub fn Database(comptime config: Config) type {
         cursor_stream_serial: u64 = 0,
         /// DECLARE: the stream its query may start (runBoundSelect).
         cursor_stream_capture: ?*CursorStream = null,
+        /// Statements the writer's thread parsed before its writer section
+        /// (Preparsed; the server sets and clears these under the writer
+        /// lock). Each is used at most once, for identical text. Last, so the
+        /// fields statements and readers use keep their places.
+        preparsed: [2]?*Preparsed = .{ null, null },
 
         /// Binds out-of-line value memory (value-heap lane): `heap` holds
         /// stored text, json, jsonb and bytea values longer than
@@ -4556,6 +4575,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn copyState(self: *Self, source: *const Self) void {
+            reader_exclusion.require();
             if (self == source) return;
             self.activity_query = "";
             // The copy runs no statement: no DDL definition is bound in it
@@ -4606,6 +4626,10 @@ pub fn Database(comptime config: Config) type {
             self.family_root = null;
             self.family_returning = .none;
             self.conflict_routed = false;
+            // Nothing is preparsed for a copy, and its statements parse
+            // into its own pool.
+            self.preparsed = .{ null, null };
+            self.workspace.override = null;
             self.cursor_capture = null;
             // Result scans belong to the source's callers; a copy binds
             // its own order memory.
@@ -5170,6 +5194,8 @@ pub fn Database(comptime config: Config) type {
         /// Infallible publication: stamps every write, advances csn, releases
         /// every lock and frees the slot.
         pub fn publishCommit(self: *Self, slot: u16) void {
+            // Stamps, the csn advance, lock release and reclamation.
+            reader_exclusion.require();
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
             self.database_stats.xact_commit +%= 1;
@@ -5429,19 +5455,19 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn parsePostgresEnvelope(self: *Self, source: []const u8) Error!void {
-            self.workspace.nodes.syntax_kind = .none;
+            self.workspace.pool().syntax_kind = .none;
             // A text the large-object scanner rejects is not a call: the
             // statement parser reports it.
             if (large_object_command.parseSql(source) catch null) |_| return;
             const options: parser_module.Options = .{ .dialect = .postgres };
             if (try P.parseDatabaseCommand(source, options)) |_| return;
             if (R.classify(source) != null) {
-                self.workspace.nodes.reset();
+                self.workspace.pool().reset();
                 var routine: R.Statement = undefined;
-                return R.parse(source, &self.workspace.nodes, &routine);
+                return R.parse(source, self.workspace.pool(), &routine);
             }
             var top: P.Parsed = undefined;
-            try P.parseTopInto(source, &self.workspace.nodes, options, &top);
+            try P.parseTopInto(source, self.workspace.pool(), options, &top);
         }
 
         /// Runs one statement in transaction `slot` as a statement
@@ -5494,6 +5520,62 @@ pub fn Database(comptime config: Config) type {
             return self.statementBody(slot, source, result, options) catch |err| self.limited(err, result.boundRows());
         }
 
+        /// A statement parsed by its connection's thread before the writer
+        /// section, in the caller's storage. Parsing reads nothing but the
+        /// text and the options, so it can run beside another writer; the
+        /// engine uses it only for the same bytes and options (and once).
+        pub const Preparsed = struct {
+            pool: A.Pool = .{},
+            top: P.Parsed = undefined,
+            source: []const u8 = "",
+            options: parser_module.Options = .{},
+            ready: bool = false,
+        };
+
+        /// Parse `source` into `pre`, touching no database state. A
+        /// statement that does not parse leaves it not ready (the engine
+        /// parses again and reports the error in order).
+        pub fn preparse(pre: *Preparsed, source: []const u8, options: parser_module.Options) void {
+            pre.ready = false;
+            if (options.mode != .standard) return;
+            P.parseTopInto(source, &pre.pool, options, &pre.top) catch return;
+            pre.source = source;
+            pre.options = options;
+            pre.ready = true;
+        }
+
+        /// The options statementBody parses a standard statement with (read
+        /// without the writer lock: statementBody compares them again).
+        pub fn parseOptions(self: *const Self) parser_module.Options {
+            return .{ .mode = .standard, .dialect = self.dialect, .literal_limit = self.literalLimit() };
+        }
+
+        /// Back to the outer statement's pool. A capacity refusal recorded
+        /// in a preparsed pool goes with it: limitFailure words it after.
+        fn releasePreparsed(self: *Self, outer: ?*A.Pool) void {
+            const used = self.workspace.override orelse return;
+            if (used == outer) return;
+            self.workspace.override = outer;
+            const pool = self.workspace.pool();
+            pool.limit = used.limit;
+            pool.limit_error = used.limit_error;
+            pool.limit_what = used.limit_what;
+            pool.limit_max = used.limit_max;
+        }
+
+        fn takePreparsed(self: *Self, source: []const u8, options: parser_module.Options) ?*Preparsed {
+            for (&self.preparsed) |*entry| {
+                const pre = entry.* orelse continue;
+                if (!pre.ready or pre.options.mode != options.mode or pre.options.dialect != options.dialect or
+                    pre.options.literal_limit != options.literal_limit or !std.mem.eql(u8, pre.source, source)) continue;
+                // The binder writes into the pool: one statement only.
+                pre.ready = false;
+                entry.* = null;
+                return pre;
+            }
+            return null;
+        }
+
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
             if (options.mode == .standard and self.dialect == .postgres and !options.@"resume") {
                 var list: DropList = .{};
@@ -5512,10 +5594,17 @@ pub fn Database(comptime config: Config) type {
             const routine = options.mode == .standard and R.classify(source) != null;
             // Parsed in place: a statement is as large as its largest
             // variant, and every copy of it costs that much per statement.
-            var top: P.Parsed = undefined;
+            var own_top: P.Parsed = undefined;
+            var top: *P.Parsed = &own_top;
+            const outer_pool = self.workspace.override;
+            defer self.releasePreparsed(outer_pool);
+            const parse_options: parser_module.Options = .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() };
             if (routine) {
-                top = .{ .command = .{ .control = .commit } };
-            } else P.parseTopInto(source, &self.workspace.nodes, .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top) catch |err| {
+                own_top = .{ .command = .{ .control = .commit } };
+            } else if (if (options.@"resume") null else self.takePreparsed(source, parse_options)) |pre| {
+                self.workspace.override = &pre.pool;
+                top = &pre.top;
+            } else P.parseTopInto(source, self.workspace.pool(), parse_options, &own_top) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
                 if (err == error.Syntax) self.syntaxFailure(source);
                 return legacy(options.mode, err);
@@ -5523,7 +5612,7 @@ pub fn Database(comptime config: Config) type {
             const parsed = &top.command;
             // `catalog.schema.name` names only the session's database
             // (F651, B11 wave 5): another is PostgreSQL's 0A000.
-            if (!routine) for (self.workspace.nodes.catalog_refs[0..self.workspace.nodes.catalog_ref_len]) |ident| {
+            if (!routine) for (self.workspace.pool().catalog_refs[0..self.workspace.pool().catalog_ref_len]) |ident| {
                 var name: ControlText = .{};
                 decodeIdent(source, ident, &name) catch {};
                 if (!std.mem.eql(u8, name.bytes[0..name.len], self.session.database)) {
@@ -5667,7 +5756,7 @@ pub fn Database(comptime config: Config) type {
             return .{ .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
                 .temp_creation = self.tempLeadsPath(snap), .temp_schema = .{ .ptr = self, .resolve = &bindTempQualifier },
                 .temp_view_text = self.workspace.temp_view_text[0..self.workspace.temp_view_count],
-                .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = self.tables[0..], .catalog = &self.catalog, .snapshot = snap, .pool = &self.workspace.nodes, .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
+                .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = self.tables[0..], .catalog = &self.catalog, .snapshot = snap, .pool = self.workspace.pool(), .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
                 .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null, .ddl = &self.ddl,
                 .composite_types = if (self.dialect == .postgres) &self.catalog_objects else null,
                 .namespace_usage = .{ .ptr = self, .check = &bindNamespaceUsage },
@@ -5676,7 +5765,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn evalContext(self: *const Self, source: []const u8) E.Context {
-            return .{ .source = source, .pool = &self.workspace.nodes, .session = &self.session };
+            return .{ .source = source, .pool = self.workspace.pool(), .session = &self.session };
         }
 
         const BodyOptions = struct { mode: ParseMode, explain: ?P.Explain = null };
@@ -5708,7 +5797,11 @@ pub fn Database(comptime config: Config) type {
             switch (parsed.*) {
                 .control => |command| return self.runControl(slot, original, command, snap, result),
                 .session => |*command| return self.runSession(slot, original, command, snap, result, mode),
-                else => {},
+                // Row writes and reads run beside detached readers; anything
+                // else (DDL, COPY, TRUNCATE, LOCK, cursors, NOTIFY, ...) keeps
+                // them out for the rest of the writer section.
+                .insert, .select, .query, .update, .delete, .merge, .set_constraints => {},
+                else => reader_exclusion.require(),
             }
             try self.serializableSnapshot(slot);
             // CREATE TEMP / pg_temp: the session's temporary schema (F531).
@@ -5764,9 +5857,9 @@ pub fn Database(comptime config: Config) type {
             // its scan state outside the workspace a nested statement uses.
             if (statement_copy == .select and self.callsUserRoutine(source, snap)) {
                 const top = statement_copy.select;
-                if (self.workspace.nodes.queries[top].lock.strength == .none) {
+                if (self.workspace.pool().queries[top].lock.strength == .none) {
                     statement_copy = .{ .query = top };
-                    self.workspace.nodes.complex = true;
+                    self.workspace.pool().complex = true;
                 }
             }
             var context = self.bindContext(source, mode, snap);
@@ -5818,7 +5911,7 @@ pub fn Database(comptime config: Config) type {
                         try self.modifyingCtes(slot, source, snap);
                         try self.afterTriggers(slot, self.statement_start, null, snap);
                     }
-                    return X.runQuery(self.tables[0..], source, &self.workspace.nodes, plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
+                    return X.runQuery(self.tables[0..], source, self.workspace.pool(), plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => {},
             }
@@ -6069,7 +6162,7 @@ pub fn Database(comptime config: Config) type {
             var members: [config.tables]usize = undefined;
             const count = self.familyMembers(root, snap, &members);
             for (members[1..count]) |member| {
-                const top = try P.parseTopWithOptions(source, &self.workspace.nodes, .{ .mode = .standard, .dialect = self.dialect });
+                const top = try P.parseTopWithOptions(source, self.workspace.pool(), .{ .mode = .standard, .dialect = self.dialect });
                 var statement_copy = top.command;
                 var context = self.bindContext(source, .standard, snap);
                 context.family_target = member;
@@ -6086,7 +6179,7 @@ pub fn Database(comptime config: Config) type {
         /// Parses and binds `original` again with `member` as its target
         /// (the statement keeps naming the root). Returns the bound source.
         noinline fn bindFamily(self: *Self, original: []const u8, mode: ParseMode, member: usize, snap: Snapshot, bound: *B.Bound) Error![]const u8 {
-            const top = try P.parseTopWithOptions(original, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect });
+            const top = try P.parseTopWithOptions(original, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect });
             var statement_copy = top.command;
             const expanded = try expandRelations(self, &self.workspace, original, snap, &statement_copy, self.session.role, &self.session);
             const source = try self.secureTarget(&statement_copy, expanded, original, snap);
@@ -6413,7 +6506,7 @@ pub fn Database(comptime config: Config) type {
                 const list = granted.acquire(granted.context, table.row_high) orelse return false;
                 errdefer granted.release(granted.context, list);
                 if (list.len < table.row_high) return error.InvalidParameterValue;
-                const pool = &self.workspace.nodes;
+                const pool = self.workspace.pool();
                 const found = (try X.collectMatches(self.tables[0..], source, pool, select, snap, &self.session, list, self.txs[snap.slot].write_len == 0)) orelse return error.InvalidParameterValue;
                 if (found > 1) {
                     const scratch = granted.acquire(granted.context, found) orelse {
@@ -6427,12 +6520,12 @@ pub fn Database(comptime config: Config) type {
                 high = found;
                 order = list;
                 memory = granted;
-            } else if (select.limit == 0xffffffffffffffff and X.collectAdmitted(&self.workspace.nodes, table, select, snap, self.txs[snap.slot].write_len == 0, &self.session)) listed: {
+            } else if (select.limit == 0xffffffffffffffff and X.collectAdmitted(self.workspace.pool(), table, select, snap, self.txs[snap.slot].write_len == 0, &self.session)) listed: {
                 // A projected filter's matches are collected once, in heap
                 // order, instead of WHERE evaluated row by row in each batch.
                 const granted = self.result_order_memory orelse break :listed;
                 const list = granted.acquire(granted.context, table.row_high) orelse break :listed;
-                const found = (try X.collectMatches(self.tables[0..], source, &self.workspace.nodes, select, snap, &self.session, list, true)) orelse {
+                const found = (try X.collectMatches(self.tables[0..], source, self.workspace.pool(), select, snap, &self.session, list, true)) orelse {
                     granted.release(granted.context, list);
                     return error.InvalidParameterValue;
                 };
@@ -6456,7 +6549,7 @@ pub fn Database(comptime config: Config) type {
                 select.count != scan.width or selectSignature(select) != scan.signature or (select.order_count != 0) != scan.sorted)
                 return error.ObjectNotInPrerequisiteState;
             self.result_scan_resumed = true;
-            try X.selectBatch(self.tables[0..], source, &self.workspace.nodes, select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
+            try X.selectBatch(self.tables[0..], source, self.workspace.pool(), select, scan.snapshot, output, &self.session, scan, scan.ordered, scan.order, self.result_scan_maximum);
         }
 
         fn runBoundSelect(self: *Self, slot: u16, source: []const u8, select: *const B.Select, snap: Snapshot, output: anytype) Error!void {
@@ -6473,19 +6566,19 @@ pub fn Database(comptime config: Config) type {
             };
             if (comptime @TypeOf(output) == *Result) if (self.result_scan_capture) |scan| {
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
-                    !streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len, self.workspace.query.matchedCapacity()) and
+                    !streamableSelect(self.tables[0..], self.workspace.pool(), select, output.cells.len, self.workspace.query.matchedCapacity()) and
                     queryStreamable(self.tables[0..], select, output.cells.len))
                 {
                     if (try self.captureQueryScan(slot, source, select, snap, scan, output)) return;
                 }
                 if (self.nested_depth == 0 and self.routine_depth == 0 and self.cursor_capture == null and
-                    streamableSelect(self.tables[0..], &self.workspace.nodes, select, output.cells.len, self.workspace.query.matchedCapacity()))
+                    streamableSelect(self.tables[0..], self.workspace.pool(), select, output.cells.len, self.workspace.query.matchedCapacity()))
                 {
                     const table = &self.tables[select.table.?];
                     scan.* = .{ .active = true, .table = select.table.?, .oid = table.oid,
                         .snapshot = snap, .width = select.count, .high = table.row_high, .remaining = select.limit };
                     for (select.targets[0..select.count], 0..) |id, index|
-                        scan.columns[index] = self.workspace.nodes.nodes[id].column;
+                        scan.columns[index] = self.workspace.pool().nodes[id].column;
                     self.txs[slot].result_scan = .{ .table = scan.table, .snapshot = snap };
                     X.writeHeader(select, output);
                     return;
@@ -6518,9 +6611,9 @@ pub fn Database(comptime config: Config) type {
             const work = &self.workspace.query;
             const committed_only = self.txs[slot].write_len == 0;
             if (comptime @TypeOf(output) == *Result) {
-                try X.select(self.tables[0..], source, &self.workspace.nodes, select, snap, output, locker, &self.session, committed_only, &work.read_stats, work);
+                try X.select(self.tables[0..], source, self.workspace.pool(), select, snap, output, locker, &self.session, committed_only, &work.read_stats, work);
             } else {
-                output.* = try X.observeSelect(self.tables[0..], source, &self.workspace.nodes, select, snap, locker, &self.session, committed_only, &work.read_stats, work);
+                output.* = try X.observeSelect(self.tables[0..], source, self.workspace.pool(), select, snap, locker, &self.session, committed_only, &work.read_stats, work);
             }
         }
 
@@ -6583,7 +6676,7 @@ pub fn Database(comptime config: Config) type {
                 .query => |root| {
                     try self.lockSources(slot);
                     observation.operation = .query_plan;
-                    if (options.analyze) observation = try X.observeQuery(self.tables[0..], source, &self.workspace.nodes,
+                    if (options.analyze) observation = try X.observeQuery(self.tables[0..], source, self.workspace.pool(),
                         &self.workspace.plans, root, snap, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => unreachable,
@@ -6663,7 +6756,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .query => |root| {
                     try self.lockSources(slot);
-                    if (options.analyze) observation = try X.observeQuery(self.tables[0..], source, &self.workspace.nodes,
+                    if (options.analyze) observation = try X.observeQuery(self.tables[0..], source, self.workspace.pool(),
                         &self.workspace.plans, root, snap, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => return error.UnsupportedStatement,
@@ -6813,7 +6906,7 @@ pub fn Database(comptime config: Config) type {
                     writer.add("Group Key: ");
                     for (p.keys[0..p.key_count], 0..) |key, position| {
                         if (position != 0) writer.add(", ");
-                        const node = &self.workspace.nodes.nodes[key];
+                        const node = &self.workspace.pool().nodes[key];
                         if (node.kind == .column and node.level == 0 and node.relation < p.source_count) {
                             writer.add(self.explainColumnName(p, node.relation, node.column));
                         } else writer.add("?column?");
@@ -7039,7 +7132,7 @@ pub fn Database(comptime config: Config) type {
                     try self.session.checkpoint();
                     for (list.targets[0..width], 0..) |id, column| {
                         const version = if (list.deleted_columns.isSet(column)) entry.old else entry.new;
-                        const source_column = self.workspace.nodes.nodes[id].column;
+                        const source_column = self.workspace.pool().nodes[id].column;
                         work.cells[base + row * width + column] = S.borrowVersionCell(table, version, source_column, &cell_scratch).*;
                     }
                 } else {
@@ -7062,11 +7155,11 @@ pub fn Database(comptime config: Config) type {
 
         fn containsSubquery(self: *const Self, id: u16) bool {
             if (id == ast.none) return false;
-            const n = &self.workspace.nodes.nodes[id];
+            const n = &self.workspace.pool().nodes[id];
             if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return true;
             if (self.containsSubquery(n.a) or self.containsSubquery(n.c)) return true;
             var item = n.b;
-            while (item != ast.none) : (item = self.workspace.nodes.nodes[item].next) if (self.containsSubquery(item)) return true;
+            while (item != ast.none) : (item = self.workspace.pool().nodes[item].next) if (self.containsSubquery(item)) return true;
             return false;
         }
 
@@ -7152,6 +7245,9 @@ pub fn Database(comptime config: Config) type {
         /// snapshots. A pre-data lock wait may re-snapshot. Any new kind of
         /// held snapshot must be added here: horizon() derives from it.
         fn snapshotPoints(self: *const Self, points: *SnapshotPoints) void {
+            // Every horizon is computed with readers drained and their lazy
+            // snapshots registered: reclamation follows.
+            reader_exclusion.require();
             points.len = 0;
             points.add(self.csn);
             if (self.checkpoint_pin) |csn| points.add(csn);
@@ -7569,7 +7665,7 @@ pub fn Database(comptime config: Config) type {
             const snap = self.routineSnapshot(slot, true);
             // CREATE TRIGGER runs through the routine catalog statements.
             if (R.classify(element) != null) return self.routineBody(slot, element, snap, result);
-            var parsed = try P.parse(element, &self.workspace.nodes, .standard);
+            var parsed = try P.parse(element, self.workspace.pool(), .standard);
             const qualifier: ?ast.Ident = switch (parsed) {
                 .create_table => |*create| create.schema,
                 .create_sequence => |*create| create.name.schema,
@@ -9193,7 +9289,7 @@ pub fn Database(comptime config: Config) type {
         /// clipped: `identifier "x" will be truncated to "y"` (unquoted names
         /// downcased), through the session's notice queue (messages lane).
         fn truncationNotice(self: *Self, source: []const u8) void {
-            const span = self.workspace.nodes.truncated orelse return;
+            const span = self.workspace.pool().truncated orelse return;
             var tokens: lexer.Tokenizer = .{ .source = source, .position = span.start, .text_limit = source.len };
             const token = tokens.next() catch return;
             if (!token.truncated) return;
@@ -9769,7 +9865,7 @@ pub fn Database(comptime config: Config) type {
             var next: ?usize = 0;
             var used: usize = 0;
             while (next) |position| {
-                const field = (try P.parseCompositeFieldAt(source, position, &self.workspace.nodes)) orelse break;
+                const field = (try P.parseCompositeFieldAt(source, position, self.workspace.pool())) orelse break;
                 if (object.composite_field_count == config.columns) return error.ColumnCapacity;
                 const name = identName(source, field.name);
                 if (name.len > config.text_bytes) return error.NameCapacity;
@@ -9923,7 +10019,7 @@ pub fn Database(comptime config: Config) type {
                 entries[count].name.len = field.name.len;
             }
             var reshaped = false;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             // PostgreSQL's passes: every DROP, then every ALTER ... TYPE,
@@ -10602,7 +10698,7 @@ pub fn Database(comptime config: Config) type {
                 try writer.quoted(table.columns[found.column].name.slice());
                 try writer.add(" CASCADE");
                 const statement_snap = self.routineSnapshot(slot, true);
-                var parsed = try P.parse(text[0..len], &self.workspace.nodes, .standard);
+                var parsed = try P.parse(text[0..len], self.workspace.pool(), .standard);
                 try self.body(slot, text[0..len], &parsed, statement_snap, result, .{ .mode = .standard });
             }
         }
@@ -10693,7 +10789,7 @@ pub fn Database(comptime config: Config) type {
         /// Binds a domain CHECK expression over VALUE (a value of
         /// `domain`'s type named by `oid`) into the statement pool.
         noinline fn domainCheckNode(self: *Self, text: []const u8, domain: *const CO.Domain, oid: u32, snap: Snapshot) Error!u16 {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const low = pool.len;
             const id = try P.parseExpression(text, pool);
             var context = self.bindContext(text, .standard, snap);
@@ -10704,7 +10800,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Binds a domain DEFAULT expression, assigned to its value type.
         noinline fn domainDefaultNode(self: *Self, text: []const u8, domain: *const CO.Domain, snap: Snapshot) Error!u16 {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const id = try P.parseExpression(text, pool);
             var context = self.bindContext(text, .standard, snap);
             context.variables = null;
@@ -10844,7 +10940,7 @@ pub fn Database(comptime config: Config) type {
 
         /// A CHECK expression over VALUE = `cell`: false only for FALSE.
         noinline fn domainCheckHolds(self: *Self, text: []const u8, domain: *const CO.Domain, oid: u32, cell: *const Cell, snap: Snapshot) Error!bool {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const bound = try self.domainCheckNode(text, domain, oid, snap);
@@ -10863,7 +10959,7 @@ pub fn Database(comptime config: Config) type {
             const text = object.domainDefault();
             if (text.len == 0) return false;
             const domain = object.domain;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const bound = try self.domainDefaultNode(text, &domain, snap);
@@ -10880,7 +10976,7 @@ pub fn Database(comptime config: Config) type {
         /// object named as PostgreSQL names it.
         noinline fn createDomain(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateDomain, snap: Snapshot) Error!void {
             if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const parsed = try P.parseDomainAt(source, create.body.start, create.body.start + create.body.len, pool);
@@ -11139,7 +11235,7 @@ pub fn Database(comptime config: Config) type {
                 self.objectDelete(slot, index, snap);
                 index = try self.objectInsert(slot, &object, false, snap);
             }
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             switch (change.action) {
@@ -12141,7 +12237,7 @@ pub fn Database(comptime config: Config) type {
             if (text.len == 0) return false;
             const mark = try self.nestedEnter(slot);
             defer self.nestedLeave(slot, mark);
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             if (query) {
                 _ = P.parse(text, pool, .standard) catch return false;
             } else {
@@ -12292,7 +12388,7 @@ pub fn Database(comptime config: Config) type {
             const statement_text = text[0..at];
             const result = self.routine_result orelse return error.UnsupportedStatement;
             const snap = self.routineSnapshot(slot, true);
-            var parsed = try P.parse(statement_text, &self.workspace.nodes, .standard);
+            var parsed = try P.parse(statement_text, self.workspace.pool(), .standard);
             try self.body(slot, statement_text, &parsed, snap, result, .{ .mode = .standard });
         }
 
@@ -14400,7 +14496,7 @@ pub fn Database(comptime config: Config) type {
         fn policyText(self: *Self, table_slot: usize, text: []const u8, snap: Snapshot, out: *Text) Error!void {
             const context = self.bindContext(text, .standard, snap);
             const id = try B.bindPolicyText(&context, text, table_slot);
-            try G.column(&self.workspace.nodes, text, id, .boolean, out);
+            try G.column(self.workspace.pool(), text, id, .boolean, out);
         }
 
         /// The policy expressions a policy command allows (42601 otherwise).
@@ -15288,8 +15384,8 @@ pub fn Database(comptime config: Config) type {
                 try self.catalog_objects.securityText(role, table.oid, .select, false, snap, &self.workspace.expansion, &length);
             }
             self.workspace.expansion_used = length;
-            const id = try P.parseExpressionAt(self.workspace.expansion[0..length], start, length, &self.workspace.nodes);
-            goal.where.* = if (goal.where.* == ast.none) id else try self.workspace.nodes.add(.{ .kind = .and_op, .a = id, .b = goal.where.* });
+            const id = try P.parseExpressionAt(self.workspace.expansion[0..length], start, length, self.workspace.pool());
+            goal.where.* = if (goal.where.* == ast.none) id else try self.workspace.pool().add(.{ .kind = .and_op, .a = id, .b = goal.where.* });
             return self.workspace.expansion[0..length];
         }
 
@@ -15440,7 +15536,7 @@ pub fn Database(comptime config: Config) type {
             try text.quoted(table.name.slice());
             try text.add(" WHERE ");
             try db.catalog_objects.securityText(role, table.oid, .select, false, snap, &workspace.expansion, length);
-            return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, &workspace.nodes);
+            return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
         }
 
         fn relationAcl(self: *const Self, oid: u32, snapshot: Snapshot) Error!Cell {
@@ -16528,7 +16624,7 @@ pub fn Database(comptime config: Config) type {
         /// A routine parameter's DEFAULT as pg_get_function_arguments shows
         /// it; null outside the deparser's subset.
         noinline fn deparseExpressionAlone(self: *const Self, source: []const u8, top: u32, top_typmod: i32, out: []u8) Error!?usize {
-            const pool = @constCast(&self.workspace.nodes);
+            const pool = @constCast(self.workspace.pool());
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(source, pool) catch return null;
@@ -18095,7 +18191,7 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_settings) return settingRows(self.sessionState(), sink);
             if (view == .pg_cursors) return self.cursorRows(sink);
             if (monitorView(view)) return self.monitorRows(view, sink);
-            return self.fillViewRows(&self.session,self.seq_snap,&self.workspace.nodes,view,sink);
+            return self.fillViewRows(&self.session,self.seq_snap,self.workspace.pool(),view,sink);
         }
 
         /// Views computed from live server state (never on a detached read).
@@ -19128,7 +19224,7 @@ pub fn Database(comptime config: Config) type {
         /// The OID of an index element's top-level COLLATE clause
         /// (get_collation_oid), null when it does not resolve.
         noinline fn indexElementCollation(self: *const Self, element: []const u8) ?u32 {
-            const pool = @constCast(&self.workspace.nodes);
+            const pool = @constCast(self.workspace.pool());
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(element, pool) catch return null;
@@ -19266,7 +19362,7 @@ pub fn Database(comptime config: Config) type {
         /// FigureIndexColname: a function call's name, else "expr";
         /// a repeated name gets the first free number.
         fn indexExpressionName(self: *const Self, source: []const u8, earlier: []const Name) Name {
-            const pool = @constCast(&self.workspace.nodes);
+            const pool = @constCast(self.workspace.pool());
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             var base: Name = .{};
@@ -19398,7 +19494,7 @@ pub fn Database(comptime config: Config) type {
 
         fn looksLikeFunction(self: *const Self, table: *const S.Table, source: []const u8) bool {
             _ = table;
-            const pool = @constCast(&self.workspace.nodes);
+            const pool = @constCast(self.workspace.pool());
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(source, pool) catch return false;
@@ -19503,7 +19599,7 @@ pub fn Database(comptime config: Config) type {
                     if (reference.id == 0 or reference.id > table.column_count) return null;
                     const column = &table.columns[reference.id - 1];
                     if (column.default_kind != .default and column.default_kind != .generated) return null;
-                    const pool = @constCast(&self.workspace.nodes);
+                    const pool = @constCast(self.workspace.pool());
                     if (try self.sequenceDefaultText(pool, column, self.seq_snap, out)) |length| return length;
                     const top: u32 = if (column.data_type == .record) 0 else types.typeOid(column.data_type);
                     if (try self.deparseExpression(table, column.expression.slice(), top, column.typmod, false, pretty, out)) |length| return length;
@@ -19923,7 +20019,7 @@ pub fn Database(comptime config: Config) type {
         /// deparser's subset (TextCapacity still fails, for the wide-cell
         /// retry).
         noinline fn deparseView(self: *Self, view: *const S.Table, pretty: bool, out: []u8) Error!?usize {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const source = view.query.slice();
@@ -19948,7 +20044,7 @@ pub fn Database(comptime config: Config) type {
         /// OLD / NEW), coerced to `top` (0: none); null when the expression
         /// is outside the deparser's subset.
         noinline fn deparseExpression(self: *const Self, table: *const S.Table, source: []const u8, top: u32, top_typmod: i32, old_new: bool, pretty: bool, out: []u8) Error!?usize {
-            const pool = @constCast(&self.workspace.nodes);
+            const pool = @constCast(self.workspace.pool());
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(source, pool) catch return null;
@@ -19965,7 +20061,7 @@ pub fn Database(comptime config: Config) type {
         /// A rule's single action, deparsed (an INSERT ... VALUES); null
         /// for anything else.
         noinline fn deparseRuleAction(self: *const Self, table: *const S.Table, source: []const u8, pretty: bool, out: []u8) Error!?usize {
-            const pool = @constCast(&self.workspace.nodes);
+            const pool = @constCast(self.workspace.pool());
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             // The nested statement parser (which keeps the running
@@ -19992,7 +20088,7 @@ pub fn Database(comptime config: Config) type {
         /// The type of an index expression (indclass, indcollation and
         /// the index attribute); null outside the deparser's subset.
         noinline fn deparseExpressionType(self: *const Self, table: *const S.Table, source: []const u8) ?RU.Column {
-            const pool = @constCast(&self.workspace.nodes);
+            const pool = @constCast(self.workspace.pool());
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(source, pool) catch return null;
@@ -20105,7 +20201,7 @@ pub fn Database(comptime config: Config) type {
 
         fn storedViewDefinition(self: *Self, view: *const S.Table, out: []u8) Error!?usize {
             const source = view.query.slice();
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const node_len = pool.len;
             const query_len = pool.query_len;
             const window_len = pool.window_len;
@@ -20688,6 +20784,12 @@ pub fn Database(comptime config: Config) type {
 
         /// The table lock alone (LOCK TABLE); `nowait` is 55P03 on conflict.
         fn lockTableMode(self: *Self, slot: u16, table: usize, mode: locks_module.TableMode, nowait: bool) Error!void {
+            // Modes above ROW EXCLUSIVE conflict with readers' ACCESS SHARE:
+            // lazy blocks' shadow locks must be registered first.
+            switch (mode) {
+                .access_share, .row_share, .row_exclusive => {},
+                else => reader_exclusion.require(),
+            }
             const tx = &self.txs[slot];
             if (self.locks.holdsTableMode(table, slot, mode)) return;
             var waits: L.Set = .{};
@@ -21000,7 +21102,7 @@ pub fn Database(comptime config: Config) type {
         /// keeps its 54000.
         fn sourceRowBatches(self: *Self, source: []const u8, root: u16, snap: Snapshot, skip: []const u16, visitor: anytype) Error!void {
             const work = &self.workspace.query;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const plans = &self.workspace.plans;
             const scan = X.windowCalls(pool, skip);
             const calls = scan.calls;
@@ -21581,7 +21683,7 @@ pub fn Database(comptime config: Config) type {
             const mark = try self.nestedEnter(slot);
             defer self.nestedLeave(slot, mark);
             const text = self.tables[view].query.slice();
-            var parsed = try P.parse(text, &self.workspace.nodes, .standard);
+            var parsed = try P.parse(text, self.workspace.pool(), .standard);
             switch (parsed) {
                 .select, .query => {},
                 else => return error.UnsupportedStatement,
@@ -21590,7 +21692,7 @@ pub fn Database(comptime config: Config) type {
             if (parsed == .select) {
                 const top = parsed.select;
                 parsed = .{ .query = top };
-                self.workspace.nodes.complex = true;
+                self.workspace.pool().complex = true;
             }
             var context = self.bindContext(expanded, .standard, snap);
             context.stored_source_start = text.len;
@@ -21844,7 +21946,7 @@ pub fn Database(comptime config: Config) type {
                 if (done == 0) try self.insertProgress(slot, &ctx, insert, &insert.values, derived, snap, 0);
             } else {
                 self.statementQueries(&queries, source, snap, true, &ctx);
-                const nodes = &self.workspace.nodes.nodes;
+                const nodes = &self.workspace.pool().nodes;
                 var row = insert.rows;
                 while (row != ast.none) : (row = nodes[row].next) {
                     if (position >= done) {
@@ -23225,7 +23327,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn parseCopy(self: *Self, source: []const u8) Error!A.Copy {
-            const parsed = try P.parse(source, &self.workspace.nodes, .standard);
+            const parsed = try P.parse(source, self.workspace.pool(), .standard);
             return switch (parsed) {
                 .copy => |copy| copy,
                 else => error.UnsupportedStatement,
@@ -23262,7 +23364,7 @@ pub fn Database(comptime config: Config) type {
             };
             if (copy.query) |span| {
                 if (copy.force_quote_columns.len != 0) {
-                    const names = self.workspace.nodes.quoteNamesOf(copy.force_quote_columns);
+                    const names = self.workspace.pool().quoteNamesOf(copy.force_quote_columns);
                     info.force_quote = .{ .names = .{ .columns = undefined, .count = names.len } };
                     @memcpy(info.force_quote.names.columns[0..names.len], names);
                 }
@@ -23779,7 +23881,7 @@ pub fn Database(comptime config: Config) type {
 
         fn joinedRows(self: *Self, source: []const u8, root: u16, offsets: *const [config.relations]u16, snap: Snapshot) Error!?Joined {
             if (root == ast.none) return null;
-            const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, &self.workspace.plans, root, snap, &self.session, &self.workspace.query);
+            const list = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, root, snap, &self.session, &self.workspace.query);
             return .{ .list = list, .offsets = offsets };
         }
 
@@ -23815,7 +23917,7 @@ pub fn Database(comptime config: Config) type {
         /// has one. `fresh` starts the query workspace; UPDATE FROM / DELETE
         /// USING and INSERT ... SELECT rows already in it are kept.
         fn statementQueries(self: *Self, queries: *X.StatementQueries, source: []const u8, snap: Snapshot, fresh: bool, ctx: *E.Context) void {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const any = for (pool.nodes[0..pool.len]) |*n| {
                 if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) break true;
             } else false;
@@ -26311,7 +26413,7 @@ pub fn Database(comptime config: Config) type {
                 .exclusive => .exclusive,
                 .access_exclusive => .access_exclusive,
             };
-            var named = self.workspace.nodes.tableRefsOf(lock.tables);
+            var named = self.workspace.pool().tableRefsOf(lock.tables);
             while (named.next()) |item| {
                 const reference = item.ref;
                 const only = item.only;
@@ -26390,9 +26492,9 @@ pub fn Database(comptime config: Config) type {
             const index = self.cursors.free() orelse return error.SessionCapacity;
             const inner_source = source[declare.body..];
             var inner: A.Statement = undefined;
-            try P.parseInto(inner_source, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect }, &inner);
+            try P.parseInto(inner_source, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &inner);
             const locking = switch (inner) {
-                .select, .query => |query| self.workspace.nodes.queries[query].lock.strength != .none,
+                .select, .query => |query| self.workspace.pool().queries[query].lock.strength != .none,
                 else => return error.Syntax,
             };
             // PostgreSQL: FOR UPDATE/SHARE cursors cannot be SCROLL or WITH HOLD.
@@ -26403,7 +26505,7 @@ pub fn Database(comptime config: Config) type {
             // updatable.
             var capture: CursorCapture = .{ .rowids = self.cursors.rowids[self.cursors.used_rows..] };
             const updatable = switch (inner) {
-                .select => |query| locking or self.workspace.nodes.queries[query].order_count == 0,
+                .select => |query| locking or self.workspace.pool().queries[query].order_count == 0,
                 else => false,
             };
             if (updatable) self.cursor_capture = &capture;
@@ -26826,7 +26928,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot) or slot != stream.scan.snapshot.slot or self.txs[slot].epoch != stream.scan.snapshot.epoch) return error.InvalidCursorState;
             const text = self.cursors.value_backing[cursor.value_base + cursor.statement_offset ..][0..cursor.statement_len][stream.query_offset..];
             var inner: A.Statement = undefined;
-            try P.parseInto(text, &self.workspace.nodes, .{ .mode = stream.mode, .dialect = self.dialect }, &inner);
+            try P.parseInto(text, self.workspace.pool(), .{ .mode = stream.mode, .dialect = self.dialect }, &inner);
             const saved_resume = self.result_scan_resume;
             const saved_capture = self.result_scan_capture;
             const saved_maximum = self.result_scan_maximum;
@@ -26892,7 +26994,7 @@ pub fn Database(comptime config: Config) type {
             for (0..prepare.count) |position| params.types[position] = prepare.types[position];
             // Parse analysis now, as PostgreSQL's PREPARE (42P01, 42703 ...).
             var copy: A.Statement = undefined;
-            try P.parseInto(text, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect }, &copy);
+            try P.parseInto(text, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &copy);
             self.active_params = &params;
             defer self.active_params = null;
             // Parse analysis checks no privileges (EXECUTE does).
@@ -26938,7 +27040,7 @@ pub fn Database(comptime config: Config) type {
                 const eval_context = self.evalContext(source);
                 for (0..prepared.count) |position| {
                     var cell = try E.eval(&eval_context, ids[position]);
-                    const ty = self.workspace.nodes.nodes[ids[position]].ty;
+                    const ty = self.workspace.pool().nodes[ids[position]].ty;
                     if (cell != .null_value and ty != params.types[position]) cell = try Io.cast(cell, ty, params.types[position], -1, &self.session);
                     self.param_values[position] = cell;
                 }
@@ -26946,7 +27048,7 @@ pub fn Database(comptime config: Config) type {
             const text = state.preparedSource(prepared);
             // EXECUTE runs per statement: parsed in place (see statementBody).
             var inner: A.Statement = undefined;
-            try P.parseInto(text, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect }, &inner);
+            try P.parseInto(text, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &inner);
             self.active_params = &params;
             self.session.params = @ptrCast(&self.param_values);
             defer {
@@ -27163,12 +27265,12 @@ pub fn Database(comptime config: Config) type {
         }
 
         pub fn routineType(self: *Self, source: []const u8, start: usize) Error!P.TypeAt {
-            return P.parseTypeAt(source, start, &self.workspace.nodes);
+            return P.parseTypeAt(source, start, self.workspace.pool());
         }
 
         /// Syntax of a routine expression (CREATE FUNCTION / DO validation).
         pub fn routineCheck(self: *Self, source: []const u8, start: usize, end: usize) Error!void {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             _ = try P.parseExpressionAt(source, start, end, pool);
@@ -27180,9 +27282,9 @@ pub fn Database(comptime config: Config) type {
         pub fn routineCheckStatement(self: *Self, text: []const u8) Error!void {
             if (R.classify(text) != null) {
                 var routine: R.Statement = undefined;
-                return R.parse(text, &self.workspace.nodes, &routine);
+                return R.parse(text, self.workspace.pool(), &routine);
             }
-            _ = try P.parse(text, &self.workspace.nodes, .standard);
+            _ = try P.parse(text, self.workspace.pool(), .standard);
         }
 
         /// Parses, binds (names read `frame`'s variables) and evaluates an
@@ -27194,7 +27296,7 @@ pub fn Database(comptime config: Config) type {
         /// routineEvaluate that also reports the expression's type (EXECUTE
         /// ... USING, B11 wave 5).
         pub fn routineEvaluateTyped(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const id = try P.parseExpressionAt(source, start, end, pool);
@@ -27251,19 +27353,19 @@ pub fn Database(comptime config: Config) type {
             defer self.routine_snap = saved_snap;
             if (self.routine_volatility == 'v') self.routine_snap = self.routineSnapshot(self.routine_slot, false);
             frame.variables.node_low = low;
-            frame.variables.node_high = self.workspace.nodes.len;
+            frame.variables.node_high = self.workspace.pool().len;
             var context = self.bindContext(source, .standard, self.routine_snap);
             context.plans = null;
             context.variables = &frame.variables;
             const bound = try B.bindRoutineExpression(&context, id, goal);
-            if (ty) |out| out.* = self.workspace.nodes.nodes[bound].ty;
+            if (ty) |out| out.* = self.workspace.pool().nodes[bound].ty;
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();
             // PostgreSQL folds a constant expression while planning it, so
             // its error reports the expression (B11 wave 5); inside a SQL
             // statement (PERFORM) the statement is reported instead.
             const direct = self.context_len != 0 and self.context_items[self.context_len - 1].kind == .plpgsql;
-            const plpgsql = if (direct and self.workspace.nodes.nodes[bound].constant) self.contextBody() else null;
+            const plpgsql = if (direct and self.workspace.pool().nodes[bound].constant) self.contextBody() else null;
             if (plpgsql) |item| try self.routineContextEnter(.{ .kind = .expression, .current = item.current, .source = item.source });
             defer if (plpgsql != null) self.routineContextLeave();
             return E.eval(&ctx, bound) catch |err| {
@@ -27274,7 +27376,7 @@ pub fn Database(comptime config: Config) type {
 
         /// `(left) = (right)` (simple CASE statement arms).
         pub fn routineCompare(self: *Self, frame: *R.Frame, source: []const u8, left: R.Span, right: R.Span) Error!bool {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const a = try P.parseExpressionAt(source, left.start, left.end, pool);
@@ -27628,7 +27730,7 @@ pub fn Database(comptime config: Config) type {
         /// CALL / DO itself counts until a COMMIT / ROLLBACK in it began a
         /// new transaction that has run nothing yet).
         noinline fn routineSetTransaction(self: *Self, slot: u16, text: []const u8) Error!usize {
-            const parsed = try P.parse(text, &self.workspace.nodes, .standard);
+            const parsed = try P.parse(text, self.workspace.pool(), .standard);
             const modes = switch (parsed) {
                 .control => |command| switch (command) {
                     .set_transaction => |modes| modes,
@@ -27738,7 +27840,7 @@ pub fn Database(comptime config: Config) type {
                 try self.routineBody(slot, text, snap, self.routine_result orelse return error.UnsupportedStatement);
                 return 0;
             }
-            var parsed = try P.parse(text, &self.workspace.nodes, .standard);
+            var parsed = try P.parse(text, self.workspace.pool(), .standard);
             // Transaction control inside a routine statement (0A000).
             if (parsed == .control) return error.UnsupportedStatement;
             if (read_only) switch (parsed) {
@@ -27746,7 +27848,7 @@ pub fn Database(comptime config: Config) type {
                 else => return error.UnsupportedStatement,
             };
             frame.variables.node_low = 0;
-            frame.variables.node_high = self.workspace.nodes.len;
+            frame.variables.node_high = self.workspace.pool().len;
             const rows = try self.subStatement(slot, text, &parsed, snap, capture, read_only, staging, portal);
             try self.deferredCheck(slot, start, true, true);
             return rows;
@@ -27794,18 +27896,18 @@ pub fn Database(comptime config: Config) type {
             // simple query (WHERE CURRENT OF needs its rowids), runs on the
             // row-locking select path (B11 wave 6).
             if (parsed.* == .select and !read_only and staging == null) {
-                const query = &self.workspace.nodes.queries[parsed.select];
+                const query = &self.workspace.pool().queries[parsed.select];
                 if (query.lock.strength != .none or (portal != null and query.order_count == 0)) return self.lockingSelect(slot, text, parsed, snap, capture, portal);
             }
             if (parsed.* == .select) {
                 const top = parsed.select;
                 parsed.* = .{ .query = top };
-                self.workspace.nodes.complex = true;
+                self.workspace.pool().complex = true;
             }
             // A non-volatile function neither locks rows nor writes
             // (PostgreSQL: "SELECT FOR UPDATE / INSERT is not allowed in a
             // non-volatile function", 0A000).
-            if (read_only) for (self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |*block| {
+            if (read_only) for (self.workspace.pool().queries[0..self.workspace.pool().query_len]) |*block| {
                 if (block.lock.strength != .none) return error.UnsupportedStatement;
             };
             if (parsed.* != .query) {
@@ -27865,10 +27967,10 @@ pub fn Database(comptime config: Config) type {
                 try self.afterTriggers(slot, self.statement_start, null, snap);
             }
             const work = &self.workspace.query;
-            const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, plans, root, snap, &self.session, work);
+            const list = try X.queryRows(self.tables[0..], source, self.workspace.pool(), plans, root, snap, &self.session, work);
             if (staging) |out| {
                 try self.stageRows(.{ .list = list }, plans.items[root].count, plans.items[root].tys[0..plans.items[root].count], out);
-                stageIdentities(&self.workspace.nodes, &plans.items[root], out);
+                stageIdentities(self.workspace.pool(), &plans.items[root], out);
             }
             if (portal) |out| {
                 const plan = &plans.items[root];
@@ -27934,8 +28036,8 @@ pub fn Database(comptime config: Config) type {
             // parseTopWithOptions does for every other statement: a statement
             // that filled the pool and failed must not leave it full for the
             // next DO, CALL or CREATE FUNCTION (B12 wave 7, LIM-01).
-            self.workspace.nodes.reset();
-            try R.parse(source, &self.workspace.nodes, &statement_value);
+            self.workspace.pool().reset();
+            try R.parse(source, self.workspace.pool(), &statement_value);
             const kind: R.Kind = statement_value;
             if (self.txs[slot].read_only and kind != .call and kind != .do_block) return error.ReadOnlyTransaction;
             const saved_result = self.routine_result;
@@ -28471,7 +28573,7 @@ pub fn Database(comptime config: Config) type {
             for (item.arg_count - item.default_count..item.arg_count) |input| {
                 const text = item.defaultText(input);
                 const column = self.columnOfOid(item.arg_oids[input], item.arg_typmods[input]);
-                const pool = &self.workspace.nodes;
+                const pool = self.workspace.pool();
                 const mark = poolMark(pool);
                 defer poolRestore(pool, mark);
                 const id = try P.parseExpressionAt(text, 0, text.len, pool);
@@ -28719,10 +28821,10 @@ pub fn Database(comptime config: Config) type {
                 final_count = 0;
                 if (R.classify(text) != null) {
                     var routine: R.Statement = undefined;
-                    try R.parse(text, &self.workspace.nodes, &routine);
+                    try R.parse(text, self.workspace.pool(), &routine);
                     continue;
                 }
-                var parsed = try P.parse(text, &self.workspace.nodes, .standard);
+                var parsed = try P.parse(text, self.workspace.pool(), .standard);
                 switch (parsed) {
                     .control, .copy => return error.UnsupportedStatement,
                     .select, .query, .insert, .update, .delete, .merge => {},
@@ -28732,10 +28834,10 @@ pub fn Database(comptime config: Config) type {
                 if (parsed == .select) {
                     const top = parsed.select;
                     parsed = .{ .query = top };
-                    self.workspace.nodes.complex = true;
+                    self.workspace.pool().complex = true;
                 }
                 frame.variables.node_low = 0;
-                frame.variables.node_high = self.workspace.nodes.len;
+                frame.variables.node_high = self.workspace.pool().len;
                 self.routine_frame = frame;
                 // Body analysis checks no privileges (calls do).
                 const source = try expandRelations(self, &self.workspace, text, snap, &parsed, CO.bootstrap_role, &self.session);
@@ -29257,7 +29359,7 @@ pub fn Database(comptime config: Config) type {
             nominal: u32 = 0 };
 
         noinline fn evaluateArgument(self: *Self, source: []const u8, span: R.Span) Error!Argument {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const id = try P.parseExpressionAt(source, span.start, span.end, pool);
@@ -29609,7 +29711,7 @@ pub fn Database(comptime config: Config) type {
             // inlined run their statements nested (B11 wave 4).
             const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
             var statements: R.Statements = .{ .source = text_body };
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const simple = simple: {
@@ -29715,7 +29817,7 @@ pub fn Database(comptime config: Config) type {
             var statements: R.Statements = .{ .source = text_body };
             const span = (try statements.next()) orelse return null;
             if ((try statements.next()) != null) return null;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const query_index = P.parseQueryAt(text_body, span.start, span.end, pool) catch return null;
@@ -30606,7 +30708,7 @@ pub fn Database(comptime config: Config) type {
         /// statement-level conditions cannot read them, INSERT not OLD and
         /// DELETE not NEW (42P17); subqueries are 0A000.
         fn validateRecordCondition(self: *Self, table_index: usize, text: []const u8, events: u8, row: bool, trigger: bool) Error!void {
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const id = try P.parseExpressionAt(text, 0, text.len, pool);
@@ -30774,8 +30876,8 @@ pub fn Database(comptime config: Config) type {
             var statements: R.Statements = .{ .source = action };
             while (try statements.next()) |span| {
                 const text = action[span.start..span.end];
-                _ = try P.parse(text, &self.workspace.nodes, .standard);
-                const pool = &self.workspace.nodes;
+                _ = try P.parse(text, self.workspace.pool(), .standard);
+                const pool = self.workspace.pool();
                 for (pool.nodes[0..pool.len]) |*n| {
                     if (n.kind != .column or n.qualifier.len == 0) continue;
                     const qualifier = identName(text, n.qualifier);
@@ -30896,7 +30998,7 @@ pub fn Database(comptime config: Config) type {
             var count: RuleCount = .{};
             if (insert.plan != ast.none) {
                 const work = &self.workspace.query;
-                const rows = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, &self.workspace.plans, insert.plan, snap, &self.session, work);
+                const rows = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, insert.plan, snap, &self.session, work);
                 for (0..rows.count) |index| {
                     try self.session.checkpoint();
                     ctx.tuple[1] = X.rowAt(work, rows, index);
@@ -30909,7 +31011,7 @@ pub fn Database(comptime config: Config) type {
                 try D.insertedRowDeferred(&ctx, table, &insert.values, derived, &cells);
                 try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
             } else {
-                const nodes = &self.workspace.nodes.nodes;
+                const nodes = &self.workspace.pool().nodes;
                 var row = insert.rows;
                 while (row != ast.none) : (row = nodes[row].next) {
                     try self.session.checkpoint();
@@ -31080,7 +31182,7 @@ pub fn Database(comptime config: Config) type {
             var rows: X.List = .{ .start = 0, .count = 0 };
             if (event != tg.tg_insert) rows = try self.viewRowList(slot, view, snap);
             // The statement itself binds over the view's columns.
-            const top = try P.parseTopWithOptions(original, &self.workspace.nodes, .{ .mode = mode, .dialect = self.dialect });
+            const top = try P.parseTopWithOptions(original, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect });
             var statement_copy = top.command;
             const source = try expandRelations(self, &self.workspace, original, snap, &statement_copy, self.session.role, &self.session);
             var context = self.bindContext(source, mode, snap);
@@ -31132,12 +31234,12 @@ pub fn Database(comptime config: Config) type {
             try appendText(&text, &used, ".");
             try appendQuoted(&text, &used, table.name.slice());
             const query_text = text[0..used];
-            var parsed = try P.parse(query_text, &self.workspace.nodes, .standard);
+            var parsed = try P.parse(query_text, self.workspace.pool(), .standard);
             const source = try expandRelations(self, &self.workspace, query_text, snap, &parsed, self.session.role, &self.session);
             if (parsed == .select) {
                 const top_query = parsed.select;
                 parsed = .{ .query = top_query };
-                self.workspace.nodes.complex = true;
+                self.workspace.pool().complex = true;
             }
             var context = self.bindContext(source, .standard, snap);
             context.stored_source_start = query_text.len;
@@ -31151,7 +31253,7 @@ pub fn Database(comptime config: Config) type {
             };
             try self.lockSources(slot);
             const work = &self.workspace.query;
-            const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, &self.workspace.plans, root, snap, &self.session, work);
+            const list = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, root, snap, &self.session, work);
             if (self.workspace.plans.items[root].count != table.column_count) return error.UnsupportedStatement;
             work.floor_values = nested_module.valueFloor(work);
             work.floor_cells = work.cell_low;
@@ -31237,7 +31339,7 @@ pub fn Database(comptime config: Config) type {
             var affected: usize = 0;
             if (insert.plan != ast.none) {
                 const work = &self.workspace.query;
-                const rows = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, &self.workspace.plans, insert.plan, snap, &self.session, work);
+                const rows = try X.queryRows(self.tables[0..], source, self.workspace.pool(), &self.workspace.plans, insert.plan, snap, &self.session, work);
                 for (0..rows.count) |index| {
                     try self.session.checkpoint();
                     ctx.tuple[1] = X.rowAt(work, rows, index);
@@ -31255,7 +31357,7 @@ pub fn Database(comptime config: Config) type {
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
             } else {
-                const nodes = &self.workspace.nodes.nodes;
+                const nodes = &self.workspace.pool().nodes;
                 var row = insert.rows;
                 while (row != ast.none) : (row = nodes[row].next) {
                     try self.session.checkpoint();
@@ -31392,7 +31494,7 @@ pub fn Database(comptime config: Config) type {
         /// rows_per_table). docs/SQL_CAPACITY.md lists them.
         fn limitFailure(self: *Self, err: Error, result_rows: usize) void {
             self.messageStorage();
-            describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
+            describeLimit(&self.messages, self.workspace.pool(), &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
         }
 
         /// limitFailure for any statement workspace: `pool` and `work` are
@@ -31468,7 +31570,7 @@ pub fn Database(comptime config: Config) type {
         /// recorded in the statement's node pool.
         fn syntaxFailure(self: *Self, source: []const u8) void {
             self.messageStorage();
-            describeSyntax(&self.messages, &self.workspace.nodes, source);
+            describeSyntax(&self.messages, self.workspace.pool(), source);
         }
 
         /// syntaxFailure for any report with storage (a read context's).
@@ -31497,7 +31599,7 @@ pub fn Database(comptime config: Config) type {
                 if (token.kind == .end) return;
             }
             if (tokens.failure == .none) return;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             pool.syntax_start = tokens.token_start;
             pool.syntax_end = source.len;
             pool.syntax_kind = switch (tokens.failure) {
@@ -31728,7 +31830,7 @@ pub fn Database(comptime config: Config) type {
             const table = &self.tables[view];
             _ = try text.add(" ");
             const start = try text.add(table.query.slice());
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const query = try P.parseQueryAt(text.bytes[0..text.len], start, text.len, pool);
             const q = &pool.queries[query];
             if (q.distinct or q.distinct_on_count != 0) return self.viewError(view_details.distinct);
@@ -31873,7 +31975,7 @@ pub fn Database(comptime config: Config) type {
         /// subqueries) to the base relation's columns or expressions.
         fn substituteView(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, id: u16) Error!void {
             if (id == ast.none) return;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             const n = &pool.nodes[id];
             if (try self.viewColumnOf(text, view, n, names)) |column| {
                 const keep_next = n.next;
@@ -31901,14 +32003,14 @@ pub fn Database(comptime config: Config) type {
             if (list.targets.len == 0) return;
             if (list.output) return error.UnsupportedStatement;
             // The rewritten list, as a new run of the statement's targets.
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             var out: ast.Run = .{};
             const table = &self.tables[view];
             for (0..list.targets.len) |position| {
                 const item_target = pool.returning_targets[list.targets.start + position];
                 if (item_target.star) {
                     if (item_target.expr != ast.none) {
-                        const n = &self.workspace.nodes.nodes[item_target.expr];
+                        const n = &self.workspace.pool().nodes[item_target.expr];
                         if (n.qualifier.len != 0) {
                             var mine = false;
                             for (names) |name| mine = mine or sameIdent(text.bytes[0..text.len], n.qualifier, name);
@@ -31917,8 +32019,8 @@ pub fn Database(comptime config: Config) type {
                     }
                     for (0..shape.count) |column| {
                         if (out.len == config.columns) return error.ColumnCapacity;
-                        const expr = if (shape.plain[column]) try self.workspace.nodes.add(self.workspace.nodes.nodes[shape.columns[column]]) else try copyTree(&self.workspace.nodes, shape.columns[column]);
-                        self.workspace.nodes.nodes[expr].next = ast.none;
+                        const expr = if (shape.plain[column]) try self.workspace.pool().add(self.workspace.pool().nodes[shape.columns[column]]) else try copyTree(self.workspace.pool(), shape.columns[column]);
+                        self.workspace.pool().nodes[expr].next = ast.none;
                         try pool.pushReturning(&out, .{ .expr = expr, .alias = try text.ident(table.columns[column].name.slice()) });
                     }
                     continue;
@@ -31927,7 +32029,7 @@ pub fn Database(comptime config: Config) type {
                 var copy = item_target;
                 // An unaliased column keeps the view column's name.
                 if (copy.alias == null and item_target.expr != ast.none) {
-                    if (try self.viewColumnOf(text.bytes[0..text.len], view, &self.workspace.nodes.nodes[item_target.expr], names)) |column| copy.alias = try text.ident(table.columns[column].name.slice());
+                    if (try self.viewColumnOf(text.bytes[0..text.len], view, &self.workspace.pool().nodes[item_target.expr], names)) |column| copy.alias = try text.ident(table.columns[column].name.slice());
                 }
                 try self.substituteView(text.bytes[0..text.len], view, shape, names, copy.expr);
                 try pool.pushReturning(&out, copy);
@@ -31948,7 +32050,7 @@ pub fn Database(comptime config: Config) type {
             var any = false;
             for (table.columns[0..table.column_count]) |*column| any = any or column.default_kind == .default;
             if (!any or insert.source == .query) return;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             // The view column of each INSERT position.
             var positions: [config.columns]?usize = @splat(null);
             var listed: usize = 0;
@@ -32019,7 +32121,7 @@ pub fn Database(comptime config: Config) type {
         fn defaultNode(self: *Self, text: *RewriteText, expression: []const u8) Error!u16 {
             _ = try text.add(" ");
             const start = try text.add(expression);
-            return P.parseExpressionAt(text.bytes[0..text.len], start, start + expression.len, &self.workspace.nodes);
+            return P.parseExpressionAt(text.bytes[0..text.len], start, start + expression.len, self.workspace.pool());
         }
 
         fn viewTargetColumn(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, ident: ast.Ident) Error!ast.Ident {
@@ -32028,7 +32130,7 @@ pub fn Database(comptime config: Config) type {
             for (table.columns[0..table.column_count], 0..) |*column, index| {
                 if (!types.same(column.name.slice(), wanted.slice())) continue;
                 if (!shape.plain[index]) return self.columnError();
-                return self.workspace.nodes.nodes[shape.columns[index]].name;
+                return self.workspace.pool().nodes[shape.columns[index]].name;
             }
             return error.ColumnNotFound;
         }
@@ -32086,7 +32188,7 @@ pub fn Database(comptime config: Config) type {
                             names[0] = alias;
                         }
                         // The base columns, as a new name list of the statement.
-                        const name_pool = &self.workspace.nodes;
+                        const name_pool = self.workspace.pool();
                         var columns: ast.Run = .{};
                         if (insert.explicit_columns) {
                             for (0..insert.columns.len) |position| {
@@ -32096,7 +32198,7 @@ pub fn Database(comptime config: Config) type {
                         } else {
                             var count: usize = shape.count;
                             if (insert.source == .values and insert.rows != ast.none) {
-                                const first = self.workspace.nodes.nodes[insert.rows].integer;
+                                const first = self.workspace.pool().nodes[insert.rows].integer;
                                 if (first >= 1 and first < @as(i64, @intCast(count))) count = @intCast(first);
                             } else if (insert.source == .default_values) count = 0;
                             for (0..count) |column| {
@@ -32114,7 +32216,7 @@ pub fn Database(comptime config: Config) type {
                     .update => |*update| {
                         names[0] = update.alias orelse update.table;
                         name_count = 1;
-                        for (self.workspace.nodes.assignmentsMut(update.assignments)) |*item| {
+                        for (self.workspace.pool().assignmentsMut(update.assignments)) |*item| {
                             item.column = try self.viewTargetColumn(current, view, &shape, item.column);
                             try self.substituteView(current, view, &shape, names[0..name_count], item.value);
                         }
@@ -32145,7 +32247,7 @@ pub fn Database(comptime config: Config) type {
                     const option = self.tables[view].check_option;
                     if ((option != 0 or cascade) and shape.where != ast.none) {
                         if (self.workspace.view_check_count == config.tables) return error.StackDepthExceeded;
-                        self.workspace.view_checks[self.workspace.view_check_count] = try copyTree(&self.workspace.nodes, shape.where);
+                        self.workspace.view_checks[self.workspace.view_check_count] = try copyTree(self.workspace.pool(), shape.where);
                         self.workspace.view_check_count += 1;
                     }
                     if (option == 2) cascade = true;
@@ -32163,7 +32265,7 @@ pub fn Database(comptime config: Config) type {
         fn andWhere(self: *Self, view_where: u16, where: u16) Error!u16 {
             if (view_where == ast.none) return where;
             if (where == ast.none) return view_where;
-            return self.workspace.nodes.add(.{ .kind = .and_op, .a = view_where, .b = where });
+            return self.workspace.pool().add(.{ .kind = .and_op, .a = view_where, .b = where });
         }
 
         // ---- rows of a routine statement (RETURN QUERY, SQL set bodies) ------
@@ -32638,17 +32740,17 @@ pub fn Database(comptime config: Config) type {
             const snap = self.routine_snap;
             const mark = try self.nestedEnter(slot);
             defer self.nestedLeave(slot, mark);
-            var parsed = try P.parse(text, &self.workspace.nodes, .standard);
+            var parsed = try P.parse(text, self.workspace.pool(), .standard);
             switch (parsed) {
                 .select => {
                     const top = parsed.select;
                     parsed = .{ .query = top };
-                    self.workspace.nodes.complex = true;
+                    self.workspace.pool().complex = true;
                 },
                 .query => {},
                 else => return error.UnsupportedStatement,
             }
-            for (self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |*block| {
+            for (self.workspace.pool().queries[0..self.workspace.pool().query_len]) |*block| {
                 if (block.lock.strength != .none) return error.UnsupportedStatement;
             }
             self.workspace.query.read_stats = .{};
@@ -32674,7 +32776,7 @@ pub fn Database(comptime config: Config) type {
                 self.workspace.query.pinned_refs = 0;
             }
             const work = &self.workspace.query;
-            const list = try X.queryRows(self.tables[0..], source, &self.workspace.nodes, plans, root, snap, &self.session, work);
+            const list = try X.queryRows(self.tables[0..], source, self.workspace.pool(), plans, root, snap, &self.session, work);
             const plan = &plans.items[root];
             const sink = sink_or_null orelse return;
             try sink.columns(sink.context, plan.count, @ptrCast(plan.names.ptr), plan.tys.ptr, plan.typmods.ptr);
@@ -33286,7 +33388,7 @@ pub fn Database(comptime config: Config) type {
             var any = false;
             for (self.objects.routines[0..self.objects.routines_end]) |*routine| any = any or (routine.live and routine.kind == 'f');
             if (!any) return false;
-            const pool = &self.workspace.nodes;
+            const pool = self.workspace.pool();
             for (pool.nodes[0..pool.len]) |*n| {
                 if (n.kind != .function or n.name.span.len == 0 or n.name.span.start + n.name.span.len > source.len) continue;
                 const name = identName(source, n.name);
@@ -33890,7 +33992,7 @@ pub fn Database(comptime config: Config) type {
         pub fn control(self: *Self, source: []const u8) Error!Control {
             if (!controlWord(source)) return .none;
             var parsed: A.Statement = undefined;
-            P.parseInto(source, &self.workspace.nodes, .{ .dialect = self.dialect }, &parsed) catch |err| {
+            P.parseInto(source, self.workspace.pool(), .{ .dialect = self.dialect }, &parsed) catch |err| {
                 if (err == error.Syntax) self.syntaxFailure(source);
                 return err;
             };
@@ -33992,14 +34094,14 @@ pub fn Database(comptime config: Config) type {
             self.session.domains = &self.domain_hook;
             if (R.classify(source)) |kind| {
                 var routine: R.Statement = undefined;
-                self.workspace.nodes.reset();
-                try R.parse(source, &self.workspace.nodes, &routine);
+                self.workspace.pool().reset();
+                try R.parse(source, self.workspace.pool(), &routine);
                 result.clear(0);
                 result.command = R.command(kind);
                 return;
             }
             var top: P.Parsed = undefined;
-            try P.parseTopInto(source, &self.workspace.nodes, .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top);
+            try P.parseTopInto(source, self.workspace.pool(), .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top);
             const parsed = &top.command;
             var snap: Snapshot = .{ .csn = self.csn };
             if (slot) |owner| if (self.active(owner)) {
@@ -34092,12 +34194,12 @@ pub fn Database(comptime config: Config) type {
                 // Domain arrays report their array type (domains lane).
                 for (0..plan.count) |index| {
                     const output = plan.targets[index];
-                    if (output == ast.none or output >= self.workspace.nodes.len or !self.workspace.nodes.nodes[output].nominal_array) continue;
+                    if (output == ast.none or output >= self.workspace.pool().len or !self.workspace.pool().nodes[output].nominal_array) continue;
                     if (!result.has_nominal_types) {
                         @memset(result.nominal_types[0..plan.count], .{});
                         result.has_nominal_types = true;
                     }
-                    result.nominal_types[index] = .{ .oid = self.workspace.nodes.nodes[output].nominal, .len = -1 };
+                    result.nominal_types[index] = .{ .oid = self.workspace.pool().nodes[output].nominal, .len = -1 };
                 }
             }
             // Enum columns report their enum types (domains lane).
@@ -34145,9 +34247,9 @@ pub fn Database(comptime config: Config) type {
         /// not bind here leaves its index unordered by it (no lookup uses
         /// it), never the record unapplied.
         fn replayKeyPrograms(self: *Self, index: usize) void {
-            self.workspace.nodes.reset();
+            self.workspace.pool().reset();
             const changed = self.compileKeyPrograms(index, storage.committed_view, .{ .replay = true }) catch false;
-            self.workspace.nodes.reset();
+            self.workspace.pool().reset();
             if (changed) S.rebuildSecondary(&self.tables[index]);
         }
 
@@ -34181,7 +34283,7 @@ pub fn Database(comptime config: Config) type {
                         }
                         break :expressions;
                     };
-                    _ = S.Keys.compile(&self.workspace.nodes, sources[0..count], roots[0..count], &index.program);
+                    _ = S.Keys.compile(self.workspace.pool(), sources[0..count], roots[0..count], &index.program);
                 }
                 // A unique partial index evaluates its predicate at every
                 // write (B11 wave 7, functions lane).
@@ -34191,7 +34293,7 @@ pub fn Database(comptime config: Config) type {
                         if (!strictness.replay) return err;
                         continue;
                     };
-                    _ = S.Keys.compilePredicate(&self.workspace.nodes, index.predicate.slice(), root, &index.program);
+                    _ = S.Keys.compilePredicate(self.workspace.pool(), index.predicate.slice(), root, &index.program);
                 }
             }
             return changed;

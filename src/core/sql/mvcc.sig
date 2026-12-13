@@ -19,6 +19,7 @@
 //! lock and bumps wake_epoch.
 const types = @import("types.sig");
 const storage = @import("storage.sig");
+const exclusive = @import("exclusive.sig");
 const locks = @import("locks.sig");
 const sequence = @import("sequence.sig");
 const catalog_objects = @import("catalog_objects.sig");
@@ -249,6 +250,7 @@ pub fn Mvcc(comptime config: types.Config) type {
 
         /// Undoes writes[start..] newest first and releases locks[lock_start..].
         pub fn abortSlice(db: anytype, slot: usize, start: usize, lock_start: usize) void {
+            exclusive.require();
             const tx = &db.txs[slot];
             for (&tx.trigger_handled) |*mark| mark.* = @min(mark.*, @as(u32, @intCast(start)));
             var index = tx.write_len;
@@ -385,6 +387,7 @@ pub fn Mvcc(comptime config: types.Config) type {
 
         /// Stamps every write with `csn` (the caller advances db.csn).
         pub fn stamp(db: anytype, slot: usize, csn: u64) void {
+            exclusive.require();
             const tx = &db.txs[slot];
             for (tx.writes[0..tx.write_len]) |entry| {
                 switch (entry.kind) {
@@ -485,6 +488,7 @@ pub fn Mvcc(comptime config: types.Config) type {
         /// horizon's snapshot points falls in a version's lifetime (RB-13).
         /// Large-object pages keep the oldest-snapshot rule.
         pub fn reclaim(db: anytype, slot: usize, horizon: storage.Horizon) void {
+            exclusive.require();
             const tx = &db.txs[slot];
             const oldest = horizon.points[0];
             var budget: usize = S.reclaim_budget;

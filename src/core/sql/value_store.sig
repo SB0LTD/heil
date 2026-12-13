@@ -7,6 +7,7 @@
 //! with fields `value_heap`, `tables` and `value_row`.
 const types = @import("types.sig");
 const storage = @import("storage.sig");
+const exclusive = @import("exclusive.sig");
 const heap_module = @import("value_heap.sig");
 const Error = types.Error;
 
@@ -32,6 +33,7 @@ pub fn Store(comptime config: types.Config) type {
 
         /// Marks every row version's out-of-line values, then sweeps.
         pub fn collect(db: anytype) void {
+            exclusive.require();
             // Dead versions no snapshot sees go first: version reclamation
             // drives value reclamation.
             db.reclaimForValues();
