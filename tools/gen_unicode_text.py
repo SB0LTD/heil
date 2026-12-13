@@ -13,7 +13,12 @@ The output holds, for src/core/unicode/unicode.sig:
 - nfc_quick_check: the ranges whose NFC_Quick_Check is No or Maybe;
 - lower / upper / title: full case mappings (UnicodeData's simple mappings,
   replaced by SpecialCasing's unconditional ones), with their scalars in
-  case_mapping.
+  case_mapping;
+- binary: runs of code points sharing the binary properties in BINARY (a
+  bit each, in that order);
+- numeric / numeric_values: UnicodeData's numeric type (1 decimal, 2
+  digit, 3 numeric) and value. Unihan's numeric values (Han ideographs) are
+  not in UnicodeData and not here.
 
 usage: gen_unicode_text.py <ucd-dir> <output.sig>
 """
@@ -27,6 +32,33 @@ GRAPHEME = ['Other', 'CR', 'LF', 'Control', 'Extend', 'ZWJ', 'Regional_Indicator
             'Prepend', 'SpacingMark', 'L', 'V', 'T', 'LV', 'LVT']
 CONJUNCT = ['None', 'Linker', 'Consonant', 'Extend']
 LIMIT = 0x110000
+# The binary properties, a bit each, and their files.
+BINARY = [
+    ('Alphabetic', 'DerivedCoreProperties.txt'),
+    ('Lowercase', 'DerivedCoreProperties.txt'),
+    ('Uppercase', 'DerivedCoreProperties.txt'),
+    ('Cased', 'DerivedCoreProperties.txt'),
+    ('Case_Ignorable', 'DerivedCoreProperties.txt'),
+    ('Default_Ignorable_Code_Point', 'DerivedCoreProperties.txt'),
+    ('ID_Start', 'DerivedCoreProperties.txt'),
+    ('ID_Continue', 'DerivedCoreProperties.txt'),
+    ('XID_Start', 'DerivedCoreProperties.txt'),
+    ('XID_Continue', 'DerivedCoreProperties.txt'),
+    ('Math', 'DerivedCoreProperties.txt'),
+    ('Bidi_Control', 'PropList.txt'),
+    ('Variation_Selector', 'PropList.txt'),
+    ('ASCII_Hex_Digit', 'PropList.txt'),
+    ('Hex_Digit', 'PropList.txt'),
+    ('Dash', 'PropList.txt'),
+    ('Quotation_Mark', 'PropList.txt'),
+    ('White_Space', 'PropList.txt'),
+    ('Emoji', 'emoji-data.txt'),
+    ('Emoji_Presentation', 'emoji-data.txt'),
+    ('Emoji_Modifier', 'emoji-data.txt'),
+    ('Emoji_Modifier_Base', 'emoji-data.txt'),
+    ('Emoji_Component', 'emoji-data.txt'),
+    ('Extended_Pictographic', 'emoji-data.txt'),
+]
 
 
 def fields(path):
@@ -58,6 +90,7 @@ def main():
 
     general = bytearray([GENERAL.index('Cn')]) * LIMIT
     simple = {'lower': {}, 'upper': {}, 'title': {}}
+    numeric = []
     range_start = None
     for line in (ucd / 'UnicodeData.txt').read_text(encoding='utf8').splitlines():
         f = line.split(';')
@@ -71,6 +104,10 @@ def main():
                 general[c] = category
             continue
         general[code] = category
+        if f[8]:
+            kind = 1 if f[6] else 2 if f[7] else 3
+            num, _, den = f[8].partition('/')
+            numeric.append((code, kind, int(num), int(den or '1')))
         if f[12]:
             simple['upper'][code] = [int(f[12], 16)]
         if f[13]:
@@ -126,6 +163,21 @@ def main():
             runs.append(c << 32 | value)
             previous = value
 
+    binary = [0] * LIMIT
+    names = [n for n, _ in BINARY]
+    for file in sorted({f for _, f in BINARY}):
+        for first, last, parts in fields(ucd / file):
+            if parts[0] in names:
+                bit = 1 << names.index(parts[0])
+                for c in range(first, last + 1):
+                    binary[c] |= bit
+    binary_runs = []
+    previous = None
+    for c in range(LIMIT):
+        if binary[c] != previous:
+            binary_runs.append(c << 32 | binary[c])
+            previous = binary[c]
+
     pool = []
     tables = {}
     longest = 0
@@ -149,7 +201,11 @@ def main():
            '//! properties: first << 32 | incb << 10 | extended_pictographic << 9 |\n',
            '//!   grapheme_break << 5 | general_category, holding until the next entry;\n',
            '//! nfc_quick_check: first << 29 | last << 8 | (1 No, 2 Maybe);\n',
-           '//! lower / upper / title: code << 32 | start << 8 | len (into case_mapping).\n',
+           '//! lower / upper / title: code << 32 | start << 8 | len (into case_mapping);\n',
+           '//! binary: first << 32 | a bit per property (Binary in unicode.sig),\n',
+           '//!   holding until the next entry;\n',
+           '//! numeric: code << 8 | (1 decimal, 2 digit, 3 numeric), its value in\n',
+           '//!   numeric_values.\n',
            'pub const version = "16.0.0";\n\n',
            f'pub const longest_case_mapping = {longest};\n\n',
            'pub const properties = [_]u64{\n']
@@ -163,8 +219,17 @@ def main():
         out += rows(tables[name], 6, 13)
     out.append('};\n\npub const case_mapping = [_]u21{\n')
     out += rows(pool, 8, 5)
+    out.append('};\n\npub const binary = [_]u64{\n')
+    out += rows(binary_runs, 6, 14)
+    out.append('};\n\npub const numeric = [_]u32{\n')
+    out += rows([c << 8 | k for c, k, _, _ in numeric], 8, 7)
+    out.append('};\n\npub const numeric_values = [_]f64{\n')
+    for index in range(0, len(numeric), 6):
+        chunk = numeric[index:index + 6]
+        out.append('    ' + ', '.join(f'{n}.0 / {d}.0' if d != 1 else f'{n}.0' for _, _, n, d in chunk) + ',\n')
     out.append('};\n')
     output.write_text(''.join(out), encoding='utf8', newline='\n')
+    print(f'{len(binary_runs)} binary property runs, {len(numeric)} numeric values')
     print(f'{len(runs)} property runs, {len(quick)} quick-check ranges, '
           f'{sum(len(t) for t in tables.values())} case mappings ({len(pool)} scalars)')
 

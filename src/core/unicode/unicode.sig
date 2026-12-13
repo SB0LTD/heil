@@ -1,7 +1,9 @@
 //! Unicode text algorithms over the Unicode 16.0.0 Character Database, with
 //! no allocation: UTF-8 decoding, character (extended grapheme cluster)
 //! boundaries per UAX #29, NFC and NFD per UAX #15 and canonical comparison,
-//! full case mapping, General_Category and White_Space.
+//! full case mapping, General_Category and White_Space, the binary
+//! properties in `Binary`, and numeric types and values (UnicodeData's:
+//! Han ideographs' Unihan values are not included).
 //!
 //! The tables are generated: normalization_tables.sig by
 //! tools/gen_unicode_normalization.py (shared with sql/functions_unicode.sig)
@@ -132,6 +134,45 @@ pub fn properties(cp: u21) Properties {
 
 pub fn generalCategory(cp: u21) GeneralCategory {
     return properties(cp).general;
+}
+
+/// The binary properties `hasProperty` answers (text_tables.binary's bits,
+/// in tools/gen_unicode_text.py's BINARY order).
+pub const Binary = enum(u5) {
+    alphabetic, lowercase, uppercase, cased, case_ignorable,
+    default_ignorable_code_point, id_start, id_continue, xid_start,
+    xid_continue, math, bidi_control, variation_selector, ascii_hex_digit,
+    hex_digit, dash, quotation_mark, white_space, emoji, emoji_presentation,
+    emoji_modifier, emoji_modifier_base, emoji_component,
+    extended_pictographic,
+};
+
+/// Whether a scalar has binary property `p` (past U+10FFFF: no).
+pub fn hasProperty(cp: u21, p: Binary) bool {
+    if (cp > 0x10FFFF) return false;
+    var low: usize = 0;
+    var high: usize = tt.binary.len;
+    while (high - low > 1) {
+        const middle = low + (high - low) / 2;
+        if (tt.binary[middle] >> 32 <= cp) low = middle else high = middle;
+    }
+    return (tt.binary[low] >> @intFromEnum(p)) & 1 != 0;
+}
+
+pub const NumericType = enum(u2) { decimal = 1, digit = 2, numeric = 3 };
+pub const Numeric = struct { type: NumericType, value: f64 };
+
+/// A scalar's numeric type and value, if it has one.
+pub fn numeric(cp: u21) ?Numeric {
+    var low: usize = 0;
+    var high: usize = tt.numeric.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        const code = tt.numeric[middle] >> 8;
+        if (code == cp) return .{ .type = @enumFromInt(@as(u2, @truncate(tt.numeric[middle]))), .value = tt.numeric_values[middle] };
+        if (code < cp) low = middle + 1 else high = middle;
+    }
+    return null;
 }
 
 pub fn isWhiteSpace(cp: u21) bool {
@@ -581,4 +622,21 @@ test "case" {
     try std.testing.expect(generalCategory(0x4E00) == .Lo);
     try std.testing.expect(generalCategory(0x10FFFF) == .Cn);
     try std.testing.expect(isWhiteSpace(0x3000) and !isWhiteSpace('a'));
+}
+
+test "properties" {
+    try std.testing.expect(hasProperty('a', .alphabetic) and hasProperty('a', .lowercase) and !hasProperty('a', .uppercase));
+    try std.testing.expect(hasProperty(0x1F600, .emoji) and hasProperty(0x1F600, .emoji_presentation));
+    try std.testing.expect(hasProperty('#', .emoji) and !hasProperty('#', .emoji_presentation));
+    try std.testing.expect(hasProperty(0x1F3FD, .emoji_modifier) and hasProperty(0xFE0F, .variation_selector));
+    try std.testing.expect(hasProperty(0x200E, .bidi_control) and hasProperty(0x00AD, .default_ignorable_code_point));
+    try std.testing.expect(hasProperty('F', .ascii_hex_digit) and !hasProperty('G', .ascii_hex_digit));
+    try std.testing.expect(hasProperty('_', .xid_continue) and !hasProperty('_', .xid_start));
+    try std.testing.expect(hasProperty(0x3000, .white_space) and !hasProperty(0x110000, .alphabetic));
+    try std.testing.expectEqual(NumericType.decimal, numeric('7').?.type);
+    try std.testing.expectEqual(@as(f64, 7), numeric('7').?.value);
+    try std.testing.expectEqual(NumericType.digit, numeric(0x00B2).?.type);
+    try std.testing.expectEqual(@as(f64, 0.5), numeric(0x00BD).?.value);
+    try std.testing.expectEqual(@as(f64, 1e12), numeric(0x16B61).?.value);
+    try std.testing.expect(numeric('x') == null);
 }
