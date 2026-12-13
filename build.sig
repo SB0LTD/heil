@@ -1294,6 +1294,12 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         },
     });
 
+    // ── Unicode text (UAX #29 characters, UAX #15 NFC/NFD, case mapping) ──
+    _ = try ctx.addModule("unicode", "src/core/unicode/unicode.sig");
+    const test_unicode = try ctx.addStep("test-unicode", "Execute Unicode character, normalization and case contracts", &noopStep);
+    try ctx.addDependency(test_all, test_unicode);
+    _ = try addTest(ctx, test_unicode, "test-unicode-text", "src/core/unicode/unicode.sig", &.{});
+
     // ── LFM3 (LFM3-Audio-2B text backbone): short-conv + GQA hybrid on CPU ──
     _ = try ctx.addModule("unicode_class", "src/core/unicode_class.sig");
     const lfm3_plan = try ctx.addModule("lfm3_plan", "src/core/lfm3_plan.sig");
@@ -1906,6 +1912,24 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("gpu", "src/gpu/gpu.sig"),
             importEntry("dxg", "src/dxg/dxg.sig"),
             importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        },
+    });
+    // mrtfault: a G-buffer pass's draw (five targets, one of floats, a
+    // float depth image, many triangles) through gfxapi's engine on the
+    // real GPU behind /dev/dxg (WSL), the emulated RTX or the CPU: a fault
+    // the emulator does not show, found and named.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/mrtfault.sig",
+        .output_name = "mrtfault",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gpu", "src/gpu/gpu.sig"),
+            importEntry("dxg", "src/dxg/dxg.sig"),
+            importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+            importEntry("nvidia", "src/nvidia/nvidia.sig"),
         },
     });
     // voicebench: LFM3-Audio's depthformer on the real GPU behind /dev/dxg
