@@ -3639,6 +3639,66 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         /// Bind: the statement with its values rendered as SQL literals
         /// becomes the portal's text in the heap.
+        /// The statement text each Bind among the buffered frames will
+        /// render (its prepared statement with the values as literals), in
+        /// `scratch`, without consuming the frames or changing the session:
+        /// the caller can parse it before taking the writer lock. A Bind
+        /// that does not decode, or names no prepared statement yet, is
+        /// skipped. The text is a guess the engine checks byte for byte
+        /// (a Parse earlier in the batch may redefine the statement).
+        pub fn renderBinds(self: *Self, input: []const u8, scratch: []align(4) u8, out: [][]const u8) usize {
+            const saved = self.bad_parameter;
+            defer self.bad_parameter = saved;
+            var count: usize = 0;
+            var at: usize = 0;
+            var used: usize = 0;
+            while (count < out.len and input.len >= at + 5) {
+                const size = read32(input[at + 1 ..][0..4]);
+                if (size < 4 or size > self.max_message or @as(usize, size) + 1 > input.len - at) break;
+                const end = at + 1 + @as(usize, size);
+                defer at = end;
+                if (input[at] != 'B') continue;
+                var r: Reader = .{ .bytes = input[at + 5 .. end] };
+                _ = r.string() catch continue;
+                const statement_name = r.string() catch continue;
+                const prepared = self.findStatement(statement_name) orelse continue;
+                const nf = r.u16be() catch continue;
+                const parameter_formats = r.take(@as(usize, nf) * 2) catch continue;
+                const parameters = r.u16be() catch continue;
+                if (parameters != prepared.count or (nf > 1 and nf != parameters)) continue;
+                const values_start = r.at;
+                var valid = true;
+                for (0..parameters) |_| {
+                    const value_size = r.u32be() catch {
+                        valid = false;
+                        break;
+                    };
+                    if (value_size == 0xffffffff) continue;
+                    _ = r.take(value_size) catch {
+                        valid = false;
+                        break;
+                    };
+                }
+                if (!valid) continue;
+                const values = r.bytes[values_start..r.at];
+                const free = scratch[used..];
+                if (@as(usize, parameters) * 4 > free.len) break;
+                const offsets = oidView(free[0 .. @as(usize, parameters) * 4]);
+                var value_at: usize = 0;
+                for (offsets) |*offset| {
+                    offset.* = @intCast(value_at);
+                    const value_size = read32(values[value_at..][0..4]);
+                    value_at += 4 + (if (value_size == 0xffffffff) 0 else value_size);
+                }
+                var text: Writer = .{ .bytes = free[@as(usize, parameters) * 4 ..] };
+                self.renderInto(prepared, values, offsets, .{ .bytes = parameter_formats, .count = nf }, &text) catch continue;
+                out[count] = free[@as(usize, parameters) * 4 ..][0..text.at];
+                count += 1;
+                used += std.mem.alignForward(usize, @as(usize, parameters) * 4 + text.at, 4);
+            }
+            return count;
+        }
+
         fn bind(self: *Self, db: *DB, r: *Reader, w: *Writer) !void {
             const name = try r.string();
             const statement_name = try r.string();
