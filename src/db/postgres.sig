@@ -1056,11 +1056,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             consumed: usize,
             /// The statement text (for pg_stat_activity), in the input.
             source: []const u8 = &.{},
+            /// Extended protocol: Bind of a prepared BEGIN into the unnamed
+            /// portal plus its Execute (as pgjdbc starts a transaction),
+            /// answered with BindComplete and CommandComplete; `sync` when a
+            /// Sync followed and was consumed too (then ReadyForQuery).
+            extended: bool = false,
+            sync: bool = false,
         };
         const ControlModes = if (@hasDecl(DB, "LazyBeginModes")) DB.LazyBeginModes else void;
 
         pub fn detachedControl(self: *Self, input: []const u8) ?DetachedControl {
             if (comptime ControlModes == void) return null;
+            if (input.len != 0 and input[0] == 'B') return self.extendedBegin(input);
             if (!self.waiting_for_command or !self.detachedReady() or input.len < 6 or input[0] != 'Q') return null;
             if (comptime has_admission) if (self.admission.rejected) return null;
             const size = read32(input[1..5]);
@@ -1073,6 +1080,48 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return control;
         }
 
+        /// Bind (unnamed portal, no parameters) of a prepared statement that
+        /// is a plain BEGIN, then Execute of that portal, then either a Bind
+        /// into the unnamed portal (which replaces the BEGIN portal unseen)
+        /// or a Sync. Anything else stays on the serialized path.
+        fn extendedBegin(self: *Self, input: []const u8) ?DetachedControl {
+            if (!self.waiting_for_command or !self.detachedReady()) return null;
+            if (comptime has_admission) if (self.admission.rejected) return null;
+            if (self.active_portal) |active| if (active == 0) return null;
+            if (input.len < 5) return null;
+            const bind_size = read32(input[1..5]);
+            if (bind_size < 4 or bind_size > self.max_message or @as(usize, bind_size) + 1 > input.len) return null;
+            var r: Reader = .{ .bytes = input[5 .. @as(usize, bind_size) + 1] };
+            const portal_name = r.string() catch return null;
+            if (portal_name.len != 0) return null;
+            const statement_name = r.string() catch return null;
+            const formats = r.u16be() catch return null;
+            const parameters = r.u16be() catch return null;
+            if (formats != 0 or parameters != 0) return null;
+            const result_formats = r.u16be() catch return null;
+            _ = r.take(@as(usize, result_formats) * 2) catch return null;
+            r.done() catch return null;
+            const prepared = self.findStatement(statement_name) orelse return null;
+            if (prepared.count != 0) return null;
+            var at: usize = @as(usize, bind_size) + 1;
+            // Execute ('E', length 9): the unnamed portal, any row limit.
+            if (input.len < at + 10 or input[at] != 'E' or read32(input[at + 1 ..][0..4]) != 9 or input[at + 5] != 0) return null;
+            at += 10;
+            if (input.len < at + 5) return null;
+            const sync = input[at] == 'S' and read32(input[at + 1 ..][0..4]) == 4;
+            if (sync) {
+                at += 5;
+            } else if (!(input[at] == 'B' and input.len > at + 5 and input[at + 5] == 0)) return null;
+            const source = self.statementSource(prepared);
+            var control = parseControl(source) orelse return null;
+            if (control.kind != .begin) return null;
+            control.consumed = at;
+            control.source = source;
+            control.extended = true;
+            control.sync = sync;
+            return control;
+        }
+
         /// Answer a recognized control statement under the caller's shared
         /// gate. Null: the connection cannot take it lazily (the caller
         /// hands the frame to the serialized path, nothing was consumed).
@@ -1082,6 +1131,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             // As every simple Query (exec_simple_query): the unnamed statement
             // and portal go first. Null leaves the frame to the serialized
             // path, which drops them the same way.
+            if (control.extended) {
+                if (!db.lazyBegin(control.modes, control.source)) return null;
+                // As Bind into the unnamed portal: it replaces the old one.
+                const portals = self.portalSlots();
+                if (portals.len != 0 and portals[0].live) self.dropPortal(&portals[0]);
+                self.deferred_portal_len = 0;
+                var w: Writer = .{ .bytes = output };
+                const bound = try w.begin('2');
+                w.end(bound);
+                const frame = try w.begin('C');
+                try w.string("BEGIN");
+                w.end(frame);
+                if (control.sync) try self.readyAfterDetachedRead(db, &w);
+                return .{ .consumed = control.consumed, .written = w.at };
+            }
             self.beginSimpleFrame(db, control.source) catch return null;
             const tag: []const u8 = switch (control.kind) {
                 .begin => if (db.lazyBegin(control.modes, control.source)) "BEGIN" else return null,
