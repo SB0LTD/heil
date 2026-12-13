@@ -29,6 +29,7 @@ const value_heap = @import("value_heap.sig");
 const character = @import("character.sig");
 const index_key = @import("index_key.sig");
 const scan_zones = @import("scan_zones.sig");
+const exclusive = @import("exclusive.sig");
 const schema_arena = @import("schema_arena.sig");
 const mem = @import("std").mem;
 const math = @import("std").math;
@@ -1225,7 +1226,11 @@ pub fn Storage(comptime config: types.Config) type {
                 else => return,
             };
             if (!bounds.known) {
-                bounds.* = .{ .known = true, .low = value, .high = value };
+                // Readers copy the bounds: the range is in place before
+                // they can see it marked known.
+                bounds.low = value;
+                bounds.high = value;
+                exclusive.publishWord(bool, &bounds.known, true);
             } else {
                 bounds.low = @min(bounds.low, value);
                 bounds.high = @max(bounds.high, value);
@@ -1235,6 +1240,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Conservative hints recomputed from every allocated version after
         /// a relayout: value bounds, no order proof, no dense key directory.
         pub fn rebuildHints(table: *Table) void {
+            exclusive.require();
             var row_scratch: VersionRowScratch = undefined;
             @memset(table.integer_bounds[0..], .{});
             for (table.versions[0..table.version_high], 0..) |*version, index| {
@@ -1249,6 +1255,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Rebuilds the row and key indexes from the directory and arena.
         fn rebuildIndexes(table: *Table) void {
+            exclusive.require();
             @memset(table.row_index[0..], 0);
             for (0..table.row_high) |slot| if (table.rows[slot].newest != 0) indexRow(table, @intCast(slot));
             if (table.primary_column != null) {
@@ -1298,6 +1305,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Installs the extras after reset(); index entries are rebuilt by
         /// the caller (copyRelayout, redefine or rebuildSecondary).
         pub fn setExtras(table: *Table, extras: *const Extras) void {
+            exclusive.require();
             table.relkind = extras.relkind;
             table.index_count = extras.index_count;
             if (comptime dynamic_schema) {
@@ -1469,6 +1477,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn clearIndex(table: *Table, which: usize) void {
+            exclusive.require();
             if (table.indexes[which].hash) @memset(slotsOf(table, which), 0) else @memset(runOf(table, which)[0..node_words], 0);
         }
 
@@ -1485,12 +1494,13 @@ pub fn Storage(comptime config: types.Config) type {
                 const mask = slots.len - 1;
                 var position = secondaryHash(&table.indexes[which], borrowVersionRow(table, version, &row_scratch), mask);
                 while (slots[position] != 0) position = (position + 1) & mask;
-                slots[position] = version + 1;
+                exclusive.publishWord(u32, &slots[position], version + 1);
             }
         }
 
         /// Backward-shift deletion of slot `start` of secondary index `which`.
         fn removeSecondaryAt(table: *Table, which: usize, start: usize) void {
+            exclusive.require();
             var row_scratch: VersionRowScratch = undefined;
             const slots = slotsOf(table, which);
             const mask = slots.len - 1;
@@ -1510,6 +1520,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn unindexSecondary(table: *Table, version: u32) void {
+            exclusive.require();
             var row_scratch: VersionRowScratch = undefined;
             if (comptime !index_storage) return;
             for (0..activeHashCount(table)) |which| {
@@ -1531,6 +1542,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Rebuilds the backed secondary hashes and trees from the version arena.
         pub fn rebuildSecondary(table: *Table) void {
+            exclusive.require();
             if (comptime !index_storage) return;
             const hashes = activeHashCount(table);
             if (hashes == 0) return;
@@ -2410,6 +2422,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn treeInsert(table: *Table, which: usize, version: u32) void {
+            exclusive.require();
             const index = &table.indexes[which];
             const run = runOf(table, which);
             var scratch: VersionRowScratch = undefined;
@@ -2500,6 +2513,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn treeDelete(table: *Table, which: usize, version: u32) void {
+            exclusive.require();
             const index = &table.indexes[which];
             const run = runOf(table, which);
             const meta = nodeAt(run, 0);
@@ -2728,6 +2742,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn relayoutVersion(destination: *Table, source: *const Table, version: usize, sources: []const ColumnNumber, fills: []const V.Cell) void {
+            exclusive.require();
             var old: [config.columns]V.Cell = undefined;
             copyVersionRow(source, version, &old);
             if (comptime integral_enabled) if (integralBank(destination)) {
@@ -2748,6 +2763,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// sources[i], or fills[i] when sources[i] is added_column. The caller checked
         /// capacity. Committed summaries are rebuilt at publication.
         pub fn copyRelayout(destination: *Table, source: *const Table, sources: []const ColumnNumber, fills: []const V.Cell) void {
+            exclusive.require();
             destination.truncate_csn = source.truncate_csn;
             destination.pending_truncate = source.pending_truncate;
             destination.seqscan_hint.slot = 0;
@@ -2773,6 +2789,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// row's kept version (setVersionCell), drops every other version
         /// (pruneRow) and then calls finishRelayout.
         pub fn copyRelayoutPending(destination: *Table, source: *const Table, sources: []const ColumnNumber, fills: []const V.Cell) void {
+            exclusive.require();
             destination.truncate_csn = source.truncate_csn;
             destination.pending_truncate = source.pending_truncate;
             destination.seqscan_hint.slot = 0;
@@ -2794,6 +2811,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Overwrites one cell of a version in place (a table rewrite or
         /// its replay; never a version another snapshot reads).
         pub fn setVersionCell(table: *Table, version: usize, column: usize, cell: V.Cell) void {
+            exclusive.require();
             if (comptime integral_enabled) if (integralBank(table)) {
                 writeIntegralCell(table, mutableIntegralBytes(table, version), column, &cell);
                 return;
@@ -2804,6 +2822,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Keeps only version `keep` of row `slot` (null: the row goes).
         /// The indexes are rebuilt afterwards (finishRelayout).
         pub fn pruneRow(table: *Table, slot: u32, keep: ?u32) void {
+            exclusive.require();
             const row = &table.rows[slot];
             var ref = row.newest;
             while (ref != 0) {
@@ -2840,6 +2859,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Index and hint rebuild after copyRelayoutPending or redefinePending.
         pub fn finishRelayout(table: *Table) void {
+            exclusive.require();
             rebuildIndexes(table);
             rebuildHints(table);
         }
@@ -2847,6 +2867,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Replay of ALTER COLUMN TYPE (op 105): redefine without the index
         /// rebuild; the rewritten rows are set next, then finishRelayout.
         pub fn redefinePending(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
+            exclusive.require();
             // A banked slot takes runs for indexes the definition adds.
             try ensureRuns(table, extras.index_count);
             const block = try takeRedefinition(table, columns.len, extras.query.len);
@@ -2874,6 +2895,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Replay of ALTER TABLE in place (replay keeps no old snapshots):
         /// relayout every version, install the definition, rebuild indexes.
         pub fn redefine(table: *Table, name: V.Name, columns: []const V.Column, constraints: []const Constraint, extras: *const Extras, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
+            exclusive.require();
             // A banked slot takes runs for indexes the definition adds.
             try ensureRuns(table, extras.index_count);
             const block = try takeRedefinition(table, columns.len, extras.query.len);
@@ -2903,6 +2925,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Recomputes the committed summary, rollups and scan projection
         /// from the committed view (publication or replay of a relayout).
         pub fn rebuildCommitted(table: *Table, csn: u64) void {
+            exclusive.require();
             initSummary(table, csn);
             table.scan_high = 0;
             resetCodecs(table);
@@ -2918,6 +2941,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Installs constraints after reset(); the caller checked capacity.
         pub fn setConstraints(table: *Table, constraints: []const Constraint) void {
+            exclusive.require();
             table.constraint_count = constraints.len;
             @memcpy(table.constraints[0..constraints.len], constraints);
         }
@@ -2991,6 +3015,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Prepare a free table slot for a new definition. Unused capacity is
         /// neither cleared nor read; only both indices are reset.
         pub fn reset(table: *Table, oid: u32, name: V.Name, columns: []const V.Column) void {
+            exclusive.require();
             table.oid = oid;
             table.name = name;
             if (comptime integral_enabled) if (integralBank(table)) {
@@ -3014,6 +3039,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.dead_csn = 0;
             table.pending_drop = false;
             table.row_high = 0;
+            clearSlotsAbove(table);
             table.seqscan_hint.slot = 0;
             table.row_used = 0;
             table.row_free = 0;
@@ -3033,6 +3059,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Copy a live table's observable state into distinct storage.
         pub fn copyTable(destination: *Table, source: *const Table) void {
+            exclusive.require();
             destination.oid = source.oid;
             destination.name = source.name;
             destination.column_count = source.column_count;
@@ -3133,6 +3160,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// The copy has no active writers. Build the optional projection from
         /// committed versions, initializing holes and trailing deleted slots.
         fn rebuildScanFromVersions(table: *Table) void {
+            exclusive.require();
             resetCodecs(table);
             scanEnsure(table, table.row_high);
             for (0..table.row_high) |slot| {
@@ -3264,6 +3292,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Publication of a text value into a dictionary column.
         fn scanStoreText(table: *Table, column: usize, slot: usize, value: *const V.Text) void {
+            exclusive.require();
             const codec = &table.scan_codec[column];
             const layout = DictLayout.of(table.rows.len) orelse {
                 codec.dict = .failed;
@@ -3311,6 +3340,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Publication of a NULL or unprojected cell.
         fn scanStoreNull(table: *Table, column: usize, slot: usize) void {
+            exclusive.require();
             if (table.scan_codec[column].dict == .active) {
                 @as([*]u16, @ptrCast(@alignCast(columnBytes(table, column))))[slot] = 0;
             } else storeOffset(columnBytes(table, column), table.scan_codec[column].width, slot, 0);
@@ -3439,11 +3469,13 @@ pub fn Storage(comptime config: types.Config) type {
         /// The projection is rebuilt from nothing: every column restarts at
         /// one byte with an empty hull.
         fn resetCodecs(table: *Table) void {
+            exclusive.require();
             @memset(table.scan_codec[0..], .{});
         }
 
         /// Copy one slot's encoded value to another slot of the same column.
         fn moveScanSlot(table: *Table, from: usize, to: usize) void {
+            exclusive.require();
             for (0..scanLanes(table)) |column| {
                 if (table.scan_codec[column].dict == .active) {
                     const codes: [*]u16 = @ptrCast(@alignCast(columnBytes(table, column)));
@@ -3456,12 +3488,14 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn clearScanSlot(table: *Table, slot: usize) void {
+            exclusive.require();
             for (0..scanLanes(table)) |column| scanStoreNull(table, column, slot);
         }
 
         /// Publication: record `value` for `slot` of `column`, re-encoding the
         /// column first when the value is outside its current range.
         fn scanStore(table: *Table, column: usize, slot: usize, value: i64) void {
+            exclusive.require();
             const codec = &table.scan_codec[column];
             if (!codec.known) {
                 codec.* = .{ .width = codec.width, .base = codec.base, .known = true, .low = value, .high = value, .reencodes = codec.reencodes };
@@ -3481,6 +3515,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// old one (room' = (cap - span') / 2 with span' >= span + room), so
         /// a column is rewritten at most 3 + 8 + 16 + 32 times per rebuild.
         fn reencode(table: *Table, column: usize) void {
+            exclusive.require();
             const codec = &table.scan_codec[column];
             const old = codec.*;
             const span: u64 = @intCast(@as(i128, old.high) - old.low);
@@ -3575,6 +3610,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Publication/replay only, after durable success. Private versions and
         /// aborts never alter this projection. No allocation or fallible work.
         pub fn scanPublish(table: *Table, version: u32, live: bool) void {
+            exclusive.require();
             var row_scratch: VersionRowScratch = undefined;
             if (comptime compact_enabled) {
                 if (!hasCompactScan(table)) return;
@@ -3613,6 +3649,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         pub fn publishTruncate(table: *Table, csn: u64) void {
+            exclusive.require();
             table.truncate_csn = csn;
             table.pending_truncate = .{};
             table.seqscan_hint.slot = 0;
@@ -3860,6 +3897,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Points a schema-sized slot at the parts of its memory block.
         fn carveTyped(table: *Table, memory: []u64, layout: TypedLayout, columns: usize) void {
+            exclusive.require();
             table.integral_rows = memory[0..layout.rows];
             table.scan_columns = columns;
             // The rollups end the block; resetRollups carves them.
@@ -3942,6 +3980,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Points a table's columns and per-column state at `block`,
         /// `count` entries each, all set to their empty values.
         fn carveDefinition(table: *Table, block: []u64, count: usize, text: usize) void {
+            exclusive.require();
             var bytes: []u8 = mem.sliceAsBytes(block);
             table.columns = takeAligned(V.Column, &bytes, count);
             table.column_order = takeAligned(OrderProof, &bytes, count);
@@ -3985,6 +4024,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// (dynamic_schema), returning the block it held. Out of schema
         /// memory: CatalogCapacity (53200) and the slot keeps its block.
         pub fn prepareDefinition(table: *Table, count: usize, text: usize) Error!void {
+            exclusive.require();
             if (comptime !dynamic_schema) return;
             const block = try acquireDefinition(table, count, text);
             releaseDefinition(table);
@@ -3994,6 +4034,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Returns a slot's definition block to the schema arena; the slot
         /// then holds no columns (dynamic_schema).
         pub fn releaseDefinition(table: *Table) void {
+            exclusive.require();
             if (comptime !dynamic_schema) return;
             if (table.schema_block.len != 0) if (table.schema_arena) |arena| arena.release(table.schema_block);
             table.schema_block = &.{};
@@ -4056,6 +4097,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn installRedefinition(table: *Table, block: DefinitionBlock, count: usize, text: usize) void {
+            exclusive.require();
             if (comptime !dynamic_schema) return;
             releaseDefinition(table);
             carveDefinition(table, block, count, text);
@@ -4066,6 +4108,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// the slot is returned first. Other slots are unchanged.
         /// `text`: bytes of the view text setExtras installs next.
         pub fn prepareTypedRows(table: *Table, columns: []const V.Column, text: usize) Error!void {
+            exclusive.require();
             if (comptime dynamic_schema) try prepareDefinition(table, columns.len, text);
             errdefer if (comptime dynamic_schema) releaseDefinition(table);
             if (comptime dynamic_banks) try prepareBank(table);
@@ -4093,12 +4136,14 @@ pub fn Storage(comptime config: types.Config) type {
         /// Returns a schema-sized slot's memory once its table is gone
         /// (reclaimed, dropped on replay, or an aborted CREATE/ALTER copy).
         pub fn releaseTypedRows(table: *Table) void {
+            exclusive.require();
             releaseTypedBlock(table);
             if (comptime dynamic_banks) releaseBank(table);
             if (comptime dynamic_schema) releaseDefinition(table);
         }
 
         fn releaseTypedBlock(table: *Table) void {
+            exclusive.require();
             if (comptime !integral_enabled) return;
             if (!table.typed_rows or table.integral_row_words == 0) return;
             if (table.row_arenas) |arenas| arenas.release(arenas.context, typedBlock(table));
@@ -4117,6 +4162,7 @@ pub fn Storage(comptime config: types.Config) type {
             // and slot scans stop at the high-water marks).
             table.version_high = 0;
             table.row_high = 0;
+            clearSlotsAbove(table);
         }
 
         // ---- table banks (Config.external_banks) ----------------------------
@@ -4288,6 +4334,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Attaches a slot to its database's bank pool with no storage; the
         /// slot kind follows the policy.
         pub fn bindBankPool(table: *Table, pool: *BankPool) void {
+            exclusive.require();
             if (comptime !dynamic_banks) @compileError("bindBankPool requires external_banks");
             table.bank_pool = pool;
             table.bank_plan = .{};
@@ -4304,6 +4351,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Sizes the storage the slot's next prepareBank takes.
         pub fn planBank(table: *Table, plan: BankPlan) void {
+            exclusive.require();
             if (comptime dynamic_banks) table.bank_plan = plan;
         }
 
@@ -4311,6 +4359,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// one row slot for relations that hold no rows (views, partitioned
         /// tables); a size planned earlier (restore) stays.
         pub fn planCreate(table: *Table, extras: *const Extras) void {
+            exclusive.require();
             if (comptime !dynamic_banks) return;
             table.bank_plan.runs = extras.index_count;
             if (table.bank_plan.rows == 0 and (extras.relkind == 'v' or extras.relkind == 'p')) {
@@ -4321,6 +4370,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// The storage a slot keeps empty without a table.
         fn clearBank(table: *Table) void {
+            exclusive.require();
             if (comptime !dynamic_banks) return;
             releaseRollups(table);
             table.rows = &.{};
@@ -4350,6 +4400,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Points a slot at the parts of its bank block.
         fn installBank(table: *Table, block: []u64, counts: *const BankCounts) void {
+            exclusive.require();
             var bytes: []u8 = mem.sliceAsBytes(block);
             table.rows = takeAligned(RowSlot, &bytes, counts.rows);
             table.versions = takeAligned(Version, &bytes, counts.versions);
@@ -4375,6 +4426,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn installRuns(table: *Table, block: []u64, counts: *const BankCounts, runs: usize) void {
+            exclusive.require();
             const stride = indexRunWords(counts.key_index, counts.versions) catch 0;
             var bytes: []u8 = mem.sliceAsBytes(block);
             table.index_slots = if (block.len == 0) &.{} else takeAligned(u32, &bytes, runs * stride);
@@ -4387,6 +4439,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// policy), returning any it held. Out of bank memory:
         /// VersionCapacity (53200) and the slot holds none.
         pub fn prepareBank(table: *Table) Error!void {
+            exclusive.require();
             if (comptime !dynamic_banks) return;
             const plan = table.bank_plan;
             table.bank_plan = .{};
@@ -4405,12 +4458,14 @@ pub fn Storage(comptime config: types.Config) type {
             table.row_high = 0;
             table.version_high = 0;
             table.scan_high = 0;
+            clearSlotsAbove(table);
         }
 
         /// Returns a slot's bank and index runs to its pool (the slot then
         /// holds no storage). Its typed block, if any, goes first
         /// (releaseTypedRows).
         pub fn releaseBank(table: *Table) void {
+            exclusive.require();
             if (comptime !dynamic_banks) return;
             if (table.bank_pool) |pool| {
                 pool.arena.release(table.bank_block);
@@ -4430,6 +4485,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// changes in place (replay): the runs move to a larger block. The
         /// caller rebuilds the indexes.
         pub fn ensureRuns(table: *Table, count: usize) Error!void {
+            exclusive.require();
             if (comptime !dynamic_banks) return;
             if (count <= hashCapacity(table) or table.bank_block.len == 0) return;
             if (count > bound_indexes) return error.IndexCapacity;
@@ -4500,6 +4556,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Out of memory: VersionCapacity (53200); past max_rows:
         /// RowCapacity (54000). Either leaves the table unchanged.
         pub fn growBank(table: *Table, rows: usize, versions: usize, deferred: bool) Error!void {
+            exclusive.require();
             if (comptime !dynamic_banks) return error.VersionCapacity;
             const pool = table.bank_pool orelse return error.VersionCapacity;
             if (table.bank_block.len == 0) return error.VersionCapacity;
@@ -4536,6 +4593,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Copies a table into its grown blocks and lets the old ones go.
         fn moveBank(table: *Table, pool: *BankPool, growth: *const Growth, deferred: bool) void {
+            exclusive.require();
             const old_rows = table.rows;
             const old_versions = table.versions;
             const old_version_rows = if (comptime split_versions) table.version_rows else {};
@@ -4570,6 +4628,7 @@ pub fn Storage(comptime config: types.Config) type {
             };
             const versions = table.version_high;
             @memcpy(table.rows[0..table.row_high], old_rows[0..table.row_high]);
+            clearSlotsAbove(table);
             @memcpy(table.versions[0..versions], old_versions[0..versions]);
             if (comptime split_versions) if (table.version_rows.len != 0) @memcpy(table.version_rows[0..versions], old_version_rows[0..versions]);
             if (comptime integral_enabled) if (table.integral_row_words != 0) {
@@ -4612,6 +4671,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Rollups whose memory moved: the same words at a new place, so
         /// each slice into them moves by the same distance.
         fn moveRollups(table: *Table, old: []const u64) void {
+            exclusive.require();
             // Banked rollups keep their own block (lazy_rollups).
             if (comptime config.summary_groups == 0 or lazy_rollups) return;
             if (old.len == 0 or table.rollup_words.len != old.len) {
@@ -4642,6 +4702,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Replay of an ALTER in place on a schema-sized slot: every version
         /// moves to memory of the new layout; the old memory is returned.
         fn relayoutTypedInPlace(table: *Table, columns: []const V.Column, sources: []const ColumnNumber, fills: []const V.Cell) Error!void {
+            exclusive.require();
             const memory = try acquireTypedRows(table, columns);
             const old_block = typedBlock(table);
             const layout = IntegralLayout.forColumns(columns, true).?;
@@ -4924,6 +4985,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Moves the out-of-line values a table keeps beside its versions
         /// (order proofs, synopsis keys) with `move` (copyFromInto).
         pub fn moveKeptValues(table: *Table, context: anytype, comptime move: fn (@TypeOf(context), *V.Cell) types.Error!void) types.Error!void {
+            exclusive.require();
             for (table.column_order[0..]) |*proof| try move(context, &proof.last);
             if (comptime config.summary_groups != 0) for (table.rollups[0..]) |*rollup| {
                 for (rollup.groups[0..rollup.used]) |*group| try move(context, &group.key);
@@ -4943,6 +5005,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// An exclusive DDL or replay caller may borrow an empty scalar
         /// index bank to validate an entire primary key without query scratch.
         pub fn validatePrimaryColumns(table: *Table, columns: []const ColumnNumber, definitions: []const V.Column, snap: Snapshot, control: ?*types.ExecutionControl) types.Error!void {
+            exclusive.require();
             const bank = table.key_index[0..];
             if (columns.len == 0 or bank.len == 0 or bank.len & (bank.len - 1) != 0) return error.IndexCapacity;
             for (bank) |entry| if (entry != 0) return error.IndexCapacity;
@@ -5022,10 +5085,11 @@ pub fn Storage(comptime config: types.Config) type {
         fn indexRow(table: *Table, slot: u32) void {
             var position = rowHome(table, slot + 1);
             while (table.row_index[position] != 0) position = (position + 1) & (table.row_index.len - 1);
-            table.row_index[position] = slot + 1;
+            exclusive.publishWord(u32, &table.row_index[position], slot + 1);
         }
 
         fn unindexRow(table: *Table, slot: u32) void {
+            exclusive.require();
             var position = rowHome(table, slot + 1);
             while (table.row_index[position] != slot + 1) {
                 if (table.row_index[position] == 0) return;
@@ -5076,6 +5140,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Called only at durable publication or validated change-record replay.
         pub fn summarize(table: *Table, version: u32, add: bool, csn: u64) void {
+            exclusive.require();
             observeFact(table, if (add) null else version, if (add) version else null, csn);
             changeSummary(table, version, add, csn);
             if (table.summary.valid and table.summary.rows == 0) {
@@ -5085,6 +5150,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         pub fn summarizeUpdate(table: *Table, old: u32, new: u32, csn: u64) void {
+            exclusive.require();
             // An update does not empty/reinitialize the table's summaries.
             observeFact(table, old, new, csn);
             changeSummary(table, old, false, csn);
@@ -5092,6 +5158,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn changeSummary(table: *Table, version: u32, add: bool, csn: u64) void {
+            exclusive.require();
             if (!table.summary.valid) return;
             changeValidSummary(table, version, add, csn);
         }
@@ -5123,6 +5190,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         pub fn initSummary(table: *Table, csn: u64) void {
+            exclusive.require();
             clearSummary(table, true, csn);
             resetRollups(table);
         }
@@ -5130,6 +5198,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Empties the committed summary (its per-column part stays the
         /// table's own: the definition block with dynamic_schema).
         fn clearSummary(table: *Table, valid: bool, csn: u64) void {
+            exclusive.require();
             if (comptime dynamic_schema) {
                 const columns = table.summary.columns;
                 @memset(columns, .{});
@@ -5152,6 +5221,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Installs a summary built by freshSummary + observeSummary.
         pub fn installSummary(table: *Table, summary: *const Summary) void {
+            exclusive.require();
             if (comptime dynamic_schema) {
                 const columns = table.summary.columns;
                 const width = @min(columns.len, summary.columns.len);
@@ -5165,6 +5235,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// empties every rollup: one per key column among the first
         /// rollup_keys of a supported type; the others stay invalid.
         fn resetRollups(table: *Table) void {
+            exclusive.require();
             if (comptime config.summary_groups == 0) return;
             if (comptime lazy_rollups) {
                 // Valid and empty; memory comes with the first group.
@@ -5198,6 +5269,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// A copy's rollups: its own memory, the source's groups.
         fn copyRollups(destination: *Table, source: *const Table) void {
+            exclusive.require();
             if (comptime config.summary_groups == 0) return;
             resetRollups(destination);
             // Banked: the copy's block holds the source's valid rollups.
@@ -5233,6 +5305,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Returns a table's rollup block to its bank arena; every rollup
         /// is invalid until resetRollups (lazy_rollups).
         fn releaseRollups(table: *Table) void {
+            exclusive.require();
             if (comptime !lazy_rollups) return;
             @memset(table.rollups[0..], .{});
             if (table.bank_pool) |pool| pool.arena.release(table.rollup_words);
@@ -5247,6 +5320,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// at publication and replay, when no reader holds it, so the old
         /// block returns at once.
         fn resizeRollups(table: *Table, groups: usize) bool {
+            exclusive.require();
             if (comptime !lazy_rollups) return false;
             const pool = table.bank_pool orelse return false;
             const width = table.column_count;
@@ -5288,6 +5362,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Returns the block of a table none of whose rollups is valid any
         /// more (lazy_rollups).
         fn releaseIdleRollups(table: *Table) void {
+            exclusive.require();
             if (table.rollup_words.len == 0) return;
             for (table.rollups[0..]) |*rollup| if (rollup.valid) return;
             releaseRollups(table);
@@ -5295,6 +5370,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Room for one more group in a table's rollups (lazy_rollups).
         fn growRollups(table: *Table) bool {
+            exclusive.require();
             if (comptime !lazy_rollups) return false;
             const current = table.rollup_capacity;
             if (current >= config.summary_groups) return false;
@@ -5326,6 +5402,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn summarizeGroups(table: *Table, cells: []const V.Cell, add: bool) void {
+            exclusive.require();
             if (comptime config.summary_groups != 0) {
                 const sign: i64 = if (add) 1 else -1;
                 var dropped = false;
@@ -5438,10 +5515,11 @@ pub fn Storage(comptime config: types.Config) type {
         fn indexKeyOnly(table: *Table, version: u32) void {
             var position = keyPosition(table, version) orelse return;
             while (table.key_index[position] != 0) position = (position + 1) & (table.key_index.len - 1);
-            table.key_index[position] = version + 1;
+            exclusive.publishWord(u32, &table.key_index[position], version + 1);
         }
 
         fn unindexKey(table: *Table, version: u32) void {
+            exclusive.require();
             var position = keyPosition(table, version) orelse return;
             while (table.key_index[position] != version + 1) {
                 if (table.key_index[position] == 0) return;
@@ -5584,14 +5662,16 @@ pub fn Storage(comptime config: types.Config) type {
             table.versions[version].initCreation(origin);
             if (comptime integral_enabled) if (integralBank(table)) {
                 writeIntegral(table, version, cells);
-                table.rows[origin.row].newest = version + 1;
+                exclusive.publishWord(u32, &table.rows[origin.row].newest, version + 1);
                 return version;
             };
             if (comptime split_versions) {
                 mutableVersionRow(table, version).* = if (full_width) cells[0..config.columns].* else @splat(.null_value);
             }
             if (!full_width) @memcpy(mutableVersionRow(table, version)[0..cells.len], cells);
-            table.rows[origin.row].newest = version + 1;
+            // Concurrent readers follow newest to the version: it is
+            // complete (stamps pending, so invisible to them) before it.
+            exclusive.publishWord(u32, &table.rows[origin.row].newest, version + 1);
             return version;
         }
 
@@ -5607,6 +5687,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn freeVersion(table: *Table, version: u32) void {
+            exclusive.require();
             table.versions[version].setRowLink(0);
             table.versions[version].setOlderLink(table.version_free);
             table.version_free = version + 1;
@@ -5615,21 +5696,33 @@ pub fn Storage(comptime config: types.Config) type {
 
         pub fn allocRow(table: *Table, rowid: u64) u32 {
             var slot: u32 = @intCast(table.row_high);
-            if (table.row_high == table.rows.len and table.row_free != 0) {
+            const fresh = !(table.row_high == table.rows.len and table.row_free != 0);
+            if (!fresh) {
                 // A full directory reuses the most recently freed slot.
                 slot = table.row_free - 1;
                 const next = table.rows[slot].rowid;
                 table.row_free = if (next <= table.rows.len) @intCast(next) else 0;
-            } else table.row_high += 1;
+            }
             table.row_used += 1;
             table.row_generation +%= 1;
             table.rows[slot] = .{ .rowid = rowid, .generation = table.row_generation, .newest = 0 };
+            // A reader scanning to row_high finds the slot initialized (and
+            // empty: newest stays 0 until createVersion links a version).
+            if (fresh) exclusive.publishWord(usize, &table.row_high, table.row_high + 1);
             indexRow(table, slot);
             return slot;
         }
 
+        /// Slots at and above row_high keep newest == 0: a reader that loads
+        /// a slot before the writer's row_high store sees an empty row, not
+        /// a stale one (rows a reset, compaction or new bank left behind).
+        fn clearSlotsAbove(table: *Table) void {
+            for (table.rows[@min(table.row_high, table.rows.len)..]) |*row| row.newest = 0;
+        }
+
         /// Reclamation case 3: the row's last version is gone.
         fn freeRow(table: *Table, slot: u32) void {
+            exclusive.require();
             unindexRow(table, slot);
             table.rows[slot].newest = 0;
             table.row_generation +%= 1;
@@ -5641,6 +5734,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Unlink, unindex and free one version; frees its row if empty.
         pub fn reclaimVersion(table: *Table, version: u32) void {
+            exclusive.require();
             const slot = table.versions[version].rowSlot();
             const row = &table.rows[slot];
             if (row.newest == version + 1) {
@@ -5658,10 +5752,12 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// Reclamation case 2 at the Raw's horizon (Wave 1: its current csn).
         pub fn vacuum(table: *Table, horizon: u64) usize {
+            exclusive.require();
             return vacuumRange(table, horizon, 0, table.version_high);
         }
 
         pub fn vacuumRange(table: *Table, horizon: u64, first: usize, end: usize) usize {
+            exclusive.require();
             var freed: usize = 0;
             for (first..end) |index| {
                 const version = &table.versions[index];
@@ -5676,6 +5772,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// Reclamation case 2 by snapshot intervals (capacity lane, RB-13):
         /// a committed dead version no snapshot point can see.
         pub fn vacuumIntervals(table: *Table, horizon: Horizon, first: usize, end: usize) usize {
+            exclusive.require();
             var freed: usize = 0;
             for (first..end) |index| {
                 const version = &table.versions[index];
@@ -5731,6 +5828,7 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         fn compact(table: *Table) void {
+            exclusive.require();
             const maintain_projection = hasCompactScan(table);
             var write: usize = 0;
             for (0..table.row_high) |read| {
@@ -5766,6 +5864,7 @@ pub fn Storage(comptime config: types.Config) type {
             }
             table.row_high = write;
             table.row_free = 0;
+            clearSlotsAbove(table);
             if (maintain_projection) {
                 table.scan_high = write;
                 rebuildPresence(table);

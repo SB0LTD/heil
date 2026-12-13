@@ -1751,6 +1751,31 @@ pub fn Store(comptime Raw: type) type {
                 return depth;
             }
 
+            /// The engine fields db() installs for a connection.
+            const installed_fields = .{ "sequence_session", "dialect", "session", "session_state", "settings_provider" };
+            fn InstalledField(comptime name: []const u8) type {
+                return if (@hasField(Raw, name)) @FieldType(Raw, name) else void;
+            }
+            const InstalledSession = struct {
+                sequence_session: InstalledField("sequence_session"),
+                dialect: InstalledField("dialect"),
+                session: InstalledField("session"),
+                session_state: InstalledField("session_state"),
+                settings_provider: InstalledField("settings_provider"),
+
+                fn take(self: *InstalledSession, raw: *const Raw) void {
+                    inline for (installed_fields) |name| {
+                        if (comptime @hasField(Raw, name)) @field(self, name) = @field(raw, name) else @field(self, name) = {};
+                    }
+                }
+
+                fn put(self: *const InstalledSession, raw: *Raw) void {
+                    inline for (installed_fields) |name| {
+                        if (comptime @hasField(Raw, name)) @field(raw, name) = @field(self, name);
+                    }
+                }
+            };
+
             fn db(self: *Connection) *Raw {
                 const raw = &self.store.database;
                 if (comptime has_sequences) raw.sequence_session = &self.sequences;
@@ -1945,6 +1970,12 @@ pub fn Store(comptime Raw: type) type {
             pub fn materializeLazy(self: *Connection) !void {
                 if (comptime !lazy_blocks) return;
                 if (!self.lazy_block) return;
+                // A writer can materialize blocks in the middle of its own
+                // statement (when it first drains readers): its session
+                // stays installed for the rest of that statement.
+                var installed: InstalledSession = undefined;
+                installed.take(&self.store.database);
+                defer installed.put(&self.store.database);
                 const raw = self.db();
                 const slot = try raw.begin();
                 errdefer raw.abort(slot);

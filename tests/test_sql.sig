@@ -32,6 +32,74 @@ fn execute(db: *DB, result: *DB.Result, source: []const u8) !void {
     try check(quiet(db));
 }
 
+/// A statement parsed before the writer section (Database.preparse, the
+/// caller's pool) runs exactly as if parsed under it, once, and only for
+/// the same text and options; refusals read the same.
+fn preparsedStatements() !void {
+    cases += 1;
+    var db: DB = .{};
+    var result: DB.Result = .{};
+    var plain: DB.Result = .{};
+    try execute(&db, &result, "CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+    try execute(&db, &result, "INSERT INTO t VALUES (1, 10), (2, 20)");
+    var pre: DB.Preparsed = .{};
+    const update = "UPDATE t SET v = v + 5 WHERE id = 1";
+    DB.preparse(&pre, update, db.parseOptions());
+    try check(pre.ready);
+    db.preparsed[0] = &pre;
+    try execute(&db, &result, update);
+    try check(result.affected_rows == 1);
+    // Taken once: the binder wrote into its pool.
+    try check(db.preparsed[0] == null and !pre.ready);
+    try execute(&db, &result, "SELECT v FROM t WHERE id = 1");
+    try check(result.row_count == 1 and result.row(0)[0].integer == 15);
+    // Other text: parsed as usual, the preparsed statement left alone.
+    DB.preparse(&pre, update, db.parseOptions());
+    db.preparsed[1] = &pre;
+    try execute(&db, &result, "UPDATE t SET v = v + 1 WHERE id = 2");
+    try check(db.preparsed[1] == &pre and pre.ready);
+    try execute(&db, &result, "SELECT v FROM t ORDER BY id");
+    try check(result.row(0)[0].integer == 15 and result.row(1)[0].integer == 21);
+    // Other options: not taken either.
+    var options = db.parseOptions();
+    options.literal_limit += 1;
+    DB.preparse(&pre, update, options);
+    db.preparsed = .{ &pre, null };
+    try execute(&db, &result, update);
+    try check(db.preparsed[0] == &pre and pre.ready);
+    db.preparsed = .{ null, null };
+    // A SELECT and its result, both ways.
+    const query = "SELECT id, v * 2 AS doubled FROM t WHERE v > 0 ORDER BY id DESC";
+    try execute(&db, &plain, query);
+    DB.preparse(&pre, query, db.parseOptions());
+    db.preparsed[0] = &pre;
+    try execute(&db, &result, query);
+    try check(db.preparsed[0] == null and equalResult(&plain, &result));
+    // A refusal (more rows than the table holds) reads the same.
+    const wide = "INSERT INTO t VALUES (3, 1), (4, 1), (5, 1)";
+    var plain_error: u16 = 0;
+    var plain_message: [256]u8 = undefined;
+    var plain_len: usize = 0;
+    db.execute(wide, &result) catch |err| {
+        plain_error = @intFromError(err);
+        if (db.errorReport(err)) |report| {
+            plain_len = @min(report.text(.message).len, plain_message.len);
+            @memcpy(plain_message[0..plain_len], report.text(.message)[0..plain_len]);
+        }
+    };
+    DB.preparse(&pre, wide, db.parseOptions());
+    db.preparsed[0] = &pre;
+    var pre_error: u16 = 0;
+    db.execute(wide, &result) catch |err| {
+        pre_error = @intFromError(err);
+        if (db.errorReport(err)) |report| try same(report.text(.message), plain_message[0..plain_len]);
+    };
+    try check(plain_error == @intFromError(error.RowCapacity) and plain_error == pre_error);
+    try check(plain_len != 0);
+    db.preparsed = .{ null, null };
+    try check(quiet(&db));
+}
+
 fn equalResult(left: *const DB.Result, right: *const DB.Result) bool {
     if (left.column_count != right.column_count or left.row_count != right.row_count or
         left.affected_rows != right.affected_rows) return false;
@@ -633,6 +701,7 @@ pub fn main(init: std.process.Init) !void {
     try nullOrdering();
     try postgresIntegers();
     try commitBoundary();
+    try preparsedStatements();
     var buffer: [256]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql\",\"pass\":true,\"cases\":{d},\"assertions\":{d},\"statements\":{d},\"fuzz_inputs\":{d},\"database_bytes\":{d}}}\n", .{ cases, assertions, statements, fuzz_inputs, @sizeOf(DB) });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);

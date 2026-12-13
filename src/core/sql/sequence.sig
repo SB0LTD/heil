@@ -11,6 +11,7 @@
 //! PostgreSQL does (nextCached): the session hands them out without touching
 //! the shared state; values cached by a session that never uses them are gaps.
 const types = @import("types.sig");
+const exclusive = @import("exclusive.sig");
 const Error = types.Error;
 
 /// PostgreSQL SEQ_LOG_VALS.
@@ -190,6 +191,7 @@ pub fn Sequences(comptime config: types.Config) type {
         /// the bound; that run is computed with 128-bit arithmetic. Every
         /// value returned and stored lies within the sequence's bounds.
         fn fetch(seq: *Seq, cache: i64) Error!Batch {
+            exclusive.require();
             const spec = seq.spec;
             const increment: i128 = spec.increment;
             var position: i128 = seq.last_value;
@@ -241,6 +243,8 @@ pub fn Sequences(comptime config: types.Config) type {
 
         /// setval: bounds are checked (22003); always logged.
         pub fn set(seq: *Seq, value: i64, called: bool) Error!void {
+            // Detached readers read last_value and is_called together.
+            exclusive.require();
             if (value < seq.spec.min or value > seq.spec.max) return error.NumericValueOutOfRange;
             seq.last_value = value;
             seq.is_called = called;
@@ -251,6 +255,8 @@ pub fn Sequences(comptime config: types.Config) type {
 
         /// Replay of a sequence op.
         pub fn restore(seq: *Seq, value: i64, called: bool) void {
+            // Detached readers read last_value and is_called together.
+            exclusive.require();
             seq.last_value = value;
             seq.is_called = called;
             seq.log_cnt = 0;
