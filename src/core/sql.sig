@@ -1516,10 +1516,6 @@ pub fn Database(comptime config: Config) type {
         /// Statement-scoped scratch inside caller-owned database storage.
         pub const Workspace = struct {
             nodes: A.Pool = .{},
-            /// A statement parsed before its writer section (Database.preparse
-            /// into the caller's pool): the pool its nodes live in, for that
-            /// one statement only (statementBody resets it).
-            override: ?*A.Pool = null,
             plans: B.Plans = .{},
             query: X.Work = .{},
             /// Statement text followed by the view texts it expands.
@@ -1563,6 +1559,12 @@ pub fn Database(comptime config: Config) type {
             /// unqualified names resolve in the temporary schema first.
             temp_view_text: [config.subqueries][2]usize = undefined,
             temp_view_count: usize = 0,
+            /// A statement parsed before its writer section (Database.preparse
+            /// into the caller's pool): the pool its nodes live in, for that
+            /// one statement only (statementBody resets it). Last, so the
+            /// fields readers use keep their places. Read contexts never
+            /// have one and use `nodes` directly.
+            override: ?*A.Pool = null,
 
             /// The statement's node pool: its own, or a preparsed one
             /// (const through a const workspace).
@@ -2189,9 +2191,9 @@ pub fn Database(comptime config: Config) type {
             /// capacity refusal.
             fn failed(self: *Context, err: Error, result_rows: usize) Error {
                 self.messageStorage();
-                if (err == error.Syntax and !self.messages.describes(err)) Self.describeSyntax(&self.messages, self.workspace.pool(), self.source);
+                if (err == error.Syntax and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
                 if (self.database) |db| Self.describeCondition(&self.messages, db, err);
-                Self.describeLimit(&self.messages, self.workspace.pool(), &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
+                Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
                 return err;
             }
 
@@ -2492,15 +2494,15 @@ pub fn Database(comptime config: Config) type {
                 self.domain_hook=.{.ptr=@constCast(db),.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&enumLabelHook,.enum_key=&enumKeyHook};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;
-                try P.parseInto(source,self.workspace.pool(),.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
+                try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
                 switch(parsed){.select,.query=>{},else=>return error.UnsupportedStatement}
                 const expanded=try Self.expandRelations(db,&self.workspace,source,snapshot,&parsed,self.session.role,&self.session);
                 try self.session.checkpoint();
-                for(self.workspace.pool().queries[0..self.workspace.pool().query_len]) |query| {
+                for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
                 const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=db.tables[0..],.catalog=&db.catalog,.snapshot=snapshot,
-                    .pool=self.workspace.pool(),.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
+                    .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
                     .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage}};
                 var bound: B.Bound = undefined;
                 try B.bindInto(&context, &parsed, &bound);
@@ -2515,7 +2517,7 @@ pub fn Database(comptime config: Config) type {
                     }
                 };
                 // Metadata-only Describe does not call evaluation hooks.
-                if(!describe_only) for(self.workspace.pool().nodes[0..self.workspace.pool().len]) |node| {
+                if(!describe_only) for(self.workspace.nodes.nodes[0..self.workspace.nodes.len]) |node| {
                     if (node.ty == .regproc or types.elementType(node.ty) == .regproc) return error.UnsupportedStatement;
                     // A user type's regtype name needs the catalog hook (S071).
                     if (node.ty == .regtype or types.elementType(node.ty) == .regtype) return error.UnsupportedStatement;
@@ -2562,7 +2564,7 @@ pub fn Database(comptime config: Config) type {
                 const prepared = self.prepared orelse return false;
                 const database = self.database orelse return false;
                 return switch (prepared) {
-                    .simple => |*select| streamableSelect(&database.tables, self.workspace.pool(), select, cells, self.workspace.query.matchedCapacity()) or
+                    .simple => |*select| streamableSelect(&database.tables, &self.workspace.nodes, select, cells, self.workspace.query.matchedCapacity()) or
                         (queryStreamable(&database.tables, select, cells) and !self.prematchFits(database, select, cells)),
                     else => false,
                 };
@@ -2573,7 +2575,7 @@ pub fn Database(comptime config: Config) type {
             /// returns them without streaming. An error or a miss streams.
             fn prematchFits(self: *Context, db: *const Self, select: *const B.Select, cells: usize) bool {
                 const work = &self.workspace.query;
-                const found = (X.prematch(db.tables[0..], self.effective, self.workspace.pool(), select, self.snapshot, &self.session,
+                const found = (X.prematch(db.tables[0..], self.effective, &self.workspace.nodes, select, self.snapshot, &self.session,
                     self.snapshot.epoch == 0, work) catch null) orelse return false;
                 if (found <= cells / @max(select.count, 1)) return true;
                 work.prematched = null;
@@ -2633,7 +2635,7 @@ pub fn Database(comptime config: Config) type {
                 const primary = table.primary_column orelse return false;
                 if (table.relkind != 'r' or table.parent != 0 or db.hasChildren(table.oid, snapshot) or
                     db.catalog_objects.rowSecurity(self.session.role, table.oid, snapshot) or table.columns[primary].data_type != parameter) return false;
-                const nodes = &self.workspace.pool().nodes;
+                const nodes = &self.workspace.nodes.nodes;
                 const predicate = &nodes[select.where];
                 if (predicate.kind != .binary or predicate.op != .eq) return false;
                 const left = &nodes[predicate.a];
@@ -2904,7 +2906,7 @@ pub fn Database(comptime config: Config) type {
                 if (block.where == ast.none or block.source_count == 0 or block.general_join or block.correlated) return null;
                 const table = &db.tables[block.sources[0].table orelse return null];
                 for (block.sources[1..block.source_count]) |source| if (source.join != .inner) return null;
-                const pool = self.workspace.pool();
+                const pool = &self.workspace.nodes;
                 const comparison = pool.nodes[block.where];
                 if (comparison.kind != .binary or comparison.op != .ne) return null;
                 const left = pool.nodes[comparison.a];
@@ -2931,7 +2933,7 @@ pub fn Database(comptime config: Config) type {
             /// Check that the binder has not shared these nodes with a value
             /// expression or cloned the same source token for another use.
             fn isolatedCacheHole(self: *const Context, db: *const Self, hole: *CacheHole) bool {
-                const pool = self.workspace.pool();
+                const pool = &self.workspace.nodes;
                 for (pool.nodes[0..pool.len], 0..) |*node, index| {
                     if (index == hole.comparison or index == hole.literal) continue;
                     if (node.kind == .int_literal and node.text.start == hole.start and node.text.end == hole.end) return false;
@@ -3087,9 +3089,9 @@ pub fn Database(comptime config: Config) type {
                     self.session.value_bytes = null;
                 };
                 switch(plan) {
-                    .simple=>|*select| try X.select(db.tables[0..],self.effective,self.workspace.pool(),select,self.snapshot,result,X.NoLock{},
+                    .simple=>|*select| try X.select(db.tables[0..],self.effective,&self.workspace.nodes,select,self.snapshot,result,X.NoLock{},
                         &self.session,self.snapshot.epoch==0,&self.workspace.query.read_stats,&self.workspace.query),
-                    .general=>|root| try X.runQuery(db.tables[0..],self.effective,self.workspace.pool(),&self.workspace.plans,root,self.snapshot,result,
+                    .general=>|root| try X.runQuery(db.tables[0..],self.effective,&self.workspace.nodes,&self.workspace.plans,root,self.snapshot,result,
                         &self.session,&self.workspace.query,self.snapshot.epoch==0),
                     .primary_key => return error.UndefinedParameter,
                     .cached => unreachable,
@@ -3138,7 +3140,7 @@ pub fn Database(comptime config: Config) type {
                 const table = &db.tables[select.table orelse return false];
                 if (table.relkind != 'r' or table.namespace != catalog_module.public_namespace or table.parent != 0 or
                     db.hasChildren(table.oid, self.snapshot) or db.detachedReadsBlocked()) return false;
-                return X.cacheableProjectedFilter(self.workspace.pool(), table, select, self.snapshot, min_scan_rows);
+                return X.cacheableProjectedFilter(&self.workspace.nodes, table, select, self.snapshot, min_scan_rows);
             }
 
             fn cacheable(self: *const Context, db: *const Self, plan: Plan) bool {
@@ -3147,7 +3149,7 @@ pub fn Database(comptime config: Config) type {
                 // Positive allowlist: unknown functions, user routines,
                 // clocks, session/sequence state, sampling and catalog scans
                 // execute normally. Inspect nested blocks and window inputs.
-                const pool = self.workspace.pool();
+                const pool = &self.workspace.nodes;
                 for (pool.nodes[0..pool.len]) |*node| {
                     if (!cacheableType(node.ty)) return false;
                     switch (node.kind) {
@@ -3244,7 +3246,7 @@ pub fn Database(comptime config: Config) type {
             fn readViewRows(pointer:*anyopaque,view:catalog_module.View,sink:*X.RowSink) Error!void {
                 const context:*Context=@ptrCast(@alignCast(pointer));
                 const db=context.database orelse return error.InvalidParameterValue;
-                return db.fillViewRows(&context.session,context.snapshot,context.workspace.pool(),view,sink);
+                return db.fillViewRows(&context.session,context.snapshot,&context.workspace.nodes,view,sink);
             }
             fn inputNeedsZoneResolver(ty: types.Type) bool {
                 const element = types.elementType(ty) orelse ty;
@@ -3283,7 +3285,7 @@ pub fn Database(comptime config: Config) type {
             /// input parsing can call the embedding's mutable resolver.
             pub fn needsZoneResolver(self:*const Context) bool {
                 if (self.prepared) |plan| if (plan == .cached) return false;
-                const nodes = self.workspace.pool().nodes[0..self.workspace.pool().len];
+                const nodes = self.workspace.nodes.nodes[0..self.workspace.nodes.len];
                 for (nodes) |node| switch (node.kind) {
                     .at_zone => return true,
                     .text_literal => if (inputNeedsZoneResolver(node.ty)) return true,
@@ -3411,10 +3413,6 @@ pub fn Database(comptime config: Config) type {
         /// call like `dialect`. Not database state.
         session: value_module.Session = .{},
         workspace: Workspace = .{},
-        /// Statements the writer's thread parsed before its writer section
-        /// (Preparsed; the server sets and clears these under the writer
-        /// lock). Each is used at most once, for identical text.
-        preparsed: [2]?*Preparsed = .{ null, null },
         startup_recovery_active: bool = false,
         // All external table slices and query refs lie in this extent after
         // bindMemoryFor. Individual backing bindings have no such proof.
@@ -3649,6 +3647,11 @@ pub fn Database(comptime config: Config) type {
         cursor_stream_serial: u64 = 0,
         /// DECLARE: the stream its query may start (runBoundSelect).
         cursor_stream_capture: ?*CursorStream = null,
+        /// Statements the writer's thread parsed before its writer section
+        /// (Preparsed; the server sets and clears these under the writer
+        /// lock). Each is used at most once, for identical text. Last, so the
+        /// fields statements and readers use keep their places.
+        preparsed: [2]?*Preparsed = .{ null, null },
 
         /// Binds out-of-line value memory (value-heap lane): `heap` holds
         /// stored text, json, jsonb and bytea values longer than
