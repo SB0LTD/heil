@@ -131,5 +131,20 @@ pub fn main(init: std.process.Init) !void {
     try check(result.row_count == 1);
     db.abort(writer);
 
+    // A dropped table stays in its slot until no snapshot can see it (an
+    // older transaction, a detached read): DROP DOMAIN / TYPE does not count
+    // its columns as dependents (PostgreSQL regression domain: "drop table
+    // basictest; drop domain domainvarchar restrict;").
+    try db.execute("CREATE DOMAIN tag AS text", &result);
+    try db.execute("CREATE TABLE tagged (t tag)", &result);
+    const older = try db.begin();
+    try db.statement(older, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", &result, .{});
+    try db.statement(older, "SELECT count(*) FROM people", &result, .{});
+    try db.execute("DROP TABLE tagged", &result);
+    const dropped = Answer.of(db.execute("DROP DOMAIN tag RESTRICT", &result));
+    if (dropped.failed) |failure| std.debug.print("DROP DOMAIN after DROP TABLE: {}\n", .{failure});
+    try check(dropped.failed == null);
+    db.abort(older);
+
     std.debug.print("{{\"suite\":\"sql-detached-catalog\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

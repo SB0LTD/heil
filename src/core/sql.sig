@@ -10133,7 +10133,7 @@ pub fn Database(comptime config: Config) type {
         /// an array or nested in another composite or row type.
         fn compositeStored(self: *const Self, oid: u32, snap: Snapshot) bool {
             for (self.tables[0..]) |*table| {
-                if (!table.live) continue;
+                if (!table.live or table.dead_csn != 0) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
                     if (column.typmod <= 0) continue;
@@ -10365,7 +10365,7 @@ pub fn Database(comptime config: Config) type {
         /// wave 5, composite lane).
         fn compositeTypeUsed(self: *const Self, oid: u32) bool {
             for (self.tables[0..]) |*table| {
-                if (!table.live) continue;
+                if (!table.live or table.dead_csn != 0) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid)) return true;
                 }
@@ -10542,7 +10542,10 @@ pub fn Database(comptime config: Config) type {
                     at = index;
                 }
                 for (self.tables[0..], 0..) |*table, index| {
-                    if (!table.live or table.pending_drop or table.oid <= last or table.oid >= key) continue;
+                    // A committed DROP TABLE keeps the slot live until no
+                    // snapshot sees it (dead_csn): when that is depends on
+                    // other sessions, so such a table is no dependent.
+                    if (!table.live or table.pending_drop or table.dead_csn != 0 or table.oid <= last or table.oid >= key) continue;
                     for (table.columns[0..table.column_count]) |*column| if (columnTypeOid(column) == oid) {
                         key = table.oid;
                         kind = .table;
@@ -10683,7 +10686,7 @@ pub fn Database(comptime config: Config) type {
         fn typedColumns(self: *const Self, doomed: *const std.StaticBitSet(O.capacity)) usize {
             var count: usize = 0;
             for (self.tables[0..]) |*table| {
-                if (!table.live or table.pending_drop) continue;
+                if (!table.live or table.pending_drop or table.dead_csn != 0) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     var iterator = doomed.iterator(.{});
                     while (iterator.next()) |index| if (columnUsesType(column, self.catalog_objects.items[index].oid)) {
