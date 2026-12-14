@@ -1691,6 +1691,12 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (try self.takeRaw("enforced")) true else return error.UnsupportedStatement;
                         try self.pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = enforced } });
                     }
+                } else if (self.mode == .standard and try self.takeRaw("inherit")) {
+                    try self.pushAction(&out, .{ .inherit = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
+                    try self.advance();
+                    try self.advance();
+                    try self.pushAction(&out, .{ .no_inherit = try self.qualifiedName() });
                 } else if (self.mode == .standard and try self.takeRaw("validate")) {
                     try self.expectWord("CONSTRAINT");
                     try self.pushAction(&out, .{ .validate_constraint = try self.identifier() });
@@ -3365,6 +3371,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
                 try self.advance();
                 try self.advance();
+                out.no_inherit = true;
             }
             return out;
         }
@@ -3782,7 +3789,11 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and try self.takeRaw("inherits")) {
                 try self.expectSymbol(.lparen);
                 out.inherits = try self.qualifiedName();
-                if (self.isSymbol(.comma)) return error.UnsupportedStatement;
+                while (try self.takeSymbol(.comma)) {
+                    if (out.more_inherit_count == ast.inherit_more) return error.ProgramLimitExceeded;
+                    out.more_inherits[out.more_inherit_count] = try self.qualifiedName();
+                    out.more_inherit_count += 1;
+                }
                 try self.expectSymbol(.rparen);
             }
             if (self.mode == .standard and try self.takeRaw("partition")) {

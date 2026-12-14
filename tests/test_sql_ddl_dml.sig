@@ -408,6 +408,81 @@ fn inheritsMerge() !void {
     try sameState(&.{ columns, "SELECT * FROM m ORDER BY id", names });
 }
 
+// ---- multiple inheritance, tableoid, INHERIT / NO INHERIT ---------------------
+
+fn multipleInheritance() !void {
+    reset();
+    try run("CREATE TABLE a (aa TEXT)");
+    try run("CREATE TABLE b (bb TEXT) INHERITS (a)");
+    try run("CREATE TABLE c (cc TEXT) INHERITS (a)");
+    // Diamond: aa merges from three parents (PostgreSQL MergeAttributes).
+    try run("CREATE TABLE d (dd TEXT) INHERITS (b, c, a)");
+    try expect("SELECT column_name FROM information_schema.columns WHERE table_name = 'd' ORDER BY ordinal_position", "aa;bb;cc;dd");
+    const parents = "SELECT inhrelid::regclass::text, inhparent::regclass::text, inhseqno FROM pg_inherits ORDER BY 1, 3";
+    try expect(parents, "b|a|1;c|a|1;d|b|1;d|c|2;d|a|3");
+    const attributes = "SELECT attname, attislocal, attinhcount FROM pg_attribute WHERE attrelid = 'd'::regclass AND attnum > 0 ORDER BY attnum";
+    try expect(attributes, "aa|f|3;bb|f|1;cc|f|1;dd|t|0");
+    try run("INSERT INTO a VALUES ('a1')");
+    try run("INSERT INTO b (aa) VALUES ('b1')");
+    try run("INSERT INTO c (aa) VALUES ('c1')");
+    try run("INSERT INTO d (aa, dd) VALUES ('d1', 'x')");
+    // A parent reads every descendant once; tableoid names the member.
+    try expect("SELECT relname, a.aa FROM a, pg_class WHERE a.tableoid = pg_class.oid ORDER BY 2", "a|a1;b|b1;c|c1;d|d1");
+    try expect("SELECT tableoid::regclass::text, aa FROM b ORDER BY 2", "b|b1;d|d1");
+    try expect("SELECT tableoid::regclass::text, * FROM ONLY a", "a|a1");
+    try expect("SELECT * FROM c ORDER BY 1", "c1|NULL;d1|NULL");
+    try affects("UPDATE a SET aa = aa || 'u' WHERE aa <> 'a1'", 3, "");
+    try affects("DELETE FROM b WHERE aa = 'd1u'", 1, "");
+    try expect("SELECT tableoid::regclass::text, aa FROM a ORDER BY 2", "a|a1;b|b1u;c|c1u");
+    // NO INHERIT: what only that parent gave becomes local. (PostgreSQL
+    // keeps the remaining inhseqno values; the probe leaves them out.)
+    const links = "SELECT inhrelid::regclass::text, inhparent::regclass::text FROM pg_inherits ORDER BY 1, 2";
+    try run("ALTER TABLE d NO INHERIT b");
+    try expect(links, "b|a;c|a;d|a;d|c");
+    try expect(attributes, "aa|f|2;bb|t|0;cc|f|1;dd|t|0");
+    try rejects("ALTER TABLE d NO INHERIT b", error.TableNotFound, links, "b|a;c|a;d|a;d|c");
+    try run("ALTER TABLE d INHERIT b");
+    try expect(links, "b|a;c|a;d|a;d|b;d|c");
+    // The remaining parents keep their inhseqno; a new one comes last.
+    try expect(parents, "b|a|1;c|a|1;d|c|2;d|a|3;d|b|4");
+    try rejects("ALTER TABLE a INHERIT d", error.TableExists, links, "b|a;c|a;d|a;d|b;d|c");
+    try rejects("ALTER TABLE d INHERIT c", error.TableExists, links, "b|a;c|a;d|a;d|b;d|c");
+    try rejects("CREATE TABLE e () INHERITS (a, a)", error.TableExists, links, "b|a;c|a;d|a;d|b;d|c");
+    // ADD / RENAME / DROP COLUMN recurse; a diamond child changes once.
+    try run("ALTER TABLE a ADD COLUMN extra INT");
+    try expect(attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;extra|f|3");
+    try run("ALTER TABLE a RENAME extra TO more");
+    try expect("SELECT tableoid::regclass::text, more FROM a ORDER BY 1", "a|NULL;b|NULL;c|NULL");
+    try rejects("ALTER TABLE b DROP COLUMN more", error.InvalidTableDefinition, attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;more|f|3");
+    try rejects("ALTER TABLE d RENAME aa TO a2", error.InvalidTableDefinition, attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0;more|f|3");
+    try run("ALTER TABLE a DROP COLUMN more");
+    try expect(attributes, "aa|f|3;bb|t|1;cc|f|1;dd|t|0");
+    // Children need CASCADE (2BP01).
+    try rejects("DROP TABLE a", error.DependentObjects, links, "b|a;c|a;d|a;d|b;d|c");
+    try sameState(&.{ links, attributes, "SELECT tableoid::regclass::text, aa FROM a ORDER BY 2" });
+    try run("DROP TABLE a CASCADE");
+    try expect(parents, "");
+    // Inherited defaults must agree unless the child sets its own (42611).
+    try run("CREATE TABLE p1 (x INT DEFAULT 1)");
+    try run("CREATE TABLE p2 (x INT DEFAULT 2, y INT)");
+    const tables = "SELECT relname FROM pg_class WHERE relkind = 'r' AND relnamespace = 'public'::regnamespace ORDER BY 1";
+    try rejects("CREATE TABLE j () INHERITS (p1, p2)", error.InvalidColumnDefinition, tables, "p1;p2");
+    try run("CREATE TABLE j (x INT DEFAULT 3) INHERITS (p1, p2)");
+    try run("INSERT INTO j (y) VALUES (9)");
+    try expect("SELECT x, y FROM p2", "3|9");
+    try run("CREATE TABLE p3 (x BIGINT)");
+    try rejects("CREATE TABLE k () INHERITS (p1, p3)", error.TypeMismatch, tables, "j;p1;p2;p3");
+    // CHECK ... NO INHERIT stays on the parent; inherited CHECKs merge.
+    try run("CREATE TABLE q (f INT, CONSTRAINT q_pos CHECK (f > 0) NO INHERIT, CONSTRAINT q_small CHECK (f < 100))");
+    try run("CREATE TABLE qc (CONSTRAINT q_small CHECK (f < 100)) INHERITS (q)");
+    const checks = "SELECT conrelid::regclass::text, conname, conislocal, coninhcount, connoinherit FROM pg_constraint WHERE contype = 'c' AND conrelid IN ('q'::regclass, 'qc'::regclass) ORDER BY 1, 2";
+    try expect(checks, "q|q_pos|t|0|t;q|q_small|t|0|f;qc|q_small|t|1|f");
+    try run("INSERT INTO qc VALUES (-1)");
+    try rejects("INSERT INTO qc VALUES (100)", error.CheckViolation, "SELECT f FROM q", "-1");
+    try rejects("ALTER TABLE qc DROP CONSTRAINT q_small", error.InvalidTableDefinition, checks, "q|q_pos|t|0|t;q|q_small|t|0|f;qc|q_small|t|1|f");
+    try sameState(&.{ checks, tables, "SELECT x, y FROM p2" });
+}
+
 // ---- ATTACH / DETACH PARTITION -------------------------------------------------
 
 const attach_probes = [_][]const u8{
@@ -621,8 +696,8 @@ fn constraintCommands() !void {
     @memcpy(crafted[0..used], valid);
     // Version 8 is the ddl-alter lane's column-extension format (wave 5)
     // and 9 the domains lane's enum columns (wave 6); 10 is the wide
-    // (16-bit column and count) format.
-    crafted[version_at] = 11;
+    // (16-bit column and count) format, 11 table inheritance.
+    crafted[version_at] = 12;
     try check(replica.applyChangeRecord(crafted[0..used], &scratch) == error.UnsupportedLogVersion);
     const unique_at = (std.mem.indexOf(u8, valid, &[_]u8{ 2, 9, 'n', 'v', 't', '_', 'b', '_', 'k', 'e', 'y' }) orelse return error.ConstraintNotFound) + 11;
     @memcpy(crafted[0..used], valid);
@@ -799,6 +874,7 @@ pub fn main() !void {
     try familyWrites();
     try rowMovement();
     try inheritsMerge();
+    try multipleInheritance();
     try attachDetach();
     try partitionKeys();
     try foreignKeyTiming();

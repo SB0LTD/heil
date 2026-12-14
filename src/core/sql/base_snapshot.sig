@@ -835,6 +835,9 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
             fn tableReady(v: *const View, table: *const S.Table, done: *const TableBits, emitted: *const ObjectBits, types_pending: bool) !Readiness {
                 const db = v.db;
                 if (table.parent != 0 and table.parent != table.oid and !try tableDone(db, done, table.parent)) return .blocked;
+                for (table.more_parents[0..table.more_parent_count]) |parent| {
+                    if (parent != table.oid and !try tableDone(db, done, parent)) return .blocked;
+                }
                 for (table.columns[0..table.column_count]) |*column| {
                     // Types wait only for row types of tables (typesOf).
                     if (types_pending and column.domain != 0 and

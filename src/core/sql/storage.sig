@@ -752,6 +752,13 @@ pub fn Storage(comptime config: types.Config) type {
             /// with some but not all columns NULL is a violation. Change-log
             /// constraint flag bit 5 (foreign keys only).
             match_full: bool = false,
+            /// CHECK ... NO INHERIT (pg_constraint.connoinherit): children
+            /// do not get it. Definition format 11, constraint flag bit 6.
+            no_inherit: bool = false,
+            /// A CHECK constraint that exists only because a parent has it
+            /// (pg_constraint.conislocal false; coninhcount is derived from
+            /// the current parents). Definition format 11, flag bit 7.
+            inherited: bool = false,
 
             pub fn keyColumns(self: *const Constraint) []const ColumnNumber {
                 return self.columns[0..self.column_count];
@@ -1002,6 +1009,13 @@ pub fn Storage(comptime config: types.Config) type {
             depends: [depend_capacity]u32 = @splat(0),
             /// INHERITS / PARTITION OF parent table OID (0: none).
             parent: u32 = 0,
+            /// INHERITS parents after the first, in declaration order
+            /// (pg_inherits.inhseqno 2...). Definition format 11.
+            more_parents: [more_parent_capacity]u32 = @splat(0),
+            more_parent_count: u8 = 0,
+            /// pg_inherits.inhseqno of each parent when it is not its
+            /// position + 1 (0: position + 1; NO INHERIT keeps the others').
+            parent_seqnos: [1 + more_parent_capacity]u8 = @splat(0),
             partition: Partition = .{},
             primary_column: ?usize = null,
             primary_directory: PrimaryDirectory = .{},
@@ -1279,6 +1293,9 @@ pub fn Storage(comptime config: types.Config) type {
             depend_count: usize = 0,
             depends: [depend_capacity]u32 = @splat(0),
             parent: u32 = 0,
+            more_parents: [more_parent_capacity]u32 = @splat(0),
+            more_parent_count: u8 = 0,
+            parent_seqnos: [1 + more_parent_capacity]u8 = @splat(0),
             partition: Partition = .{},
             check_option: u8 = 0,
             on_commit: u8 = 0,
@@ -1292,14 +1309,40 @@ pub fn Storage(comptime config: types.Config) type {
         pub const view_invoker_set: u8 = 4;
         pub const view_invoker_on: u8 = 8;
 
+        /// INHERITS parents of one table beyond the first (PostgreSQL has
+        /// no limit; inherit.sql and test_setup use up to three).
+        pub const more_parent_capacity: usize = 7;
+
+        /// Whether `table` inherits directly from (or is a partition of)
+        /// the table `oid`.
+        pub fn inheritsFrom(table: *const Table, oid: u32) bool {
+            if (oid == 0) return false;
+            if (table.parent == oid) return true;
+            for (table.more_parents[0..table.more_parent_count]) |other| if (other == oid) return true;
+            return false;
+        }
+
+        /// The parents of `table` in declaration order (empty: none).
+        pub fn parentsOf(table: *const Table, out: *[1 + more_parent_capacity]u32) []const u32 {
+            if (table.parent == 0) return out[0..0];
+            out[0] = table.parent;
+            for (table.more_parents[0..table.more_parent_count], 1..) |oid, at| out[at] = oid;
+            return out[0 .. 1 + table.more_parent_count];
+        }
+
+        /// pg_inherits.inhseqno of the parent at `position`.
+        pub fn parentSeqno(seqnos: *const [1 + more_parent_capacity]u8, position: usize) u32 {
+            return if (seqnos[position] != 0) seqnos[position] else @intCast(position + 1);
+        }
+
         pub fn extrasOf(table: *const Table) Extras {
             if (comptime dynamic_schema) {
-                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = indexArray(table), .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
+                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = indexArray(table), .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
                 @memcpy(out.query.bytes[0..table.query.len], table.query.slice());
                 out.query.len = table.query.len;
                 return out;
             }
-            return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
+            return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
         }
 
         /// Installs the extras after reset(); index entries are rebuilt by
@@ -1327,6 +1370,9 @@ pub fn Storage(comptime config: types.Config) type {
             table.depend_count = extras.depend_count;
             table.depends = extras.depends;
             table.parent = extras.parent;
+            table.more_parents = extras.more_parents;
+            table.more_parent_count = extras.more_parent_count;
+            table.parent_seqnos = extras.parent_seqnos;
             table.partition = extras.partition;
             table.check_option = extras.check_option;
             table.on_commit = extras.on_commit;

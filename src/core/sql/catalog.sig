@@ -814,7 +814,7 @@ const pg_attribute_columns = [_]ViewColumn{
     col("attnum", .int2), col("attnotnull", .boolean), col("attisdropped", .boolean),
     col("attidentity", .pg_internal_char), col("attgenerated", .pg_internal_char), col("atthasdef", .boolean),
     col("attcollation", .oid), col("attlen", .int2), col("attalign", .pg_internal_char),
-    col("attstattarget", .int2), col("attstorage", .pg_internal_char), col("attislocal", .boolean),
+    col("attstattarget", .int2), col("attstorage", .pg_internal_char), col("attislocal", .boolean), col("attinhcount", .int2),
     col("attoptions", types.arrayType(.text).?), col("attfdwoptions", types.arrayType(.text).?),
     col("attcompression", .pg_internal_char), col("atthasmissing", .boolean), col("attmissingval", types.catalog_anyarray),
     col("attacl", types.arrayType(.aclitem).?),

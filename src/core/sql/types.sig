@@ -2056,6 +2056,10 @@ pub fn Values(comptime config: Config) type {
             collation: u32 = 0,
             not_null_name: Name = .{},
             domain: u32 = 0,
+            /// Inheritance (definition format 11): the column exists only
+            /// because a parent has it (pg_attribute.attislocal false).
+            /// attinhcount is derived from the current parents.
+            inherited: bool = false,
         };
 
         pub fn cellTag(data_type: DataType) CellTag {
