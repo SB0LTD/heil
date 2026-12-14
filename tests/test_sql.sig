@@ -676,6 +676,91 @@ fn commitBoundary() !void {
     cases += 1;
 }
 
+fn refused(outcome: anyerror!void) bool {
+    outcome catch |err| return err == error.UnsupportedStatement;
+    return false;
+}
+
+/// Catalog text a detached read cannot produce (pg_get_expr's deparse,
+/// the names reg* values print as) needs the database's catalog hooks:
+/// the detached read refuses it, so the serialized path answers, for
+/// every join shape and every reg* output.
+fn detachedCatalogHooks() !void {
+    cases += 1;
+    const CatalogDB = sql.Database(.{ .tables = 4, .columns = 8, .rows_per_table = 8, .work_rows = 64, .name_bytes = 64, .text_bytes = 128, .transactions = 4 });
+    const S = struct {
+        var db: CatalogDB = .{};
+        var result: CatalogDB.Result = .{};
+        var reader: CatalogDB.ReadContext = .{};
+    };
+    try S.db.execute("CREATE TABLE ac (aa TEXT, CONSTRAINT ac_check CHECK (aa IS NOT NULL))", &S.result);
+    try S.db.execute("CREATE TABLE bc (bb TEXT) INHERITS (ac)", &S.result);
+    try S.db.execute("CREATE SCHEMA other", &S.result);
+    try S.db.execute("CREATE TABLE other.hid (x INT)", &S.result);
+    const deparsed = [_][]const u8{
+        "SELECT pg_get_expr(pgc.conbin, pc.oid) FROM pg_class pc JOIN pg_constraint pgc ON pgc.conrelid = pc.oid WHERE pc.relname = 'ac'",
+        "SELECT pg_get_expr(pgc.conbin, pc.oid) FROM pg_class pc LEFT JOIN pg_constraint pgc ON pgc.conrelid = pc.oid WHERE pc.relname = 'ac'",
+        "SELECT pg_get_expr(pgc.conbin, pc.oid) FROM pg_class pc, pg_constraint pgc WHERE pgc.conrelid = pc.oid AND pc.relname = 'ac'",
+        "SELECT pg_get_expr(conbin, oid) FROM (SELECT pc.oid, pgc.conbin FROM pg_class pc JOIN pg_constraint pgc ON pgc.conrelid = pc.oid WHERE pc.relname = 'ac') s",
+        "SELECT pg_get_expr(conbin, conrelid) FROM pg_constraint WHERE conname = 'ac_check' AND conrelid = (SELECT oid FROM pg_class WHERE relname = 'ac')",
+    };
+    for (deparsed) |query| {
+        try check(refused(S.reader.execute(&S.db, query, .{ .csn = S.db.csn }, &S.result)));
+        try S.db.execute(query, &S.result);
+        try check(S.result.row_count == 1);
+        try same(S.result.row(0)[0].text.slice(), "(aa IS NOT NULL)");
+    }
+    // reg* values print as names (schema-qualified off the search path).
+    S.db.installOutputHooks();
+    const named = [_]struct { query: []const u8, text: []const u8 }{
+        .{ .query = "SELECT inhrelid::regclass FROM pg_inherits", .text = "bc" },
+        .{ .query = "SELECT c.oid::regclass FROM pg_class c WHERE c.relname = 'ac'", .text = "ac" },
+        .{ .query = "SELECT c.oid::regclass FROM pg_class c WHERE c.relname = 'hid'", .text = "other.hid" },
+        .{ .query = "SELECT typnamespace::regnamespace FROM pg_type WHERE typname = 'int4'", .text = "pg_catalog" },
+        .{ .query = "SELECT t::regtype FROM (VALUES (23::oid)) v(t)", .text = "integer" },
+    };
+    for (named) |item| {
+        try check(refused(S.reader.execute(&S.db, item.query, .{ .csn = S.db.csn }, &S.result)));
+        try S.db.execute(item.query, &S.result);
+        try check(S.result.row_count == 1);
+        var buffer: [128]u8 = undefined;
+        const length = (try S.result.formatNominalTextIn(0, &S.result.row(0)[0], &S.db.session, &buffer)) orelse return error.SqlContractFailed;
+        try same(buffer[0..length], item.text);
+    }
+    // A user type's regtype input needs the hook too (42704 detached); a
+    // built-in type's does not.
+    try S.db.execute("CREATE TYPE rainbow AS ENUM ('red', 'blue')", &S.result);
+    const enum_count = "SELECT COUNT(*) FROM pg_enum WHERE enumtypid = 'rainbow'::regtype";
+    try check(refused(S.reader.execute(&S.db, enum_count, .{ .csn = S.db.csn }, &S.result)));
+    try S.db.execute(enum_count, &S.result);
+    try check(S.result.row_count == 1 and S.result.row(0)[0].integer == 2);
+    // regtype output goes through the catalog hook (zpm#442 refuses it
+    // detached, built-in names included); the serialized path answers.
+    try check(refused(S.reader.execute(&S.db, "SELECT 'integer'::regtype::text", .{ .csn = S.db.csn }, &S.result)));
+    try S.db.execute("SELECT 'integer'::regtype::text", &S.result);
+    try same(S.result.row(0)[0].text.slice(), "integer");
+    // In an IN list a string literal is the reg type's input (a name).
+    for ([_]struct { query: []const u8, count: i64 }{
+        .{ .query = "SELECT COUNT(*) FROM pg_constraint WHERE conrelid::regclass IN ('ac', 'bc')", .count = 2 },
+        .{ .query = "SELECT COUNT(*) FROM pg_class WHERE oid::regclass IN ('other.hid')", .count = 1 },
+        .{ .query = "SELECT COUNT(*) FROM pg_namespace WHERE oid::regnamespace IN ('other', 'pg_catalog')", .count = 2 },
+        .{ .query = "SELECT COUNT(*) FROM (VALUES (23::oid), (25::oid)) v(t) WHERE t::regtype IN ('integer')", .count = 1 },
+    }) |item| {
+        S.db.execute(item.query, &S.result) catch |err| {
+            std.debug.print("reg literal input: {s}: {s}\n", .{ item.query, @errorName(err) });
+            return err;
+        };
+        try check(S.result.row_count == 1 and S.result.row(0)[0].integer == item.count);
+    }
+    // `=` is oideq in PostgreSQL: the literal is oid text there (22P02).
+    if (S.db.execute("SELECT COUNT(*) FROM pg_constraint WHERE conrelid::regclass = 'bc'", &S.result)) |_| try check(false) else |err| try check(err != error.TableNotFound);
+    // A name that is no relation is 42P01, as regclassin reports it.
+    if (S.db.execute("SELECT COUNT(*) FROM pg_class WHERE oid::regclass IN ('ac', 'nosuch')", &S.result)) |_| try check(false) else |err| try check(err == error.TableNotFound);
+    // Plain OIDs and other catalog columns still read detached.
+    try S.reader.execute(&S.db, "SELECT inhrelid FROM pg_inherits", .{ .csn = S.db.csn }, &S.result);
+    try check(S.result.row_count == 1);
+}
+
 /// DateStyle output (ISO, Postgres, SQL, German with MDY/DMY/YMD) and
 /// PostgreSQL's date/time input decoding under each field order.
 fn dateStyles() !void {
@@ -858,6 +943,7 @@ pub fn main(init: std.process.Init) !void {
     try postgresIntegers();
     try commitBoundary();
     try preparsedStatements();
+    try detachedCatalogHooks();
     try dateStyles();
     var buffer: [256]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql\",\"pass\":true,\"cases\":{d},\"assertions\":{d},\"statements\":{d},\"fuzz_inputs\":{d},\"database_bytes\":{d}}}\n", .{ cases, assertions, statements, fuzz_inputs, @sizeOf(DB) });

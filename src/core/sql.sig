@@ -2550,6 +2550,13 @@ pub fn Database(comptime config: Config) type {
                     if (node.ty == .regproc or types.elementType(node.ty) == .regproc) return error.UnsupportedStatement;
                     // A user type's regtype name needs the catalog hook (S071).
                     if (node.ty == .regtype or types.elementType(node.ty) == .regtype) return error.UnsupportedStatement;
+                    // A regclass / regtype / regnamespace / regprocedure /
+                    // regrole value prints its object's name through the
+                    // catalog hooks, which a detached read lacks: its
+                    // output would be the bare number. A literal naming a
+                    // built-in type (`'integer'::regtype`) needs no hook.
+                    if (node.reg != .none and !(node.reg == .regtype and builtinRegtype(self.workspace.nodes.nodes[0..self.workspace.nodes.len], expanded, &node)))
+                        return error.UnsupportedStatement;
                     // CoerceToDomain checks through the database's domain hook.
                     if (node.domain_cast) return error.UnsupportedStatement;
                     switch(node.func) {
@@ -2576,6 +2583,9 @@ pub fn Database(comptime config: Config) type {
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
+                        // pg_get_expr deparses through the catalog hook; a
+                        // user type's name (format_type) too.
+                        .pg_get_expr,.format_type=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
                         .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
                         .pg_try_advisory_lock,.pg_try_advisory_lock_shared,
@@ -2596,6 +2606,18 @@ pub fn Database(comptime config: Config) type {
                 };
                 self.prepared=switch(bound){.select=>|select| .{.simple=select},.query=>|root| .{.general=root},else=>return error.UnsupportedStatement};
                 self.database=db;self.source=source;self.effective=expanded;self.snapshot=snapshot;
+            }
+
+            /// `'name'::regtype` / to_regtype('name') of a built-in type:
+            /// resolved without the catalog hook.
+            fn builtinRegtype(nodes: []const ast.Node, source: []const u8, node: *const ast.Node) bool {
+                if (node.kind != .function or (node.func != .regtype_in and node.func != .to_regtype) or node.b == ast.none) return false;
+                const argument = &nodes[node.b];
+                if (argument.kind != .text_literal or E.longLiteral(argument.text)) return false;
+                const text = E.literalText(source, argument.text);
+                if (types.typeByName(text.slice()) != null) return true;
+                _ = types.regtypeInput(text.slice()) catch return false;
+                return true;
             }
 
             fn directColumn(node: *const ast.Node, count: usize) bool {
