@@ -925,7 +925,7 @@ pub fn Store(comptime Raw: type) type {
                 return label.len;
             }
             const rule = Raw.tzif.parsePosix(name) catch return error.InvalidSettingValue;
-            zone.* = if (rule.has_dst) .{ .kind = .posix, .posix = rule } else .{ .kind = .fixed, .offset = rule.std_offset, .posix = rule };
+            zone.* = if (rule.has_dst) .{ .kind = .posix, .posix = rule } else .{ .kind = .fixed, .offset = rule.std_offset, .posix = rule, .named = true };
             for (name, 0..) |byte, index| spelled[index] = upper(byte);
             return name.len;
         }

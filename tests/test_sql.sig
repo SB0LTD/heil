@@ -720,7 +720,9 @@ fn dateStyles() !void {
     try same(T.formatTimestampStyle(summer, &plus5, .{ .style = .postgres }, &buffer), "Sat Jul 01 09:00:00 2000 +05");
     const minus530: T.Zone = .{ .kind = .fixed, .offset = -(5 * 3600 + 1800) };
     try same(T.formatTimestampStyle(summer, &minus530, .{ .style = .postgres }, &buffer), "Fri Jun 30 22:30:00 2000 -05:30");
-    const named: T.Zone = .{ .kind = .fixed, .offset = -3 * 3600, .posix = try sql.tzif.parsePosix("UTC+3") };
+    const named: T.Zone = .{ .kind = .fixed, .offset = -3 * 3600, .posix = try sql.tzif.parsePosix("UTC+3"), .named = true };
+    const unnamed: T.Zone = .{ .kind = .fixed, .offset = -2 * 3600, .posix = try sql.tzif.parsePosix("+02:00"), .named = true };
+    try same(T.formatTimestampStyle(summer, &unnamed, .{ .style = .postgres }, &buffer), "Sat Jul 01 02:00:00 2000 ");
     try same(T.formatTimestampStyle(summer, &named, .{ .style = .postgres }, &buffer), "Sat Jul 01 01:00:00 2000 UTC");
     // SHOW DateStyle and check_datestyle.
     try same((T.Style{ .style = .postgres }).text(), "Postgres, MDY");

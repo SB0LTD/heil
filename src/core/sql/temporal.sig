@@ -64,6 +64,9 @@ pub const Zone = struct {
     posix: tzif.Posix = .{},
     /// Validated TZif bytes owned by the caller (kind tzif).
     bytes: []const u8 = &.{},
+    /// A fixed zone spelled as a TZ string: its abbreviation is
+    /// posix.std_name (possibly empty, as for '+02:00'), not the offset.
+    named: bool = false,
 };
 
 /// Caller-supplied zone-name lookup (store/RAMSQL zone provider).
@@ -637,7 +640,7 @@ pub fn zoneAbbrev(zone: *const Zone, utc_us: i64, out: *tzif.Name) void {
             out.len = 3;
         },
         .fixed => {
-            if (zone.posix.std_name.len != 0) {
+            if (zone.named) {
                 out.* = zone.posix.std_name;
                 return;
             }
@@ -670,7 +673,7 @@ pub fn zoneAbbrev(zone: *const Zone, utc_us: i64, out: *tzif.Name) void {
 pub fn zoneAbbrevKnown(zone: *const Zone, upper: []const u8) ?tzif.Known {
     return switch (zone.kind) {
         .utc => if (types.same(upper, "UTC")) .{ .fixed = true, .offset = 0, .dst = false } else null,
-        .fixed => if (zone.posix.std_name.len != 0 and types.same(zone.posix.std_name.slice(), upper))
+        .fixed => if (zone.named and zone.posix.std_name.len != 0 and types.same(zone.posix.std_name.slice(), upper))
             .{ .fixed = true, .offset = zone.offset, .dst = false }
         else
             null,
@@ -780,13 +783,9 @@ pub fn formatTimestampStyle(us: i64, zone: ?*const Zone, style: Style, buffer: [
             if (zone) |z| {
                 var name: tzif.Name = .{};
                 zoneAbbrev(z, us, &name);
-                if (name.len != 0) {
-                    out.byte(' ');
-                    out.text(name.slice());
-                } else {
-                    if (style.style == .postgres) out.byte(' ');
-                    writeOffset(&out, offset);
-                }
+                // Every zone has a name here (pg_localtime's tm_zone).
+                out.byte(' ');
+                out.text(name.slice());
             }
         },
     }
