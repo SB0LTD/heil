@@ -5864,7 +5864,11 @@ pub fn Database(comptime config: Config) type {
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
-            try B.bindInto(&context, &statement_copy, &bound);
+            // NOTICEs binding raised precede its error, as PostgreSQL's.
+            B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                self.flushPendingNotices();
+                return err;
+            };
             self.flushPendingNotices();
             if (self.workspace.view_check_count != 0) try self.bindViewChecks(&context, &bound);
             if (self.txs[slot].read_only and (explain == null or explain.?.analyze) and !self.temporaryTarget(&bound)) readOnlyCheck(&bound, &self.workspace.plans) catch return self.readOnlyFailure(parsed);
@@ -6137,17 +6141,18 @@ pub fn Database(comptime config: Config) type {
         /// `root` and its descendants depth first, each table's children
         /// by OID, a child once per inheritance path (PostgreSQL's
         /// recursion of ALTER TABLE ADD COLUMN).
-        fn familyPaths(self: *const Self, root: usize, snap: Snapshot, out: *[config.tables]usize) usize {
+        fn familyPaths(self: *const Self, root: usize, snap: Snapshot, out: *[config.tables]usize, depths: *[config.tables]u8) usize {
             var relations: [K.relation_rows]K.Found = undefined;
             const relation_count = self.catalog.visibleRelations(snap, &relations);
             var count: usize = 0;
-            self.familyPathsFrom(relations[0..relation_count], root, out, &count, 0);
+            self.familyPathsFrom(relations[0..relation_count], root, out, depths, &count, 0);
             return count;
         }
 
-        fn familyPathsFrom(self: *const Self, relations: []const K.Found, at: usize, out: *[config.tables]usize, count: *usize, depth: usize) void {
+        fn familyPathsFrom(self: *const Self, relations: []const K.Found, at: usize, out: *[config.tables]usize, depths: *[config.tables]u8, count: *usize, depth: usize) void {
             if (count.* == out.len or depth > 32) return;
             out[count.*] = at;
+            depths[count.*] = @intCast(depth);
             count.* += 1;
             const oid = self.tables[at].oid;
             var last: u32 = 0;
@@ -6162,7 +6167,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 const child = next orelse return;
                 last = self.tables[child].oid;
-                self.familyPathsFrom(relations, child, out, count, depth + 1);
+                self.familyPathsFrom(relations, child, out, depths, count, depth + 1);
             }
         }
 
@@ -6196,18 +6201,51 @@ pub fn Database(comptime config: Config) type {
             // ADD COLUMN visits a child once per inheritance path, depth
             // first (later visits merge, ATExecAddColumn); other actions
             // once per member.
+            var columns_only = true;
+            var added: [config.columns]Name = undefined;
+            var added_count: usize = 0;
             const adds_only = blk: {
                 const top = try P.parseTopWithOptions(source, self.workspace.pool(), .{ .mode = .standard, .dialect = self.dialect });
                 if (top.command != .alter_table) break :blk false;
                 const actions = self.workspace.pool().actionsOf(top.command.alter_table.actions);
-                for (actions) |*action| if (action.* != .add_column and action.* != .add_constraint) break :blk false;
+                for (actions) |*action| switch (action.*) {
+                    .add_column => |*add| if (added_count < added.len) {
+                        added[added_count] = B.identName(source, add.column.name);
+                        added_count += 1;
+                    },
+                    .add_constraint => columns_only = false,
+                    else => break :blk false,
+                };
                 break :blk true;
             };
-            const count = if (adds_only) self.familyPaths(root, snap, &members) else self.familyMembers(root, snap, &members);
+            var depths: [config.tables]u8 = undefined;
+            const count = if (adds_only) self.familyPaths(root, snap, &members, &depths) else self.familyMembers(root, snap, &members);
+            // ADD COLUMN merging into a child's existing column does not
+            // recurse below it (ATExecAddColumn): paths under it are skipped.
+            var pruned_below: ?u8 = null;
+            var visited: [config.tables]bool = @splat(false);
             for (members[1..count], 1..) |member, at| {
+                if (adds_only and columns_only) {
+                    if (pruned_below) |depth| {
+                        if (depths[at] > depth) continue;
+                        pruned_below = null;
+                    }
+                }
                 // A child reached again only merges (its NOTICEs and type
                 // checks come from binding): nothing to write.
-                const revisit = std.mem.indexOfScalar(usize, members[0..at], member) != null;
+                var revisit = false;
+                for (members[1..at], visited[1..at]) |earlier, seen| revisit = revisit or (seen and earlier == member);
+                visited[at] = true;
+                if (adds_only and columns_only) {
+                    var merges = true;
+                    for (added[0..added_count]) |name| {
+                        var present = false;
+                        const table = &self.tables[member];
+                        for (table.columns[0..table.column_count]) |*column| present = present or types.same(column.name.slice(), name.slice());
+                        merges = merges and present;
+                    }
+                    if (revisit or merges) pruned_below = depths[at];
+                }
                 const top = try P.parseTopWithOptions(source, self.workspace.pool(), .{ .mode = .standard, .dialect = self.dialect });
                 var statement_copy = top.command;
                 var context = self.bindContext(source, .standard, snap);
@@ -6215,14 +6253,26 @@ pub fn Database(comptime config: Config) type {
                 const ddl_mark = self.ddl.len;
                 defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
-                try B.bindInto(&context, &statement_copy, &bound);
-                // A member's merge NOTICEs, in recursion order.
-                self.flushPendingNotices();
+                B.bindInto(&context, &statement_copy, &bound) catch |err| {
+                    self.pending_notices.sortByGroup();
+                    self.flushPendingNotices();
+                    return err;
+                };
+                // A member's merge NOTICEs, in recursion order; ADD COLUMN
+                // recursion sends them column by column (one recursion per
+                // action in PostgreSQL).
+                if (!adds_only) self.flushPendingNotices();
                 if (bound != .alter_table) return error.UnsupportedStatement;
                 if (revisit) continue;
                 try self.checkPrivileges(&bound, snap);
-                try self.alterTable(slot, bound.alter_table, snap);
+                self.alterTable(slot, bound.alter_table, snap) catch |err| {
+                    self.pending_notices.sortByGroup();
+                    self.flushPendingNotices();
+                    return err;
+                };
             }
+            self.pending_notices.sortByGroup();
+            self.flushPendingNotices();
         }
 
         /// Parses and binds `original` again with `member` as its target
@@ -19074,7 +19124,7 @@ pub fn Database(comptime config: Config) type {
                             try self.constraintRow(sink, table, constraint.oid, constraint.name.slice(), constraint, constraint.kind, snapshot, pool);
                         }
                         if (table.relkind == 'r' or table.relkind == 'p') for (table.columns[0..table.column_count], 1..) |*column, attnum| {
-                            if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, attributeIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot));
+                            if (column.not_null) try notNullRow(sink, table, B.notNullName(table.name, column).slice(), attnum, notNullIsLocal(table, column), self.inheritedNotNullCount(table, column.name.slice(), snapshot), column.not_null_no_inherit);
                         };
                     },
                     .pg_indexes => {
@@ -19828,7 +19878,14 @@ pub fn Database(comptime config: Config) type {
             var ff: V.Text = .{};
             const local = kind != .check or constraint == null or !constraint.?.inherited;
             const inherited_count: u16 = if (kind == .check) self.inheritedConstraintCount(table, name, snapshot) else 0;
-            const no_inherit = kind == .check and constraint != null and constraint.?.no_inherit;
+            // Index constraints and foreign keys never reach inheritance
+            // children (index_constraint_create, addFkConstraint); a
+            // partition's come from its parent's.
+            const no_inherit = switch (kind) {
+                .check => constraint != null and constraint.?.no_inherit,
+                .primary, .unique, .exclusion => table.partition.bound == .none,
+                .foreign => table.partition.bound == .none and table.relkind != 'p',
+            };
             try sink.add(&.{
                 intCell(oid), nameCell(name), intCell(table.namespace), .{ .pg_internal_char = label },
                 boolCell(deferrable), boolCell(deferred), boolCell(enforced), boolCell(validated),
@@ -19873,20 +19930,29 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        fn notNullRow(sink: *X.RowSink, table: *const S.Table, name: []const u8, attnum: usize, local: bool, inherited_count: u16) Error!void {
+        /// conislocal of a column's NOT NULL constraint: a partition's
+        /// are its parent's; an inheritance child's are local unless only
+        /// inherited.
+        fn notNullIsLocal(table: *const S.Table, column: *const V.Column) bool {
+            if (table.parent != 0 and table.partition.bound != .none) return false;
+            return !column.not_null_inherited_only;
+        }
+
+        fn notNullRow(sink: *X.RowSink, table: *const S.Table, name: []const u8, attnum: usize, local: bool, inherited_count: u16, no_inherit: bool) Error!void {
             try sink.add(&.{
                 intCell(notNullOid(table, attnum)), nameCell(name), intCell(table.namespace), .{ .pg_internal_char = 'n' },
                 boolCell(false), boolCell(false), boolCell(true), boolCell(true),
                 intCell(table.oid), intCell(0), intCell(0), intCell(0), intCell(0),
                 .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' }, .{ .pg_internal_char = ' ' },
-                boolCell(local), intCell(inherited_count), boolCell(false), boolCell(false),
+                boolCell(local), intCell(inherited_count), boolCell(no_inherit), boolCell(false),
                 // conkey {attnum}; no referenced columns.
                 try attnumArray(&[1]S.ColumnNumber{@intCast(attnum - 1)}), .null_value,
                 .null_value, .null_value, .null_value, .null_value, .null_value, .null_value,
             });
         }
 
-        /// coninhcount of a NOT NULL constraint: parents with the column NOT NULL.
+        /// coninhcount of a NOT NULL constraint: parents with the column
+        /// NOT NULL (inheritably).
         fn inheritedNotNullCount(self: *const Self, table: *const S.Table, name: []const u8, snapshot: Snapshot) u16 {
             if (table.partition.bound != .none) return @intFromBool(table.parent != 0);
             var parents: [1 + S.more_parent_capacity]u32 = undefined;
@@ -19895,7 +19961,7 @@ pub fn Database(comptime config: Config) type {
                 const slot = self.visibleTableSlot(oid, snapshot) orelse continue;
                 const parent = &self.tables[slot];
                 for (parent.columns[0..parent.column_count]) |*column| {
-                    if (column.not_null and types.same(column.name.slice(), name)) {
+                    if (column.not_null and !column.not_null_no_inherit and types.same(column.name.slice(), name)) {
                         count += 1;
                         break;
                     }
@@ -31815,7 +31881,10 @@ pub fn Database(comptime config: Config) type {
         fn flushPendingNotices(self: *Self) void {
             const pending = &self.pending_notices;
             for (0..pending.count) |index| {
-                self.notice(.notice).state(&pending.items[index].state).message("{s}", .{pending.text(index)}).send();
+                const detail = pending.detailText(index);
+                if (detail.len != 0) {
+                    self.notice(.notice).state(&pending.items[index].state).message("{s}", .{pending.text(index)}).detail("{s}", .{detail}).send();
+                } else self.notice(.notice).state(&pending.items[index].state).message("{s}", .{pending.text(index)}).send();
             }
             pending.clear();
         }

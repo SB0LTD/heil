@@ -360,8 +360,11 @@ pub const Notice = struct {
 pub fn Pending(comptime entries: usize, comptime capacity: usize) type {
     return struct {
         const Self = @This();
-        const Item = struct { state: [5]u8, start: usize, len: usize };
+        const Item = struct { state: [5]u8, start: usize, len: usize, detail_len: usize = 0, group: u16 = 0 };
         count: usize = 0,
+        /// The group new notices join (an ALTER TABLE action's position:
+        /// a recursion's notices can be sent action by action).
+        group: u16 = 0,
         used: usize = 0,
         items: [entries]Item = undefined,
         bytes: [capacity]u8 = undefined,
@@ -369,6 +372,18 @@ pub fn Pending(comptime entries: usize, comptime capacity: usize) type {
         pub fn clear(self: *Self) void {
             self.count = 0;
             self.used = 0;
+            self.group = 0;
+        }
+
+        /// Orders the notices by group, keeping each group's order.
+        pub fn sortByGroup(self: *Self) void {
+            var at: usize = 1;
+            while (at < self.count) : (at += 1) {
+                const item = self.items[at];
+                var to = at;
+                while (to > 0 and self.items[to - 1].group > item.group) : (to -= 1) self.items[to] = self.items[to - 1];
+                self.items[to] = item;
+            }
         }
 
         pub fn add(self: *Self, state: *const [5]u8, comptime format: []const u8, args: anytype) void {
@@ -376,14 +391,31 @@ pub fn Pending(comptime entries: usize, comptime capacity: usize) type {
             var writer: std.Io.Writer = .fixed(self.bytes[self.used..]);
             writer.print(format, args) catch {};
             const length = utf8Complete(self.bytes[self.used..][0..writer.end]);
-            self.items[self.count] = .{ .state = state.*, .start = self.used, .len = length };
+            self.items[self.count] = .{ .state = state.*, .start = self.used, .len = length, .group = self.group };
             self.used += length;
             self.count += 1;
+        }
+
+        /// As `add`, with a DETAIL line.
+        pub fn addDetail(self: *Self, state: *const [5]u8, comptime format: []const u8, args: anytype, detail_text: []const u8) void {
+            const before = self.count;
+            self.add(state, format, args);
+            if (self.count == before) return;
+            const room = self.bytes.len - self.used;
+            const length = utf8Complete(detail_text[0..@min(detail_text.len, room)]);
+            @memcpy(self.bytes[self.used..][0..length], detail_text[0..length]);
+            self.items[self.count - 1].detail_len = length;
+            self.used += length;
         }
 
         pub fn text(self: *const Self, index: usize) []const u8 {
             const item = &self.items[index];
             return self.bytes[item.start..][0..item.len];
+        }
+
+        pub fn detailText(self: *const Self, index: usize) []const u8 {
+            const item = &self.items[index];
+            return self.bytes[item.start + item.len ..][0..item.detail_len];
         }
     };
 }

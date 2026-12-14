@@ -1648,7 +1648,9 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 if (try self.takeRaw("add")) {
                     if (try self.tableConstraint()) |constraint| {
-                        try self.pushAlterConstraint(&out, constraint);
+                        if (constraint.not_null_column) |column| {
+                            try self.pushAction(&out, .{ .add_not_null = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit } });
+                        } else try self.pushAlterConstraint(&out, constraint);
                     } else {
                         _ = try self.takeRaw("column");
                         const conditional = try self.ifNotExists();
@@ -1664,6 +1666,19 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.advance();
                     try self.advance();
                     const constraint = try self.identifier();
+                    // [NO] INHERIT (a NOT NULL constraint).
+                    if (try self.takeRaw("inherit")) {
+                        try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = true } });
+                        if (!try self.takeSymbol(.comma)) break;
+                        continue;
+                    }
+                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
+                        try self.advance();
+                        try self.advance();
+                        try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = false } });
+                        if (!try self.takeSymbol(.comma)) break;
+                        continue;
+                    }
                     // [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}] (ddl-alter, wave 5).
                     var deferral: Ast.AlterAction = .{ .alter_deferrable = .{ .name = constraint } };
                     const timing = &deferral.alter_deferrable;
@@ -3443,10 +3458,22 @@ pub fn Parser(comptime config: types.Config) type {
                 const next = try self.peek();
                 const paren = next.kind == .symbol and next.symbol == .lparen;
                 const starts = (self.rawWord("check") and paren) or (self.rawWord("unique") and (paren or next.isWord("NULLS"))) or self.isWord("PRIMARY") or
-                    (self.rawWord("foreign") and next.isWord("KEY")) or (self.isWord("EXCLUDE") and (paren or next.isWord("USING")));
+                    (self.rawWord("foreign") and next.isWord("KEY")) or (self.isWord("EXCLUDE") and (paren or next.isWord("USING"))) or
+                    (self.isWord("NOT") and next.isWord("NULL"));
                 if (!starts) return null;
             }
             if (try self.takeRaw("check")) return try self.checkConstraint(name);
+            // [CONSTRAINT name] NOT NULL column [NO INHERIT].
+            if (try self.takeWord("NOT")) {
+                try self.expectWord("NULL");
+                var out: Ast.ConstraintDef = .{ .name = name, .kind = .check, .not_null_column = try self.identifier() };
+                if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
+                    try self.advance();
+                    try self.advance();
+                    out.no_inherit = true;
+                }
+                return out;
+            }
             if (try self.takeRaw("unique")) {
                 var out: Ast.ConstraintDef = .{ .name = name, .kind = .unique, .nulls_not_distinct = try self.nullsDistinct() };
                 try self.keyColumns(&out);
@@ -3652,6 +3679,11 @@ pub fn Parser(comptime config: types.Config) type {
                     has_not_null = true;
                     column.not_null = true;
                     if (name != null) column.not_null_name = name;
+                    if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
+                        try self.advance();
+                        try self.advance();
+                        column.not_null_no_inherit = true;
+                    }
                 } else if (try self.takeWord("PRIMARY")) {
                     // Multiple primary keys: 42P16, as PostgreSQL (ddl-dml).
                     if (has_primary.*) {if(if_not_exists) invalid.*=true else return error.InvalidTableDefinition;}
@@ -3771,6 +3803,13 @@ pub fn Parser(comptime config: types.Config) type {
                     continue;
                 }
                 if (try self.tableConstraint()) |constraint| {
+                    if (constraint.not_null_column) |column| {
+                        if (out.not_null_count == ast.not_null_elements) return error.UnsupportedStatement;
+                        out.not_nulls[out.not_null_count] = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit };
+                        out.not_null_count += 1;
+                        if (!try self.takeSymbol(.comma)) break;
+                        continue;
+                    }
                     if (constraint.kind == .primary) {
                         if (has_primary) {if(out.if_not_exists) out.invalid_definition=true else return error.InvalidTableDefinition;}
                         has_primary = true;
@@ -3784,8 +3823,6 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
-            // A table without columns is outside the subset.
-            if (empty and !self.rawWord("inherits")) return error.UnsupportedStatement;
             if (self.mode == .standard and try self.takeRaw("inherits")) {
                 try self.expectSymbol(.lparen);
                 out.inherits = try self.qualifiedName();

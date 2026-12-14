@@ -404,7 +404,8 @@ fn inheritsMerge() !void {
     try run("CREATE TABLE pa1 PARTITION OF pa FOR VALUES IN (1)");
     try rejects("CREATE TABLE bad () INHERITS (pa)", error.WrongObjectType, names, "m;mc;mc4;me");
     try rejects("CREATE TABLE bad () INHERITS (pa1)", error.WrongObjectType, names, "m;mc;mc4;me");
-    try rejects("CREATE TABLE bad ()", error.UnsupportedStatement, names, "m;mc;mc4;me");
+    try run("CREATE TABLE bad ()");
+    try run("DROP TABLE bad");
     try sameState(&.{ columns, "SELECT * FROM m ORDER BY id", names });
 }
 
@@ -501,6 +502,97 @@ fn multipleInheritance() !void {
     try expect(family_checks, "ac|ac_a1_check|t|0;ac|both_ck|t|0;ac|later_ck|t|0;bc|ac_a1_check|f|1;bc|both_ck|t|1;bc|later_ck|t|1");
     // Parent and child dropped together need no CASCADE.
     try run("DROP TABLE ac, bc");
+}
+
+/// NOT NULL constraints as inheritable objects (PostgreSQL 18): names,
+/// conislocal / coninhcount / connoinherit, NO INHERIT, merging, SET / DROP
+/// NOT NULL recursion, ADD NOT NULL and ALTER CONSTRAINT [NO] INHERIT.
+fn notNullInheritance() !void {
+    reset();
+    const nn = "SELECT conrelid::regclass::text, conname, coninhcount, conislocal, connoinherit FROM pg_constraint WHERE contype = 'n' ORDER BY 1, 2";
+    try run("CREATE TABLE pp1 (f1 INT)");
+    try run("CREATE TABLE cc1 (f2 TEXT) INHERITS (pp1)");
+    try run("CREATE TABLE cc2 (f4 INT) INHERITS (pp1, cc1)");
+    try run("ALTER TABLE pp1 ALTER f1 SET NOT NULL");
+    try expect(nn, "cc1|pp1_f1_not_null|1|f|f;cc2|pp1_f1_not_null|2|f|f;pp1|pp1_f1_not_null|0|t|f");
+    try run("ALTER TABLE cc1 ADD COLUMN a2 INT CONSTRAINT nn NOT NULL");
+    try expect(nn, "cc1|nn|0|t|f;cc1|pp1_f1_not_null|1|f|f;cc2|nn|1|f|f;cc2|pp1_f1_not_null|2|f|f;pp1|pp1_f1_not_null|0|t|f");
+    // Inherited constraints stay (42P16); NO INHERIT cannot change (55000).
+    try rejects("ALTER TABLE cc2 ADD NOT NULL a2 NO INHERIT", error.ObjectNotInPrerequisiteState, "SELECT count(*) FROM pg_constraint WHERE contype = 'n'", "5");
+    try rejects("ALTER TABLE cc2 ALTER COLUMN a2 DROP NOT NULL", error.InvalidTableDefinition, "SELECT count(*) FROM pg_constraint WHERE contype = 'n'", "5");
+    try rejects("CREATE TABLE cc3 (a2 INT NOT NULL NO INHERIT) INHERITS (cc1)", error.TypeMismatch, "SELECT count(*) FROM pg_constraint WHERE contype = 'n'", "5");
+    // Dropping the parent's drops the inherited-only copies.
+    try run("ALTER TABLE cc1 ALTER COLUMN a2 DROP NOT NULL");
+    try run("ALTER TABLE pp1 ALTER COLUMN f1 DROP NOT NULL");
+    try expect(nn, "");
+    try sameState(&.{nn});
+    try run("DROP TABLE pp1 CASCADE");
+    // Same names in two parents; a local constraint merges.
+    try run("CREATE TABLE ip1 (a INT CONSTRAINT nn NOT NULL)");
+    try run("CREATE TABLE ip2 (b INT CONSTRAINT nn NOT NULL)");
+    try run("CREATE TABLE ic1 () INHERITS (ip1, ip2)");
+    try run("CREATE TABLE ic2 (CONSTRAINT foo NOT NULL a) INHERITS (ip1, ip2)");
+    try expect(nn, "ic1|ic1_b_not_null|1|f|f;ic1|nn|1|f|f;ic2|foo|1|t|f;ic2|nn|1|f|f;ip1|nn|0|t|f;ip2|nn|0|t|f");
+    try run("ALTER TABLE ic2 NO INHERIT ip2");
+    try expect(nn, "ic1|ic1_b_not_null|1|f|f;ic1|nn|1|f|f;ic2|foo|1|t|f;ic2|nn|0|t|f;ip1|nn|0|t|f;ip2|nn|0|t|f");
+    try run("DROP TABLE ip1, ip2, ic1, ic2");
+    // NOT NULL NO INHERIT stays with the parent; conflicting flags (42601).
+    try run("CREATE TABLE np (a INT)");
+    try run("CREATE TABLE nc () INHERITS (np)");
+    try run("ALTER TABLE np ADD NOT NULL a NO INHERIT");
+    try run("CREATE TABLE nc2 () INHERITS (np)");
+    try expect(nn, "np|np_a_not_null|0|t|t");
+    try rejects("ALTER TABLE np ADD CONSTRAINT nna NOT NULL a", error.ObjectNotInPrerequisiteState, nn, "np|np_a_not_null|0|t|t");
+    try rejects("ALTER TABLE np ALTER a SET NOT NULL", error.ObjectNotInPrerequisiteState, nn, "np|np_a_not_null|0|t|t");
+    try rejects("CREATE TABLE n1 (a INT PRIMARY KEY, NOT NULL a NO INHERIT)", error.Syntax, nn, "np|np_a_not_null|0|t|t");
+    try rejects("CREATE TABLE n3 (a INT NOT NULL, NOT NULL a NO INHERIT)", error.Syntax, nn, "np|np_a_not_null|0|t|t");
+    // ALTER CONSTRAINT INHERIT reaches the children (validated, named
+    // like the root's); NO INHERIT leaves direct children their own.
+    try run("ALTER TABLE np ALTER CONSTRAINT np_a_not_null INHERIT");
+    try expect(nn, "nc|np_a_not_null|1|f|f;nc2|np_a_not_null|1|f|f;np|np_a_not_null|0|t|f");
+    try run("ALTER TABLE np ALTER CONSTRAINT np_a_not_null NO INHERIT");
+    try expect(nn, "nc|np_a_not_null|0|t|f;nc2|np_a_not_null|0|t|f;np|np_a_not_null|0|t|t");
+    try rejects("ALTER TABLE np ALTER CONSTRAINT foo INHERIT", error.UndefinedObject, nn, "nc|np_a_not_null|0|t|f;nc2|np_a_not_null|0|t|f;np|np_a_not_null|0|t|t");
+    try run("ALTER TABLE np DROP CONSTRAINT np_a_not_null");
+    try expect(nn, "nc|np_a_not_null|0|t|f;nc2|np_a_not_null|0|t|f");
+    try sameState(&.{nn});
+    try run("DROP TABLE np CASCADE");
+    // INHERIT needs the child's NOT NULL (42804), not a NO INHERIT one.
+    try run("CREATE TABLE hp (a INT NOT NULL)");
+    try run("CREATE TABLE hc (a INT)");
+    try rejects("ALTER TABLE hc INHERIT hp", error.TypeMismatch, nn, "hp|hp_a_not_null|0|t|f");
+    try run("DROP TABLE hc");
+    try run("CREATE TABLE hc (a INT NOT NULL NO INHERIT)");
+    try rejects("ALTER TABLE hc INHERIT hp", error.InvalidObjectDefinition, nn, "hc|hc_a_not_null|0|t|t;hp|hp_a_not_null|0|t|f");
+    try run("ALTER TABLE hc ALTER CONSTRAINT hc_a_not_null INHERIT");
+    try run("ALTER TABLE hc INHERIT hp");
+    try expect(nn, "hc|hc_a_not_null|1|t|f;hp|hp_a_not_null|0|t|f");
+    try sameState(&.{nn});
+    try run("DROP TABLE hp, hc");
+    // A table without columns, and a family growing columns from one.
+    try run("CREATE TABLE z0 ()");
+    try run("CREATE TABLE z1 () INHERITS (z0)");
+    try run("INSERT INTO z0 DEFAULT VALUES");
+    try expect("SELECT count(*) FROM z0", "1");
+    try run("ALTER TABLE z0 ADD COLUMN i INT, ADD COLUMN j BIGINT DEFAULT 1");
+    try run("INSERT INTO z1 (i) VALUES (5)");
+    try expect("SELECT tableoid::regclass::text, i, j FROM z0 ORDER BY 1", "z0|NULL|1;z1|5|1");
+    try sameState(&.{"SELECT tableoid::regclass::text, i, j FROM z0 ORDER BY 1"});
+    // A child's row type converts to an ancestor's.
+    try run("CREATE TABLE z2 () INHERITS (z1)");
+    try run("INSERT INTO z2 VALUES (7, 8)");
+    try expect("SELECT z2::z0 FROM z2", "(7,8)");
+    try expect("SELECT NULL::z2::z0 IS NULL", "t");
+    try run("DROP TABLE z0 CASCADE");
+    // ADD COLUMN ... NOT NULL merging into a child's column reaches a
+    // grandchild once.
+    try run("CREATE TABLE w0 ()");
+    try run("CREATE TABLE w1 (i INT) INHERITS (w0)");
+    try run("CREATE TABLE w2 () INHERITS (w0, w1)");
+    try run("ALTER TABLE w0 ADD COLUMN i INT NOT NULL");
+    try expect(nn, "w0|w0_i_not_null|0|t|f;w1|w0_i_not_null|1|f|f;w2|w0_i_not_null|2|f|f");
+    try sameState(&.{nn});
+    try run("DROP TABLE w0, w1, w2");
 }
 
 // ---- ATTACH / DETACH PARTITION -------------------------------------------------
@@ -895,6 +987,7 @@ pub fn main() !void {
     try rowMovement();
     try inheritsMerge();
     try multipleInheritance();
+    try notNullInheritance();
     try attachDetach();
     try partitionKeys();
     try foreignKeyTiming();

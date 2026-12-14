@@ -256,9 +256,11 @@ pub const wide_format_version: u16 = 10;
 /// Table inheritance (regress lane): version 10 (wide numbers) plus, after
 /// the version-8 column entries, the INHERITS parents after the first
 /// (count u8 + OIDs u32), one byte per column (1: inherited only, not
-/// local) and one byte per written constraint (1: NO INHERIT, 2:
-/// inherited only). Written only when a definition has any of them:
-/// older definitions stay byte-identical.
+/// local; 2: its NOT NULL constraint inherited only; 4: its NOT NULL
+/// constraint NO INHERIT) and one byte per written constraint (1: NO INHERIT, 2:
+/// inherited only). Written only when a definition has any of them (or
+/// no columns at all, which only this format allows): older definitions
+/// stay byte-identical.
 pub const inheritance_format_version: u16 = 11;
 const enum_array_type: u32 = 0xffff_fffc;
 
@@ -954,7 +956,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u8, table.more_parent_count);
                 for (table.more_parents[0..table.more_parent_count]) |oid| try writer.int(u32, oid);
                 for (0..@as(usize, table.more_parent_count) + 1) |position| try writer.int(u8, table.parent_seqnos[position]);
-                for (table.columns[0..table.column_count]) |*column| try writer.int(u8, @intFromBool(column.inherited));
+                for (table.columns[0..table.column_count]) |*column| try writer.int(u8, columnInheritanceFlags(column));
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
                     if (filtered and !filter.keep(constraint)) continue;
                     try writer.int(u8, @as(u8, @intFromBool(constraint.no_inherit)) | (@as(u8, @intFromBool(constraint.inherited)) << 1));
@@ -962,11 +964,18 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
         }
 
+        /// A column's format-11 byte: 1 inherited only (attislocal false),
+        /// 2 NOT NULL constraint inherited only (conislocal false), 4 NOT
+        /// NULL constraint NO INHERIT.
+        fn columnInheritanceFlags(column: *const V.Column) u8 {
+            return @as(u8, @intFromBool(column.inherited)) | (@as(u8, @intFromBool(column.not_null_inherited_only)) << 1) | (@as(u8, @intFromBool(column.not_null_no_inherit)) << 2);
+        }
+
         /// Whether a definition needs format 11 (inheritance metadata).
         fn inheritanceDefinition(table: *const S.Table) bool {
-            if (table.more_parent_count != 0) return true;
+            if (table.column_count == 0 or table.more_parent_count != 0) return true;
             for (table.parent_seqnos) |seqno| if (seqno != 0) return true;
-            for (table.columns[0..table.column_count]) |*column| if (column.inherited) return true;
+            for (table.columns[0..table.column_count]) |*column| if (columnInheritanceFlags(column) != 0) return true;
             for (table.constraints[0..table.constraint_count]) |*constraint| if (constraint.no_inherit or constraint.inherited) return true;
             return false;
         }
@@ -2625,7 +2634,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (version < expr_format_version or version > inheritance_format_version) return error.UnsupportedLogVersion;
             out.wide = version >= wide_format_version;
             out.count = try reader.number(out.wide);
-            if (out.count == 0) return error.InvalidChangeRecord;
+            // A table without columns: format 11 only.
+            if (out.count == 0 and version < inheritance_format_version) return error.InvalidChangeRecord;
             if (out.count > config.columns) return error.ChangeRecordConflict;
             var has_primary = false;
             for (0..out.count) |index| {
@@ -2738,8 +2748,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 for (out.extras.parent_seqnos[0 .. @as(usize, count) + 1]) |*seqno| seqno.* = try reader.int(u8);
                 for (out.columns[0..out.count]) |*column| {
                     const flag = try reader.int(u8);
-                    if (flag > 1) return error.InvalidChangeRecord;
-                    column.inherited = flag == 1;
+                    if (flag > 7 or (flag & 6 != 0 and !column.not_null) or flag & 6 == 6) return error.InvalidChangeRecord;
+                    column.inherited = flag & 1 != 0;
+                    column.not_null_inherited_only = flag & 2 != 0;
+                    column.not_null_no_inherit = flag & 4 != 0;
                 }
                 for (out.constraints[0..out.constraint_count]) |*constraint| {
                     const flags = try reader.int(u8);
