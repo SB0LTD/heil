@@ -17497,8 +17497,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // against the root's name and constraints (with this
                         // member's columns, which include any added ones).
                         const check_name = if (definition.name) |ident| toName(context, ident) else blk: {
-                            var scratch_constraints = root.constraints;
+                            var scratch_constraints: [config.table_constraints]S.Constraint = undefined;
                             var scratch_count: usize = root.constraint_count;
+                            @memcpy(scratch_constraints[0..scratch_count], root.constraints[0..scratch_count]);
                             const root_draft: TableDraft = .{ .name = root.name, .namespace = root.namespace, .columns = out.columns[0..out.count], .constraints = &scratch_constraints, .constraint_count = &scratch_count };
                             try bindTableConstraints(context, (definition)[0..1], &root_draft, true);
                             if (scratch_count != @as(usize, root.constraint_count) + 1) return error.UnsupportedStatement;
