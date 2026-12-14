@@ -368,3 +368,14 @@ DROP ROLE w6m_dr;
 DROP ROLE pg_monitor;
 DROP TABLE w6m_t;
 DROP ROLE w6m_dr;
+
+-- program datetime_input
+-- # time_in / timestamp_in name their type "time" / "timestamp".
+SELECT 'garbage'::timestamp;
+SELECT 'T04'::time;
+SELECT 'garbage'::timetz;
+SELECT '2001-01-01 00:00 Nehwon/Lankhmar'::timestamptz;
+SELECT timestamp '2001-01-01 00:00' AT TIME ZONE 'Nehwon/Lankhmar';
+SELECT '1 day 1 day'::interval;
+SELECT '2147483648 days'::interval;
+SELECT '2147483647 years 12 months'::interval;

@@ -2565,8 +2565,15 @@ pub fn Io(comptime config: types.Config) type {
                 zone.* = .{};
                 return;
             }
-            const lookup = session.resolver.lookup orelse return error.InvalidParameterValue;
-            lookup(session.resolver.context, name, zone) catch return error.InvalidParameterValue;
+            const lookup = session.resolver.lookup orelse return unknownZone(name, session);
+            lookup(session.resolver.context, name, zone) catch return unknownZone(name, session);
+        }
+
+        /// timestamp_zone's refusal of a zone name, spelled as given.
+        noinline fn unknownZone(name: []const u8, session: *const Session) Error {
+            const err = error.InvalidParameterValue;
+            if (session.report) |report| _ = report.begin(err).message("time zone \"{s}\" not recognized", .{name});
+            return err;
         }
     };
 }
