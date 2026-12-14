@@ -74,10 +74,38 @@ fn faithful(query: []const u8) !void {
     } else |_| try check(true);
 }
 
-/// Refused while it is prepared (the caller's fallback).
-fn refused(query: []const u8) !void {
-    try check(std.meta.isError(reader.prepare(&db, query, .{ .csn = db.csn })));
+/// Answered by the detached run (not refused) exactly as by the database
+/// path.
+fn answered(query: []const u8) !void {
+    const database = Answer.of(db.execute(query, &result));
+    try answeredAs(query, &database);
 }
+
+fn answeredAs(query: []const u8, want: *const Answer) !void {
+    const prepared = Answer.of(reader.prepare(&db, query, .{ .csn = db.csn }));
+    if (prepared.failed) |failure| std.debug.print("{s}\n  refused: {}\n", .{ query, failure });
+    try check(prepared.failed == null);
+    if (prepared.failed != null) return;
+    const detached = Answer.of(reader.run(&result));
+    if (!detached.same(want)) {
+        std.debug.print("{s}\n  detached: {?} {s}\n  want: {?} {s}\n", .{ query, detached.failed, detached.text[0..detached.len], want.failed, want.text[0..want.len] });
+    }
+    try check(detached.same(want));
+}
+
+/// Catalog reads that deparse stored text or tell temporary schemas apart.
+const catalog_reads = [_][]const u8{
+    "SELECT definition FROM pg_views WHERE viewname = 'cheerful'",
+    "SELECT definition FROM pg_matviews WHERE matviewname = 'happy_count'",
+    "SELECT indexdef FROM pg_indexes WHERE indexname = 'people_note' OR indexname = 'people_shout'",
+    "SELECT indkey::text, indcollation::text, indexprs IS NULL FROM pg_index WHERE indexrelid = (SELECT oid FROM pg_class WHERE relname = 'people_note')",
+    "SELECT attname, atttypid FROM pg_attribute WHERE attrelid = (SELECT oid FROM pg_class WHERE relname = 'people_shout') ORDER BY attnum",
+    "SELECT view_definition FROM information_schema.views WHERE table_name = 'cheerful'",
+    "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'people' ORDER BY ordinal_position",
+    "SELECT constraint_name, check_clause FROM information_schema.check_constraints WHERE constraint_name = 'people_id_check'",
+    "SELECT schema_name FROM information_schema.schemata ORDER BY 1",
+    "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY 1",
+};
 
 pub fn main(init: std.process.Init) !void {
     _ = init;
@@ -88,6 +116,10 @@ pub fn main(init: std.process.Init) !void {
     try db.execute("INSERT INTO people VALUES (1, 'Ada', 'ok'), (2, 'Lin', 'happy')", &result);
     try db.execute("CREATE VIEW cheerful AS SELECT id, upper(name) AS shout FROM people WHERE feeling = 'happy'", &result);
     try db.execute("CREATE INDEX people_note ON people (lower(note))", &result);
+    try db.execute("CREATE INDEX people_shout ON people (upper(note) COLLATE \"C\", id)", &result);
+    try db.execute("ALTER TABLE people ADD CONSTRAINT people_id_check CHECK (id > 0 AND id < 1000)", &result);
+    try db.execute("CREATE MATERIALIZED VIEW happy_count AS SELECT count(*) AS n FROM people WHERE feeling = 'happy'", &result);
+    try db.execute("CREATE SCHEMA elsewhere", &result);
 
     // Domain casts (CoerceToDomain through the database's domain hook).
     try faithful("SELECT cast('12345' AS short_text)");
@@ -105,20 +137,24 @@ pub fn main(init: std.process.Init) !void {
     // XPath and XMLEXISTS.
     try faithful("SELECT xpath('/a/text()', '<a>x</a>')::text");
     try faithful("SELECT xmlexists('//b' PASSING '<a><b/></a>')");
-    // Definitions: deparsed in the database's own parse pool, at the
-    // serialized statement's snapshot (a detached read refuses them).
-    try refused("SELECT definition FROM pg_views WHERE viewname = 'cheerful'");
-    try refused("SELECT indexdef FROM pg_indexes WHERE indexname = 'people_note'");
-    try refused("SELECT view_definition FROM information_schema.views WHERE table_name = 'cheerful'");
-    try refused("SELECT column_default FROM information_schema.columns WHERE table_name = 'people'");
-    try refused("SELECT attname FROM pg_attribute WHERE attnum > 0 LIMIT 1");
-    try faithful("SELECT definition FROM pg_views WHERE viewname = 'cheerful'");
+    // Catalog views and information_schema answer on the detached lane,
+    // in the read's own catalog scope (snapshot, node pool, session).
+    for (catalog_reads) |query| try answered(query);
     // What the detached lane does answer stays the same.
     try faithful("SELECT feeling FROM people ORDER BY id");
     try faithful("SELECT id FROM people WHERE feeling = 'happy'");
     try faithful("SELECT name, note FROM people WHERE id = 2");
     try faithful("SELECT * FROM cheerful");
     try faithful("SELECT xmlserialize(document '<a/>' AS text)");
+
+    // The serialized session's own search path is not the read's: a
+    // detached read qualifies names by its own path (public), whatever the
+    // statement writer's session has set.
+    var wants: [catalog_reads.len]Answer = undefined;
+    for (catalog_reads, &wants) |query, *want| want.* = Answer.of(db.execute(query, &result));
+    try db.execute("SET search_path = elsewhere", &result);
+    for (catalog_reads, &wants) |query, *want| try answeredAs(query, want);
+    try db.execute("SET search_path = \"$user\", public", &result);
 
     // A writer's uncommitted ALTER TYPE ... ADD VALUE: a read beside it
     // sees the committed labels only (PostgreSQL: 22P02 for 'calm').
