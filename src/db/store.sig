@@ -126,7 +126,10 @@ pub const BatchIterator = struct {
     }
 };
 
-pub const DateOrder = enum { mdy, dmy, ymd };
+/// DateStyle: the output style (PostgreSQL's USE_*_DATES) and the field
+/// order (DateOrder) of input and of the Postgres/SQL output styles.
+pub const DateStyle = enum(u8) { iso, postgres, sql, german };
+pub const DateOrder = enum(u8) { mdy, dmy, ymd };
 
 /// IntervalStyle (U-05, wave 7 wire lane): PostgreSQL's four output styles.
 pub const IntervalStyle = enum(u8) { postgres, postgres_verbose, sql_standard, iso_8601 };
@@ -365,6 +368,7 @@ pub fn SettingsOf(comptime Zone: type) type {
         timezone: [64]u8 = [_]u8{ 'U', 'T', 'C' } ++ @as([61]u8, @splat(0)),
         timezone_len: u8 = 3,
         zone: Zone = .{},
+        date_style: DateStyle = .iso,
         date_order: DateOrder = .mdy,
         extra_float_digits: i8 = 1,
         explicit_default_tablespace: bool = false,
@@ -379,12 +383,15 @@ pub fn SettingsOf(comptime Zone: type) type {
             return self.timezone[0..self.timezone_len];
         }
 
+        /// DateStyle as SHOW and ParameterStatus report it.
         pub fn dateStyle(self: *const Self) []const u8 {
-            return switch (self.date_order) {
-                .mdy => "ISO, MDY",
-                .dmy => "ISO, DMY",
-                .ymd => "ISO, YMD",
+            const table = [4][3][]const u8{
+                .{ "ISO, MDY", "ISO, DMY", "ISO, YMD" },
+                .{ "Postgres, MDY", "Postgres, DMY", "Postgres, YMD" },
+                .{ "SQL, MDY", "SQL, DMY", "SQL, YMD" },
+                .{ "German, MDY", "German, DMY", "German, YMD" },
             };
+            return table[@intFromEnum(self.date_style)][@intFromEnum(self.date_order)];
         }
     };
 }
@@ -918,7 +925,7 @@ pub fn Store(comptime Raw: type) type {
                 return label.len;
             }
             const rule = Raw.tzif.parsePosix(name) catch return error.InvalidSettingValue;
-            zone.* = if (rule.has_dst) .{ .kind = .posix, .posix = rule } else .{ .kind = .fixed, .offset = rule.std_offset };
+            zone.* = if (rule.has_dst) .{ .kind = .posix, .posix = rule } else .{ .kind = .fixed, .offset = rule.std_offset, .posix = rule, .named = true };
             for (name, 0..) |byte, index| spelled[index] = upper(byte);
             return name.len;
         }
@@ -1293,16 +1300,6 @@ pub fn Store(comptime Raw: type) type {
             /// call, including result formatting. Never set for transaction,
             /// prepared-portal, COPY or session-control execution.
             read_context: if(@hasDecl(Raw,"ReadContext")) ?*Raw.ReadContext else ?*void = null,
-            /// The statement this connection started last is a fused key
-            /// read (executeCachedDetachedPrimaryKey,
-            /// viewCachedDetachedPrimaryKey): it began with no protocol
-            /// frame, so nothing cleared the database's report for it, and
-            /// as a detached read it never writes that report. Whatever the
-            /// database's report holds then describes an earlier statement,
-            /// possibly another connection's, and errorReport does not hand
-            /// it out. The read path keeps its own flag instead of clearing
-            /// the report, which every worker shares.
-            fused_read: bool = false,
             /// Effective settings, the session value SET (non-LOCAL) writes,
             /// the values at transaction start and the startup values.
             settings: Settings = .{},
@@ -1562,7 +1559,7 @@ pub fn Store(comptime Raw: type) type {
             fn setParameter(self: *Connection, which: Parameter, local: bool, reset: bool, value: []const u8) !void {
                 if (readOnly(which)) return self.describedState(error.ObjectNotInPrerequisiteState, "55P02", "parameter \"{s}\" cannot be changed", .{canonical(which)});
                 self.applySet(which, local, reset, value) catch |err| return switch (err) {
-                    error.InvalidSettingValue => self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value }),
+                    error.InvalidSettingValue => if (which == .datestyle) self.dateStyleFailure(value) else self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value }),
                     else => err,
                 };
                 // check_application_name keeps NAMEDATALEN - 1 bytes.
@@ -1697,6 +1694,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime @hasField(Raw.SessionValues, "monotonic_clock")) session.monotonic_clock = self.store.monotonic_clock;
                 if (comptime @hasField(Raw.SessionValues, "extra_float_digits")) session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime @hasField(Raw.SessionValues, "interval_style")) session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
+                if (comptime @hasField(Raw.SessionValues, "date_style")) session.date_style = .{ .style = @enumFromInt(@intFromEnum(self.settings.date_style)), .order = @enumFromInt(@intFromEnum(self.settings.date_order)) };
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "public_schema_on_path")) {
                     session.public_schema_on_path = self.engine_session.values.publicSchemaOnPath();
                 }
@@ -1730,7 +1728,7 @@ pub fn Store(comptime Raw: type) type {
                 const settings = &self.engine_session.values;
                 if (self.dialect != .postgres or self.lazy_block or
                     self.store.max_query_work != 0 or self.settings.statement_timeout_ms != 0 or
-                    self.settings.lock_timeout_ms != 0 or self.settings.xml_document or self.settings.xml_binary_hex or self.settings.date_order != .mdy or
+                    self.settings.lock_timeout_ms != 0 or self.settings.xml_document or self.settings.xml_binary_hex or self.settings.date_order != .mdy or self.settings.date_style != .iso or
                     self.settings.interval_style != .postgres or
                     !same(self.settings.timeZone(), "UTC") or settings.isolation != .read_committed or
                     settings.read_only or settings.deferrable or !same(settings.search_path.slice(), "\"$user\", public") or
@@ -1805,6 +1803,7 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "postgres_version_num")) raw.session.postgres_version_num = self.postgres_version.number();
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "extra_float_digits")) raw.session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
+                if (comptime has_session and @hasField(@TypeOf(raw.session), "date_style")) raw.session.date_style = .{ .style = @enumFromInt(@intFromEnum(self.settings.date_style)), .order = @enumFromInt(@intFromEnum(self.settings.date_order)) };
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "sleep")) raw.session.sleep = self.store.sleep;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "monotonic_clock")) raw.session.monotonic_clock = self.store.monotonic_clock;
@@ -2279,13 +2278,13 @@ pub fn Store(comptime Raw: type) type {
             /// An error the session raises itself, described for the client
             /// with PostgreSQL's text (messages lane).
             fn described(self: *Connection, comptime err: anytype, comptime format: []const u8, args: anytype) @TypeOf(err) {
-                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args);
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.raise(err).message(format, args);
                 return err;
             }
 
             /// `described` with a DETAIL.
             fn describedDetail(self: *Connection, comptime err: anytype, comptime format: []const u8, args: anytype, comptime detail_format: []const u8, detail_args: anytype) @TypeOf(err) {
-                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args).detail(detail_format, detail_args);
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.raise(err).message(format, args).detail(detail_format, detail_args);
                 return err;
             }
 
@@ -2296,7 +2295,7 @@ pub fn Store(comptime Raw: type) type {
                 if (err == error.LockNotAvailable) return self.described(error.LockNotAvailable, lock_timeout_text, .{});
                 if (err == error.QueryCanceled) return self.described(error.QueryCanceled, statement_timeout_text, .{});
                 if (err == error.DeadlockDetected) {
-                    _ = self.store.database.raiseWith(error.DeadlockDetected).message("deadlock detected", .{}).hint("See server log for query details.", .{});
+                    _ = self.raise(error.DeadlockDetected).message("deadlock detected", .{}).hint("See server log for query details.", .{});
                     return err;
                 }
                 return err;
@@ -2308,24 +2307,37 @@ pub fn Store(comptime Raw: type) type {
             /// statement in it already (ReadContext.frameStarts): a frame
             /// that runs no statement there must not be answered with what
             /// the worker's context described for an earlier one.
+            ///
+            /// The database's report belongs to the writer section: a
+            /// connection answering on its read context (under the shared
+            /// gate, beside a running statement writer) neither clears it
+            /// nor reads it, or it would wipe or borrow the writer's
+            /// description while the writer still answers with it.
             pub fn clearMessages(self: *Connection) void {
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "frameStarts")) if (self.read_context) |context| {
+                    context.frameStarts();
+                    return;
+                };
                 if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
-                self.fused_read = false;
-                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "frameStarts")) if (self.read_context) |context| context.frameStarts();
             }
             pub fn errorReport(self: *Connection, err: anyerror) ?*const ErrorReport {
                 if (comptime ErrorReport == void) return null;
                 // A detached statement runs in its read context, which
-                // cannot write the database's report: its capacity
-                // refusals are described there.
-                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context| {
-                    if (context.errorReport(err)) |report| return report;
-                    // A fused key read: the database's report is an earlier
-                    // statement's (fused_read).
-                    if (self.fused_read) return null;
-                };
+                // cannot write the database's report: its errors are
+                // described there or not at all (clearMessages).
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context|
+                    return context.errorReport(err);
                 return self.store.database.errorReport(err);
             }
+
+            /// Start describing an error the session raises itself: in the
+            /// read context while answering on one (see clearMessages),
+            /// else in the database's report.
+            fn raise(self: *Connection, err: anytype) RaiseBuilder {
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "raiseWith")) if (self.read_context) |context| return context.raiseWith(err);
+                return self.store.database.raiseWith(err);
+            }
+            const RaiseBuilder = if (@hasDecl(Raw, "raiseWith")) @typeInfo(@TypeOf(Raw.raiseWith)).@"fn".return_type.? else void;
 
             /// Current PostgreSQL idle limit in an open or failed block.
             /// The protocol and reactor own the command-read boundary and clock.
@@ -2422,7 +2434,7 @@ pub fn Store(comptime Raw: type) type {
 
             /// `err` described with a SQLSTATE other than its own mapping.
             fn describedState(self: *Connection, comptime err: anytype, comptime state: *const [5]u8, comptime format: []const u8, args: anytype) @TypeOf(err) {
-                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args).state(state);
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.raise(err).message(format, args).state(state);
                 return err;
             }
 
@@ -2534,6 +2546,7 @@ pub fn Store(comptime Raw: type) type {
 
             /// PostgreSQL's text for a store setting's failed assignment.
             fn settingFailure(self: *Connection, err: anyerror, which: Parameter, value: []const u8) anyerror {
+                if (err == error.InvalidSettingValue and which == .datestyle) return self.dateStyleFailure(value);
                 if (err == error.InvalidSettingValue) return self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value });
                 return err;
             }
@@ -2576,7 +2589,14 @@ pub fn Store(comptime Raw: type) type {
                     .client_min_messages => target.client_min_messages = if (is_default and value.len == 0) .notice else
                         ClientMessageLevel.threshold(value) orelse return error.InvalidSettingValue,
                     .standard_conforming_strings => if (!(value.len == 0 or sameInsensitive(value, "on") or sameInsensitive(value, "true"))) return error.InvalidSettingValue,
-                    .datestyle => target.date_order = try dateOrder(value, target.date_order),
+                    .datestyle => {
+                        if (value.len == 0 and is_default) {
+                            target.date_style = self.startup.date_style;
+                            target.date_order = self.startup.date_order;
+                            return;
+                        }
+                        try dateStyle(value, target, &self.startup);
+                    },
                     .default_table_access_method => {
                         if (is_default and value.len == 0) return;
                         if (same(value, "heap")) return;
@@ -2623,10 +2643,16 @@ pub fn Store(comptime Raw: type) type {
                 target.timezone_len = @intCast(length);
             }
 
-            /// DateStyle: a comma list of ISO and at most one order keyword.
-            fn dateOrder(value: []const u8, current: DateOrder) !DateOrder {
-                if (value.len == 0) return .mdy;
-                var order = current;
+            /// check_datestyle: a comma list of at most one style keyword
+            /// (ISO, SQL, POSTGRES*, GERMAN) and one order keyword (YMD,
+            /// DMY/EURO*, MDY/US/NONEURO*); DEFAULT takes the reset value's
+            /// parts not named; GERMAN alone implies DMY.
+            fn dateStyle(value: []const u8, target: *Settings, reset: *const Settings) !void {
+                var style = target.date_style;
+                var order = target.date_order;
+                var have_style = false;
+                var have_order = false;
+                var conflict = false;
                 var index: usize = 0;
                 while (index <= value.len) {
                     var end = index;
@@ -2634,20 +2660,71 @@ pub fn Store(comptime Raw: type) type {
                     var item = value[index..end];
                     while (item.len != 0 and whitespace(item[0])) item = item[1..];
                     while (item.len != 0 and whitespace(item[item.len - 1])) item = item[0 .. item.len - 1];
+                    var next_style: ?DateStyle = null;
+                    var next_order: ?DateOrder = null;
                     if (sameInsensitive(item, "ISO")) {
-                        // The only output style implemented (non-ISO styles: F3).
-                    } else if (sameInsensitive(item, "MDY") or sameInsensitive(item, "US") or sameInsensitive(item, "NONEURO") or sameInsensitive(item, "NONEUROPEAN")) {
-                        order = .mdy;
-                    } else if (sameInsensitive(item, "DMY") or sameInsensitive(item, "EURO") or sameInsensitive(item, "EUROPEAN")) {
-                        order = .dmy;
+                        next_style = .iso;
+                    } else if (sameInsensitive(item, "SQL")) {
+                        next_style = .sql;
+                    } else if (keywordPrefix(item, "POSTGRES")) {
+                        next_style = .postgres;
+                    } else if (sameInsensitive(item, "GERMAN")) {
+                        next_style = .german;
+                        if (!have_order) order = .dmy;
                     } else if (sameInsensitive(item, "YMD")) {
-                        order = .ymd;
+                        next_order = .ymd;
+                    } else if (sameInsensitive(item, "DMY") or keywordPrefix(item, "EURO")) {
+                        next_order = .dmy;
+                    } else if (sameInsensitive(item, "MDY") or sameInsensitive(item, "US") or keywordPrefix(item, "NONEURO")) {
+                        next_order = .mdy;
                     } else if (sameInsensitive(item, "DEFAULT")) {
-                        order = .mdy;
+                        if (!have_style) style = reset.date_style;
+                        if (!have_order) order = reset.date_order;
                     } else return error.InvalidSettingValue;
+                    if (next_style) |chosen| {
+                        if (have_style and style != chosen) conflict = true;
+                        style = chosen;
+                        have_style = true;
+                    }
+                    if (next_order) |chosen| {
+                        if (have_order and order != chosen) conflict = true;
+                        order = chosen;
+                        have_order = true;
+                    }
                     index = end + 1;
                 }
-                return order;
+                if (conflict) return error.InvalidSettingValue;
+                target.date_style = style;
+                target.date_order = order;
+            }
+
+            /// check_datestyle's message: an unrecognized key word (as
+            /// SplitIdentifierString lower-cases it) or conflicting parts.
+            fn dateStyleFailure(self: *Connection, value: []const u8) error{InvalidSettingValue} {
+                var index: usize = 0;
+                while (index <= value.len) {
+                    var end = index;
+                    while (end < value.len and value[end] != ',') end += 1;
+                    var item = value[index..end];
+                    while (item.len != 0 and whitespace(item[0])) item = item[1..];
+                    while (item.len != 0 and whitespace(item[item.len - 1])) item = item[0 .. item.len - 1];
+                    const known = [_][]const u8{ "ISO", "SQL", "GERMAN", "YMD", "DMY", "MDY", "US", "DEFAULT" };
+                    var found = keywordPrefix(item, "POSTGRES") or keywordPrefix(item, "EURO") or keywordPrefix(item, "NONEURO");
+                    for (known) |word| found = found or sameInsensitive(item, word);
+                    if (!found) {
+                        var lowered: [64]u8 = undefined;
+                        const length = @min(item.len, lowered.len);
+                        for (item[0..length], 0..) |byte, at| lowered[at] = lowerByte(byte);
+                        return self.describedDetail(error.InvalidSettingValue, "invalid value for parameter \"DateStyle\": \"{s}\"", .{value}, "Unrecognized key word: \"{s}\".", .{lowered[0..length]});
+                    }
+                    index = end + 1;
+                }
+                return self.describedDetail(error.InvalidSettingValue, "invalid value for parameter \"DateStyle\": \"{s}\"", .{value}, "Conflicting \"DateStyle\" specifications.", .{});
+            }
+
+            /// pg_strncasecmp(item, word, strlen(word)) == 0.
+            fn keywordPrefix(item: []const u8, comptime word: []const u8) bool {
+                return item.len >= word.len and sameInsensitive(item[0..word.len], word);
             }
 
             fn showValue(self: *const Connection, which: Parameter, out: []u8) []const u8 {
@@ -2982,7 +3059,10 @@ pub fn Store(comptime Raw: type) type {
                         target.timezone_len = source.timezone_len;
                         target.zone = source.zone;
                     },
-                    .datestyle => target.date_order = source.date_order,
+                    .datestyle => {
+                        target.date_style = source.date_style;
+                        target.date_order = source.date_order;
+                    },
                     .intervalstyle => target.interval_style = source.interval_style,
                     .client_encoding => target.client_encoding = source.client_encoding,
                     .extra_float_digits => target.extra_float_digits = source.extra_float_digits,
@@ -3577,7 +3657,6 @@ pub fn Store(comptime Raw: type) type {
                 const raw = &self.store.database;
                 const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
                 const snapshot: Raw.Snapshot = .{ .csn = self.detachedReadCsn(raw.csn) };
-                self.fused_read = true;
                 if (!try context.runCachedPrimaryKey(raw, source, snapshot, data_type, &argument, result)) return false;
                 self.noteCachedKeyRead(context, source, snapshot, data_type);
                 return true;
@@ -3590,7 +3669,6 @@ pub fn Store(comptime Raw: type) type {
                 const raw = &self.store.database;
                 const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
                 const snapshot: Raw.Snapshot = .{ .csn = self.detachedReadCsn(raw.csn) };
-                self.fused_read = true;
                 const view = try context.cachedPrimaryKeyView(raw, source, snapshot, data_type, &argument, output) orelse return null;
                 self.noteCachedKeyRead(context, source, snapshot, data_type);
                 return view;

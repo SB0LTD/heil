@@ -246,7 +246,26 @@ pub fn scalarInput(ty: types.Type) bool {
 /// are left undescribed.
 pub noinline fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
     if (!scalarInput(ty)) return;
+    // Date/time input describes its own failures (DateTimeParseError:
+    // the DateStyle hint, zone and range messages) as it raises them.
+    switch (ty) {
+        .date, .time, .timetz, .timestamp, .timestamptz => if (report.describes(err)) return,
+        else => {},
+    }
     const name = types.sqlTypeName(types.dataTypeOf(ty));
+    // interval_in's DateTimeParseError: a field beyond its range names the
+    // input; a result beyond the interval range does not.
+    if (ty == .interval) switch (err) {
+        error.IntervalFieldOverflow => {
+            _ = report.begin(err).message("interval field value out of range: \"{s}\"", .{input});
+            return;
+        },
+        error.DatetimeFieldOverflow => {
+            _ = report.begin(err).message("interval out of range", .{});
+            return;
+        },
+        else => {},
+    };
     switch (err) {
         error.InvalidTextRepresentation, error.InvalidDatetimeFormat => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ name, input }),
         error.DatetimeFieldOverflow => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input}),

@@ -1,20 +1,23 @@
 //! Unicode text algorithms over the Unicode 16.0.0 Character Database, with
-//! no allocation: UTF-8 decoding, character (extended grapheme cluster)
-//! boundaries per UAX #29, NFC and NFD per UAX #15 and canonical comparison,
-//! full case mapping, General_Category and White_Space, the binary
-//! properties in `Binary`, and numeric types and values (UnicodeData's:
-//! Han ideographs' Unihan values are not included).
+//! no allocation: UTF-8 decoding, character (extended grapheme cluster),
+//! word and sentence boundaries per UAX #29, NFC, NFD, NFKC and NFKD per
+//! UAX #15 and canonical comparison, full case mapping, General_Category and
+//! White_Space, the binary properties in `Binary`, and numeric types and
+//! values (UnicodeData's: Han ideographs' Unihan values are not included).
 //!
 //! The tables are generated: normalization_tables.sig by
 //! tools/gen_unicode_normalization.py (shared with sql/functions_unicode.sig)
 //! and text_tables.sig by tools/gen_unicode_text.py. Hangul syllables are
 //! composed and decomposed algorithmically.
 //!
-//! Not done: the compatibility forms (NFKC, NFKD) here (the SQL layer has
-//! them); case mappings that depend on language or context (Turkish dotless
-//! i, final sigma), which SpecialCasing lists as conditional; word, line and
-//! sentence boundaries. A run of more than `segment_capacity` scalars with no
-//! stable code point between them (Stream-Safe text has at most 31) is
+//! Word and sentence boundaries are UAX #29's default rules (no
+//! dictionary: a run of Han or Thai letters is one word, as the default
+//! rules say).
+//!
+//! Not done: case mappings that depend on language or context (Turkish
+//! dotless i, final sigma), which SpecialCasing lists as conditional; line
+//! boundaries (UAX #14). A run of more than `segment_capacity` scalars with
+//! no stable code point between them (Stream-Safe text has at most 31) is
 //! normalized in pieces of that size, so its marks are ordered within each
 //! piece only.
 const std = @import("std");
@@ -260,6 +263,237 @@ const Cluster = struct {
     }
 };
 
+// ── Words and sentences (UAX #29) ───────────────────────────────────────────
+
+pub const WordBreak = enum(u5) {
+    other, cr, lf, newline, extend, zwj, regional_indicator, format,
+    katakana, hebrew_letter, aletter, single_quote, double_quote,
+    mid_num_let, mid_letter, mid_num, numeric, extend_num_let, wseg_space,
+};
+pub const SentenceBreak = enum(u4) {
+    other, cr, lf, extend, sep, format, sp, lower, upper, oletter, numeric,
+    aterm, scontinue, sterm, close,
+};
+
+const Segment = struct { word: WordBreak, sentence: SentenceBreak, pictographic: bool };
+
+fn segmentOf(cp: u21) Segment {
+    var low: usize = 0;
+    var high: usize = tt.segment.len;
+    while (high - low > 1) {
+        const middle = low + (high - low) / 2;
+        if (tt.segment[middle] >> 32 <= cp) low = middle else high = middle;
+    }
+    const v = tt.segment[low];
+    return .{
+        .word = @enumFromInt(@as(u5, @truncate(v))),
+        .sentence = @enumFromInt(@as(u4, @truncate(v >> 5))),
+        .pictographic = properties(cp).pictographic,
+    };
+}
+
+pub fn wordBreak(cp: u21) WordBreak {
+    return segmentOf(cp).word;
+}
+
+pub fn sentenceBreak(cp: u21) SentenceBreak {
+    return segmentOf(cp).sentence;
+}
+
+/// The start of the scalar that ends at `end` (> 0).
+fn scalarBefore(text: []const u8, end: usize) usize {
+    var i = end - 1;
+    while (i > 0 and end - i < 4 and text[i] & 0xC0 == 0x80) i -= 1;
+    // (a stray continuation byte decodes alone: start where decode would)
+    var j = i;
+    _ = decode(text, &j);
+    return if (j == end) i else end - 1;
+}
+
+fn scalarAt(text: []const u8, at: usize) u21 {
+    var j = at;
+    return decode(text, &j);
+}
+
+/// Word_Break's WB4 and Sentence_Break's SB5: these attach to what is
+/// before them.
+fn wordIgnored(w: WordBreak) bool {
+    return w == .extend or w == .format or w == .zwj;
+}
+fn sentenceIgnored(s: SentenceBreak) bool {
+    return s == .extend or s == .format;
+}
+fn wordHard(w: WordBreak) bool {
+    return w == .cr or w == .lf or w == .newline;
+}
+fn paraSep(s: SentenceBreak) bool {
+    return s == .sep or s == .cr or s == .lf;
+}
+
+/// The effective scalar before `end` with the ignored ones skipped (WB4,
+/// SB5): the start of the scalar they attach to, or null at the start of
+/// the text. Ignored scalars right after the start or a hard break stand
+/// for themselves.
+fn effectiveBefore(text: []const u8, end: usize, comptime words: bool) ?usize {
+    if (end == 0) return null;
+    var i = scalarBefore(text, end);
+    while (true) {
+        const s = segmentOf(scalarAt(text, i));
+        const ignored = if (words) wordIgnored(s.word) else sentenceIgnored(s.sentence);
+        if (!ignored or i == 0) return i;
+        const p = scalarBefore(text, i);
+        const ps = segmentOf(scalarAt(text, p));
+        if (if (words) wordHard(ps.word) else paraSep(ps.sentence)) return i;
+        i = p;
+    }
+}
+
+/// The effective scalar after the one at `at`: the next one that is not
+/// ignored, or null at the end of the text.
+fn effectiveAfter(text: []const u8, at: usize, comptime words: bool) ?usize {
+    var i = at;
+    _ = decode(text, &i);
+    while (i < text.len) {
+        const s = segmentOf(scalarAt(text, i));
+        const ignored = if (words) wordIgnored(s.word) else sentenceIgnored(s.sentence);
+        if (!ignored) return i;
+        _ = decode(text, &i);
+    }
+    return null;
+}
+
+fn ahLetter(w: WordBreak) bool {
+    return w == .aletter or w == .hebrew_letter;
+}
+fn midNumLetQ(w: WordBreak) bool {
+    return w == .mid_num_let or w == .single_quote;
+}
+
+/// Whether there is a word boundary at `at`, a scalar boundary of `text`
+/// (UAX #29's WB rules; the text's start and end are boundaries).
+pub fn isWordBoundary(text: []const u8, at: usize) bool {
+    if (at == 0 or at >= text.len) return true; // WB1, WB2
+    const a_at = scalarBefore(text, at);
+    const ra = segmentOf(scalarAt(text, a_at));
+    const rb = segmentOf(scalarAt(text, at));
+    if (ra.word == .cr and rb.word == .lf) return false; // WB3
+    if (wordHard(ra.word)) return true; // WB3a
+    if (wordHard(rb.word)) return true; // WB3b
+    if (ra.word == .zwj and rb.pictographic) return false; // WB3c
+    if (ra.word == .wseg_space and rb.word == .wseg_space) return false; // WB3d
+    if (wordIgnored(rb.word)) return false; // WB4
+    const a_pos = effectiveBefore(text, at, true).?;
+    const a = segmentOf(scalarAt(text, a_pos)).word;
+    const b = rb.word;
+    const before_a: ?WordBreak = if (effectiveBefore(text, a_pos, true)) |p| segmentOf(scalarAt(text, p)).word else null;
+    const after_b: ?WordBreak = if (effectiveAfter(text, at, true)) |p| segmentOf(scalarAt(text, p)).word else null;
+    if (ahLetter(a) and ahLetter(b)) return false; // WB5
+    if (ahLetter(a) and (b == .mid_letter or midNumLetQ(b)) and after_b != null and ahLetter(after_b.?)) return false; // WB6
+    if (before_a != null and ahLetter(before_a.?) and (a == .mid_letter or midNumLetQ(a)) and ahLetter(b)) return false; // WB7
+    if (a == .hebrew_letter and b == .single_quote) return false; // WB7a
+    if (a == .hebrew_letter and b == .double_quote and after_b == .hebrew_letter) return false; // WB7b
+    if (before_a == .hebrew_letter and a == .double_quote and b == .hebrew_letter) return false; // WB7c
+    if (a == .numeric and b == .numeric) return false; // WB8
+    if (ahLetter(a) and b == .numeric) return false; // WB9
+    if (a == .numeric and ahLetter(b)) return false; // WB10
+    if (before_a == .numeric and (a == .mid_num or midNumLetQ(a)) and b == .numeric) return false; // WB11
+    if (a == .numeric and (b == .mid_num or midNumLetQ(b)) and after_b == .numeric) return false; // WB12
+    if (a == .katakana and b == .katakana) return false; // WB13
+    if ((ahLetter(a) or a == .numeric or a == .katakana or a == .extend_num_let) and b == .extend_num_let) return false; // WB13a
+    if (a == .extend_num_let and (ahLetter(b) or b == .numeric or b == .katakana)) return false; // WB13b
+    if (a == .regional_indicator and b == .regional_indicator) { // WB15, WB16
+        var n: usize = 0;
+        var p: ?usize = a_pos;
+        while (p) |q| : (p = effectiveBefore(text, q, true)) {
+            if (segmentOf(scalarAt(text, q)).word != .regional_indicator) break;
+            n += 1;
+        }
+        return n % 2 == 0;
+    }
+    return true; // WB999
+}
+
+/// Whether there is a sentence boundary at `at`, a scalar boundary of
+/// `text` (UAX #29's SB rules; the text's start and end are boundaries).
+pub fn isSentenceBoundary(text: []const u8, at: usize) bool {
+    if (at == 0 or at >= text.len) return true; // SB1, SB2
+    const ra = segmentOf(scalarAt(text, scalarBefore(text, at))).sentence;
+    const b = segmentOf(scalarAt(text, at)).sentence;
+    if (ra == .cr and b == .lf) return false; // SB3
+    if (paraSep(ra)) return true; // SB4
+    if (sentenceIgnored(b)) return false; // SB5
+    const a_pos = effectiveBefore(text, at, false).?;
+    const a = segmentOf(scalarAt(text, a_pos)).sentence;
+    if (a == .aterm and b == .numeric) return false; // SB6
+    if (a == .aterm and b == .upper) { // SB7
+        if (effectiveBefore(text, a_pos, false)) |p| {
+            const pa = segmentOf(scalarAt(text, p)).sentence;
+            if (pa == .upper or pa == .lower) return false;
+        }
+    }
+    // Back from `at`: Sp*, then Close*, then the terminator (SATerm).
+    var p: ?usize = a_pos;
+    var spaces: usize = 0;
+    while (p) |q| : (p = effectiveBefore(text, q, false)) {
+        if (segmentOf(scalarAt(text, q)).sentence != .sp) break;
+        spaces += 1;
+    }
+    while (p) |q| : (p = effectiveBefore(text, q, false)) {
+        if (segmentOf(scalarAt(text, q)).sentence != .close) break;
+    }
+    const term_pos = p orelse return false;
+    const term = segmentOf(scalarAt(text, term_pos)).sentence;
+    if (term != .aterm and term != .sterm) return false; // SB998
+    if (term == .aterm) { // SB8
+        var f: ?usize = at;
+        while (f) |q| : (f = effectiveAfter(text, q, false)) {
+            const s = segmentOf(scalarAt(text, q)).sentence;
+            if (s == .lower) return false;
+            if (s == .oletter or s == .upper or paraSep(s) or s == .aterm or s == .sterm) break;
+        }
+    }
+    if (b == .scontinue or b == .aterm or b == .sterm) return false; // SB8a
+    if (spaces == 0 and (b == .close or b == .sp or paraSep(b))) return false; // SB9
+    if (b == .sp or paraSep(b)) return false; // SB10
+    return true; // SB11
+}
+
+/// The end of the word (or the run between words) that starts at `start`,
+/// a word boundary.
+pub fn nextWordBoundary(text: []const u8, start: usize) usize {
+    if (start >= text.len) return text.len;
+    var i = start;
+    _ = decode(text, &i);
+    while (i < text.len and !isWordBoundary(text, i)) _ = decode(text, &i);
+    return i;
+}
+
+/// The end of the sentence that starts at `start`, a sentence boundary.
+pub fn nextSentenceBoundary(text: []const u8, start: usize) usize {
+    if (start >= text.len) return text.len;
+    var i = start;
+    _ = decode(text, &i);
+    while (i < text.len and !isSentenceBoundary(text, i)) _ = decode(text, &i);
+    return i;
+}
+
+/// Whether the piece of text between two word boundaries is a word: it
+/// holds a letter, a number or an ideograph (not only spaces, punctuation
+/// or symbols), as word enumeration reports words.
+pub fn isWordLike(piece: []const u8) bool {
+    var i: usize = 0;
+    while (i < piece.len) {
+        const cp = decode(piece, &i);
+        const w = wordBreak(cp);
+        if (ahLetter(w) or w == .numeric or w == .katakana or w == .extend_num_let) return true;
+        switch (generalCategory(cp)) {
+            .Lu, .Ll, .Lt, .Lm, .Lo, .Nd, .Nl, .No => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
 // ── Normalization (UAX #15) ─────────────────────────────────────────────────
 
 const s_base: u21 = 0xAC00;
@@ -309,13 +543,21 @@ fn nfcQuickYes(cp: u21) bool {
 }
 
 /// A stable code point: normalization never reaches back across one, so
-/// text can be normalized a piece at a time, cut before each.
-fn isStable(cp: u21) bool {
-    return cp < 0x300 or (combiningClass(cp) == 0 and nfcQuickYes(cp));
+/// text can be normalized a piece at a time, cut before each. For the
+/// compatibility forms, a code point with a compatibility mapping is
+/// stable only when its mapping begins with a stable one (a halfwidth
+/// voiced mark maps to a combining mark, which reaches back).
+fn isStable(cp: u21, compat: bool) bool {
+    if (cp < 0x300) return true;
+    if (combiningClass(cp) != 0 or !nfcQuickYes(cp)) return false;
+    if (!compat) return true;
+    const m = mappingOf(cp, true) orelse return true;
+    return isStable(m[0], true);
 }
 
-/// The canonical decomposition mapping of `cp` (one level), if it has one.
-fn canonicalMapping(cp: u21) ?[]const u21 {
+/// The decomposition mapping of `cp` (one level), if it has one: canonical
+/// only, or compatibility ones too (`compat`).
+fn mappingOf(cp: u21, compat: bool) ?[]const u21 {
     var low: usize = 0;
     var high: usize = nt.decompositions.len;
     while (low < high) {
@@ -327,7 +569,7 @@ fn canonicalMapping(cp: u21) ?[]const u21 {
         } else if (cp > key) {
             low = middle + 1;
         } else {
-            if ((entry >> 21) & 1 == 1) return null;
+            if ((entry >> 21) & 1 == 1 and !compat) return null;
             const start: usize = @intCast((entry >> 5) & 0xFFFF);
             const len: usize = @intCast(entry & 0x1F);
             return nt.mapping[start..][0..len];
@@ -336,9 +578,9 @@ fn canonicalMapping(cp: u21) ?[]const u21 {
     return null;
 }
 
-/// Appends the full canonical decomposition of `cp`; false when it does
-/// not fit.
-fn decomposeInto(cp: u21, buf: []u21, len: *usize) bool {
+/// Appends the full canonical (or, `compat`, compatibility) decomposition
+/// of `cp`; false when it does not fit.
+fn decomposeInto(cp: u21, compat: bool, buf: []u21, len: *usize) bool {
     if (cp >= s_base and cp < s_base + s_count) {
         const s = cp - s_base;
         const t = s % t_count;
@@ -350,8 +592,8 @@ fn decomposeInto(cp: u21, buf: []u21, len: *usize) bool {
         len.* += need;
         return true;
     }
-    if (canonicalMapping(cp)) |m| {
-        for (m) |c| if (!decomposeInto(c, buf, len)) return false;
+    if (mappingOf(cp, compat)) |m| {
+        for (m) |c| if (!decomposeInto(c, compat, buf, len)) return false;
         return true;
     }
     if (len.* == buf.len) return false;
@@ -422,7 +664,19 @@ fn composeRun(buf: []u21) usize {
     return out;
 }
 
-pub const Form = enum { nfc, nfd };
+pub const Form = enum {
+    nfc,
+    nfd,
+    nfkc,
+    nfkd,
+
+    fn composes(f: Form) bool {
+        return f == .nfc or f == .nfkc;
+    }
+    fn compat(f: Form) bool {
+        return f == .nfkc or f == .nfkd;
+    }
+};
 
 pub const segment_capacity = 64;
 
@@ -461,18 +715,19 @@ pub const Normalizer = struct {
         while (self.at < self.text.len) {
             var j = self.at;
             const cp = decode(self.text, &j);
-            if (!first and isStable(cp)) break;
+            if (!first and isStable(cp, self.form.compat())) break;
             const before = self.len;
-            if (!decomposeInto(cp, &self.buf, &self.len)) {
+            if (!decomposeInto(cp, self.form.compat(), &self.buf, &self.len)) {
                 self.len = before;
-                if (first) unreachable; // a decomposition is at most 4 scalars
+                // (a full decomposition is at most 18 scalars: U+FDFA's)
+                if (first) unreachable;
                 break;
             }
             self.at = j;
             first = false;
         }
         canonicalOrder(self.buf[0..self.len]);
-        if (self.form == .nfc) self.len = composeRun(self.buf[0..self.len]);
+        if (self.form.composes()) self.len = composeRun(self.buf[0..self.len]);
         return true;
     }
 };
@@ -610,6 +865,73 @@ test "normalization" {
     try std.testing.expect(compareCanonical("a", "\u{E9}") == .lt);
     try std.testing.expect(isNfc("caf\u{E9}"));
     try std.testing.expect(!isNfc("cafe\u{301}"));
+}
+
+test "compatibility forms" {
+    var out: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("fi", out[0..normalize("\u{FB01}", .nfkc, &out).?]);
+    try std.testing.expectEqualStrings("fi", out[0..normalize("\u{FB01}", .nfkd, &out).?]);
+    try std.testing.expectEqualStrings("\u{FB01}", out[0..normalize("\u{FB01}", .nfc, &out).?]);
+    // fullwidth letters, a superscript, a circled digit
+    try std.testing.expectEqualStrings("AB2", out[0..normalize("\u{FF21}\u{FF22}\u{00B2}", .nfkc, &out).?]);
+    try std.testing.expectEqualStrings("1", out[0..normalize("\u{2460}", .nfkd, &out).?]);
+    // halfwidth katakana with a halfwidth voiced mark: one composed letter
+    try std.testing.expectEqualStrings("\u{30AC}", out[0..normalize("\u{FF76}\u{FF9E}", .nfkc, &out).?]);
+    try std.testing.expectEqualStrings("\u{30AB}\u{3099}", out[0..normalize("\u{FF76}\u{FF9E}", .nfkd, &out).?]);
+    // the longest decomposition (18 scalars)
+    try std.testing.expect(normalize("\u{FDFA}", .nfkd, &out).? > 30);
+    try std.testing.expectEqualStrings("\u{1E69}", out[0..normalize("\u{1E9B}\u{323}", .nfkc, &out).?]);
+}
+
+fn splitWords(text: []const u8, out: [][]const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) {
+        const e = nextWordBoundary(text, i);
+        out[n] = text[i..e];
+        n += 1;
+        i = e;
+    }
+    return n;
+}
+
+test "words" {
+    var w: [16][]const u8 = undefined;
+    var n = splitWords("Hello, World", &w);
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try std.testing.expectEqualStrings("Hello", w[0]);
+    try std.testing.expectEqualStrings(",", w[1]);
+    try std.testing.expectEqualStrings("World", w[3]);
+    // apostrophes and decimal points stay inside
+    n = splitWords("can't 3.14 e.g.", &w);
+    try std.testing.expectEqualStrings("can't", w[0]);
+    try std.testing.expectEqualStrings("3.14", w[2]);
+    try std.testing.expectEqualStrings("e.g", w[4]);
+    try std.testing.expect(isWordLike("can't") and !isWordLike(", ") and !isWordLike("."));
+    // a flag pair and an emoji ZWJ sequence are one piece each
+    n = splitWords("\u{1F1EE}\u{1F1F1}\u{1F1FA}\u{1F1F8}", &w);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    n = splitWords("\u{1F468}\u{200D}\u{1F469}", &w);
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expect(isWordBoundary("a b", 1) and !isWordBoundary("ab", 1));
+}
+
+test "sentences" {
+    const t = "Mr. Smith arrived. He sat down! Was it 3.5 p.m.? Yes.";
+    var i: usize = 0;
+    var n: usize = 0;
+    var ends: [8]usize = undefined;
+    while (i < t.len) : (n += 1) {
+        i = nextSentenceBoundary(t, i);
+        ends[n] = i;
+    }
+    // "Mr. " breaks (no lowercase follows): UAX #29's default rules know no
+    // abbreviations
+    try std.testing.expectEqual(@as(usize, 5), n);
+    try std.testing.expectEqualStrings("He sat down! ", t[ends[1]..ends[2]]);
+    try std.testing.expectEqualStrings("Was it 3.5 p.m.? ", t[ends[2]..ends[3]]);
+    try std.testing.expect(!isSentenceBoundary("etc. and", 5));
+    try std.testing.expect(isSentenceBoundary("a\nb", 2));
 }
 
 test "case" {

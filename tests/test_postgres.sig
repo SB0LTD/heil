@@ -2293,7 +2293,12 @@ fn storeContracts() !void {
     try check(parameterStatus(try storeQuery(sa, a, "RESET TimeZone"), "TimeZone", "UTC"));
     try check(parameterStatus(try storeQuery(sa, a, "SET DateStyle = 'ISO, DMY'"), "DateStyle", "ISO, DMY"));
     try state(try storeQuery(sa, a, "SET TIME ZONE 'Mars/Base'"), "22023");
-    try state(try storeQuery(sa, a, "SET DateStyle = 'SQL'"), "22023");
+    try check(parameterStatus(try storeQuery(sa, a, "SET DateStyle = 'SQL'"), "DateStyle", "SQL, DMY"));
+    try check(parameterStatus(try storeQuery(sa, a, "SET DateStyle = 'Postgres, MDY'"), "DateStyle", "Postgres, MDY"));
+    try check(parameterStatus(try storeQuery(sa, a, "SET DateStyle = German"), "DateStyle", "German, DMY"));
+    try state(try storeQuery(sa, a, "SET DateStyle = 'SQL, Postgres'"), "22023");
+    try state(try storeQuery(sa, a, "SET DateStyle = 'Swatch'"), "22023");
+    try check(parameterStatus(try storeQuery(sa, a, "SET DateStyle = 'ISO, DMY'"), "DateStyle", "ISO, DMY"));
     _ = try storeQuery(sa, a, "RESET ALL");
     try check(a.settings.statement_timeout_ms == 1500);
     try state(try storeQuery(sa, a, "SAVEPOINT outside"), "25P01");

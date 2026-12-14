@@ -359,4 +359,14 @@ pub const programs = [_]Program{
         .{ .source = "DROP TABLE w6m_t;", .head = "C:DROP TABLE;Z:I", .rows = &.{} },
         .{ .source = "DROP ROLE w6m_dr;", .head = "C:DROP ROLE;Z:I", .rows = &.{} },
     } },
+    .{ .name = "datetime_input", .statements = &.{
+        .{ .source = "SELECT 'garbage'::timestamp;", .head = "E:SERROR,VERROR,C22007,Minvalid input syntax for type timestamp: \"garbage\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT 'T04'::time;", .head = "E:SERROR,VERROR,C22007,Minvalid input syntax for type time: \"T04\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT 'garbage'::timetz;", .head = "E:SERROR,VERROR,C22007,Minvalid input syntax for type time with time zone: \"garbage\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT '2001-01-01 00:00 Nehwon/Lankhmar'::timestamptz;", .head = "E:SERROR,VERROR,C22023,Mtime zone \"nehwon\\/lankhmar\" not recognized,P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT timestamp '2001-01-01 00:00' AT TIME ZONE 'Nehwon/Lankhmar';", .head = "E:SERROR,VERROR,C22023,Mtime zone \"Nehwon\\/Lankhmar\" not recognized;Z:I", .rows = &.{} },
+        .{ .source = "SELECT '1 day 1 day'::interval;", .head = "E:SERROR,VERROR,C22007,Minvalid input syntax for type interval: \"1 day 1 day\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT '2147483648 days'::interval;", .head = "E:SERROR,VERROR,C22015,Minterval field value out of range: \"2147483648 days\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT '2147483647 years 12 months'::interval;", .head = "E:SERROR,VERROR,C22008,Minterval out of range,P8;Z:I", .rows = &.{} },
+    } },
 };
