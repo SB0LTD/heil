@@ -592,6 +592,81 @@ fn protocol() !void {
     try quiet(store);
 }
 
+/// In-memory server files for COPY FROM / TO 'file' (sql.LargeObjectFiles):
+/// reads come back `chunk` bytes at a time so rows cross reads.
+const Files = struct {
+    const Entry = struct { name: [32]u8 = undefined, name_len: usize = 0, bytes: [8192]u8 = undefined, len: usize = 0, used: bool = false };
+    const Open = struct { entry: usize = 0, at: usize = 0, live: bool = false };
+    var entries: [10]Entry = @splat(.{});
+    var handles: [4]Open = @splat(.{});
+    var chunk: usize = 7;
+    var opens: usize = 0;
+    var closes: usize = 0;
+
+    fn find(name: []const u8) ?usize {
+        for (&entries, 0..) |*entry, index| if (entry.used and equal(entry.name[0..entry.name_len], name)) return index;
+        return null;
+    }
+
+    fn put(name: []const u8, bytes: []const u8) void {
+        const index = find(name) orelse for (&entries, 0..) |*entry, index| {
+            if (!entry.used) break index;
+        } else unreachable;
+        const entry = &entries[index];
+        entry.used = true;
+        @memcpy(entry.name[0..name.len], name);
+        entry.name_len = name.len;
+        @memcpy(entry.bytes[0..bytes.len], bytes);
+        entry.len = bytes.len;
+    }
+
+    fn get(name: []const u8) []const u8 {
+        const entry = &entries[find(name).?];
+        return entry.bytes[0..entry.len];
+    }
+
+    fn open(name: []const u8, writing: bool) sql.Error!usize {
+        if (equal(name, "/denied")) return error.InsufficientPrivilege;
+        if (equal(name, "/dir")) return error.WrongObjectType;
+        if (!writing and find(name) == null) return error.UndefinedFile;
+        if (writing) put(name, "");
+        for (&handles, 0..) |*h, index| if (!h.live) {
+            h.* = .{ .entry = find(name).?, .live = true };
+            opens += 1;
+            return index;
+        };
+        return error.FileAccessFailure;
+    }
+
+    fn read(handle: usize, out: []u8) sql.Error!usize {
+        const h = &handles[handle];
+        const entry = &entries[h.entry];
+        const n = @min(@min(out.len, chunk), entry.len - h.at);
+        @memcpy(out[0..n], entry.bytes[h.at..][0..n]);
+        h.at += n;
+        return n;
+    }
+
+    fn write(handle: usize, bytes: []const u8) sql.Error!void {
+        const entry = &entries[handles[handle].entry];
+        if (entry.len + bytes.len > entry.bytes.len) return error.FileAccessFailure;
+        @memcpy(entry.bytes[entry.len..][0..bytes.len], bytes);
+        entry.len += bytes.len;
+    }
+
+    fn close(handle: usize) sql.Error!void {
+        handles[handle].live = false;
+        closes += 1;
+    }
+
+    const access: sql.LargeObjectFiles = .{ .open = &open, .read = &read, .write = &write, .close = &close };
+};
+
+/// The 'M' field of the first ErrorResponse.
+fn messageOf(bytes: []const u8) ?[]const u8 {
+    return errorField(bytes, 'M');
+}
+
 /// The ErrorResponse field `kind` ('M' message, 'D' detail, ...).
 fn errorField(bytes: []const u8, kind: u8) ?[]const u8 {
     var frames: Frames = .{ .bytes = bytes };
@@ -607,6 +682,149 @@ fn errorField(bytes: []const u8, kind: u8) ?[]const u8 {
         }
     };
     return null;
+}
+
+/// No CopyInResponse / CopyOutResponse / CopyData: the server moves the rows.
+fn noCopyMessages(bytes: []const u8) !void {
+    var frames: Frames = .{ .bytes = bytes };
+    while (try frames.next()) |item| try check(item.tag != 'H' and item.tag != 'G' and item.tag != 'd');
+}
+
+/// COPY FROM / TO 'file' (PostgreSQL's server-side files): the same row
+/// codecs as STDIN / STDOUT, the engine's file streams, PostgreSQL's
+/// privilege checks and messages, a row parked on a key wait resumed.
+fn files() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    store.database.setLargeObjectFiles(Files.access);
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    const b = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    b.* = .{ .connection = .{ .store = store, .id = 2 } };
+    try a.startup();
+    try b.startup();
+    _ = try a.query("CREATE TABLE f (id INTEGER PRIMARY KEY, label TEXT)");
+    _ = try a.query("CREATE TABLE g (id INTEGER PRIMARY KEY, label TEXT)");
+
+    // Text, the last row unterminated, read 7 bytes at a time.
+    Files.put("/data/f.data", "1\tone\n2\t\\N\n3\tthree with a longer label\n4\tlast");
+    var bytes = try a.query("COPY f FROM '/data/f.data'");
+    try check(equal(tagOf(bytes).?, "COPY 4") and readyStatus(bytes).? == 'I');
+    try noCopyMessages(bytes);
+    try check(try a.count("f") == 4);
+    _ = try a.query("SELECT label FROM f WHERE id = 2");
+    try check(a.session.result.row(0)[0] == .null_value);
+    // CSV with HEADER, a column list and E'' file names.
+    Files.put("/data/f.csv", "id,label\n10,\"x,\"\"y\"\"\"\n11,\n");
+    bytes = try a.query("COPY f (id, label) FROM E'/data/f.csv' WITH (FORMAT csv, HEADER)");
+    try check(equal(tagOf(bytes).?, "COPY 2"));
+    _ = try a.query("SELECT label FROM f WHERE id = 10");
+    try check(equal(a.session.result.row(0)[0].text.slice(), "x,\"y\""));
+
+    // TO 'file' (table, query, csv header, binary), then binary back in.
+    bytes = try a.query("COPY f TO '/out/f.txt'");
+    try check(equal(tagOf(bytes).?, "COPY 6") and readyStatus(bytes).? == 'I');
+    try noCopyMessages(bytes);
+    _ = try a.query("SELECT count(*) FROM f");
+    try check(equal(Files.get("/out/f.txt")[0..6], "1\tone\n") and std.mem.count(u8, Files.get("/out/f.txt"), "\n") == 6);
+    bytes = try a.query("COPY (SELECT id, label FROM f WHERE id < 3 ORDER BY id) TO '/out/q.csv' (FORMAT csv, HEADER)");
+    try check(equal(tagOf(bytes).?, "COPY 2"));
+    try check(equal(Files.get("/out/q.csv"), "id,label\n1,one\n2,\n"));
+    bytes = try a.query("COPY f TO '/out/f.bin' (FORMAT binary)");
+    try check(equal(tagOf(bytes).?, "COPY 6"));
+    try check(equal(Files.get("/out/f.bin")[0..11], fmt.signature));
+    bytes = try a.query("COPY BINARY g FROM '/out/f.bin'");
+    try check(equal(tagOf(bytes).?, "COPY 6"));
+    _ = try a.query("SELECT count(*) FROM f JOIN g ON f.id = g.id AND f.label IS NOT DISTINCT FROM g.label");
+    try check(a.session.result.row(0)[0].integer == 6);
+    // Text written by TO reads back unchanged.
+    _ = try a.query("DELETE FROM g");
+    bytes = try a.query("COPY g FROM '/out/f.txt'");
+    try check(equal(tagOf(bytes).?, "COPY 6"));
+    try quiet(store);
+
+    // PostgreSQL's file errors (BeginCopyFrom / BeginCopyTo).
+    for ([_]struct { sql: []const u8, state: []const u8, message: []const u8 }{
+        .{ .sql = "COPY f FROM '/data/absent'", .state = "58P01", .message = "could not open file \"/data/absent\" for reading: No such file or directory" },
+        .{ .sql = "COPY f FROM '/denied'", .state = "42501", .message = "could not open file \"/denied\" for reading: Permission denied" },
+        .{ .sql = "COPY f FROM '/dir'", .state = "42809", .message = "\"/dir\" is a directory" },
+        .{ .sql = "COPY f TO '/dir'", .state = "42809", .message = "could not open file \"/dir\" for writing: Is a directory" },
+        .{ .sql = "COPY f TO 'relative.data'", .state = "42602", .message = "relative path not allowed for COPY to file" },
+        .{ .sql = "COPY f FROM PROGRAM 'cat /data/f.data'", .state = "0A000", .message = "COPY to or from an external program is not supported" },
+        .{ .sql = "COPY f TO PROGRAM 'cat'", .state = "0A000", .message = "COPY to or from an external program is not supported" },
+        .{ .sql = "COPY f FROM 'relative.data'", .state = "58P01", .message = "could not open file \"relative.data\" for reading: No such file or directory" },
+    }) |case| {
+        bytes = try a.query(case.sql);
+        try check(equal(sqlstate(bytes) orelse "", case.state) and equal(messageOf(bytes) orelse "", case.message) and readyStatus(bytes).? == 'I');
+        try noCopyMessages(bytes);
+    }
+    try check(try a.count("f") == 6);
+    try quiet(store);
+
+    // Malformed file data rolls the whole COPY back; in a block it fails it.
+    Files.put("/data/bad", "30\ta\n31\n");
+    bytes = try a.query("COPY f FROM '/data/bad'");
+    try check(equal(sqlstate(bytes).?, "22P04") and readyStatus(bytes).? == 'I');
+    _ = try a.query("BEGIN");
+    bytes = try a.query("COPY f FROM '/data/bad'");
+    try check(readyStatus(bytes).? == 'E');
+    _ = try a.query("ROLLBACK");
+    try check(try a.count("f") == 6);
+    try quiet(store);
+
+    // Privileges: pg_read_server_files / pg_write_server_files.
+    _ = try a.query("CREATE ROLE copier");
+    _ = try a.query("GRANT ALL ON f TO copier");
+    _ = try a.query("SET ROLE copier");
+    const opened = Files.opens;
+    bytes = try a.query("COPY f FROM '/data/f.data'");
+    try check(equal(sqlstate(bytes).?, "42501") and equal(messageOf(bytes).?, "permission denied to COPY from a file"));
+    bytes = try a.query("COPY f TO '/out/x'");
+    try check(equal(sqlstate(bytes).?, "42501") and equal(messageOf(bytes).?, "permission denied to COPY to a file"));
+    bytes = try a.query("COPY f FROM PROGRAM 'x'");
+    try check(equal(messageOf(bytes).?, "permission denied to COPY to or from an external program"));
+    try check(Files.opens == opened);
+    _ = try a.query("RESET ROLE");
+    _ = try a.query("GRANT pg_read_server_files TO copier");
+    _ = try a.query("SET ROLE copier");
+    Files.put("/data/more", "40\tforty\n");
+    bytes = try a.query("COPY f FROM '/data/more'");
+    try check(equal(tagOf(bytes).?, "COPY 1"));
+    bytes = try a.query("COPY f TO '/out/x'");
+    try check(equal(sqlstate(bytes).?, "42501"));
+    _ = try a.query("RESET ROLE");
+    try check(Files.opens == Files.closes);
+
+    // A row parked on another transaction's key: the frame reports
+    // blocked, the COPY resumes from the file when woken (insert or 23505).
+    for ([_]bool{ false, true }) |commit| {
+        _ = try a.query("DELETE FROM f WHERE id >= 50");
+        Files.put("/data/keys", "50\tb\n51\tb\n52\tb\n");
+        _ = try a.query("BEGIN");
+        _ = try a.query("INSERT INTO f VALUES (51, 'a')");
+        var reply = try b.handle(frame(&message, 'Q', "COPY f FROM '/data/keys'\x00"));
+        try check(reply.blocked and reply.written == 0);
+        try check(b.session.waitingForCopyInput());
+        reply = try b.handle("");
+        try check(reply.blocked);
+        _ = try a.query(if (commit) "COMMIT" else "ROLLBACK");
+        try check(b.connection.wakeReady());
+        reply = try b.handle("");
+        bytes = output[0..reply.written];
+        try check(readyStatus(bytes).? == 'I');
+        if (commit) {
+            try check(equal(sqlstate(bytes).?, "23505"));
+            _ = try a.query("SELECT count(*) FROM f WHERE id >= 50");
+            try check(a.session.result.row(0)[0].integer == 1);
+        } else {
+            try check(equal(tagOf(bytes).?, "COPY 3"));
+            _ = try a.query("SELECT count(*) FROM f WHERE id >= 50");
+            try check(a.session.result.row(0)[0].integer == 3);
+        }
+        try check(!b.session.waitingForCopyInput());
+        try quiet(store);
+    }
+    try check(Files.opens == Files.closes);
 }
 
 /// CopyData and CopyDone are frames of their own: an error the COPY hits
@@ -699,6 +917,7 @@ fn wideSlots() !void {
 pub fn main(init: std.process.Init) !void {
     try formats();
     try protocol();
+    try files();
     try copyFramesStartClean();
     try wideSlots();
     var report: [256]u8 = undefined;

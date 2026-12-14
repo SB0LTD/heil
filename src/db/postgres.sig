@@ -433,6 +433,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
     const CopyInfo = if (has_copy) DB.CopyInfo else struct {};
     const line_bytes: usize = if (has_copy) DB.copy_line_bytes else 1;
     const field_capacity: usize = if (has_copy) (CopyInfo{}).types.len else 1;
+    // COPY FROM / TO 'file': the engine opens, reads and writes the file.
+    const has_copy_files = has_copy and @hasDecl(DB, "copyFileOpen") and @hasDecl(DB, "CopyFileClose");
+    const CopyFileClose = if (has_copy_files) DB.CopyFileClose else void;
     const limits: Limits = if (@hasDecl(DB, "postgres_limits")) DB.postgres_limits else default_limits;
     // A server that always configures run-time storage can drop the
     // inline default (`postgres_inline_storage = false`).
@@ -466,6 +469,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             binary_header: bool = false,
             ended: bool = false,
             eol: pg_copy.Eol = .unknown,
+            /// COPY FROM 'file': the open file the rows are read from
+            /// (no CopyData arrives; the COPY runs until the file ends or
+            /// a row parks on a key wait).
+            file: ?usize = null,
+            file_close: ?CopyFileClose = null,
+            /// The frame that started a file COPY left it parked.
+            file_blocked: bool = false,
         };
         const Fed = struct { used: usize = 0, blocked: bool = false };
 
@@ -1745,7 +1755,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     break :blk false;
                 };
             }
-            return .{ .consumed = if (self.result_response.kind != .none or (self.continuingSimpleQuery() and !self.simple_batch.owned)) 0 else total, .written = w.at, .close = close };
+            const parked = has_copy and self.copy.file_blocked;
+            if (has_copy) self.copy.file_blocked = false;
+            return .{ .consumed = if (self.result_response.kind != .none or (self.continuingSimpleQuery() and !self.simple_batch.owned)) 0 else total, .written = w.at, .close = close, .blocked = parked };
         }
 
         fn handleStartup(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
@@ -2960,6 +2972,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn startCopy(self: *Self, db: *DB, source: []const u8, w: *Writer, portal_index: ?usize, batch: ?SimpleCopySource) !void {
             var select: [sql_capacity + 1024]u8 = undefined;
             var info = try db.copyDescribe(source, &select);
+            if (copyToFile(&info)) {
+                const query = select[0..info.select_len];
+                try self.resolveCopyQuoteColumns(db, query, &info);
+                const copied = try self.copyOutFile(db, &info, query, w);
+                try copyCommand(w, copied);
+                if (portal_index) |index| self.completeCopyPortal(index, copied);
+                return;
+            }
             if (info.direction == .to) {
                 const query = select[0..info.select_len];
                 try self.resolveCopyQuoteColumns(db, query, &info);
@@ -2982,6 +3002,18 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (source.len > sql_capacity) return error.StatementCapacity;
             if (batch) |frame| if (frame.source.len >= sql_capacity) return error.StatementCapacity;
             const begun = if (comptime @hasDecl(DB, "copyBeginWith")) try db.copyBeginWith(source, &self.result) else try db.copyBegin(source);
+            // BeginCopyFrom opens the file once the table is locked.
+            var file: ?usize = null;
+            if (copyFromFile(&info)) {
+                if (comptime !has_copy_files) {
+                    db.copyFail();
+                    return error.UnsupportedStatement;
+                }
+                file = db.copyFileOpen(info.path(), false) catch |err| {
+                    db.copyFail();
+                    return err;
+                };
+            }
             self.copy.mode = .in;
             self.copy.portal = portal_index;
             self.copy.remaining = 0;
@@ -3005,6 +3037,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.copy.eol = .unknown;
             self.copy.binary_header = begun.options.format == .binary;
             self.copy.header_pending = begun.options.format != .binary and begun.options.header != .off;
+            if (file) |token| {
+                if (comptime has_copy_files) {
+                    self.copy.file = token;
+                    self.copy.file_close = db.copyFileCloser();
+                }
+                return self.copyFileStart(db, w);
+            }
             const binary: u16 = @intFromBool(begun.options.format == .binary);
             const p = try w.begin('G');
             try w.byte(@intCast(binary));
@@ -3208,6 +3247,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     if (fed.blocked) return .{ .blocked = true };
                     self.copy.carry_rows = false;
                 }
+                if (self.copy.file != null) return self.copyFileResume(db, &w);
             }
             if (self.copy.remaining != 0) return self.copyBody(db, input, 0, &w);
             if (input.len < 5) return .{};
@@ -3326,7 +3366,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             db.copyFail();
             try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
-            self.copy.mode = .discard;
+            // A file COPY has no client stream left to discard.
+            self.copy.mode = if (self.copy.file != null) .none else .discard;
             self.releaseCopyLines();
             self.copy.carry_len = 0;
             self.copy.carry_rows = false;
@@ -3382,6 +3423,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// Returns grown COPY row memory to the embedder (the COPY ended,
         /// or the connection closes during one).
         pub fn releaseCopyLines(self: *Self) void {
+            self.dropCopyFile();
             const block = self.copy.grown orelse return;
             self.copy.grown = null;
             if (self.copy_lines) |lines| lines.release(lines.context, block);
@@ -3552,6 +3594,211 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             } else if (!self.continuingSimpleQuery()) try self.ready(db, w);
         }
 
+        // ---- COPY FROM / TO 'file' ---------------------------------------
+
+        fn copyToFile(info: *const CopyInfo) bool {
+            if (comptime !@hasField(CopyInfo, "file")) return false;
+            return info.direction == .to and info.file;
+        }
+
+        fn copyFromFile(info: *const CopyInfo) bool {
+            if (comptime !@hasField(CopyInfo, "file")) return false;
+            return info.direction == .from and info.file;
+        }
+
+        /// Closes a COPY FROM file without a report (an error, a
+        /// disconnect or the end of the COPY).
+        fn dropCopyFile(self: *Self) void {
+            if (comptime !has_copy_files) return;
+            const token = self.copy.file orelse return;
+            self.copy.file = null;
+            if (self.copy.file_close) |close| close(token) catch {};
+            self.copy.file_close = null;
+        }
+
+        /// The frame's own run of a COPY FROM 'file': every row, then
+        /// COPY n as for a statement (the caller writes ReadyForQuery). A
+        /// row parked on a key wait leaves the COPY open: copyHandle
+        /// resumes it (copyFileResume) and ends it as CopyDone would.
+        fn copyFileStart(self: *Self, db: *DB, w: *Writer) !void {
+            if (comptime !has_copy_files) unreachable;
+            const parked = self.copyFileRows(db) catch |err| {
+                self.copyFileAbort(db, err);
+                return err;
+            };
+            if (parked) {
+                self.copy.file_blocked = true;
+                return;
+            }
+            const copied = self.copyFileEnd(db) catch |err| {
+                if (err == error.WouldBlock) {
+                    self.copy.file_blocked = true;
+                    return;
+                }
+                self.copyFileAbort(db, err);
+                return err;
+            };
+            self.dropCopyFile();
+            self.endCopy();
+            try copyCommand(w, copied);
+            if (self.copy.portal) |index| self.completeCopyPortal(index, copied);
+        }
+
+        fn copyFileAbort(self: *Self, db: *DB, err: anyerror) void {
+            self.dropCopyFile();
+            self.endCopy();
+            if (err != error.TransactionTimeout) db.copyFail();
+        }
+
+        /// A parked file COPY continues (copyHandle, after the parked row
+        /// and the rows the carry still held).
+        fn copyFileResume(self: *Self, db: *DB, w: *Writer) error{BufferTooSmall}!Reply {
+            if (comptime !has_copy_files) unreachable;
+            const parked = self.copyFileRows(db) catch |err| return self.copyFileError(db, w, err);
+            if (parked) return .{ .blocked = true };
+            self.copyFinish(db, w) catch |err| {
+                if (err == error.WouldBlock) return .{ .blocked = true };
+                w.at = 0;
+                return self.copyFileError(db, w, err);
+            };
+            self.dropCopyFile();
+            self.endCopy();
+            return .{ .written = w.at };
+        }
+
+        fn copyFileError(self: *Self, db: *DB, w: *Writer, err: anyerror) error{BufferTooSmall}!Reply {
+            const close = try self.copyError(db, w, err);
+            self.endCopy();
+            return .{ .written = w.at, .close = close };
+        }
+
+        /// Reads the file into the carry and inserts its complete rows
+        /// until the file ends (false) or a row parks (true).
+        fn copyFileRows(self: *Self, db: *DB) !bool {
+            if (comptime !has_copy_files) unreachable;
+            const token = self.copy.file.?;
+            while (true) {
+                if (self.copy.ended) {
+                    // CopyReadBinaryTuple: data after the trailer (22P04).
+                    if (self.copyOptions().format == .binary) {
+                        var probe: [1]u8 = undefined;
+                        if (self.copy.carry_len != 0 or try db.copyFileRead(token, &probe) != 0) return error.BadCopyFormat;
+                    }
+                    self.copy.carry_len = 0;
+                    return false;
+                }
+                // An incomplete row fills the buffers: they grow.
+                if (self.copy.carry_len == self.carryBytes().len) try self.growCopy(self.copy.carry_len + 1);
+                const carry = self.carryBytes();
+                const count = try db.copyFileRead(token, carry[self.copy.carry_len..]);
+                if (count == 0) return false;
+                self.copy.carry_len += count;
+                const fed = try self.copyRows(db, carry[0..self.copy.carry_len]);
+                self.shiftCarry(fed.used);
+                if (fed.blocked) {
+                    self.copy.carry_rows = self.copy.carry_len != 0;
+                    return true;
+                }
+            }
+        }
+
+        /// End of a file COPY run in its own frame: the last unterminated
+        /// row, then the store's end (rows copied).
+        fn copyFileEnd(self: *Self, db: *DB) !usize {
+            if (!self.copy.ended and self.copy.carry_len != 0) {
+                const length = self.copy.carry_len;
+                self.copy.carry_len = 0;
+                if (self.copyOptions().format == .binary) return error.BadCopyFormat;
+                if (try self.copyLine(db, self.carryBytes()[0..length], false)) {
+                    // The final row parked: copyHandle finishes the COPY.
+                    return error.WouldBlock;
+                }
+            }
+            if (self.copy.binary_header) return error.BadCopyFormat;
+            return db.copyEnd();
+        }
+
+        /// COPY {table | (query)} TO 'file': the rows as CopyData bodies,
+        /// written in output-buffer-sized pieces (no CopyOutResponse).
+        fn copyOutFile(self: *Self, db: *DB, info: *const CopyInfo, query: []const u8, w: *Writer) !usize {
+            if (comptime !has_copy_files) return error.UnsupportedStatement;
+            const token = try db.copyFileOpen(info.path(), true);
+            var closed = false;
+            defer if (!closed) db.copyFileClose(token, true) catch {};
+            var copied: usize = 0;
+            // The free end of the response buffer: no response is written
+            // until the file is complete.
+            var buffer: Writer = .{ .bytes = w.bytes[w.at..] };
+            const options = optionsOf(&info.options);
+            if (comptime has_result_streams and @hasDecl(DB, "nextResultBatchFor")) try self.executeRows(db, query) else try self.execute(db, query);
+            if (options.format == .binary) {
+                try buffer.append(pg_copy.signature);
+                try buffer.u32be(0);
+                try buffer.u32be(0);
+            } else if (info.options.header != .off) {
+                var sink: pg_copy.Sink = .{ .bytes = buffer.bytes[buffer.at..] };
+                const count = self.result.column_count;
+                for (0..count) |field| {
+                    if (field != 0) try sink.byte(options.delimiter);
+                    const name = self.result.column_names[field].slice();
+                    if (options.format == .csv) try pg_copy.appendCsv(&options, name, count == 1, &sink) else try pg_copy.appendText(&options, name, &sink);
+                }
+                try sink.byte('\n');
+                buffer.at += sink.at;
+            }
+            var last = !resultStreamActive(db);
+            while (true) {
+                for (0..self.result.row_count) |row_index| {
+                    try self.copyFileRow(db, info, self.result.row(row_index), token, &buffer);
+                    copied += 1;
+                }
+                if (last) break;
+                if (comptime has_result_streams and @hasDecl(DB, "nextResultBatchFor")) {
+                    self.result.row_count = 0;
+                    last = try db.nextResultBatchFor(query, &self.result, self.result.rowCapacity());
+                } else unreachable;
+            }
+            if (comptime has_result_streams and @hasDecl(DB, "nextResultBatchFor")) {
+                if (resultStreamActive(db)) try db.finishResultStream(&self.result);
+            }
+            if (options.format == .binary) {
+                if (buffer.bytes.len - buffer.at < 2) try self.flushCopyFile(db, token, &buffer);
+                try buffer.u16be(0xffff);
+            }
+            try self.flushCopyFile(db, token, &buffer);
+            closed = true;
+            try db.copyFileClose(token, false);
+            return copied;
+        }
+
+        fn copyFileRow(self: *Self, db: *DB, info: *const CopyInfo, row: anytype, token: usize, buffer: *Writer) !void {
+            var retried = false;
+            while (true) {
+                const mark = buffer.at;
+                self.copyRow(db, info, row, buffer) catch |err| {
+                    buffer.at = mark;
+                    if (err == error.BufferTooSmall and mark != 0 and !retried) {
+                        try self.flushCopyFile(db, token, buffer);
+                        retried = true;
+                        continue;
+                    }
+                    return err;
+                };
+                // Drop the CopyData header: the file holds the bodies.
+                const body = buffer.bytes[mark + 5 .. buffer.at];
+                std.mem.copyForwards(u8, buffer.bytes[mark..][0..body.len], body);
+                buffer.at = mark + body.len;
+                if (buffer.at >= buffer.bytes.len / 2) try self.flushCopyFile(db, token, buffer);
+                return;
+            }
+        }
+
+        fn flushCopyFile(self: *Self, db: *DB, token: usize, buffer: *Writer) !void {
+            _ = self;
+            if (buffer.at == 0) return;
+            try db.copyFileWrite(token, buffer.bytes[0..buffer.at]);
+            buffer.at = 0;
+        }
 
         fn describeOnly(self: *Self, db: *DB, source: []const u8) !void {
             self.result.setColumns(0);

@@ -23439,6 +23439,15 @@ pub fn Database(comptime config: Config) type {
             typmods: [config.columns]i32 = @splat(-1),
             select_len: usize = 0,
             force_quote: CopyForceQuote = .none,
+            /// FROM 'file' / TO 'file': the server reads or writes the
+            /// file (copyFileOpen) instead of the client's copy stream.
+            file: bool = false,
+            path_len: usize = 0,
+            path_bytes: [copy_path_bytes]u8 = undefined,
+
+            pub fn path(self: *const CopyInfo) []const u8 {
+                return self.path_bytes[0..self.path_len];
+            }
 
             /// A query's output names are only known after describing it.
             pub fn needsQuoteColumns(self: *const CopyInfo) bool {
@@ -23473,6 +23482,96 @@ pub fn Database(comptime config: Config) type {
         };
 
         pub const copy_line_bytes = config.copy_line_bytes;
+        /// PostgreSQL's MAXPGPATH: a longer COPY file name is refused.
+        pub const copy_path_bytes = 1024;
+
+        /// DoCopy's privilege checks for a server-side file or program
+        /// (superusers and members of pg_read_server_files /
+        /// pg_write_server_files / pg_execute_server_program pass), then
+        /// the file name into `info`. A program is never run (0A000).
+        fn copyFileTarget(self: *Self, copy: *const A.Copy, source: []const u8, snap: Snapshot, info: *CopyInfo) Error!void {
+            const quoted = copy.file orelse return;
+            const hint = "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.";
+            if (!self.privilegedRole(snap)) {
+                if (copy.program) {
+                    if (!self.catalog_objects.memberOf(self.session.role, CO.role_pg_execute_server_program, true, snap))
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to COPY to or from an external program", .{})
+                            .detail("Only roles with privileges of the \"pg_execute_server_program\" role may COPY to or from an external program.", .{}).hint(hint, .{}).raise();
+                } else if (copy.direction == .from) {
+                    if (!self.catalog_objects.memberOf(self.session.role, CO.role_pg_read_server_files, true, snap))
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to COPY from a file", .{})
+                            .detail("Only roles with privileges of the \"pg_read_server_files\" role may COPY from a file.", .{}).hint(hint, .{}).raise();
+                } else if (!self.catalog_objects.memberOf(self.session.role, CO.role_pg_write_server_files, true, snap))
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to COPY to a file", .{})
+                        .detail("Only roles with privileges of the \"pg_write_server_files\" role may COPY to a file.", .{}).hint(hint, .{}).raise();
+            }
+            if (copy.program) return self.raiseWith(error.UnsupportedStatement).message("COPY to or from an external program is not supported", .{}).raise();
+            if (quoted.len > copy_path_bytes) return self.raiseWith(error.NameCapacity).message("COPY file name is too long (at most {d} bytes)", .{copy_path_bytes}).raise();
+            lexer.decodeQuoted(source, quoted, info.path_bytes[0..quoted.len]);
+            info.path_len = quoted.len;
+            info.file = true;
+        }
+
+        /// BeginCopyTo: a file written by the server is named absolutely.
+        fn copyToPath(self: *Self, info: *const CopyInfo) Error!void {
+            if (!info.file or info.direction != .to) return;
+            const name = info.path();
+            const absolute = (name.len != 0 and name[0] == '/') or
+                (@import("builtin").os.tag == .windows and ((name.len >= 3 and name[1] == ':' and (name[2] == '\\' or name[2] == '/')) or (name.len != 0 and name[0] == '\\')));
+            if (!absolute) return self.raiseWith(error.InvalidName).message("relative path not allowed for COPY to file", .{}).raise();
+        }
+
+        /// Opens the file of a COPY FROM / TO 'file' through the server's
+        /// file streams (setLargeObjectFiles), with BeginCopyFrom's and
+        /// BeginCopyTo's messages. The handle is closed by copyFileClose.
+        pub fn copyFileOpen(self: *Self, name: []const u8, writing: bool) Error!usize {
+            const files = self.large_object_files orelse
+                return self.raiseWith(error.UnsupportedStatement).message("COPY to or from a file is not supported by this server", .{}).raise();
+            const verb = if (writing) "writing" else "reading";
+            const hint = if (writing)
+                "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy."
+            else
+                "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy.";
+            return files.open(name, writing) catch |err| switch (err) {
+                error.UndefinedFile => self.raiseWith(error.UndefinedFile).message("could not open file \"{s}\" for {s}: No such file or directory", .{ name, verb }).hint("{s}", .{hint}).raise(),
+                error.InsufficientPrivilege => self.raiseWith(error.InsufficientPrivilege).message("could not open file \"{s}\" for {s}: Permission denied", .{ name, verb }).hint("{s}", .{hint}).raise(),
+                error.WrongObjectType => if (writing)
+                    self.raiseWith(error.WrongObjectType).message("could not open file \"{s}\" for writing: Is a directory", .{name}).raise()
+                else
+                    self.raiseWith(error.WrongObjectType).message("\"{s}\" is a directory", .{name}).raise(),
+                error.NameCapacity => self.raiseWith(error.FileAccessFailure).message("could not open file \"{s}\" for {s}: File name too long", .{ name, verb }).raise(),
+                else => self.raiseWith(error.FileAccessFailure).message("could not open file \"{s}\" for {s}: Input/output error", .{ name, verb }).raise(),
+            };
+        }
+
+        /// The next bytes of a COPY FROM file (0 at its end).
+        pub fn copyFileRead(self: *Self, handle: usize, output: []u8) Error!usize {
+            const files = self.large_object_files orelse return error.UnsupportedStatement;
+            const count = files.read(handle, output) catch
+                return self.raiseWith(error.FileAccessFailure).message("could not read from COPY file: Input/output error", .{}).raise();
+            if (count > output.len) return self.raiseWith(error.FileAccessFailure).message("could not read from COPY file: Input/output error", .{}).raise();
+            return count;
+        }
+
+        pub fn copyFileWrite(self: *Self, handle: usize, bytes: []const u8) Error!void {
+            const files = self.large_object_files orelse return error.UnsupportedStatement;
+            files.write(handle, bytes) catch
+                return self.raiseWith(error.FileAccessFailure).message("could not write to COPY file: Input/output error", .{}).raise();
+        }
+
+        pub const CopyFileClose = @FieldType(LargeObjectFiles, "close");
+        pub fn copyFileCloser(self: *const Self) ?CopyFileClose {
+            return if (self.large_object_files) |files| files.close else null;
+        }
+
+        /// Closes a COPY file; `failed` closes quietly after an error.
+        pub fn copyFileClose(self: *Self, handle: usize, failed: bool) Error!void {
+            const files = self.large_object_files orelse return;
+            files.close(handle) catch {
+                if (failed) return;
+                return self.raiseWith(error.FileAccessFailure).message("could not close file: Input/output error", .{}).raise();
+            };
+        }
 
         /// PostgreSQL ProcessCopyOptions (PostgreSQL 16 SQLSTATEs): binary
         /// with DELIMITER/NULL 42601; non-single-byte DELIMITER/QUOTE/ESCAPE,
@@ -23560,12 +23659,14 @@ pub fn Database(comptime config: Config) type {
         pub fn copyInfo(self: *Self, slot: ?u16, source: []const u8, select: []u8) Error!CopyInfo {
             self.installRole();
             const copy = try self.parseCopy(source);
-            var info: CopyInfo = .{ .direction = copy.direction, .options = try copyOptions(&copy) };
-            if (copy.force_quote_all) info.force_quote = .all;
             var snap: Snapshot = .{ .csn = self.csn };
             if (slot) |owner| if (self.active(owner)) {
                 snap = .{ .csn = self.csn, .slot = owner, .epoch = self.txs[owner].epoch, .cid = self.txs[owner].cid +% 1 };
             };
+            var info: CopyInfo = .{ .direction = copy.direction };
+            try self.copyFileTarget(&copy, source, snap, &info);
+            info.options = try copyOptions(&copy);
+            if (copy.force_quote_all) info.force_quote = .all;
             if (copy.query) |span| {
                 if (copy.force_quote_columns.len != 0) {
                     const names = self.workspace.pool().quoteNamesOf(copy.force_quote_columns);
@@ -23575,6 +23676,7 @@ pub fn Database(comptime config: Config) type {
                 var used: usize = 0;
                 try appendText(select, &used, span.slice(source));
                 info.select_len = used;
+                try self.copyToPath(&info);
                 return info;
             }
             const context = self.bindContext(source, .standard, snap);
@@ -23603,6 +23705,7 @@ pub fn Database(comptime config: Config) type {
                 try appendQuoted(select, &used, table.name.slice());
                 info.select_len = used;
             }
+            try self.copyToPath(&info);
             return info;
         }
 
@@ -23687,6 +23790,8 @@ pub fn Database(comptime config: Config) type {
             self.installRole();
             const tx = &self.txs[slot];
             const copy = try self.parseCopy(source);
+            var info: CopyInfo = .{ .direction = .from };
+            try self.copyFileTarget(&copy, source, snap, &info);
             const context = self.bindContext(source, .standard, snap);
             const bound = try B.bindCopy(&context, &copy, false);
             try self.lockTable(slot, bound.table, .row_exclusive);
@@ -23695,7 +23800,8 @@ pub fn Database(comptime config: Config) type {
                 // COPY FROM is not supported with row-level security (0A000).
                 if (try self.checkRowSecurity(self.session.role, self.tables[bound.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
             }
-            var info: CopyInfo = .{ .direction = .from, .options = try copyOptions(&copy), .count = bound.count };
+            info.options = try copyOptions(&copy);
+            info.count = bound.count;
             const table = &self.tables[bound.table];
             for (bound.mapping[0..bound.count], 0..) |column, field| {
                 info.names[field] = table.columns[column].name;
