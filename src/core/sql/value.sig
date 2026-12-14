@@ -14,6 +14,7 @@ const strings = @import("functions_string.sig");
 const numeric = @import("numeric.sig");
 const float_text = @import("float_text.sig");
 const temporal = @import("temporal.sig");
+const datetime_decode = @import("datetime_decode.sig");
 const jsonb = @import("jsonb.sig");
 const expr = @import("expr.sig");
 const ast = @import("ast.sig");
@@ -88,6 +89,8 @@ pub const Session = struct {
     extra_float_digits: i8 = 1,
     /// IntervalStyle (U-05, wave 7 wire lane): interval text output.
     interval_style: temporal.IntervalStyle = .postgres,
+    /// DateStyle: date/time output style and input field order.
+    date_style: temporal.Style = .{},
     mysql_keep_zero: bool = false,
     mysql_last_insert_id: u64 = 0,
     control: ?*types.ExecutionControl = null,
@@ -825,9 +828,9 @@ pub fn Io(comptime config: types.Config) type {
                 .float4 => |value| float_text.format(f32, value, session.extra_float_digits, buffer),
                 .float8 => |value| float_text.format(f64, value, session.extra_float_digits, buffer),
                 .numeric => |*value| N.format(value, buffer),
-                .date => |value| temporal.formatDate(value, buffer),
-                .timestamp => |value| temporal.formatTimestamp(value, null, buffer),
-                .timestamptz => |value| temporal.formatTimestamp(value, &session.zone, buffer),
+                .date => |value| temporal.formatDateStyle(value, session.date_style, buffer),
+                .timestamp => |value| temporal.formatTimestampStyle(value, null, session.date_style, buffer),
+                .timestamptz => |value| temporal.formatTimestampStyle(value, &session.zone, session.date_style, buffer),
                 .interval => |value| temporal.formatIntervalStyle(value, session.interval_style, buffer),
                 .jsonb => |*value| blk: {
                     var out: J.Text = .{ .bytes = buffer };
@@ -1008,7 +1011,7 @@ pub fn Io(comptime config: types.Config) type {
                     if (level >= V.record_depth) return error.StatementTooComplex;
                     const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
                     break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
-                } else try parse(typed.ty, field.typmod, scratch[0..scanned.len], session);
+                } else parse(typed.ty, field.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
                 try builder.append(data_type, if (typed.ty == .record) typed.typmod else field.typmod, &cell);
             }
             if (at >= input.len or input[at] != ')') return error.InvalidTextRepresentation;
@@ -1016,6 +1019,15 @@ pub fn Io(comptime config: types.Config) type {
             while (at < input.len and record_module.space(input[at])) at += 1;
             if (at != input.len) return error.InvalidTextRepresentation;
             return .{ .record = out };
+        }
+
+        /// A record field (or range bound) its type's input function
+        /// rejects: that function's message (record_in reports the
+        /// field's, `"zed"` for double precision).
+        pub noinline fn fieldInputFailure(session: *const Session, err: Error, ty: Type, bytes: []const u8) Error {
+            const report = session.report orelse return err;
+            if (!report.describes(err)) messages.describeInput(report, err, ty, bytes);
+            return err;
         }
 
         /// Record casts: to and from the string types by I/O conversion,
@@ -1526,7 +1538,7 @@ pub fn Io(comptime config: types.Config) type {
                 } },
                 .boolean => .{ .boolean = try expr.parseBoolean(input) },
                 .text, .unknown, .json, .refcursor => blk: {
-                    if (ty == .json) try J.validateJsonControlled(input, session.control);
+                    if (ty == .json) J.validateJsonControlled(input, session.control) catch |err| return jsonInputFailure(session, err, input);
                     break :blk .{ .text = try textIn(input, session) };
                 },
                 .name => try textCell(clipName(input)),
@@ -1534,11 +1546,11 @@ pub fn Io(comptime config: types.Config) type {
                 .mysql_bigint_unsigned => try checkedUnsigned(try N.parse(input)),
                 .float4 => .{ .float4 = try float_text.parse(f32, input) },
                 .float8 => .{ .float8 = try float_text.parse(f64, input) },
-                .date => .{ .date = try temporal.parseDate(input) },
-                .timestamp => .{ .timestamp = try temporal.parseTimestamp(input, .timestamp, &session.zone, session.resolver) },
-                .timestamptz => .{ .timestamptz = try temporal.parseTimestamp(input, .timestamptz, &session.zone, session.resolver) },
-                .interval => .{ .interval = try temporal.parseIntervalTyped(input, typmod) },
-                .jsonb => try jsonbCellIn(input, session),
+                .date => .{ .date = try dateIn(input, session) },
+                .timestamp => .{ .timestamp = try timestampIn(input, false, session) },
+                .timestamptz => .{ .timestamptz = try timestampIn(input, true, session) },
+                .interval => .{ .interval = try temporal.parseIntervalStyled(input, typmod, session.interval_style) },
+                .jsonb => jsonbCellIn(input, session) catch |err| return jsonInputFailure(session, err, input),
                 .varchar, .bpchar => {
                     try character.validateText(input);
                     // An out-of-line input owns its bytes first (value-heap lane).
@@ -1575,8 +1587,8 @@ pub fn Io(comptime config: types.Config) type {
                 // xml_in: casts and textual input honor the session XML mode.
                 .xml => blk: {
                     if (session.xml_document) {
-                        if (!xml.validDocument(input)) return error.InvalidXmlDocument;
-                    } else if (!xml.validContent(input)) return error.InvalidXmlContent;
+                        if (!xml.validDocument(input)) return xmlInputFailure(session, error.InvalidXmlDocument, input);
+                    } else if (!xml.validContent(input)) return xmlInputFailure(session, error.InvalidXmlContent, input);
                     break :blk .{ .xml = (try textCell(input)).text };
                 },
                 // jsonpath_in: the canonical text of the parsed path (B11).
@@ -1620,7 +1632,7 @@ pub fn Io(comptime config: types.Config) type {
                     if (typmod <= 0) return error.UnsupportedStatement;
                     const hook = session.domains orelse return error.UnsupportedStatement;
                     const type_oid: u32 = @intCast(typmod);
-                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = try hook.enum_key(hook.ptr, type_oid, input) } };
+                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = hook.enum_key(hook.ptr, type_oid, input) catch |err| return enumInputFailure(session, err, type_oid, input) } };
                 },
                 .tsvector, .tsquery => blk: {
                     var out: TS.Out = .{};
@@ -1656,24 +1668,74 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         fn parseTime(ty: Type, input: []const u8, session: *const Session) Error!V.Cell {
-            const parsed = try time_of_day.parse(input);
-            var zone_west = parsed.zone;
-            if (parsed.named) |name| {
-                var zone: temporal.Zone = .{};
-                const lookup = session.resolver.lookup orelse return error.InvalidParameterValue;
-                lookup(session.resolver.context, name, &zone) catch return error.InvalidParameterValue;
-                if (ty == .timetz) {
-                    const day = parsed.date orelse @divFloor(temporal.toLocal(&zone, session.transaction_us orelse session.statement_us orelse 0), temporal.usecs_per_day);
-                    // A leading date far outside the timestamp range has no
-                    // zone offset (22008), never an overflow.
-                    const midnight = @mulWithOverflow(day, temporal.usecs_per_day);
-                    if (midnight[1] != 0 or !temporal.validTimestamp(midnight[0])) return error.DatetimeFieldOverflow;
-                    zone_west = try time_of_day.zoneWest(&zone, midnight[0] + parsed.us);
-                }
-            }
+            const ctx = decodeContext(session);
+            const parsed = switch (datetime_decode.timeIn(input, ty == .timetz, &ctx)) {
+                .ok => |value| value,
+                .failed => |failure| return temporalFailure(failure, ty, input, session),
+            };
             if (ty == .time) return .{ .time = parsed.us };
-            const west = zone_west orelse try sessionZoneWest(&session.zone, session, parsed.us);
-            return .{ .timetz = .{ .us = parsed.us, .zone = west } };
+            return .{ .timetz = .{ .us = parsed.us, .zone = parsed.zone } };
+        }
+
+        /// The DateStyle field order, zone and clock of input decoding.
+        fn decodeContext(session: *const Session) datetime_decode.Context {
+            var now = session.transaction_us orelse session.statement_us;
+            if (now == null) if (session.clock) |clock| {
+                now = clock();
+            };
+            return .{ .order = session.date_style.order, .zone = &session.zone, .resolver = session.resolver, .now_us = now };
+        }
+
+        /// date_in.
+        pub fn dateIn(input: []const u8, session: *const Session) Error!i32 {
+            const ctx = decodeContext(session);
+            return switch (datetime_decode.dateIn(input, &ctx)) {
+                .ok => |value| value,
+                .failed => |failure| temporalFailure(failure, .date, input, session),
+            };
+        }
+
+        /// timestamp_in / timestamptz_in.
+        pub fn timestampIn(input: []const u8, with_zone: bool, session: *const Session) Error!i64 {
+            const ctx = decodeContext(session);
+            return switch (datetime_decode.timestampIn(input, with_zone, &ctx)) {
+                .ok => |value| value,
+                .failed => |failure| temporalFailure(failure, if (with_zone) .timestamptz else .timestamp, input, session),
+            };
+        }
+
+        /// DateTimeParseError: the error of a rejected date/time input and,
+        /// with a report, its message.
+        noinline fn temporalFailure(failure: datetime_decode.InputFailure, ty: Type, input: []const u8, session: *const Session) Error {
+            const err: Error = switch (failure) {
+                .syntax => error.InvalidDatetimeFormat,
+                .field, .field_hint, .range => error.DatetimeFieldOverflow,
+                .displacement => error.InvalidTimeZoneDisplacement,
+                .zone => error.InvalidParameterValue,
+                .clock => error.ClockUnavailable,
+            };
+            const report = session.report orelse return err;
+            switch (failure) {
+                // The input functions name their type as time_in and
+                // timestamp_in do ("time", "timestamp"), not format_type's.
+                .syntax => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ switch (ty) {
+                    .time => "time",
+                    .timestamp => "timestamp",
+                    else => types.sqlTypeName(types.dataTypeOf(ty)),
+                }, input }),
+                .field => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input}),
+                .field_hint => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input})
+                    .hint("Perhaps you need a different \"DateStyle\" setting.", .{}),
+                .displacement => _ = report.begin(err).message("time zone displacement out of range: \"{s}\"", .{input}),
+                .zone => {
+                    var name: [128]u8 = undefined;
+                    const ctx = decodeContext(session);
+                    _ = report.begin(err).message("time zone \"{s}\" not recognized", .{datetime_decode.rejectedZone(input, &ctx, &name)});
+                },
+                .range => _ = report.begin(err).message("{s} out of range: \"{s}\"", .{ if (ty == .date) "date" else "timestamp", input }),
+                .clock => {},
+            }
+            return err;
         }
 
         /// Input of a cast's literal (`'...'::type(n)`): PostgreSQL passes typmod
@@ -1816,6 +1878,54 @@ pub fn Io(comptime config: types.Config) type {
             const range = integerRange(ty);
             if (value < range.low or value > range.high) return if (ty == .int4 or ty == .int8) error.IntegerOverflow else error.NumericValueOutOfRange;
             return value;
+        }
+
+        /// json_in / jsonb_in's 22P02 (json_errsave_error): one message
+        /// for both types, with the lexer's detail where it is known.
+        noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8) Error {
+            if (err != error.InvalidTextRepresentation) return err;
+            const report = session.report orelse return err;
+            _ = report.begin(err).message("invalid input syntax for type json", .{});
+            if (J.endedUnexpectedly(input)) report.print(.detail, "The input string ended unexpectedly.", .{});
+            return err;
+        }
+
+        /// xml_in's 2200N / 2200M: `invalid XML content` / `invalid XML
+        /// document`, or xml_parse's declaration failure when the text
+        /// after a malformed `<?xml ...?>` declaration is itself valid.
+        noinline fn xmlInputFailure(session: *const Session, err: Error, input: []const u8) Error {
+            const report = session.report orelse return err;
+            const what = if (err == error.InvalidXmlDocument) "document" else "content";
+            var at: usize = 0;
+            while (at < input.len and (input[at] == ' ' or input[at] == '\t' or input[at] == '\n' or input[at] == '\r')) at += 1;
+            const rest = input[at..];
+            if (rest.len > 6 and std.mem.startsWith(u8, rest, "<?xml") and (rest[5] == ' ' or rest[5] == '\t' or rest[5] == '\n' or rest[5] == '\r')) {
+                if (std.mem.indexOf(u8, rest, "?>")) |end| {
+                    const body = rest[end + 2 ..];
+                    const valid = if (err == error.InvalidXmlDocument) xml.validDocument(body) else xml.validContent(body);
+                    if (valid) {
+                        _ = report.begin(err).message("invalid XML {s}: invalid XML declaration", .{what});
+                        return err;
+                    }
+                }
+            }
+            _ = report.begin(err).message("invalid XML {s}", .{what});
+            return err;
+        }
+
+        /// enum_in's 22P02: `invalid input value for enum T: "x"` (T as
+        /// format_type prints it).
+        noinline fn enumInputFailure(session: *const Session, err: Error, type_oid: u32, input: []const u8) Error {
+            if (err != error.InvalidTextRepresentation) return err;
+            const report = session.report orelse return err;
+            var buffer: [160]u8 = undefined;
+            var name: []const u8 = "";
+            if (session.sequences) |hook| if (hook.type_name) |lookup| {
+                if (lookup(hook.ptr, type_oid, &buffer) catch null) |length| name = buffer[0..length];
+            };
+            if (name.len == 0) return err;
+            _ = report.begin(err).message("invalid input value for enum {s}: \"{s}\"", .{ name, input });
+            return err;
         }
 
         noinline fn infiniteTimeFailure(session: *const Session, subtract: bool) Error {
@@ -2515,8 +2625,15 @@ pub fn Io(comptime config: types.Config) type {
                 zone.* = .{};
                 return;
             }
-            const lookup = session.resolver.lookup orelse return error.InvalidParameterValue;
-            lookup(session.resolver.context, name, zone) catch return error.InvalidParameterValue;
+            const lookup = session.resolver.lookup orelse return unknownZone(name, session);
+            lookup(session.resolver.context, name, zone) catch return unknownZone(name, session);
+        }
+
+        /// timestamp_zone's refusal of a zone name, spelled as given.
+        noinline fn unknownZone(name: []const u8, session: *const Session) Error {
+            const err = error.InvalidParameterValue;
+            if (session.report) |report| _ = report.begin(err).message("time zone \"{s}\" not recognized", .{name});
+            return err;
         }
     };
 }

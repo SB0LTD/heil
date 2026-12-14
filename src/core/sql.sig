@@ -187,6 +187,8 @@ pub const typeFromOid = types.typeFromOid;
 pub const temporal = temporal_module;
 /// TZif validation and POSIX TZ strings for zone providers.
 pub const tzif = tzif_module;
+/// PostgreSQL date/time text input (ParseDateTime, DecodeDateTime).
+pub const datetime_decode = @import("sql/datetime_decode.sig");
 /// REAL/DOUBLE text I/O.
 pub const float_text = float_module;
 /// The executor's stable merge sort over caller-owned index arrays
@@ -2458,6 +2460,20 @@ pub fn Database(comptime config: Config) type {
                 self.plan_reuses +%= 1;
                 return true;
             }
+            /// enum_out / enum_in of a detached read: labels at the read's
+            /// own snapshot (Database.detachedEnumSnapshot).
+            fn readEnumLabel(ptr: *anyopaque, type_oid: u32, key: u64, out: []u8) Error!usize {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return error.InvalidParameterValue;
+                return db.enumLabelText(type_oid, key, out, db.detachedEnumSnapshot(self.snapshot));
+            }
+
+            fn readEnumKey(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return error.InvalidParameterValue;
+                return db.enumKeyOf(type_oid, label, db.detachedEnumSnapshot(self.snapshot));
+            }
+
             fn installComposites(self: *Context) void {
                 self.composite_hook = .{ .ptr = self, .layout = &readCompositeLayout };
                 self.session.composites = &self.composite_hook;
@@ -2491,7 +2507,7 @@ pub fn Database(comptime config: Config) type {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
                 self.installComposites();
-                self.domain_hook=.{.ptr=@constCast(db),.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&enumLabelHook,.enum_key=&enumKeyHook};
+                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;
                 try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
@@ -2515,12 +2531,49 @@ pub fn Database(comptime config: Config) type {
                         if (item.view == .pg_settings or item.view == .pg_cursors or item.sequence != null) return error.UnsupportedStatement;
                         if (item.view) |view| if (monitorView(view)) return error.UnsupportedStatement;
                     }
+                    // Table functions whose rows come through the serialized
+                    // database hooks (ACLs, routines, transition tables) or
+                    // its XML scratch region.
+                    switch (block.series) {
+                        .acl_explode, .routine, .transition, .xml_table => return error.UnsupportedStatement,
+                        else => {},
+                    }
                 };
                 // Metadata-only Describe does not call evaluation hooks.
+                // Everything a detached run cannot evaluate is refused here,
+                // where the caller still falls back to the serialized lane:
+                // an error at run time would be the statement's answer, and
+                // whether a statement runs detached depends on timing (other
+                // sessions' locks, the reactor's lane), so the same
+                // statement would answer differently from run to run.
                 if(!describe_only) for(self.workspace.nodes.nodes[0..self.workspace.nodes.len]) |node| {
                     if (node.ty == .regproc or types.elementType(node.ty) == .regproc) return error.UnsupportedStatement;
                     // A user type's regtype name needs the catalog hook (S071).
                     if (node.ty == .regtype or types.elementType(node.ty) == .regtype) return error.UnsupportedStatement;
+                    // A regclass / regtype / regnamespace / regprocedure /
+                    // regrole value prints its object's name through the
+                    // catalog hooks, which a detached read lacks: its
+                    // output would be the bare number. A literal naming a
+                    // built-in type (`'integer'::regtype`) needs no hook.
+                    if (node.reg != .none and !(node.reg == .regtype and builtinRegtype(self.workspace.nodes.nodes[0..self.workspace.nodes.len], expanded, &node)))
+                        return error.UnsupportedStatement;
+                    // CoerceToDomain checks through the database's domain hook.
+                    if (node.domain_cast) return error.UnsupportedStatement;
+                    switch(node.func) {
+                        // User type names, role names, deparsed expressions,
+                        // privileges and ACLs: the serialized catalog hook.
+                        .to_regtype,.regtype_in,.regtype_out,.format_type,.pg_get_expr,.pg_get_userbyid,.pg_get_ruledef,.makeaclitem,
+                        .has_table_privilege,.has_column_privilege,.has_any_column_privilege,.has_schema_privilege,
+                        .has_sequence_privilege,.has_type_privilege,.pg_has_role,.has_database_privilege,.has_function_privilege,
+                        .has_language_privilege,.has_foreign_data_wrapper_privilege,.has_server_privilege,.has_tablespace_privilege,
+                        .has_parameter_privilege,.has_largeobject_privilege,.row_security_active=>return error.UnsupportedStatement,
+                        // XPath, XMLEXISTS and the table mappings (query_to_xml,
+                        // ...) use the database's XML scratch and query hook;
+                        // XMLSERIALIZE ... INDENT reparses in that scratch.
+                        .xml_call,.xmltable=>return error.UnsupportedStatement,
+                        .xmlserialize=>if (node.integer & 2 != 0) return error.UnsupportedStatement,
+                        else=>{},
+                    }
                     switch(node.func) {
                         .nextval,.currval,.setval,.lastval,.identity_next,.lo_create,.lo_creat,.lo_unlink,.lo_from_bytea,.lo_get,.lo_truncate,.lo_truncate64,.lo_import,.lo_export=>return error.UnsupportedStatement,
                         // These catalog lookups use the serialized database hook.
@@ -2530,6 +2583,9 @@ pub fn Database(comptime config: Config) type {
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
+                        // pg_get_expr deparses through the catalog hook; a
+                        // user type's name (format_type) too.
+                        .pg_get_expr,.format_type=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
                         .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
                         .pg_try_advisory_lock,.pg_try_advisory_lock_shared,
@@ -2550,6 +2606,18 @@ pub fn Database(comptime config: Config) type {
                 };
                 self.prepared=switch(bound){.select=>|select| .{.simple=select},.query=>|root| .{.general=root},else=>return error.UnsupportedStatement};
                 self.database=db;self.source=source;self.effective=expanded;self.snapshot=snapshot;
+            }
+
+            /// `'name'::regtype` / to_regtype('name') of a built-in type:
+            /// resolved without the catalog hook.
+            fn builtinRegtype(nodes: []const ast.Node, source: []const u8, node: *const ast.Node) bool {
+                if (node.kind != .function or (node.func != .regtype_in and node.func != .to_regtype) or node.b == ast.none) return false;
+                const argument = &nodes[node.b];
+                if (argument.kind != .text_literal or E.longLiteral(argument.text)) return false;
+                const text = E.literalText(source, argument.text);
+                if (types.typeByName(text.slice()) != null) return true;
+                _ = types.regtypeInput(text.slice()) catch return false;
+                return true;
             }
 
             fn directColumn(node: *const ast.Node, count: usize) bool {
@@ -2876,7 +2944,7 @@ pub fn Database(comptime config: Config) type {
                 _ = self.valueLimit(db);
                 try X.selectPrimaryKey(table, &plan.select, plan.projection[0..plan.select.count], key, snapshot, result, &self.session);
                 result.recordIdentities();
-                try db.enumResult(result);
+                try db.enumResultAt(result, db.detachedEnumSnapshot(snapshot));
                 if (db.value_heap.enabled()) try VS.ownResult(result);
             }
 
@@ -3097,7 +3165,7 @@ pub fn Database(comptime config: Config) type {
                     .cached => unreachable,
                 }
                 result.recordIdentities();
-                try db.enumResult(result);
+                try db.enumResultAt(result, db.detachedEnumSnapshot(self.snapshot));
                 // Value-heap lane: the result owns its out-of-line values
                 // before the caller releases the read gate.
                 if (db.value_heap.enabled()) try VS.ownResult(result);
@@ -3241,7 +3309,7 @@ pub fn Database(comptime config: Config) type {
                     },
                 }
                 result.recordIdentities();
-                try db.enumResult(result);
+                try db.enumResultAt(result, db.detachedEnumSnapshot(self.snapshot));
             }
             fn readViewRows(pointer:*anyopaque,view:catalog_module.View,sink:*X.RowSink) Error!void {
                 const context:*Context=@ptrCast(@alignCast(pointer));
@@ -10274,7 +10342,7 @@ pub fn Database(comptime config: Config) type {
         /// an array or nested in another composite or row type.
         fn compositeStored(self: *const Self, oid: u32, snap: Snapshot) bool {
             for (self.tables[0..]) |*table| {
-                if (!table.live) continue;
+                if (!table.live or table.dead_csn != 0) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if (column.data_type != .record and types.elementData(column.data_type) != .record) continue;
                     if (column.typmod <= 0) continue;
@@ -10428,7 +10496,7 @@ pub fn Database(comptime config: Config) type {
         fn rowTypeColumnUsed(self: *const Self, slot: u16, oid: u32, except: usize) bool {
             const tx = &self.txs[slot];
             for (self.tables[0..], 0..) |*table, index| {
-                if (!table.live or index == except) continue;
+                if (!table.live or table.dead_csn != 0 or index == except) continue;
                 if (table.pending_drop) {
                     const dropped_here = for (tx.writes[0..tx.write_len]) |entry| {
                         if ((entry.kind == .drop_table and entry.table == index) or (entry.kind == .alter_table and entry.old == index)) break true;
@@ -10515,7 +10583,7 @@ pub fn Database(comptime config: Config) type {
         /// wave 5, composite lane).
         fn compositeTypeUsed(self: *const Self, oid: u32) bool {
             for (self.tables[0..]) |*table| {
-                if (!table.live) continue;
+                if (!table.live or table.dead_csn != 0) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid)) return true;
                 }
@@ -10731,7 +10799,10 @@ pub fn Database(comptime config: Config) type {
                     at = index;
                 }
                 for (self.tables[0..], 0..) |*table, index| {
-                    if (!table.live or table.pending_drop or table.oid <= last or table.oid >= key) continue;
+                    // A committed DROP TABLE keeps the slot live until no
+                    // snapshot sees it (dead_csn): when that is depends on
+                    // other sessions, so such a table is no dependent.
+                    if (!table.live or table.pending_drop or table.dead_csn != 0 or table.oid <= last or table.oid >= key) continue;
                     for (table.columns[0..table.column_count]) |*column| if (columnTypeOid(column) == oid) {
                         key = table.oid;
                         kind = .table;
@@ -10872,7 +10943,7 @@ pub fn Database(comptime config: Config) type {
         fn typedColumns(self: *const Self, doomed: *const std.StaticBitSet(O.capacity)) usize {
             var count: usize = 0;
             for (self.tables[0..]) |*table| {
-                if (!table.live or table.pending_drop) continue;
+                if (!table.live or table.pending_drop or table.dead_csn != 0) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     var iterator = doomed.iterator(.{});
                     while (iterator.next()) |index| if (columnUsesType(column, self.catalog_objects.items[index].oid)) {
@@ -11695,24 +11766,37 @@ pub fn Database(comptime config: Config) type {
 
         // ---- enum values (domains lane, B11 wave 6) ---------------------------
 
-        /// The visible version of enum type `oid`; labels are never removed,
-        /// so the latest committed one (and this statement's own) names every
-        /// stored value.
-        fn enumObject(self: *const Self, oid: u32) ?*const O.Object {
+        /// The snapshot enum labels are read at: labels are never removed,
+        /// so the latest committed version (and this statement's own) names
+        /// every stored value. The serialized statement's routine snapshot.
+        fn enumSnapshot(self: *const Self) Snapshot {
             var snap = self.routine_snap;
             snap.csn = @max(snap.csn, self.csn);
+            return snap;
+        }
+
+        /// A detached read's enum snapshot: the latest committed version
+        /// only. The routine snapshot belongs to the statement writer that
+        /// runs beside the read (its own uncommitted ALTER TYPE ... ADD VALUE
+        /// included), so a read never looks at it.
+        fn detachedEnumSnapshot(self: *const Self, read: Snapshot) Snapshot {
+            return .{ .csn = @max(read.csn, self.csn) };
+        }
+
+        /// The visible version of enum type `oid` at `snap`.
+        fn enumObject(self: *const Self, oid: u32, snap: Snapshot) ?*const O.Object {
             const index = self.catalog_objects.byOid(.enum_type, oid, snap) orelse return null;
             return &self.catalog_objects.items[index];
         }
 
         fn enumLabelHook(ptr: *anyopaque, type_oid: u32, key: u64, out: []u8) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
-            return self.enumLabelText(type_oid, key, out);
+            return self.enumLabelText(type_oid, key, out, self.enumSnapshot());
         }
 
         fn enumKeyHook(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
-            return self.enumKeyOf(type_oid, label);
+            return self.enumKeyOf(type_oid, label, self.enumSnapshot());
         }
 
         fn domainUnavailableHook(ptr: *anyopaque, oid: u32, cell: *const anyopaque) Error!void {
@@ -11730,8 +11814,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// enum_out: the label of (type, sort key).
-        fn enumLabelText(self: *const Self, type_oid: u32, key: u64, out: []u8) Error!usize {
-            const object = self.enumObject(type_oid) orelse return error.UndefinedObject;
+        fn enumLabelText(self: *const Self, type_oid: u32, key: u64, out: []u8, snap: Snapshot) Error!usize {
+            const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
             var entries = object.enumEntries();
             while (entries.next()) |entry| if (entry.key == key) {
                 if (entry.label.len > out.len) return error.TextCapacity;
@@ -11743,11 +11827,11 @@ pub fn Database(comptime config: Config) type {
 
         /// enum_in: 22P02 for no such label; 55P04 for a label this
         /// transaction added to a type created before it (PostgreSQL 12+).
-        fn enumKeyOf(self: *const Self, type_oid: u32, label: []const u8) Error!u64 {
-            const object = self.enumObject(type_oid) orelse return error.UndefinedObject;
+        fn enumKeyOf(self: *const Self, type_oid: u32, label: []const u8, snap: Snapshot) Error!u64 {
+            const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
             var entries = object.enumEntries();
             while (entries.next()) |entry| if (types.same(entry.label, label)) {
-                if (object.xmin_csn == 0 and !self.enumLabelCommitted(object.oid, entry.key)) return error.UnsafeNewEnumValueUsage;
+                if (object.xmin_csn == 0 and !self.enumLabelCommitted(object.oid, entry.key, snap)) return error.UnsafeNewEnumValueUsage;
                 return entry.key;
             };
             return error.InvalidTextRepresentation;
@@ -11755,8 +11839,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Whether the committed version of enum `oid` this transaction
         /// replaced holds `key` (true when the type itself is new).
-        fn enumLabelCommitted(self: *const Self, oid: u32, key: u64) bool {
-            const snap = self.routine_snap;
+        fn enumLabelCommitted(self: *const Self, oid: u32, key: u64, snap: Snapshot) bool {
             for (&self.catalog_objects.items) |*o| {
                 if (!o.used or o.kind != .enum_type or o.oid != oid or o.xmin_csn == 0) continue;
                 if (o.xmax.epoch == 0 or !snap.own(o.xmax)) continue;
@@ -11771,6 +11854,10 @@ pub fn Database(comptime config: Config) type {
         /// label and the column reports its enum type (an array column its
         /// array type), as enum_out and RowDescription do in PostgreSQL.
         pub fn enumResult(self: *const Self, result: *Result) Error!void {
+            return self.enumResultAt(result, self.enumSnapshot());
+        }
+
+        fn enumResultAt(self: *const Self, result: *Result, snap: Snapshot) Error!void {
             for (0..result.column_count) |column| {
                 const data_type = result.column_types[column];
                 // A user range or multirange column (range types lane)
@@ -11793,7 +11880,7 @@ pub fn Database(comptime config: Config) type {
                         .enum_value => |label| {
                             if (type_oid == 0) type_oid = label.type_oid;
                             var text: Text = .{};
-                            text.len = try self.enumLabelText(label.type_oid, label.key, &text.bytes);
+                            text.len = try self.enumLabelText(label.type_oid, label.key, &text.bytes, snap);
                             cell.* = .{ .text = text };
                         },
                         .array => |*items| {
@@ -11810,7 +11897,7 @@ pub fn Database(comptime config: Config) type {
                                 }
                                 if (type_oid == 0) type_oid = element.enum_value.type_oid;
                                 var text: Text = .{};
-                                text.len = try self.enumLabelText(element.enum_value.type_oid, element.enum_value.key, &text.bytes);
+                                text.len = try self.enumLabelText(element.enum_value.type_oid, element.enum_value.key, &text.bytes, snap);
                                 const item: Cell = .{ .text = text };
                                 try writer.append(&item);
                             }
@@ -12068,6 +12155,29 @@ pub fn Database(comptime config: Config) type {
             }
             for (path[0..count]) |namespace| {
                 if (self.catalog_objects.byName(.collation, namespace, wanted.slice(), snap)) |index| return .{ .user = index };
+            }
+            return null;
+        }
+
+        /// findCollation in a catalog scope: a detached read looks the
+        /// schema up without the usage check (it runs as the bootstrap
+        /// superuser) and so never raises into the database's report.
+        fn findCollationIn(self: *const Self, scope: *const CatalogScope, source: []const u8, name: CO.Qualified) Error!?CollationTarget {
+            if (!scope.reader) return self.findCollation(source, name, scope.snap);
+            const wanted = objectName(source, name.name);
+            var path: [routine_path_capacity]u32 = undefined;
+            var count: usize = 0;
+            if (name.has_schema) {
+                const schema = objectName(source, name.schema);
+                path[0] = namespaceFor(&self.catalog, schema.slice(), scope.snap) orelse return null;
+                count = 1;
+            } else count = self.scopePath(scope, false, &path);
+            if (!name.has_schema or path[0] == catalog_module.catalog_namespace) {
+                if (collation.builtinByName(wanted.slice())) |oid| return .{ .builtin = oid };
+                if (collation.foreignBuiltin(wanted.slice())) return .foreign;
+            }
+            for (path[0..count]) |namespace| {
+                if (self.catalog_objects.byName(.collation, namespace, wanted.slice(), scope.snap)) |index| return .{ .user = index };
             }
             return null;
         }
@@ -15784,8 +15894,8 @@ pub fn Database(comptime config: Config) type {
             return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
         }
 
-        fn relationAcl(self: *const Self, oid: u32, snapshot: Snapshot) Error!Cell {
-            return self.aclCell(.acl, oid, self.catalog_objects.owner(oid, snapshot), snapshot);
+        fn relationAcl(self: *const Self, oid: u32, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
+            return self.aclCell(.acl, oid, self.catalog_objects.owner(oid, snapshot), snapshot, values);
         }
 
         /// Position of an ACL entry in display order (see sortAcl).
@@ -15872,7 +15982,11 @@ pub fn Database(comptime config: Config) type {
 
         /// An object's ACL as aclitem[]: NULL until a GRANT / REVOKE
         /// materialized it (the public schema shows its initdb ACL).
-        fn aclCell(self: *const Self, kind: CO.Kind, object_oid: u32, owner: u32, snapshot: Snapshot) Error!Cell {
+        /// An object's ACL array. `values` is the statement's value region
+        /// (RowSink.valueBytes): an ACL past the inline cell (many grantees)
+        /// is written there, as largeObjectAcl does; without one it must fit
+        /// inline (TextCapacity).
+        fn aclCell(self: *const Self, kind: CO.Kind, object_oid: u32, owner: u32, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
             const Acl = @import("sql/catalog_acl.sig").Acl(V);
             const owner_name = try self.aclRoleName(owner, snapshot);
             var letters: [2 * CO.acl_letters.len]u8 = undefined;
@@ -15883,39 +15997,39 @@ pub fn Database(comptime config: Config) type {
             var count: u32 = 0;
             var key = self.nextAclKey(kind, object_oid, owner, null, snapshot);
             while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) count += 1;
-            var output: Text = .{};
-            var writer = try Acl.begin(&output, count);
+            var inline_buffer: [config.text_bytes]u8 = undefined;
+            var writer = try Acl.CatalogWriter.start(&inline_buffer, values, count);
             key = self.nextAclKey(kind, object_oid, owner, null, snapshot);
             while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) {
                 if (current.rank == 0) {
                     const marker = self.catalog_objects.ownerMarker(kind, object_oid, owner, snapshot);
                     const options = if (marker) |index| self.catalog_objects.items[index].grant_flags & ~CO.acl_explicit_owner else 0;
-                    try Acl.append(&writer, owner_name, CO.aclLetters(self.catalog_objects.ownerPrivileges(kind, object_oid, owner, snapshot), options, &letters), owner_name);
+                    try writer.add(owner_name, CO.aclLetters(self.catalog_objects.ownerPrivileges(kind, object_oid, owner, snapshot), options, &letters), owner_name);
                     continue;
                 }
                 const row = &self.catalog_objects.items[current.index];
-                try Acl.append(&writer, try self.aclRoleName(row.grantee, snapshot), CO.aclLetters(row.flags, row.grant_flags, &letters), try self.aclRoleName(row.owner, snapshot));
+                try writer.add(try self.aclRoleName(row.grantee, snapshot), CO.aclLetters(row.flags, row.grant_flags, &letters), try self.aclRoleName(row.owner, snapshot));
             }
-            return .{ .array = output };
+            return writer.finish();
         }
 
         /// pg_attribute.attacl of column `column` (0-based): its grants in
         /// ACL order, NULL without any.
-        fn columnAcl(self: *const Self, table: u32, column: usize, snapshot: Snapshot) Error!Cell {
+        fn columnAcl(self: *const Self, table: u32, column: usize, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
             const Acl = @import("sql/catalog_acl.sig").Acl(V);
             var count: u32 = 0;
             for (&self.catalog_objects.items) |*row| {
                 if (row.kind == .column_acl and row.target == table and O.visible(row, snapshot) and 2 * column + 1 < row.text_len and row.text[2 * column] != 0) count += 1;
             }
             if (count == 0) return .null_value;
-            var output: Text = .{};
-            var writer = try Acl.begin(&output, count);
+            var inline_buffer: [config.text_bytes]u8 = undefined;
+            var writer = try Acl.CatalogWriter.start(&inline_buffer, values, count);
             var letters: [2 * CO.acl_letters.len]u8 = undefined;
             var after: ?AclKey = null;
             while (self.nextColumnAclItem(table, column, after, snapshot)) |item| : (after = item.key) {
-                try Acl.append(&writer, try self.aclRoleName(item.grantee, snapshot), CO.aclLetters(item.privileges, item.options, &letters), try self.aclRoleName(item.grantor, snapshot));
+                try writer.add(try self.aclRoleName(item.grantee, snapshot), CO.aclLetters(item.privileges, item.options, &letters), try self.aclRoleName(item.grantor, snapshot));
             }
-            return .{ .array = output };
+            return writer.finish();
         }
 
         fn largeObjectAcl(self: *const Self, object: *const O.Object, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
@@ -15961,8 +16075,8 @@ pub fn Database(comptime config: Config) type {
             return letters[0..used];
         }
 
-        fn namespaceAcl(self: *const Self, oid: u32, owner: u32, snapshot: Snapshot) Error!Cell {
-            return self.aclCell(.schema_acl, oid, owner, snapshot);
+        fn namespaceAcl(self: *const Self, oid: u32, owner: u32, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
+            return self.aclCell(.schema_acl, oid, owner, snapshot, values);
         }
 
         // ---- access privilege inquiry (privileges lane, B11 wave 5) --------
@@ -16873,7 +16987,8 @@ pub fn Database(comptime config: Config) type {
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(source, pool) catch return null;
-            const env = self.deparseEnv();
+            const scope = self.writerScope();
+            const env = deparseEnv(&scope);
             var text: ruleutils_module.Out = .{ .buf = out };
             RU.expression(&env, pool, source, id, .{ .relation = .{} }, top, top_typmod, .{}, &text) catch |err| {
                 if (err == error.TextCapacity) return err;
@@ -17033,7 +17148,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (!login) return;
             const until: Cell = if (CO.roleValidUntil(o)) |value| .{ .timestamptz = value } else .null_value;
-            const password: Cell = if (view == .pg_user) nameCell("********") else if (CO.rolePassword(o)) |secret| try objectTextCell(secret) else .null_value;
+            const password: Cell = if (view == .pg_user) nameCell("********") else if (CO.rolePassword(o)) |secret| try sinkTextCell(sink, secret) else .null_value;
             const key: O.Object = .{ .kind = .role_settings, .target = o.oid };
             const config_cell: Cell = if (self.catalog_objects.findKey(&key, snapshot)) |index| try roleSettingsCell(&self.catalog_objects.items[index]) else .null_value;
             try sink.add(&.{ nameCell(o.name.slice()), intCell(o.oid), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_superuser != 0),
@@ -17098,8 +17213,8 @@ pub fn Database(comptime config: Config) type {
         noinline fn objectRowsPgPolicy(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             for (&self.catalog_objects.items) |*o| if (o.kind == .policy and O.visible(o, snapshot)) {
                 const command: CO.Command = @enumFromInt(@as(u8, @truncate(o.flags)));
-                const qual: Cell = if (o.flags & CO.policy_using != 0) try objectTextCell(o.usingText()) else .null_value;
-                const check: Cell = if (o.flags & CO.policy_check != 0) try objectTextCell(o.checkText()) else .null_value;
+                const qual: Cell = if (o.flags & CO.policy_using != 0) try sinkTextCell(sink, o.usingText()) else .null_value;
+                const check: Cell = if (o.flags & CO.policy_check != 0) try sinkTextCell(sink, o.checkText()) else .null_value;
                 if (view == .pg_policy) {
                     const code: []const u8 = switch (command) {
                         .all => "*",
@@ -17131,7 +17246,7 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| if (o.kind == .comment and O.visible(o, snapshot)) {
                 const shared = o.grantee == CO.class_authid;
                 if (shared != (view == .pg_shdescription)) continue;
-                const text = try objectTextCell(o.textSlice());
+                const text = try sinkTextCell(sink, o.textSlice());
                 if (shared) try sink.add(&.{ intCell(o.target), intCell(o.grantee), text }) else try sink.add(&.{ intCell(o.target), intCell(o.grantee), intCell(o.sub), text });
             };
         }
@@ -17263,6 +17378,16 @@ pub fn Database(comptime config: Config) type {
             return nameCell(bytes);
         }
 
+        /// Object text for a catalog row: inline when it fits, else copied
+        /// into the statement's value region (RowSink.valueBytes). A long
+        /// value of one object (a SCRAM verifier is longer than an inline
+        /// cell) must not fail every scan of its catalog.
+        fn sinkTextCell(sink: *X.RowSink, bytes: []const u8) Error!Cell {
+            if (bytes.len <= config.text_bytes) return nameCell(bytes);
+            const region = sink.valueBytes() orelse return error.TextCapacity;
+            return .{ .text = V.Text.fromValueBytes(try region.copy(bytes)) };
+        }
+
         fn roleRow(self: *const Self, view: catalog_module.View, o: *const O.Object, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             const flags = o.flags;
             const connlimit: i32 = @bitCast(o.grant_flags);
@@ -17273,7 +17398,7 @@ pub fn Database(comptime config: Config) type {
                 const config_cell: Cell = if (o.oid == 0) .null_value else if (self.catalog_objects.findKey(&key, snapshot)) |index| try roleSettingsCell(&self.catalog_objects.items[index]) else .null_value;
                 try sink.add(&.{ nameCell(o.name.slice()), boolCell(flags & CO.role_superuser != 0), boolCell(flags & CO.role_inherit != 0), boolCell(flags & CO.role_createrole != 0), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_login != 0), boolCell(flags & CO.role_replication != 0), intCell(connlimit), nameCell("********"), until, boolCell(flags & CO.role_bypassrls != 0), config_cell, intCell(o.oid) });
             } else {
-                const password: Cell = if (CO.rolePassword(o)) |secret| try objectTextCell(secret) else .null_value;
+                const password: Cell = if (CO.rolePassword(o)) |secret| try sinkTextCell(sink, secret) else .null_value;
                 try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), boolCell(flags & CO.role_superuser != 0), boolCell(flags & CO.role_inherit != 0), boolCell(flags & CO.role_createrole != 0), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_login != 0), boolCell(flags & CO.role_replication != 0), boolCell(flags & CO.role_bypassrls != 0), intCell(connlimit), password, until });
             }
         }
@@ -17818,8 +17943,8 @@ pub fn Database(comptime config: Config) type {
         /// pg_index.indclass of pg_trgm's gin_trgm_ops / gist_trgm_ops
         /// (B11 wave 7, functions lane): assigned by CREATE EXTENSION
         /// pg_trgm (extensions.sig); 0 when it is not installed.
-        fn trgmClassOid(self: *const Self, method: index_catalog.Method) u32 {
-            return extensions_module.trgmClassOid(&self.catalog_objects, method == .gist, self.seq_snap);
+        fn trgmClassOid(self: *const Self, scope: *const CatalogScope, method: index_catalog.Method) u32 {
+            return extensions_module.trgmClassOid(&self.catalog_objects, method == .gist, scope.snap);
         }
 
         fn compositeLayoutHook(ptr: *anyopaque, oid: u32) ?[]const u8 {
@@ -18059,18 +18184,24 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn inRelationSearchPath(self: *const Self, namespace: u32, name: []const u8) bool {
-            // pg_catalog first, then the search path's first holder.
+            const scope = self.writerScope();
+            return self.inScopePath(&scope, namespace, name);
+        }
+
+        /// Whether `name` in `namespace` prints unqualified in `scope`:
+        /// pg_catalog first, then the search path's first holder.
+        fn inScopePath(self: *const Self, scope: *const CatalogScope, namespace: u32, name: []const u8) bool {
             if (namespace == catalog_module.catalog_namespace) return true;
             if (self.catalog.findSystemView(null, name) != null) return false;
             var path: [relation_path_capacity]u32 = undefined;
-            const count = self.relationPath(self.seq_snap, &path);
+            const count = self.scopePath(scope, true, &path);
             // PostgreSQL's RelationIsVisible: the relation's own schema is on
             // the path and no earlier schema holds the same name. Comparing
             // the namespace first also covers indexes, which the relation
             // catalog lookup does not hold.
             for (path[0..count]) |candidate| {
                 if (candidate == namespace) return true;
-                if (self.catalog.findIn(candidate, name, self.seq_snap) != null) return false;
+                if (self.catalog.findIn(candidate, name, scope.snap) != null) return false;
             }
             return false;
         }
@@ -18522,7 +18653,7 @@ pub fn Database(comptime config: Config) type {
             return .{ .array = out };
         }
 
-        fn tableClass(self: *const Self, table: *const S.Table, snapshot: Snapshot, relations: []const K.Found, session_values: *const value_module.Session, include_acl: bool) Error!ClassProperties {
+        fn tableClass(self: *const Self, table: *const S.Table, snapshot: Snapshot, relations: []const K.Found, session_values: *const value_module.Session, include_acl: bool, values: ?*types.ValueBytes) Error!ClassProperties {
             var properties: ClassProperties = .{
                 .has_index = S.keyed(table) or table.index_count != 0,
                 .has_rule = table.relkind == 'v' or table.relkind == 'm',
@@ -18530,7 +18661,7 @@ pub fn Database(comptime config: Config) type {
                 .partition = table.parent != 0 and table.partition.bound != .none,
                 .populated = table.populated,
                 .owner = self.catalog_objects.owner(table.oid, snapshot),
-                .acl = if (include_acl) try self.relationAcl(table.oid, snapshot) else .null_value,
+                .acl = if (include_acl) try self.relationAcl(table.oid, snapshot, values) else .null_value,
                 // Every table and view has a row type (records lane).
                 .row_type = if (row_types.hasRowType(table.relkind)) row_types.rowTypeOf(table.oid) else 0,
                 .temporary = self.temporaryNamespace(table.namespace),
@@ -18761,10 +18892,11 @@ pub fn Database(comptime config: Config) type {
         fn fillViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, view: catalog_module.View, sink: *X.RowSink) Error!void {
             // information_schema (B11 wave 5): information_schema_rows.sig.
             if (information_schema.isInformationSchema(view)) return information_schema_rows.Rows(config).fill(self, session_values, snapshot, pool, view, sink);
+            const scope = self.catalogScope(session_values, snapshot, pool);
             // Object catalogs bypass the relation and type row builders.
             return switch (view) {
                 .pg_largeobject => self.largeObjectRows(session_values, snapshot, sink),
-                .pg_proc, .pg_trigger, .pg_rewrite, .pg_rules => self.objectViewRows(snapshot, view, sink),
+                .pg_proc, .pg_trigger, .pg_rewrite, .pg_rules => self.objectViewRows(&scope, snapshot, view, sink),
                 // Built-in ACL defaults come from acldefault() and have no stored row.
                 .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
                 .pg_db_role_setting, .pg_policy, .pg_policies, .pg_description, .pg_shdescription,
@@ -18826,7 +18958,7 @@ pub fn Database(comptime config: Config) type {
                         // public belongs to pg_database_owner (PostgreSQL 15+).
                         const public = namespace.oid == CO.public_namespace;
                         const acl = if (!include_acl or namespace.oid == catalog_module.toast_namespace) .null_value else if (public)
-                            try self.namespaceAcl(namespace.oid, CO.role_pg_database_owner, snapshot) else
+                            try self.namespaceAcl(namespace.oid, CO.role_pg_database_owner, snapshot, sink.valueBytes()) else
                             try @import("sql/catalog_acl.sig").Acl(V).ownerAndPublic(CO.bootstrap_name, "UC", "U");
                         try sink.add(&.{ intCell(namespace.oid), nameCell(namespace.name), intCell(if (public) CO.role_pg_database_owner else CO.bootstrap_role), acl });
                     }
@@ -18836,7 +18968,7 @@ pub fn Database(comptime config: Config) type {
                         const schema = &self.schemas[found.slot];
                         const owner = self.schemaOwner(schema, snapshot);
                         try sink.add(&.{ intCell(found.oid), nameCell(schema.name.slice()), intCell(owner),
-                            if (include_acl) try self.namespaceAcl(found.oid, owner, snapshot) else .null_value });
+                            if (include_acl) try self.namespaceAcl(found.oid, owner, snapshot, sink.valueBytes()) else .null_value });
                     }
                     // Temporary schemas (F531), kept once claimed like
                     // PostgreSQL's pg_temp_N: the bootstrap superuser's, no ACL.
@@ -19048,7 +19180,7 @@ pub fn Database(comptime config: Config) type {
         /// One pg_database row (its own frame: the ACL cell and the row's
         /// cells stay off the catalog-row path's stack).
         noinline fn databaseRow(self: *const Self, entry: catalog_module.DatabaseCatalogRow, name: []const u8, current: bool, snapshot: Snapshot, sink: *X.RowSink) Error!void {
-            const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot) else Cell.null_value;
+            const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot, sink.valueBytes()) else Cell.null_value;
             // The engine uses UTF-8, bytewise ordering and the default tablespace.
             // Rows do not have PostgreSQL physical transaction freeze horizons.
             try sink.add(&.{
@@ -19063,7 +19195,7 @@ pub fn Database(comptime config: Config) type {
         /// A trusted language's pg_language row with its lanacl.
         noinline fn languageRow(self: *const Self, oid: u32, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             const plpgsql = oid == CO.language_plpgsql;
-            try sink.add(&.{ intCell(oid), nameCell(if (plpgsql) "plpgsql" else "sql"), intCell(CO.bootstrap_role), boolCell(plpgsql), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, oid, CO.bootstrap_role, snapshot) });
+            try sink.add(&.{ intCell(oid), nameCell(if (plpgsql) "plpgsql" else "sql"), intCell(CO.bootstrap_role), boolCell(plpgsql), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, oid, CO.bootstrap_role, snapshot, sink.valueBytes()) });
         }
 
         /// A pg_default_acl row of the default_acl kind (wave 6).
@@ -19162,16 +19294,16 @@ pub fn Database(comptime config: Config) type {
                         const composite = domain.base == .record;
                         const category: u8 = if (domain.version == 1) 'N' else if (composite) 'C' else info.category;
                         const typmod: i64 = if (domain.version == 1) -1 else domain.base_typmod;
-                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) }, try domainDefaultCell(object, pool) });
+                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) }, try domainDefaultCell(object, pool) });
                     },
-                    .enum_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
-                    .composite_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }),
+                    .enum_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
+                    .composite_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }),
                     // Range types lane: typtype 'r' / 'm', category R; a
                     // multirange type has its range type's privileges.
                     .range_type, .multirange_type => {
                         const range = object.kind == .range_type;
                         const acl_oid = if (range) object.oid else object.multirangeRange();
-                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = if (range) 'r' else 'm' }, .{ .pg_internal_char = 'R' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell(if (range) "range_in" else "multirange_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(0), try self.aclCell(.type_acl, acl_oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
+                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = if (range) 'r' else 'm' }, .{ .pg_internal_char = 'R' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell(if (range) "range_in" else "multirange_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(0), try self.aclCell(.type_acl, acl_oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
                     },
                     else => unreachable,
                 }
@@ -19213,13 +19345,14 @@ pub fn Database(comptime config: Config) type {
 
         /// Per-relation rows of the schema views (pg_class, pg_index, columns, ...).
         noinline fn relationSchemaViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, pool: *A.Pool, view: catalog_module.View, sink: *X.RowSink, relations: []const K.Found) Error!void {
+            const scope = self.catalogScope(session_values, snapshot, pool);
             const include_class_acl = view == .pg_class and sink.referencesColumn(catalog_module.pg_class_acl_column);
             for (relations) |found| {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
                     switch (view) {
                         .pg_class => try classRow(sink, seq.oid, seq.name.slice(), seq.namespace, 'S', 3,
-                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot) else .null_value, .temporary = self.temporaryNamespace(seq.namespace) }),
+                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot, sink.valueBytes()) else .null_value, .temporary = self.temporaryNamespace(seq.namespace) }),
                         .pg_sequence => try sink.add(&.{ intCell(seq.oid), intCell(seq.spec.type_oid), intCell(seq.spec.start), intCell(seq.spec.increment), intCell(seq.spec.max), intCell(seq.spec.min), intCell(seq.spec.cache), boolCell(seq.spec.cycle) }),
                         else => {},
                     }
@@ -19233,7 +19366,7 @@ pub fn Database(comptime config: Config) type {
                 switch (view) {
                     .pg_partitioned_table => if (table.relkind == 'p') try self.partitionCatalogRow(table, relations, sink),
                     .pg_class => {
-                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl));
+                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes()));
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
                             try classRow(sink, entry.oid, entry.name, table.namespace, 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace) });
@@ -19241,7 +19374,7 @@ pub fn Database(comptime config: Config) type {
                     },
                     .pg_index => {
                         var entries = IndexEntries.init(table);
-                        while (entries.next()) |entry| try self.indexCatalogRow(sink, table, &entry);
+                        while (entries.next()) |entry| try self.indexCatalogRow(&scope, sink, table, &entry);
                     },
                     .pg_constraint => {
                         const primary = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
@@ -19260,7 +19393,7 @@ pub fn Database(comptime config: Config) type {
                         var text: [512]u8 = undefined;
                         const quote_all = session_values.quote_all_identifiers;
                         var entries = IndexEntries.init(table);
-                        while (entries.next()) |entry| try self.indexesRow(sink, table, &entry, schema_name);
+                        while (entries.next()) |entry| try self.indexesRow(&scope, sink, table, &entry, schema_name);
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .exclusion) continue;
                             var definition: CatalogTextWriter = .{ .out = &text, .quote_all = quote_all };
@@ -19282,11 +19415,11 @@ pub fn Database(comptime config: Config) type {
                         }
                     },
                     .pg_views => if (table.relkind == 'v') {
-                        const definition = if (sink.referencesColumn(3)) try E.renderCatalogDefinition(@constCast(self), &postgresViewDefinition, table.oid, false, sink.valueBytes()) else V.Cell.null_value;
+                        const definition = if (sink.referencesColumn(3)) try E.renderCatalogDefinition(@constCast(&scope), &scopedViewDefinition, table.oid, false, sink.valueBytes()) else V.Cell.null_value;
                         try sink.add(&.{ nameCell(schema_name), nameCell(name), nameCell(self.catalog_objects.roleName(self.catalog_objects.owner(table.oid, snapshot), snapshot) orelse ""), definition });
                     },
                     .pg_matviews => if (table.relkind == 'm') {
-                        const definition = if (sink.referencesColumn(6)) try E.renderCatalogDefinition(@constCast(self), &postgresViewDefinition, table.oid, false, sink.valueBytes()) else V.Cell.null_value;
+                        const definition = if (sink.referencesColumn(6)) try E.renderCatalogDefinition(@constCast(&scope), &scopedViewDefinition, table.oid, false, sink.valueBytes()) else V.Cell.null_value;
                         try sink.add(&.{ nameCell(schema_name), nameCell(name), nameCell(self.catalog_objects.roleName(self.catalog_objects.owner(table.oid, snapshot), snapshot) orelse ""), .null_value, boolCell(table.index_count != 0), boolCell(table.populated), definition });
                     },
                     .pg_inherits => if (table.parent != 0) {
@@ -19294,7 +19427,7 @@ pub fn Database(comptime config: Config) type {
                     },
                     .pg_attribute, .pg_attrdef => for (table.columns[0..table.column_count], 0..) |*column, index| {
                         if (index == 0 and view == .pg_attribute) {
-                            try self.indexAttributeRows(sink, table);
+                            try self.indexAttributeRows(&scope, sink, table);
                             if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'm') try systemAttributeRows(sink, oid);
                         }
                         const attnum: i64 = @intCast(index + 1);
@@ -19313,7 +19446,7 @@ pub fn Database(comptime config: Config) type {
                                     .generated = if (kind != .generated) 0 else if (column.virtual) 'v' else 's',
                                     .has_expression = has_expression,
                                     .local = self.attributeIsLocal(table, column.name.slice(), snapshot),
-                                    .acl = if (sink.referencesColumn(catalog_module.pg_attribute_acl_column)) try self.columnAcl(table.oid, index, snapshot) else .null_value,
+                                    .acl = if (sink.referencesColumn(catalog_module.pg_attribute_acl_column)) try self.columnAcl(table.oid, index, snapshot, sink.valueBytes()) else .null_value,
                                     .collation = column.collation,
                                     .domain = column.domain,
                                 });
@@ -19434,12 +19567,12 @@ pub fn Database(comptime config: Config) type {
         /// column it reads (`attribute`) or its expression text.
         const IndexKey = struct { data_type: DataType, typmod: i32 = -1, collation: u32 = 0, expression: []const u8 = "", attribute: ?S.ColumnNumber = null };
 
-        fn indexKey(self: *const Self, table: *const S.Table, column: S.ColumnNumber, expressions: *[]const u8) IndexKey {
+        fn indexKey(self: *const Self, scope: *const CatalogScope, table: *const S.Table, column: S.ColumnNumber, expressions: *[]const u8) IndexKey {
             if (column != S.expression_key) return columnIndexKey(table, column, null);
-            const element = self.indexElement(table, takeIndexExpression(expressions));
+            const element = self.indexElement(scope, table, takeIndexExpression(expressions));
             if (element.attribute) |attribute| return columnIndexKey(table, attribute, element.collation);
             const source = element.expression;
-            const found = self.deparseExpressionType(table, source) orelse return .{ .data_type = .text, .collation = element.collation orelse 100, .expression = source };
+            const found = self.deparseExpressionType(scope, table, source) orelse return .{ .data_type = .text, .collation = element.collation orelse 100, .expression = source };
             const data_type = types.typeFromOid(found.oid) orelse DataType.text;
             return .{ .data_type = data_type, .typmod = found.typmod, .collation = element.collation orelse collation.typeCollation(types.typeOfData(data_type)), .expression = source };
         }
@@ -19458,9 +19591,9 @@ pub fn Database(comptime config: Config) type {
         /// expression (indexprs, pg_get_expr).
         const IndexElement = struct { attribute: ?u8 = null, expression: []const u8, collation: ?u32 = null };
 
-        fn indexElement(self: *const Self, table: *const S.Table, element: []const u8) IndexElement {
+        fn indexElement(self: *const Self, scope: *const CatalogScope, table: *const S.Table, element: []const u8) IndexElement {
             const at = indexCollateAt(element) orelse return .{ .expression = element };
-            const oid = self.indexElementCollation(element);
+            const oid = self.indexElementCollation(scope, element);
             if (element[0] == '(') return .{ .expression = element[1 .. at - 1], .collation = oid };
             var name: Name = .{};
             const written = element[0..at];
@@ -19485,8 +19618,8 @@ pub fn Database(comptime config: Config) type {
 
         /// The OID of an index element's top-level COLLATE clause
         /// (get_collation_oid), null when it does not resolve.
-        noinline fn indexElementCollation(self: *const Self, element: []const u8) ?u32 {
-            const pool = @constCast(self.workspace.pool());
+        noinline fn indexElementCollation(self: *const Self, scope: *const CatalogScope, element: []const u8) ?u32 {
+            const pool = scope.pool;
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(element, pool) catch return null;
@@ -19500,7 +19633,7 @@ pub fn Database(comptime config: Config) type {
                     if (ref.unsupported) return null;
                     if (ref.builtin != 0) return ref.builtin;
                     const qualified: CO.Qualified = .{ .has_schema = ref.schema.len != 0, .schema = catalogIdent(ref.schema), .name = catalogIdent(ref.name) };
-                    const found = (self.findCollation(element, qualified, self.seq_snap) catch return null) orelse return null;
+                    const found = (self.findCollationIn(scope, element, qualified) catch return null) orelse return null;
                     return switch (found) {
                         .builtin => |oid| oid,
                         .foreign => null,
@@ -19524,7 +19657,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// A pg_index row (PostgreSQL 18's columns).
-        noinline fn indexCatalogRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, entry: *const IndexEntry) Error!void {
+        noinline fn indexCatalogRow(self: *const Self, scope: *const CatalogScope, sink: *X.RowSink, table: *const S.Table, entry: *const IndexEntry) Error!void {
             const includes = entry.includes();
             var keys: [2 * config.columns]i64 = undefined;
             var collations: [config.columns]i64 = undefined;
@@ -19532,12 +19665,12 @@ pub fn Database(comptime config: Config) type {
             var options: [config.columns]i64 = undefined;
             var expressions = if (entry.index) |index| index.expressions.slice() else &.{};
             var expression_text: V.Text = .{};
-            var expression_writer: CatalogTextWriter = .{ .out = &expression_text.bytes, .quote_all = self.session.quote_all_identifiers };
+            var expression_writer: CatalogTextWriter = .{ .out = &expression_text.bytes, .quote_all = scope.session.quote_all_identifiers };
             for (entry.keys, 0..) |column, position| {
-                const key = self.indexKey(table, column, &expressions);
+                const key = self.indexKey(scope, table, column, &expressions);
                 keys[position] = if (key.attribute) |attribute| @as(i64, attribute) + 1 else 0;
                 collations[position] = key.collation;
-                classes[position] = index_catalog.classOid(entry.method(), entry.hash(), entry.opclass(position), types.typeOfData(key.data_type), self.trgmClassOid(entry.method()));
+                classes[position] = index_catalog.classOid(entry.method(), entry.hash(), entry.opclass(position), types.typeOfData(key.data_type), self.trgmClassOid(scope, entry.method()));
                 options[position] = entry.option(position);
                 if (key.attribute == null) expression_writer.add(" ");
             }
@@ -19565,15 +19698,15 @@ pub fn Database(comptime config: Config) type {
 
         /// A pg_indexes row. indexdef wider than a text cell lives in the
         /// statement's value region (54000 only once that is exhausted).
-        noinline fn indexesRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, entry: *const IndexEntry, schema_name: []const u8) Error!void {
+        noinline fn indexesRow(self: *const Self, scope: *const CatalogScope, sink: *X.RowSink, table: *const S.Table, entry: *const IndexEntry, schema_name: []const u8) Error!void {
             var text: [@min(config.text_bytes, 1024)]u8 = undefined;
-            var writer: CatalogTextWriter = .{ .out = &text, .quote_all = self.session.quote_all_identifiers };
-            self.writeIndexDefinition(table, schema_name, entry, false, &writer);
+            var writer: CatalogTextWriter = .{ .out = &text, .quote_all = scope.session.quote_all_identifiers };
+            self.writeIndexDefinition(scope, table, schema_name, entry, false, &writer);
             const definition: V.Cell = if (!writer.shortened) try E.textCell(writer.slice()) else wide: {
                 const region = sink.valueBytes() orelse return error.TextCapacity;
                 const available = region.available();
-                var wide: CatalogTextWriter = .{ .out = available, .quote_all = self.session.quote_all_identifiers };
-                self.writeIndexDefinition(table, schema_name, entry, false, &wide);
+                var wide: CatalogTextWriter = .{ .out = available, .quote_all = scope.session.quote_all_identifiers };
+                self.writeIndexDefinition(scope, table, schema_name, entry, false, &wide);
                 if (wide.shortened) return error.WorkspaceCapacity;
                 region.used += wide.len;
                 break :wide .{ .text = V.Text.fromValueBytes(available[0..wide.len]) };
@@ -19584,15 +19717,15 @@ pub fn Database(comptime config: Config) type {
         /// pg_attribute rows of a table's indexes: key columns and
         /// expressions (named as ChooseIndexColumnNames names them), then
         /// INCLUDE columns, which have no collation.
-        noinline fn indexAttributeRows(self: *const Self, sink: *X.RowSink, table: *const S.Table) Error!void {
+        noinline fn indexAttributeRows(self: *const Self, scope: *const CatalogScope, sink: *X.RowSink, table: *const S.Table) Error!void {
             var entries = IndexEntries.init(table);
             while (entries.next()) |entry| {
                 var expressions = if (entry.index) |index| index.expressions.slice() else &.{};
                 var names: [2 * config.columns]Name = undefined;
                 var attnum: usize = 0;
                 for (entry.keys) |column| {
-                    const key = self.indexKey(table, column, &expressions);
-                    names[attnum] = if (key.attribute) |attribute| table.columns[attribute].name else self.indexExpressionName(key.expression, names[0..attnum]);
+                    const key = self.indexKey(scope, table, column, &expressions);
+                    names[attnum] = if (key.attribute) |attribute| table.columns[attribute].name else indexExpressionName(scope, key.expression, names[0..attnum]);
                     attnum += 1;
                     try attributeRow(sink, entry.oid, names[attnum - 1].slice(), key.data_type, key.typmod, @intCast(attnum), .{ .collation = key.collation });
                 }
@@ -19623,8 +19756,8 @@ pub fn Database(comptime config: Config) type {
 
         /// FigureIndexColname: a function call's name, else "expr";
         /// a repeated name gets the first free number.
-        fn indexExpressionName(self: *const Self, source: []const u8, earlier: []const Name) Name {
-            const pool = @constCast(self.workspace.pool());
+        fn indexExpressionName(scope: *const CatalogScope, source: []const u8, earlier: []const Name) Name {
+            const pool = scope.pool;
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             var base: Name = .{};
@@ -19652,7 +19785,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// pg_get_indexdef(oid[, column, pretty]) of an index.
-        fn writeIndexDefinition(self: *const Self, table: *const S.Table, schema: ?[]const u8, entry: *const IndexEntry, pretty: bool, text: *CatalogTextWriter) void {
+        fn writeIndexDefinition(self: *const Self, scope: *const CatalogScope, table: *const S.Table, schema: ?[]const u8, entry: *const IndexEntry, pretty: bool, text: *CatalogTextWriter) void {
             const unique = entry.unique;
             const index_name = entry.name;
             const keys = entry.keys;
@@ -19671,7 +19804,7 @@ pub fn Database(comptime config: Config) type {
             var expressions = if (index) |secondary| secondary.expressions.slice() else &.{};
             for (keys, 0..) |column, position| {
                 if (position != 0) text.add(", ");
-                self.writeIndexKey(table, column, &expressions, pretty, true, text);
+                self.writeIndexKey(scope, table, column, &expressions, pretty, true, text);
                 // A non-default operator class (B11 wave 7).
                 if (index) |secondary| if (secondary.opclasses[position] != 0) {
                     text.add(" ");
@@ -19699,7 +19832,7 @@ pub fn Database(comptime config: Config) type {
             if (secondary.nulls_not_distinct) text.add(" NULLS NOT DISTINCT");
             if (secondary.predicate.len != 0) {
                 text.add(" WHERE ");
-                if (!self.writeDeparsed(text, table, secondary.predicate.slice(), ruleutils_types.BOOL, false, pretty)) {
+                if (!self.writeDeparsed(scope, text, table, secondary.predicate.slice(), ruleutils_types.BOOL, false, pretty)) {
                     if (!pretty) text.add("(");
                     text.add(secondary.predicate.slice());
                     if (!pretty) text.add(")");
@@ -19721,7 +19854,7 @@ pub fn Database(comptime config: Config) type {
         /// column as written or the deparsed expression, then its COLLATE
         /// clause when `decorate` (the whole definition: PostgreSQL's
         /// one-column form prints no decorations).
-        fn writeIndexKey(self: *const Self, table: *const S.Table, column: S.ColumnNumber, expressions: *[]const u8, pretty: bool, decorate: bool, text: *CatalogTextWriter) void {
+        fn writeIndexKey(self: *const Self, scope: *const CatalogScope, table: *const S.Table, column: S.ColumnNumber, expressions: *[]const u8, pretty: bool, decorate: bool, text: *CatalogTextWriter) void {
             if (column != S.expression_key) return text.ident(table.columns[column].name.slice());
             const element = takeIndexExpression(expressions);
             if (indexCollateAt(element)) |at| {
@@ -19729,18 +19862,18 @@ pub fn Database(comptime config: Config) type {
                     text.add(if (decorate) element else element[0..at]);
                     return;
                 }
-                self.writeIndexExpression(table, element[1 .. at - 1], pretty, text);
+                self.writeIndexExpression(scope, table, element[1 .. at - 1], pretty, text);
                 if (decorate) text.add(element[at..]);
                 return;
             }
-            self.writeIndexExpression(table, element, pretty, text);
+            self.writeIndexExpression(scope, table, element, pretty, text);
         }
 
-        fn writeIndexExpression(self: *const Self, table: *const S.Table, source: []const u8, pretty: bool, text: *CatalogTextWriter) void {
+        fn writeIndexExpression(self: *const Self, scope: *const CatalogScope, table: *const S.Table, source: []const u8, pretty: bool, text: *CatalogTextWriter) void {
             const start = text.len;
             text.add("(");
             const inner = text.len;
-            if (!self.writeDeparsed(text, table, source, 0, false, pretty)) {
+            if (!self.writeDeparsed(scope, text, table, source, 0, false, pretty)) {
                 text.add(source);
                 text.add(")");
                 return;
@@ -19748,15 +19881,15 @@ pub fn Database(comptime config: Config) type {
             if (text.shortened) return;
             // A function call keeps no extra parentheses.
             const written = text.out[inner..text.len];
-            if (self.looksLikeFunction(table, source)) {
+            if (looksLikeFunction(scope, table, source)) {
                 std.mem.copyForwards(u8, text.out[start..][0..written.len], written);
                 text.len = start + written.len;
             } else text.add(")");
         }
 
-        fn looksLikeFunction(self: *const Self, table: *const S.Table, source: []const u8) bool {
+        fn looksLikeFunction(scope: *const CatalogScope, table: *const S.Table, source: []const u8) bool {
             _ = table;
-            const pool = @constCast(self.workspace.pool());
+            const pool = scope.pool;
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(source, pool) catch return false;
@@ -19854,24 +19987,24 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// pg_get_expr of a node tree reference over `table`.
-        fn nodeTreeText(self: *const Self, table: *const S.Table, reference: NodeTreeRef, pretty: bool, out: []u8) Error!?usize {
-            var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+        fn nodeTreeText(self: *const Self, scope: *const CatalogScope, table: *const S.Table, reference: NodeTreeRef, pretty: bool, out: []u8) Error!?usize {
+            var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
             switch (reference.kind) {
                 .default => {
                     if (reference.id == 0 or reference.id > table.column_count) return null;
                     const column = &table.columns[reference.id - 1];
                     if (column.default_kind != .default and column.default_kind != .generated) return null;
-                    const pool = @constCast(self.workspace.pool());
-                    if (try self.sequenceDefaultText(pool, column, self.seq_snap, out)) |length| return length;
+                    const pool = scope.pool;
+                    if (try self.sequenceDefaultText(scope, column, out)) |length| return length;
                     const top: u32 = if (column.data_type == .record) 0 else types.typeOid(column.data_type);
-                    if (try self.deparseExpression(table, column.expression.slice(), top, column.typmod, false, pretty, out)) |length| return length;
+                    if (try self.deparseExpression(scope, table, column.expression.slice(), top, column.typmod, false, pretty, out)) |length| return length;
                     const cell = expressionTextWithPool(pool, column);
                     text.add(cell.text.slice());
                 },
                 .check => {
                     for (table.constraints[0..table.constraint_count]) |*constraint| {
                         if (constraint.kind != .check or constraint.oid != reference.id) continue;
-                        if (!self.writeDeparsed(&text, table, constraint.expression.slice(), ruleutils_types.BOOL, false, pretty)) {
+                        if (!self.writeDeparsed(scope, &text, table, constraint.expression.slice(), ruleutils_types.BOOL, false, pretty)) {
                             text.add("(");
                             text.add(constraint.expression.slice());
                             text.add(")");
@@ -19886,7 +20019,7 @@ pub fn Database(comptime config: Config) type {
                     } else return null;
                     const index = entry.index orelse return null;
                     if (reference.kind == .predicate) {
-                        if (!self.writeDeparsed(&text, table, index.predicate.slice(), ruleutils_types.BOOL, false, pretty)) {
+                        if (!self.writeDeparsed(scope, &text, table, index.predicate.slice(), ruleutils_types.BOOL, false, pretty)) {
                             text.add("(");
                             text.add(index.predicate.slice());
                             text.add(")");
@@ -19894,10 +20027,10 @@ pub fn Database(comptime config: Config) type {
                     } else {
                         var expressions = index.expressions.slice();
                         while (expressions.len != 0) {
-                            const element = self.indexElement(table, takeIndexExpression(&expressions));
+                            const element = self.indexElement(scope, table, takeIndexExpression(&expressions));
                             if (element.attribute != null) continue;
                             if (text.len != 0) text.add(", ");
-                            if (!self.writeDeparsed(&text, table, element.expression, 0, false, pretty)) text.add(element.expression);
+                            if (!self.writeDeparsed(scope, &text, table, element.expression, 0, false, pretty)) text.add(element.expression);
                         }
                     }
                 },
@@ -20216,41 +20349,96 @@ pub fn Database(comptime config: Config) type {
         /// or (for a query outside its subset) the stored text with the
         /// dependency qualification and renamed output columns applied.
         pub fn postgresViewDefinition(ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize {
-            const self: *Self = @ptrCast(@alignCast(ptr));
-            const slot = self.visibleTableSlot(oid, self.seq_snap) orelse return null;
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const scope = self.writerScope();
+            return viewDefinitionIn(&scope, oid, pretty, out);
+        }
+
+        /// pg_get_viewdef in a catalog scope (`ptr`: a *CatalogScope).
+        pub fn scopedViewDefinition(ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize {
+            return viewDefinitionIn(@ptrCast(@alignCast(ptr)), oid, pretty, out);
+        }
+
+        fn viewDefinitionIn(scope: *const CatalogScope, oid: u32, pretty: bool, out: []u8) Error!?usize {
+            const self = scope.db;
+            const slot = self.visibleTableSlot(oid, scope.snap) orelse return null;
             const view = &self.tables[slot];
             if (view.relkind != 'v' and view.relkind != 'm') return null;
-            if (try self.deparseView(view, pretty, out)) |length| return length;
-            return self.storedViewDefinition(view, out);
+            if (try deparseView(scope, view, pretty, out)) |length| return length;
+            return self.storedViewDefinition(scope, view, out);
         }
 
         // ---- ruleutils deparse (B11 wave 6, catalog lane) -------------------
 
-        fn deparseEnv(self: *const Self) RU.Env {
-            return .{ .ptr = self, .relation = &deparseRelation, .column = &deparseColumn, .session = &self.session, .quote_all = self.session.quote_all_identifiers };
+        /// What catalog text (view, trigger and rule definitions, default,
+        /// CHECK and index expressions, search-path qualification) is built
+        /// from: the snapshot, AST node pool and session values of the
+        /// statement that reads it. A serialized statement uses its own
+        /// (writerScope); a detached read uses its context's (readerScope),
+        /// never the statement writer's: since RamSQL phase 1 that writer
+        /// runs beside detached reads, and its snapshot, parse pool and
+        /// installed session are in use. Deparsing marks the pool and resets
+        /// it, as the writer always did: no memory beyond the read context's
+        /// own statement pool.
+        pub const CatalogScope = struct {
+            db: *const Self,
+            snap: Snapshot,
+            pool: *A.Pool,
+            session: *const value_module.Session,
+            /// The session's own temporary schema (0: none).
+            temp: u32,
+            /// A detached read: its search path is public alone, when the
+            /// session's path lists it (detached reads need a simple path
+            /// and no temporary schema, Store.detachedIdentity).
+            reader: bool,
+        };
+
+        fn writerScope(self: *const Self) CatalogScope {
+            return .{ .db = self, .snap = self.seq_snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false };
         }
 
-        fn deparseRelationOf(self: *const Self, table: *const S.Table) RU.Relation {
+        /// The scope of catalog rows built for `session` at `snap` in
+        /// `pool`: the serialized statement's own, else a detached read's.
+        pub fn catalogScope(self: *const Self, session: *const value_module.Session, snap: Snapshot, pool: *A.Pool) CatalogScope {
+            if (session == &self.session) return self.writerScope();
+            return .{ .db = self, .snap = snap, .pool = pool, .session = session, .temp = 0, .reader = true };
+        }
+
+        /// The scope's schema search path (`temp`: with its temporary
+        /// schema, for relation lookups).
+        fn scopePath(self: *const Self, scope: *const CatalogScope, temp: bool, out: []u32) usize {
+            if (!scope.reader) return self.schemaSearchPath(scope.snap, if (temp) scope.temp else 0, out);
+            if (!scope.session.public_schema_on_path or out.len == 0) return 0;
+            out[0] = catalog_module.public_namespace;
+            return 1;
+        }
+
+        fn deparseEnv(scope: *const CatalogScope) RU.Env {
+            return .{ .ptr = scope, .relation = &deparseRelation, .column = &deparseColumn, .session = scope.session, .quote_all = scope.session.quote_all_identifiers };
+        }
+
+        fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
             return .{ .handle = @intFromPtr(table), .oid = table.oid, .name = table.name.slice(), .schema = self.namespaceName(table.namespace),
-                .visible = self.inRelationSearchPath(table.namespace, table.name.slice()), .width = table.column_count };
+                .visible = self.inScopePath(scope, table.namespace, table.name.slice()), .width = table.column_count };
         }
 
         fn deparseRelation(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *RU.Relation) bool {
-            const self: *const Self = @ptrCast(@alignCast(ptr));
-            const snap = self.seq_snap;
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
+            const self = scope.db;
+            const snap = scope.snap;
             if (schema) |qualifier| {
                 const namespace = namespaceFor(&self.catalog, qualifier, snap) orelse return false;
                 const found = self.catalog.findIn(namespace, name, snap) orelse return false;
                 if (found.kind == 'S') return false;
-                out.* = self.deparseRelationOf(&self.tables[found.slot]);
+                out.* = self.deparseRelationOf(scope, &self.tables[found.slot]);
                 return true;
             }
             var path: [routine_path_capacity]u32 = undefined;
-            const count = self.routinePath(snap, &path);
+            const count = self.scopePath(scope, false, &path);
             for (path[0..count]) |namespace| {
                 const found = self.catalog.findIn(namespace, name, snap) orelse continue;
                 if (found.kind == 'S') return false;
-                out.* = self.deparseRelationOf(&self.tables[found.slot]);
+                out.* = self.deparseRelationOf(scope, &self.tables[found.slot]);
                 return true;
             }
             return false;
@@ -20280,13 +20468,13 @@ pub fn Database(comptime config: Config) type {
         /// The deparsed view query, or null when it is outside the
         /// deparser's subset (TextCapacity still fails, for the wide-cell
         /// retry).
-        noinline fn deparseView(self: *Self, view: *const S.Table, pretty: bool, out: []u8) Error!?usize {
-            const pool = self.workspace.pool();
+        noinline fn deparseView(scope: *const CatalogScope, view: *const S.Table, pretty: bool, out: []u8) Error!?usize {
+            const pool = scope.pool;
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const source = view.query.slice();
             const root = P.parseQueryAt(source, 0, source.len, pool) catch return null;
-            const env = self.deparseEnv();
+            const env = deparseEnv(scope);
             const names: RU.ResultNames = .{ .ptr = view, .count = view.column_count, .name = &viewColumnName };
             var text: ruleutils_module.Out = .{ .buf = out };
             RU.view(&env, pool, source, root, &names, ruleutils_module.Flags.of(pretty), &text) catch |err| {
@@ -20305,14 +20493,14 @@ pub fn Database(comptime config: Config) type {
         /// DEFAULT, index expression or predicate, trigger WHEN over
         /// OLD / NEW), coerced to `top` (0: none); null when the expression
         /// is outside the deparser's subset.
-        noinline fn deparseExpression(self: *const Self, table: *const S.Table, source: []const u8, top: u32, top_typmod: i32, old_new: bool, pretty: bool, out: []u8) Error!?usize {
-            const pool = @constCast(self.workspace.pool());
+        noinline fn deparseExpression(self: *const Self, scope: *const CatalogScope, table: *const S.Table, source: []const u8, top: u32, top_typmod: i32, old_new: bool, pretty: bool, out: []u8) Error!?usize {
+            const pool = scope.pool;
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(source, pool) catch return null;
-            const env = self.deparseEnv();
+            const env = deparseEnv(scope);
             var text: ruleutils_module.Out = .{ .buf = out };
-            const owner: RU.Owner = .{ .relation = self.deparseRelationOf(table), .old_new = old_new };
+            const owner: RU.Owner = .{ .relation = self.deparseRelationOf(scope, table), .old_new = old_new };
             RU.expression(&env, pool, source, id, owner, top, top_typmod, ruleutils_module.Flags.of(pretty), &text) catch |err| {
                 if (err == error.TextCapacity) return err;
                 return null;
@@ -20322,8 +20510,8 @@ pub fn Database(comptime config: Config) type {
 
         /// A rule's single action, deparsed (an INSERT ... VALUES); null
         /// for anything else.
-        noinline fn deparseRuleAction(self: *const Self, table: *const S.Table, source: []const u8, pretty: bool, out: []u8) Error!?usize {
-            const pool = @constCast(self.workspace.pool());
+        noinline fn deparseRuleAction(self: *const Self, scope: *const CatalogScope, table: *const S.Table, source: []const u8, pretty: bool, out: []u8) Error!?usize {
+            const pool = scope.pool;
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             // The nested statement parser (which keeps the running
@@ -20338,9 +20526,9 @@ pub fn Database(comptime config: Config) type {
                 .insert => |*value| value,
                 else => return null,
             };
-            const env = self.deparseEnv();
+            const env = deparseEnv(scope);
             var text: ruleutils_module.Out = .{ .buf = out };
-            RU.ruleInsert(&env, pool, text_source, insert, .{ .relation = self.deparseRelationOf(table), .old_new = true }, ruleutils_module.Flags.of(pretty), &text) catch |err| {
+            RU.ruleInsert(&env, pool, text_source, insert, .{ .relation = self.deparseRelationOf(scope, table), .old_new = true }, ruleutils_module.Flags.of(pretty), &text) catch |err| {
                 if (err == error.TextCapacity) return err;
                 return null;
             };
@@ -20349,19 +20537,19 @@ pub fn Database(comptime config: Config) type {
 
         /// The type of an index expression (indclass, indcollation and
         /// the index attribute); null outside the deparser's subset.
-        noinline fn deparseExpressionType(self: *const Self, table: *const S.Table, source: []const u8) ?RU.Column {
-            const pool = @constCast(self.workspace.pool());
+        noinline fn deparseExpressionType(self: *const Self, scope: *const CatalogScope, table: *const S.Table, source: []const u8) ?RU.Column {
+            const pool = scope.pool;
             const mark = markPool(pool);
             defer resetPool(pool, mark);
             const id = P.parseExpression(source, pool) catch return null;
-            const env = self.deparseEnv();
-            return RU.expressionType(&env, pool, source, id, .{ .relation = self.deparseRelationOf(table) }) catch null;
+            const env = deparseEnv(scope);
+            return RU.expressionType(&env, pool, source, id, .{ .relation = self.deparseRelationOf(scope, table) }) catch null;
         }
 
         /// Writes the deparsed expression into `text`; false (nothing
         /// written) when the caller should use its own text.
-        fn writeDeparsed(self: *const Self, text: *CatalogTextWriter, table: *const S.Table, source: []const u8, top: u32, old_new: bool, pretty: bool) bool {
-            const length = (self.deparseExpression(table, source, top, -1, old_new, pretty, text.out[text.len..]) catch {
+        fn writeDeparsed(self: *const Self, scope: *const CatalogScope, text: *CatalogTextWriter, table: *const S.Table, source: []const u8, top: u32, old_new: bool, pretty: bool) bool {
+            const length = (self.deparseExpression(scope, table, source, top, -1, old_new, pretty, text.out[text.len..]) catch {
                 text.shortened = true;
                 return true;
             }) orelse return false;
@@ -20371,9 +20559,10 @@ pub fn Database(comptime config: Config) type {
 
         fn postgresExpressionText(ptr: *anyopaque, relation: u32, source: []const u8, pretty: bool, out: []u8) Error!?usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            const scope = self.writerScope();
             const slot = self.visibleTableSlot(relation, self.seq_snap) orelse return null;
             const table = &self.tables[slot];
-            if (parseNodeTreeReference(source)) |reference| return self.nodeTreeText(table, reference, pretty, out);
+            if (parseNodeTreeReference(source)) |reference| return self.nodeTreeText(&scope, table, reference, pretty, out);
             if (!pretty) return null;
             var length: usize = 0;
             var start: usize = 0;
@@ -20402,15 +20591,15 @@ pub fn Database(comptime config: Config) type {
                     @memcpy(out[length..][0..2], ", ");
                     length += 2;
                 }
-                length += (try self.deparseExpression(table, item, 0, -1, false, pretty, out[length..])) orelse return null;
+                length += (try self.deparseExpression(&scope, table, item, 0, -1, false, pretty, out[length..])) orelse return null;
                 start = index + 1;
             }
             return length;
         }
 
         /// pg_get_expr's text of a CHECK constraint (conbin, check_clause).
-        pub fn checkConstraintText(self: *const Self, table: *const S.Table, constraint: *const S.Constraint, pretty: bool, out: []u8) Error!usize {
-            if (try self.deparseExpression(table, constraint.expression.slice(), ruleutils_types.BOOL, -1, false, pretty, out)) |length| return length;
+        pub fn checkConstraintText(self: *const Self, scope: *const CatalogScope, table: *const S.Table, constraint: *const S.Constraint, pretty: bool, out: []u8) Error!usize {
+            if (try self.deparseExpression(scope, table, constraint.expression.slice(), ruleutils_types.BOOL, -1, false, pretty, out)) |length| return length;
             var text: CatalogTextWriter = .{ .out = out };
             text.add("(");
             text.add(constraint.expression.slice());
@@ -20421,14 +20610,15 @@ pub fn Database(comptime config: Config) type {
 
         /// A column's DEFAULT / generation expression as pg_get_expr and
         /// information_schema.columns show it.
-        pub fn columnExpressionText(self: *const Self, pool: *A.Pool, table: *const S.Table, column: *const V.Column) Error!V.Cell {
+        pub fn columnExpressionText(self: *const Self, scope: *const CatalogScope, table: *const S.Table, column: *const V.Column) Error!V.Cell {
+            const pool = scope.pool;
             var text: V.Text = .{};
-            if (try self.sequenceDefaultText(pool, column, self.seq_snap, &text.bytes)) |length| {
+            if (try self.sequenceDefaultText(scope, column, &text.bytes)) |length| {
                 text.len = length;
                 return .{ .text = text };
             }
             const top: u32 = if (column.data_type == .record) 0 else types.typeOid(column.data_type);
-            if (self.deparseExpression(table, column.expression.slice(), top, column.typmod, false, false, &text.bytes) catch null) |length| {
+            if (self.deparseExpression(scope, table, column.expression.slice(), top, column.typmod, false, false, &text.bytes) catch null) |length| {
                 text.len = length;
                 return .{ .text = text };
             }
@@ -20438,19 +20628,19 @@ pub fn Database(comptime config: Config) type {
         /// Stored nextval defaults identify their sequence, while its printed
         /// regclass name follows the current search_path (including pg_dump's
         /// empty one). Keep quoting and output capacity in the normal writer.
-        fn sequenceDefaultText(self: *const Self, pool: *A.Pool, column: *const V.Column, snap: Snapshot, out: []u8) Error!?usize {
+        fn sequenceDefaultText(self: *const Self, scope: *const CatalogScope, column: *const V.Column, out: []u8) Error!?usize {
             if (column.default_kind != .default) return null;
-            const seq = self.defaultSequence(pool, column, snap) orelse return null;
-            const visible = self.inRelationSearchPath(seq.namespace, seq.name.slice());
-            if (visible and !self.session.quote_all_identifiers) return null;
+            const seq = self.defaultSequence(scope.pool, column, scope.snap) orelse return null;
+            const visible = self.inScopePath(scope, seq.namespace, seq.name.slice());
+            if (visible and !scope.session.quote_all_identifiers) return null;
             var name_bytes: [value_module.serial_name_bytes]u8 = undefined;
-            var name: CatalogTextWriter = .{ .out = &name_bytes, .quote_all = self.session.quote_all_identifiers };
+            var name: CatalogTextWriter = .{ .out = &name_bytes, .quote_all = scope.session.quote_all_identifiers };
             if (!visible) {
                 name.ident(self.namespaceName(seq.namespace));
                 name.add(".");
             }
             name.ident(seq.name.slice());
-            var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
             text.ident("nextval");
             text.add("(");
             text.literal(name_bytes[0..name.len]);
@@ -20461,9 +20651,9 @@ pub fn Database(comptime config: Config) type {
             return text.len;
         }
 
-        fn storedViewDefinition(self: *Self, view: *const S.Table, out: []u8) Error!?usize {
+        fn storedViewDefinition(self: *const Self, scope: *const CatalogScope, view: *const S.Table, out: []u8) Error!?usize {
             const source = view.query.slice();
-            const pool = self.workspace.pool();
+            const pool = scope.pool;
             const node_len = pool.len;
             const query_len = pool.query_len;
             const window_len = pool.window_len;
@@ -20490,7 +20680,7 @@ pub fn Database(comptime config: Config) type {
                     cte = cte or types.same(identName(source, definition.name).slice(), name.slice());
                 };
                 if (cte) continue;
-                const relation = self.catalog.findIn(catalog_module.public_namespace, name.slice(), self.seq_snap) orelse continue;
+                const relation = self.catalog.findIn(catalog_module.public_namespace, name.slice(), scope.snap) orelse continue;
                 if (relation.kind == 'S') continue;
                 const dependency = self.tables[relation.slot].oid;
                 for (view.depends[0..view.depend_count]) |oid_ref| {
@@ -20502,7 +20692,7 @@ pub fn Database(comptime config: Config) type {
             var aliases: [config.columns]ViewAliasEdit = undefined;
             const alias_count = viewAliasEdits(source, pool, &pool.queries[root], view, &aliases);
             for (aliases[0..alias_count]) |edit| changes.set(edit.start);
-            var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
             var start: usize = 0;
             var alias_index: usize = 0;
             var positions = changes.iterator(.{});
@@ -20529,23 +20719,23 @@ pub fn Database(comptime config: Config) type {
             return text.len;
         }
 
-        fn ruleDefinition(self: *const Self, rule: *const RC.Rule, snapshot: Snapshot, pretty: bool, out: []u8) Error!?usize {
+        fn ruleDefinition(self: *const Self, scope: *const CatalogScope, rule: *const RC.Rule, snapshot: Snapshot, pretty: bool, out: []u8) Error!?usize {
             const slot = self.visibleTableSlot(rule.table_oid, snapshot) orelse return null;
             const table = &self.tables[slot];
-            var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
             text.add("CREATE RULE ");
             text.ident(rule.name.slice());
             text.add(" AS\n    ON ");
             text.add(switch (rule.event) { '2' => "UPDATE", '3' => "INSERT", else => "DELETE" });
             text.add(" TO ");
-            if (!pretty or !self.inRelationSearchPath(table.namespace, table.name.slice())) {
+            if (!pretty or !self.inScopePath(scope, table.namespace, table.name.slice())) {
                 text.ident(self.namespaceName(table.namespace));
                 text.add(".");
             }
             text.ident(table.name.slice());
             if (rule.where.len != 0) {
                 text.add("\n   WHERE ");
-                if (!self.writeDeparsed(&text, table, rule.where.slice(), ruleutils_types.BOOL, true, pretty)) {
+                if (!self.writeDeparsed(scope, &text, table, rule.where.slice(), ruleutils_types.BOOL, true, pretty)) {
                     text.add("(");
                     text.add(rule.where.slice());
                     text.add(")");
@@ -20557,7 +20747,7 @@ pub fn Database(comptime config: Config) type {
                 // Actions as written (PostgreSQL deparses them).
                 const utility = !rule.multiple and types.keyword(R.firstWordOf(rule.action.slice()), "notify");
                 text.add(if (rule.instead) (if (utility) " DO INSTEAD" else " DO INSTEAD ") else (if (utility) " DO" else " DO "));
-                if (!rule.multiple and !utility) if (try self.deparseRuleAction(table, rule.action.slice(), pretty, text.out[text.len..])) |length| {
+                if (!rule.multiple and !utility) if (try self.deparseRuleAction(scope, table, rule.action.slice(), pretty, text.out[text.len..])) |length| {
                     text.len += length;
                     text.add(";");
                     if (text.shortened) return error.TextCapacity;
@@ -20583,10 +20773,11 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn postgresRuleDefinition(ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize {
-            const self: *Self = @ptrCast(@alignCast(ptr));
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const scope = self.writerScope();
             for (self.objects.rules[0..self.objects.rules_end]) |*rule| {
                 if (rule.live and rule.oid == oid and rule.stamp.visible(self.seq_snap))
-                    return self.ruleDefinition(rule, self.seq_snap, pretty, out);
+                    return self.ruleDefinition(&scope, rule, self.seq_snap, pretty, out);
             }
             // pg_rewrite exposes a view's implicit _RETURN rule at its
             // relation OID. Deparse the actual stored SELECT using the same
@@ -20607,20 +20798,31 @@ pub fn Database(comptime config: Config) type {
             text.ident(view.name.slice());
             text.add(" DO INSTEAD ");
             if (text.shortened) return error.TextCapacity;
-            const query_len = (try postgresViewDefinition(ptr, oid, pretty, out[text.len..])) orelse return null;
+            const query_len = (try viewDefinitionIn(&scope, oid, pretty, out[text.len..])) orelse return null;
             return text.len + query_len;
         }
 
         pub fn postgresTriggerDefinition(ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
-            const snapshot = self.seq_snap;
+            const scope = self.writerScope();
+            return triggerDefinitionIn(&scope, oid, pretty, out);
+        }
+
+        /// pg_get_triggerdef in a catalog scope (`ptr`: a *CatalogScope).
+        pub fn scopedTriggerDefinition(ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize {
+            return triggerDefinitionIn(@ptrCast(@alignCast(ptr)), oid, pretty, out);
+        }
+
+        fn triggerDefinitionIn(scope: *const CatalogScope, oid: u32, pretty: bool, out: []u8) Error!?usize {
+            const self = scope.db;
+            const snapshot = scope.snap;
             for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
                 if (!trigger.live or trigger.oid != oid or !trigger.stamp.visible(snapshot)) continue;
                 const slot = self.visibleTableSlot(trigger.table_oid, snapshot) orelse return null;
                 const table = &self.tables[slot];
                 const routine_slot = self.objects.routineByOid(trigger.function_oid, snapshot) orelse return null;
                 const routine = &self.objects.routines[routine_slot];
-                var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+                var text: CatalogTextWriter = .{ .out = out, .quote_all = scope.session.quote_all_identifiers };
                 text.add(if (trigger.constraint) "CREATE CONSTRAINT TRIGGER " else "CREATE TRIGGER ");
                 text.ident(trigger.name.slice());
                 text.add(if (trigger.tgtype & tg.tg_before != 0) " BEFORE " else if (trigger.tgtype & tg.tg_instead != 0) " INSTEAD OF " else " AFTER ");
@@ -20641,7 +20843,7 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
                 text.add(" ON ");
-                if (!pretty or !self.inRelationSearchPath(table.namespace, table.name.slice())) {
+                if (!pretty or !self.inScopePath(scope, table.namespace, table.name.slice())) {
                     text.ident(self.namespaceName(table.namespace));
                     text.add(".");
                 }
@@ -20653,7 +20855,7 @@ pub fn Database(comptime config: Config) type {
                         const from_slot = self.visibleTableSlot(trigger.constraint_relid, snapshot) orelse return null;
                         const from = &self.tables[from_slot];
                         text.add("FROM ");
-                        if (!self.inRelationSearchPath(from.namespace, from.name.slice())) {
+                        if (!self.inScopePath(scope, from.namespace, from.name.slice())) {
                             text.ident(self.namespaceName(from.namespace));
                             text.add(".");
                         }
@@ -20679,11 +20881,11 @@ pub fn Database(comptime config: Config) type {
                 text.add(if (trigger.tgtype & tg.tg_row != 0) "FOR EACH ROW " else "FOR EACH STATEMENT ");
                 if (trigger.when.len != 0) {
                     text.add("WHEN (");
-                    if (!self.writeDeparsed(&text, table, trigger.when.slice(), ruleutils_types.BOOL, true, pretty)) text.add(trigger.when.slice());
+                    if (!self.writeDeparsed(scope, &text, table, trigger.when.slice(), ruleutils_types.BOOL, true, pretty)) text.add(trigger.when.slice());
                     text.add(") ");
                 }
                 text.add("EXECUTE FUNCTION ");
-                if (!self.session.public_schema_on_path) {
+                if (!scope.session.public_schema_on_path) {
                     text.ident(self.namespaceName(routine.namespace));
                     text.add(".");
                 }
@@ -20718,6 +20920,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn renderConstraint(self: *const Self, table: *const S.Table, constraint: ?*const S.Constraint, kind: S.ConstraintKind, pretty: bool, out: []u8) Error!usize {
+            const scope = self.writerScope();
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             switch (kind) {
                 .primary => {
@@ -20733,7 +20936,7 @@ pub fn Database(comptime config: Config) type {
                 .check => {
                     const expression = constraint.?.expression.slice();
                     text.add("CHECK (");
-                    if (!self.writeDeparsed(&text, table, expression, ruleutils_types.BOOL, false, pretty)) {
+                    if (!self.writeDeparsed(&scope, &text, table, expression, ruleutils_types.BOOL, false, pretty)) {
                         if (!pretty) text.add("(");
                         text.add(expression);
                         if (!pretty) text.add(")");
@@ -20777,12 +20980,13 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn renderIndex(self: *const Self, table: *const S.Table, entry: *const IndexEntry, column: i32, pretty: bool, out: []u8) Error!usize {
+            const scope = self.writerScope();
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             const keys = entry.keys;
             const index = entry.index;
             if (column == 0) {
                 const schema = if (pretty and self.inRelationSearchPath(table.namespace, table.name.slice())) null else self.namespaceName(table.namespace);
-                self.writeIndexDefinition(table, schema, entry, pretty, &text);
+                self.writeIndexDefinition(&scope, table, schema, entry, pretty, &text);
             } else if (column > 0) {
                 const position: usize = @intCast(column - 1);
                 if (position < keys.len) {
@@ -20790,7 +20994,7 @@ pub fn Database(comptime config: Config) type {
                     for (keys[0..position]) |key| if (key == S.expression_key) {
                         _ = takeIndexExpression(&expressions);
                     };
-                    self.writeIndexKey(table, keys[position], &expressions, pretty, false, &text);
+                    self.writeIndexKey(&scope, table, keys[position], &expressions, pretty, false, &text);
                 } else if (index) |secondary| {
                     const included = position - keys.len;
                     if (included < secondary.include_count) text.ident(table.columns[secondary.includes[included]].name.slice());
@@ -23497,6 +23701,15 @@ pub fn Database(comptime config: Config) type {
             typmods: [config.columns]i32 = @splat(-1),
             select_len: usize = 0,
             force_quote: CopyForceQuote = .none,
+            /// FROM 'file' / TO 'file': the server reads or writes the
+            /// file (copyFileOpen) instead of the client's copy stream.
+            file: bool = false,
+            path_len: usize = 0,
+            path_bytes: [copy_path_bytes]u8 = undefined,
+
+            pub fn path(self: *const CopyInfo) []const u8 {
+                return self.path_bytes[0..self.path_len];
+            }
 
             /// A query's output names are only known after describing it.
             pub fn needsQuoteColumns(self: *const CopyInfo) bool {
@@ -23531,6 +23744,96 @@ pub fn Database(comptime config: Config) type {
         };
 
         pub const copy_line_bytes = config.copy_line_bytes;
+        /// PostgreSQL's MAXPGPATH: a longer COPY file name is refused.
+        pub const copy_path_bytes = 1024;
+
+        /// DoCopy's privilege checks for a server-side file or program
+        /// (superusers and members of pg_read_server_files /
+        /// pg_write_server_files / pg_execute_server_program pass), then
+        /// the file name into `info`. A program is never run (0A000).
+        fn copyFileTarget(self: *Self, copy: *const A.Copy, source: []const u8, snap: Snapshot, info: *CopyInfo) Error!void {
+            const quoted = copy.file orelse return;
+            const hint = "Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone.";
+            if (!self.privilegedRole(snap)) {
+                if (copy.program) {
+                    if (!self.catalog_objects.memberOf(self.session.role, CO.role_pg_execute_server_program, true, snap))
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to COPY to or from an external program", .{})
+                            .detail("Only roles with privileges of the \"pg_execute_server_program\" role may COPY to or from an external program.", .{}).hint(hint, .{}).raise();
+                } else if (copy.direction == .from) {
+                    if (!self.catalog_objects.memberOf(self.session.role, CO.role_pg_read_server_files, true, snap))
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to COPY from a file", .{})
+                            .detail("Only roles with privileges of the \"pg_read_server_files\" role may COPY from a file.", .{}).hint(hint, .{}).raise();
+                } else if (!self.catalog_objects.memberOf(self.session.role, CO.role_pg_write_server_files, true, snap))
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to COPY to a file", .{})
+                        .detail("Only roles with privileges of the \"pg_write_server_files\" role may COPY to a file.", .{}).hint(hint, .{}).raise();
+            }
+            if (copy.program) return self.raiseWith(error.UnsupportedStatement).message("COPY to or from an external program is not supported", .{}).raise();
+            if (quoted.len > copy_path_bytes) return self.raiseWith(error.NameCapacity).message("COPY file name is too long (at most {d} bytes)", .{copy_path_bytes}).raise();
+            lexer.decodeQuoted(source, quoted, info.path_bytes[0..quoted.len]);
+            info.path_len = quoted.len;
+            info.file = true;
+        }
+
+        /// BeginCopyTo: a file written by the server is named absolutely.
+        fn copyToPath(self: *Self, info: *const CopyInfo) Error!void {
+            if (!info.file or info.direction != .to) return;
+            const name = info.path();
+            const absolute = (name.len != 0 and name[0] == '/') or
+                (@import("builtin").os.tag == .windows and ((name.len >= 3 and name[1] == ':' and (name[2] == '\\' or name[2] == '/')) or (name.len != 0 and name[0] == '\\')));
+            if (!absolute) return self.raiseWith(error.InvalidName).message("relative path not allowed for COPY to file", .{}).raise();
+        }
+
+        /// Opens the file of a COPY FROM / TO 'file' through the server's
+        /// file streams (setLargeObjectFiles), with BeginCopyFrom's and
+        /// BeginCopyTo's messages. The handle is closed by copyFileClose.
+        pub fn copyFileOpen(self: *Self, name: []const u8, writing: bool) Error!usize {
+            const files = self.large_object_files orelse
+                return self.raiseWith(error.UnsupportedStatement).message("COPY to or from a file is not supported by this server", .{}).raise();
+            const verb = if (writing) "writing" else "reading";
+            const hint = if (writing)
+                "COPY TO instructs the PostgreSQL server process to write a file. You may want a client-side facility such as psql's \\copy."
+            else
+                "COPY FROM instructs the PostgreSQL server process to read a file. You may want a client-side facility such as psql's \\copy.";
+            return files.open(name, writing) catch |err| switch (err) {
+                error.UndefinedFile => self.raiseWith(error.UndefinedFile).message("could not open file \"{s}\" for {s}: No such file or directory", .{ name, verb }).hint("{s}", .{hint}).raise(),
+                error.InsufficientPrivilege => self.raiseWith(error.InsufficientPrivilege).message("could not open file \"{s}\" for {s}: Permission denied", .{ name, verb }).hint("{s}", .{hint}).raise(),
+                error.WrongObjectType => if (writing)
+                    self.raiseWith(error.WrongObjectType).message("could not open file \"{s}\" for writing: Is a directory", .{name}).raise()
+                else
+                    self.raiseWith(error.WrongObjectType).message("\"{s}\" is a directory", .{name}).raise(),
+                error.NameCapacity => self.raiseWith(error.FileAccessFailure).message("could not open file \"{s}\" for {s}: File name too long", .{ name, verb }).raise(),
+                else => self.raiseWith(error.FileAccessFailure).message("could not open file \"{s}\" for {s}: Input/output error", .{ name, verb }).raise(),
+            };
+        }
+
+        /// The next bytes of a COPY FROM file (0 at its end).
+        pub fn copyFileRead(self: *Self, handle: usize, output: []u8) Error!usize {
+            const files = self.large_object_files orelse return error.UnsupportedStatement;
+            const count = files.read(handle, output) catch
+                return self.raiseWith(error.FileAccessFailure).message("could not read from COPY file: Input/output error", .{}).raise();
+            if (count > output.len) return self.raiseWith(error.FileAccessFailure).message("could not read from COPY file: Input/output error", .{}).raise();
+            return count;
+        }
+
+        pub fn copyFileWrite(self: *Self, handle: usize, bytes: []const u8) Error!void {
+            const files = self.large_object_files orelse return error.UnsupportedStatement;
+            files.write(handle, bytes) catch
+                return self.raiseWith(error.FileAccessFailure).message("could not write to COPY file: Input/output error", .{}).raise();
+        }
+
+        pub const CopyFileClose = @FieldType(LargeObjectFiles, "close");
+        pub fn copyFileCloser(self: *const Self) ?CopyFileClose {
+            return if (self.large_object_files) |files| files.close else null;
+        }
+
+        /// Closes a COPY file; `failed` closes quietly after an error.
+        pub fn copyFileClose(self: *Self, handle: usize, failed: bool) Error!void {
+            const files = self.large_object_files orelse return;
+            files.close(handle) catch {
+                if (failed) return;
+                return self.raiseWith(error.FileAccessFailure).message("could not close file: Input/output error", .{}).raise();
+            };
+        }
 
         /// PostgreSQL ProcessCopyOptions (PostgreSQL 16 SQLSTATEs): binary
         /// with DELIMITER/NULL 42601; non-single-byte DELIMITER/QUOTE/ESCAPE,
@@ -23618,12 +23921,14 @@ pub fn Database(comptime config: Config) type {
         pub fn copyInfo(self: *Self, slot: ?u16, source: []const u8, select: []u8) Error!CopyInfo {
             self.installRole();
             const copy = try self.parseCopy(source);
-            var info: CopyInfo = .{ .direction = copy.direction, .options = try copyOptions(&copy) };
-            if (copy.force_quote_all) info.force_quote = .all;
             var snap: Snapshot = .{ .csn = self.csn };
             if (slot) |owner| if (self.active(owner)) {
                 snap = .{ .csn = self.csn, .slot = owner, .epoch = self.txs[owner].epoch, .cid = self.txs[owner].cid +% 1 };
             };
+            var info: CopyInfo = .{ .direction = copy.direction };
+            try self.copyFileTarget(&copy, source, snap, &info);
+            info.options = try copyOptions(&copy);
+            if (copy.force_quote_all) info.force_quote = .all;
             if (copy.query) |span| {
                 if (copy.force_quote_columns.len != 0) {
                     const names = self.workspace.pool().quoteNamesOf(copy.force_quote_columns);
@@ -23633,6 +23938,7 @@ pub fn Database(comptime config: Config) type {
                 var used: usize = 0;
                 try appendText(select, &used, span.slice(source));
                 info.select_len = used;
+                try self.copyToPath(&info);
                 return info;
             }
             const context = self.bindContext(source, .standard, snap);
@@ -23661,6 +23967,7 @@ pub fn Database(comptime config: Config) type {
                 try appendQuoted(select, &used, table.name.slice());
                 info.select_len = used;
             }
+            try self.copyToPath(&info);
             return info;
         }
 
@@ -23745,6 +24052,8 @@ pub fn Database(comptime config: Config) type {
             self.installRole();
             const tx = &self.txs[slot];
             const copy = try self.parseCopy(source);
+            var info: CopyInfo = .{ .direction = .from };
+            try self.copyFileTarget(&copy, source, snap, &info);
             const context = self.bindContext(source, .standard, snap);
             const bound = try B.bindCopy(&context, &copy, false);
             try self.lockTable(slot, bound.table, .row_exclusive);
@@ -23753,7 +24062,8 @@ pub fn Database(comptime config: Config) type {
                 // COPY FROM is not supported with row-level security (0A000).
                 if (try self.checkRowSecurity(self.session.role, self.tables[bound.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
             }
-            var info: CopyInfo = .{ .direction = .from, .options = try copyOptions(&copy), .count = bound.count };
+            info.options = try copyOptions(&copy);
+            info.count = bound.count;
             const table = &self.tables[bound.table];
             for (bound.mapping[0..bound.count], 0..) |column, field| {
                 info.names[field] = table.columns[column].name;
@@ -25666,8 +25976,13 @@ pub fn Database(comptime config: Config) type {
 
         /// A temporary schema of another session (pg_is_other_temp_schema).
         pub fn otherTempNamespace(self: *const Self, oid: u32) bool {
+            return self.otherTempNamespaceOf(oid, self.ownTempNamespace());
+        }
+
+        /// A temporary schema other than `own` (a catalog scope's).
+        pub fn otherTempNamespaceOf(self: *const Self, oid: u32, own: u32) bool {
             const index = self.tempSpaceOf(oid) orelse self.tempToastOf(oid) orelse return false;
-            return !self.temp_spaces[index].provisional and self.temp_spaces[index].oid != self.ownTempNamespace();
+            return !self.temp_spaces[index].provisional and self.temp_spaces[index].oid != own;
         }
 
         /// The session's temporary schema, claimed on first use (PostgreSQL's
@@ -26321,9 +26636,23 @@ pub fn Database(comptime config: Config) type {
                         // A partitioned or inheritance parent: every member
                         // (ONLY: the parent alone).
                         if (!item.only and (table.relkind == 'p' or self.hasChildren(table.oid, snap))) {
-                            for (0..config.tables) |member| {
-                                if (member == index or !self.tables[member].live or self.tables[member].relkind == 'p') continue;
-                                if (!self.descendsFrom(member, table.oid) or self.catalog.findIn(self.tables[member].namespace, self.tables[member].name.slice(), snap) == null) continue;
+                            // Members in OID order (find_all_inheritors), not
+                            // table slot order: slots are reused as other
+                            // sessions drop tables, so slot order (and the
+                            // order of the skipped members' warnings) would
+                            // change from run to run.
+                            var after: u32 = 0;
+                            while (true) {
+                                var next: ?usize = null;
+                                for (0..config.tables) |member| {
+                                    const candidate = &self.tables[member];
+                                    if (member == index or !candidate.live or candidate.relkind == 'p' or candidate.oid <= after) continue;
+                                    if (next) |earlier| if (candidate.oid >= self.tables[earlier].oid) continue;
+                                    if (!self.descendsFrom(member, table.oid) or self.catalog.findIn(candidate.namespace, candidate.name.slice(), snap) == null) continue;
+                                    next = member;
+                                }
+                                const member = next orelse break;
+                                after = self.tables[member].oid;
                                 try self.maintainTable(slot, member, spec, true, snap);
                             }
                         }
@@ -33902,12 +34231,12 @@ pub fn Database(comptime config: Config) type {
             try sink.add(&cells);
         }
 
-        fn objectViewRows(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+        fn objectViewRows(self: *const Self, scope: *const CatalogScope, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             switch (view) {
                 .pg_proc => try self.viewRowsPgProc(snapshot, view, sink),
                 .pg_trigger => try self.viewRowsPgTrigger(snapshot, view, sink),
                 .pg_rewrite => try self.viewRowsPgRewrite(snapshot, view, sink),
-                .pg_rules => try self.viewRowsPgRules(snapshot, view, sink),
+                .pg_rules => try self.viewRowsPgRules(scope, snapshot, view, sink),
                 else => {},
             }
         }
@@ -34098,7 +34427,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// .pg_rules rows (split out of objectViewRows for the 4 MiB stack gate).
-        noinline fn viewRowsPgRules(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+        noinline fn viewRowsPgRules(self: *const Self, scope: *const CatalogScope, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             _ = view;
             for (self.objects.rules[0..self.objects.rules_end]) |*rule| {
                 if (!rule.live or !rule.stamp.visible(snapshot)) continue;
@@ -34107,14 +34436,15 @@ pub fn Database(comptime config: Config) type {
                 const schema_name = self.namespaceName(table.namespace);
                 const RuleText = struct {
                     db: *const Self,
+                    scope: *const CatalogScope,
                     rule: *const RC.Rule,
                     snapshot: Snapshot,
                     fn render(ptr: *anyopaque, _: u32, pretty: bool, out: []u8) Error!?usize {
                         const context: *const @This() = @ptrCast(@alignCast(ptr));
-                        return context.db.ruleDefinition(context.rule, context.snapshot, pretty, out);
+                        return context.db.ruleDefinition(context.scope, context.rule, context.snapshot, pretty, out);
                     }
                 };
-                var context: RuleText = .{ .db = self, .rule = rule, .snapshot = snapshot };
+                var context: RuleText = .{ .db = self, .scope = scope, .rule = rule, .snapshot = snapshot };
                 const definition = try E.renderCatalogDefinition(&context, &RuleText.render, rule.oid, false, sink.valueBytes());
                 try sink.add(&.{ nameCell(schema_name), nameCell(table.name.slice()), nameCell(rule.name.slice()), definition });
             }

@@ -11,6 +11,7 @@
 //! `[`, `]`, `,` or whitespace, doubling `"` and `\` inside the quotes.
 const types = @import("types.sig");
 const range = @import("range.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -71,31 +72,61 @@ pub fn RangeText(comptime config: types.Config, comptime Io: type) type {
             if (input.len - at >= 5 and types.keyword(input[at..][0..5], "empty")) {
                 at += 5;
                 while (at < input.len and space(input[at])) at += 1;
-                if (at != input.len) return error.InvalidTextRepresentation;
+                if (at != input.len) return malformed(session, input, "Junk after \"empty\" key word.");
                 return encoded(&.{ .subtype = data_subtype, .empty = true });
             }
-            if (at == input.len or (input[at] != '[' and input[at] != '(')) return error.InvalidTextRepresentation;
+            if (at == input.len or (input[at] != '[' and input[at] != '(')) return malformed(session, input, "Missing left parenthesis or bracket.");
             var lower: R.Bound = .{ .lower = true, .inclusive = input[at] == '[' };
             at += 1;
             var text: V.Text = .{};
-            if (try bound(input, &at, &text)) |bytes| {
-                lower.value = try Io.parse(subtype, -1, bytes, session);
+            if (try boundIn(session, input, &at, &text)) |bytes| {
+                lower.value = Io.parse(subtype, -1, bytes, session) catch |err| return Io.fieldInputFailure(session, err, subtype, bytes);
                 lower.infinite = false;
             }
-            if (at == input.len or input[at] != ',') return error.InvalidTextRepresentation;
+            if (at == input.len or input[at] != ',') return malformed(session, input, "Missing comma after lower bound.");
             at += 1;
             var upper: R.Bound = .{ .lower = false };
-            if (try bound(input, &at, &text)) |bytes| {
-                upper.value = try Io.parse(subtype, -1, bytes, session);
+            if (try boundIn(session, input, &at, &text)) |bytes| {
+                upper.value = Io.parse(subtype, -1, bytes, session) catch |err| return Io.fieldInputFailure(session, err, subtype, bytes);
                 upper.infinite = false;
             }
-            if (at == input.len or (input[at] != ']' and input[at] != ')')) return error.InvalidTextRepresentation;
+            if (at == input.len or (input[at] != ']' and input[at] != ')')) return malformed(session, input, "Too many commas.");
             upper.inclusive = input[at] == ']';
             at += 1;
             while (at < input.len and space(input[at])) at += 1;
-            if (at != input.len) return error.InvalidTextRepresentation;
-            const made = try R.make(data_subtype, lower, upper, false);
+            if (at != input.len) return malformed(session, input, "Junk after right parenthesis or bracket.");
+            const made = R.make(data_subtype, lower, upper, false) catch |err| return makeFailure(session, err, subtype);
             return encoded(&made);
+        }
+
+        /// range_parse_bound, whose only syntax error is the end of input.
+        fn boundIn(session: *const Io.SessionValues, input: []const u8, at: *usize, out: *V.Text) Error!?[]const u8 {
+            return bound(input, at, out) catch |err| {
+                if (err != error.InvalidTextRepresentation) return err;
+                return malformed(session, input, "Unexpected end of input.");
+            };
+        }
+
+        /// range_parse's 22P02: `malformed range literal: "x"` and why.
+        noinline fn malformed(session: *const Io.SessionValues, input: []const u8, detail: []const u8) Error {
+            const report = session.report orelse return error.InvalidTextRepresentation;
+            _ = report.begin(error.InvalidTextRepresentation).message("malformed range literal: \"{s}\"", .{input});
+            report.print(.detail, "{s}", .{detail});
+            return error.InvalidTextRepresentation;
+        }
+
+        /// make_range's checks: bounds out of order (22000), or a
+        /// canonical bound past the subtype's range (date_pli's 22008).
+        noinline fn makeFailure(session: *const Io.SessionValues, err: Error, subtype: Type) Error {
+            const report = session.report orelse return err;
+            switch (err) {
+                error.DataException => _ = report.begin(err).message("range lower bound must be less than or equal to range upper bound", .{}),
+                error.DatetimeFieldOverflow => if (subtype == .date) {
+                    _ = report.begin(err).message("date out of range", .{});
+                },
+                else => {},
+            }
+            return err;
         }
 
         pub fn encoded(value: *const R.Range) Error!V.Cell {

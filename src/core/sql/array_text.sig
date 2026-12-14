@@ -13,6 +13,7 @@
 //! decoration when a lower bound is not 1.
 const types = @import("types.sig");
 const array = @import("array.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -404,7 +405,7 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
                     .item => |item| {
                         try session.checkpoint();
                         writer.hold();
-                        const cell: V.Cell = if (try itemTextIn(input, item, &text, writer.region)) |bytes| try Io.parse(element, typmod, bytes, session) else .null_value;
+                        const cell: V.Cell = if (try itemTextIn(input, item, &text, writer.region)) |bytes| (Io.parse(element, typmod, bytes, session) catch |err| return elementFailure(session, err, element, bytes)) else .null_value;
                         try writer.rejoin();
                         try writer.append(&cell);
                     },
@@ -414,6 +415,14 @@ pub fn ArrayText(comptime config: types.Config, comptime Io: type) type {
             }
             try Io.finishArray(&writer, session);
             return .{ .array = result };
+        }
+
+        /// An element the element type's input function rejects: its own
+        /// message (array_in reports the element's, `"zed"` for integer).
+        noinline fn elementFailure(session: *const Io.SessionValues, err: Error, element: Type, bytes: []const u8) Error {
+            const report = session.report orelse return err;
+            if (!report.describes(err)) messages.describeInput(report, err, element, bytes);
+            return err;
         }
 
         /// applyTypmod of an array longer than a cell (value-heap lane): the
