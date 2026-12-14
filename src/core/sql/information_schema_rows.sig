@@ -91,12 +91,15 @@ pub fn Rows(comptime config: types.Config) type {
         pub fn fill(db: anytype, session: *const value.Session, snap: Snapshot, pool: *A.Pool, view: View, sink: *Sink) Error!void {
             var relations: [K.relation_rows]K.Found = undefined;
             const visible = db.catalog.visibleRelations(snap, &relations);
+            // Definitions and the own temporary schema come from the
+            // statement's own scope (a detached read's, never the writer's).
+            const scope = db.catalogScope(session, snap, pool);
             // Other sessions' temporary schemas are hidden everywhere
             // (PostgreSQL's NOT pg_is_other_temp_schema, B11 wave 5 F531).
             var count: usize = 0;
             for (relations[0..visible]) |found| {
                 const namespace = if (found.kind == 'S') db.seqs[found.slot].namespace else db.tables[found.slot].namespace;
-                if (db.otherTempNamespace(namespace)) continue;
+                if (db.otherTempNamespaceOf(namespace, scope.temp)) continue;
                 relations[count] = found;
                 count += 1;
             }
@@ -105,6 +108,7 @@ pub fn Rows(comptime config: types.Config) type {
                 .session = session,
                 .snap = snap,
                 .pool = pool,
+                .scope = scope,
                 .sink = sink,
                 .role = session.role,
                 .database = session.database,
@@ -216,6 +220,7 @@ pub fn Rows(comptime config: types.Config) type {
                 session: *const value.Session,
                 snap: Snapshot,
                 pool: *A.Pool,
+                scope: @typeInfo(Db).pointer.child.CatalogScope,
                 sink: *Sink,
                 role: u32,
                 database: []const u8,
@@ -734,7 +739,7 @@ pub fn Rows(comptime config: types.Config) type {
                     // a session may always use its own.
                     for (&self.db.temp_spaces) |*space| {
                         const Database = @typeInfo(Db).pointer.child;
-                        if (!Database.tempNamespaceVisible(space, self.snap) or (space.oid != self.db.ownTempNamespace() and !self.hasRole(CO.bootstrap_role))) continue;
+                        if (!Database.tempNamespaceVisible(space, self.snap) or (space.oid != self.scope.temp and !self.hasRole(CO.bootstrap_role))) continue;
                         try self.schemaRow(space.slice(), CO.bootstrap_role);
                         try self.schemaRow(space.toastSlice(), CO.bootstrap_role);
                     }
@@ -762,7 +767,7 @@ pub fn Rows(comptime config: types.Config) type {
                         }
                         if (!self.seesRelation(table)) continue;
                         const insertable = table.relkind != 'v' or self.updatableEvents(table) & event_insert != 0;
-                        const own_temporary = table.namespace != 0 and table.namespace == self.db.ownTempNamespace();
+                        const own_temporary = table.namespace != 0 and table.namespace == self.scope.temp;
                         try self.tableRow(self.namespaceName(table.namespace), table.name.slice(), table.relkind, insertable, own_temporary);
                     }
                 }
@@ -821,8 +826,7 @@ pub fn Rows(comptime config: types.Config) type {
 
                 fn viewDefinition(self: *Self, table: *const S.Table) Error!Cell {
                     const Db0 = @typeInfo(Db).pointer.child;
-                    const db_mutable: *Db0 = @constCast(self.db);
-                    return @import("expr.sig").Eval(config).renderCatalogDefinition(db_mutable, &Db0.postgresViewDefinition, table.oid, false, self.sink.valueBytes());
+                    return @import("expr.sig").Eval(config).renderCatalogDefinition(@constCast(&self.scope), &Db0.scopedViewDefinition, table.oid, false, self.sink.valueBytes());
                 }
 
                 /// tgtype & (ROW | INSTEAD | event) on the view.
@@ -1057,11 +1061,11 @@ pub fn Rows(comptime config: types.Config) type {
                                 // A NOT NULL domain makes the column NOT NULL.
                                 .not_null = notNullColumn(table, index, primary) or (domain != null and domain.?.domain.not_null),
                                 .collation_oid = column.collation,
-                                .default = if (kind == .default) try self.db.columnExpressionText(self.pool, table, column) else .null_value,
+                                .default = if (kind == .default) try self.db.columnExpressionText(&self.scope, table, column) else .null_value,
                                 .identity = identity,
                                 .seq_index = if (identity != 0) self.identitySequence(table.oid, index) else null,
                                 .is_generated = kind == .generated,
-                                .generated = if (kind == .generated) try self.db.columnExpressionText(self.pool, table, column) else .null_value,
+                                .generated = if (kind == .generated) try self.db.columnExpressionText(&self.scope, table, column) else .null_value,
                                 .updatable = if (table.relkind == 'v') rule_update or (view_update and if (shape) |known| known.plain[index] else false) else true,
                             });
                         }
@@ -1216,7 +1220,7 @@ pub fn Rows(comptime config: types.Config) type {
                         for (table.constraints[0..table.constraint_count]) |*constraint| {
                             if (constraint.kind != .check) continue;
                             var clause: [config.text_bytes + 2]u8 = undefined;
-                            const length = try self.db.checkConstraintText(table, constraint, false, &clause);
+                            const length = try self.db.checkConstraintText(&self.scope, table, constraint, false, &clause);
                             try self.checkRow(schema, constraint.name.slice(), clause[0..length]);
                         }
                     }
@@ -2354,8 +2358,7 @@ pub fn Rows(comptime config: types.Config) type {
 
                 fn triggerDefinition(self: *Self, oid: u32) Error!Cell {
                     const Db0 = @typeInfo(Db).pointer.child;
-                    const db_mutable: *Db0 = @constCast(self.db);
-                    return @import("expr.sig").Eval(config).renderCatalogDefinition(db_mutable, &Db0.postgresTriggerDefinition, oid, false, self.sink.valueBytes());
+                    return @import("expr.sig").Eval(config).renderCatalogDefinition(@constCast(&self.scope), &Db0.scopedTriggerDefinition, oid, false, self.sink.valueBytes());
                 }
 
                 fn triggers(self: *Self) Error!void {

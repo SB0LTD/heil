@@ -3223,6 +3223,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
 
         fn copyHandle(self: *Self, db: *DB, input: []const u8, output: []u8) error{BufferTooSmall}!Reply {
             var w: Writer = .{ .bytes = output };
+            // CopyData, CopyDone and CopyFail are frames too (dispatchFrame
+            // never sees them): they start with no error description, or
+            // an error the copy hits without describing it would be worded
+            // with what the database's report holds from the writer
+            // section before, perhaps another session's statement.
+            if (comptime @hasDecl(DB, "clearMessages")) if (self.copy.mode == .in) db.clearMessages();
             if (self.copy.mode == .in) {
                 // The parked row first, then rows the session still carries.
                 if (db.copyBlocked()) {

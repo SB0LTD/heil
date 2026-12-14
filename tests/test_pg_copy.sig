@@ -664,15 +664,20 @@ const Files = struct {
 
 /// The 'M' field of the first ErrorResponse.
 fn messageOf(bytes: []const u8) ?[]const u8 {
+    return errorField(bytes, 'M');
+}
+
+/// The ErrorResponse field `kind` ('M' message, 'D' detail, ...).
+fn errorField(bytes: []const u8, kind: u8) ?[]const u8 {
     var frames: Frames = .{ .bytes = bytes };
     while (frames.next() catch return null) |f| if (f.tag == 'E') {
         var i: usize = 0;
         while (i < f.body.len and f.body[i] != 0) {
-            const kind = f.body[i];
+            const field = f.body[i];
             i += 1;
             const begin = i;
             while (i < f.body.len and f.body[i] != 0) : (i += 1) {}
-            if (kind == 'M') return f.body[begin..i];
+            if (field == kind) return f.body[begin..i];
             i += 1;
         }
     };
@@ -822,10 +827,99 @@ fn files() !void {
     try check(Files.opens == Files.closes);
 }
 
+/// CopyData and CopyDone are frames of their own: an error the COPY hits
+/// there is worded from what this frame described, never from what the
+/// database's report still holds from an earlier writer section (another
+/// session's statement, under RamSQL's writer lane).
+fn copyFramesStartClean() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    _ = try a.query("CREATE TABLE f (id INTEGER, label TEXT)");
+    for ([_]bool{ false, true }) |done_frame| {
+        var reply = try a.handle(frame(&message, 'Q', "COPY f FROM STDIN\x00"));
+        var frames: Frames = .{ .bytes = output[0..reply.written] };
+        try check((try frames.next()).?.tag == 'G');
+        reply = try a.data("1\tone\n");
+        try check(reply.written == 0);
+        // Another session's statement failed with the same condition in
+        // its writer section and described it in the database's report.
+        _ = store.database.raiseWith(error.BadCopyFormat).message("planted by another session", .{});
+        // A row with one field too many (or an unterminated last row at
+        // CopyDone): 22P04 with the COPY's own text.
+        const bytes = if (done_frame) blk: {
+            reply = try a.data("2\ttwo\textra");
+            try check(reply.written == 0);
+            break :blk try a.done();
+        } else blk: {
+            reply = try a.data("2\ttwo\textra\n");
+            break :blk output[0..reply.written];
+        };
+        try check(equal(sqlstate(bytes) orelse "", "22P04") and readyStatus(bytes).? == 'I');
+        const text = errorField(bytes, 'M') orelse return error.CopyContractFailed;
+        try check(std.mem.indexOf(u8, text, "planted") == null);
+        try check(try a.count("f") == 0);
+    }
+    try quiet(store);
+}
+
+/// COPY FROM into a table slot past 255 (temporary tables take the last
+/// slots): the open COPY keeps its target's whole slot index.
+const WideRaw = sql.Database(.{ .tables = 300, .columns = 2, .rows_per_table = 4, .text_bytes = 16, .transactions = 2 });
+const WideStore = stores.Store(WideRaw);
+const WideSession = pg.Session(WideStore.Connection);
+var wide_output: [WideSession.responseCapacity()]u8 = undefined;
+
+fn wideSlots() !void {
+    const store = &struct { var static_fixture: WideStore = undefined; }.static_fixture;
+    store.* = .{};
+    const session = &struct { var static_fixture: WideSession = undefined; }.static_fixture;
+    session.* = .{};
+    const connection = &struct { var static_fixture: WideStore.Connection = undefined; }.static_fixture;
+    connection.* = .{ .store = store, .id = 1 };
+    const send = struct {
+        fn call(s: *WideSession, c: *WideStore.Connection, bytes: []const u8) ![]const u8 {
+            const reply = try s.handle(c, bytes, &wide_output);
+            try check(!reply.blocked and reply.consumed == bytes.len);
+            return wide_output[0..reply.written];
+        }
+    }.call;
+    var p: [64]u8 = undefined;
+    var at: usize = 4;
+    put32(p[at..][0..4], 196608);
+    at += 4;
+    for ([_][]const u8{ "user", "ramsql" }) |item| {
+        @memcpy(p[at..][0..item.len], item);
+        at += item.len;
+        p[at] = 0;
+        at += 1;
+    }
+    p[at] = 0;
+    at += 1;
+    put32(p[0..4], @intCast(at));
+    _ = try send(session, connection, p[0..at]);
+    _ = try send(session, connection, frame(&message, 'Q', "CREATE TEMP TABLE w (id INTEGER, label TEXT)\x00"));
+    const slot = for (&store.database.tables, 0..) |*table, index| {
+        if (table.live and equal(table.name.slice(), "w")) break index;
+    } else return error.CopyContractFailed;
+    try check(slot > 255);
+    _ = try send(session, connection, frame(&message, 'Q', "COPY w FROM STDIN\x00"));
+    _ = try send(session, connection, frame(&message, 'd', "1\tone\n2\ttwo\n"));
+    const bytes = try send(session, connection, frame(&message, 'c', ""));
+    if (tagOf(bytes) == null) std.debug.print("wide COPY: {s}\n", .{errorField(bytes, 'M') orelse "?"});
+    try check(equal(tagOf(bytes) orelse "", "COPY 2") and readyStatus(bytes).? == 'I');
+    _ = try send(session, connection, frame(&message, 'Q', "SELECT count(*) FROM w\x00"));
+    try check(session.result.row(0)[0].integer == 2);
+}
+
 pub fn main(init: std.process.Init) !void {
     try formats();
     try protocol();
     try files();
+    try copyFramesStartClean();
+    try wideSlots();
     var report: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"pg-copy\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
