@@ -752,6 +752,32 @@ fn geometry() !void {
     try sqlstate(error.DivisionByZero, "22012");
     try rejects("SELECT point(1,2) = point(1,2)", error.UndefinedFunction);
     try rejects("SELECT '<(0,0),1>'::circle + '<(0,0),1>'::circle", error.UndefinedFunction);
+    // The rest of pg_operator's geometric entries (geo_ops.c): above /
+    // below, intersection (#), ?# intersects, ?- ?| ?|| ?-|, ## closest
+    // point, @-@ length, @@ center, # npoints, polygon positions.
+    try rows("SELECT point(0,0) <<| point(0,1), point(0,1) |>> point(0,0), point(0,0) <^ point(0,1), point(0,1) ?- point(5,1), point(1,0) ?| point(1,5), '(1,1),(0,0)'::box <^ '(3,3),(1,1)'::box, '(3,3),(1,1)'::box >^ '(1,1),(0,0)'::box, '(1,1),(0,0)'::box <<| '(3,3),(2,2)'::box, '(1,1),(0,0)'::box &<| '(3,3),(0,0)'::box, '(3,3),(0,0)'::box |&> '(1,1),(0,0)'::box",
+        "t|t|t|t|t|t|t|t|t|t");
+    try rows("SELECT '(2,2),(0,0)'::box # '(3,3),(1,1)'::box, '[(0,0),(2,2)]'::lseg # '[(0,2),(2,0)]'::lseg, '{1,-1,0}'::line # '{1,1,-2}'::line, '(1,1),(0,0)'::box # '(3,3),(2,2)'::box, # '((0,0),(1,1),(2,0))'::polygon, # '[(0,0),(1,1)]'::path",
+        "(2,2),(1,1)|(1,1)|(1,1)|NULL|3|2");
+    try rows("SELECT '[(0,0),(2,2)]'::lseg ?# '[(0,2),(2,0)]'::lseg, '[(0,0),(1,1)]'::lseg ?# '{1,1,-2}'::line, '[(0,0),(3,3)]'::lseg ?# '(2,2),(1,1)'::box, '{1,-1,0}'::line ?# '(2,2),(1,1)'::box, '[(0,0),(2,2)]'::path ?# '[(0,2),(2,0)]'::path, '{1,-1,0}'::line ?# '{2,-2,5}'::line",
+        "t|t|t|t|t|f");
+    try rows("SELECT '{1,-1,0}'::line ?|| '{2,-2,5}'::line, '{1,-1,0}'::line ?-| '{1,1,0}'::line, '[(0,0),(1,1)]'::lseg ?-| '[(0,0),(1,-1)]'::lseg, '[(0,0),(1,1)]'::lseg ?|| '[(1,0),(2,1)]'::lseg, ?- '[(0,0),(1,0)]'::lseg, ?| '[(0,0),(0,1)]'::lseg, ?- '{0,-1,3}'::line, isparallel('{1,-1,0}'::line, '{1,-1,5}'::line), isparallel('{0,1,0}'::line, '{1,1,0}'::line)",
+        "t|t|t|t|t|t|t|t|f");
+    try rows("SELECT @-@ '[(0,0),(3,4)]'::lseg, @-@ '[(0,0),(3,4),(3,0)]'::path, @@ '[(0,0),(2,2)]'::lseg, @@ '(2,2),(0,0)'::box, @@ '((0,0),(2,0),(2,2),(0,2))'::polygon, @@ '<(1,2),3>'::circle, poly_center('((0,0),(2,0),(2,2),(0,2))'::polygon)",
+        "5|9|(1,1)|(1,1)|(1,1)|(1,2)|(1,1)");
+    try rows("SELECT point(0,1) ## '[(-1,0),(1,0)]'::lseg, point(3,3) ## '(1,1),(0,0)'::box, point(0,1) ## '{0,-1,0}'::line, '[(0,0),(0,2)]'::lseg <-> '[(3,0),(3,5)]'::lseg, '(1,1),(0,0)'::box <-> '(5,4),(4,3)'::box, '[(0,0),(0,2)]'::lseg <-> '{-1,0,3}'::line, point(3,0) <-> '[(0,0),(2,0)]'::path",
+        "(0,0)|(1,1)|(0,0)|3|5|3|1");
+    try rows("SELECT '((0,0),(2,0),(2,2),(0,2))'::polygon @> '((0.5,0.5),(1,1.5),(1.5,0.5))'::polygon, '((0.5,0.5),(1,1.5),(1.5,0.5))'::polygon <@ '((0,0),(2,0),(2,2),(0,2))'::polygon, '((0,0),(2,0),(2,2),(0,2))'::polygon && '((1,1),(3,1),(3,3))'::polygon, '((0,0),(2,0),(2,2),(0,2))'::polygon << '((3,0),(4,0),(4,1))'::polygon, '((0,0),(2,0),(2,2),(0,2))'::polygon <-> '((3,0),(4,0),(4,1))'::polygon, '((0,0),(2,0),(2,2),(0,2))'::polygon @> '((1,1),(3,1),(3,3))'::polygon",
+        "t|t|t|t|1|f");
+    // float8_mul / float8_div / pg_hypot: overflow and underflow (22003).
+    try rejects("SELECT '(1e300,1e300)'::point * '(1e300,1e300)'::point", error.NumericValueOutOfRange);
+    try rejects("SELECT '(1e-300,1e-300)'::point * '(1e-300,1e-300)'::point", error.NumericValueOutOfRange);
+    try rejects("SELECT point(1,1) / point(0,0)", error.DivisionByZero);
+    // No implicit cast among geometric types: lseg # point does not exist.
+    try rejects("SELECT '[(0,0),(1,1)]'::lseg # point(1,1)", error.UndefinedFunction);
+    try rejects("SELECT @-@ point(1,1)", error.UndefinedFunction);
+    try rejects("SELECT 1 <^ 2", error.UndefinedFunction);
+    try rejects("SELECT line(point(1,1), point(1,1))", error.InvalidParameterValue);
     // Subscripts: point and line as float8 arrays, box and lseg as points.
     try rows("SELECT (point(1,2))[0], (point(1,2))[1], (point(1,2))[2], ('(1,2),(3,4)'::box)[0], ('(1,2),(3,4)'::box)[0][1], ('[(1,2),(3,4)]'::lseg)[1], ('{1,2,3}'::line)[2], ('{1,2,3}'::line)[3]", "1|2|NULL|(3,4)|NULL|(3,4)|3|NULL");
     try meta(0, 701, -1);
@@ -785,6 +811,61 @@ fn geometry() !void {
     }, &.{"r"}, "SELECT * FROM r ORDER BY id");
     try shown("replica", "1|[(0,0),(1,1)]|{1,-1,0}|((1,1),(2,2),(3,1))|((0,0),(2,0),(2,2))|<(2,2),2>;2|NULL|NULL|NULL|NULL|NULL");
     try meta(5, 718, -1);
+}
+
+// ---- geometric values longer than a cell (value-heap lane) -----------------------
+
+var geo_heap: [256 << 10]u8 align(16) = undefined;
+var geo_scratch: [256 << 10]u8 align(16) = undefined;
+var geo_replica_heap: [256 << 10]u8 align(16) = undefined;
+var geo_replica_scratch: [256 << 10]u8 align(16) = undefined;
+var geo_values: [64 << 10]u8 = undefined;
+var geo_expected_values: [64 << 10]u8 = undefined;
+
+/// A path or polygon past text_bytes (256 here: 16 points and more) is
+/// built, parsed, cast, stored, logged and sent out of line.
+fn geometryLong() !void {
+    db = .{};
+    result = .{};
+    try db.bindValueMemory(&geo_heap, &geo_scratch, 64 << 10);
+    result.bindValueMemory(&geo_values);
+    try rows("SELECT npoints(polygon(20, '<(0,0),1>'::circle)), # polygon(24, '<(5,5),2>'::circle), polygon(20, '<(0,0),1>'::circle) ~= polygon(20, '<(0,0),1>'::circle), @@ polygon(20, '<(3,4),1>'::circle)",
+        "20|24|t|(3,4)");
+    try rows("SELECT '((0,0),(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0),(11,0),(12,0),(13,0),(14,0),(15,0),(16,0),(17,0),(17,1))'::polygon",
+        "((0,0),(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0),(11,0),(12,0),(13,0),(14,0),(15,0),(16,0),(17,0),(17,1))");
+    try rows("SELECT @-@ ('[(0,0),(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0),(11,0),(12,0),(13,0),(14,0),(15,0),(16,0),(17,0)]'::path + point(1,1)), npoints(pclose('[(0,0),(1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0),(9,0),(10,0),(11,0),(12,0),(13,0),(14,0),(15,0),(16,0),(17,0)]'::path)::polygon)",
+        "17|18");
+    try exec("CREATE TABLE gl(id INT PRIMARY KEY, q POLYGON)");
+    try exec("INSERT INTO gl SELECT g, polygon(16 + g, circle(point(g, g), 1)) FROM generate_series(1, 3) g");
+    try rows("SELECT id, npoints(q), @@ q ~= point(id, id), q @> point(id, id) FROM gl ORDER BY id", "1|17|t|t;2|18|t|t;3|19|t|t");
+    // Durability: an out-of-line value logs under tag 51 with geo's tag 41.
+    replay_primary = .{};
+    replay_replica = .{};
+    try replay_primary.bindValueMemory(&geo_heap, &geo_scratch, 64 << 10);
+    try replay_replica.bindValueMemory(&geo_replica_heap, &geo_replica_scratch, 64 << 10);
+    var r: DB.Result = .{};
+    r.bindValueMemory(&geo_values);
+    var record: [8192]u8 = undefined;
+    for ([_][]const u8{
+        "CREATE TABLE r(id INT PRIMARY KEY, q POLYGON)",
+        "INSERT INTO r VALUES(1, polygon(20, '<(0,0),1>'::circle)), (2, '((0,0),(1,1),(2,0))')",
+    }) |source| {
+        var used: usize = 0;
+        try replay_primary.executeChanges(source, &r, &record, &used, null, null);
+        try replay_replica.applyChangeRecord(record[0..used], &scratch);
+    }
+    replay_expected = .{};
+    replay_expected.bindValueMemory(&geo_expected_values);
+    try replay_primary.execute("SELECT id, npoints(q), q FROM r ORDER BY id", &replay_expected);
+    try replay_replica.execute("SELECT id, npoints(q), q FROM r ORDER BY id", &result);
+    try check(result.row_count == 2 and replay_expected.row_count == 2);
+    for (0..2) |row| for (0..3) |column| try check(DB.compareCells(&result.row(row)[column], &replay_expected.row(row)[column]) == 0);
+    try check(result.row(0)[1].integer == 20);
+    replay_primary = .{};
+    replay_replica = .{};
+    replay_expected = .{};
+    db = .{};
+    result = .{};
 }
 
 // ---- multiranges ---------------------------------------------------------------
@@ -919,6 +1000,7 @@ pub fn main(init: std.process.Init) !void {
     try arrays();
     try networkTypes();
     try geometry();
+    try geometryLong();
     try multiranges();
     try xmlPublishing();
     var buffer: [256]u8 = undefined;
