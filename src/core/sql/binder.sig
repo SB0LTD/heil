@@ -2276,10 +2276,6 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.node(b.*).ty == .regtype) b.* = try convert(context, b.*, .oid, -1, .implicit);
             if (context.node(a.*).ty == .regproc) a.* = try convert(context, a.*, .oid, -1, .implicit);
             if (context.node(b.*).ty == .regproc) b.* = try convert(context, b.*, .oid, -1, .implicit);
-            // An untyped literal beside a regclass / regtype / ... value
-            // is that type's input (a name), not oid text.
-            try regLiteral(context, a.*, context.node(b.*).reg);
-            try regLiteral(context, b.*, context.node(a.*).reg);
             const left = context.node(a.*).ty;
             const right = context.node(b.*).ty;
             if (left == .mysql_bigint_unsigned or right == .mysql_bigint_unsigned) {
@@ -2331,12 +2327,13 @@ pub fn Binder(comptime config: types.Config) type {
             b.* = try convert(context, b.*, target, -1, .implicit);
         }
 
-        /// `x::regclass = 'name'`, `x::regclass IN ('a', 'b')`: an untyped
-        /// string literal compared with a reg value is read by that type's
-        /// input function (regclassin: the relation on the search path,
-        /// 42P01 when missing), as PostgreSQL resolves the unknown to the
-        /// other operand's type. The literal's node becomes the call, so
-        /// list links and error positions stay.
+        /// `x::regclass IN ('a', 'b')`: the list's common type is the reg
+        /// type, so each untyped string literal is read by its input
+        /// function (regclassin: the relation on the search path, 42P01
+        /// when missing). A plain `x::regclass = 'a'` is not: PostgreSQL
+        /// resolves `=` to oideq and reads the literal as oid text (22P02).
+        /// The literal's node becomes the call, so list links and error
+        /// positions stay.
         fn regLiteral(context: *const Context, id: u16, reg: ast.Reg) Error!void {
             if (reg == .none) return;
             const literal = context.node(id);

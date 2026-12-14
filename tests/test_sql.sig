@@ -736,15 +736,12 @@ fn detachedCatalogHooks() !void {
     try check(S.result.row_count == 1 and S.result.row(0)[0].integer == 2);
     try S.reader.execute(&S.db, "SELECT 'integer'::regtype::text", .{ .csn = S.db.csn }, &S.result);
     try same(S.result.row(0)[0].text.slice(), "integer");
-    // A string literal beside a reg value is that type's input (a name),
-    // in a comparison and in an IN list.
+    // In an IN list a string literal is the reg type's input (a name).
     for ([_]struct { query: []const u8, count: i64 }{
         .{ .query = "SELECT COUNT(*) FROM pg_constraint WHERE conrelid::regclass IN ('ac', 'bc')", .count = 2 },
-        .{ .query = "SELECT COUNT(*) FROM pg_constraint WHERE conrelid::regclass = 'bc'", .count = 1 },
-        .{ .query = "SELECT COUNT(*) FROM pg_constraint WHERE 'ac' = conrelid::regclass", .count = 1 },
         .{ .query = "SELECT COUNT(*) FROM pg_class WHERE oid::regclass IN ('other.hid')", .count = 1 },
         .{ .query = "SELECT COUNT(*) FROM pg_namespace WHERE oid::regnamespace IN ('other', 'pg_catalog')", .count = 2 },
-        .{ .query = "SELECT COUNT(*) FROM (VALUES (23::oid), (25::oid)) v(t) WHERE t::regtype = 'integer'", .count = 1 },
+        .{ .query = "SELECT COUNT(*) FROM (VALUES (23::oid), (25::oid)) v(t) WHERE t::regtype IN ('integer')", .count = 1 },
     }) |item| {
         S.db.execute(item.query, &S.result) catch |err| {
             std.debug.print("reg literal input: {s}: {s}\n", .{ item.query, @errorName(err) });
@@ -752,6 +749,8 @@ fn detachedCatalogHooks() !void {
         };
         try check(S.result.row_count == 1 and S.result.row(0)[0].integer == item.count);
     }
+    // `=` is oideq in PostgreSQL: the literal is oid text there (22P02).
+    if (S.db.execute("SELECT COUNT(*) FROM pg_constraint WHERE conrelid::regclass = 'bc'", &S.result)) |_| try check(false) else |err| try check(err != error.TableNotFound);
     // A name that is no relation is 42P01, as regclassin reports it.
     if (S.db.execute("SELECT COUNT(*) FROM pg_class WHERE oid::regclass IN ('ac', 'nosuch')", &S.result)) |_| try check(false) else |err| try check(err == error.TableNotFound);
     // Plain OIDs and other catalog columns still read detached.
