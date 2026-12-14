@@ -2595,7 +2595,12 @@ pub fn Eval(comptime config: types.Config) type {
                     return if (n.ty == .numeric or n.ty == .unknown) number else Io.cast(number, .numeric, n.ty, -1, ctx.session);
                 },
                 .column => unreachable,
-                .catalog_tableoid => return if (columnOwner(ctx, n).tuple[n.relation] != null) .{ .integer = n.integer } else .null_value,
+                .catalog_tableoid => {
+                    // A single-table row (columnRef) or a joined tuple.
+                    const owner = columnOwner(ctx, n);
+                    const present = (owner.row != null and n.relation == 0) or owner.tuple[n.relation] != null;
+                    return if (present) .{ .integer = n.integer } else .null_value;
+                },
                 .scalar_subquery, .exists_subquery, .in_subquery => {
                     const hook = ctx.hook orelse return error.UnsupportedStatement;
                     return hook.run(hook.ptr, ctx, id);

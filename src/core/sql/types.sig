@@ -2133,6 +2133,16 @@ pub fn Values(comptime config: Config) type {
             collation: u32 = 0,
             not_null_name: Name = .{},
             domain: u32 = 0,
+            /// Inheritance (definition format 11): the column exists only
+            /// because a parent has it (pg_attribute.attislocal false).
+            /// attinhcount is derived from the current parents.
+            inherited: bool = false,
+            /// The NOT NULL constraint exists only because a parent's is
+            /// inherited (pg_constraint.conislocal false; coninhcount is
+            /// derived from the current parents).
+            not_null_inherited_only: bool = false,
+            /// NOT NULL ... NO INHERIT (pg_constraint.connoinherit).
+            not_null_no_inherit: bool = false,
         };
 
         pub fn cellTag(data_type: DataType) CellTag {

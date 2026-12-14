@@ -296,6 +296,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
 pub const json_table_nesting: usize = 8;
+/// INHERITS parents after the first (storage more_parent_capacity).
+pub const inherit_more: usize = 7;
+/// Table-level NOT NULL elements of one CREATE TABLE.
+pub const not_null_elements: usize = 8;
 
 /// xml_call variants (xml_eval.sig).
 pub const XmlFn = enum(u8) {
@@ -1347,6 +1351,16 @@ pub fn Ast(comptime config: types.Config) type {
             collation: CollateClause = .{},
             /// CONSTRAINT name NOT NULL (ddl-alter): the constraint's name.
             not_null_name: ?Ident = null,
+            /// NOT NULL NO INHERIT.
+            not_null_no_inherit: bool = false,
+        };
+
+        /// A table-level `[CONSTRAINT name] NOT NULL column [NO INHERIT]`
+        /// (CREATE TABLE element or ALTER TABLE ADD).
+        pub const NotNullDef = struct {
+            name: ?Ident = null,
+            column: Ident = .{},
+            no_inherit: bool = false,
         };
 
         /// ALTER SEQUENCE [IF EXISTS] name options (RESTART included).
@@ -1393,6 +1407,11 @@ pub fn Ast(comptime config: types.Config) type {
             /// NOT ENFORCED (PostgreSQL 18): a CHECK or FOREIGN KEY never
             /// checked.
             not_enforced: bool = false,
+            /// CHECK (...) NO INHERIT.
+            no_inherit: bool = false,
+            /// Parser only: a table-level NOT NULL on this column (the
+            /// callers turn it into a NotNullDef).
+            not_null_column: ?Ident = null,
         };
 
         /// LIKE source [INCLUDING | EXCLUDING option ...] inside CREATE TABLE:
@@ -1432,7 +1451,13 @@ pub fn Ast(comptime config: types.Config) type {
             /// relation of the session's pg_temp_N schema.
             temporary: bool = false,
             like: ?Like = null,
+            /// INHERITS (first parent, more_inherits...).
             inherits: ?TableRef = null,
+            more_inherits: [inherit_more]TableRef = undefined,
+            more_inherit_count: u8 = 0,
+            /// Table-level NOT NULL elements.
+            not_nulls: [not_null_elements]NotNullDef = undefined,
+            not_null_count: u8 = 0,
             partition_by: PartitionStrategy = .none,
             partition_key: Ident = .{},
             /// PARTITION OF parent FOR VALUES ...
@@ -1662,6 +1687,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// A derived table expanded from a stored view definition.
             view: bool = false,
             view_table: u16 = none,
+            /// An inheritance or partition family expanded to UNION ALL: the
+            /// derived table's last column is the hidden tableoid.
+            family: bool = false,
             /// The table a row-security expansion reads (privileges lane,
             /// wave 6): the statement's column reads of the item are that
             /// table's, its policy quals' are not checked.
@@ -1916,6 +1944,13 @@ pub fn Ast(comptime config: types.Config) type {
             set_schema: Ident,
             /// ALTER VIEW ... SET / RESET (view options) (B11 wave 6).
             view_options: ViewOptions,
+            /// ALTER TABLE child INHERIT parent / NO INHERIT parent.
+            inherit: TableRef,
+            no_inherit: TableRef,
+            /// ADD [CONSTRAINT n] NOT NULL column [NO INHERIT].
+            add_not_null: NotNullDef,
+            /// ALTER CONSTRAINT name [NO] INHERIT (a NOT NULL constraint).
+            alter_inherit: struct { name: Ident, inherit: bool },
         };
 
         /// SET STORAGE / SET COMPRESSION / SET STATISTICS (ddl-alter).

@@ -253,6 +253,15 @@ pub const enum_column_format_version: u16 = 9;
 /// 16-bit column numbers and counts (see the header): written only for a
 /// definition whose numbers do not fit a byte.
 pub const wide_format_version: u16 = 10;
+/// Table inheritance (regress lane): version 10 (wide numbers) plus, after
+/// the version-8 column entries, the INHERITS parents after the first
+/// (count u8 + OIDs u32), one byte per column (1: inherited only, not
+/// local; 2: its NOT NULL constraint inherited only; 4: its NOT NULL
+/// constraint NO INHERIT) and one byte per written constraint (1: NO INHERIT, 2:
+/// inherited only). Written only when a definition has any of them (or
+/// no columns at all, which only this format allows): older definitions
+/// stay byte-identical.
+pub const inheritance_format_version: u16 = 11;
 const enum_array_type: u32 = 0xffff_fffc;
 /// Range types lane: a user range or multirange value type (or an array of
 /// one) in a column definition or a multirange value is this base plus its
@@ -841,6 +850,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// that does not fit a byte (key and INCLUDE columns are below the
         /// column count; a referenced column belongs to another table).
         fn wideDefinition(table: *const S.Table) bool {
+            // Format 11 (inheritance) builds on format 10.
+            if (inheritanceDefinition(table)) return true;
             if (table.column_count > 0xff or table.constraint_count > 0xff or table.index_count > 0xff or table.depend_count > 0xff) return true;
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind == .foreign) for (constraint.refColumns()) |column| if (column > 0xff) return true;
@@ -853,6 +864,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// selects those written (encodeCreateKeeping).
         fn encodeDefinitionWith(writer: *Writer, table: *const S.Table, force_wide: bool, filter: anytype) Error!void {
             const filtered = @TypeOf(filter) != void;
+            const v11 = inheritanceDefinition(table);
             const wide = force_wide or wideDefinition(table);
             var v9 = wide;
             for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type) or userRangeColumn(column.data_type);
@@ -867,7 +879,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const v3 = v4 or S.extended(table);
             const extended = v3 or table.namespace != public_namespace or table.constraint_count != 0;
             try writer.name(table.name.slice());
-            try writer.int(u16, if (wide) wide_format_version else if (v9) enum_column_format_version else if (v8) column_extension_format_version else if (v7) not_valid_format_version else if (v6) default_identity_format_version else if (v5) primary_index_identity_format_version else if (v4) constraint_identity_format_version else if (v3) extensions_format_version else if (extended) definition_format_version else expr_format_version);
+            try writer.int(u16, if (v11) inheritance_format_version else if (wide) wide_format_version else if (v9) enum_column_format_version else if (v8) column_extension_format_version else if (v7) not_valid_format_version else if (v6) default_identity_format_version else if (v5) primary_index_identity_format_version else if (v4) constraint_identity_format_version else if (v3) extensions_format_version else if (extended) definition_format_version else expr_format_version);
             try writer.number(wide, table.column_count);
             for (table.columns[0..table.column_count]) |*column| {
                 try writer.name(column.name.slice());
@@ -962,6 +974,32 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (column.not_null_name.len != 0) try writer.name(column.not_null_name.slice());
                 if (column.domain != 0) try writer.int(u32, column.domain);
             };
+            if (v11) {
+                try writer.int(u8, table.more_parent_count);
+                for (table.more_parents[0..table.more_parent_count]) |oid| try writer.int(u32, oid);
+                for (0..@as(usize, table.more_parent_count) + 1) |position| try writer.int(u8, table.parent_seqnos[position]);
+                for (table.columns[0..table.column_count]) |*column| try writer.int(u8, columnInheritanceFlags(column));
+                for (table.constraints[0..table.constraint_count]) |*constraint| {
+                    if (filtered and !filter.keep(constraint)) continue;
+                    try writer.int(u8, @as(u8, @intFromBool(constraint.no_inherit)) | (@as(u8, @intFromBool(constraint.inherited)) << 1));
+                }
+            }
+        }
+
+        /// A column's format-11 byte: 1 inherited only (attislocal false),
+        /// 2 NOT NULL constraint inherited only (conislocal false), 4 NOT
+        /// NULL constraint NO INHERIT.
+        fn columnInheritanceFlags(column: *const V.Column) u8 {
+            return @as(u8, @intFromBool(column.inherited)) | (@as(u8, @intFromBool(column.not_null_inherited_only)) << 1) | (@as(u8, @intFromBool(column.not_null_no_inherit)) << 2);
+        }
+
+        /// Whether a definition needs format 11 (inheritance metadata).
+        fn inheritanceDefinition(table: *const S.Table) bool {
+            if (table.column_count == 0 or table.more_parent_count != 0) return true;
+            for (table.parent_seqnos) |seqno| if (seqno != 0) return true;
+            for (table.columns[0..table.column_count]) |*column| if (columnInheritanceFlags(column) != 0) return true;
+            for (table.constraints[0..table.constraint_count]) |*constraint| if (constraint.no_inherit or constraint.inherited) return true;
+            return false;
         }
 
         /// An enum or enum-array column (definition format 9).
@@ -2624,10 +2662,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
             out.name.len = table_name.len;
             @memcpy(out.name.bytes[0..table_name.len], table_name);
             const version = try reader.int(u16);
-            if (version < expr_format_version or version > wide_format_version) return error.UnsupportedLogVersion;
+            if (version < expr_format_version or version > inheritance_format_version) return error.UnsupportedLogVersion;
             out.wide = version >= wide_format_version;
             out.count = try reader.number(out.wide);
-            if (out.count == 0) return error.InvalidChangeRecord;
+            // A table without columns: format 11 only.
+            if (out.count == 0 and version < inheritance_format_version) return error.InvalidChangeRecord;
             if (out.count > config.columns) return error.ChangeRecordConflict;
             var has_primary = false;
             for (0..out.count) |index| {
@@ -2730,6 +2769,29 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     }
                 }
                 if (!any and version == column_extension_format_version) return error.InvalidChangeRecord;
+            }
+            if (version >= inheritance_format_version) {
+                const count = try reader.int(u8);
+                if (count > S.more_parent_capacity or (count != 0 and out.extras.parent == 0)) return error.InvalidChangeRecord;
+                out.extras.more_parent_count = count;
+                for (out.extras.more_parents[0..count]) |*oid| {
+                    oid.* = try reader.int(u32);
+                    if (oid.* == 0) return error.InvalidChangeRecord;
+                }
+                for (out.extras.parent_seqnos[0 .. @as(usize, count) + 1]) |*seqno| seqno.* = try reader.int(u8);
+                for (out.columns[0..out.count]) |*column| {
+                    const flag = try reader.int(u8);
+                    if (flag > 7 or (flag & 6 != 0 and !column.not_null) or flag & 6 == 6) return error.InvalidChangeRecord;
+                    column.inherited = flag & 1 != 0;
+                    column.not_null_inherited_only = flag & 2 != 0;
+                    column.not_null_no_inherit = flag & 4 != 0;
+                }
+                for (out.constraints[0..out.constraint_count]) |*constraint| {
+                    const flags = try reader.int(u8);
+                    if (flags > 3) return error.InvalidChangeRecord;
+                    constraint.no_inherit = flags & 1 != 0;
+                    constraint.inherited = flags & 2 != 0;
+                }
             }
         }
 
@@ -3601,6 +3663,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 for (constraint.refColumns()) |column| if (column >= scratch.tables[referenced].column_count) return error.ChangeRecordConflict;
             }
             if (definition.extras.parent != 0 and definition.extras.parent != definition.oid) _ = try findVTable(scratch, definition.extras.parent);
+            for (definition.extras.more_parents[0..definition.extras.more_parent_count]) |parent| {
+                if (parent != definition.oid) _ = try findVTable(scratch, parent);
+            }
         }
 
         fn noteIndexes(vt: *VTable, definition: *const Definition, next_oid: *u32) void {
