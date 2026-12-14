@@ -837,6 +837,8 @@ pub const IntervalStyle = enum(u8) { postgres, postgres_verbose, sql_standard, i
 
 /// interval_out under `style` (EncodeInterval).
 pub fn formatIntervalStyle(value: Interval, style: IntervalStyle, buffer: []u8) []const u8 {
+    // EncodeSpecialInterval comes before every style.
+    if (!finiteInterval(value)) return formatInterval(value, buffer);
     return switch (style) {
         .postgres => formatInterval(value, buffer),
         .postgres_verbose => formatIntervalVerbose(value, buffer),
@@ -1061,6 +1063,12 @@ pub fn parseInterval(input: []const u8) Error!Interval {
 /// interval_in(text, typmod): the typmod's range decides a bare number's
 /// unit, then AdjustIntervalForTypmod applies.
 pub fn parseIntervalTyped(input: []const u8, typmod: i32) Error!Interval {
+    return parseIntervalStyled(input, typmod, .postgres);
+}
+
+/// interval_in(text, typmod) under the session's IntervalStyle (only
+/// sql_standard reads differently: its leading-sign rule).
+pub fn parseIntervalStyled(input: []const u8, typmod: i32, style: IntervalStyle) Error!Interval {
     // DecodeInterval's special words (a typmod does not apply to them).
     var start: usize = 0;
     var end = input.len;
@@ -1069,7 +1077,7 @@ pub fn parseIntervalTyped(input: []const u8, typmod: i32) Error!Interval {
     const word = input[start..end];
     if (types.keyword(word, "infinity") or types.keyword(word, "+infinity")) return interval_no_end;
     if (types.keyword(word, "-infinity")) return interval_no_begin;
-    const value = try interval_text.parse(input, typmod);
+    const value = try interval_text.parseStyled(input, typmod, style == .sql_standard);
     return .{ .months = value.months, .days = value.days, .us = value.us };
 }
 

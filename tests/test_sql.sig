@@ -804,6 +804,32 @@ fn dateStyles() !void {
     try check(D.timeIn("allballs", true, &mdy).ok.us == 0);
     try check(D.timeIn("040506.789-08", true, &mdy).ok.us == ((4 * 60 + 5) * 60 + 6) * 1000000 + 789000);
     try check(D.timeIn("25:00:00", true, &mdy).failed == .field);
+    // A zone name is tried as the input spelled it, then lower-cased
+    // (a resolver without a case-insensitive index).
+    const exact = struct {
+        fn lookup(context: ?*anyopaque, name: []const u8, out: *T.Zone) sql.Error!void {
+            if (!std.mem.eql(u8, name, "America/New_York")) return error.InvalidParameterValue;
+            out.* = @as(*const T.Zone, @ptrCast(@alignCast(context.?))).*;
+        }
+    };
+    const named_ctx: D.Context = .{ .zone = &utc, .resolver = .{ .context = @ptrCast(@constCast(&eastern)), .lookup = &exact.lookup } };
+    try check(D.timestampIn("2000-07-01 00:00 America/New_York", true, &named_ctx).ok == at(2000, 7, 1, 4, 0, 0));
+    try check(D.timestampIn("2000-07-01 00:00 america/new_york", true, &named_ctx).failed == .zone);
+    var rejected: [64]u8 = undefined;
+    try same(D.rejectedZone("2000-07-01 00:00 America/Nowhere", &named_ctx, &rejected), "america/nowhere");
+    // IntervalStyle: sql_standard's leading sign covers every field
+    // unless another field is signed; infinity in every style.
+    const sql_std = try T.parseIntervalStyled("-1 day 23 hours 45 min 12.34 sec", -1, .sql_standard);
+    try check(sql_std.months == 0 and sql_std.days == -1 and sql_std.us == -((23 * 60 + 45) * 60 * 1000000 + 12340000));
+    try same(T.formatIntervalStyle(sql_std, .sql_standard, &buffer), "-1 23:45:12.34");
+    const mixed = try T.parseIntervalStyled("-1 year 2 months 1 day 23 hours 45 min +12.34 sec", -1, .sql_standard);
+    try same(T.formatIntervalStyle(mixed, .sql_standard, &buffer), "-0-10 +1 +23:45:12.34");
+    const pg_style = try T.parseIntervalStyled("-1 day 23 hours", -1, .postgres);
+    try check(pg_style.days == -1 and pg_style.us == 23 * 3600 * 1000000);
+    try same(T.formatIntervalStyle(try T.parseIntervalStyled("-23 hours 45 min 12.34 sec", -1, .sql_standard), .sql_standard, &buffer), "-23:45:12.34");
+    try same(T.formatIntervalStyle(T.interval_no_end, .postgres_verbose, &buffer), "infinity");
+    try same(T.formatIntervalStyle(T.interval_no_begin, .sql_standard, &buffer), "-infinity");
+    try same(T.formatIntervalStyle(T.interval_no_end, .iso_8601, &buffer), "infinity");
 }
 
 pub fn main(init: std.process.Init) !void {

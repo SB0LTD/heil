@@ -281,9 +281,18 @@ pub const Fields = struct {
     lens: [max_fields]u8 = undefined,
     types: [max_fields]FieldType = undefined,
     count: usize = 0,
+    /// The parsed input and where each field starts in it.
+    text: []const u8 = &.{},
+    sources: [max_fields]u32 = undefined,
 
     fn field(self: *Fields, index: usize) []u8 {
         return self.buffer[self.starts[index]..][0..self.lens[index]];
+    }
+
+    /// A date or string field as the input spelled it (not lower-cased):
+    /// those fields copy their input bytes one for one.
+    fn spelled(self: *const Fields, index: usize) []const u8 {
+        return self.text[self.sources[index]..][0..self.lens[index]];
     }
 
     fn append(self: *Fields, byte: u8) bool {
@@ -296,7 +305,7 @@ pub const Fields = struct {
 
 /// ParseDateTime: splits `text` into fields (letters lower-cased).
 pub fn parseFields(text: []const u8, capacity: usize, out: *Fields) bool {
-    out.* = .{ .capacity = capacity };
+    out.* = .{ .capacity = capacity, .text = text };
     var at: usize = 0;
     const peek = struct {
         fn f(t: []const u8, i: usize) u8 {
@@ -311,6 +320,7 @@ pub fn parseFields(text: []const u8, capacity: usize, out: *Fields) bool {
         }
         if (out.count >= max_fields) return false;
         const start = out.used;
+        out.sources[out.count] = @intCast(at);
         var kind: FieldType = undefined;
         const first = text[at];
         if (isDigit(first)) {
@@ -855,6 +865,19 @@ fn lookupZone(ctx: *const Context, name: []const u8, out: *Zone) bool {
     return true;
 }
 
+/// A zone name field: pg_tzset matches names case-insensitively, so the
+/// input's own spelling is tried before the lower-cased field (a resolver
+/// without a case-insensitive index, such as a bare zoneinfo directory,
+/// then still finds 'America/New_York').
+fn lookupZoneField(ctx: *const Context, fields: *const Fields, index: usize, out: *Zone) bool {
+    const kind = fields.types[index];
+    if (kind == .date or kind == .string) {
+        const spelled = fields.spelled(index);
+        if (!types.same(spelled, fields.buffer[fields.starts[index]..][0..fields.lens[index]]) and lookupZone(ctx, spelled, out)) return true;
+    }
+    return lookupZone(ctx, fields.buffer[fields.starts[index]..][0..fields.lens[index]], out);
+}
+
 // ---- ValidateDate ---------------------------------------------------------
 
 fn validateDate(fmask: u32, isjulian: bool, is2digits: bool, bc: bool, tm: *Tm) ?Failure {
@@ -947,7 +970,7 @@ pub fn decodeDateTime(fields: *Fields, ctx: *const Context) Outcome {
                         if (decodeNumberField(field[0..dash], fmask, &tmask, &tm, &is2digits) == null) return .{ .failed = .bad_format };
                         tmask |= m(TZ);
                     } else {
-                        if (!lookupZone(ctx, field, &named_zone)) return .{ .failed = .bad_timezone };
+                        if (!lookupZoneField(ctx, fields, i, &named_zone)) return .{ .failed = .bad_timezone };
                         have_named = true;
                         tmask = m(TZ);
                     }
@@ -1107,7 +1130,7 @@ pub fn decodeDateTime(fields: *Fields, ctx: *const Context) Outcome {
                         ptype = val;
                     },
                     UNKNOWN_FIELD => {
-                        if (!lookupZone(ctx, field, &named_zone)) return .{ .failed = .bad_format };
+                        if (!lookupZoneField(ctx, fields, i, &named_zone)) return .{ .failed = .bad_format };
                         have_named = true;
                         tmask = m(TZ);
                     },
@@ -1181,7 +1204,7 @@ pub fn decodeTimeOnly(fields: *Fields, ctx: *const Context, want_tz: bool) Outco
                         fields.types[i] = kind;
                         tmask |= m(TZ);
                     } else {
-                        if (!lookupZone(ctx, field, &named_zone)) return .{ .failed = .bad_timezone };
+                        if (!lookupZoneField(ctx, fields, i, &named_zone)) return .{ .failed = .bad_timezone };
                         have_named = true;
                         fields.types[i] = .tz;
                         tmask = m(TZ);
@@ -1305,7 +1328,7 @@ pub fn decodeTimeOnly(fields: *Fields, ctx: *const Context, want_tz: bool) Outco
                         ptype = val;
                     },
                     UNKNOWN_FIELD => {
-                        if (!lookupZone(ctx, field, &named_zone)) return .{ .failed = .bad_format };
+                        if (!lookupZoneField(ctx, fields, i, &named_zone)) return .{ .failed = .bad_format };
                         have_named = true;
                         tmask = m(TZ);
                     },
@@ -1486,7 +1509,8 @@ pub fn rejectedZone(text: []const u8, ctx: *const Context, out: []u8) []const u8
         if (searchTokens(field) != null) continue;
         const abbrev = searchAbbrevs(field);
         const name = if (abbrev) |entry| (if (entry.zone.len != 0) entry.zone else continue) else field;
-        if (!lookupZone(ctx, name, &zone)) {
+        const found = if (abbrev != null) lookupZone(ctx, name, &zone) else lookupZoneField(ctx, &fields, index, &zone);
+        if (!found) {
             const length = @min(name.len, out.len);
             @memcpy(out[0..length], name[0..length]);
             return out[0..length];

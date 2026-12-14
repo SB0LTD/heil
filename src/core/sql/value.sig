@@ -1537,7 +1537,7 @@ pub fn Io(comptime config: types.Config) type {
                 .date => .{ .date = try dateIn(input, session) },
                 .timestamp => .{ .timestamp = try timestampIn(input, false, session) },
                 .timestamptz => .{ .timestamptz = try timestampIn(input, true, session) },
-                .interval => .{ .interval = try temporal.parseIntervalTyped(input, typmod) },
+                .interval => .{ .interval = try temporal.parseIntervalStyled(input, typmod, session.interval_style) },
                 .jsonb => try jsonbCellIn(input, session),
                 .varchar, .bpchar => {
                     try character.validateText(input);
@@ -1704,7 +1704,13 @@ pub fn Io(comptime config: types.Config) type {
             };
             const report = session.report orelse return err;
             switch (failure) {
-                .syntax => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ types.sqlTypeName(types.dataTypeOf(ty)), input }),
+                // The input functions name their type as time_in and
+                // timestamp_in do ("time", "timestamp"), not format_type's.
+                .syntax => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ switch (ty) {
+                    .time => "time",
+                    .timestamp => "timestamp",
+                    else => types.sqlTypeName(types.dataTypeOf(ty)),
+                }, input }),
                 .field => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input}),
                 .field_hint => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input})
                     .hint("Perhaps you need a different \"DateStyle\" setting.", .{}),
