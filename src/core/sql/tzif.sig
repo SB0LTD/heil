@@ -120,12 +120,11 @@ pub fn validate(bytes: []const u8) Error!void {
     if (v.footer.len != 0) _ = try parsePosix(v.footer);
 }
 
-/// Whether every local time type has one UTC offset (pg_get_timezone_offset:
-/// the zone's offset needs no date).
-pub fn singleOffset(bytes: []const u8) bool {
+/// Whether every local time type has one UTC offset (the zone's offset
+/// needs no date).
+pub fn hasSingleOffset(bytes: []const u8) bool {
     const zone = view(bytes) catch return false;
-    for (1..zone.typecnt) |index| if (zone.offsetOf(index) != zone.offsetOf(0)) return false;
-    return true;
+    return singleOffset(&zone) != null;
 }
 
 /// Match the system TZif representation of the built-in UTC zone.
@@ -150,13 +149,33 @@ pub const RuleDate = struct {
     time: i32 = 7200,
 };
 
+/// A zone abbreviation held inline (TZ string names, at most 15 bytes).
+pub const Name = struct {
+    bytes: [15]u8 = @splat(0),
+    len: u8 = 0,
+
+    pub fn slice(self: *const Name) []const u8 {
+        return self.bytes[0..self.len];
+    }
+
+    fn set(self: *Name, text: []const u8) void {
+        const length = @min(text.len, self.bytes.len);
+        @memcpy(self.bytes[0..length], text[0..length]);
+        self.len = @intCast(length);
+    }
+};
+
 /// std_offset/dst_offset are seconds EAST of UTC (TZ strings are west).
+/// std_name/dst_name are the abbreviations the string spells (without
+/// the angle brackets of a quoted name).
 pub const Posix = struct {
     std_offset: i32 = 0,
     has_dst: bool = false,
     dst_offset: i32 = 0,
     start: RuleDate = .{},
     end: RuleDate = .{},
+    std_name: Name = .{},
+    dst_name: Name = .{},
 };
 
 const Cursor = struct {
@@ -242,11 +261,13 @@ pub fn parsePosix(text: []const u8) Error!Posix {
     var cursor: Cursor = .{ .text = text };
     try cursor.name();
     var out: Posix = .{};
+    out.std_name.set(unquoted(text[0..cursor.at]));
     out.std_offset = -(try cursor.time(24));
     if (cursor.at == text.len) return out;
     const dst_start = cursor.at;
     try cursor.name();
     if (cursor.at == dst_start) return error.InvalidSettingValue;
+    out.dst_name.set(unquoted(text[dst_start..cursor.at]));
     out.has_dst = true;
     out.dst_offset = out.std_offset + 3600;
     if (cursor.peek() != ',' and cursor.at < text.len) out.dst_offset = -(try cursor.time(24));
@@ -264,6 +285,123 @@ pub fn parsePosix(text: []const u8) Error!Posix {
     out.end = try cursor.rule();
     if (cursor.at != text.len) return error.InvalidSettingValue;
     return out;
+}
+
+fn unquoted(name: []const u8) []const u8 {
+    if (name.len >= 2 and name[0] == '<' and name[name.len - 1] == '>') return name[1 .. name.len - 1];
+    return name;
+}
+
+// ---- abbreviations (pg_localtime tm_zone, pg_timezone_abbrev_is_known,
+// pg_interpret_timezone_abbrev) ---------------------------------------------
+
+fn charsStart(v: *const View) usize {
+    return v.infos + v.typecnt * 6;
+}
+
+/// The abbreviation of ttinfo `type_index` (NUL-terminated in the chars).
+pub fn typeAbbrev(v: *const View, type_index: usize) []const u8 {
+    const start = charsStart(v) + v.bytes[v.infos + type_index * 6 + 5];
+    var end = start;
+    while (end < v.bytes.len and v.bytes[end] != 0) end += 1;
+    return v.bytes[start..end];
+}
+
+fn sameUpper(a: []const u8, upper: []const u8) bool {
+    if (a.len != upper.len) return false;
+    for (a, upper) |x, y| {
+        const ux = if (x >= 'a' and x <= 'z') x - 32 else x;
+        if (ux != y) return false;
+    }
+    return true;
+}
+
+/// Abbreviation in effect at Unix seconds `utc` (copied into `out`).
+pub fn abbrevAt(v: *const View, utc: i64, out: *Name) void {
+    const index = lastAtOrBefore(v, utc) orelse {
+        out.set(typeAbbrev(v, firstStandard(v)));
+        return;
+    };
+    if (index + 1 == v.timecnt and v.footer.len != 0) {
+        if (parsePosix(v.footer)) |rule| {
+            const info = posixAt(&rule, utc);
+            out.* = if (info.dst) rule.dst_name else rule.std_name;
+            return;
+        } else |_| {}
+    }
+    out.set(typeAbbrev(v, v.typeAt(index)));
+}
+
+/// Abbreviation of a POSIX rule at Unix seconds `utc`.
+pub fn posixAbbrevAt(rule: *const Posix, utc: i64) *const Name {
+    return if (posixAt(rule, utc).dst) &rule.dst_name else &rule.std_name;
+}
+
+pub const Known = struct { fixed: bool, offset: i32, dst: bool };
+
+/// pg_timezone_abbrev_is_known: whether `upper` (an upper-case
+/// abbreviation) is used by the zone, and whether always with one meaning.
+pub fn abbrevKnown(v: *const View, upper: []const u8) ?Known {
+    var result: ?Known = null;
+    for (0..v.typecnt) |index| {
+        if (!sameUpper(typeAbbrev(v, index), upper)) continue;
+        const offset = v.offsetOf(index);
+        const dst = v.dstOf(index);
+        if (result) |*known| {
+            if (known.offset != offset or known.dst != dst) {
+                known.fixed = false;
+                break;
+            }
+        } else result = .{ .fixed = true, .offset = offset, .dst = dst };
+    }
+    if (result == null and v.footer.len != 0) {
+        const rule = parsePosix(v.footer) catch return null;
+        return posixAbbrevKnown(&rule, upper);
+    }
+    return result;
+}
+
+pub fn posixAbbrevKnown(rule: *const Posix, upper: []const u8) ?Known {
+    if (sameUpper(rule.std_name.slice(), upper)) return .{ .fixed = true, .offset = rule.std_offset, .dst = false };
+    if (rule.has_dst and sameUpper(rule.dst_name.slice(), upper)) return .{ .fixed = true, .offset = rule.dst_offset, .dst = true };
+    return null;
+}
+
+/// pg_interpret_timezone_abbrev: the meaning of `upper` latest before Unix
+/// seconds `utc` (else the default type, else the earliest after it).
+pub fn interpretAbbrev(v: *const View, upper: []const u8, utc: i64) ?Info {
+    var low: usize = 0;
+    var high: usize = v.timecnt;
+    while (low < high) {
+        const middle = (low + high) / 2;
+        if (utc < v.transition(middle)) high = middle else low = middle + 1;
+    }
+    var index = low;
+    while (index > 0) {
+        index -= 1;
+        const t = v.typeAt(index);
+        if (sameUpper(typeAbbrev(v, t), upper)) return .{ .offset = v.offsetOf(t), .dst = v.dstOf(t) };
+    }
+    const default_type = firstStandard(v);
+    if (sameUpper(typeAbbrev(v, default_type), upper)) return .{ .offset = v.offsetOf(default_type), .dst = v.dstOf(default_type) };
+    index = low;
+    while (index < v.timecnt) : (index += 1) {
+        const t = v.typeAt(index);
+        if (sameUpper(typeAbbrev(v, t), upper)) return .{ .offset = v.offsetOf(t), .dst = v.dstOf(t) };
+    }
+    if (v.footer.len != 0) {
+        const rule = parsePosix(v.footer) catch return null;
+        const known = posixAbbrevKnown(&rule, upper) orelse return null;
+        return .{ .offset = known.offset, .dst = known.dst };
+    }
+    return null;
+}
+
+/// pg_get_timezone_offset: the zone's one offset when every type shares it.
+pub fn singleOffset(v: *const View) ?i32 {
+    const first = v.offsetOf(0);
+    for (1..v.typecnt) |index| if (v.offsetOf(index) != first) return null;
+    return first;
 }
 
 // ---- calendar helpers (proleptic Gregorian, days since 1970-01-01) -------

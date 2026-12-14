@@ -450,3 +450,13 @@ SELECT * FROM pg_input_error_info('0', 'weirdfloat');
 SELECT pg_input_is_valid('1', 'no_such_type');
 -- skip
 SELECT pg_input_is_valid('1', 'int4 int4');
+-- program datetime_input
+-- # time_in / timestamp_in name their type "time" / "timestamp".
+SELECT 'garbage'::timestamp;
+SELECT 'T04'::time;
+SELECT 'garbage'::timetz;
+SELECT '2001-01-01 00:00 Nehwon/Lankhmar'::timestamptz;
+SELECT timestamp '2001-01-01 00:00' AT TIME ZONE 'Nehwon/Lankhmar';
+SELECT '1 day 1 day'::interval;
+SELECT '2147483648 days'::interval;
+SELECT '2147483647 years 12 months'::interval;

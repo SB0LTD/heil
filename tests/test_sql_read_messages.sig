@@ -465,12 +465,13 @@ fn storeStarts() !void {
     try check(view.version != null and connection.errorReport(stale) == null);
 
     // The key lookup inside a frame (Execute of a portal whose plan the
-    // caller installed): the frame's start cleared the database's report.
+    // caller installed): the frame's start leaves the database's report
+    // (it is the writer section's), and the read does not borrow it.
     try leaveDescribed();
     endRequest();
     try check(try context.preparePrimaryKey(db, key_lookup, snapshot.now(), .smallint));
     connection.clearMessages();
-    try check(!connection.fused_read and db.errorReport(stale) == null);
+    try check(db.errorReport(stale) != null and connection.errorReport(stale) == null);
     if (connection.executeDetachedPrimaryKey(key_lookup, 21, 40000, "SELECT v FROM k WHERE id = 40000", &read)) |_| return error.ReadMessagesContractFailed else |err| {
         try check(err == stale and connection.errorReport(err) == null);
     }
@@ -604,6 +605,55 @@ fn detachedEndings() !void {
     try check(read.row(0)[0].integer == 64 and nothingOfBefore());
 }
 
+/// A statement writer runs beside detached readers (RamSQL phase 1): a
+/// connection answering on its read context, under the shared gate, must
+/// leave the database's report alone. Here a writer's statement fails
+/// with a described input error; before its connection words the
+/// ErrorResponse, another connection starts frames and fails reads of the
+/// same kind on its context. The writer still gets its own description
+/// (message with the value, position), and the reader only its own.
+fn writerBesideReader() !void {
+    const bad_insert = "INSERT INTO k VALUES (3, '34.5')";
+    const bad_read = "SELECT 'zz'::int2";
+    var writer: Store.Connection = .{ .store = &store, .id = 8 };
+    var reader: Store.Connection = .{ .store = &store, .id = 9, .read_context = &context };
+    defer reader.read_context = null;
+    writer.clearMessages();
+    const written = if (db.execute(bad_insert, &r)) |_| return error.ReadMessagesContractFailed else |err| err;
+    try check(written == error.InvalidTextRepresentation);
+    const before = writer.errorReport(written) orelse return error.ReadMessagesContractFailed;
+    const position = before.position;
+    try check(position != 0 and std.mem.indexOf(u8, before.text(.message), "\"34.5\"") != null);
+    for (0..3) |_| {
+        // Frame starts (Parse, Bind, Execute) and the failing read.
+        endRequest();
+        reader.clearMessages();
+        context.prepare(db, bad_read, snapshot.now()) catch {};
+        reader.clearMessages();
+        if (reader.execute(bad_read, &read)) |_| return error.ReadMessagesContractFailed else |err| {
+            const own = reader.errorReport(err) orelse return error.ReadMessagesContractFailed;
+            try check(err == written and std.mem.indexOf(u8, own.text(.message), "\"zz\"") != null);
+        }
+        // A frame of the reader that runs nothing on its context.
+        endRequest();
+        reader.clearMessages();
+        try check(reader.errorReport(written) == null);
+    }
+    const after = writer.errorReport(written) orelse return error.ReadMessagesContractFailed;
+    try check(after.position == position and std.mem.indexOf(u8, after.text(.message), "\"34.5\"") != null);
+    // A session error raised while answering on the read context (a
+    // statement over the size limit) is described there, not in the
+    // writer's report.
+    const long: [stores.max_statement_bytes + 1]u8 = @splat(' ');
+    endRequest();
+    reader.clearMessages();
+    if (reader.execute(&long, &read)) |_| return error.ReadMessagesContractFailed else |err| {
+        try check(err == error.ProgramLimitExceeded and reader.errorReport(err) != null and db.errorReport(err) == null);
+    }
+    try check(writer.errorReport(written) != null);
+    endRequest();
+}
+
 pub fn main(init: std.process.Init) !void {
     verbose = @import("builtin").os.tag != .windows and init.minimal.args.vector.len > 1;
     try setup();
@@ -615,5 +665,6 @@ pub fn main(init: std.process.Init) !void {
     try storeStarts();
     try canceledAtPrepare();
     try detachedEndings();
+    try writerBesideReader();
     std.debug.print("{{\"suite\":\"sql-read-messages\",\"pass\":true,\"assertions\":{d}}}\n", .{checks});
 }

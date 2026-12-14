@@ -1059,6 +1059,32 @@ fn privileges() !void {
     try run("GRANT SELECT ON tdd_a TO reader GRANTED BY ramsql");
     try expect(grants, "ramsql|reader|tdd_a|SELECT|NO;ramsql|writer|tdd_a|INSERT|NO;ramsql|writer|tdd_a|UPDATE|YES");
     try expect("SELECT relacl::text FROM pg_class WHERE relname = 'tdd_a'", "{ramsql=arwdDxtm/ramsql,writer=aw*/ramsql,reader=r/ramsql}");
+    // An ACL longer than an inline cell (text_bytes) is written to the
+    // statement's value region: pg_class scans that build it (a derived
+    // table, an aggregate over relacl, psql's \d footers) answer instead of
+    // failing with TextCapacity for every relation once one has many grants.
+    try run("CREATE ROLE long_acl_grantee_one");
+    try run("CREATE ROLE long_acl_grantee_two");
+    try run("CREATE ROLE long_acl_grantee_three");
+    try run("GRANT SELECT ON tdd_a TO long_acl_grantee_one, long_acl_grantee_two, long_acl_grantee_three");
+    const long_acl = "{ramsql=arwdDxtm/ramsql,writer=aw*/ramsql,reader=r/ramsql,long_acl_grantee_one=r/ramsql,long_acl_grantee_two=r/ramsql,long_acl_grantee_three=r/ramsql}";
+    try check(long_acl.len > 128);
+    {
+        var wide: DB.Result = .{};
+        var wide_bytes: [DB.Result.value_bytes]u8 = undefined;
+        wide.bindValueMemory(&wide_bytes);
+        try db.execute("SELECT relacl::text FROM pg_class WHERE relname = 'tdd_a'", &wide);
+        try check(wide.row_count == 1 and wide.column_count == 1);
+        try same(wide.row(0)[0].text.slice(), long_acl);
+    }
+    try expect("SELECT count(*) > 0 FROM (SELECT oid, relname, relacl FROM pg_class) c", "t");
+    try expect("SELECT max(length(relacl::text)) FROM pg_class", "150");
+    try expect("SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relname = 'tdd_a'", "tdd_a");
+    try run("REVOKE SELECT ON tdd_a FROM long_acl_grantee_one, long_acl_grantee_two, long_acl_grantee_three");
+    try run("DROP ROLE long_acl_grantee_one");
+    try run("DROP ROLE long_acl_grantee_two");
+    try run("DROP ROLE long_acl_grantee_three");
+    try expect("SELECT relacl::text FROM pg_class WHERE relname = 'tdd_a'", "{ramsql=arwdDxtm/ramsql,writer=aw*/ramsql,reader=r/ramsql}");
     // OWNER TO: the new owner holds every privilege and may grant.
     try run("ALTER TABLE tdd_b OWNER TO reader");
     try expect("SELECT tablename, tableowner FROM pg_tables ORDER BY tablename", "tdd_a|ramsql;tdd_b|reader");

@@ -430,4 +430,14 @@ pub const programs = [_]Program{
         .{ .source = "SELECT pg_input_is_valid('1', 'no_such_type');", .skip = true, .head = "T;E:SERROR,VERROR,C42704,Mtype \"no_such_type\" does not exist;Z:I", .rows = &.{} },
         .{ .source = "SELECT pg_input_is_valid('1', 'int4 int4');", .skip = true, .head = "T;E:SERROR,VERROR,C42601,Msyntax error at or near \"int4\",Winvalid type name \"int4 int4\",P6;Z:I", .rows = &.{} },
     } },
+    .{ .name = "datetime_input", .statements = &.{
+        .{ .source = "SELECT 'garbage'::timestamp;", .head = "E:SERROR,VERROR,C22007,Minvalid input syntax for type timestamp: \"garbage\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT 'T04'::time;", .head = "E:SERROR,VERROR,C22007,Minvalid input syntax for type time: \"T04\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT 'garbage'::timetz;", .head = "E:SERROR,VERROR,C22007,Minvalid input syntax for type time with time zone: \"garbage\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT '2001-01-01 00:00 Nehwon/Lankhmar'::timestamptz;", .head = "E:SERROR,VERROR,C22023,Mtime zone \"nehwon\\/lankhmar\" not recognized,P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT timestamp '2001-01-01 00:00' AT TIME ZONE 'Nehwon/Lankhmar';", .head = "E:SERROR,VERROR,C22023,Mtime zone \"Nehwon\\/Lankhmar\" not recognized;Z:I", .rows = &.{} },
+        .{ .source = "SELECT '1 day 1 day'::interval;", .head = "E:SERROR,VERROR,C22007,Minvalid input syntax for type interval: \"1 day 1 day\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT '2147483648 days'::interval;", .head = "E:SERROR,VERROR,C22015,Minterval field value out of range: \"2147483648 days\",P8;Z:I", .rows = &.{} },
+        .{ .source = "SELECT '2147483647 years 12 months'::interval;", .head = "E:SERROR,VERROR,C22008,Minterval out of range,P8;Z:I", .rows = &.{} },
+    } },
 };

@@ -166,8 +166,9 @@ pub fn Mvcc(comptime config: types.Config) type {
             mysql_explicit_insert_id: u64 = 0,
             /// The open COPY FROM statement (its statement subtransaction
             /// stays on the stack between data messages): target table,
-            /// statement snapshot and rows inserted so far.
-            copy_table: ?u8 = null,
+            /// statement snapshot and rows inserted so far. Any table slot
+            /// (a u8 cut slots past 255 and every row then missed it).
+            copy_table: ?u32 = null,
             copy_snap: storage.Snapshot = .{ .csn = 0 },
             copy_rows: usize = 0,
             /// A deferred constraint skipped a check: COMMIT (or SET

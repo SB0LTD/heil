@@ -2327,6 +2327,32 @@ pub fn Binder(comptime config: types.Config) type {
             b.* = try convert(context, b.*, target, -1, .implicit);
         }
 
+        /// `x::regclass IN ('a', 'b')`: the list's common type is the reg
+        /// type, so each untyped string literal is read by its input
+        /// function (regclassin: the relation on the search path, 42P01
+        /// when missing). A plain `x::regclass = 'a'` is not: PostgreSQL
+        /// resolves `=` to oideq and reads the literal as oid text (22P02).
+        /// The literal's node becomes the call, so list links and error
+        /// positions stay.
+        fn regLiteral(context: *const Context, id: u16, reg: ast.Reg) Error!void {
+            if (reg == .none) return;
+            const literal = context.node(id);
+            if (literal.kind != .text_literal or literal.ty != .unknown) return;
+            var copy = literal.*;
+            copy.next = none;
+            const text = try context.pool.add(copy);
+            try coerce(context, text, .text);
+            const call = context.node(id);
+            call.kind = .function;
+            call.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .regrole => .regrole_in, .none => unreachable };
+            call.a = none;
+            call.b = text;
+            call.ty = .oid;
+            call.typmod = -1;
+            call.reg = reg;
+            call.constant = false;
+        }
+
         fn unsignedComparisonOperand(context: *const Context, id: u16) Error!u16 {
             const ty = context.node(id).ty;
             if (ty == .mysql_bigint_unsigned or ty == .numeric) return id;
@@ -8020,6 +8046,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         try typeExpr(context, scope, item);
+                        try regLiteral(context, item, context.node(n.a).reg);
                         unsigned = unsigned or context.node(item).ty == .mysql_bigint_unsigned;
                     }
                     if (unsigned) {

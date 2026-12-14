@@ -1941,11 +1941,12 @@ pub fn Parser(comptime config: types.Config) type {
             return true;
         }
 
-        /// COPY [BINARY] t [(columns)] FROM STDIN | COPY {t [(columns)] |
-        /// (query)} TO STDOUT, then [WITH] (option [arg], ...) or the
-        /// pre-9.0 option list (BINARY, DELIMITER [AS] 'c', NULL [AS] 's',
-        /// CSV, HEADER, QUOTE [AS] 'q', ESCAPE [AS] 'e'). Files, PROGRAM,
-        /// WHERE and FORCE_* options are outside the subset (0A000).
+        /// COPY [BINARY] t [(columns)] FROM {STDIN | 'file'} | COPY {t
+        /// [(columns)] | (query)} TO {STDOUT | 'file'}, then [WITH] (option
+        /// [arg], ...) or the pre-9.0 option list (BINARY, DELIMITER [AS]
+        /// 'c', NULL [AS] 's', CSV, HEADER, QUOTE [AS] 'q', ESCAPE [AS]
+        /// 'e'). PROGRAM parses (refused when bound); WHERE and FORCE_NULL /
+        /// FORCE_NOT_NULL options are outside the subset (0A000).
         fn copyStatement(self: *Self) Error!Ast.Copy {
             var out: Ast.Copy = .{};
             if (self.rawWord("binary")) {
@@ -1989,10 +1990,10 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("FROM")) {
                 if (out.query != null) return error.Syntax;
                 out.direction = .from;
-                if (!try self.takeRaw("stdin")) return if (self.current.kind == .string or self.rawWord("program")) error.UnsupportedStatement else error.Syntax;
+                if (!try self.takeRaw("stdin")) try self.copyFile(&out);
             } else if (try self.takeRaw("to")) {
                 out.direction = .to;
-                if (!try self.takeRaw("stdout")) return if (self.current.kind == .string or self.rawWord("program")) error.UnsupportedStatement else error.Syntax;
+                if (!try self.takeRaw("stdout")) try self.copyFile(&out);
             } else return error.Syntax;
             _ = try self.takeWord("WITH");
             if (try self.takeSymbol(.lparen)) {
@@ -2005,6 +2006,15 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.isWord("WHERE")) return error.UnsupportedStatement;
             try self.finish();
             return out;
+        }
+
+        /// copy_file_name: 'file' or PROGRAM 'command' (the binder refuses
+        /// programs; none is ever run).
+        fn copyFile(self: *Self, out: *Ast.Copy) Error!void {
+            if (try self.takeRaw("program")) out.program = true;
+            if (self.current.kind != .string) return error.Syntax;
+            out.file = self.current.quoted();
+            try self.advance();
         }
 
         fn copyString(self: *Self, out: *ast.CopyText) Error!void {
