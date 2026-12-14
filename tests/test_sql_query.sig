@@ -316,6 +316,20 @@ fn joins() !void {
     try rejects(&db, &r, "SELECT id FROM t JOIN u ON t.id = u.id", error.AmbiguousColumn);
     try rejects(&db, &r, "SELECT x.id FROM t JOIN u ON t.id = u.id", error.TableNotFound);
     try rejects(&db, &r, "SELECT t.id FROM t c", error.TableNotFound);
+    // A NULL-extended FROM item's whole row is NULL, not a row of NULLs.
+    try expect(&db, &r, "SELECT t.id, COUNT(u.*) FROM t LEFT JOIN u ON u.id = t.id GROUP BY t.id ORDER BY t.id", "1|1;2|0;3|1;4|0;5|0");
+    try expect(&db, &r, "SELECT COUNT(*) FROM t LEFT JOIN u ON u.id = t.id WHERE u IS NULL", "3");
+    // An aggregate of the outer level in a LATERAL derived table: 42803.
+    try rejects(&db, &r, "SELECT 1 FROM t, LATERAL (SELECT MAX(t.id) FROM u) s", error.GroupingError);
+    // A USING join alias shares the FROM namespace.
+    try rejects(&db, &r, "SELECT * FROM t a JOIN u b USING (id) AS a", error.DuplicateAlias);
+    // JOIN binds tighter than the comma: w crosses (t FULL JOIN u).
+    try expect(&db, &r, "SELECT COUNT(*) FROM w, t FULL JOIN u ON u.id = t.id AND t.id > 1", "21");
+    // A joined table as a join's right operand (its ON follows).
+    try expect(&db, &r, "SELECT t.id, u.id, w.k FROM t LEFT JOIN u LEFT JOIN w ON w.id = u.id ON u.id = t.id ORDER BY 1, 3", "1|1|1;1|1|2;2|NULL|NULL;3|3|NULL;4|NULL|NULL;5|NULL|NULL");
+    // An aliased join with column aliases hides its items' names.
+    try expect(&db, &r, "SELECT x.a, x.e FROM (t JOIN u USING (id)) AS x (a, b, c, d, e) ORDER BY 1", "1|joined;3|three");
+    try rejects(&db, &r, "SELECT t.id FROM (t JOIN u USING (id)) AS x", error.TableNotFound);
     // Subqueries.
     try expect(&db, &r, "SELECT (SELECT tag FROM u WHERE u.id = t.id) FROM t ORDER BY id", "joined;NULL;three;NULL;NULL");
     try names(&r, &.{"tag"});
