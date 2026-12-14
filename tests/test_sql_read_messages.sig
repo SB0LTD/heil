@@ -224,7 +224,8 @@ fn runTime() !void {
     try fails("SELECT a * 2147483647 * 2147483647 * 2147483647 FROM t", error.IntegerOverflow, "");
     try fails("SELECT s::int FROM t", error.InvalidTextRepresentation, "");
     try fails("SELECT s::boolean FROM t", error.InvalidTextRepresentation, "");
-    try fails("SELECT s::date FROM t", error.InvalidDatetimeFormat, "");
+    // Date input describes its own failures (zpm#435), on every path alike.
+    try fails("SELECT s::date FROM t", error.InvalidDatetimeFormat, "invalid input syntax for type date: \"abc\"");
     try fails("SELECT s::numeric FROM t", error.InvalidTextRepresentation, "");
     try fails("SELECT s::jsonb FROM t", error.InvalidTextRepresentation, "");
     try fails("SELECT (SELECT id FROM u) FROM t", error.CardinalityViolation, "");
