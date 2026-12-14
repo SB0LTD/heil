@@ -481,6 +481,26 @@ fn multipleInheritance() !void {
     try rejects("INSERT INTO qc VALUES (100)", error.CheckViolation, "SELECT f FROM q", "-1");
     try rejects("ALTER TABLE qc DROP CONSTRAINT q_small", error.InvalidTableDefinition, checks, "q|q_pos|t|0|t;q|q_small|t|0|f;qc|q_small|t|1|f");
     try sameState(&.{ checks, tables, "SELECT x, y FROM p2" });
+    // A CHECK added to a parent reaches the children under the parent's
+    // name (unnamed too); a child's own copy merges and stays local.
+    try run("CREATE TABLE ac (aa TEXT)");
+    try run("CREATE TABLE bc (bb TEXT) INHERITS (ac)");
+    try run("ALTER TABLE ac ADD CHECK (aa IS NOT NULL)");
+    const family_checks = "SELECT conrelid::regclass::text, conname, conislocal, coninhcount FROM pg_constraint WHERE contype = 'c' AND conrelid IN ('ac'::regclass, 'bc'::regclass) ORDER BY 1, 2";
+    try expect(family_checks, "ac|ac_aa_check|t|0;bc|ac_aa_check|f|1");
+    try rejects("INSERT INTO bc (bb) VALUES ('x')", error.CheckViolation, family_checks, "ac|ac_aa_check|t|0;bc|ac_aa_check|f|1");
+    try rejects("ALTER TABLE bc DROP CONSTRAINT ac_aa_check", error.InvalidTableDefinition, family_checks, "ac|ac_aa_check|t|0;bc|ac_aa_check|f|1");
+    try run("ALTER TABLE ac DROP CONSTRAINT ac_aa_check");
+    try expect(family_checks, "");
+    try run("ALTER TABLE bc ADD CONSTRAINT both_ck CHECK (aa <> 'y')");
+    try run("ALTER TABLE ac ADD CONSTRAINT both_ck CHECK (aa <> 'y')");
+    try run("ALTER TABLE ac ADD CONSTRAINT later_ck CHECK (aa <> 'z')");
+    try run("ALTER TABLE bc ADD CONSTRAINT later_ck CHECK (aa <> 'z')");
+    try expect(family_checks, "ac|both_ck|t|0;ac|later_ck|t|0;bc|both_ck|t|1;bc|later_ck|t|1");
+    try run("ALTER TABLE ac ADD COLUMN a1 INT CHECK (a1 > 0)");
+    try expect(family_checks, "ac|ac_a1_check|t|0;ac|both_ck|t|0;ac|later_ck|t|0;bc|ac_a1_check|f|1;bc|both_ck|t|1;bc|later_ck|t|1");
+    // Parent and child dropped together need no CASCADE.
+    try run("DROP TABLE ac, bc");
 }
 
 // ---- ATTACH / DETACH PARTITION -------------------------------------------------

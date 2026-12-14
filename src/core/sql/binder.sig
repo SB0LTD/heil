@@ -16894,7 +16894,16 @@ pub fn Binder(comptime config: types.Config) type {
             // Inheritance (wave 6 planner): "cannot alter inherited column"
             // (42P16) outside the parent's recursion; "cannot alter column
             // because it is part of the partition key" (42P16).
-            if (context.family_target == null and entry.parent != 0 and inheritedColumn(context, entry, origin)) return error.InvalidTableDefinition;
+            const column_name = out.columns[position].name.slice();
+            if (context.family_target == null and entry.parent != 0 and inheritedColumn(context, entry, origin))
+                return fail(context, error.InvalidTableDefinition).message("cannot alter inherited column \"{s}\"", .{column_name}).raise();
+            // A member that also inherits the column from outside the
+            // altered family (ATPrepAlterColumnType's attinhcount check).
+            if (context.family_target != null) {
+                const root = try resolveQualified(context, alter.table.schema, alter.table.name);
+                if (outsideParentHasColumn(context, entry, context.tables[root].oid, column_name))
+                    return fail(context, error.InvalidTableDefinition).message("cannot alter inherited column \"{s}\" of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
+            }
             if (entry.relkind == 'p' and entry.partition.strategy != .none and entry.partition.key == origin) return error.InvalidTableDefinition;
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
@@ -17484,25 +17493,30 @@ pub fn Binder(comptime config: types.Config) type {
                         if (definition.kind != .check or definition.no_inherit) continue;
                         const text = definition.expression.slice(context.source);
                         const root = &context.tables[found.slot];
-                        var root_name: ?V.Name = if (definition.name) |ident| toName(context, ident) else null;
-                        if (root_name == null) {
-                            var at = root.constraint_count;
-                            while (at > 0) {
-                                at -= 1;
-                                const candidate = &root.constraints[at];
-                                if (candidate.kind == .check and sameExpressionText(candidate.expression.slice(), text)) {
-                                    root_name = candidate.name;
-                                    break;
-                                }
-                            }
-                        }
-                        const check_name = root_name orelse return error.UndefinedObject;
+                        // An unnamed one takes the name the root chose: bound
+                        // against the root's name and constraints (with this
+                        // member's columns, which include any added ones).
+                        const check_name = if (definition.name) |ident| toName(context, ident) else blk: {
+                            var scratch_constraints = root.constraints;
+                            var scratch_count: usize = root.constraint_count;
+                            const root_draft: TableDraft = .{ .name = root.name, .namespace = root.namespace, .columns = out.columns[0..out.count], .constraints = &scratch_constraints, .constraint_count = &scratch_count };
+                            try bindTableConstraints(context, (definition)[0..1], &root_draft, true);
+                            if (scratch_count != @as(usize, root.constraint_count) + 1) return error.UnsupportedStatement;
+                            break :blk scratch_constraints[root.constraint_count].name;
+                        };
                         var merged = false;
                         for (out.constraints[0..out.constraint_count]) |*constraint| {
                             if (constraint.kind != .check or !types.same(constraint.name.slice(), check_name.slice())) continue;
                             if (!sameExpressionText(constraint.expression.slice(), text))
                                 return fail(context, error.DuplicateObject).message("constraint \"{s}\" for relation \"{s}\" already exists", .{ check_name.slice(), out.name.slice() }).raise();
                             if (constraint.no_inherit) return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with non-inherited constraint on relation \"{s}\"", .{ check_name.slice(), out.name.slice() }).raise();
+                            // MergeWithExistingConstraint: an enforced parent
+                            // constraint cannot merge into a NOT ENFORCED or
+                            // NOT VALID child one.
+                            if (!definition.not_enforced and constraint.not_enforced)
+                                return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with NOT ENFORCED constraint on relation \"{s}\"", .{ check_name.slice(), out.name.slice() }).raise();
+                            if (!definition.not_enforced and !definition.not_valid and constraint.not_valid)
+                                return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with NOT VALID constraint on relation \"{s}\"", .{ check_name.slice(), out.name.slice() }).raise();
                             skipNotice(context, "00000", "merging constraint \"{s}\" with inherited definition", .{check_name.slice()});
                             merged = true;
                         }
@@ -17526,7 +17540,29 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (definition.name) |ident| {
                         const name = toName(context, ident);
-                        for (out.constraints[0..out.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), name.slice())) return error.DuplicateObject;
+                        var merged_existing = false;
+                        for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
+                            if (!types.same(constraint.name.slice(), name.slice())) continue;
+                            // A CHECK named like an inherited one merges into
+                            // it and becomes local (MergeWithExistingConstraint).
+                            if (definition.kind != .check or constraint.kind != .check or !constraint.inherited) return error.DuplicateObject;
+                            if (!sameExpressionText(constraint.expression.slice(), definition.expression.slice(context.source)))
+                                return fail(context, error.DuplicateObject).message("constraint \"{s}\" for relation \"{s}\" already exists", .{ name.slice(), out.name.slice() }).raise();
+                            if (definition.no_inherit) return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with inherited constraint on relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
+                            if (definition.not_enforced and !constraint.not_enforced)
+                                return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with NOT ENFORCED constraint on relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
+                            skipNotice(context, "00000", "merging constraint \"{s}\" with inherited definition", .{name.slice()});
+                            constraint.inherited = false;
+                            if (!definition.not_enforced and constraint.not_enforced) {
+                                // ENFORCED: checked from now on, existing rows too.
+                                constraint.not_enforced = false;
+                                constraint.not_valid = false;
+                                out.check_constraint[at] = true;
+                            }
+                            merged_existing = true;
+                            break;
+                        }
+                        if (merged_existing) continue;
                     }
                     // Bound in place (a failure fails the statement); only
                     // the NOT NULL flags are kept to see which it sets.
@@ -18534,8 +18570,11 @@ pub fn Binder(comptime config: types.Config) type {
                         if (entry.no_inherit) return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with inherited constraint on relation \"{s}\"", .{ entry.name.slice(), out.name.slice() }).raise();
                         if (!sameExpressionText(existing.expression.slice(), entry.expression.slice()))
                             return fail(context, error.DuplicateObject).message("constraint \"{s}\" for relation \"{s}\" already exists", .{ entry.name.slice(), out.name.slice() }).raise();
+                        if (entry.not_enforced and !existing.not_enforced)
+                            return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with NOT ENFORCED constraint on relation \"{s}\"", .{ entry.name.slice(), out.name.slice() }).raise();
                         skipNotice(context, "00000", "merging constraint \"{s}\" with inherited definition", .{entry.name.slice()});
                         existing.inherited = false;
+                        if (!entry.not_enforced) existing.not_enforced = false;
                         continue;
                     };
                 } else {

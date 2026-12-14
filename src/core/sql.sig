@@ -6216,6 +6216,8 @@ pub fn Database(comptime config: Config) type {
                 defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
                 try B.bindInto(&context, &statement_copy, &bound);
+                // A member's merge NOTICEs, in recursion order.
+                self.flushPendingNotices();
                 if (bound != .alter_table) return error.UnsupportedStatement;
                 if (revisit) continue;
                 try self.checkPrivileges(&bound, snap);
@@ -7601,8 +7603,10 @@ pub fn Database(comptime config: Config) type {
                             tx.fresh = false;
                             self.setTableWait(slot, null);
                         }
-                        if (err == error.DependentObjects and failure == null) {
-                            failure = err;
+                        // Any item still depended on waits for a later pass
+                        // (a parent listed before its children).
+                        if (err == error.DependentObjects) {
+                            if (failure == null) failure = err;
                             continue;
                         }
                         M.abortSlice(self, slot, write_start, lock_start);
@@ -20568,6 +20572,7 @@ pub fn Database(comptime config: Config) type {
                         if (!pretty) text.add(")");
                     }
                     text.add(")");
+                    if (constraint.?.no_inherit) text.add(" NO INHERIT");
                 },
                 .foreign => {
                     const item = constraint.?;
