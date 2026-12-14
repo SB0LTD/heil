@@ -1293,16 +1293,6 @@ pub fn Store(comptime Raw: type) type {
             /// call, including result formatting. Never set for transaction,
             /// prepared-portal, COPY or session-control execution.
             read_context: if(@hasDecl(Raw,"ReadContext")) ?*Raw.ReadContext else ?*void = null,
-            /// The statement this connection started last is a fused key
-            /// read (executeCachedDetachedPrimaryKey,
-            /// viewCachedDetachedPrimaryKey): it began with no protocol
-            /// frame, so nothing cleared the database's report for it, and
-            /// as a detached read it never writes that report. Whatever the
-            /// database's report holds then describes an earlier statement,
-            /// possibly another connection's, and errorReport does not hand
-            /// it out. The read path keeps its own flag instead of clearing
-            /// the report, which every worker shares.
-            fused_read: bool = false,
             /// Effective settings, the session value SET (non-LOCAL) writes,
             /// the values at transaction start and the startup values.
             settings: Settings = .{},
@@ -2279,13 +2269,13 @@ pub fn Store(comptime Raw: type) type {
             /// An error the session raises itself, described for the client
             /// with PostgreSQL's text (messages lane).
             fn described(self: *Connection, comptime err: anytype, comptime format: []const u8, args: anytype) @TypeOf(err) {
-                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args);
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.raise(err).message(format, args);
                 return err;
             }
 
             /// `described` with a DETAIL.
             fn describedDetail(self: *Connection, comptime err: anytype, comptime format: []const u8, args: anytype, comptime detail_format: []const u8, detail_args: anytype) @TypeOf(err) {
-                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args).detail(detail_format, detail_args);
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.raise(err).message(format, args).detail(detail_format, detail_args);
                 return err;
             }
 
@@ -2296,7 +2286,7 @@ pub fn Store(comptime Raw: type) type {
                 if (err == error.LockNotAvailable) return self.described(error.LockNotAvailable, lock_timeout_text, .{});
                 if (err == error.QueryCanceled) return self.described(error.QueryCanceled, statement_timeout_text, .{});
                 if (err == error.DeadlockDetected) {
-                    _ = self.store.database.raiseWith(error.DeadlockDetected).message("deadlock detected", .{}).hint("See server log for query details.", .{});
+                    _ = self.raise(error.DeadlockDetected).message("deadlock detected", .{}).hint("See server log for query details.", .{});
                     return err;
                 }
                 return err;
@@ -2308,24 +2298,37 @@ pub fn Store(comptime Raw: type) type {
             /// statement in it already (ReadContext.frameStarts): a frame
             /// that runs no statement there must not be answered with what
             /// the worker's context described for an earlier one.
+            ///
+            /// The database's report belongs to the writer section: a
+            /// connection answering on its read context (under the shared
+            /// gate, beside a running statement writer) neither clears it
+            /// nor reads it, or it would wipe or borrow the writer's
+            /// description while the writer still answers with it.
             pub fn clearMessages(self: *Connection) void {
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "frameStarts")) if (self.read_context) |context| {
+                    context.frameStarts();
+                    return;
+                };
                 if (comptime @hasDecl(Raw, "clearMessages")) self.store.database.clearMessages();
-                self.fused_read = false;
-                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "frameStarts")) if (self.read_context) |context| context.frameStarts();
             }
             pub fn errorReport(self: *Connection, err: anyerror) ?*const ErrorReport {
                 if (comptime ErrorReport == void) return null;
                 // A detached statement runs in its read context, which
-                // cannot write the database's report: its capacity
-                // refusals are described there.
-                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context| {
-                    if (context.errorReport(err)) |report| return report;
-                    // A fused key read: the database's report is an earlier
-                    // statement's (fused_read).
-                    if (self.fused_read) return null;
-                };
+                // cannot write the database's report: its errors are
+                // described there or not at all (clearMessages).
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "errorReport")) if (self.read_context) |context|
+                    return context.errorReport(err);
                 return self.store.database.errorReport(err);
             }
+
+            /// Start describing an error the session raises itself: in the
+            /// read context while answering on one (see clearMessages),
+            /// else in the database's report.
+            fn raise(self: *Connection, err: anytype) RaiseBuilder {
+                if (comptime @hasDecl(Raw, "ReadContext") and @hasDecl(Raw.ReadContext, "raiseWith")) if (self.read_context) |context| return context.raiseWith(err);
+                return self.store.database.raiseWith(err);
+            }
+            const RaiseBuilder = if (@hasDecl(Raw, "raiseWith")) @typeInfo(@TypeOf(Raw.raiseWith)).@"fn".return_type.? else void;
 
             /// Current PostgreSQL idle limit in an open or failed block.
             /// The protocol and reactor own the command-read boundary and clock.
@@ -2422,7 +2425,7 @@ pub fn Store(comptime Raw: type) type {
 
             /// `err` described with a SQLSTATE other than its own mapping.
             fn describedState(self: *Connection, comptime err: anytype, comptime state: *const [5]u8, comptime format: []const u8, args: anytype) @TypeOf(err) {
-                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.store.database.raiseWith(err).message(format, args).state(state);
+                if (comptime @hasDecl(Raw, "raiseWith")) _ = self.raise(err).message(format, args).state(state);
                 return err;
             }
 
@@ -3577,7 +3580,6 @@ pub fn Store(comptime Raw: type) type {
                 const raw = &self.store.database;
                 const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
                 const snapshot: Raw.Snapshot = .{ .csn = self.detachedReadCsn(raw.csn) };
-                self.fused_read = true;
                 if (!try context.runCachedPrimaryKey(raw, source, snapshot, data_type, &argument, result)) return false;
                 self.noteCachedKeyRead(context, source, snapshot, data_type);
                 return true;
@@ -3590,7 +3592,6 @@ pub fn Store(comptime Raw: type) type {
                 const raw = &self.store.database;
                 const argument: Raw.Cell = if (key) |value| .{ .integer = value } else .null_value;
                 const snapshot: Raw.Snapshot = .{ .csn = self.detachedReadCsn(raw.csn) };
-                self.fused_read = true;
                 const view = try context.cachedPrimaryKeyView(raw, source, snapshot, data_type, &argument, output) orelse return null;
                 self.noteCachedKeyRead(context, source, snapshot, data_type);
                 return view;
