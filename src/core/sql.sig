@@ -10278,7 +10278,7 @@ pub fn Database(comptime config: Config) type {
         fn rowTypeColumnUsed(self: *const Self, slot: u16, oid: u32, except: usize) bool {
             const tx = &self.txs[slot];
             for (self.tables[0..], 0..) |*table, index| {
-                if (!table.live or index == except) continue;
+                if (!table.live or table.dead_csn != 0 or index == except) continue;
                 if (table.pending_drop) {
                     const dropped_here = for (tx.writes[0..tx.write_len]) |entry| {
                         if ((entry.kind == .drop_table and entry.table == index) or (entry.kind == .alter_table and entry.old == index)) break true;

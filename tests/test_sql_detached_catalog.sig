@@ -144,6 +144,13 @@ pub fn main(init: std.process.Init) !void {
     const dropped = Answer.of(db.execute("DROP DOMAIN tag RESTRICT", &result));
     if (dropped.failed) |failure| std.debug.print("DROP DOMAIN after DROP TABLE: {}\n", .{failure});
     try check(dropped.failed == null);
+    // Nor a table's row type, after a table with a column of it is dropped.
+    try db.execute("CREATE TABLE inner_row (a INT)", &result);
+    try db.execute("CREATE TABLE outer_row (r inner_row)", &result);
+    try db.execute("DROP TABLE outer_row", &result);
+    const inner = Answer.of(db.execute("DROP TABLE inner_row", &result));
+    if (inner.failed) |failure| std.debug.print("DROP TABLE after its row type's user is dropped: {}\n", .{failure});
+    try check(inner.failed == null);
     db.abort(older);
 
     std.debug.print("{{\"suite\":\"sql-detached-catalog\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
