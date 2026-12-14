@@ -1546,6 +1546,10 @@ pub fn Ast(comptime config: types.Config) type {
             on: u16 = none,
             whens: [merge_clauses]MergeWhen = undefined,
             when_count: usize = 0,
+            /// The rows of the target that exist for the statement: the
+            /// WHERE of the auto-updatable view a MERGE names (rewritten
+            /// onto its base relation), over the target only.
+            target_where: u16 = none,
         };
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the

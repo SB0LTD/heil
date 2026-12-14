@@ -1641,6 +1641,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     return false;
                 }
 
+                /// A live rule (COMMENT ON RULE).
+                pub fn objectRuleLive(self: *const @This(), oid: u32) bool {
+                    for (&self.scratch.objects.objects) |*object| if (object.live and object.class == .rule and object.oid == oid) return true;
+                    return false;
+                }
+
                 pub fn objectPrivateSchemaOwner(self: *const @This(), oid: u32) ?u32 {
                     for (&self.scratch.schemas) |*schema| {
                         if (schema.live and schema.private_usage and schema.oid == oid) return schema.owner;

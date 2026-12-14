@@ -716,6 +716,9 @@ pub fn Binder(comptime config: types.Config) type {
             whens: [Ast.merge_clauses]MergeWhen = undefined,
             when_count: usize = 0,
             checks: [config.table_constraints]u16 = @splat(none),
+            /// Target rows outside it are neither matched nor unmatched by
+            /// source (a view's WHERE, Ast.Merge.target_where).
+            target_where: u16 = none,
         };
 
         /// DROP SCHEMA target: its slot and OID.
@@ -4910,7 +4913,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     // pg_get_viewdef(text [, bool]) names the view (B11 wave 6).
                     if (n.func == .pg_get_viewdef and n.b != none and context.node(n.b).kind == .text_literal) try regclassArgument(context, n);
-                    const signature: []const ast.Type = if (count == 1) &.{.oid} else &.{ .oid, .boolean };
+                    // pg_get_viewdef(oid, wrap_column int4): pretty.
+                    const wrap = n.func == .pg_get_viewdef and count == 2 and value.integral(context.node(context.node(n.b).next).ty);
+                    const signature: []const ast.Type = if (count == 1) &.{.oid} else if (wrap) &.{ .oid, .int4 } else &.{ .oid, .boolean };
                     try bindSignature(context, n, signature, .text, true);
                     n.constant = false;
                 },
@@ -19612,6 +19617,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
             result.* = .{ .merge = .{ .table = index, .source = none, .on = none } };
             const out = &result.merge;
+            if (merge.target_where != none) {
+                var target_scope = scope;
+                out.target_where = try bindWhere(context, &target_scope, merge.target_where);
+            }
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
             out.on = try bindWhere(context, &scope, merge.on);
             try bindChecks(context, index, entry, &out.checks);
