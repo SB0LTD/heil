@@ -211,6 +211,9 @@ pub const role_pg_database_owner: u32 = 6171;
 pub const role_pg_read_all_data: u32 = 6181;
 pub const role_pg_write_all_data: u32 = 6182;
 pub const role_pg_maintain: u32 = 6337;
+pub const role_pg_read_server_files: u32 = 4569;
+pub const role_pg_write_server_files: u32 = 4570;
+pub const role_pg_execute_server_program: u32 = 4571;
 /// pg_monitor is a member of these three (bootstrap grants, pg_auth_members
 /// OIDs 10308-10310).
 pub const monitor_members = [_]u32{ 3374, 3375, 3377 };

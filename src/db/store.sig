@@ -3533,6 +3533,30 @@ pub fn Store(comptime Raw: type) type {
                 return rows;
             }
 
+            /// COPY FROM / TO 'file': the engine's file streams (the
+            /// server's, setLargeObjectFiles), worded as PostgreSQL's.
+            pub fn copyFileOpen(self: *Connection, path: []const u8, writing: bool) !usize {
+                return self.db().copyFileOpen(path, writing);
+            }
+
+            pub fn copyFileRead(self: *Connection, handle: usize, output: []u8) !usize {
+                return self.db().copyFileRead(handle, output);
+            }
+
+            pub fn copyFileWrite(self: *Connection, handle: usize, bytes: []const u8) !void {
+                return self.db().copyFileWrite(handle, bytes);
+            }
+
+            pub fn copyFileClose(self: *Connection, handle: usize, failed: bool) !void {
+                return self.db().copyFileClose(handle, failed);
+            }
+
+            /// Closes a COPY file outside a frame (a disconnect).
+            pub const CopyFileClose = Raw.CopyFileClose;
+            pub fn copyFileCloser(self: *Connection) ?CopyFileClose {
+                return self.db().copyFileCloser();
+            }
+
             /// CopyFail, malformed data or a protocol error: rolls the COPY
             /// back (and the implicit transaction, or fails the block).
             pub fn copyFail(self: *Connection) void {
