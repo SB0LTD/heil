@@ -694,6 +694,9 @@ pub const Node = struct {
     domain_cast: bool = false,
     /// A root literal cast whose decoded text labels were validated by binding.
     enum_cast: bool = false,
+    /// A cast to a user range or multirange type (range types lane): the
+    /// typmod holds the range type's OID, the name the type's.
+    range_cast: bool = false,
     /// A root flat ROW cast. `integer` holds the declared field count.
     flat_record_cast: bool = false,
     domain_not_null: bool = false,
@@ -1860,8 +1863,9 @@ pub fn Ast(comptime config: types.Config) type {
             with: u16 = none,
         };
 
-        /// COPY t [(columns)] FROM STDIN | COPY t [(columns)] | (query) TO
-        /// STDOUT, with options. `query` is the raw text of `(query)`.
+        /// COPY t [(columns)] FROM {STDIN | 'file'} | COPY t [(columns)] |
+        /// (query) TO {STDOUT | 'file'}, with options. `query` is the raw
+        /// text of `(query)`.
         pub const Copy = struct {
             table: TableRef = .{},
             explicit_columns: bool = false,
@@ -1872,6 +1876,11 @@ pub fn Ast(comptime config: types.Config) type {
             force_quote_all: bool = false,
             /// FORCE_QUOTE column names (Pool.quoteNamesOf).
             force_quote_columns: Run = .{},
+            /// FROM 'file' / TO 'file': the server-side file name as
+            /// written (lexer.decodeQuoted gives its bytes).
+            file: ?lexer.Quoted = null,
+            /// FROM PROGRAM / TO PROGRAM (refused: no program is run).
+            program: bool = false,
         };
 
         /// TRUNCATE [TABLE] [ONLY] name [, ...] [RESTART | CONTINUE IDENTITY]

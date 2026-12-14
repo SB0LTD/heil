@@ -1538,7 +1538,7 @@ pub fn Storage(comptime config: types.Config) type {
                 }
                 const slots = slotsOf(table, which);
                 const mask = slots.len - 1;
-                var position = secondaryHash(&table.indexes[which], borrowVersionRow(table, version, &row_scratch), mask);
+                var position = secondaryHash(&table.indexes[which], borrowVersionKeys(table, version, &row_scratch), mask);
                 while (slots[position] != 0) position = (position + 1) & mask;
                 exclusive.publishWord(u32, &slots[position], version + 1);
             }
@@ -1556,7 +1556,7 @@ pub fn Storage(comptime config: types.Config) type {
                 probe = (probe + 1) & mask;
                 const entry = slots[probe];
                 if (entry == 0) break;
-                const home = secondaryHash(&table.indexes[which], borrowVersionRow(table, entry - 1, &row_scratch), mask);
+                const home = secondaryHash(&table.indexes[which], borrowVersionKeys(table, entry - 1, &row_scratch), mask);
                 if (((probe -% hole) & mask) <= ((probe -% home) & mask)) {
                     slots[hole] = entry;
                     hole = probe;
@@ -1577,7 +1577,7 @@ pub fn Storage(comptime config: types.Config) type {
                 }
                 const slots = slotsOf(table, which);
                 const mask = slots.len - 1;
-                var position = secondaryHash(&table.indexes[which], borrowVersionRow(table, version, &row_scratch), mask);
+                var position = secondaryHash(&table.indexes[which], borrowVersionKeys(table, version, &row_scratch), mask);
                 while (slots[position] != version + 1) {
                     if (slots[position] == 0) break;
                     position = (position + 1) & mask;
@@ -1787,7 +1787,7 @@ pub fn Storage(comptime config: types.Config) type {
             while (slots[scan.position] != 0) {
                 const entry = slots[scan.position] - 1;
                 scan.position = (scan.position + 1) & scan.mask;
-                if (plainKeyEqual(&table.indexes[which], borrowVersionRow(table, entry, &row_scratch), cells)) return entry;
+                if (plainKeyEqual(&table.indexes[which], borrowVersionKeys(table, entry, &row_scratch), cells)) return entry;
             }
             scan.live = false;
             return null;
@@ -1806,7 +1806,7 @@ pub fn Storage(comptime config: types.Config) type {
                 plainSpan(index, cells, &span);
                 var scan = indexScan(table, which, &span, false);
                 while (scanNext(table, which, &scan)) |entry| {
-                    if (!plainKeyEqual(index, borrowVersionRow(table, entry, &row_scratch), cells)) continue;
+                    if (!plainKeyEqual(index, borrowVersionKeys(table, entry, &row_scratch), cells)) continue;
                     if (visibleAt(table, table.versions[entry].rowSlot(), snap) != entry) continue;
                     if (count < out.len) out[count] = entry;
                     count += 1;
@@ -1819,7 +1819,7 @@ pub fn Storage(comptime config: types.Config) type {
             while (slots[position] != 0) : (position = (position + 1) & mask) {
                 const entry = slots[position] - 1;
                 const version = &table.versions[entry];
-                if (!plainKeyEqual(index, borrowVersionRow(table, entry, &row_scratch), cells)) continue;
+                if (!plainKeyEqual(index, borrowVersionKeys(table, entry, &row_scratch), cells)) continue;
                 if (visibleAt(table, version.rowSlot(), snap) != entry) continue;
                 if (count < out.len) out[count] = entry;
                 count += 1;
@@ -1845,7 +1845,7 @@ pub fn Storage(comptime config: types.Config) type {
             for (0..table.row_high) |slot| {
                 if (table.rows[slot].newest == 0) continue;
                 const version = visibleAt(table, slot, snap) orelse continue;
-                if (!plainKeyEqual(&table.indexes[which], borrowVersionRow(table, version, &row_scratch), cells)) continue;
+                if (!plainKeyEqual(&table.indexes[which], borrowVersionKeys(table, version, &row_scratch), cells)) continue;
                 if (count < out.len) out[count] = version;
                 count += 1;
             }
@@ -1875,7 +1875,7 @@ pub fn Storage(comptime config: types.Config) type {
                     if (control) |accounting| try accounting.checkpoint();
                     const version = &table.versions[entry];
                     if (version.rowSlot() == own_slot) continue;
-                    if (!sameColumns(index.keyColumns(), borrowVersionRow(table, entry, &row_scratch), cells)) continue;
+                    if (!sameColumns(index.keyColumns(), borrowVersionKeys(table, entry, &row_scratch), cells)) continue;
                     if (classify(version, entry, snap, &waiting)) |state| return state;
                 }
                 return if (waiting) |slot| .{ .wait = slot } else .free;
@@ -1887,7 +1887,7 @@ pub fn Storage(comptime config: types.Config) type {
                 const entry = slots[position] - 1;
                 const version = &table.versions[entry];
                 if (version.rowSlot() == own_slot) continue;
-                if (!sameColumns(index.keyColumns(), borrowVersionRow(table, entry, &row_scratch), cells)) continue;
+                if (!sameColumns(index.keyColumns(), borrowVersionKeys(table, entry, &row_scratch), cells)) continue;
                 if (classify(version, entry, snap, &waiting)) |state| return state;
             }
             return if (waiting) |slot| .{ .wait = slot } else .free;
@@ -1920,7 +1920,7 @@ pub fn Storage(comptime config: types.Config) type {
                     if (control) |accounting| try accounting.checkpoint();
                     const version = &table.versions[entry];
                     if (version.rowSlot() == own_slot) continue;
-                    const row = borrowVersionRow(table, entry, &row_scratch);
+                    const row = borrowVersionKeys(table, entry, &row_scratch);
                     if (!sameKey(index, row, cells, &values)) continue;
                     if (!(KeyPrograms.predicateHolds(&index.program, row[0..]) catch false)) continue;
                     if (classify(version, entry, snap, &waiting)) |state| return state;
@@ -1930,7 +1930,7 @@ pub fn Storage(comptime config: types.Config) type {
             for (table.versions[0..table.version_high], 0..) |*version, entry| {
                 if (control) |accounting| try accounting.checkpoint();
                 if (version.rowLink() == 0 or version.rowSlot() == own_slot) continue;
-                const row = borrowVersionRow(table, entry, &row_scratch);
+                const row = borrowVersionKeys(table, entry, &row_scratch);
                 if (!sameKey(index, row, cells, &values)) continue;
                 if (!(KeyPrograms.predicateHolds(&index.program, row[0..]) catch false)) continue;
                 if (classify(version, entry, snap, &waiting)) |state| return state;
@@ -1964,7 +1964,7 @@ pub fn Storage(comptime config: types.Config) type {
                 if (control) |accounting| try accounting.checkpoint();
                 const version = &table.versions[entry];
                 if (version.rowSlot() == own_slot) continue;
-                if (!sameKey(index, borrowVersionRow(table, entry, &row_scratch), cells, &values)) continue;
+                if (!sameKey(index, borrowVersionKeys(table, entry, &row_scratch), cells, &values)) continue;
                 if (classify(version, entry, snap, &waiting)) |state| return state;
             }
             return if (waiting) |slot| .{ .wait = slot } else .free;
@@ -2006,7 +2006,7 @@ pub fn Storage(comptime config: types.Config) type {
             for (table.versions[0..table.version_high], 0..) |*version, entry| {
                 if (control) |accounting| try accounting.checkpoint();
                 if (version.rowLink() == 0 or version.rowSlot() == own_slot) continue;
-                if (!sameKey(index, borrowVersionRow(table, entry, &row_scratch), cells, values)) continue;
+                if (!sameKey(index, borrowVersionKeys(table, entry, &row_scratch), cells, values)) continue;
                 if (classify(version, entry, snap, &waiting)) |state| return state;
             }
             return if (waiting) |slot| .{ .wait = slot } else .free;
@@ -2199,7 +2199,7 @@ pub fn Storage(comptime config: types.Config) type {
             var keys: [key_capacity]V.Cell = undefined;
             const index = &table.indexes[which];
             const left_key = versionTarget(table, index, left, &scratch, &keys);
-            const b = borrowVersionRow(table, right, &scratch);
+            const b = borrowVersionKeys(table, right, &scratch);
             var ordinal: usize = 0;
             for (index.keyColumns(), index.options[0..index.key_count], 0..) |column, option, i| {
                 if (column == expression_key) {
@@ -2313,7 +2313,7 @@ pub fn Storage(comptime config: types.Config) type {
         /// into `keys` (the row is read through `scratch`, which is free for
         /// the comparisons after; one row scratch serves a whole descent).
         fn versionTarget(table: *const Table, index: *const Index, version: u32, scratch: *VersionRowScratch, keys: *[key_capacity]V.Cell) Target {
-            const row = borrowVersionRow(table, version, scratch);
+            const row = borrowVersionKeys(table, version, scratch);
             var ordinal: usize = 0;
             for (0..index.key_count) |i| {
                 const column = index.keys[i];
@@ -2329,7 +2329,7 @@ pub fn Storage(comptime config: types.Config) type {
         fn compareEntry(table: *const Table, index: *const Index, version: u32, key: u64, target: *const Target, scratch: *VersionRowScratch) i8 {
             if (target.count != 0) {
                 if (key != target.key) return if (key < target.key) -1 else 1;
-                const row = borrowVersionRow(table, version, scratch);
+                const row = borrowVersionKeys(table, version, scratch);
                 var ordinal: usize = 0;
                 for (0..target.count) |i| {
                     const column = index.keys[i];
@@ -2735,7 +2735,7 @@ pub fn Storage(comptime config: types.Config) type {
                     const own = versionTarget(table, index, version, &scratch, &keys);
                     if (own.key != entryKey(n, i)) return false;
                     if (last) |before| {
-                        if (compareEntry(table, index, before, rowKey(index, borrowVersionRow(table, before, &scratch)), &own, &scratch) >= 0) return false;
+                        if (compareEntry(table, index, before, rowKey(index, borrowVersionKeys(table, before, &scratch)), &own, &scratch) >= 0) return false;
                     }
                     last = version;
                     count += 1;
@@ -3052,7 +3052,7 @@ pub fn Storage(comptime config: types.Config) type {
             for (table.versions[0..table.version_high], 0..) |*version, entry| {
                 if (comptime @TypeOf(control) != @TypeOf(null)) if (control) |accounting| try accounting.checkpoint();
                 if (version.rowLink() == 0 or version.rowSlot() == own_slot) continue;
-                if (!sameColumns(columns, borrowVersionRow(table, entry, &row_scratch), cells)) continue;
+                if (!sameColumns(columns, borrowVersionKeys(table, entry, &row_scratch), cells)) continue;
                 if (classify(version, entry, snap, &waiting)) |state| return state;
             }
             return if (waiting) |slot| .{ .wait = slot } else .free;
@@ -4943,6 +4943,20 @@ pub fn Storage(comptime config: types.Config) type {
         pub inline fn borrowVersionRow(table: *const Table, version: usize, scratch: *VersionRowScratch) *const VersionRow {
             if (comptime integral_enabled) if (integralBank(table)) {
                 copyVersionRow(table, version, scratch);
+                return scratch;
+            };
+            return rowAtVersion(table, version);
+        }
+
+        /// borrowVersionRow for a key probe that reads only the table's own
+        /// columns (key columns and key expressions over them). Integral
+        /// banks decode the table's columns and leave the cells past them
+        /// unset: clearing a config.columns-wide row once per version made
+        /// every scan of the version arena (a UNIQUE check per inserted row)
+        /// cost a full-width memset per version.
+        pub inline fn borrowVersionKeys(table: *const Table, version: usize, scratch: *VersionRowScratch) *const VersionRow {
+            if (comptime integral_enabled) if (integralBank(table)) {
+                for (scratch[0..table.column_count], 0..) |*cell, column| cell.* = readIntegral(table, version, column);
                 return scratch;
             };
             return rowAtVersion(table, version);

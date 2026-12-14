@@ -64,6 +64,9 @@ pub const Zone = struct {
     posix: tzif.Posix = .{},
     /// Validated TZif bytes owned by the caller (kind tzif).
     bytes: []const u8 = &.{},
+    /// A fixed zone spelled as a TZ string: its abbreviation is
+    /// posix.std_name (possibly empty, as for '+02:00'), not the offset.
+    named: bool = false,
 };
 
 /// Caller-supplied zone-name lookup (store/RAMSQL zone provider).
@@ -71,6 +74,16 @@ pub const Resolver = struct {
     context: ?*anyopaque = null,
     lookup: ?*const fn (?*anyopaque, []const u8, *Zone) Error!void = null,
 };
+
+/// Whether `zone` has one UTC offset at every date (a time-of-day input
+/// may then name it without a date).
+pub fn fixedOffset(zone: *const Zone) bool {
+    return switch (zone.kind) {
+        .utc, .fixed => true,
+        .posix => !zone.posix.has_dst,
+        .tzif => tzif.hasSingleOffset(zone.bytes),
+    };
+}
 
 pub fn validDate(days: i64) bool {
     return days >= min_date and days < end_date;
@@ -266,6 +279,37 @@ fn zoneNameByte(byte: u8) bool {
 
 /// ISO date[/time[/zone]] fields; specials are handled by the callers.
 fn parseFields(text: []const u8, kind: Kind) Error!Fields {
+    const out = try scanFields(text, kind);
+    if (out.month < 1 or out.month > 12) return error.DatetimeFieldOverflow;
+    if (out.day < 1 or out.day > monthLength(out.year, out.month)) return error.DatetimeFieldOverflow;
+    return out;
+}
+
+/// Whether `text` is rejected for a month outside 1-12 or a day outside
+/// 1-31 (ValidateDate's DTERR_MD_FIELD_OVERFLOW, whose message carries
+/// the DateStyle hint; a day past its month's end does not).
+pub fn monthDayFieldOverflow(text: []const u8) bool {
+    const out = scanFields(trim(text), .date) catch return false;
+    return out.month < 1 or out.month > 12 or out.day < 1 or out.day > 31;
+}
+
+/// Whether `text` decodes to valid fields (date_in / timestamp_in's
+/// DecodeDateTime and ValidateDate pass) that the type's range then
+/// rejects ("date out of range" / "timestamp out of range").
+pub fn decodesOutOfRange(text: []const u8, kind: Kind) bool {
+    const trimmed = trim(text);
+    if (special(trimmed) != null) return false;
+    _ = parseFields(trimmed, kind) catch return false;
+    return true;
+}
+
+/// The zone name of a date/time text, as its fields name it.
+pub fn zoneNameOf(text: []const u8) ?[]const u8 {
+    const out = scanFields(trim(text), .timestamptz) catch return null;
+    return out.named;
+}
+
+fn scanFields(text: []const u8, kind: Kind) Error!Fields {
     var s: Scanner = .{ .text = text };
     var out: Fields = .{};
     var year: i64 = 0;
@@ -331,8 +375,6 @@ fn parseFields(text: []const u8, kind: Kind) Error!Fields {
         } else if (!insensitive(rest, "ad")) return error.InvalidDatetimeFormat;
     }
     if (year == 0) return error.DatetimeFieldOverflow;
-    if (out.month < 1 or out.month > 12) return error.DatetimeFieldOverflow;
-    if (out.day < 1 or out.day > monthLength(out.year, out.month)) return error.DatetimeFieldOverflow;
     _ = kind;
     return out;
 }
@@ -483,13 +525,228 @@ fn writeTime(out: *Out, time: i64) void {
 }
 
 pub fn formatDate(days: i32, buffer: []u8) []const u8 {
+    return formatDateStyle(days, .{}, buffer);
+}
+
+/// DateStyle's output style (PostgreSQL's USE_*_DATES).
+pub const DateStyle = enum(u8) { iso, postgres, sql, german };
+/// DateStyle's field order (DateOrder: input order, and output order of
+/// the Postgres and SQL styles).
+pub const DateOrder = enum(u8) { mdy, dmy, ymd };
+
+/// The session's DateStyle setting.
+pub const Style = struct {
+    style: DateStyle = .iso,
+    order: DateOrder = .mdy,
+
+    /// SHOW DateStyle text ("ISO, MDY", "Postgres, DMY", ...).
+    pub fn text(self: Style) []const u8 {
+        return switch (self.style) {
+            .iso => switch (self.order) {
+                .mdy => "ISO, MDY",
+                .dmy => "ISO, DMY",
+                .ymd => "ISO, YMD",
+            },
+            .postgres => switch (self.order) {
+                .mdy => "Postgres, MDY",
+                .dmy => "Postgres, DMY",
+                .ymd => "Postgres, YMD",
+            },
+            .sql => switch (self.order) {
+                .mdy => "SQL, MDY",
+                .dmy => "SQL, DMY",
+                .ymd => "SQL, YMD",
+            },
+            .german => switch (self.order) {
+                .mdy => "German, MDY",
+                .dmy => "German, DMY",
+                .ymd => "German, YMD",
+            },
+        };
+    }
+
+    /// check_datestyle: a comma list of at most one style keyword and at
+    /// most one order keyword; DEFAULT takes `reset`'s parts not named.
+    /// German alone implies DMY. Null for an invalid list.
+    pub fn parse(value: []const u8, current: Style, reset: Style) ?Style {
+        var out = current;
+        var have_style = false;
+        var have_order = false;
+        var index: usize = 0;
+        while (index <= value.len) {
+            var end = index;
+            while (end < value.len and value[end] != ',') end += 1;
+            const item = trim(value[index..end]);
+            if (insensitive(item, "iso")) {
+                if (have_style and out.style != .iso) return null;
+                out.style = .iso;
+                have_style = true;
+            } else if (insensitive(item, "sql")) {
+                if (have_style and out.style != .sql) return null;
+                out.style = .sql;
+                have_style = true;
+            } else if (keywordPrefix(item, "postgres")) {
+                if (have_style and out.style != .postgres) return null;
+                out.style = .postgres;
+                have_style = true;
+            } else if (insensitive(item, "german")) {
+                if (have_style and out.style != .german) return null;
+                out.style = .german;
+                have_style = true;
+                // GERMAN also sets DMY, unless explicitly overridden.
+                if (!have_order) out.order = .dmy;
+            } else if (insensitive(item, "ymd")) {
+                if (have_order and out.order != .ymd) return null;
+                out.order = .ymd;
+                have_order = true;
+            } else if (insensitive(item, "dmy") or keywordPrefix(item, "euro")) {
+                if (have_order and out.order != .dmy) return null;
+                out.order = .dmy;
+                have_order = true;
+            } else if (insensitive(item, "mdy") or insensitive(item, "us") or keywordPrefix(item, "noneuro")) {
+                if (have_order and out.order != .mdy) return null;
+                out.order = .mdy;
+                have_order = true;
+            } else if (insensitive(item, "default")) {
+                // The reset value's style and order, where not named.
+                if (!have_style) out.style = reset.style;
+                if (!have_order) out.order = reset.order;
+            } else return null;
+            index = end + 1;
+        }
+        return out;
+    }
+};
+
+/// check_datestyle's pg_strncasecmp(tok, WORD, strlen(WORD)) == 0: the
+/// item begins with the whole word, any case.
+fn keywordPrefix(item: []const u8, comptime word: []const u8) bool {
+    if (item.len < word.len) return false;
+    for (item[0..word.len], word) |x, y| if (lower(x) != y) return false;
+    return true;
+}
+
+const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+const day_names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+
+fn displayYear(year: i64) u64 {
+    return @intCast(if (year > 0) year else 1 - year);
+}
+
+/// EncodeDateOnly.
+pub fn formatDateStyle(days: i32, style: Style, buffer: []u8) []const u8 {
     if (days == date_no_end) return copyText(buffer, "infinity");
     if (days == date_no_begin) return copyText(buffer, "-infinity");
     var out: Out = .{ .bytes = buffer };
     const civil = civilOf(days);
-    writeDate(&out, civil);
+    switch (style.style) {
+        .iso => writeDate(&out, civil),
+        .sql, .postgres => {
+            const separator: u8 = if (style.style == .sql) '/' else '-';
+            if (style.order == .dmy) {
+                out.number(@intCast(civil.day), 2);
+                out.byte(separator);
+                out.number(@intCast(civil.month), 2);
+            } else {
+                out.number(@intCast(civil.month), 2);
+                out.byte(separator);
+                out.number(@intCast(civil.day), 2);
+            }
+            out.byte(separator);
+            out.number(displayYear(civil.year), 4);
+        },
+        .german => {
+            out.number(@intCast(civil.day), 2);
+            out.byte('.');
+            out.number(@intCast(civil.month), 2);
+            out.byte('.');
+            out.number(displayYear(civil.year), 4);
+        },
+    }
     if (civil.year <= 0) out.text(" BC");
     return out.slice();
+}
+
+/// The zone abbreviation in effect at `utc_us` (pg_localtime's tm_zone):
+/// the TZif or TZ-string name; a numeric zone shows its offset as
+/// pg_tzset_offset names it ("+05", "-08", "+05:30").
+pub fn zoneAbbrev(zone: *const Zone, utc_us: i64, out: *tzif.Name) void {
+    const seconds = @divFloor(utc_us, usecs_per_second) + unix_epoch_seconds;
+    switch (zone.kind) {
+        .utc => {
+            out.* = .{};
+            @memcpy(out.bytes[0..3], "UTC");
+            out.len = 3;
+        },
+        .fixed => {
+            if (zone.named) {
+                out.* = zone.posix.std_name;
+                return;
+            }
+            var o: Out = .{ .bytes = &out.bytes };
+            o.byte(if (zone.offset < 0) '-' else '+');
+            const magnitude: u64 = @abs(zone.offset);
+            o.number(magnitude / 3600, 2);
+            if (magnitude % 3600 != 0) {
+                o.byte(':');
+                o.number((magnitude % 3600) / 60, 2);
+                if (magnitude % 60 != 0) {
+                    o.byte(':');
+                    o.number(magnitude % 60, 2);
+                }
+            }
+            out.len = @intCast(o.at);
+        },
+        .posix => out.* = tzif.posixAbbrevAt(&zone.posix, seconds).*,
+        .tzif => {
+            const v = tzif.view(zone.bytes) catch {
+                out.* = .{};
+                return;
+            };
+            tzif.abbrevAt(&v, seconds, out);
+        },
+    }
+}
+
+/// TimeZoneAbbrevIsKnown over the session zone: `upper` is upper case.
+pub fn zoneAbbrevKnown(zone: *const Zone, upper: []const u8) ?tzif.Known {
+    return switch (zone.kind) {
+        .utc => if (types.same(upper, "UTC")) .{ .fixed = true, .offset = 0, .dst = false } else null,
+        .fixed => if (zone.named and zone.posix.std_name.len != 0 and types.same(zone.posix.std_name.slice(), upper))
+            .{ .fixed = true, .offset = zone.offset, .dst = false }
+        else
+            null,
+        .posix => tzif.posixAbbrevKnown(&zone.posix, upper),
+        .tzif => blk: {
+            const v = tzif.view(zone.bytes) catch break :blk null;
+            break :blk tzif.abbrevKnown(&v, upper);
+        },
+    };
+}
+
+/// pg_interpret_timezone_abbrev over a zone at `utc_us` (east offsets).
+pub fn zoneInterpretAbbrev(zone: *const Zone, upper: []const u8, utc_us: i64) ?tzif.Info {
+    const seconds = @divFloor(utc_us, usecs_per_second) + unix_epoch_seconds;
+    return switch (zone.kind) {
+        .tzif => blk: {
+            const v = tzif.view(zone.bytes) catch break :blk null;
+            break :blk tzif.interpretAbbrev(&v, upper, seconds);
+        },
+        else => if (zoneAbbrevKnown(zone, upper)) |known| .{ .offset = known.offset, .dst = known.dst } else null,
+    };
+}
+
+/// pg_get_timezone_offset: the zone's single offset (east), if it has one.
+pub fn zoneSingleOffset(zone: *const Zone) ?i32 {
+    return switch (zone.kind) {
+        .utc => 0,
+        .fixed => zone.offset,
+        .posix => if (zone.posix.has_dst) null else zone.posix.std_offset,
+        .tzif => blk: {
+            const v = tzif.view(zone.bytes) catch break :blk null;
+            break :blk tzif.singleOffset(&v);
+        },
+    };
 }
 
 fn copyText(buffer: []u8, value: []const u8) []const u8 {
@@ -499,6 +756,27 @@ fn copyText(buffer: []u8, value: []const u8) []const u8 {
 
 /// TIMESTAMP output, or TIMESTAMPTZ output in `zone` when non-null.
 pub fn formatTimestamp(us: i64, zone: ?*const Zone, buffer: []u8) []const u8 {
+    return formatTimestampStyle(us, zone, .{}, buffer);
+}
+
+/// EncodeTimezone: east-positive `offset` seconds as +HH[:MM[:SS]].
+fn writeOffset(out: *Out, offset: i64) void {
+    out.byte(if (offset < 0) '-' else '+');
+    const magnitude: u64 = @abs(offset);
+    out.number(magnitude / 3600, 2);
+    if (magnitude % 3600 != 0) {
+        out.byte(':');
+        out.number((magnitude % 3600) / 60, 2);
+        if (magnitude % 60 != 0) {
+            out.byte(':');
+            out.number(magnitude % 60, 2);
+        }
+    }
+}
+
+/// EncodeDateTime: TIMESTAMP output, or TIMESTAMPTZ output in `zone` when
+/// non-null, in the session's DateStyle.
+pub fn formatTimestampStyle(us: i64, zone: ?*const Zone, style: Style, buffer: []u8) []const u8 {
     if (us == timestamp_no_end) return copyText(buffer, "infinity");
     if (us == timestamp_no_begin) return copyText(buffer, "-infinity");
     var out: Out = .{ .bytes = buffer };
@@ -507,21 +785,48 @@ pub fn formatTimestamp(us: i64, zone: ?*const Zone, buffer: []u8) []const u8 {
     const local = us + offset * usecs_per_second;
     const days = @divFloor(local, usecs_per_day);
     const civil = civilOf(days);
-    writeDate(&out, civil);
-    out.byte(' ');
-    writeTime(&out, local - days * usecs_per_day);
-    if (zone != null) {
-        out.byte(if (offset < 0) '-' else '+');
-        const magnitude: u64 = @abs(offset);
-        out.number(magnitude / 3600, 2);
-        if (magnitude % 3600 != 0) {
-            out.byte(':');
-            out.number((magnitude % 3600) / 60, 2);
-            if (magnitude % 60 != 0) {
-                out.byte(':');
-                out.number(magnitude % 60, 2);
+    const time = local - days * usecs_per_day;
+    switch (style.style) {
+        .iso => {
+            writeDate(&out, civil);
+            out.byte(' ');
+            writeTime(&out, time);
+            if (zone != null) writeOffset(&out, offset);
+        },
+        .sql, .german, .postgres => {
+            if (style.style == .postgres) {
+                out.text(day_names[@intCast(@mod(days + 6, 7))]);
+                out.byte(' ');
+                if (style.order == .dmy) {
+                    out.number(@intCast(civil.day), 2);
+                    out.byte(' ');
+                    out.text(month_names[@intCast(civil.month - 1)]);
+                } else {
+                    out.text(month_names[@intCast(civil.month - 1)]);
+                    out.byte(' ');
+                    out.number(@intCast(civil.day), 2);
+                }
+                out.byte(' ');
+                writeTime(&out, time);
+                out.byte(' ');
+                out.number(displayYear(civil.year), 4);
+            } else {
+                // SQL and German write the date as their date output does.
+                const date_style: Style = .{ .style = style.style, .order = style.order };
+                var date_buffer: [32]u8 = undefined;
+                const date_text = formatDateStyle(@intCast(days), date_style, &date_buffer);
+                out.text(date_text[0 .. date_text.len - (if (civil.year <= 0) @as(usize, 3) else 0)]);
+                out.byte(' ');
+                writeTime(&out, time);
             }
-        }
+            if (zone) |z| {
+                var name: tzif.Name = .{};
+                zoneAbbrev(z, us, &name);
+                // Every zone has a name here (pg_localtime's tm_zone).
+                out.byte(' ');
+                out.text(name.slice());
+            }
+        },
     }
     if (civil.year <= 0) out.text(" BC");
     return out.slice();
@@ -571,6 +876,8 @@ pub const IntervalStyle = enum(u8) { postgres, postgres_verbose, sql_standard, i
 
 /// interval_out under `style` (EncodeInterval).
 pub fn formatIntervalStyle(value: Interval, style: IntervalStyle, buffer: []u8) []const u8 {
+    // EncodeSpecialInterval comes before every style.
+    if (!finiteInterval(value)) return formatInterval(value, buffer);
     return switch (style) {
         .postgres => formatInterval(value, buffer),
         .postgres_verbose => formatIntervalVerbose(value, buffer),
@@ -795,6 +1102,12 @@ pub fn parseInterval(input: []const u8) Error!Interval {
 /// interval_in(text, typmod): the typmod's range decides a bare number's
 /// unit, then AdjustIntervalForTypmod applies.
 pub fn parseIntervalTyped(input: []const u8, typmod: i32) Error!Interval {
+    return parseIntervalStyled(input, typmod, .postgres);
+}
+
+/// interval_in(text, typmod) under the session's IntervalStyle (only
+/// sql_standard reads differently: its leading-sign rule).
+pub fn parseIntervalStyled(input: []const u8, typmod: i32, style: IntervalStyle) Error!Interval {
     // DecodeInterval's special words (a typmod does not apply to them).
     var start: usize = 0;
     var end = input.len;
@@ -803,7 +1116,7 @@ pub fn parseIntervalTyped(input: []const u8, typmod: i32) Error!Interval {
     const word = input[start..end];
     if (types.keyword(word, "infinity") or types.keyword(word, "+infinity")) return interval_no_end;
     if (types.keyword(word, "-infinity")) return interval_no_begin;
-    const value = try interval_text.parse(input, typmod);
+    const value = try interval_text.parseStyled(input, typmod, style == .sql_standard);
     return .{ .months = value.months, .days = value.days, .us = value.us };
 }
 

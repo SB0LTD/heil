@@ -502,12 +502,25 @@ fn defaultUnit(range: i32) Unit {
     };
 }
 
-/// DecodeInterval (IntervalStyle postgres).
-fn decodeInterval(fields: *const Fields, range: i32, itm: *Itm) Fail!void {
+/// DecodeInterval. Under IntervalStyle sql_standard a leading '-' with
+/// no other explicit sign applies to every field ('-1 1:00:00' is minus
+/// one day and minus one hour).
+fn decodeInterval(fields: *const Fields, range: i32, itm: *Itm, sql_standard: bool) Fail!void {
     var unit: Unit = .ignore;
     var fmask: u32 = 0;
     var before = false;
     var parsing_unit = false;
+    var force_negative = false;
+    if (sql_standard and fields.count > 0 and fields.field(0).len > 0 and fields.field(0)[0] == '-') {
+        force_negative = true;
+        for (1..fields.count) |other| {
+            const text = fields.field(other);
+            if (text.len > 0 and (text[0] == '-' or text[0] == '+')) {
+                force_negative = false;
+                break;
+            }
+        }
+    }
     var index = fields.count;
     while (index > 0) {
         index -= 1;
@@ -516,6 +529,7 @@ fn decodeInterval(fields: *const Fields, range: i32, itm: *Itm) Fail!void {
         const kind = fields.kinds[index];
         if (kind == .time) {
             try decodeTime(text, range, itm);
+            if (force_negative and itm.usec > 0) itm.usec = -itm.usec;
             tmask = time_mask;
             unit = .day;
             parsing_unit = false;
@@ -529,6 +543,7 @@ fn decodeInterval(fields: *const Fields, range: i32, itm: *Itm) Fail!void {
                 if (itm.usec == std.math.minInt(i64)) return error.FieldOverflow;
                 itm.usec = -itm.usec;
             }
+            if (force_negative and itm.usec > 0) itm.usec = -itm.usec;
             tmask = time_mask;
             unit = .day;
             parsing_unit = false;
@@ -549,6 +564,10 @@ fn decodeInterval(fields: *const Fields, range: i32, itm: *Itm) Fail!void {
                 fraction = try parseFraction(text[cp..]);
                 if (text[0] == '-') fraction = -fraction;
             } else if (cp != text.len) return error.BadFormat;
+            if (force_negative) {
+                if (value > 0) value = -value;
+                if (fraction > 0) fraction = -fraction;
+            }
             switch (unit) {
                 .microsecond => {
                     try adjustMicroseconds(value, fraction, 1, itm);
@@ -817,14 +836,20 @@ fn mapped(err: Fail) Error {
     };
 }
 
-/// interval_in(text, typmod).
+/// interval_in(text, typmod) under IntervalStyle postgres.
 pub fn parse(input: []const u8, type_modifier: i32) Error!Value {
+    return parseStyled(input, type_modifier, false);
+}
+
+/// interval_in(text, typmod); `sql_standard` is IntervalStyle sql_standard
+/// (DecodeInterval's sign rule).
+pub fn parseStyled(input: []const u8, type_modifier: i32, sql_standard: bool) Error!Value {
     const range: i32 = if (type_modifier >= 0) rangeOf(type_modifier) else full_range;
     var fields: Fields = .{};
     var itm: Itm = .{};
     const first: ?Fail = blk: {
         parseFields(input, &fields) catch |err| break :blk err;
-        decodeInterval(&fields, range, &itm) catch |err| break :blk err;
+        decodeInterval(&fields, range, &itm, sql_standard) catch |err| break :blk err;
         break :blk null;
     };
     if (first) |err| {

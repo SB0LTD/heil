@@ -368,3 +368,95 @@ DROP ROLE w6m_dr;
 DROP ROLE pg_monitor;
 DROP TABLE w6m_t;
 DROP ROLE w6m_dr;
+
+-- program pg_input
+-- # PostgreSQL 16's soft input checks: the input function's error is the
+-- # result, not the statement's; other errors stay hard.
+SELECT pg_input_is_valid('34', 'int4');
+SELECT pg_input_is_valid('asdf', 'int4');
+SELECT pg_input_is_valid(NULL, 'int4');
+SELECT * FROM pg_input_error_info('1000000000000', 'int4');
+SELECT * FROM pg_input_error_info('34', 'int4');
+SELECT * FROM pg_input_error_info('100000', 'int2');
+SELECT * FROM pg_input_error_info('1e400000', 'numeric');
+SELECT * FROM pg_input_error_info('1234.567', 'numeric(7,4)');
+SELECT pg_input_is_valid('1234.567', 'numeric(8,4)');
+SELECT * FROM pg_input_error_info('0x1234.567', 'numeric');
+SELECT * FROM pg_input_error_info('{1,zed}', 'integer[]');
+SELECT pg_input_is_valid('{1,2', 'integer[]');
+SELECT * FROM pg_input_error_info('abcde', 'varchar(4)');
+SELECT * FROM pg_input_error_info('abcde', 'char(4)');
+SELECT * FROM pg_input_error_info('junk', 'bool');
+SELECT * FROM pg_input_error_info('1e1000', 'float8');
+SELECT * FROM pg_input_error_info('2018-13-01', 'date');
+SELECT * FROM pg_input_error_info('garbage', 'timestamptz');
+SELECT * FROM pg_input_error_info('{"a":1', 'json');
+SELECT * FROM pg_input_error_info('11', 'uuid');
+SELECT * FROM pg_input_error_info('01', 'bit(3)');
+SELECT message FROM pg_input_error_info('x', 'pg_catalog.int8');
+SELECT pg_input_error_info('x', 'int4');
+SELECT (pg_input_error_info('x', 'int4')).sql_error_code;
+CREATE DOMAIN positiveint AS int4 CHECK (VALUE > 0);
+SELECT pg_input_is_valid('1', 'positiveint');
+SELECT * FROM pg_input_error_info('-1', 'positiveint');
+SELECT * FROM pg_input_error_info('junk', 'positiveint');
+CREATE TYPE rainbow AS ENUM ('red', 'orange');
+SELECT * FROM pg_input_error_info('mauve', 'rainbow');
+CREATE TABLE pi (str text);
+INSERT INTO pi VALUES ('1'), ('x'), (NULL), ('99999999999');
+SELECT str, pg_input_is_valid(str, 'int4') AS ok, errinfo.sql_error_code FROM pi, LATERAL pg_input_error_info(str, 'int4') AS errinfo;
+-- # Input functions' own messages.
+SELECT * FROM pg_input_error_info('01010Z01', 'bit(8)');
+SELECT * FROM pg_input_error_info('x01010Z01', 'varbit');
+SELECT * FROM pg_input_error_info(E'\\xDeAdBeE', 'bytea');
+SELECT * FROM pg_input_error_info(E'\\xDeAdBeEx', 'bytea');
+SELECT * FROM pg_input_error_info(E'foo\\99bar', 'bytea');
+SELECT * FROM pg_input_error_info('192.168.198.200/24', 'cidr');
+SELECT * FROM pg_input_error_info('{0, 0, 0}', 'line');
+SELECT * FROM pg_input_error_info('(1, 1), (1, 1e400)', 'line');
+SELECT * FROM pg_input_error_info('''''', 'tsvector');
+SELECT * FROM pg_input_error_info('foo!', 'tsquery');
+SELECT * FROM pg_input_error_info('a <100000> b', 'tsquery');
+SELECT * FROM pg_input_error_info('{"a":1e1000000}', 'jsonb');
+SELECT * FROM pg_input_error_info('6874898-01-01', 'date');
+SELECT * FROM pg_input_error_info('garbage', 'timestamp');
+SELECT * FROM pg_input_error_info('2001-01-01 00:00 Nehwon/Lankhmar', 'timestamptz');
+-- # Zone names need the server's zone database (none in the contract).
+-- skip
+SELECT pg_input_is_valid('15:36:39 America/New_York', 'time');
+-- skip
+SELECT * FROM pg_input_error_info('15:36:39 America/New_York', 'timetz');
+-- skip
+SELECT pg_input_is_valid('2003-03-07 15:36:39 America/New_York', 'timetz');
+SELECT * FROM pg_input_error_info('(1,4', 'int4range');
+SELECT * FROM pg_input_error_info('(4,1)', 'int4range');
+SELECT * FROM pg_input_error_info('(4,zed)', 'int4range');
+SELECT * FROM pg_input_error_info('[2000-01-01,5874897-12-31]', 'daterange');
+SELECT * FROM pg_input_error_info('{[1,2], [4,5]', 'int4multirange');
+SELECT * FROM pg_input_error_info('{[1,2], [4,zed]}', 'int4multirange');
+SELECT * FROM pg_input_error_info('{,}', 'int4multirange');
+CREATE TYPE complex AS (r float8, i float8);
+SELECT * FROM pg_input_error_info('(1,zed)', 'complex');
+SELECT * FROM pg_input_error_info('(1,1e400)', 'complex');
+SELECT message FROM pg_input_error_info('<value>one</', 'xml');
+SELECT message FROM pg_input_error_info('<?xml version="1.0" standalone="y"?><foo/>', 'xml');
+SELECT * FROM pg_input_error_info(repeat('too_long', 32), 'rainbow');
+-- # A domain CHECK expression's own error is hard.
+CREATE DOMAIN weirdfloat AS float8 CHECK ((1 / value) < 10);
+SELECT * FROM pg_input_error_info('0.01', 'weirdfloat');
+SELECT * FROM pg_input_error_info('0', 'weirdfloat');
+-- # Hard errors: ZPM resolves the type name while binding (no RowDescription).
+-- skip
+SELECT pg_input_is_valid('1', 'no_such_type');
+-- skip
+SELECT pg_input_is_valid('1', 'int4 int4');
+-- program datetime_input
+-- # time_in / timestamp_in name their type "time" / "timestamp".
+SELECT 'garbage'::timestamp;
+SELECT 'T04'::time;
+SELECT 'garbage'::timetz;
+SELECT '2001-01-01 00:00 Nehwon/Lankhmar'::timestamptz;
+SELECT timestamp '2001-01-01 00:00' AT TIME ZONE 'Nehwon/Lankhmar';
+SELECT '1 day 1 day'::interval;
+SELECT '2147483648 days'::interval;
+SELECT '2147483647 years 12 months'::interval;

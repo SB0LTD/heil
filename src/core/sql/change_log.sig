@@ -263,6 +263,28 @@ pub const wide_format_version: u16 = 10;
 /// stay byte-identical.
 pub const inheritance_format_version: u16 = 11;
 const enum_array_type: u32 = 0xffff_fffc;
+/// Range types lane: a user range or multirange value type (or an array of
+/// one) in a column definition or a multirange value is this base plus its
+/// DataType ordinal (the typmod holds the range type's OID). Columns need
+/// definition format 9.
+const user_range_type_base: u32 = 0xffff_fe00;
+
+fn userRangeCode(data_type: types.DataType) u32 {
+    return user_range_type_base + @intFromEnum(data_type);
+}
+
+fn userRangeFromCode(code: u32) ?types.DataType {
+    if (code < user_range_type_base or code > user_range_type_base + 0xff) return null;
+    const data_type: types.DataType = @enumFromInt(code - user_range_type_base);
+    return if (types.userRangeValue(types.elementData(data_type) orelse data_type)) data_type else null;
+}
+
+/// A type code of a column or multirange value: a user range type's own
+/// code, else its PostgreSQL OID.
+fn typeCode(data_type: types.DataType) u32 {
+    if (types.userRangeValue(types.elementData(data_type) orelse data_type)) return userRangeCode(data_type);
+    return types.typeOid(data_type);
+}
 
 pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update = 4, delete = 5, catalog_counters = 6, create_sequence = 7, drop_sequence = 8, sequence = 9, truncate = 11, alter_table = 12, create_sequence_cached = 13, alter_sequence = 14, create_schema = 15, drop_schema = 16, catalog_counters_with_constraints = 17, create_owned_schema = 18, create_private_schema = 19, catalog_counters_with_defaults = 20, create_scoped_identity_sequence = 21, create_scoped_sequence = 22, alter_sequence_ownership = 23, create_scoped_serial_sequence = 24,
     // 16-bit table and column numbers (written only when a byte cannot hold them).
@@ -663,7 +685,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 .multirange => |*set| {
                     const MR = V.Multiranges;
                     try writer.int(u8, 40);
-                    try writer.int(u32, types.typeOid(MR.rangeType(set.slice())));
+                    try writer.int(u32, typeCode(MR.rangeType(set.slice())));
                     try writer.int(u16, @intCast(MR.count(set.slice())));
                     var it = MR.iterate(set.slice());
                     while (it.nextBytes()) |raw| {
@@ -754,7 +776,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 .array => |*items| {
                     const shape = V.Arrays.shape(items.slice());
                     try writer.int(u8, 21);
-                    try writer.int(u32, types.typeOid(shape.element));
+                    try writer.int(u32, typeCode(shape.element));
                     try writer.int(u8, @intCast(shape.ndim));
                     for (0..shape.ndim) |dim| {
                         try writer.int(u32, shape.dims[dim]);
@@ -845,7 +867,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const v11 = inheritanceDefinition(table);
             const wide = force_wide or wideDefinition(table);
             var v9 = wide;
-            for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type);
+            for (table.columns[0..table.column_count]) |*column| v9 = v9 or enumColumn(column.data_type) or userRangeColumn(column.data_type);
             var v8 = v9;
             for (table.columns[0..table.column_count]) |*column| v8 = v8 or columnExtended(column);
             var v7 = v8;
@@ -861,7 +883,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.number(wide, table.column_count);
             for (table.columns[0..table.column_count]) |*column| {
                 try writer.name(column.name.slice());
-                try writer.int(u32, if (column.data_type == .mysql_bigint_unsigned) mysql_unsigned_type else if (types.elementData(column.data_type) == .enum_value) enum_array_type else types.typeOid(column.data_type));
+                try writer.int(u32, if (column.data_type == .mysql_bigint_unsigned) mysql_unsigned_type else if (types.elementData(column.data_type) == .enum_value) enum_array_type else typeCode(column.data_type));
                 try writer.int(i32, column.typmod);
                 try writer.int(u8, @as(u8, @intFromBool(column.not_null)) | (@as(u8, @intFromBool(column.primary_key)) << 1) | (@as(u8, @intFromEnum(column.default_kind)) << 2) | (@as(u8, @intFromBool(column.virtual)) << 5));
                 const text = column.expression.slice();
@@ -983,6 +1005,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// An enum or enum-array column (definition format 9).
         fn enumColumn(data_type: types.DataType) bool {
             return data_type == .enum_value or types.elementData(data_type) == .enum_value;
+        }
+
+        /// A user range or multirange column (range types lane; format 9).
+        fn userRangeColumn(data_type: types.DataType) bool {
+            return types.userRangeValue(types.elementData(data_type) orelse data_type);
         }
 
         /// A column with a format-8 attribute (collation, constraint name, domain).
@@ -1521,6 +1548,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 if (column.collation >= first_oid and !scratch.object_overlay.collationLive(column.collation)) return error.ChangeRecordConflict;
                 // An enum column's type (its typmod) is a live enum.
                 if (enumColumn(column.data_type) and (column.typmod <= 0 or !scratch.object_overlay.enumLive(@intCast(column.typmod)))) return error.ChangeRecordConflict;
+                // A user range column's range type is live (range types lane).
+                if (userRangeColumn(column.data_type) and column.typmod > 0 and !scratch.object_overlay.rangeLive(@intCast(column.typmod))) return error.ChangeRecordConflict;
                 // A domain column's domain (or domain array type) is live
                 // (domains lane, B11 wave 6).
                 if (column.domain != 0 and !scratch.object_overlay.domainTypeLive(column.domain)) return error.ChangeRecordConflict;
@@ -2168,7 +2197,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// tag-49 ones; a record's array field (`nested`) holds flat records
         /// only, which V.validate requires of stored values too.
         fn decodeArray(reader: *Reader, nested: bool) Error!V.Cell {
-            const element = types.typeFromOid(try reader.int(u32)) orelse return error.InvalidChangeRecord;
+            const element_code = try reader.int(u32);
+            const element = userRangeFromCode(element_code) orelse types.typeFromOid(element_code) orelse return error.InvalidChangeRecord;
             if (types.elementData(element) != null) return error.InvalidChangeRecord;
             var shape: array.Shape = .{ .element = element, .ndim = try reader.int(u8) };
             if (shape.ndim > array.max_dims) return error.InvalidChangeRecord;
@@ -2213,7 +2243,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// canonical) before it is accepted.
         fn decodeRange(reader: *Reader) Error!V.Cell {
             const subtype = types.typeFromOid(try reader.int(u32)) orelse return error.InvalidChangeRecord;
-            if (types.rangeOfData(subtype) == null) return error.InvalidChangeRecord;
+            if (types.rangeOfData(subtype) == null and types.userRangeData(subtype, false) == null) return error.InvalidChangeRecord;
             const flags = try reader.int(u8);
             if (flags & ~@as(u8, 0x1f) != 0) return error.InvalidChangeRecord;
             const R = V.Ranges;
@@ -2342,8 +2372,9 @@ pub fn ChangeLog(comptime config: types.Config) type {
         /// ranges; replay rebuilds the multirange and accepts it only when
         /// the record was canonical (sorted, disjoint, non-adjacent).
         fn decodeMultirange(reader: *Reader) Error!V.Cell {
-            const range_type = types.typeFromOid(try reader.int(u32)) orelse return error.InvalidChangeRecord;
-            if (types.rangeSubtype(types.typeOfData(range_type)) == null) return error.InvalidChangeRecord;
+            const range_code = try reader.int(u32);
+            const range_type = userRangeFromCode(range_code) orelse types.typeFromOid(range_code) orelse return error.InvalidChangeRecord;
+            if (types.isArray(types.typeOfData(range_type)) or types.rangeSubtype(types.typeOfData(range_type)) == null) return error.InvalidChangeRecord;
             const MR = V.Multiranges;
             const total = try reader.int(u16);
             var set: V.Text = .{};
@@ -2648,6 +2679,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 const type_code = try reader.int(u32);
                 column.data_type = if (type_code == mysql_unsigned_type) .mysql_bigint_unsigned else if (type_code == enum_array_type and version >= enum_column_format_version)
                     types.arrayData(.enum_value).?
+                else if (version >= enum_column_format_version and userRangeFromCode(type_code) != null)
+                    userRangeFromCode(type_code).?
                 else
                     types.typeFromOid(type_code) orelse return error.UnsupportedLogVersion;
                 // Enum columns need format 9 (domains lane).

@@ -2491,6 +2491,84 @@ pub fn Eval(comptime config: types.Config) type {
             return err;
         }
 
+        /// pg_input_is_valid / pg_input_error_info (PostgreSQL 16 soft
+        /// input; binder typeInputCheck): the value (text) through the
+        /// input function of the call's cast target with its typmod, then
+        /// the domain's checks. A data exception or constraint violation
+        /// is soft: false, or its message, detail, hint and SQLSTATE from
+        /// the diagnostics record (which is then cleared, so the statement
+        /// does not report it); other errors are raised. A NULL value is
+        /// NULL (strict); a valid one is true, or a record of NULLs.
+        pub noinline fn inputCheck(ctx: *const Context, n: *const ast.Node, info: bool) Error!V.Cell {
+            if (n.planned_null) return .null_value;
+            const target = node(ctx, n.b);
+            const value = try eval(ctx, target.a);
+            if (value == .null_value) return .null_value;
+            if (value != .text) return error.TypeMismatch;
+            const input = value.text.slice();
+            // A scalar's typmod applies after its input function (the
+            // messages tell the two apart); arrays apply it per element.
+            var typmod_failure = false;
+            var bits: usize = 0;
+            const failure: ?Error = blk: {
+                if (target.kind == .cast and target.cast_type != .unknown and !target.flat_record_cast) {
+                    const ty = target.cast_type;
+                    const split = target.typmod >= 0 and !types.isArray(ty) and ty != .interval and ty != .record and !types.enumType(ty);
+                    const parsed = Io.parse(ty, if (split) -1 else target.typmod, input, ctx.session) catch |err| break :blk err;
+                    const converted = if (split) Io.applyTypmodIn(parsed, ty, target.typmod, Io.spillRegion(ctx.session)) catch |err| {
+                        typmod_failure = true;
+                        if (parsed == .bits) bits = parsed.bits.len;
+                        break :blk err;
+                    } else parsed;
+                    // A domain's CHECK that fails is soft; an error its
+                    // expression raises (division by zero ...) is not.
+                    if (target.domain_cast) coerceToDomain(ctx, target, &converted) catch |err| {
+                        if (err != error.CheckViolation and err != error.NotNullViolation) return err;
+                        break :blk err;
+                    };
+                } else {
+                    _ = eval(ctx, n.b) catch |err| break :blk err;
+                }
+                break :blk null;
+            };
+            const err = failure orelse {
+                if (!info) return .{ .boolean = true };
+                return inputErrorRecord(ctx, &.{ .null_value, .null_value, .null_value, .null_value });
+            };
+            const state = messages.softInputState(err) orelse return err;
+            var local_bytes: [512]u8 = undefined;
+            var local: messages.Report = .{ .bytes = &local_bytes };
+            const report = ctx.session.report orelse &local;
+            defer if (report.describes(err)) report.reset();
+            if (!info) return .{ .boolean = false };
+            const ty = if (target.kind == .cast and target.cast_type != .unknown) target.cast_type else target.ty;
+            if (typmod_failure and !report.describes(err)) messages.describeTypmod(report, err, ty, target.typmod, bits);
+            if (!report.describes(err)) messages.describeInput(report, err, ty, input);
+            if (!report.describes(err)) {
+                _ = report.begin(err);
+                messages.softInputMessage(report, err, messages.inputTypeName(ty), input);
+            }
+            const code = if (report.sqlstate()) |own| own[0..5] else state[0..];
+            var cells: [4]V.Cell = undefined;
+            for ([_]messages.Field{ .message, .detail, .hint }, 0..) |field, index| {
+                const text = report.text(field);
+                // A message quoting a long input is longer than a cell.
+                cells[index] = if (text.len == 0 and field != .message) .null_value else .{ .text = try Io.textIn(text, ctx.session) };
+            }
+            cells[3] = try textCell(code);
+            return inputErrorRecord(ctx, &cells);
+        }
+
+        /// pg_input_error_info's record (message, detail, hint, sql_error_code).
+        fn inputErrorRecord(ctx: *const Context, cells: *const [4]V.Cell) Error!V.Cell {
+            var out: V.Text = .{};
+            var builder = try Io.recordBuilder(&out, types.record_oid, ctx.session);
+            errdefer builder.discard();
+            for (cells) |*cell| try builder.append(types.dataTypeOf(.text), -1, cell);
+            try Io.finishRecord(&builder, ctx.session);
+            return .{ .record = out };
+        }
+
         /// dsqrt / numeric_sqrt of a negative number (messages lane).
         noinline fn negativeRoot(ctx: *const Context, err: Error) Error {
             if (err != error.InvalidArgumentForPowerFunction) return err;

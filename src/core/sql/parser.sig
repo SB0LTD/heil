@@ -756,6 +756,20 @@ pub fn Parser(comptime config: types.Config) type {
             return .{ .spec = spec, .end = end };
         }
 
+        /// A cast of `inner` to the type named by exactly source[start..end]
+        /// (pg_input_is_valid / pg_input_error_info's type name string,
+        /// PostgreSQL's parseTypeString): built-in names with typmods and
+        /// array brackets, or a user type name (domain, enum, composite);
+        /// its spans stay absolute in `source`.
+        pub fn parseCastTargetAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool, inner: u16) Error!u16 {
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source[0..end], .mode = .standard };
+            try self.advance();
+            if (self.current.kind == .end) return error.Syntax;
+            const id = try self.castTarget(inner);
+            if (self.current.kind != .end) return error.Syntax;
+            return id;
+        }
+
         pub const CompositeFieldAt = struct { name: ast.Ident, spec: TypeSpec, next: ?usize,
             /// A composite (or table row) type's `[schema.]name` (records
             /// lane): spec is `record` until the caller resolves it.
@@ -1948,11 +1962,12 @@ pub fn Parser(comptime config: types.Config) type {
             return true;
         }
 
-        /// COPY [BINARY] t [(columns)] FROM STDIN | COPY {t [(columns)] |
-        /// (query)} TO STDOUT, then [WITH] (option [arg], ...) or the
-        /// pre-9.0 option list (BINARY, DELIMITER [AS] 'c', NULL [AS] 's',
-        /// CSV, HEADER, QUOTE [AS] 'q', ESCAPE [AS] 'e'). Files, PROGRAM,
-        /// WHERE and FORCE_* options are outside the subset (0A000).
+        /// COPY [BINARY] t [(columns)] FROM {STDIN | 'file'} | COPY {t
+        /// [(columns)] | (query)} TO {STDOUT | 'file'}, then [WITH] (option
+        /// [arg], ...) or the pre-9.0 option list (BINARY, DELIMITER [AS]
+        /// 'c', NULL [AS] 's', CSV, HEADER, QUOTE [AS] 'q', ESCAPE [AS]
+        /// 'e'). PROGRAM parses (refused when bound); WHERE and FORCE_NULL /
+        /// FORCE_NOT_NULL options are outside the subset (0A000).
         fn copyStatement(self: *Self) Error!Ast.Copy {
             var out: Ast.Copy = .{};
             if (self.rawWord("binary")) {
@@ -1996,10 +2011,10 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("FROM")) {
                 if (out.query != null) return error.Syntax;
                 out.direction = .from;
-                if (!try self.takeRaw("stdin")) return if (self.current.kind == .string or self.rawWord("program")) error.UnsupportedStatement else error.Syntax;
+                if (!try self.takeRaw("stdin")) try self.copyFile(&out);
             } else if (try self.takeRaw("to")) {
                 out.direction = .to;
-                if (!try self.takeRaw("stdout")) return if (self.current.kind == .string or self.rawWord("program")) error.UnsupportedStatement else error.Syntax;
+                if (!try self.takeRaw("stdout")) try self.copyFile(&out);
             } else return error.Syntax;
             _ = try self.takeWord("WITH");
             if (try self.takeSymbol(.lparen)) {
@@ -2012,6 +2027,15 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.isWord("WHERE")) return error.UnsupportedStatement;
             try self.finish();
             return out;
+        }
+
+        /// copy_file_name: 'file' or PROGRAM 'command' (the binder refuses
+        /// programs; none is ever run).
+        fn copyFile(self: *Self, out: *Ast.Copy) Error!void {
+            if (try self.takeRaw("program")) out.program = true;
+            if (self.current.kind != .string) return error.Syntax;
+            out.file = self.current.quoted();
+            try self.advance();
         }
 
         fn copyString(self: *Self, out: *ast.CopyText) Error!void {
