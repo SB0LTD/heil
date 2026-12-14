@@ -205,6 +205,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-wide-columns", "tests/test_sql_wide_columns.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-wide-log", "tests/test_sql_wide_log.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-detached-row-json", "tests/test_sql_detached_row_json.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-detached-catalog", "tests/test_sql_detached_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-radix-join", "tests/test_sql_radix_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-top-n", "tests/test_sql_top_n.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-scan-budget", "tests/test_sql_scan_budget.sig", &.{importEntry("sql", "src/core/sql.sig")});

@@ -1,0 +1,135 @@
+//! A detached read answers a statement exactly as the database path does,
+//! or refuses it while it is prepared (the caller then runs it on the
+//! serialized lane). A server decides by timing which lane a statement
+//! takes (other sessions' locks, the reactor's lane), so a statement the
+//! detached lane answered differently would answer differently from run to
+//! run: domain casts, 'name'::regtype, privileges, XPath and definition
+//! texts did (PostgreSQL regression enum, domain, xml, xmlmap, privileges).
+//!
+//! A detached read also never reads the state of the statement writer that
+//! runs beside it (RamSQL phase 1): enum labels are read at the read's own
+//! snapshot, not at a writer's, whose uncommitted ALTER TYPE ... ADD VALUE
+//! it would otherwise see.
+const std = @import("std");
+const sql = @import("sql");
+const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 16, .work_rows = 128, .name_bytes = 64, .text_bytes = 256, .transactions = 4 });
+
+var db: DB = .{};
+var result: DB.Result = .{};
+var reader: DB.ReadContext = .{};
+var assertions: usize = 0;
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) {
+        std.debug.print("detached catalog assertion {d} failed\n", .{assertions});
+        return error.DetachedCatalogContract;
+    }
+}
+
+const Answer = struct {
+    failed: ?anyerror = null,
+    text: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn of(outcome: anyerror!void) Answer {
+        var answer: Answer = .{};
+        outcome catch |err| {
+            answer.failed = err;
+            return answer;
+        };
+        var w: std.Io.Writer = .fixed(&answer.text);
+        for (0..result.row_count) |row| {
+            for (result.row(row)[0..result.column_count]) |*cell| {
+                switch (cell.*) {
+                    .null_value => w.writeAll("NULL|") catch {},
+                    .integer => |value| w.print("{d}|", .{value}) catch {},
+                    .boolean => |value| w.print("{}|", .{value}) catch {},
+                    .text, .bpchar, .xml => |*text| w.print("{s}|", .{text.slice()}) catch {},
+                    else => w.print("<{s}>|", .{@tagName(cell.*)}) catch {},
+                }
+            }
+            w.writeAll("\n") catch {};
+        }
+        answer.len = w.end;
+        return answer;
+    }
+
+    fn same(a: *const Answer, b: *const Answer) bool {
+        if (a.failed != null or b.failed != null) return a.failed == b.failed;
+        return std.mem.eql(u8, a.text[0..a.len], b.text[0..b.len]);
+    }
+};
+
+/// Detached: refused at preparation, or the database path's answer.
+fn faithful(query: []const u8) !void {
+    const prepared = reader.prepare(&db, query, .{ .csn = db.csn });
+    const database = Answer.of(db.execute(query, &result));
+    if (prepared) |_| {
+        const detached = Answer.of(reader.run(&result));
+        if (!detached.same(&database)) {
+            std.debug.print("{s}\n  detached: {?} {s}\n  database: {?} {s}\n", .{ query, detached.failed, detached.text[0..detached.len], database.failed, database.text[0..database.len] });
+        }
+        try check(detached.same(&database));
+    } else |_| try check(true);
+}
+
+/// Refused while it is prepared (the caller's fallback).
+fn refused(query: []const u8) !void {
+    try check(std.meta.isError(reader.prepare(&db, query, .{ .csn = db.csn })));
+}
+
+pub fn main(init: std.process.Init) !void {
+    _ = init;
+    try db.execute("CREATE DOMAIN short_text AS varchar(5) CHECK (VALUE <> 'bad')", &result);
+    try db.execute("CREATE DOMAIN positive AS int NOT NULL CHECK (VALUE > 0)", &result);
+    try db.execute("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')", &result);
+    try db.execute("CREATE TABLE people (id INT PRIMARY KEY, name short_text, feeling mood, note TEXT DEFAULT 'n' || 'ote')", &result);
+    try db.execute("INSERT INTO people VALUES (1, 'Ada', 'ok'), (2, 'Lin', 'happy')", &result);
+    try db.execute("CREATE VIEW cheerful AS SELECT id, upper(name) AS shout FROM people WHERE feeling = 'happy'", &result);
+    try db.execute("CREATE INDEX people_note ON people (lower(note))", &result);
+
+    // Domain casts (CoerceToDomain through the database's domain hook).
+    try faithful("SELECT cast('12345' AS short_text)");
+    try faithful("SELECT cast('123456' AS short_text)");
+    try faithful("SELECT cast('bad' AS short_text)");
+    try faithful("SELECT cast(NULL AS positive)");
+    try faithful("SELECT 7::positive");
+    // A user type by name.
+    try faithful("SELECT count(*) FROM pg_enum WHERE enumtypid = 'mood'::regtype");
+    try faithful("SELECT to_regtype('mood') IS NULL");
+    try faithful("SELECT format_type('mood'::regtype, NULL)");
+    // Privileges and ACLs.
+    try faithful("SELECT has_table_privilege('people', 'SELECT')");
+    try faithful("SELECT pg_has_role('ramsql', 'MEMBER')");
+    // XPath and XMLEXISTS.
+    try faithful("SELECT xpath('/a/text()', '<a>x</a>')::text");
+    try faithful("SELECT xmlexists('//b' PASSING '<a><b/></a>')");
+    // Definitions: deparsed in the database's own parse pool, at the
+    // serialized statement's snapshot (a detached read refuses them).
+    try refused("SELECT definition FROM pg_views WHERE viewname = 'cheerful'");
+    try refused("SELECT indexdef FROM pg_indexes WHERE indexname = 'people_note'");
+    try refused("SELECT view_definition FROM information_schema.views WHERE table_name = 'cheerful'");
+    try refused("SELECT column_default FROM information_schema.columns WHERE table_name = 'people'");
+    try refused("SELECT attname FROM pg_attribute WHERE attnum > 0 LIMIT 1");
+    try faithful("SELECT definition FROM pg_views WHERE viewname = 'cheerful'");
+    // What the detached lane does answer stays the same.
+    try faithful("SELECT feeling FROM people ORDER BY id");
+    try faithful("SELECT id FROM people WHERE feeling = 'happy'");
+    try faithful("SELECT name, note FROM people WHERE id = 2");
+    try faithful("SELECT * FROM cheerful");
+    try faithful("SELECT xmlserialize(document '<a/>' AS text)");
+
+    // A writer's uncommitted ALTER TYPE ... ADD VALUE: a read beside it
+    // sees the committed labels only (PostgreSQL: 22P02 for 'calm').
+    const writer = try db.begin();
+    try db.statement(writer, "ALTER TYPE mood ADD VALUE 'calm'", &result, .{});
+    const calm = Answer.of(reader.execute(&db, "SELECT 'calm'::mood", .{ .csn = db.csn }, &result));
+    if (calm.failed == null) std.debug.print("uncommitted label read: {s}\n", .{calm.text[0..calm.len]});
+    try check(calm.failed != null and calm.failed.? == error.InvalidTextRepresentation);
+    try reader.execute(&db, "SELECT 'happy'::mood", .{ .csn = db.csn }, &result);
+    try check(result.row_count == 1);
+    db.abort(writer);
+
+    std.debug.print("{{\"suite\":\"sql-detached-catalog\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
+}

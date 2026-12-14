@@ -2458,6 +2458,20 @@ pub fn Database(comptime config: Config) type {
                 self.plan_reuses +%= 1;
                 return true;
             }
+            /// enum_out / enum_in of a detached read: labels at the read's
+            /// own snapshot (Database.detachedEnumSnapshot).
+            fn readEnumLabel(ptr: *anyopaque, type_oid: u32, key: u64, out: []u8) Error!usize {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return error.InvalidParameterValue;
+                return db.enumLabelText(type_oid, key, out, db.detachedEnumSnapshot(self.snapshot));
+            }
+
+            fn readEnumKey(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return error.InvalidParameterValue;
+                return db.enumKeyOf(type_oid, label, db.detachedEnumSnapshot(self.snapshot));
+            }
+
             fn installComposites(self: *Context) void {
                 self.composite_hook = .{ .ptr = self, .layout = &readCompositeLayout };
                 self.session.composites = &self.composite_hook;
@@ -2491,7 +2505,7 @@ pub fn Database(comptime config: Config) type {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
                 self.installComposites();
-                self.domain_hook=.{.ptr=@constCast(db),.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&enumLabelHook,.enum_key=&enumKeyHook};
+                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;
                 try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
@@ -2513,14 +2527,44 @@ pub fn Database(comptime config: Config) type {
                 if (!describe_only) for (self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
                     for (block.sources[0..block.source_count]) |*item| {
                         if (item.view == .pg_settings or item.view == .pg_cursors or item.sequence != null) return error.UnsupportedStatement;
-                        if (item.view) |view| if (monitorView(view)) return error.UnsupportedStatement;
+                        if (item.view) |view| if (monitorView(view) or writerStateView(view)) return error.UnsupportedStatement;
+                    }
+                    // Table functions whose rows come through the serialized
+                    // database hooks (ACLs, routines, transition tables) or
+                    // its XML scratch region.
+                    switch (block.series) {
+                        .acl_explode, .routine, .transition, .xml_table => return error.UnsupportedStatement,
+                        else => {},
                     }
                 };
                 // Metadata-only Describe does not call evaluation hooks.
+                // Everything a detached run cannot evaluate is refused here,
+                // where the caller still falls back to the serialized lane:
+                // an error at run time would be the statement's answer, and
+                // whether a statement runs detached depends on timing (other
+                // sessions' locks, the reactor's lane), so the same
+                // statement would answer differently from run to run.
                 if(!describe_only) for(self.workspace.nodes.nodes[0..self.workspace.nodes.len]) |node| {
                     if (node.ty == .regproc or types.elementType(node.ty) == .regproc) return error.UnsupportedStatement;
                     // A user type's regtype name needs the catalog hook (S071).
                     if (node.ty == .regtype or types.elementType(node.ty) == .regtype) return error.UnsupportedStatement;
+                    // CoerceToDomain checks through the database's domain hook.
+                    if (node.domain_cast) return error.UnsupportedStatement;
+                    switch(node.func) {
+                        // User type names, role names, deparsed expressions,
+                        // privileges and ACLs: the serialized catalog hook.
+                        .to_regtype,.regtype_in,.regtype_out,.format_type,.pg_get_expr,.pg_get_userbyid,.pg_get_ruledef,.makeaclitem,
+                        .has_table_privilege,.has_column_privilege,.has_any_column_privilege,.has_schema_privilege,
+                        .has_sequence_privilege,.has_type_privilege,.pg_has_role,.has_database_privilege,.has_function_privilege,
+                        .has_language_privilege,.has_foreign_data_wrapper_privilege,.has_server_privilege,.has_tablespace_privilege,
+                        .has_parameter_privilege,.has_largeobject_privilege,.row_security_active=>return error.UnsupportedStatement,
+                        // XPath, XMLEXISTS and the table mappings (query_to_xml,
+                        // ...) use the database's XML scratch and query hook;
+                        // XMLSERIALIZE ... INDENT reparses in that scratch.
+                        .xml_call,.xmltable=>return error.UnsupportedStatement,
+                        .xmlserialize=>if (node.integer & 2 != 0) return error.UnsupportedStatement,
+                        else=>{},
+                    }
                     switch(node.func) {
                         .nextval,.currval,.setval,.lastval,.identity_next,.lo_create,.lo_creat,.lo_unlink,.lo_from_bytea,.lo_get,.lo_truncate,.lo_truncate64,.lo_import,.lo_export=>return error.UnsupportedStatement,
                         // These catalog lookups use the serialized database hook.
@@ -2876,7 +2920,7 @@ pub fn Database(comptime config: Config) type {
                 _ = self.valueLimit(db);
                 try X.selectPrimaryKey(table, &plan.select, plan.projection[0..plan.select.count], key, snapshot, result, &self.session);
                 result.recordIdentities();
-                try db.enumResult(result);
+                try db.enumResultAt(result, db.detachedEnumSnapshot(snapshot));
                 if (db.value_heap.enabled()) try VS.ownResult(result);
             }
 
@@ -3097,7 +3141,7 @@ pub fn Database(comptime config: Config) type {
                     .cached => unreachable,
                 }
                 result.recordIdentities();
-                try db.enumResult(result);
+                try db.enumResultAt(result, db.detachedEnumSnapshot(self.snapshot));
                 // Value-heap lane: the result owns its out-of-line values
                 // before the caller releases the read gate.
                 if (db.value_heap.enabled()) try VS.ownResult(result);
@@ -3241,7 +3285,7 @@ pub fn Database(comptime config: Config) type {
                     },
                 }
                 result.recordIdentities();
-                try db.enumResult(result);
+                try db.enumResultAt(result, db.detachedEnumSnapshot(self.snapshot));
             }
             fn readViewRows(pointer:*anyopaque,view:catalog_module.View,sink:*X.RowSink) Error!void {
                 const context:*Context=@ptrCast(@alignCast(pointer));
@@ -11461,24 +11505,37 @@ pub fn Database(comptime config: Config) type {
 
         // ---- enum values (domains lane, B11 wave 6) ---------------------------
 
-        /// The visible version of enum type `oid`; labels are never removed,
-        /// so the latest committed one (and this statement's own) names every
-        /// stored value.
-        fn enumObject(self: *const Self, oid: u32) ?*const O.Object {
+        /// The snapshot enum labels are read at: labels are never removed,
+        /// so the latest committed version (and this statement's own) names
+        /// every stored value. The serialized statement's routine snapshot.
+        fn enumSnapshot(self: *const Self) Snapshot {
             var snap = self.routine_snap;
             snap.csn = @max(snap.csn, self.csn);
+            return snap;
+        }
+
+        /// A detached read's enum snapshot: the latest committed version
+        /// only. The routine snapshot belongs to the statement writer that
+        /// runs beside the read (its own uncommitted ALTER TYPE ... ADD VALUE
+        /// included), so a read never looks at it.
+        fn detachedEnumSnapshot(self: *const Self, read: Snapshot) Snapshot {
+            return .{ .csn = @max(read.csn, self.csn) };
+        }
+
+        /// The visible version of enum type `oid` at `snap`.
+        fn enumObject(self: *const Self, oid: u32, snap: Snapshot) ?*const O.Object {
             const index = self.catalog_objects.byOid(.enum_type, oid, snap) orelse return null;
             return &self.catalog_objects.items[index];
         }
 
         fn enumLabelHook(ptr: *anyopaque, type_oid: u32, key: u64, out: []u8) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
-            return self.enumLabelText(type_oid, key, out);
+            return self.enumLabelText(type_oid, key, out, self.enumSnapshot());
         }
 
         fn enumKeyHook(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
-            return self.enumKeyOf(type_oid, label);
+            return self.enumKeyOf(type_oid, label, self.enumSnapshot());
         }
 
         fn domainUnavailableHook(ptr: *anyopaque, oid: u32, cell: *const anyopaque) Error!void {
@@ -11496,8 +11553,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// enum_out: the label of (type, sort key).
-        fn enumLabelText(self: *const Self, type_oid: u32, key: u64, out: []u8) Error!usize {
-            const object = self.enumObject(type_oid) orelse return error.UndefinedObject;
+        fn enumLabelText(self: *const Self, type_oid: u32, key: u64, out: []u8, snap: Snapshot) Error!usize {
+            const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
             var entries = object.enumEntries();
             while (entries.next()) |entry| if (entry.key == key) {
                 if (entry.label.len > out.len) return error.TextCapacity;
@@ -11509,11 +11566,11 @@ pub fn Database(comptime config: Config) type {
 
         /// enum_in: 22P02 for no such label; 55P04 for a label this
         /// transaction added to a type created before it (PostgreSQL 12+).
-        fn enumKeyOf(self: *const Self, type_oid: u32, label: []const u8) Error!u64 {
-            const object = self.enumObject(type_oid) orelse return error.UndefinedObject;
+        fn enumKeyOf(self: *const Self, type_oid: u32, label: []const u8, snap: Snapshot) Error!u64 {
+            const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
             var entries = object.enumEntries();
             while (entries.next()) |entry| if (types.same(entry.label, label)) {
-                if (object.xmin_csn == 0 and !self.enumLabelCommitted(object.oid, entry.key)) return error.UnsafeNewEnumValueUsage;
+                if (object.xmin_csn == 0 and !self.enumLabelCommitted(object.oid, entry.key, snap)) return error.UnsafeNewEnumValueUsage;
                 return entry.key;
             };
             return error.InvalidTextRepresentation;
@@ -11521,8 +11578,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Whether the committed version of enum `oid` this transaction
         /// replaced holds `key` (true when the type itself is new).
-        fn enumLabelCommitted(self: *const Self, oid: u32, key: u64) bool {
-            const snap = self.routine_snap;
+        fn enumLabelCommitted(self: *const Self, oid: u32, key: u64, snap: Snapshot) bool {
             for (&self.catalog_objects.items) |*o| {
                 if (!o.used or o.kind != .enum_type or o.oid != oid or o.xmin_csn == 0) continue;
                 if (o.xmax.epoch == 0 or !snap.own(o.xmax)) continue;
@@ -11537,6 +11593,10 @@ pub fn Database(comptime config: Config) type {
         /// label and the column reports its enum type (an array column its
         /// array type), as enum_out and RowDescription do in PostgreSQL.
         pub fn enumResult(self: *const Self, result: *Result) Error!void {
+            return self.enumResultAt(result, self.enumSnapshot());
+        }
+
+        fn enumResultAt(self: *const Self, result: *Result, snap: Snapshot) Error!void {
             for (0..result.column_count) |column| {
                 const data_type = result.column_types[column];
                 const scalar = data_type == .enum_value;
@@ -11548,7 +11608,7 @@ pub fn Database(comptime config: Config) type {
                         .enum_value => |label| {
                             if (type_oid == 0) type_oid = label.type_oid;
                             var text: Text = .{};
-                            text.len = try self.enumLabelText(label.type_oid, label.key, &text.bytes);
+                            text.len = try self.enumLabelText(label.type_oid, label.key, &text.bytes, snap);
                             cell.* = .{ .text = text };
                         },
                         .array => |*items| {
@@ -11565,7 +11625,7 @@ pub fn Database(comptime config: Config) type {
                                 }
                                 if (type_oid == 0) type_oid = element.enum_value.type_oid;
                                 var text: Text = .{};
-                                text.len = try self.enumLabelText(element.enum_value.type_oid, element.enum_value.key, &text.bytes);
+                                text.len = try self.enumLabelText(element.enum_value.type_oid, element.enum_value.key, &text.bytes, snap);
                                 const item: Cell = .{ .text = text };
                                 try writer.append(&item);
                             }
@@ -18200,6 +18260,23 @@ pub fn Database(comptime config: Config) type {
                 .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
                 .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes => true,
                 .ramsql_stat_server, .ramsql_stat_memory => true,
+                else => false,
+            };
+        }
+
+        /// Catalog views whose rows a detached read cannot build from its
+        /// own state: they deparse stored text (view, index and default
+        /// expressions) in the database's own parse pool at the serialized
+        /// statement's snapshot and search path, or tell the session's
+        /// temporary schema from others' by the installed session
+        /// (information_schema). A statement writer runs beside detached
+        /// reads (RamSQL phase 1): that pool, snapshot and session are the
+        /// writer's, in use, so such a read would see its catalog at the
+        /// writer's snapshot and append to the writer's parse tree.
+        fn writerStateView(view: catalog_module.View) bool {
+            if (information_schema.isInformationSchema(view)) return true;
+            return switch (view) {
+                .pg_index, .pg_indexes, .pg_views, .pg_matviews, .pg_attribute => true,
                 else => false,
             };
         }
@@ -26059,9 +26136,23 @@ pub fn Database(comptime config: Config) type {
                         // A partitioned or inheritance parent: every member
                         // (ONLY: the parent alone).
                         if (!item.only and (table.relkind == 'p' or self.hasChildren(table.oid, snap))) {
-                            for (0..config.tables) |member| {
-                                if (member == index or !self.tables[member].live or self.tables[member].relkind == 'p') continue;
-                                if (!self.descendsFrom(member, table.oid) or self.catalog.findIn(self.tables[member].namespace, self.tables[member].name.slice(), snap) == null) continue;
+                            // Members in OID order (find_all_inheritors), not
+                            // table slot order: slots are reused as other
+                            // sessions drop tables, so slot order (and the
+                            // order of the skipped members' warnings) would
+                            // change from run to run.
+                            var after: u32 = 0;
+                            while (true) {
+                                var next: ?usize = null;
+                                for (0..config.tables) |member| {
+                                    const candidate = &self.tables[member];
+                                    if (member == index or !candidate.live or candidate.relkind == 'p' or candidate.oid <= after) continue;
+                                    if (next) |earlier| if (candidate.oid >= self.tables[earlier].oid) continue;
+                                    if (!self.descendsFrom(member, table.oid) or self.catalog.findIn(candidate.namespace, candidate.name.slice(), snap) == null) continue;
+                                    next = member;
+                                }
+                                const member = next orelse break;
+                                after = self.tables[member].oid;
                                 try self.maintainTable(slot, member, spec, true, snap);
                             }
                         }
