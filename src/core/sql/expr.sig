@@ -1539,7 +1539,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .ts_numnode => return .{ .integer = @intCast(try TS.queryItemCount(args[0].tsquery.slice())) },
                 .ts_querytree => {
                     try TS.queryTree(args[0].tsquery.slice(), &out);
-                    return textCell(out.slice());
+                    return .{ .text = try Io.textIn(out.slice(), ctx.session) };
                 },
                 .ts_strip => try TS.editVector(args[0].tsvector.slice(), .strip, &out),
                 .ts_setweight => {
@@ -1593,7 +1593,7 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 else => return error.UnsupportedStatement,
             }
-            return .{ .tsvector = (try textCell(out.slice())).text };
+            return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
         }
 
         fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {
@@ -1749,7 +1749,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (n.ty == .tsvector) {
                         var out: Io.TextSearch.Out = .{};
                         try Io.TextSearch.concatVectors(left.tsvector.slice(), right.tsvector.slice(), &out);
-                        return .{ .tsvector = (try textCell(out.slice())).text };
+                        return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
                     }
                     if (n.ty == .jsonb) {
                         var out: J.Buffer = .{};
@@ -2121,13 +2121,13 @@ pub fn Eval(comptime config: types.Config) type {
                     switch (n.func) {
                         .to_tsvector => {
                             try TS.toVector(text, ts_config, &out, ctx.session.control);
-                            return .{ .tsvector = (try textCell(out.slice())).text };
+                            return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
                         },
                         .to_tsquery => try TS.toQuery(text, .to, ts_config, &out),
                         .plainto_tsquery => try TS.toQuery(text, .plain, ts_config, &out),
                         else => try TS.toQuery(text, .phrase, ts_config, &out),
                     }
-                    return .{ .tsquery = (try textCell(out.slice())).text };
+                    return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
                 },
                 .regexp_like => {
                     const subject = try eval(ctx, n.b);

@@ -22,6 +22,7 @@ const storage = @import("storage.sig");
 const stack_guard = @import("stack_guard.sig");
 const expr = @import("expr.sig");
 const catalog = @import("catalog.sig");
+const text_search_module = @import("text_search.sig");
 const value = @import("value.sig");
 const sequence = @import("sequence.sig");
 const parser = @import("parser.sig");
@@ -1312,6 +1313,9 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Series = enum { none, integer, numeric, timestamp,
             // JSON_TABLE (B11 json-agg lane): `function` is the table node.
             json_table, partition_ancestors, options_to_table, unnest,
+            // ts_token_type / ts_parse / ts_debug: `function` is the call,
+            // its `integer` the text_search.SetFunction.
+            text_search,
             // aclexplode(aclitem[]): grantor, grantee, privilege_type,
             // is_grantable per privilege of each item.
             acl_explode,
@@ -3566,6 +3570,15 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .pg_get_sequence_data => return typeSequenceData(context, n, args[0..count]),
                 .pg_input_is_valid, .pg_input_error_info => return typeInputCheck(context, scope, n, args[0..count], f),
+                .tsquery_and, .tsquery_or => return builtinSignature(context, n, args[0..count], &[_]T{ .tsquery, .tsquery }, .tsquery),
+                .tsquery_not => return builtinSignature(context, n, args[0..count], &[_]T{.tsquery}, .tsquery),
+                .tsquery_phrase => {
+                    if (count == 3) return builtinSignature(context, n, args[0..count], &[_]T{ .tsquery, .tsquery, .int4 }, .tsquery);
+                    return builtinSignature(context, n, args[0..count], &[_]T{ .tsquery, .tsquery }, .tsquery);
+                },
+                .tsq_mcontains, .tsq_mcontained => return builtinSignature(context, n, args[0..count], &[_]T{ .tsquery, .tsquery }, .boolean),
+                // ts_lexize(regdictionary, text): the dictionary by name.
+                .ts_lexize => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, types.arrayType(.text).?),
                 _ => return error.UndefinedFunction,
             }
         }
@@ -7964,6 +7977,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, scope, n.b);
                     n.constant = isConstant(context, n.a) and isConstant(context, n.b);
                     if (try trigramOperator(context, n)) return;
+                    if (try tsqueryOperator(context, n)) return;
                     if (try extOperator(context, n)) return;
                     if (try geometryOperator(context, n)) return;
                     if (try multirangeOperator(context, n)) return;
@@ -9784,6 +9798,36 @@ pub fn Binder(comptime config: types.Config) type {
             n.b = left;
             n.ty = if (f == .similarity_op) .boolean else .float4;
             n.constant = n.func != .builtin_volatile and isConstant(context, left) and isConstant(context, right);
+            return true;
+        }
+
+        /// tsquery && tsquery, tsquery || tsquery, tsquery @> tsquery and
+        /// tsquery <@ tsquery (tsquery_and, tsquery_or, tsq_mcontains,
+        /// tsq_mcontained): one side a tsquery, the other a tsquery or
+        /// untyped.
+        fn tsqueryOperator(context: *const Context, n: *ast.Node) Error!bool {
+            const f: FB.Fn = switch (n.op) {
+                .overlap => .tsquery_and,
+                .concat => .tsquery_or,
+                .contains => .tsq_mcontains,
+                .contained => .tsq_mcontained,
+                else => return false,
+            };
+            const left_ty = context.node(n.a).ty;
+            const right_ty = context.node(n.b).ty;
+            if (left_ty != .tsquery and right_ty != .tsquery) return false;
+            if ((left_ty != .tsquery and left_ty != .unknown) or (right_ty != .tsquery and right_ty != .unknown)) return false;
+            const left = try convert(context, n.a, .tsquery, -1, .implicit);
+            const right = try convert(context, n.b, .tsquery, -1, .implicit);
+            context.node(left).next = right;
+            context.node(right).next = none;
+            n.kind = .function;
+            n.func = FB.funcOf(FB.volatility(f));
+            n.integer = @intFromEnum(f);
+            n.a = none;
+            n.b = left;
+            n.ty = if (f == .tsq_mcontains or f == .tsq_mcontained) .boolean else .tsquery;
+            n.constant = isConstant(context, left) and isConstant(context, right);
             return true;
         }
 
@@ -14226,6 +14270,41 @@ pub fn Binder(comptime config: types.Config) type {
             return context.pool.add(cast);
         }
 
+        /// ts_token_type(parser), ts_parse(parser, text) and ts_debug([config,]
+        /// text): the parser and configuration are text (or an OID for
+        /// the parser), checked when the rows are made. Returns the first
+        /// column's type.
+        fn bindTextSearchSet(context: *const Context, scope: *const Scope, call: *ast.Node, which: text_search_module.SetFunction) Error!ast.Type {
+            if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
+            var args: [2]u16 = undefined;
+            var count: usize = 0;
+            var arg = call.b;
+            while (arg != none) : (arg = context.node(arg).next) {
+                if (count == args.len) return error.UndefinedFunction;
+                try typeExpr(context, scope, arg);
+                args[count] = arg;
+                count += 1;
+            }
+            const wanted: usize = switch (which) {
+                .token_type => 1,
+                .parse => 2,
+                .debug => if (count == 1) 1 else 2,
+            };
+            if (count != wanted) return error.UndefinedFunction;
+            for (args[0..count], 0..) |id, index| {
+                const ty = context.node(id).ty;
+                // The parser may be named or given by OID.
+                const target: ast.Type = if (index == 0 and which != .debug and (ty == .oid or ty == .int4 or ty == .int8)) .oid else .text;
+                if (ty != .unknown and !value.castable(ty, target, .implicit)) return error.UndefinedFunction;
+                args[index] = try convert(context, id, target, -1, .implicit);
+            }
+            call.b = args[0];
+            for (args[0..count], 0..) |id, index| context.node(id).next = if (index + 1 < count) args[index + 1] else none;
+            call.integer = @intFromEnum(which);
+            call.ty = if (which == .debug) .text else .int4;
+            return call.ty;
+        }
+
         /// A function in FROM (B11) as a plan of its own: generate_series
         /// over int4/int8/numeric (optional step) or timestamp[tz] with an
         /// interval step, otherwise any scalar function (one row). Arguments
@@ -14290,6 +14369,11 @@ pub fn Binder(comptime config: types.Config) type {
                 const f = JS.lookup(name.slice()).?;
                 try typeJsonSetCall(context, &inner, call, f);
                 return bindJsonSetFrom(context, id, item, call, f, name);
+            } else if (context.dialect == .postgres and !call.name.quoted and text_search_module.setFunctionByName(name.slice()) != null and
+                (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
+            {
+                ty = try bindTextSearchSet(context, &inner, call, text_search_module.setFunctionByName(name.slice()).?);
+                series = .text_search;
             } else if (item.schema == null and context.dialect == .postgres and ast.setFunction(functionName(context, call))) {
                 // regexp_matches / regexp_split_to_table (wave 4 text-json).
                 if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
@@ -14376,6 +14460,28 @@ pub fn Binder(comptime config: types.Config) type {
                     p.typmods[column] = -1;
                 }
                 p.count = 4;
+            }
+            if (series == .text_search) {
+                const which: text_search_module.SetFunction = @enumFromInt(@as(u8, @intCast(call.integer)));
+                const text_array = types.arrayType(.text).?;
+                const names: []const []const u8 = switch (which) {
+                    .token_type => &.{ "tokid", "alias", "description" },
+                    .parse => &.{ "tokid", "token" },
+                    .debug => &.{ "alias", "description", "token", "dictionaries", "dictionary", "lexemes" },
+                };
+                const column_types: []const ast.Type = switch (which) {
+                    .token_type => &.{ .int4, .text, .text },
+                    .parse => &.{ .int4, .text },
+                    .debug => &.{ .text, .text, .text, text_array, .text, text_array },
+                };
+                try roomColumns(context, p, names.len);
+                for (0..names.len) |column| {
+                    if (column != 0) p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = column_types[column], .constant = true });
+                    p.names[column] = literalName(names[column]);
+                    p.tys[column] = column_types[column];
+                    p.typmods[column] = -1;
+                }
+                p.count = names.len;
             }
             if (series == .options_to_table) {
                 try roomColumns(context, p, 2);

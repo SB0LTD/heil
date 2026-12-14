@@ -1012,6 +1012,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .xml_table) return self.xmlTableRows(p, outer);
                 if (p.series == .partition_ancestors) return self.partitionAncestorRows(p, &ctx);
                 if (p.series == .options_to_table) return self.optionRows(p, &ctx);
+                if (p.series == .text_search) return self.textSearchRows(p, &ctx);
                 if (p.series == .acl_explode) return self.aclRows(p, &ctx);
                 if (p.series == .unnest) return self.unnestRows(p, &ctx);
                 if (p.series == .routine) return self.routineRows(p, &ctx);
@@ -1060,7 +1061,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .options_to_table, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
+                    .none, .json_table, .partition_ancestors, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
                 }
                 if (direction == 0) return error.InvalidParameterValue;
                 var current = args[0];
@@ -1206,6 +1207,94 @@ pub fn Exec(comptime config: types.Config) type {
                     row_cells[0] = try E.textCell(option[0 .. separator orelse option.len]);
                     row_cells[1] = if (separator) |index| try E.textCell(option[index + 1 ..]) else .null_value;
                     if (p.ordinality) row_cells[2] = .{ .integer = @as(i64, rows.count) + 1 };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            /// ts_token_type, ts_parse and ts_debug (wparser.c, the ts_debug
+            /// SQL function): the default parser's token types, the tokens
+            /// of a text, or each token with the configuration's dictionary
+            /// and its lexemes (NULL without a dictionary, {} for a stop
+            /// word).
+            fn textSearchRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {
+                const TSM = @import("text_search.sig");
+                const TS = Io.TextSearch;
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                const call = &self.pool.nodes[p.function];
+                const which: TSM.SetFunction = @enumFromInt(@as(u8, @intCast(call.integer)));
+                var args: [2]V.Cell = undefined;
+                var count: usize = 0;
+                var item = call.b;
+                while (item != none) : (item = self.pool.nodes[item].next) {
+                    args[count] = try E.eval(ctx, item);
+                    if (args[count] == .null_value) return self.finish(p, rows);
+                    count += 1;
+                }
+                var config: TSM.Config = if (ctx.session.text_search_config == 0) .simple else .english;
+                if (which == .debug) {
+                    if (count == 2) config = try TSM.configByNameImpl(args[0].text.slice());
+                } else if (args[0] == .text) {
+                    const name = args[0].text.slice();
+                    if (!TSM.defaultParserName(name)) {
+                        if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("text search parser \"{s}\" does not exist", .{name});
+                        return error.UndefinedObject;
+                    }
+                } else if (args[0] != .integer or args[0].integer != TSM.default_parser_oid) {
+                    if (ctx.session.report) |report| _ = report.begin(error.UndefinedObject).message("cache lookup failed for text search parser {d}", .{if (args[0] == .integer) args[0].integer else 0});
+                    return error.UndefinedObject;
+                }
+                const ordinal = p.width - 1;
+                if (which == .token_type) {
+                    for (TSM.token_kinds, 1..) |kind, id| {
+                        const at = try self.cells(p.width);
+                        const row_cells = self.work.cells[at..][0..p.width];
+                        row_cells[0] = .{ .integer = @intCast(id) };
+                        row_cells[1] = try E.textCell(kind.alias);
+                        row_cells[2] = try E.textCell(kind.description);
+                        if (p.ordinality) row_cells[ordinal] = .{ .integer = @as(i64, rows.count) + 1 };
+                        try self.push(&rows, at);
+                    }
+                    return self.finish(p, rows);
+                }
+                var parser = TSM.Parser.init(args[count - 1].text.slice());
+                var buffer: TS.WordBuffer = undefined;
+                var stemmed: TS.StemBuffer = undefined;
+                while (try parser.next()) |token| {
+                    try self.session.checkpoint();
+                    const at = try self.cells(p.width);
+                    const row_cells = self.work.cells[at..][0..p.width];
+                    if (which == .parse) {
+                        row_cells[0] = .{ .integer = token.kind };
+                        row_cells[1] = .{ .text = try Io.textIn(token.bytes, ctx.session) };
+                    } else {
+                        const kind = TSM.tokenKind(token.kind) orelse return error.InternalError;
+                        row_cells[0] = try E.textCell(kind.alias);
+                        row_cells[1] = try E.textCell(kind.description);
+                        row_cells[2] = .{ .text = try Io.textIn(token.bytes, ctx.session) };
+                        const dictionary = TSM.configDictionary(config, token.kind);
+                        var dictionaries: V.Text = .{};
+                        var listed = try V.Arrays.Writer.begin(&dictionaries, &.{ .element = .text, .ndim = if (dictionary == null) 0 else 1, .dims = .{ if (dictionary == null) 0 else 1, 0, 0, 0, 0, 0 } });
+                        if (dictionary) |chosen| {
+                            const name = try E.textCell(TSM.dictionaryName(chosen));
+                            try listed.append(&name);
+                        }
+                        row_cells[3] = .{ .array = dictionaries };
+                        row_cells[4] = .null_value;
+                        row_cells[5] = .null_value;
+                        if (dictionary) |chosen| {
+                            row_cells[4] = try E.textCell(TSM.dictionaryName(chosen));
+                            const lexeme = try TS.lexizeWord(chosen, token.bytes, &buffer, &stemmed);
+                            var lexemes: V.Text = .{};
+                            var writer = try V.Arrays.Writer.begin(&lexemes, &.{ .element = .text, .ndim = if (lexeme == null) 0 else 1, .dims = .{ if (lexeme == null) 0 else 1, 0, 0, 0, 0, 0 } });
+                            if (lexeme) |word| {
+                                const cell = try E.textCell(word);
+                                try writer.append(&cell);
+                            }
+                            row_cells[5] = .{ .array = lexemes };
+                        }
+                    }
+                    if (p.ordinality) row_cells[ordinal] = .{ .integer = @as(i64, rows.count) + 1 };
                     try self.push(&rows, at);
                 }
                 return self.finish(p, rows);

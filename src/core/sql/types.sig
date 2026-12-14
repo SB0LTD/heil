@@ -1985,7 +1985,7 @@ pub fn Values(comptime config: Config) type {
         /// arrays and records keep their element-wise tags 21, 57 and 49).
         pub fn storableOutOfLine(value: *const Cell) bool {
             return switch (value.*) {
-                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record, .numeric => true,
+                .text, .jsonb, .bpchar, .bytea, .xml, .array, .record, .numeric, .tsvector, .tsquery => true,
                 else => false,
             };
         }
