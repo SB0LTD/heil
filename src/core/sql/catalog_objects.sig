@@ -130,6 +130,12 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// An installed extension (pg_extension row): oid, schema (`target`),
     /// owner, name (the extension's), `flags` its version ordinal.
     extension = 107,
+    // Range types lane: CREATE TYPE ... AS RANGE. A range type (name, its
+    // array name, then the RangeInfo payload) and the multirange type it
+    // makes (name, its array name, then the range type's OID); each takes
+    // two OIDs, the multirange right after its range.
+    range_type = 112,
+    multirange_type = 113,
     _ };
 
 /// Kind numbers of the domains lane (B11 wave 6).
@@ -279,7 +285,49 @@ pub fn publicationRelationKind(kind: u8) bool {
 }
 
 pub fn userType(kind: Kind) bool {
-    return kind == .domain or kind == .enum_type or kind == .composite_type;
+    return kind == .domain or kind == .enum_type or kind == .composite_type or rangeKind(kind);
+}
+
+/// A range or multirange type object (range types lane).
+pub fn rangeKind(kind: Kind) bool {
+    return kind == .range_type or kind == .multirange_type;
+}
+
+/// A range type's pg_range facts: its subtype (pg_type OID, possibly a
+/// domain), the value type its values take (a types.userRangeData range),
+/// its collation, subtype_diff and subtype_opclass (0: none / default).
+pub const RangeInfo = struct {
+    subtype_oid: u32 = 0,
+    value: types.DataType = .ur_int4,
+    collation: u32 = 0,
+    diff: u32 = 0,
+    opclass: u32 = 0,
+};
+pub const range_info_bytes: usize = 17;
+/// A multirange object's payload: its range type's OID.
+pub const multirange_info_bytes: usize = 4;
+
+pub fn encodeRangeInfo(info: RangeInfo, out: *[range_info_bytes]u8) void {
+    const std_mem = @import("std").mem;
+    std_mem.writeInt(u32, out[0..4], info.subtype_oid, .little);
+    out[4] = @intFromEnum(info.value);
+    std_mem.writeInt(u32, out[5..9], info.collation, .little);
+    std_mem.writeInt(u32, out[9..13], info.diff, .little);
+    std_mem.writeInt(u32, out[13..17], info.opclass, .little);
+}
+
+pub fn decodeRangeInfo(bytes: []const u8) ?RangeInfo {
+    if (bytes.len != range_info_bytes) return null;
+    const std_mem = @import("std").mem;
+    const value: types.DataType = @enumFromInt(bytes[4]);
+    if (!types.userRangeValue(value) or types.userMultirangeData(value)) return null;
+    return .{
+        .subtype_oid = std_mem.readInt(u32, bytes[0..4], .little),
+        .value = value,
+        .collation = std_mem.readInt(u32, bytes[5..9], .little),
+        .diff = std_mem.readInt(u32, bytes[9..13], .little),
+        .opclass = std_mem.readInt(u32, bytes[13..17], .little),
+    };
 }
 
 pub const enum_label_bytes: usize = 63;
@@ -846,6 +894,22 @@ pub const Owned = struct {
 };
 pub const CreateEnum = struct { name: Qualified, labels: Span };
 pub const CreateComposite = struct { name: Qualified, fields: Span };
+/// CREATE TYPE name AS RANGE (SUBTYPE = type [, SUBTYPE_OPCLASS = name]
+/// [, COLLATION = name] [, CANONICAL = name] [, SUBTYPE_DIFF = name]
+/// [, MULTIRANGE_TYPE_NAME = name]) (range types lane). `subtype` spans
+/// the subtype's type text; the other options are (qualified) names.
+pub const CreateRange = struct {
+    name: Qualified = .{},
+    subtype: ?Span = null,
+    opclass: ?Qualified = null,
+    collation: ?Qualified = null,
+    canonical: ?Qualified = null,
+    diff: ?Qualified = null,
+    multirange: ?Qualified = null,
+    /// The first option attribute no range type takes (42601 "type
+    /// attribute ... not recognized"), empty when none.
+    unknown: Span = .{},
+};
 /// One ALTER TYPE attribute action (B11 wave 6, records lane): ADD
 /// ATTRIBUTE (`type_span`: the attribute name and its type), DROP ATTRIBUTE
 /// [IF EXISTS], ALTER ATTRIBUTE ... [SET DATA] TYPE (`type_span`: the type)
@@ -937,6 +1001,8 @@ pub const Statement = union(enum) {
     alter_domain: AlterDomain,
     create_enum: CreateEnum,
     create_composite: CreateComposite,
+    /// Range types lane.
+    create_range: CreateRange,
     drop_type: DropTypes,
     create_collation: CreateCollation,
     alter_collation: AlterCollation,
@@ -1404,8 +1470,51 @@ const Parser = struct {
         const name = try self.qualified();
         if (!try self.take("as")) return error.UnsupportedStatement;
         if (try self.take("enum")) return .{ .create_enum = .{ .name = name, .labels = try self.enumBody() } };
+        if (try self.take("range")) return .{ .create_range = try self.rangeBody(name) };
         if (!self.symbol(.lparen)) return error.UnsupportedStatement;
         return .{ .create_composite = .{ .name = name, .fields = try self.compositeBody() } };
+    }
+
+    /// The option list of CREATE TYPE ... AS RANGE (range types lane):
+    /// `attribute = value` pairs; a repeated attribute is 42601
+    /// (conflicting or redundant options, raised as Syntax here).
+    fn rangeBody(self: *Parser, name: Qualified) Error!CreateRange {
+        var out: CreateRange = .{ .name = name };
+        try self.expectSymbol(.lparen);
+        while (true) {
+            if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+            const attribute = self.current;
+            const raw = attribute.raw(self.source);
+            try self.advance();
+            try self.expectSymbol(.eq);
+            if (types.keyword(raw, "subtype")) {
+                if (out.subtype != null) return error.Syntax;
+                // The type text up to the next top-level `,` or `)`.
+                const start = self.current.start;
+                var end = start;
+                var depth: usize = 0;
+                while (self.current.kind != .end) {
+                    if (depth == 0 and (self.symbol(.comma) or self.symbol(.rparen))) break;
+                    if (self.symbol(.lparen) or self.symbol(.lbracket)) depth += 1;
+                    if ((self.symbol(.rparen) or self.symbol(.rbracket)) and depth > 0) depth -= 1;
+                    end = self.current.end;
+                    try self.advance();
+                }
+                if (end == start) return error.Syntax;
+                out.subtype = .{ .start = start, .len = end - start };
+            } else {
+                const value = try self.qualified();
+                var ignored: ?Qualified = null;
+                const slot: *?Qualified = if (types.keyword(raw, "subtype_opclass")) &out.opclass else if (types.keyword(raw, "collation")) &out.collation else if (types.keyword(raw, "canonical")) &out.canonical else if (types.keyword(raw, "subtype_diff")) &out.diff else if (types.keyword(raw, "multirange_type_name")) &out.multirange else &ignored;
+                if (slot == &ignored and out.unknown.len == 0) out.unknown = .{ .start = attribute.start, .len = attribute.end - attribute.start };
+                if (slot.* != null) return error.Syntax;
+                slot.* = value;
+            }
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.expectSymbol(.rparen);
+        try self.finish();
+        return out;
     }
 
     fn enumBody(self: *Parser) Error!Span {
@@ -2610,6 +2719,17 @@ pub fn Objects(comptime config: types.Config) type {
                 return .{ .bytes = self.text[self.split..self.text_len] };
             }
 
+            /// A range type's pg_range facts (range types lane).
+            pub fn rangeInfo(self: *const Object) RangeInfo {
+                return decodeRangeInfo(self.text[self.split..self.text_len]) orelse .{};
+            }
+
+            /// A multirange type's range type OID (range types lane).
+            pub fn multirangeRange(self: *const Object) u32 {
+                if (self.text_len - self.split != multirange_info_bytes) return 0;
+                return @import("std").mem.readInt(u32, self.text[self.split..][0..4], .little);
+            }
+
             pub fn compositeRelationOid(self: *const Object) u32 {
                 return self.oid + 2;
             }
@@ -2675,7 +2795,7 @@ pub fn Objects(comptime config: types.Config) type {
             return switch (a.kind) {
                 .role, .policy, .fdw, .server, .publication, .statistics => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
-                .domain, .enum_type, .composite_type, .collation, .domain_constraint => a.oid == b.oid and a.target == b.target,
+                .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
@@ -3200,6 +3320,9 @@ pub fn Objects(comptime config: types.Config) type {
             } else if (o.kind == .composite_type) {
                 try writer.int(u8, 1);
                 try writer.int(u16, o.composite_field_count);
+            } else if (rangeKind(o.kind)) {
+                // Range types lane: the payload is in the text.
+                try writer.int(u8, 1);
             }
         }
 
@@ -3215,7 +3338,7 @@ pub fn Objects(comptime config: types.Config) type {
             const raw = try cursor.int(u8);
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
-                raw == @intFromEnum(Kind.extension);
+                raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -3236,7 +3359,7 @@ pub fn Objects(comptime config: types.Config) type {
             const ok = switch (o.kind) {
                 .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
-                .domain, .enum_type, .composite_type, .collation, .domain_constraint => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 // B11 wave 7 (functions lane): oid, schema.
                 .extension => o.oid >= first_oid and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
@@ -3378,6 +3501,10 @@ pub fn Objects(comptime config: types.Config) type {
                     o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and (o.flags & domain_constraint_not_null != 0) == (o.text_len == 0),
                 .enum_type, .composite_type => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.split != 0 and o.split <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.arrayName()),
+                // Range types lane: the array name, then the payload.
+                .range_type, .multirange_type => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
+                    o.split != 0 and o.split <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.arrayName()) and
+                    if (o.kind == .range_type) decodeRangeInfo(o.text[o.split..o.text_len]) != null else o.text_len - o.split == multirange_info_bytes,
                 // Collations (wave 6): the payload a CREATE COLLATION stores.
                 .collation => has_name and o.owner != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     collation_module.validPayload(o.flags, o.textSlice()),
@@ -3430,6 +3557,9 @@ pub fn Objects(comptime config: types.Config) type {
                 if (version != 1) return error.UnsupportedLogVersion;
                 o.enum_label_count = try cursor.int(u16);
                 try validateEnumLabels(o.text[o.split..o.text_len], o.enum_label_count);
+            } else if (rangeKind(o.kind)) {
+                for (o.arrayName()) |byte| if (byte == 0) return error.InvalidChangeRecord;
+                if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
             } else if (o.kind == .composite_type) {
                 for (o.arrayName()) |byte| if (byte == 0) return error.InvalidChangeRecord;
                 if (try cursor.int(u8) != 1) return error.UnsupportedLogVersion;
@@ -3687,7 +3817,12 @@ pub fn Objects(comptime config: types.Config) type {
             }
 
             fn typeLive(self: *const Overlay, oid: u32) bool {
-                return self.liveOid(.domain, oid) or self.liveOid(.enum_type, oid) or self.liveOid(.composite_type, oid);
+                return self.liveOid(.domain, oid) or self.liveOid(.enum_type, oid) or self.liveOid(.composite_type, oid) or self.liveOid(.range_type, oid);
+            }
+
+            /// A live range type (range types lane: range table columns).
+            pub fn rangeLive(self: *const Overlay, oid: u32) bool {
+                return self.liveOid(.range_type, oid);
             }
 
             pub fn userTypeNameTaken(self: *const Overlay, namespace: u32, name: []const u8) bool {
@@ -3926,7 +4061,7 @@ pub fn Objects(comptime config: types.Config) type {
                     .server => {
                         if (!self.liveOid(.fdw, target)) return error.ChangeRecordConflict;
                     },
-                    .domain, .enum_type, .composite_type, .collation => {
+                    .domain, .enum_type, .composite_type, .collation, .range_type, .multirange_type => {
                         if ((target != 2200 and target < first_oid) or !ctx.objectSchemaLive(target)) return error.ChangeRecordConflict;
                         // A version-2 domain's user base type (domains lane).
                         if (v.kind == .domain and v.base_oid >= first_oid and (v.base_oid == v.oid or

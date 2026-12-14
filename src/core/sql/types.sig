@@ -987,7 +987,12 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     // type's OID.
     enum_value,
     // B11 wave 6 (routines lane): refcursor, a portal name stored as text.
-    refcursor, _ };
+    refcursor,
+    // User range types (CREATE TYPE ... AS RANGE): one range and one
+    // multirange value type per supported subtype (user_range_subtypes);
+    // the typmod holds the range type's OID.
+    ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
+    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr, _ };
 
 /// Bound expression type. `unknown` is an untyped string or NULL literal
 /// that has not been resolved by context yet. Unnamed values are array
@@ -1000,7 +1005,9 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     record,
     // B11 wave 6 (domains lane): enum values (typmod: the enum type's OID).
     enum_value,
-    refcursor, _ };
+    refcursor,
+    ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
+    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
@@ -1117,8 +1124,63 @@ pub fn unorderable(ty: Type) bool {
     };
 }
 
-/// The subtype of a built-in range type (null otherwise).
+/// The subtypes a user range type (CREATE TYPE ... AS RANGE) may have, in
+/// the order of the ur_* / umr_* value types. A user range over a domain
+/// takes its base type.
+pub const user_range_subtypes = [_]DataType{ .smallint, .integer32, .integer, .numeric, .real, .double, .text, .varchar, .bpchar, .name, .oid, .date, .timestamp, .timestamptz, .time, .timetz, .interval, .uuid, .inet, .bit, .varbit, .bytea, .money, .macaddr };
+pub const user_range_count = user_range_subtypes.len;
+
+/// The user range value type (`multi`: multirange) over `subtype`.
+pub fn userRangeData(subtype: DataType, multi: bool) ?DataType {
+    for (user_range_subtypes, 0..) |candidate, index| if (candidate == subtype) {
+        const first = if (multi) @intFromEnum(DataType.umr_int2) else @intFromEnum(DataType.ur_int2);
+        return @enumFromInt(first + index);
+    };
+    return null;
+}
+
+/// The index into user_range_subtypes of a user range (or multirange)
+/// value type.
+pub fn userRangeIndex(data_type: DataType) ?usize {
+    const raw = @intFromEnum(data_type);
+    if (raw >= @intFromEnum(DataType.ur_int2) and raw <= @intFromEnum(DataType.ur_macaddr)) return raw - @intFromEnum(DataType.ur_int2);
+    if (raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr)) return raw - @intFromEnum(DataType.umr_int2);
+    return null;
+}
+
+/// A user range or multirange value type (not an array of one).
+pub fn userRangeValue(data_type: DataType) bool {
+    return userRangeIndex(data_type) != null;
+}
+
+/// A user range or multirange value type or an array of one; its typmod
+/// is the range type's OID (-1: unknown).
+pub fn userRangeType(ty: Type) bool {
+    return userRangeValue(dataTypeOf(elementType(ty) orelse ty));
+}
+
+pub fn userMultirangeData(data_type: DataType) bool {
+    const raw = @intFromEnum(data_type);
+    return raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr);
+}
+
+/// pg_type OID of a user range value type whose typmod is the range type's
+/// OID: the range, its array, the multirange and its array take four
+/// consecutive OIDs.
+pub fn userRangeOid(data_type: DataType, typmod: i32) u32 {
+    if (typmod <= 0) return typeOid(data_type);
+    const base: u32 = @intCast(typmod);
+    if (elementData(data_type)) |element| return base + if (userMultirangeData(element)) @as(u32, 3) else 1;
+    return base + if (userMultirangeData(data_type)) @as(u32, 2) else 0;
+}
+
+/// The subtype of a range type (null otherwise).
 pub fn rangeSubtype(ty: Type) ?Type {
+    {
+        const raw = @intFromEnum(ty);
+        if (raw >= @intFromEnum(Type.ur_int2) and raw <= @intFromEnum(Type.ur_macaddr))
+            return typeOfData(user_range_subtypes[raw - @intFromEnum(Type.ur_int2)]);
+    }
     return switch (ty) {
         .int4range => .int4,
         .int8range => .int8,
@@ -1148,6 +1210,11 @@ pub fn isRange(ty: Type) bool {
 }
 
 pub fn dataTypeOf(ty: Type) DataType {
+    {
+        const raw = @intFromEnum(ty);
+        if (raw >= @intFromEnum(Type.ur_int2) and raw <= @intFromEnum(Type.umr_macaddr))
+            return @enumFromInt(raw - @intFromEnum(Type.ur_int2) + @intFromEnum(DataType.ur_int2));
+    }
     return switch (ty) {
         catalog_anyarray => catalog_anyarray_data,
         record_array_type => record_array_data,
@@ -1215,11 +1282,16 @@ pub fn dataTypeOf(ty: Type) DataType {
         .record => .record,
         .enum_value => .enum_value,
         .refcursor => .refcursor,
-        _ => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
+        else => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
     };
 }
 
 pub fn typeOfData(data_type: DataType) Type {
+    {
+        const raw = @intFromEnum(data_type);
+        if (raw >= @intFromEnum(DataType.ur_int2) and raw <= @intFromEnum(DataType.umr_macaddr))
+            return @enumFromInt(raw - @intFromEnum(DataType.ur_int2) + @intFromEnum(Type.ur_int2));
+    }
     return switch (data_type) {
         catalog_anyarray_data => catalog_anyarray,
         record_array_data => record_array_type,
@@ -1287,7 +1359,7 @@ pub fn typeOfData(data_type: DataType) Type {
         .record => .record,
         .enum_value => .enum_value,
         .refcursor => .refcursor,
-        _ => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
+        else => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
     };
 }
 
@@ -1325,7 +1397,7 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
         // A composite column's typmod is its type's OID (composite lane);
         // so is an enum column's (domains lane).
         .record, .enum_value => typmod > 0,
-        else => typmod == -1,
+        else => typmod == -1 or (userRangeValue(elementData(data_type) orelse data_type) and typmod > 0),
     };
 }
 
@@ -1425,7 +1497,12 @@ fn baseInfo(data_type: DataType) TypeInfo {
         // OID is the typmod. Arrays of them have none either.
         .enum_value => .{ .oid = anyenum_oid, .name = "anyenum", .len = 4, .category = 'E', .array = 0 },
         .refcursor => .{ .oid = 1790, .name = "refcursor", .len = -1, .category = 'U', .array = 2201 },
-        _ => .{ .oid = 0, .name = "", .len = -1, .category = 'A', .array = 0 },
+        // User range values: pseudo identities; the range type's OID is
+        // the typmod (userRangeOid).
+        else => if (userRangeIndex(data_type) != null)
+            (if (userMultirangeData(data_type)) .{ .oid = 4537, .name = "anymultirange", .len = -1, .category = 'R', .array = 0 } else .{ .oid = 3831, .name = "anyrange", .len = -1, .category = 'R', .array = 0 })
+        else
+            .{ .oid = 0, .name = "", .len = -1, .category = 'A', .array = 0 },
     };
 }
 
@@ -1525,7 +1602,7 @@ fn baseSqlName(data_type: DataType) []const u8 {
         .record => "record",
         .enum_value => "anyenum",
         .refcursor => "refcursor",
-        _ => "",
+        else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) "anymultirange" else "anyrange") else "",
     };
 }
 
@@ -1585,7 +1662,7 @@ pub fn typeInputName(data_type: DataType) []const u8 {
         .record => "record_in",
         .enum_value => "enum_in",
         .refcursor => "textin",
-        _ => "array_in",
+        else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) "multirange_in" else "range_in") else "array_in",
     };
 }
 
@@ -1618,7 +1695,7 @@ pub fn typeByCatalogName(name: []const u8) ?DataType {
     const base = if (array) name[1..] else name;
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         const data_type = @field(DataType, field);
-        if (data_type != .mysql_bigint_unsigned and data_type != .enum_value and same(base, typeInfo(data_type).name)) {
+        if (data_type != .mysql_bigint_unsigned and data_type != .enum_value and !userRangeValue(data_type) and same(base, typeInfo(data_type).name)) {
             return if (array) arrayData(data_type) else data_type;
         }
     }
@@ -1662,7 +1739,7 @@ fn scalarByName(input: []const u8) ?DataType {
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         const data_type = @field(DataType, field);
         // anyenum is a pseudo-type, not a cast target (domains lane).
-        if (data_type == .enum_value) continue;
+        if (comptime (data_type == .enum_value or userRangeValue(data_type))) continue;
         if (same(name, typeInfo(data_type).name)) return data_type;
         // `_element`: the array type's typname.
         if (name.len > 1 and name[0] == '_' and same(name[1..], typeInfo(data_type).name)) return arrayData(data_type);
@@ -1728,7 +1805,7 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
 
 pub fn typeFromOid(oid: u32) ?DataType {
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
-        if (typeInfo(@field(DataType, field)).oid == oid) return @field(DataType, field);
+        if (!userRangeValue(@field(DataType, field)) and typeInfo(@field(DataType, field)).oid == oid) return @field(DataType, field);
     }
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         if (oid != 0 and baseInfo(@field(DataType, field)).array == oid) return arrayData(@field(DataType, field));
@@ -2098,7 +2175,7 @@ pub fn Values(comptime config: Config) type {
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => .multirange,
                 .record => .record,
                 .enum_value => .enum_value,
-                _ => .array,
+                else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) CellTag.multirange else CellTag.range) else .array,
             };
         }
 

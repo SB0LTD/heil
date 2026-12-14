@@ -4044,7 +4044,7 @@ pub fn Binder(comptime config: types.Config) type {
             n.a = n.b;
             n.b = none;
             n.ty = result;
-            n.typmod = if (kind == .sum and arg_ty == .mysql_bigint_unsigned) ast.mysql_unsigned_sum_typmod else if (result == .record or types.recordArray(result)) context.node(n.a).typmod else if (types.enumType(result))
+            n.typmod = if (kind == .sum and arg_ty == .mysql_bigint_unsigned) ast.mysql_unsigned_sum_typmod else if (result == .record or types.recordArray(result)) context.node(n.a).typmod else if (types.enumType(result) or types.userRangeType(result))
                 // min / max of an enum (or its array) keep its type (domains lane).
                 outputTypmod(context, n.a)
             else -1;
@@ -4641,6 +4641,10 @@ pub fn Binder(comptime config: types.Config) type {
             // GREATEST/LEAST are grammar forms, not ordinary named functions.
             // GREATEST/LEAST and SQL-syntax calls (TRIM, POSITION) arrive bound.
             if (n.func == .none) n.func = functionName(context, n);
+            // A user range or multirange type's constructor (range types lane).
+            if (n.func == .none) if (try userRangeNamed(context, n.name, n.qualifier, false)) |found| {
+                n.func = if (multirange_module.isMultirange(found.ty)) .multirange_constructor else .range_constructor;
+            };
             // timezone(zone, x) is x AT TIME ZONE zone; timezone(x) is
             // x AT LOCAL (PostgreSQL 17).
             if (n.func == .none and types.keyword(toName(context, n.name).slice(), "timezone") and n.b != none) {
@@ -5092,7 +5096,10 @@ pub fn Binder(comptime config: types.Config) type {
                         .regnamespace => 4089,
                         .regrole => 4096,
                         .regprocedure => 2202,
-                        .none => if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
+                        .none => if (types.userRangeType(argument.ty) and outputTypmod(context, n.b) > 0)
+                            // A user range or multirange type (range types lane).
+                            types.userRangeOid(types.dataTypeOf(argument.ty), outputTypmod(context, n.b))
+                        else if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
                             // An enum (or its array) type (domains lane).
                             @as(i64, outputTypmod(context, n.b)) + @intFromBool(argument.ty != .enum_value)
                         else if (argument.typmod == ast.int2vector_typmod and types.isArray(argument.ty)) 22 else if (argument.typmod == ast.oidvector_typmod and types.isArray(argument.ty)) 30 else if (argument.typmod == ast.pg_node_tree_typmod and argument.ty == .text) 194 else types.typeOid(types.dataTypeOf(argument.ty)),
@@ -5380,8 +5387,15 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.func) {
                 .multirange_constructor => {
                     const name = toName(context, n.name);
-                    const data = types.typeByCatalogName(name.slice()) orelse return error.UndefinedFunction;
-                    const result = types.typeOfData(data);
+                    var typmod: i32 = -1;
+                    const result = if (n.qualifier.len == 0 and types.typeByCatalogName(name.slice()) != null) types.typeOfData(types.typeByCatalogName(name.slice()).?) else blk: {
+                        // A user multirange type (range types lane).
+                        const found = (try userRangeNamed(context, n.name, n.qualifier, false)) orelse return error.UndefinedFunction;
+                        if (!multirange_module.isMultirange(found.ty)) return error.UndefinedFunction;
+                        typmod = @intCast(found.oid);
+                        break :blk found.ty;
+                    };
+                    n.typmod = typmod;
                     const range = rangeOfMultirange(result);
                     var item = n.b;
                     var previous: u16 = none;
@@ -5390,6 +5404,8 @@ pub fn Binder(comptime config: types.Config) type {
                         context.node(item).next = none;
                         const ty = context.node(item).ty;
                         if (ty != .unknown and ty != range) return error.UndefinedFunction;
+                        // Another range type over the same subtype.
+                        if (typmod > 0 and ty == range and outputTypmod(context, item) > 0 and outputTypmod(context, item) != typmod) return error.UndefinedFunction;
                         const converted = try convert(context, item, range, -1, .implicit);
                         if (previous == none) n.b = converted else context.node(previous).next = converted;
                         context.node(converted).next = next;
@@ -5404,12 +5420,14 @@ pub fn Binder(comptime config: types.Config) type {
                     const ty = context.node(n.b).ty;
                     if (ty == .unknown) return error.TypeMismatch;
                     n.ty = multirangeOfType(ty) orelse return error.UndefinedFunction;
+                    n.typmod = outputTypmod(context, n.b);
                 },
                 .range_merge => {
                     const ty = context.node(n.b).ty;
                     if (count == 1) {
                         if (!multirange_module.isMultirange(ty)) return error.UndefinedFunction;
                         n.ty = rangeOfMultirange(ty);
+                        n.typmod = outputTypmod(context, n.b);
                     } else if (count == 2) {
                         const other = context.node(context.node(n.b).next).ty;
                         const range = if (ty != .unknown) ty else other;
@@ -5673,7 +5691,12 @@ pub fn Binder(comptime config: types.Config) type {
         fn typeRangeFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
             if (n.func == .range_constructor) {
                 // range(lower, upper [, flags]): bounds in the subtype.
-                const range_type = rangeNamed(context, n) orelse return error.UndefinedFunction;
+                var typmod: i32 = -1;
+                const range_type = rangeNamed(context, n) orelse blk: {
+                    const found = (try userRangeNamed(context, n.name, n.qualifier, false)) orelse return error.UndefinedFunction;
+                    typmod = @intCast(found.oid);
+                    break :blk found.ty;
+                };
                 const subtype = types.rangeSubtype(range_type).?;
                 if (count != 2 and count != 3) return error.UndefinedFunction;
                 var first = n.b;
@@ -5688,6 +5711,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (third != none) context.node(third).next = none;
                 n.b = first;
                 n.ty = range_type;
+                n.typmod = typmod;
                 n.constant = listConstant(context, n.b);
                 return;
             }
@@ -8218,7 +8242,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // A domain named anywhere in an expression (S071, B11
                     // wave 5); composite types too (composite lane); enums
                     // only as a projected root.
-                    if (n.cast_type == .unknown and !try bindDomainCast(context, n) and !try bindEnumCast(context, n)) {
+                    if (n.cast_type == .unknown and !try bindDomainCast(context, n) and !try bindEnumCast(context, n) and !try bindRangeCast(context, n)) {
                         // `x::name[]` (records lane): an array of a composite type.
                         if (n.star) return bindCompositeArrayCast(context, scope, id);
                         if (try bindCompositeCast(context, scope, id)) return;
@@ -9176,7 +9200,7 @@ pub fn Binder(comptime config: types.Config) type {
                         break :blk .{ .name = "row", .strength = 2 };
                     const inner = figure(context, n.a, buffer);
                     if (inner.strength > 1) break :blk inner;
-                    if (n.domain_cast or n.enum_cast or n.flat_record_cast or ((n.cast_type == .record or types.recordArray(n.cast_type)) and n.name.len != 0)) {
+                    if (n.domain_cast or n.enum_cast or n.range_cast or n.flat_record_cast or ((n.cast_type == .record or types.recordArray(n.cast_type)) and n.name.len != 0)) {
                         buffer.* = toName(context, n.name);
                         break :blk .{ .name = buffer.slice(), .strength = 1 };
                     }
@@ -9803,6 +9827,17 @@ pub fn Binder(comptime config: types.Config) type {
             // a record[]'s its element's (records lane); an enum's (or its
             // array's) is its enum type (domains lane).
             if (n.ty == .record or types.recordArray(n.ty) or types.enumType(n.ty)) return n.typmod;
+            // A user range value's typmod is its range type (range types
+            // lane), else an operand's of the same type.
+            if (types.userRangeType(n.ty)) {
+                if (n.typmod > 0) return n.typmod;
+                for ([_]u16{ n.a, n.b }) |child| {
+                    if (child == none or context.node(child).ty != n.ty) continue;
+                    const typmod = outputTypmod(context, child);
+                    if (typmod > 0) return typmod;
+                }
+                return -1;
+            }
             // regclass / regtype / regnamespace values keep their wire
             // identity and print as names (B11 wave 6, catalog lane).
             if (n.ty == .oid) switch (n.reg) {
@@ -10629,6 +10664,13 @@ pub fn Binder(comptime config: types.Config) type {
                 if (column.collation == 0) column.collation = info.collation;
                 return;
             }
+            // A user range or multirange column: its value type with the
+            // range type's OID as typmod (range types lane).
+            if (try userRangeNamed(context, definition.user_type, definition.user_type_schema, definition.user_array)) |found| {
+                column.data_type = types.dataTypeOf(found.ty);
+                column.typmod = @intCast(found.oid);
+                return;
+            }
             // An enum column: enum_value with the type's OID as typmod.
             if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .enum_type, true)) |index| {
                 column.data_type = if (definition.user_array) types.arrayData(.enum_value).? else .enum_value;
@@ -10864,6 +10906,39 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// A user range or multirange type (range types lane): its value
+        /// type and its range type's OID.
+        const UserRange = struct { ty: ast.Type, oid: u32 };
+
+        /// The user range or multirange type a (qualified) name denotes;
+        /// `array`: its array type.
+        fn userRangeNamed(context: *const Context, name_ident: ast.Ident, qualifier: ast.Ident, array: bool) Error!?UserRange {
+            if (context.dialect != .postgres or name_ident.len == 0) return null;
+            const user_types = compositeCatalog(context) orelse return null;
+            for ([_]catalog_objects.Kind{ .range_type, .multirange_type }) |kind| {
+                const index = (try userTypeLookup(context, name_ident, qualifier, kind, false)) orelse continue;
+                const object = &user_types.items[index];
+                const range_oid = if (kind == .range_type) object.oid else object.multirangeRange();
+                const range_index = user_types.byOid(.range_type, range_oid, context.snapshot) orelse return null;
+                const value_data = user_types.items[range_index].rangeInfo().value;
+                const data = if (kind == .range_type) value_data else multirange_module.ofRange(value_data) orelse return null;
+                var ty = types.typeOfData(data);
+                if (array) ty = types.arrayType(ty) orelse return null;
+                return .{ .ty = ty, .oid = range_oid };
+            }
+            return null;
+        }
+
+        /// A cast to a user range or multirange type (range types lane):
+        /// its value type with the range type's OID as typmod.
+        fn bindRangeCast(context: *const Context, n: *ast.Node) Error!bool {
+            const found = (try userRangeNamed(context, n.name, n.qualifier, n.star)) orelse return false;
+            n.cast_type = found.ty;
+            n.typmod = @intCast(found.oid);
+            n.range_cast = true;
+            return true;
+        }
+
         /// Whether user type OID `oid` is a domain's array type.
         fn domainArrayType(context: *const Context, oid: u32) bool {
             const user_types = compositeCatalog(context) orelse return false;
@@ -10944,6 +11019,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (user_types.byName(.domain, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.enum_type, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.composite_type, candidate, name.slice(), context.snapshot) != null or
+                        user_types.byName(.range_type, candidate, name.slice(), context.snapshot) != null or
+                        user_types.byName(.multirange_type, candidate, name.slice(), context.snapshot) != null or
                         tableRowTypeIn(context, candidate, name.slice()) != null) break :blk candidate;
                 }
                 break :blk catalog.public_namespace;
@@ -10953,6 +11030,9 @@ pub fn Binder(comptime config: types.Config) type {
                 try setDomainCast(context, n, index);
                 return null;
             }
+            // Range and multirange casts bind in any expression (range types lane).
+            if (user_types.byName(.range_type, namespace, name.slice(), context.snapshot) != null or
+                user_types.byName(.multirange_type, namespace, name.slice(), context.snapshot) != null) return null;
             // Enum casts bind in any expression (domains lane); results
             // report the enum type (Database.enumResult).
             if (user_types.byName(.enum_type, namespace, name.slice(), context.snapshot) != null) return null;
