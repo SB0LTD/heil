@@ -738,6 +738,9 @@ const wave7_callbacks = [_]BuiltinCallback{
     .{ .oid = 5060, .name = "pg_current_xact_id_if_assigned", .args = &.{}, .result = 5069, .volatility = 's' },
     // PostgreSQL 18 (sequence_data.sig): regclass -> record (OUT int8, OUT bool).
     .{ .oid = 6427, .name = "pg_get_sequence_data", .args = &.{2205}, .outs = &.{ 20, 16 }, .names = &.{ "sequence_oid", "last_value", "is_called" }, .result = 2249, .volatility = 'v' },
+    // PostgreSQL 16 soft input checks (expr.sig inputCheck).
+    .{ .oid = 6210, .name = "pg_input_is_valid", .args = &.{ 25, 25 }, .result = 16, .volatility = 's' },
+    .{ .oid = 6211, .name = "pg_input_error_info", .args = &.{ 25, 25 }, .outs = &.{ 25, 25, 25, 25 }, .names = &.{ "value", "type_name", "message", "detail", "hint", "sql_error_code" }, .result = 2249, .volatility = 's' },
     // Text search ranking (U-30). websearch_to_tsquery(regconfig, text)
     // has no row: there is no regconfig type here (to_tsquery's
     // configuration is an untyped literal).

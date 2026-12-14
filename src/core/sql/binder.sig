@@ -3252,6 +3252,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .uuidv7 => &.{"shift"},
                 .jsonb_extract_path, .jsonb_extract_path_text, .json_extract_path, .json_extract_path_text => &.{ "from_json", "path_elems" },
                 .pg_get_sequence_data => &.{"sequence_oid"},
+                .pg_input_is_valid, .pg_input_error_info => &.{ "value", "type_name" },
                 else => &.{},
             };
         }
@@ -3550,8 +3551,50 @@ pub fn Binder(comptime config: types.Config) type {
                     return builtinSignature(context, n, args[0..2], &[_]T{ .text, .text }, .tsquery);
                 },
                 .pg_get_sequence_data => return typeSequenceData(context, n, args[0..count]),
+                .pg_input_is_valid, .pg_input_error_info => return typeInputCheck(context, scope, n, args[0..count], f),
                 _ => return error.UndefinedFunction,
             }
+        }
+
+        /// pg_input_is_valid(value text, type_name text) -> boolean and
+        /// pg_input_error_info(value text, type_name text) -> record
+        /// (message, detail, hint, sql_error_code), PostgreSQL 16's soft
+        /// input checks. The type name is resolved now, as parseTypeString
+        /// does (built-in names with typmods and array brackets, domains,
+        /// enums, composite types): it must be a string literal written
+        /// without escapes (the regression suites' form; a computed name
+        /// is 0A000). The call's one argument is then a cast of the value
+        /// (text) to that type, which expr.sig inputCheck reads: its type
+        /// and typmod drive the input function, its domain the check.
+        noinline fn typeInputCheck(context: *const Context, scope: *const Scope, n: *ast.Node, args: []u16, f: FB.Fn) Error!void {
+            if (args.len != 2) return error.UndefinedFunction;
+            for (args) |arg| {
+                const ty = context.node(arg).ty;
+                if (ty != .unknown and !value.castable(ty, .text, .implicit)) return error.UndefinedFunction;
+            }
+            const input = try convert(context, args[0], .text, -1, .implicit);
+            const name = context.node(args[1]);
+            if (name.kind != .text_literal or (name.ty != .unknown and name.ty != .text)) return error.UnsupportedStatement;
+            const quoted = name.text;
+            if (quoted.form != .standard or quoted.end - quoted.start != quoted.len) return error.UnsupportedStatement;
+            // The value's place holder while the cast binds: a NULL text
+            // (no literal input is parsed at bind time).
+            const empty = try context.pool.add(.{ .kind = .null_literal });
+            const placeholder = try context.pool.add(.{ .kind = .cast, .cast_type = .text, .typmod = -1, .a = empty });
+            const target = try P.parseCastTargetAt(context.source, quoted.start, quoted.end, context.pool, placeholder);
+            try typeExpr(context, scope, target);
+            const cast = context.node(target);
+            cast.a = input;
+            cast.constant = false;
+            cast.next = none;
+            const depth = @max(cast.depth, context.node(input).depth) + 2;
+            if (depth > config.expr_depth) return over(context, .expr_depth, error.StatementTooComplex);
+            n.depth = @max(n.depth, depth);
+            finishBuiltin(context, n, &.{target}, if (f == .pg_input_is_valid) .boolean else .record, true);
+            n.planned_null = knownNull(context, input);
+            if (n.planned_null) context.pool.planned_nulls = true;
+            n.typmod = -1;
+            n.constant = false;
         }
 
         /// pg_get_sequence_data(sequence_oid regclass) -> record
@@ -10446,6 +10489,14 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return null;
             }
+            // pg_input_error_info's OUT parameters (all text).
+            if (n.kind == .function and n.func == .builtin_stable and FB.of(n) == .pg_input_error_info) {
+                for (messages.input_error_fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = .text, .typmod = -1, .name = field };
+                }
+                return null;
+            }
             if (n.typmod > 0) {
                 var fields = rowFields(context, @intCast(n.typmod)) orelse return error.UndefinedObject;
                 var index: usize = 0;
@@ -14143,6 +14194,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try typeExpr(&from_context, &inner, item.function);
                 // pg_get_sequence_data: its OUT parameters are the columns.
                 if (call.func == .builtin_volatile and FB.of(call) == .pg_get_sequence_data) return bindSequenceDataFrom(context, id, item);
+                if (call.func == .builtin_stable and FB.of(call) == .pg_input_error_info) return bindSequenceDataFrom(context, id, item);
                 ty = context.node(item.function).ty;
                 if (ty == .unknown) ty = .text;
                 if (call.func == .routine) {
@@ -14283,7 +14335,9 @@ pub fn Binder(comptime config: types.Config) type {
             return id;
         }
 
-        /// pg_get_sequence_data in FROM (sequence_data.sig): one row whose
+        /// pg_get_sequence_data (and pg_input_error_info, whose fields are
+        /// message, detail, hint and sql_error_code) in FROM
+        /// (sequence_data.sig): one row whose
         /// columns are the record's fields, last_value and is_called (the
         /// table alias names the relation, column aliases rename them); a
         /// column definition list is 42601, as for any function with OUT
@@ -14296,15 +14350,18 @@ pub fn Binder(comptime config: types.Config) type {
             p.series = .none;
             p.ordinality = item.ordinality;
             p.split_record = true;
-            try roomColumns(context, p, SD.field_count + @intFromBool(item.ordinality));
-            for (0..SD.field_count) |column| {
-                const ty = SD.fieldType(column);
+            // pg_input_error_info: four text OUT parameters.
+            const input_info = context.node(item.function).func == .builtin_stable;
+            const fields: usize = if (input_info) messages.input_error_fields.len else SD.field_count;
+            try roomColumns(context, p, fields + @intFromBool(item.ordinality));
+            for (0..fields) |column| {
+                const ty: ast.Type = if (input_info) .text else SD.fieldType(column);
                 p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = ty, .typmod = -1, .constant = true });
-                p.names[column] = literalName(SD.fieldName(column));
+                p.names[column] = literalName(if (input_info) messages.input_error_fields[column] else SD.fieldName(column));
                 p.tys[column] = ty;
                 p.typmods[column] = -1;
             }
-            p.count = SD.field_count;
+            p.count = fields;
             if (item.ordinality) {
                 const column = p.count;
                 p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });

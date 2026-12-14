@@ -528,6 +528,14 @@ pub fn Jsonb(comptime capacity: usize, comptime depth_limit: usize, comptime dig
             if (parser.at != text.len) return error.InvalidTextRepresentation;
         }
 
+        /// Whether invalid JSON text fails at its end (json_lex's "The
+        /// input string ended unexpectedly." detail).
+        pub fn endedUnexpectedly(text: []const u8) bool {
+            var parser: Parser = .{ .text = text, .out = null, .control = null };
+            parser.parseValue(false) catch return parser.at >= text.len;
+            return false;
+        }
+
         /// IS JSON over text (json_validate): the top-level tag of valid
         /// JSON text, and whether every object has distinct keys; invalid
         /// text is InvalidTextRepresentation.

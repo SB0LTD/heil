@@ -1011,7 +1011,7 @@ pub fn Io(comptime config: types.Config) type {
                     if (level >= V.record_depth) return error.StatementTooComplex;
                     const nested = compositeLayout(session, field.oid) orelse return error.UndefinedObject;
                     break :blk try parseRecordIn(scratch[0..scanned.len], field.oid, nested, session, scratch[scanned.len..], level + 1);
-                } else try parse(typed.ty, field.typmod, scratch[0..scanned.len], session);
+                } else parse(typed.ty, field.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
                 try builder.append(data_type, if (typed.ty == .record) typed.typmod else field.typmod, &cell);
             }
             if (at >= input.len or input[at] != ')') return error.InvalidTextRepresentation;
@@ -1019,6 +1019,15 @@ pub fn Io(comptime config: types.Config) type {
             while (at < input.len and record_module.space(input[at])) at += 1;
             if (at != input.len) return error.InvalidTextRepresentation;
             return .{ .record = out };
+        }
+
+        /// A record field (or range bound) its type's input function
+        /// rejects: that function's message (record_in reports the
+        /// field's, `"zed"` for double precision).
+        pub noinline fn fieldInputFailure(session: *const Session, err: Error, ty: Type, bytes: []const u8) Error {
+            const report = session.report orelse return err;
+            if (!report.describes(err)) messages.describeInput(report, err, ty, bytes);
+            return err;
         }
 
         /// Record casts: to and from the string types by I/O conversion,
@@ -1526,7 +1535,7 @@ pub fn Io(comptime config: types.Config) type {
                 } },
                 .boolean => .{ .boolean = try expr.parseBoolean(input) },
                 .text, .unknown, .json, .refcursor => blk: {
-                    if (ty == .json) try J.validateJsonControlled(input, session.control);
+                    if (ty == .json) J.validateJsonControlled(input, session.control) catch |err| return jsonInputFailure(session, err, input);
                     break :blk .{ .text = try textIn(input, session) };
                 },
                 .name => try textCell(clipName(input)),
@@ -1538,7 +1547,7 @@ pub fn Io(comptime config: types.Config) type {
                 .timestamp => .{ .timestamp = try timestampIn(input, false, session) },
                 .timestamptz => .{ .timestamptz = try timestampIn(input, true, session) },
                 .interval => .{ .interval = try temporal.parseIntervalStyled(input, typmod, session.interval_style) },
-                .jsonb => try jsonbCellIn(input, session),
+                .jsonb => jsonbCellIn(input, session) catch |err| return jsonInputFailure(session, err, input),
                 .varchar, .bpchar => {
                     try character.validateText(input);
                     // An out-of-line input owns its bytes first (value-heap lane).
@@ -1575,8 +1584,8 @@ pub fn Io(comptime config: types.Config) type {
                 // xml_in: casts and textual input honor the session XML mode.
                 .xml => blk: {
                     if (session.xml_document) {
-                        if (!xml.validDocument(input)) return error.InvalidXmlDocument;
-                    } else if (!xml.validContent(input)) return error.InvalidXmlContent;
+                        if (!xml.validDocument(input)) return xmlInputFailure(session, error.InvalidXmlDocument, input);
+                    } else if (!xml.validContent(input)) return xmlInputFailure(session, error.InvalidXmlContent, input);
                     break :blk .{ .xml = (try textCell(input)).text };
                 },
                 // jsonpath_in: the canonical text of the parsed path (B11).
@@ -1620,7 +1629,7 @@ pub fn Io(comptime config: types.Config) type {
                     if (typmod <= 0) return error.UnsupportedStatement;
                     const hook = session.domains orelse return error.UnsupportedStatement;
                     const type_oid: u32 = @intCast(typmod);
-                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = try hook.enum_key(hook.ptr, type_oid, input) } };
+                    break :blk .{ .enum_value = .{ .type_oid = type_oid, .key = hook.enum_key(hook.ptr, type_oid, input) catch |err| return enumInputFailure(session, err, type_oid, input) } };
                 },
                 .tsvector, .tsquery => blk: {
                     var out: TS.Out = .{};
@@ -1866,6 +1875,54 @@ pub fn Io(comptime config: types.Config) type {
             const range = integerRange(ty);
             if (value < range.low or value > range.high) return if (ty == .int4 or ty == .int8) error.IntegerOverflow else error.NumericValueOutOfRange;
             return value;
+        }
+
+        /// json_in / jsonb_in's 22P02 (json_errsave_error): one message
+        /// for both types, with the lexer's detail where it is known.
+        noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8) Error {
+            if (err != error.InvalidTextRepresentation) return err;
+            const report = session.report orelse return err;
+            _ = report.begin(err).message("invalid input syntax for type json", .{});
+            if (J.endedUnexpectedly(input)) report.print(.detail, "The input string ended unexpectedly.", .{});
+            return err;
+        }
+
+        /// xml_in's 2200N / 2200M: `invalid XML content` / `invalid XML
+        /// document`, or xml_parse's declaration failure when the text
+        /// after a malformed `<?xml ...?>` declaration is itself valid.
+        noinline fn xmlInputFailure(session: *const Session, err: Error, input: []const u8) Error {
+            const report = session.report orelse return err;
+            const what = if (err == error.InvalidXmlDocument) "document" else "content";
+            var at: usize = 0;
+            while (at < input.len and (input[at] == ' ' or input[at] == '\t' or input[at] == '\n' or input[at] == '\r')) at += 1;
+            const rest = input[at..];
+            if (rest.len > 6 and std.mem.startsWith(u8, rest, "<?xml") and (rest[5] == ' ' or rest[5] == '\t' or rest[5] == '\n' or rest[5] == '\r')) {
+                if (std.mem.indexOf(u8, rest, "?>")) |end| {
+                    const body = rest[end + 2 ..];
+                    const valid = if (err == error.InvalidXmlDocument) xml.validDocument(body) else xml.validContent(body);
+                    if (valid) {
+                        _ = report.begin(err).message("invalid XML {s}: invalid XML declaration", .{what});
+                        return err;
+                    }
+                }
+            }
+            _ = report.begin(err).message("invalid XML {s}", .{what});
+            return err;
+        }
+
+        /// enum_in's 22P02: `invalid input value for enum T: "x"` (T as
+        /// format_type prints it).
+        noinline fn enumInputFailure(session: *const Session, err: Error, type_oid: u32, input: []const u8) Error {
+            if (err != error.InvalidTextRepresentation) return err;
+            const report = session.report orelse return err;
+            var buffer: [160]u8 = undefined;
+            var name: []const u8 = "";
+            if (session.sequences) |hook| if (hook.type_name) |lookup| {
+                if (lookup(hook.ptr, type_oid, &buffer) catch null) |length| name = buffer[0..length];
+            };
+            if (name.len == 0) return err;
+            _ = report.begin(err).message("invalid input value for enum {s}: \"{s}\"", .{ name, input });
+            return err;
         }
 
         noinline fn infiniteTimeFailure(session: *const Session, subtract: bool) Error {

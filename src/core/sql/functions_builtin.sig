@@ -56,6 +56,9 @@ pub const Fn = enum(u8) {
     // pg_get_sequence_data(regclass) -> record (PostgreSQL 18; pg_dump 18
     // reads sequence state with it; sequence_data.sig).
     pg_get_sequence_data,
+    // pg_input_is_valid(text, text) -> boolean and pg_input_error_info(text,
+    // text) -> record (PostgreSQL 16 soft-error input; expr.sig inputCheck).
+    pg_input_is_valid, pg_input_error_info,
     _,
 };
 
@@ -86,6 +89,8 @@ const entries = [_]Entry{
     .{ .name = "ts_rank", .f = .ts_rank },                 .{ .name = "ts_rank_cd", .f = .ts_rank_cd },
     .{ .name = "websearch_to_tsquery", .f = .websearch_to_tsquery },
     .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
+    .{ .name = "pg_input_is_valid", .f = .pg_input_is_valid },
+    .{ .name = "pg_input_error_info", .f = .pg_input_error_info },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -108,6 +113,7 @@ pub fn volatility(f: Fn) u8 {
         .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
+        .pg_input_is_valid, .pg_input_error_info => 's',
         else => 'i',
     };
 }
@@ -683,6 +689,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .ts_rank, .ts_rank_cd => return rankCall(ctx, n, f),
                 .websearch_to_tsquery => return webSearchCall(ctx, n),
                 .pg_get_sequence_data => return sequence_data.Eval(config, E).call(ctx, n),
+                .pg_input_is_valid, .pg_input_error_info => return E.inputCheck(ctx, n, f == .pg_input_error_info),
                 else => {},
             }
             var cells: [7]V.Cell = undefined;
