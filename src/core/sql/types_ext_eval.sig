@@ -54,7 +54,7 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             return switch (n.func) {
                 .ext_op => if (a.* == .multirange or b.* == .multirange) multirangeOperator(@enumFromInt(n.integer), a, b) else if (a.* == .geo or b.* == .geo or a.* == .point or a.* == .box) geometryOperator(@enumFromInt(n.integer), a, b) else operator(@enumFromInt(n.integer), a, b, args.count, n.ty),
                 .geo_call => geometryCall(@enumFromInt(n.integer), &args),
-                .multirange_of => value.Io(config).multirangeOf(a),
+                .multirange_of => value.Io(config).multirangeOf(a, n.ty),
                 .range_merge => blk: {
                     if (args.count == 2) {
                         // The smallest range covering both (range_merge(r, r)).

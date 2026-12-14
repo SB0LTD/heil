@@ -9460,6 +9460,10 @@ pub fn Database(comptime config: Config) type {
                     try self.createUserType(slot, source, definition.name, &object, .{ .composite_fields = definition.fields }, snap);
                     break :blk .create_type;
                 },
+                .create_range => |*definition| blk: {
+                    try self.createRangeType(slot, source, definition, snap);
+                    break :blk .create_type;
+                },
                 .drop_type => |*drop| blk: {
                     try self.dropTypes(slot, source, drop, false, snap);
                     break :blk .drop_type;
@@ -9753,7 +9757,9 @@ pub fn Database(comptime config: Config) type {
                 for (path[0..count]) |namespace| {
                     if (self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) != null or
                         self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) != null or
-                        self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) != null) return namespace;
+                        self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) != null or
+                        self.catalog_objects.byName(.range_type, namespace, wanted.slice(), snap) != null or
+                        self.catalog_objects.byName(.multirange_type, namespace, wanted.slice(), snap) != null) return namespace;
                 }
                 if (count == 0) return error.UndefinedSchema;
                 try self.checkNamespaceUsage(self.session.role, path[0], snap);
@@ -9781,6 +9787,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         const UserTypePayload = union(enum) { none, enum_labels: CO.Span, composite_fields: CO.Span,
+            /// A range type's pg_range facts and a multirange type's range
+            /// type OID (range types lane).
+            range_info: CO.RangeInfo,
+            multirange_of: u32,
             /// A version-2 domain's DEFAULT text (domains lane).
             domain_default: []const u8 };
 
@@ -9797,13 +9807,20 @@ pub fn Database(comptime config: Config) type {
             for (&self.schemas) |*schema| {
                 if (schema.live and schema.oid == namespace and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
             }
+            var latest = snap;
+            latest.csn = self.csn;
+            if (try self.typeNamespace(source, qualified, latest) != namespace) return error.SerializationFailure;
+            return self.createUserTypeIn(slot, namespace, objectName(source, qualified.name), source, object, payload, snap);
+        }
+
+        /// createUserType once the type's schema is known (range types
+        /// lane: a multirange type's name is made, not written).
+        fn createUserTypeIn(self: *Self, slot: u16, namespace: u32, name: Name, source: []const u8, object: *O.Object, payload: UserTypePayload, snap: Snapshot) Error!void {
             const owner = self.session.role;
             if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
             var latest = snap;
             latest.csn = self.csn;
-            if (try self.typeNamespace(source, qualified, latest) != namespace) return error.SerializationFailure;
             if (owner != CO.bootstrap_role and self.catalog_objects.byOid(.role, owner, latest) == null) return error.SerializationFailure;
-            const name = objectName(source, qualified.name);
             if (name.len == 0) return error.Syntax;
             if (name.len > config.text_bytes) return error.NameCapacity;
             if (self.pendingTypeName(namespace, name.slice(), snap)) |other| return self.objectPark(slot, other);
@@ -9850,6 +9867,18 @@ pub fn Database(comptime config: Config) type {
                     object.split = object.text_len;
                     try self.encodeCompositeFields(source[field_span.start..][0..field_span.len], object, snap);
                 },
+                .range_info => |info| {
+                    object.split = object.text_len;
+                    if (CO.range_info_bytes > O.text_capacity - object.text_len) return error.TextCapacity;
+                    CO.encodeRangeInfo(info, object.text[object.text_len..][0..CO.range_info_bytes]);
+                    object.text_len += CO.range_info_bytes;
+                },
+                .multirange_of => |range_oid| {
+                    object.split = object.text_len;
+                    if (CO.multirange_info_bytes > O.text_capacity - object.text_len) return error.TextCapacity;
+                    std.mem.writeInt(u32, object.text[object.text_len..][0..4], range_oid, .little);
+                    object.text_len += CO.multirange_info_bytes;
+                },
             }
             try self.reserveWrites(slot, 1);
             const width = object.oidWidth();
@@ -9857,8 +9886,164 @@ pub fn Database(comptime config: Config) type {
             object.oid = change_log.first_oid + self.oid_counter;
             _ = try self.objectInsert(slot, object, false, snap);
             self.oid_counter += width;
-            // ALTER DEFAULT PRIVILEGES ... ON TYPES (privileges lane).
-            try self.applyDefaultAcl(slot, 'T', .type_acl, object.oid, owner, namespace, snap);
+            // ALTER DEFAULT PRIVILEGES ... ON TYPES (privileges lane); a
+            // multirange type has its range type's privileges.
+            if (object.kind != .multirange_type) try self.applyDefaultAcl(slot, 'T', .type_acl, object.oid, owner, namespace, snap);
+        }
+
+        /// CREATE TYPE name AS RANGE (...) (range types lane, after
+        /// DefineRange): the range type, its array type, its multirange
+        /// type (MULTIRANGE_TYPE_NAME, else the name with its first `range`
+        /// made `multirange`, else `_multirange` appended) and that one's
+        /// array type. The constructors are the type names themselves
+        /// (range(lower, upper [, flags]) and multirange(range, ...)). The
+        /// subtype is a built-in scalar type or a domain over one; others
+        /// are 0A000. A CANONICAL function is 0A000 (no C functions here);
+        /// SUBTYPE_DIFF names a built-in subtraction over the subtype.
+        noinline fn createRangeType(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateRange, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            if (create.unknown.len != 0) {
+                var attribute: [64]u8 = undefined;
+                const raw = source[create.unknown.start..][0..@min(create.unknown.len, attribute.len)];
+                for (raw, 0..) |byte, index| attribute[index] = std.ascii.toLower(byte);
+                return self.raiseWith(error.Syntax).message("type attribute \"{s}\" not recognized", .{attribute[0..raw.len]}).raise();
+            }
+            const subtype_span = create.subtype orelse return self.raiseWith(error.InvalidObjectDefinition).message("type attribute \"subtype\" is required", .{}).raise();
+            if (create.name.has_schema and types.same(objectName(source, create.name.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            const field = try P.parseFieldTypeAt(source[0 .. subtype_span.start + subtype_span.len], subtype_span.start, pool);
+            var info: CO.RangeInfo = .{};
+            var subtype: types.Type = field.spec.ty;
+            var subtype_name: Name = .{};
+            if (field.user_name.len != 0) {
+                subtype_name = identName(source, field.user_name);
+                const index = (try self.userTypeIndex(source, field.user_name, field.user_schema, snap)) orelse {
+                    if (try self.rowTypeNamed(source, field.user_schema, subtype_name.slice(), snap)) return error.UnsupportedStatement;
+                    return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{subtype_name.slice()}).raise();
+                };
+                const base = &self.catalog_objects.items[index];
+                if (base.xmax.epoch != 0 and !snap.own(base.xmax)) return error.SerializationFailure;
+                // USAGE on the subtype (DefineRange's aclcheck, 42501).
+                if (!self.typeUsable(base.oid, self.session.role, snap)) return self.denied("permission denied for type {s}", .{base.name.slice()});
+                // Arrays of user types, enums and composites stay open.
+                if (field.spec.ty != .record or base.kind != .domain) return error.UnsupportedStatement;
+                subtype = base.domain.base;
+                info.subtype_oid = base.oid;
+            } else {
+                info.subtype_oid = types.typeOid(types.dataTypeOf(subtype));
+                subtype_name.len = 0;
+            }
+            if (types.isArray(subtype)) return error.UnsupportedStatement;
+            info.value = types.userRangeData(types.dataTypeOf(subtype), false) orelse return error.UnsupportedStatement;
+            if (create.canonical != null) return error.UnsupportedStatement;
+            // COLLATION: a collatable subtype's (42809 otherwise); the
+            // subtype's own collation when none is named.
+            if (create.collation) |name| {
+                if (!collation.collatable(subtype)) return self.raiseWith(error.WrongObjectType).message("range collation specified but subtype does not support collation", .{}).raise();
+                info.collation = try self.rangeCollation(source, name, snap);
+            } else info.collation = collation.typeCollation(subtype);
+            if (create.diff) |name| info.diff = try self.rangeSubtypeDiff(source, name, subtype, field.user_name.len != 0, subtype_name.slice());
+            // The range type's schema and name, then its multirange type's.
+            const namespace = try self.typeNamespace(source, create.name, snap);
+            if (self.temporaryNamespace(namespace)) return error.UnsupportedStatement;
+            if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InsufficientPrivilege;
+            try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
+            const name = objectName(source, create.name.name);
+            var latest = snap;
+            latest.csn = self.csn;
+            if (self.pendingTypeName(namespace, name.slice(), snap)) |other| return self.objectPark(slot, other);
+            if (self.typeNameOccupied(namespace, name.slice(), latest)) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{name.slice()}).raise();
+            var multirange_namespace = namespace;
+            var multirange_name: Name = .{};
+            if (create.multirange) |given| {
+                const given_name = objectName(source, given.name);
+                // A built-in type name (`int` reads as int4).
+                if (!given.has_schema and !given.name.quoted) if (types.typeByName(given_name.slice())) |builtin| {
+                    return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{types.typeInfo(builtin).name}).raise();
+                };
+                if (given.has_schema) {
+                    const schema = objectName(source, given.schema);
+                    multirange_namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse
+                        return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema.slice()}).raise();
+                    if (self.temporaryNamespace(multirange_namespace)) return error.UnsupportedStatement;
+                    try bindNamespaceCreate(self, self.session.role, multirange_namespace, snap, true);
+                }
+                multirange_name = given_name;
+                if (self.pendingTypeName(multirange_namespace, multirange_name.slice(), snap)) |other| return self.objectPark(slot, other);
+                if (self.typeNameOccupied(multirange_namespace, multirange_name.slice(), latest)) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{multirange_name.slice()}).raise();
+            } else {
+                multirange_name = try multirangeTypeName(name.slice());
+                if (self.pendingTypeName(multirange_namespace, multirange_name.slice(), snap)) |other| return self.objectPark(slot, other);
+                if (self.typeNameOccupied(multirange_namespace, multirange_name.slice(), latest) or types.same(multirange_name.slice(), name.slice()))
+                    return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{multirange_name.slice()})
+                        .detail("Failed while creating a multirange type for type \"{s}\".", .{name.slice()})
+                        .hint("You can manually specify a multirange type name using the \"multirange_type_name\" attribute.", .{}).raise();
+            }
+            var range_object: O.Object = .{ .kind = .range_type };
+            try self.createUserTypeIn(slot, namespace, name, source, &range_object, .{ .range_info = info }, snap);
+            var multirange_object: O.Object = .{ .kind = .multirange_type };
+            try self.createUserTypeIn(slot, multirange_namespace, multirange_name, source, &multirange_object, .{ .multirange_of = range_object.oid }, snap);
+            // The value types find a multirange two OIDs after its range.
+            if (multirange_object.oid != range_object.oid + 2) return error.SerializationFailure;
+        }
+
+        /// makeMultirangeTypeName: the first `range` becomes `multirange`,
+        /// else `_multirange` is appended (42622 past 63 bytes).
+        fn multirangeTypeName(range_name: []const u8) Error!Name {
+            var out: Name = .{};
+            var buffer: [128]u8 = undefined;
+            const made = if (std.mem.indexOf(u8, range_name, "range")) |at|
+                std.fmt.bufPrint(&buffer, "{s}multirange{s}", .{ range_name[0..at], range_name[at + 5 ..] }) catch return error.NameCapacity
+            else
+                std.fmt.bufPrint(&buffer, "{s}_multirange", .{range_name}) catch return error.NameCapacity;
+            if (made.len > @min(config.name_bytes, 63)) return error.NameCapacity;
+            @memcpy(out.bytes[0..made.len], made);
+            out.len = made.len;
+            return out;
+        }
+
+        /// A range type's COLLATION: a built-in collation, or a user one
+        /// on the search path or in its schema (42704 otherwise).
+        fn rangeCollation(self: *Self, source: []const u8, name: CO.Qualified, snap: Snapshot) Error!u32 {
+            const wanted = objectName(source, name.name);
+            if (name.has_schema) {
+                const schema = objectName(source, name.schema);
+                const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                if (namespace == catalog_module.catalog_namespace) if (collation.builtinByName(wanted.slice())) |oid| return oid;
+                if (self.catalog_objects.byName(.collation, namespace, wanted.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
+            } else {
+                if (collation.builtinByName(wanted.slice())) |oid| return oid;
+                var path: [routine_path_capacity]u32 = undefined;
+                const count = self.routinePath(snap, &path);
+                for (path[0..count]) |namespace| if (self.catalog_objects.byName(.collation, namespace, wanted.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
+            }
+            return self.raiseWith(error.UndefinedObject).message("collation \"{s}\" for encoding \"UTF8\" does not exist", .{wanted.slice()}).raise();
+        }
+
+        /// A range type's SUBTYPE_DIFF: a built-in subtype_diff function
+        /// over the subtype (its pg_proc OID); anything else is 42883 as
+        /// LookupFuncName reports it.
+        fn rangeSubtypeDiff(self: *Self, source: []const u8, name: CO.Qualified, subtype: types.Type, domain: bool, domain_name: []const u8) Error!u32 {
+            const wanted = objectName(source, name.name);
+            const Diff = struct { name: []const u8, subtype: types.Type, oid: u32 };
+            const known = [_]Diff{
+                .{ .name = "float8mi", .subtype = .float8, .oid = 219 },
+                .{ .name = "float4mi", .subtype = .float4, .oid = 205 },
+                .{ .name = "int4range_subdiff", .subtype = .int4, .oid = 3922 },
+                .{ .name = "int8range_subdiff", .subtype = .int8, .oid = 3923 },
+                .{ .name = "numrange_subdiff", .subtype = .numeric, .oid = 3924 },
+                .{ .name = "daterange_subdiff", .subtype = .date, .oid = 3925 },
+                .{ .name = "tsrange_subdiff", .subtype = .timestamp, .oid = 3929 },
+                .{ .name = "tstzrange_subdiff", .subtype = .timestamptz, .oid = 3930 },
+            };
+            const in_catalog = !name.has_schema or types.same(objectName(source, name.schema).slice(), "pg_catalog");
+            if (in_catalog and !domain) for (known) |diff| {
+                if (diff.subtype == subtype and types.same(diff.name, wanted.slice())) return diff.oid;
+            };
+            const shown = if (domain) domain_name else types.sqlTypeName(types.dataTypeOf(subtype));
+            return self.raiseWith(error.UndefinedFunction).message("function {s}({s}, {s}) does not exist", .{ wanted.slice(), shown, shown }).raise();
         }
 
         fn encodeCompositeFields(self: *Self, source: []const u8, object: *O.Object, snap: Snapshot) Error!void {
@@ -10119,7 +10304,7 @@ pub fn Database(comptime config: Config) type {
         /// type's ACL, PUBLIC USAGE until it is materialized; built-in
         /// types grant USAGE to PUBLIC.
         fn typeUsable(self: *const Self, oid: u32, role: u32, snap: Snapshot) bool {
-            for ([_]CO.Kind{ .composite_type, .domain, .enum_type }) |kind| {
+            for ([_]CO.Kind{ .composite_type, .domain, .enum_type, .range_type, .multirange_type }) |kind| {
                 const index = self.catalog_objects.byOid(kind, oid, snap) orelse continue;
                 const owner = self.catalog_objects.items[index].owner;
                 return self.catalog_objects.objectPrivilegeMask(.type_acl, oid, owner, role, CO.priv_usage, snap) & CO.priv_usage != 0;
@@ -10142,7 +10327,16 @@ pub fn Database(comptime config: Config) type {
                 return self.needTypeUsage(if (element) column.domain - 1 else column.domain, snap);
             }
             const enum_column = column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value;
-            if ((column.data_type != .record and !enum_column) or column.typmod <= 0) return;
+            // A user range column's range type (range types lane): a
+            // multirange's USAGE is its range type's.
+            const range_column = types.userRangeValue(types.elementData(column.data_type) orelse column.data_type);
+            if ((column.data_type != .record and !enum_column and !range_column) or column.typmod <= 0) return;
+            if (range_column and !self.typeUsable(@intCast(column.typmod), self.session.role, snap)) {
+                var buffer: [type_text_bytes]u8 = undefined;
+                const oid = types.userRangeOid(types.elementData(column.data_type) orelse column.data_type, column.typmod);
+                const len = (postgresTypeName(@ptrCast(@constCast(self)), oid, &buffer) catch null) orelse 0;
+                return self.denied("permission denied for type {s}", .{buffer[0..len]});
+            }
             try self.needTypeUsage(@intCast(column.typmod), snap);
         }
 
@@ -10355,6 +10549,8 @@ pub fn Database(comptime config: Config) type {
         /// type) or a composite type (domains lane, B11 wave 6).
         fn columnUsesType(column: *const V.Column, oid: u32) bool {
             if (column.domain != 0 and (column.domain == oid or column.domain == oid +% 1)) return true;
+            // A user range column: its range type (range types lane).
+            if (types.userRangeValue(types.elementData(column.data_type) orelse column.data_type) and column.typmod == @as(i64, oid)) return true;
             if ((column.data_type == .enum_value or types.elementData(column.data_type) == .enum_value) and column.typmod == @as(i64, oid)) return true;
             // A composite column or an array of one (records lane).
             return (column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid);
@@ -10386,7 +10582,16 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);
                 const index = self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) orelse
                     self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) orelse
-                    self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) orelse {
+                    self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) orelse
+                    self.catalog_objects.byName(.range_type, namespace, wanted.slice(), snap) orelse {
+                    // A multirange type goes with its range type (2BP01).
+                    if (!domain_only) if (self.catalog_objects.byName(.multirange_type, namespace, wanted.slice(), snap)) |multirange_index| {
+                        var buffer: [type_text_bytes]u8 = undefined;
+                        const range_oid = self.catalog_objects.items[multirange_index].multirangeRange();
+                        const range_name = self.typeText(range_oid, "", &buffer);
+                        return self.raiseWith(error.DependentObjects).message("cannot drop type {s} because type {s} requires it", .{ wanted.slice(), range_name })
+                            .hint("You can drop type {s} instead.", .{range_name}).raise();
+                    };
                     if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return error.UnsupportedStatement;
                     if (drop.if_exists) {
                         self.notice(.notice).message("type \"{s}\" does not exist, skipping", .{wanted.slice()}).send();
@@ -10400,12 +10605,27 @@ pub fn Database(comptime config: Config) type {
                 if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, object.owner, true, snap)) return error.InsufficientPrivilege;
                 doomed.set(index);
             }
+            // A range type's multirange type goes with it (range types lane).
+            self.doomMultiranges(&doomed, snap);
             const named = doomed;
-            // Domains over a doomed type go with it (CASCADE) or keep it.
+            // Domains (and range types) over a doomed type go with it
+            // (CASCADE) or keep it.
             var changed = true;
             while (changed) {
                 changed = false;
                 for (&self.catalog_objects.items, 0..) |*o, index| {
+                    if (o.kind == .range_type and !doomed.isSet(index) and O.visible(o, snap)) {
+                        const subtype = o.rangeInfo().subtype_oid;
+                        var doomed_items = doomed.iterator(.{});
+                        const depends = while (doomed_items.next()) |position| {
+                            if (self.catalog_objects.items[position].oid == subtype) break true;
+                        } else false;
+                        if (depends) {
+                            doomed.set(index);
+                            changed = true;
+                        }
+                        continue;
+                    }
                     if (o.kind != .domain or doomed.isSet(index) or !O.visible(o, snap) or o.domain.version == 1) continue;
                     const base = o.domain.base_oid;
                     if (base < change_log.first_oid) continue;
@@ -10419,6 +10639,7 @@ pub fn Database(comptime config: Config) type {
                     changed = true;
                 }
             }
+            self.doomMultiranges(&doomed, snap);
             if (!drop.cascade and doomed.count() != named.count()) return self.dropTypesRestricted(&named, snap);
             // A composite type another composite type's field uses (records
             // lane), unless the same statement drops that one too.
@@ -10459,11 +10680,22 @@ pub fn Database(comptime config: Config) type {
             while (iterator.next()) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, after);
         }
 
+        /// The multirange types of the doomed range types join them.
+        fn doomMultiranges(self: *const Self, doomed: *std.StaticBitSet(O.capacity), snap: Snapshot) void {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .multirange_type or doomed.isSet(index) or !O.visible(o, snap)) continue;
+                const range_index = self.catalog_objects.byOid(.range_type, o.multirangeRange(), snap) orelse continue;
+                if (doomed.isSet(range_index)) doomed.set(index);
+            }
+        }
+
         /// The type a column's dependency names: its domain (or domain
         /// array type), enum or composite type (or their array types).
         fn columnTypeOid(column: *const V.Column) u32 {
             if (column.domain != 0) return column.domain;
             if (column.typmod <= 0) return 0;
+            // A user range or multirange column (range types lane).
+            if (types.userRangeValue(types.elementData(column.data_type) orelse column.data_type)) return types.userRangeOid(column.data_type, column.typmod);
             const element = column.data_type == .enum_value or column.data_type == .record;
             const array = types.elementData(column.data_type) == .enum_value or types.elementData(column.data_type) == .record;
             if (!element and !array) return 0;
@@ -10492,7 +10724,8 @@ pub fn Database(comptime config: Config) type {
                     kind = .array_type;
                 }
                 for (&self.catalog_objects.items, 0..) |*o, index| {
-                    if (o.kind != .domain or o.domain.version == 1 or o.domain.base_oid != oid or o.oid <= last or o.oid >= key or !O.visible(o, snap)) continue;
+                    const over = (o.kind == .domain and o.domain.version != 1 and o.domain.base_oid == oid) or (o.kind == .range_type and o.rangeInfo().subtype_oid == oid);
+                    if (!over or o.oid <= last or o.oid >= key or !O.visible(o, snap)) continue;
                     key = o.oid;
                     kind = .domain;
                     at = index;
@@ -10739,7 +10972,8 @@ pub fn Database(comptime config: Config) type {
 
         fn userTypeIn(self: *const Self, namespace: u32, name: []const u8, snap: Snapshot) ?usize {
             return self.catalog_objects.byName(.domain, namespace, name, snap) orelse self.catalog_objects.byName(.enum_type, namespace, name, snap) orelse
-                self.catalog_objects.byName(.composite_type, namespace, name, snap);
+                self.catalog_objects.byName(.composite_type, namespace, name, snap) orelse self.catalog_objects.byName(.range_type, namespace, name, snap) orelse
+                self.catalog_objects.byName(.multirange_type, namespace, name, snap);
         }
 
         /// PostgreSQL's makeObjectName for a domain constraint:
@@ -11539,6 +11773,17 @@ pub fn Database(comptime config: Config) type {
         pub fn enumResult(self: *const Self, result: *Result) Error!void {
             for (0..result.column_count) |column| {
                 const data_type = result.column_types[column];
+                // A user range or multirange column (range types lane)
+                // reports its own type, the typmod's range type.
+                if (types.userRangeValue(types.elementData(data_type) orelse data_type) and result.column_typmods[column] > 0) {
+                    if (!result.has_nominal_types) {
+                        @memset(result.nominal_types[0..result.column_count], .{});
+                        result.has_nominal_types = true;
+                    }
+                    result.nominal_types[column] = .{ .oid = types.userRangeOid(data_type, result.column_typmods[column]), .len = -1 };
+                    result.column_typmods[column] = -1;
+                    continue;
+                }
                 const scalar = data_type == .enum_value;
                 if (!scalar and types.elementData(data_type) != .enum_value) continue;
                 var type_oid: u32 = if (result.column_typmods[column] > 0) @intCast(result.column_typmods[column]) else 0;
@@ -13255,7 +13500,7 @@ pub fn Database(comptime config: Config) type {
             const Owned = struct {
                 fn has(db: *const Self, owners: []const u32, oid: u32, s: Snapshot) bool {
                     if (db.visibleTableSlot(oid, s) != null) return std.mem.indexOfScalar(u32, owners, db.catalog_objects.owner(oid, s)) != null;
-                    for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                    for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
                         if (db.catalog_objects.byOid(kind, oid, s)) |index| return std.mem.indexOfScalar(u32, owners, db.catalog_objects.items[index].owner) != null;
                     }
                     return false;
@@ -13417,7 +13662,7 @@ pub fn Database(comptime config: Config) type {
                         }
                     },
                     .type_acl => {
-                        for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                        for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
                             if (self.catalog_objects.byOid(kind, object_oid, s)) |type_index| {
                                 try self.grantType(slot, &grant, type_index, &roles, true, s);
                                 break;
@@ -14123,7 +14368,7 @@ pub fn Database(comptime config: Config) type {
         fn grantTypeTarget(self: *Self, source: []const u8, name: CO.Qualified, domain: bool, snap: Snapshot) Error!usize {
             const wanted = objectName(source, name.name);
             const namespace = try self.typeNamespace(source, name, snap);
-            for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+            for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
                 const index = self.catalog_objects.byName(kind, namespace, wanted.slice(), snap) orelse continue;
                 if (domain and kind != .domain) return error.WrongObjectType;
                 return index;
@@ -16332,7 +16577,7 @@ pub fn Database(comptime config: Config) type {
                         .oid => |value| blk: {
                             if (value < 0 or value > 0xffff_ffff) return null;
                             const oid: u32 = @intCast(value);
-                            for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                            for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
                                 // An array type's OID follows its element's (oid 0
                                 // has none: no u32 underflow, RB-10).
                                 if (self.catalog_objects.byOid(kind, oid, snap) orelse if (oid != 0) self.catalog_objects.byOid(kind, oid - 1, snap) else null) |index| break :blk index;
@@ -16343,7 +16588,7 @@ pub fn Database(comptime config: Config) type {
                         .name => |name| blk: {
                             var path: [routine_path_capacity]u32 = undefined;
                             const count = self.routinePath(snap, &path);
-                            for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type }) |kind| {
+                            for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
                                 if (self.catalog_objects.byName(kind, namespace, name, snap)) |index| break :blk index;
                             };
                             break :blk null;
@@ -17651,7 +17896,7 @@ pub fn Database(comptime config: Config) type {
                 path[0] = (try self.tempQualifier(schema.slice())) orelse namespaceFor(&self.catalog, schema.slice(), snap) orelse return error.UndefinedSchema;
                 count = 1;
             } else count = self.relationPath(snap, &path);
-            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type };
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
             for (path[0..count]) |namespace| {
                 for (kinds) |kind| {
                     if (self.catalog_objects.byName(kind, namespace, name.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
@@ -17688,7 +17933,7 @@ pub fn Database(comptime config: Config) type {
             // committed catalog (and the statement's own changes).
             var snap = self.seq_snap;
             snap.csn = @max(snap.csn, self.csn);
-            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type };
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
             var name: []const u8 = undefined;
             var home: u32 = undefined;
             var array = false;
@@ -17867,7 +18112,7 @@ pub fn Database(comptime config: Config) type {
             if (types.typeFromOid(oid) != null or types.regtypeName(oid) != null) return true;
             for (catalog_module.builtin_pseudo_types) |pseudo| if (pseudo.oid == oid) return true;
             for (catalog_module.catalog_types) |info| if (info.oid == oid or info.array == oid) return true;
-            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type };
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
             var array = false;
             const found = for (kinds) |kind| {
                 if (self.catalog_objects.byOid(kind, oid, self.seq_snap)) |index| break index;
@@ -18348,10 +18593,11 @@ pub fn Database(comptime config: Config) type {
             // (domains lane).
             const record_array = types.elementData(data_type) == .record;
             const enum_column = data_type == .enum_value or types.elementData(data_type) == .enum_value;
-            const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
+            const range_column = types.userRangeValue(types.elementData(data_type) orelse data_type);
+            const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (range_column) types.userRangeOid(data_type, typmod) else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
                 @as(u32, @intCast(typmod)) + @intFromBool(data_type != .enum_value)
             else info.oid;
-            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column) -1 else typmod;
+            const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column or range_column) -1 else typmod;
             // Stock tools see the default settings. RamSQL materializes
             // added columns and has no TOAST, column ACLs or per-column FDW overrides.
             try sink.add(&.{
@@ -18640,6 +18886,15 @@ pub fn Database(comptime config: Config) type {
                     try sink.add(&.{ intCell(range.oid), intCell(range.subtype), intCell(range.multirange),
                         intCell(0), intCell(range.opclass), .{ .regproc = range.canonical }, .{ .regproc = 0 } });
                 }
+                // CREATE TYPE ... AS RANGE (range types lane).
+                for (&self.catalog_objects.items) |*object| {
+                    if (object.kind != .range_type or !O.visible(object, snapshot)) continue;
+                    const info = object.rangeInfo();
+                    const subtype = types.user_range_subtypes[types.userRangeIndex(info.value).?];
+                    const opclass = if (info.opclass != 0) info.opclass else @import("sql/index_operator_catalog.sig").lookupDefaultBtreeOid(subtype) orelse 0;
+                    try sink.add(&.{ intCell(object.oid), intCell(info.subtype_oid), intCell(object.oid + 2),
+                        intCell(info.collation), intCell(opclass), .{ .regproc = 0 }, .{ .regproc = info.diff } });
+                }
                 return true;
             }
             if (view == .pg_init_privs) {
@@ -18880,7 +19135,7 @@ pub fn Database(comptime config: Config) type {
             for (std.enums.values(DataType)) |data_type| {
                 // void and record are builtin pseudo-type rows above; enum
                 // values are listed by their enum types (domains lane).
-                if (data_type == .mysql_bigint_unsigned or data_type == .void or data_type == .record or data_type == .enum_value) continue;
+                if (data_type == .mysql_bigint_unsigned or data_type == .void or data_type == .record or data_type == .enum_value or types.userRangeValue(data_type)) continue;
                 const info = types.typeInfo(data_type);
                 const type_collation = intCell(collation.typeCollation(types.typeOfData(data_type)));
                 const kind: u8 = if (types.rangeSubtype(types.typeOfData(data_type)) != null) 'r' else if (@import("sql/multirange.sig").rangeOf(data_type) != null) 'm' else 'b';
@@ -18911,6 +19166,13 @@ pub fn Database(comptime config: Config) type {
                     },
                     .enum_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
                     .composite_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }),
+                    // Range types lane: typtype 'r' / 'm', category R; a
+                    // multirange type has its range type's privileges.
+                    .range_type, .multirange_type => {
+                        const range = object.kind == .range_type;
+                        const acl_oid = if (range) object.oid else object.multirangeRange();
+                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = if (range) 'r' else 'm' }, .{ .pg_internal_char = 'R' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell(if (range) "range_in" else "multirange_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(0), try self.aclCell(.type_acl, acl_oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
+                    },
                     else => unreachable,
                 }
                 try typeRow(sink, &.{ intCell(object.oid + 1), nameCell(object.arrayName()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(object.oid), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });

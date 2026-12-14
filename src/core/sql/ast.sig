@@ -690,6 +690,9 @@ pub const Node = struct {
     domain_cast: bool = false,
     /// A root literal cast whose decoded text labels were validated by binding.
     enum_cast: bool = false,
+    /// A cast to a user range or multirange type (range types lane): the
+    /// typmod holds the range type's OID, the name the type's.
+    range_cast: bool = false,
     /// A root flat ROW cast. `integer` holds the declared field count.
     flat_record_cast: bool = false,
     domain_not_null: bool = false,

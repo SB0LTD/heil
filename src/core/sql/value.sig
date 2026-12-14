@@ -1058,11 +1058,14 @@ pub fn Io(comptime config: types.Config) type {
         pub const Multiranges = V.Multiranges;
 
         /// multirange(range) and the range -> multirange cast.
-        pub fn multirangeOf(range_cell: *const V.Cell) Error!V.Cell {
+        /// `multirange_type`: the result type (a user range shares its
+        /// subtype with a built-in one, so the cell cannot name it).
+        pub fn multirangeOf(range_cell: *const V.Cell, multirange_type: Type) Error!V.Cell {
             var set: V.Text = .{};
             var scratch: V.Text = .{};
             const range = V.Ranges.decode(range_cell.range.slice());
-            V.Multiranges.empty(types.rangeOfData(range.subtype).?, &set);
+            const range_data = multirange.rangeOf(types.dataTypeOf(multirange_type)) orelse types.rangeOfData(range.subtype) orelse return error.UndefinedFunction;
+            V.Multiranges.empty(range_data, &set);
             try V.Multiranges.add(&set, &range, &scratch);
             return .{ .multirange = set };
         }
@@ -1549,11 +1552,11 @@ pub fn Io(comptime config: types.Config) type {
                 .money => .{ .money = try money.parse(input) },
                 .pg_lsn => .{ .pg_lsn = try catalog_ids.parseLsn(input) },
                 .xid8 => .{ .xid8 = try catalog_ids.parseXid8(input) },
-                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange => try RangeText.parse(ty, input, session),
+                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr => try RangeText.parse(ty, input, session),
                 .inet, .cidr => .{ .inet = try network.parse(input, ty == .cidr) },
                 .macaddr => .{ .macaddr = try network.parseMac(input) },
                 .macaddr8 => .{ .macaddr8 = try network.parseMac8(input) },
-                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => return MultirangeText.parse(ty, input, session),
+                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr => return MultirangeText.parse(ty, input, session),
                 .lseg, .line, .path, .polygon, .circle => blk: {
                     var text: V.Text = .{};
                     var writer: geometry.Writer = .{ .bytes = &text.bytes };
@@ -1709,7 +1712,7 @@ pub fn Io(comptime config: types.Config) type {
 
         /// applyTypmodExplicit with long numerics in `region`.
         pub fn applyTypmodExplicitIn(cell: V.Cell, ty: Type, typmod: i32, region: numeric.Region) Error!V.Cell {
-            if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
+            if (typmod < 0 or cell == .null_value or types.enumType(ty) or types.userRangeType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, true);
             return switch (ty) {
                 .varchar => switch (cell) {
@@ -1736,7 +1739,7 @@ pub fn Io(comptime config: types.Config) type {
         /// applyTypmod with long numerics in `region` (the statement value
         /// region: Io.spillRegion).
         pub fn applyTypmodIn(cell: V.Cell, ty: Type, typmod: i32, region: numeric.Region) Error!V.Cell {
-            if (typmod < 0 or cell == .null_value or types.enumType(ty)) return cell;
+            if (typmod < 0 or cell == .null_value or types.enumType(ty) or types.userRangeType(ty)) return cell;
             if (cell == .array) return ArrayText.applyTypmod(cell.array.slice(), types.elementType(ty) orelse return cell, typmod, false);
             return switch (ty) {
                 .numeric => .{ .numeric = try N.applyTypmodIn(&cell.numeric, typmod, region) },
@@ -2122,9 +2125,9 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(.cidr, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
-                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => switch (cell) {
+                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr => switch (cell) {
                     .multirange => cell,
-                    .range => try multirangeOf(&cell),
+                    .range => try multirangeOf(&cell, to),
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
@@ -2176,7 +2179,7 @@ pub fn Io(comptime config: types.Config) type {
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => if (@as(V.CellTag, cell) == V.cellTag(types.dataTypeOf(to))) cell else try geometryCast(&cell, to),
                 },
-                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange => switch (cell) {
+                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr => switch (cell) {
                     .range => cell,
                     .text => |*value| try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
