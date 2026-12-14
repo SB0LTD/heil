@@ -15539,8 +15539,8 @@ pub fn Database(comptime config: Config) type {
             return P.parseQueryAt(workspace.expansion[0..length.*], start, length.*, workspace.pool());
         }
 
-        fn relationAcl(self: *const Self, oid: u32, snapshot: Snapshot) Error!Cell {
-            return self.aclCell(.acl, oid, self.catalog_objects.owner(oid, snapshot), snapshot);
+        fn relationAcl(self: *const Self, oid: u32, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
+            return self.aclCell(.acl, oid, self.catalog_objects.owner(oid, snapshot), snapshot, values);
         }
 
         /// Position of an ACL entry in display order (see sortAcl).
@@ -15627,7 +15627,11 @@ pub fn Database(comptime config: Config) type {
 
         /// An object's ACL as aclitem[]: NULL until a GRANT / REVOKE
         /// materialized it (the public schema shows its initdb ACL).
-        fn aclCell(self: *const Self, kind: CO.Kind, object_oid: u32, owner: u32, snapshot: Snapshot) Error!Cell {
+        /// An object's ACL array. `values` is the statement's value region
+        /// (RowSink.valueBytes): an ACL past the inline cell (many grantees)
+        /// is written there, as largeObjectAcl does; without one it must fit
+        /// inline (TextCapacity).
+        fn aclCell(self: *const Self, kind: CO.Kind, object_oid: u32, owner: u32, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
             const Acl = @import("sql/catalog_acl.sig").Acl(V);
             const owner_name = try self.aclRoleName(owner, snapshot);
             var letters: [2 * CO.acl_letters.len]u8 = undefined;
@@ -15638,39 +15642,39 @@ pub fn Database(comptime config: Config) type {
             var count: u32 = 0;
             var key = self.nextAclKey(kind, object_oid, owner, null, snapshot);
             while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) count += 1;
-            var output: Text = .{};
-            var writer = try Acl.begin(&output, count);
+            var inline_buffer: [config.text_bytes]u8 = undefined;
+            var writer = try Acl.CatalogWriter.start(&inline_buffer, values, count);
             key = self.nextAclKey(kind, object_oid, owner, null, snapshot);
             while (key) |current| : (key = self.nextAclKey(kind, object_oid, owner, current, snapshot)) {
                 if (current.rank == 0) {
                     const marker = self.catalog_objects.ownerMarker(kind, object_oid, owner, snapshot);
                     const options = if (marker) |index| self.catalog_objects.items[index].grant_flags & ~CO.acl_explicit_owner else 0;
-                    try Acl.append(&writer, owner_name, CO.aclLetters(self.catalog_objects.ownerPrivileges(kind, object_oid, owner, snapshot), options, &letters), owner_name);
+                    try writer.add(owner_name, CO.aclLetters(self.catalog_objects.ownerPrivileges(kind, object_oid, owner, snapshot), options, &letters), owner_name);
                     continue;
                 }
                 const row = &self.catalog_objects.items[current.index];
-                try Acl.append(&writer, try self.aclRoleName(row.grantee, snapshot), CO.aclLetters(row.flags, row.grant_flags, &letters), try self.aclRoleName(row.owner, snapshot));
+                try writer.add(try self.aclRoleName(row.grantee, snapshot), CO.aclLetters(row.flags, row.grant_flags, &letters), try self.aclRoleName(row.owner, snapshot));
             }
-            return .{ .array = output };
+            return writer.finish();
         }
 
         /// pg_attribute.attacl of column `column` (0-based): its grants in
         /// ACL order, NULL without any.
-        fn columnAcl(self: *const Self, table: u32, column: usize, snapshot: Snapshot) Error!Cell {
+        fn columnAcl(self: *const Self, table: u32, column: usize, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
             const Acl = @import("sql/catalog_acl.sig").Acl(V);
             var count: u32 = 0;
             for (&self.catalog_objects.items) |*row| {
                 if (row.kind == .column_acl and row.target == table and O.visible(row, snapshot) and 2 * column + 1 < row.text_len and row.text[2 * column] != 0) count += 1;
             }
             if (count == 0) return .null_value;
-            var output: Text = .{};
-            var writer = try Acl.begin(&output, count);
+            var inline_buffer: [config.text_bytes]u8 = undefined;
+            var writer = try Acl.CatalogWriter.start(&inline_buffer, values, count);
             var letters: [2 * CO.acl_letters.len]u8 = undefined;
             var after: ?AclKey = null;
             while (self.nextColumnAclItem(table, column, after, snapshot)) |item| : (after = item.key) {
-                try Acl.append(&writer, try self.aclRoleName(item.grantee, snapshot), CO.aclLetters(item.privileges, item.options, &letters), try self.aclRoleName(item.grantor, snapshot));
+                try writer.add(try self.aclRoleName(item.grantee, snapshot), CO.aclLetters(item.privileges, item.options, &letters), try self.aclRoleName(item.grantor, snapshot));
             }
-            return .{ .array = output };
+            return writer.finish();
         }
 
         fn largeObjectAcl(self: *const Self, object: *const O.Object, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
@@ -15716,8 +15720,8 @@ pub fn Database(comptime config: Config) type {
             return letters[0..used];
         }
 
-        fn namespaceAcl(self: *const Self, oid: u32, owner: u32, snapshot: Snapshot) Error!Cell {
-            return self.aclCell(.schema_acl, oid, owner, snapshot);
+        fn namespaceAcl(self: *const Self, oid: u32, owner: u32, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
+            return self.aclCell(.schema_acl, oid, owner, snapshot, values);
         }
 
         // ---- access privilege inquiry (privileges lane, B11 wave 5) --------
@@ -16788,7 +16792,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (!login) return;
             const until: Cell = if (CO.roleValidUntil(o)) |value| .{ .timestamptz = value } else .null_value;
-            const password: Cell = if (view == .pg_user) nameCell("********") else if (CO.rolePassword(o)) |secret| try objectTextCell(secret) else .null_value;
+            const password: Cell = if (view == .pg_user) nameCell("********") else if (CO.rolePassword(o)) |secret| try sinkTextCell(sink, secret) else .null_value;
             const key: O.Object = .{ .kind = .role_settings, .target = o.oid };
             const config_cell: Cell = if (self.catalog_objects.findKey(&key, snapshot)) |index| try roleSettingsCell(&self.catalog_objects.items[index]) else .null_value;
             try sink.add(&.{ nameCell(o.name.slice()), intCell(o.oid), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_superuser != 0),
@@ -16853,8 +16857,8 @@ pub fn Database(comptime config: Config) type {
         noinline fn objectRowsPgPolicy(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             for (&self.catalog_objects.items) |*o| if (o.kind == .policy and O.visible(o, snapshot)) {
                 const command: CO.Command = @enumFromInt(@as(u8, @truncate(o.flags)));
-                const qual: Cell = if (o.flags & CO.policy_using != 0) try objectTextCell(o.usingText()) else .null_value;
-                const check: Cell = if (o.flags & CO.policy_check != 0) try objectTextCell(o.checkText()) else .null_value;
+                const qual: Cell = if (o.flags & CO.policy_using != 0) try sinkTextCell(sink, o.usingText()) else .null_value;
+                const check: Cell = if (o.flags & CO.policy_check != 0) try sinkTextCell(sink, o.checkText()) else .null_value;
                 if (view == .pg_policy) {
                     const code: []const u8 = switch (command) {
                         .all => "*",
@@ -16886,7 +16890,7 @@ pub fn Database(comptime config: Config) type {
             for (&self.catalog_objects.items) |*o| if (o.kind == .comment and O.visible(o, snapshot)) {
                 const shared = o.grantee == CO.class_authid;
                 if (shared != (view == .pg_shdescription)) continue;
-                const text = try objectTextCell(o.textSlice());
+                const text = try sinkTextCell(sink, o.textSlice());
                 if (shared) try sink.add(&.{ intCell(o.target), intCell(o.grantee), text }) else try sink.add(&.{ intCell(o.target), intCell(o.grantee), intCell(o.sub), text });
             };
         }
@@ -17018,6 +17022,16 @@ pub fn Database(comptime config: Config) type {
             return nameCell(bytes);
         }
 
+        /// Object text for a catalog row: inline when it fits, else copied
+        /// into the statement's value region (RowSink.valueBytes). A long
+        /// value of one object (a SCRAM verifier is longer than an inline
+        /// cell) must not fail every scan of its catalog.
+        fn sinkTextCell(sink: *X.RowSink, bytes: []const u8) Error!Cell {
+            if (bytes.len <= config.text_bytes) return nameCell(bytes);
+            const region = sink.valueBytes() orelse return error.TextCapacity;
+            return .{ .text = V.Text.fromValueBytes(try region.copy(bytes)) };
+        }
+
         fn roleRow(self: *const Self, view: catalog_module.View, o: *const O.Object, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             const flags = o.flags;
             const connlimit: i32 = @bitCast(o.grant_flags);
@@ -17028,7 +17042,7 @@ pub fn Database(comptime config: Config) type {
                 const config_cell: Cell = if (o.oid == 0) .null_value else if (self.catalog_objects.findKey(&key, snapshot)) |index| try roleSettingsCell(&self.catalog_objects.items[index]) else .null_value;
                 try sink.add(&.{ nameCell(o.name.slice()), boolCell(flags & CO.role_superuser != 0), boolCell(flags & CO.role_inherit != 0), boolCell(flags & CO.role_createrole != 0), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_login != 0), boolCell(flags & CO.role_replication != 0), intCell(connlimit), nameCell("********"), until, boolCell(flags & CO.role_bypassrls != 0), config_cell, intCell(o.oid) });
             } else {
-                const password: Cell = if (CO.rolePassword(o)) |secret| try objectTextCell(secret) else .null_value;
+                const password: Cell = if (CO.rolePassword(o)) |secret| try sinkTextCell(sink, secret) else .null_value;
                 try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), boolCell(flags & CO.role_superuser != 0), boolCell(flags & CO.role_inherit != 0), boolCell(flags & CO.role_createrole != 0), boolCell(flags & CO.role_createdb != 0), boolCell(flags & CO.role_login != 0), boolCell(flags & CO.role_replication != 0), boolCell(flags & CO.role_bypassrls != 0), intCell(connlimit), password, until });
             }
         }
@@ -18277,7 +18291,7 @@ pub fn Database(comptime config: Config) type {
             return .{ .array = out };
         }
 
-        fn tableClass(self: *const Self, table: *const S.Table, snapshot: Snapshot, relations: []const K.Found, session_values: *const value_module.Session, include_acl: bool) Error!ClassProperties {
+        fn tableClass(self: *const Self, table: *const S.Table, snapshot: Snapshot, relations: []const K.Found, session_values: *const value_module.Session, include_acl: bool, values: ?*types.ValueBytes) Error!ClassProperties {
             var properties: ClassProperties = .{
                 .has_index = S.keyed(table) or table.index_count != 0,
                 .has_rule = table.relkind == 'v' or table.relkind == 'm',
@@ -18285,7 +18299,7 @@ pub fn Database(comptime config: Config) type {
                 .partition = table.parent != 0 and table.partition.bound != .none,
                 .populated = table.populated,
                 .owner = self.catalog_objects.owner(table.oid, snapshot),
-                .acl = if (include_acl) try self.relationAcl(table.oid, snapshot) else .null_value,
+                .acl = if (include_acl) try self.relationAcl(table.oid, snapshot, values) else .null_value,
                 // Every table and view has a row type (records lane).
                 .row_type = if (row_types.hasRowType(table.relkind)) row_types.rowTypeOf(table.oid) else 0,
                 .temporary = self.temporaryNamespace(table.namespace),
@@ -18580,7 +18594,7 @@ pub fn Database(comptime config: Config) type {
                         // public belongs to pg_database_owner (PostgreSQL 15+).
                         const public = namespace.oid == CO.public_namespace;
                         const acl = if (!include_acl or namespace.oid == catalog_module.toast_namespace) .null_value else if (public)
-                            try self.namespaceAcl(namespace.oid, CO.role_pg_database_owner, snapshot) else
+                            try self.namespaceAcl(namespace.oid, CO.role_pg_database_owner, snapshot, sink.valueBytes()) else
                             try @import("sql/catalog_acl.sig").Acl(V).ownerAndPublic(CO.bootstrap_name, "UC", "U");
                         try sink.add(&.{ intCell(namespace.oid), nameCell(namespace.name), intCell(if (public) CO.role_pg_database_owner else CO.bootstrap_role), acl });
                     }
@@ -18590,7 +18604,7 @@ pub fn Database(comptime config: Config) type {
                         const schema = &self.schemas[found.slot];
                         const owner = self.schemaOwner(schema, snapshot);
                         try sink.add(&.{ intCell(found.oid), nameCell(schema.name.slice()), intCell(owner),
-                            if (include_acl) try self.namespaceAcl(found.oid, owner, snapshot) else .null_value });
+                            if (include_acl) try self.namespaceAcl(found.oid, owner, snapshot, sink.valueBytes()) else .null_value });
                     }
                     // Temporary schemas (F531), kept once claimed like
                     // PostgreSQL's pg_temp_N: the bootstrap superuser's, no ACL.
@@ -18793,7 +18807,7 @@ pub fn Database(comptime config: Config) type {
         /// One pg_database row (its own frame: the ACL cell and the row's
         /// cells stay off the catalog-row path's stack).
         noinline fn databaseRow(self: *const Self, entry: catalog_module.DatabaseCatalogRow, name: []const u8, current: bool, snapshot: Snapshot, sink: *X.RowSink) Error!void {
-            const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot) else Cell.null_value;
+            const acl = if (current) try self.aclCell(.database_acl, CO.database_target, CO.database_owner, snapshot, sink.valueBytes()) else Cell.null_value;
             // The engine uses UTF-8, bytewise ordering and the default tablespace.
             // Rows do not have PostgreSQL physical transaction freeze horizons.
             try sink.add(&.{
@@ -18808,7 +18822,7 @@ pub fn Database(comptime config: Config) type {
         /// A trusted language's pg_language row with its lanacl.
         noinline fn languageRow(self: *const Self, oid: u32, snapshot: Snapshot, sink: *X.RowSink) Error!void {
             const plpgsql = oid == CO.language_plpgsql;
-            try sink.add(&.{ intCell(oid), nameCell(if (plpgsql) "plpgsql" else "sql"), intCell(CO.bootstrap_role), boolCell(plpgsql), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, oid, CO.bootstrap_role, snapshot) });
+            try sink.add(&.{ intCell(oid), nameCell(if (plpgsql) "plpgsql" else "sql"), intCell(CO.bootstrap_role), boolCell(plpgsql), boolCell(true), intCell(0), intCell(0), intCell(0), try self.aclCell(.database_acl, oid, CO.bootstrap_role, snapshot, sink.valueBytes()) });
         }
 
         /// A pg_default_acl row of the default_acl kind (wave 6).
@@ -18907,10 +18921,10 @@ pub fn Database(comptime config: Config) type {
                         const composite = domain.base == .record;
                         const category: u8 = if (domain.version == 1) 'N' else if (composite) 'C' else info.category;
                         const typmod: i64 = if (domain.version == 1) -1 else domain.base_typmod;
-                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) }, try domainDefaultCell(object, pool) });
+                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) }, try domainDefaultCell(object, pool) });
                     },
-                    .enum_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
-                    .composite_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }),
+                    .enum_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
+                    .composite_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }),
                     else => unreachable,
                 }
                 try typeRow(sink, &.{ intCell(object.oid + 1), nameCell(object.arrayName()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("array_in"), intCell(0), intCell(object.oid), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
@@ -18957,7 +18971,7 @@ pub fn Database(comptime config: Config) type {
                     const seq = &self.seqs[found.slot];
                     switch (view) {
                         .pg_class => try classRow(sink, seq.oid, seq.name.slice(), seq.namespace, 'S', 3,
-                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot) else .null_value, .temporary = self.temporaryNamespace(seq.namespace) }),
+                            .{ .owner = self.sequenceOwner(found.slot, snapshot), .acl = if (include_class_acl) try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(found.slot, snapshot), snapshot, sink.valueBytes()) else .null_value, .temporary = self.temporaryNamespace(seq.namespace) }),
                         .pg_sequence => try sink.add(&.{ intCell(seq.oid), intCell(seq.spec.type_oid), intCell(seq.spec.start), intCell(seq.spec.increment), intCell(seq.spec.max), intCell(seq.spec.min), intCell(seq.spec.cache), boolCell(seq.spec.cycle) }),
                         else => {},
                     }
@@ -18971,7 +18985,7 @@ pub fn Database(comptime config: Config) type {
                 switch (view) {
                     .pg_partitioned_table => if (table.relkind == 'p') try self.partitionCatalogRow(table, relations, sink),
                     .pg_class => {
-                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl));
+                        try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes()));
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
                             try classRow(sink, entry.oid, entry.name, table.namespace, 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace) });
@@ -19051,7 +19065,7 @@ pub fn Database(comptime config: Config) type {
                                     .generated = if (kind != .generated) 0 else if (column.virtual) 'v' else 's',
                                     .has_expression = has_expression,
                                     .local = self.attributeIsLocal(table, column.name.slice(), snapshot),
-                                    .acl = if (sink.referencesColumn(catalog_module.pg_attribute_acl_column)) try self.columnAcl(table.oid, index, snapshot) else .null_value,
+                                    .acl = if (sink.referencesColumn(catalog_module.pg_attribute_acl_column)) try self.columnAcl(table.oid, index, snapshot, sink.valueBytes()) else .null_value,
                                     .collation = column.collation,
                                     .domain = column.domain,
                                 });
