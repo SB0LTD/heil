@@ -14,6 +14,7 @@ const strings = @import("functions_string.sig");
 const numeric = @import("numeric.sig");
 const float_text = @import("float_text.sig");
 const temporal = @import("temporal.sig");
+const datetime_decode = @import("datetime_decode.sig");
 const jsonb = @import("jsonb.sig");
 const expr = @import("expr.sig");
 const ast = @import("ast.sig");
@@ -88,6 +89,8 @@ pub const Session = struct {
     extra_float_digits: i8 = 1,
     /// IntervalStyle (U-05, wave 7 wire lane): interval text output.
     interval_style: temporal.IntervalStyle = .postgres,
+    /// DateStyle: date/time output style and input field order.
+    date_style: temporal.Style = .{},
     mysql_keep_zero: bool = false,
     mysql_last_insert_id: u64 = 0,
     control: ?*types.ExecutionControl = null,
@@ -825,9 +828,9 @@ pub fn Io(comptime config: types.Config) type {
                 .float4 => |value| float_text.format(f32, value, session.extra_float_digits, buffer),
                 .float8 => |value| float_text.format(f64, value, session.extra_float_digits, buffer),
                 .numeric => |*value| N.format(value, buffer),
-                .date => |value| temporal.formatDate(value, buffer),
-                .timestamp => |value| temporal.formatTimestamp(value, null, buffer),
-                .timestamptz => |value| temporal.formatTimestamp(value, &session.zone, buffer),
+                .date => |value| temporal.formatDateStyle(value, session.date_style, buffer),
+                .timestamp => |value| temporal.formatTimestampStyle(value, null, session.date_style, buffer),
+                .timestamptz => |value| temporal.formatTimestampStyle(value, &session.zone, session.date_style, buffer),
                 .interval => |value| temporal.formatIntervalStyle(value, session.interval_style, buffer),
                 .jsonb => |*value| blk: {
                     var out: J.Text = .{ .bytes = buffer };
@@ -1531,9 +1534,9 @@ pub fn Io(comptime config: types.Config) type {
                 .mysql_bigint_unsigned => try checkedUnsigned(try N.parse(input)),
                 .float4 => .{ .float4 = try float_text.parse(f32, input) },
                 .float8 => .{ .float8 = try float_text.parse(f64, input) },
-                .date => .{ .date = try temporal.parseDate(input) },
-                .timestamp => .{ .timestamp = try temporal.parseTimestamp(input, .timestamp, &session.zone, session.resolver) },
-                .timestamptz => .{ .timestamptz = try temporal.parseTimestamp(input, .timestamptz, &session.zone, session.resolver) },
+                .date => .{ .date = try dateIn(input, session) },
+                .timestamp => .{ .timestamp = try timestampIn(input, false, session) },
+                .timestamptz => .{ .timestamptz = try timestampIn(input, true, session) },
                 .interval => .{ .interval = try temporal.parseIntervalTyped(input, typmod) },
                 .jsonb => try jsonbCellIn(input, session),
                 .varchar, .bpchar => {
@@ -1653,24 +1656,68 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         fn parseTime(ty: Type, input: []const u8, session: *const Session) Error!V.Cell {
-            const parsed = try time_of_day.parse(input);
-            var zone_west = parsed.zone;
-            if (parsed.named) |name| {
-                var zone: temporal.Zone = .{};
-                const lookup = session.resolver.lookup orelse return error.InvalidParameterValue;
-                lookup(session.resolver.context, name, &zone) catch return error.InvalidParameterValue;
-                if (ty == .timetz) {
-                    const day = parsed.date orelse @divFloor(temporal.toLocal(&zone, session.transaction_us orelse session.statement_us orelse 0), temporal.usecs_per_day);
-                    // A leading date far outside the timestamp range has no
-                    // zone offset (22008), never an overflow.
-                    const midnight = @mulWithOverflow(day, temporal.usecs_per_day);
-                    if (midnight[1] != 0 or !temporal.validTimestamp(midnight[0])) return error.DatetimeFieldOverflow;
-                    zone_west = try time_of_day.zoneWest(&zone, midnight[0] + parsed.us);
-                }
-            }
+            const ctx = decodeContext(session);
+            const parsed = switch (datetime_decode.timeIn(input, ty == .timetz, &ctx)) {
+                .ok => |value| value,
+                .failed => |failure| return temporalFailure(failure, ty, input, session),
+            };
             if (ty == .time) return .{ .time = parsed.us };
-            const west = zone_west orelse try sessionZoneWest(&session.zone, session, parsed.us);
-            return .{ .timetz = .{ .us = parsed.us, .zone = west } };
+            return .{ .timetz = .{ .us = parsed.us, .zone = parsed.zone } };
+        }
+
+        /// The DateStyle field order, zone and clock of input decoding.
+        fn decodeContext(session: *const Session) datetime_decode.Context {
+            var now = session.transaction_us orelse session.statement_us;
+            if (now == null) if (session.clock) |clock| {
+                now = clock();
+            };
+            return .{ .order = session.date_style.order, .zone = &session.zone, .resolver = session.resolver, .now_us = now };
+        }
+
+        /// date_in.
+        pub fn dateIn(input: []const u8, session: *const Session) Error!i32 {
+            const ctx = decodeContext(session);
+            return switch (datetime_decode.dateIn(input, &ctx)) {
+                .ok => |value| value,
+                .failed => |failure| temporalFailure(failure, .date, input, session),
+            };
+        }
+
+        /// timestamp_in / timestamptz_in.
+        pub fn timestampIn(input: []const u8, with_zone: bool, session: *const Session) Error!i64 {
+            const ctx = decodeContext(session);
+            return switch (datetime_decode.timestampIn(input, with_zone, &ctx)) {
+                .ok => |value| value,
+                .failed => |failure| temporalFailure(failure, if (with_zone) .timestamptz else .timestamp, input, session),
+            };
+        }
+
+        /// DateTimeParseError: the error of a rejected date/time input and,
+        /// with a report, its message.
+        noinline fn temporalFailure(failure: datetime_decode.InputFailure, ty: Type, input: []const u8, session: *const Session) Error {
+            const err: Error = switch (failure) {
+                .syntax => error.InvalidDatetimeFormat,
+                .field, .field_hint, .range => error.DatetimeFieldOverflow,
+                .displacement => error.InvalidTimeZoneDisplacement,
+                .zone => error.InvalidParameterValue,
+                .clock => error.ClockUnavailable,
+            };
+            const report = session.report orelse return err;
+            switch (failure) {
+                .syntax => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ types.sqlTypeName(types.dataTypeOf(ty)), input }),
+                .field => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input}),
+                .field_hint => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input})
+                    .hint("Perhaps you need a different \"DateStyle\" setting.", .{}),
+                .displacement => _ = report.begin(err).message("time zone displacement out of range: \"{s}\"", .{input}),
+                .zone => {
+                    var name: [128]u8 = undefined;
+                    const ctx = decodeContext(session);
+                    _ = report.begin(err).message("time zone \"{s}\" not recognized", .{datetime_decode.rejectedZone(input, &ctx, &name)});
+                },
+                .range => _ = report.begin(err).message("{s} out of range: \"{s}\"", .{ if (ty == .date) "date" else "timestamp", input }),
+                .clock => {},
+            }
+            return err;
         }
 
         /// Input of a cast's literal (`'...'::type(n)`): PostgreSQL passes typmod

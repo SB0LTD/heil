@@ -246,6 +246,12 @@ pub fn scalarInput(ty: types.Type) bool {
 /// are left undescribed.
 pub noinline fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
     if (!scalarInput(ty)) return;
+    // Date/time input describes its own failures (DateTimeParseError:
+    // the DateStyle hint, zone and range messages) as it raises them.
+    switch (ty) {
+        .date, .time, .timetz, .timestamp, .timestamptz => if (report.describes(err)) return,
+        else => {},
+    }
     const name = types.sqlTypeName(types.dataTypeOf(ty));
     switch (err) {
         error.InvalidTextRepresentation, error.InvalidDatetimeFormat => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ name, input }),

@@ -187,6 +187,8 @@ pub const typeFromOid = types.typeFromOid;
 pub const temporal = temporal_module;
 /// TZif validation and POSIX TZ strings for zone providers.
 pub const tzif = tzif_module;
+/// PostgreSQL date/time text input (ParseDateTime, DecodeDateTime).
+pub const datetime_decode = @import("sql/datetime_decode.sig");
 /// REAL/DOUBLE text I/O.
 pub const float_text = float_module;
 /// The executor's stable merge sort over caller-owned index arrays

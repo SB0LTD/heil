@@ -676,6 +676,134 @@ fn commitBoundary() !void {
     cases += 1;
 }
 
+/// DateStyle output (ISO, Postgres, SQL, German with MDY/DMY/YMD) and
+/// PostgreSQL's date/time input decoding under each field order.
+fn dateStyles() !void {
+    cases += 1;
+    const T = sql.temporal;
+    const D = sql.datetime_decode;
+    var buffer: [128]u8 = undefined;
+    const day = T.dateOf(1957, 4, 9);
+    const bc = T.dateOf(-2039, 4, 10);
+    const styles = [_]struct { style: T.Style, date: []const u8, bc: []const u8 }{
+        .{ .style = .{}, .date = "1957-04-09", .bc = "2040-04-10 BC" },
+        .{ .style = .{ .style = .postgres }, .date = "04-09-1957", .bc = "04-10-2040 BC" },
+        .{ .style = .{ .style = .postgres, .order = .dmy }, .date = "09-04-1957", .bc = "10-04-2040 BC" },
+        .{ .style = .{ .style = .postgres, .order = .ymd }, .date = "04-09-1957", .bc = "04-10-2040 BC" },
+        .{ .style = .{ .style = .sql }, .date = "04/09/1957", .bc = "04/10/2040 BC" },
+        .{ .style = .{ .style = .sql, .order = .dmy }, .date = "09/04/1957", .bc = "10/04/2040 BC" },
+        .{ .style = .{ .style = .german, .order = .dmy }, .date = "09.04.1957", .bc = "10.04.2040 BC" },
+    };
+    for (styles) |entry| {
+        try same(T.formatDateStyle(@intCast(day), entry.style, &buffer), entry.date);
+        try same(T.formatDateStyle(@intCast(bc), entry.style, &buffer), entry.bc);
+        try same(T.formatDateStyle(T.date_no_end, entry.style, &buffer), "infinity");
+    }
+    // Timestamps: fractional seconds, weekday, BC, zone abbreviations.
+    const stamp = (T.dateOf(1997, 2, 10) * 86400 + 17 * 3600 + 32 * 60 + 1) * 1000000 + 500000;
+    try same(T.formatTimestampStyle(stamp, null, .{ .style = .postgres }, &buffer), "Mon Feb 10 17:32:01.5 1997");
+    try same(T.formatTimestampStyle(stamp, null, .{ .style = .postgres, .order = .dmy }, &buffer), "Mon 10 Feb 17:32:01.5 1997");
+    try same(T.formatTimestampStyle(stamp, null, .{ .style = .sql }, &buffer), "02/10/1997 17:32:01.5");
+    try same(T.formatTimestampStyle(stamp, null, .{ .style = .german, .order = .dmy }, &buffer), "10.02.1997 17:32:01.5");
+    try same(T.formatTimestampStyle(stamp, null, .{}, &buffer), "1997-02-10 17:32:01.5");
+    const old = (T.dateOf(-96, 2, 16) * 86400 + 17 * 3600 + 32 * 60 + 1) * 1000000;
+    try same(T.formatTimestampStyle(old, null, .{ .style = .postgres }, &buffer), "Tue Feb 16 17:32:01 0097 BC");
+    try same(T.formatTimestampStyle(T.timestamp_no_begin, null, .{ .style = .postgres }, &buffer), "-infinity");
+    const eastern: T.Zone = .{ .kind = .posix, .posix = try sql.tzif.parsePosix("EST5EDT,M3.2.0,M11.1.0") };
+    const summer = (T.dateOf(2000, 7, 1) * 86400 + 4 * 3600) * 1000000;
+    try same(T.formatTimestampStyle(summer, &eastern, .{ .style = .postgres }, &buffer), "Sat Jul 01 00:00:00 2000 EDT");
+    try same(T.formatTimestampStyle(summer, &eastern, .{ .style = .sql, .order = .dmy }, &buffer), "01/07/2000 00:00:00 EDT");
+    try same(T.formatTimestampStyle(summer, &eastern, .{}, &buffer), "2000-07-01 00:00:00-04");
+    const utc: T.Zone = .{};
+    try same(T.formatTimestampStyle(summer, &utc, .{ .style = .german, .order = .dmy }, &buffer), "01.07.2000 04:00:00 UTC");
+    const plus5: T.Zone = .{ .kind = .fixed, .offset = 5 * 3600 };
+    try same(T.formatTimestampStyle(summer, &plus5, .{ .style = .postgres }, &buffer), "Sat Jul 01 09:00:00 2000 +05");
+    const minus530: T.Zone = .{ .kind = .fixed, .offset = -(5 * 3600 + 1800) };
+    try same(T.formatTimestampStyle(summer, &minus530, .{ .style = .postgres }, &buffer), "Fri Jun 30 22:30:00 2000 -05:30");
+    const named: T.Zone = .{ .kind = .fixed, .offset = -3 * 3600, .posix = try sql.tzif.parsePosix("UTC+3") };
+    try same(T.formatTimestampStyle(summer, &named, .{ .style = .postgres }, &buffer), "Sat Jul 01 01:00:00 2000 UTC");
+    // SHOW DateStyle and check_datestyle.
+    try same((T.Style{ .style = .postgres }).text(), "Postgres, MDY");
+    const parsed = T.Style.parse("German", .{}, .{}) orelse return error.SqlContractFailed;
+    try check(parsed.style == .german and parsed.order == .dmy);
+    const german_us = T.Style.parse("german, us", .{}, .{}) orelse return error.SqlContractFailed;
+    try check(german_us.style == .german and german_us.order == .mdy);
+    try check(T.Style.parse("SQL, Postgres", .{}, .{}) == null and T.Style.parse("foo", .{}, .{}) == null and T.Style.parse("ymd, dmy", .{}, .{}) == null);
+    const reset = T.Style.parse("DEFAULT", .{ .style = .sql, .order = .dmy }, .{ .style = .postgres }) orelse return error.SqlContractFailed;
+    try check(reset.style == .postgres and reset.order == .mdy);
+
+    // Input: the documented forms under each order (date.sql).
+    const zone: T.Zone = eastern;
+    const Case = struct { text: []const u8, ymd: ?[3]i64, dmy: ?[3]i64, mdy: ?[3]i64 };
+    const date_cases = [_]Case{
+        .{ .text = "January 8, 1999", .ymd = .{ 1999, 1, 8 }, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 1, 8 } },
+        .{ .text = "1/8/1999", .ymd = null, .dmy = .{ 1999, 8, 1 }, .mdy = .{ 1999, 1, 8 } },
+        .{ .text = "01/02/03", .ymd = .{ 2001, 2, 3 }, .dmy = .{ 2003, 2, 1 }, .mdy = .{ 2003, 1, 2 } },
+        .{ .text = "19990108", .ymd = .{ 1999, 1, 8 }, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 1, 8 } },
+        .{ .text = "990108", .ymd = .{ 1999, 1, 8 }, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 1, 8 } },
+        .{ .text = "1999.008", .ymd = .{ 1999, 1, 8 }, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 1, 8 } },
+        .{ .text = "J2451187", .ymd = .{ 1999, 1, 8 }, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 1, 8 } },
+        .{ .text = "January 8, 99 BC", .ymd = null, .dmy = .{ -98, 1, 8 }, .mdy = .{ -98, 1, 8 } },
+        .{ .text = "99-Jan-08", .ymd = .{ 1999, 1, 8 }, .dmy = null, .mdy = null },
+        .{ .text = "08-Jan-99", .ymd = null, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 1, 8 } },
+        .{ .text = "Jan-08-99", .ymd = null, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 1, 8 } },
+        .{ .text = "1999-08-Jan", .ymd = null, .dmy = null, .mdy = null },
+        .{ .text = "08 01 99", .ymd = null, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 8, 1 } },
+        .{ .text = "1999 Jan 08", .ymd = .{ 1999, 1, 8 }, .dmy = .{ 1999, 1, 8 }, .mdy = .{ 1999, 1, 8 } },
+    };
+    for (date_cases) |entry| {
+        inline for (.{ T.DateOrder.ymd, T.DateOrder.dmy, T.DateOrder.mdy }) |order| {
+            const ctx: D.Context = .{ .order = order, .zone = &zone };
+            const want = switch (order) {
+                .ymd => entry.ymd,
+                .dmy => entry.dmy,
+                .mdy => entry.mdy,
+            };
+            switch (D.dateIn(entry.text, &ctx)) {
+                .ok => |days| {
+                    const expected = want orelse return error.SqlContractFailed;
+                    try check(days == T.dateOf(expected[0], expected[1], expected[2]));
+                },
+                .failed => try check(want == null),
+            }
+        }
+    }
+    const mdy: D.Context = .{ .zone = &zone };
+    try check(D.dateIn("1999-13-01", &mdy).failed == .field_hint);
+    try check(D.dateIn("1997-02-29", &mdy).failed == .field);
+    try check(D.dateIn("5874898-01-01", &mdy).failed == .range);
+    try check(D.dateIn("garbage", &mdy).failed == .syntax);
+    try check(D.dateIn("today", &mdy).failed == .clock);
+    try check(D.dateIn("epoch", &mdy).ok == -10957 and D.dateIn("-infinity", &mdy).ok == T.date_no_begin);
+    // Timestamps with zones: abbreviations, numeric zones, ISO "T".
+    const at = struct {
+        fn stampOf(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) i64 {
+            return (T.dateOf(y, mo, d) * 86400 + h * 3600 + mi * 60 + s) * 1000000;
+        }
+    }.stampOf;
+    try check(D.timestampIn("Mon Feb 10 17:32:01 1997 PST", true, &mdy).ok == at(1997, 2, 11, 1, 32, 1));
+    try check(D.timestampIn("1997-06-10 18:32:01 PDT", true, &mdy).ok == at(1997, 6, 11, 1, 32, 1));
+    try check(D.timestampIn("19970210 173201 -0800", true, &mdy).ok == at(1997, 2, 11, 1, 32, 1));
+    const ymd: D.Context = .{ .order = .ymd, .zone = &zone };
+    try check(D.timestampIn("97FEB10 5:32:01PM UTC", true, &ymd).ok == at(1997, 2, 10, 17, 32, 1));
+    try check(D.timestampIn("97FEB10 5:32:01PM UTC", true, &mdy).failed == .syntax);
+    try check(D.timestampIn("1997.041 17:32:01 UTC", true, &mdy).ok == at(1997, 2, 10, 17, 32, 1));
+    try check(D.timestampIn("2001-09-22T18:19:20", false, &mdy).ok == at(2001, 9, 22, 18, 19, 20));
+    try check(D.timestampIn("Feb 16 17:32:01 0097 BC", false, &mdy).ok == at(-96, 2, 16, 17, 32, 1));
+    try check(D.timestampIn("Mon Feb 10 17:32:01.5 1997", false, &mdy).ok == at(1997, 2, 10, 17, 32, 1) + 500000);
+    // The session zone (EST5EDT) resolves a zoneless local time.
+    try check(D.timestampIn("2000-07-01 00:00", true, &mdy).ok == at(2000, 7, 1, 4, 0, 0));
+    try check(D.timestampIn("1997-02-10 17:32:01 +16:00", true, &mdy).failed == .displacement);
+    try check(D.timestampIn("294277-01-01", false, &mdy).failed == .range);
+    try check(D.timestampIn("Feb 10 17:32:01 1997 Mars/Base", true, &mdy).failed == .zone);
+    // Times: AM/PM, zones, allballs.
+    const time = D.timeIn("04:05:06 PM PST", true, &mdy).ok;
+    try check(time.us == ((16 * 60 + 5) * 60 + 6) * 1000000 and time.zone == 8 * 3600);
+    try check(D.timeIn("allballs", true, &mdy).ok.us == 0);
+    try check(D.timeIn("040506.789-08", true, &mdy).ok.us == ((4 * 60 + 5) * 60 + 6) * 1000000 + 789000);
+    try check(D.timeIn("25:00:00", true, &mdy).failed == .field);
+}
+
 pub fn main(init: std.process.Init) !void {
     if (comptime @import("builtin").os.tag == .windows) {
         if (std.mem.indexOf(u16, init.minimal.args.vector, std.unicode.utf8ToUtf16LeStringLiteral("--prove-failure")) != null)
@@ -702,6 +830,7 @@ pub fn main(init: std.process.Init) !void {
     try postgresIntegers();
     try commitBoundary();
     try preparsedStatements();
+    try dateStyles();
     var buffer: [256]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql\",\"pass\":true,\"cases\":{d},\"assertions\":{d},\"statements\":{d},\"fuzz_inputs\":{d},\"database_bytes\":{d}}}\n", .{ cases, assertions, statements, fuzz_inputs, @sizeOf(DB) });
     try std.Io.File.stdout().writeStreamingAll(init.io, report);
