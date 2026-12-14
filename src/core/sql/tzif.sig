@@ -120,6 +120,14 @@ pub fn validate(bytes: []const u8) Error!void {
     if (v.footer.len != 0) _ = try parsePosix(v.footer);
 }
 
+/// Whether every local time type has one UTC offset (pg_get_timezone_offset:
+/// the zone's offset needs no date).
+pub fn singleOffset(bytes: []const u8) bool {
+    const zone = view(bytes) catch return false;
+    for (1..zone.typecnt) |index| if (zone.offsetOf(index) != zone.offsetOf(0)) return false;
+    return true;
+}
+
 /// Match the system TZif representation of the built-in UTC zone.
 pub fn canonicalUtc(bytes: []const u8) bool {
     const zone = view(bytes) catch return false;

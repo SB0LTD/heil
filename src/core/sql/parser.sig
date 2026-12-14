@@ -756,6 +756,20 @@ pub fn Parser(comptime config: types.Config) type {
             return .{ .spec = spec, .end = end };
         }
 
+        /// A cast of `inner` to the type named by exactly source[start..end]
+        /// (pg_input_is_valid / pg_input_error_info's type name string,
+        /// PostgreSQL's parseTypeString): built-in names with typmods and
+        /// array brackets, or a user type name (domain, enum, composite);
+        /// its spans stay absolute in `source`.
+        pub fn parseCastTargetAt(source: []const u8, start: usize, end: usize, pool: *Ast.Pool, inner: u16) Error!u16 {
+            var self = Self{ .tokens = .{ .source = source[0..end], .position = start, .text_limit = config.text_bytes }, .pool = pool, .source = source[0..end], .mode = .standard };
+            try self.advance();
+            if (self.current.kind == .end) return error.Syntax;
+            const id = try self.castTarget(inner);
+            if (self.current.kind != .end) return error.Syntax;
+            return id;
+        }
+
         pub const CompositeFieldAt = struct { name: ast.Ident, spec: TypeSpec, next: ?usize,
             /// A composite (or table row) type's `[schema.]name` (records
             /// lane): spec is `record` until the caller resolves it.

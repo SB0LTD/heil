@@ -17,6 +17,9 @@
 const std = @import("std");
 const types = @import("types.sig");
 const lexer = @import("lexer.sig");
+const temporal = @import("temporal.sig");
+const time_of_day = @import("time_of_day.sig");
+const network = @import("network.sig");
 
 const Error = types.Error;
 
@@ -245,18 +248,265 @@ pub fn scalarInput(ty: types.Type) bool {
 /// (int4in, numeric_in, float8in, date_in ...); other errors and types
 /// are left undescribed.
 pub noinline fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
+    if (describeOwnInput(report, err, ty, input)) return;
     if (!scalarInput(ty)) return;
-    const name = types.sqlTypeName(types.dataTypeOf(ty));
+    const name = inputTypeName(ty);
     switch (err) {
         error.InvalidTextRepresentation, error.InvalidDatetimeFormat => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ name, input }),
-        error.DatetimeFieldOverflow => _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input}),
+        error.DatetimeFieldOverflow => {
+            // date_in / timestamp_in: fields that decode but leave the
+            // type's range.
+            if (ty == .date and temporal.decodesOutOfRange(input, .date)) {
+                _ = report.begin(err).message("date out of range: \"{s}\"", .{input});
+                return;
+            }
+            if ((ty == .timestamp or ty == .timestamptz) and temporal.decodesOutOfRange(input, .timestamp)) {
+                _ = report.begin(err).message("timestamp out of range: \"{s}\"", .{input});
+                return;
+            }
+            _ = report.begin(err).message("date/time field value out of range: \"{s}\"", .{input});
+            if ((ty == .date or ty == .timestamp or ty == .timestamptz) and temporal.monthDayFieldOverflow(input))
+                report.print(.hint, "Perhaps you need a different \"DateStyle\" setting.", .{});
+        },
         error.IntegerOverflow, error.NumericValueOutOfRange => {
             if (ty == .float4 or ty == .float8) {
                 _ = report.begin(err).message("\"{s}\" is out of range for type {s}", .{ input, name });
+            } else if (ty == .numeric) {
+                // numeric_in: the weight or scale leaves NUMERIC's range.
+                _ = report.begin(err).message("value overflows numeric format", .{});
             } else _ = report.begin(err).message("value \"{s}\" is out of range for type {s}", .{ input, name });
         },
         else => {},
     }
+}
+
+/// The type name an input function puts in its messages: the datetime
+/// types name themselves shortly (date_in's "date", time_in's "time",
+/// timestamp_in's "timestamp"), the rest as format_type prints them.
+pub fn inputTypeName(ty: types.Type) []const u8 {
+    return switch (ty) {
+        .time => "time",
+        .timestamp => "timestamp",
+        else => types.sqlTypeName(types.dataTypeOf(ty)),
+    };
+}
+
+/// The input function's own message where PostgreSQL's is not the
+/// generic one: bit_in's digit, byteain's hex data, cidr_in's mask,
+/// line_in's coefficients, the geometric types' float8in, tsvector_in /
+/// tsquery_in's syntax, jsonb_in's numeric overflow and the datetime
+/// types' zone names. Whether it described `err`.
+fn describeOwnInput(report: *Report, err: Error, ty: types.Type, input: []const u8) bool {
+    switch (ty) {
+        .bit, .varbit => if (err == error.InvalidTextRepresentation) {
+            // bit_in: an optional b/B (binary) or x/X (hex) prefix.
+            const hex = input.len > 0 and (input[0] == 'x' or input[0] == 'X');
+            const start: usize = if (input.len > 0 and (hex or input[0] == 'b' or input[0] == 'B')) 1 else 0;
+            for (input[start..], start..) |byte, at| {
+                const valid = if (hex) std.ascii.isHex(byte) else byte == '0' or byte == '1';
+                if (valid) continue;
+                const length = @min(input.len - at, utf8Length(byte));
+                _ = report.begin(err).message("\"{s}\" is not a valid {s} digit", .{ input[at..][0..length], if (hex) "hexadecimal" else "binary" });
+                return true;
+            }
+        },
+        .bytea => {
+            // byteain: hex format (hex_decode_safe, 22023) or escape
+            // format (22P02, no input in the message).
+            if (input.len >= 2 and input[0] == '\\' and input[1] == 'x') {
+                var at: usize = 2;
+                while (at < input.len) {
+                    const byte = input[at];
+                    if (byte == ' ' or byte == '\n' or byte == '\t' or byte == '\r') {
+                        at += 1;
+                        continue;
+                    }
+                    if (!std.ascii.isHex(byte)) return hexDigitMessage(report, err, input[at..]);
+                    at += 1;
+                    if (at >= input.len) {
+                        _ = report.begin(err).message("invalid hexadecimal data: odd number of digits", .{});
+                        return true;
+                    }
+                    if (!std.ascii.isHex(input[at])) return hexDigitMessage(report, err, input[at..]);
+                    at += 1;
+                }
+            } else if (err == error.InvalidTextRepresentation) {
+                _ = report.begin(err).message("invalid input syntax for type bytea", .{});
+                return true;
+            }
+        },
+        .cidr => if (err == error.InvalidTextRepresentation) {
+            // cidr_in: an address that parses as inet has bits right of
+            // its mask.
+            _ = network.parse(input, false) catch return false;
+            _ = report.begin(err).message("invalid cidr value: \"{s}\"", .{input});
+            report.print(.detail, "Value has bits set to right of mask.", .{});
+            return true;
+        },
+        .point, .lseg, .line, .box, .path, .polygon, .circle => switch (err) {
+            error.NumericValueOutOfRange, error.IntegerOverflow => {
+                // float8in_internal on the coordinate that overflows.
+                var tokens = std.mem.tokenizeAny(u8, input, " \t\n\r\x0b\x0c,()[]{}<>");
+                while (tokens.next()) |token| {
+                    const value = std.fmt.parseFloat(f64, token) catch continue;
+                    // A spelled-out infinity is in range.
+                    if (!std.math.isInf(value) or std.mem.indexOfAny(u8, token, "iI") != null) continue;
+                    _ = report.begin(err).message("\"{s}\" is out of range for type double precision", .{token});
+                    return true;
+                }
+            },
+            error.InvalidTextRepresentation => if (ty == .line) {
+                // line_in: {A,B,C} with A = B = 0, or two equal points.
+                var numbers: [5]f64 = undefined;
+                var count: usize = 0;
+                var tokens = std.mem.tokenizeAny(u8, input, " \t\n\r\x0b\x0c,()[]{}");
+                while (tokens.next()) |token| {
+                    if (count == numbers.len) return false;
+                    numbers[count] = std.fmt.parseFloat(f64, token) catch return false;
+                    count += 1;
+                }
+                const braced = std.mem.indexOfScalar(u8, input, '{') != null;
+                if (braced and count == 3 and numbers[0] == 0 and numbers[1] == 0) {
+                    _ = report.begin(err).message("invalid line specification: A and B cannot both be zero", .{});
+                    return true;
+                }
+                if (!braced and count == 4 and numbers[0] == numbers[2] and numbers[1] == numbers[3]) {
+                    _ = report.begin(err).message("invalid line specification: must be two distinct points", .{});
+                    return true;
+                }
+            },
+            else => {},
+        },
+        .tsvector => if (err == error.Syntax) {
+            _ = report.begin(err).message("syntax error in tsvector: \"{s}\"", .{input});
+            return true;
+        },
+        .tsquery => switch (err) {
+            error.Syntax => {
+                _ = report.begin(err).message("syntax error in tsquery: \"{s}\"", .{input});
+                return true;
+            },
+            error.InvalidParameterValue => {
+                _ = report.begin(err).message("distance in phrase operator must be an integer value between zero and 16384 inclusive", .{});
+                return true;
+            },
+            else => {},
+        },
+        .jsonb => if (err == error.NumericValueOutOfRange) {
+            _ = report.begin(err).message("value overflows numeric format", .{});
+            return true;
+        },
+        .date, .time, .timetz, .timestamp, .timestamptz => if (err == error.InvalidParameterValue) {
+            // DecodeDateTime / DecodeTimeOnly's DTERR_BAD_TIMEZONE: the
+            // zone name as the parser downcased it.
+            const name = if (ty == .time or ty == .timetz)
+                (if (time_of_day.parse(input)) |parsed| parsed.named else |_| null)
+            else
+                temporal.zoneNameOf(input);
+            const zone = name orelse return false;
+            var lowered: [64]u8 = undefined;
+            const length = @min(zone.len, lowered.len);
+            for (zone[0..length], 0..) |byte, index| lowered[index] = std.ascii.toLower(byte);
+            _ = report.begin(err).message("time zone \"{s}\" not recognized", .{lowered[0..length]});
+            return true;
+        },
+        else => {},
+    }
+    return false;
+}
+
+fn hexDigitMessage(report: *Report, err: Error, rest: []const u8) bool {
+    const length = @min(rest.len, utf8Length(rest[0]));
+    _ = report.begin(err).message("invalid hexadecimal digit: \"{s}\"", .{rest[0..length]});
+    return true;
+}
+
+/// The byte length of the UTF-8 character `lead` starts (pg_mblen).
+fn utf8Length(lead: u8) usize {
+    if (lead < 0x80) return 1;
+    if (lead >= 0xf0) return 4;
+    if (lead >= 0xe0) return 3;
+    if (lead >= 0xc0) return 2;
+    return 1;
+}
+
+/// A typmod coercion's message for a value of type `ty` the typmod
+/// `typmod` rejects (varchar / bpchar / bit / varbit lengths, numeric
+/// precision and scale); `bits` is a bit string's length.
+pub noinline fn describeTypmod(report: *Report, err: Error, ty: types.Type, typmod: i32, bits: usize) void {
+    switch (err) {
+        error.StringDataRightTruncation => switch (ty) {
+            .varchar => _ = report.begin(err).message("value too long for type character varying({d})", .{typmod - 4}),
+            .bpchar => _ = report.begin(err).message("value too long for type character({d})", .{typmod - 4}),
+            .varbit => _ = report.begin(err).message("bit string too long for type bit varying({d})", .{typmod}),
+            else => {},
+        },
+        error.StringDataLengthMismatch => if (ty == .bit) {
+            _ = report.begin(err).message("bit string length {d} does not match type bit({d})", .{ bits, typmod });
+        },
+        error.NumericValueOutOfRange, error.IntegerOverflow => if (ty == .numeric and typmod >= 4) {
+            const precision: i32 = ((typmod - 4) >> 16) & 0xffff;
+            const scale: i32 = (typmod - 4) & 0xffff;
+            const digits = precision - scale;
+            _ = report.begin(err).message("numeric field overflow", .{});
+            if (digits > 0) {
+                report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, digits });
+            } else report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
+        },
+        else => {},
+    }
+}
+
+/// pg_input_error_info's OUT parameters (all text).
+pub const input_error_fields = [_][]const u8{ "message", "detail", "hint", "sql_error_code" };
+
+/// SQLSTATEs of the errors a type's input function, its typmod coercion
+/// and a domain's checks report softly (pg_input_is_valid /
+/// pg_input_error_info, PostgreSQL's ereturn into an ErrorSaveContext):
+/// data exceptions (class 22), integrity constraint violations (23) and
+/// the name lookups and syntax errors of input functions. Other errors
+/// (capacity, cancel, unsupported) stay hard: null. An unknown type name
+/// fails while the call binds, before any input runs.
+const soft_states = [_]struct { []const u8, *const [5]u8 }{
+    .{ "InvalidTextRepresentation", "22P02" },        .{ "NumericValueOutOfRange", "22003" },
+    .{ "IntegerOverflow", "22003" },                  .{ "InvalidDatetimeFormat", "22007" },
+    .{ "DatetimeFieldOverflow", "22008" },            .{ "IntervalFieldOverflow", "22015" },
+    .{ "InvalidTimeZoneDisplacement", "22009" },      .{ "StringDataRightTruncation", "22001" },
+    .{ "StringDataLengthMismatch", "22026" },         .{ "InvalidParameterValue", "22023" },
+    .{ "InvalidBinaryRepresentation", "22P03" },      .{ "CharacterNotInRepertoire", "22021" },
+    .{ "UntranslatableCharacter", "22P05" },          .{ "InvalidEscapeSequence", "22025" },
+    .{ "DivisionByZero", "22012" },                   .{ "NullValueNotAllowed", "22004" },
+    .{ "DataException", "22000" },                    .{ "ArraySubscriptError", "2202E" },
+    .{ "InvalidXmlContent", "2200N" },                .{ "InvalidXmlDocument", "2200M" },
+    .{ "NotAnXmlDocument", "2200L" },                 .{ "InvalidXmlComment", "2200S" },
+    .{ "InvalidXmlProcessingInstruction", "2200T" },  .{ "InvalidRegularExpression", "2201B" },
+    .{ "SubstringError", "22011" },                   .{ "ErrorInAssignment", "22005" },
+    .{ "ZeroLengthCharacterString", "2200F" },        .{ "DuplicateJsonObjectKeyValue", "22030" },
+    .{ "InvalidArgumentForPowerFunction", "2201F" },
+    .{ "NotNullViolation", "23502" },                 .{ "CheckViolation", "23514" },
+    // Input functions that look names up (regclass, regtype, regproc ...)
+    // or parse a language (jsonpath, tsquery) report these softly too.
+    .{ "Syntax", "42601" },                           .{ "UndefinedObject", "42704" },
+    .{ "UndefinedFunction", "42883" },                .{ "AmbiguousFunction", "42725" },
+    .{ "TableNotFound", "42P01" },                    .{ "UndefinedSchema", "3F000" },
+};
+
+/// The SQLSTATE of `err` when an input check reports it softly.
+pub fn softInputState(err: anyerror) ?*const [5]u8 {
+    const name = @errorName(err);
+    for (soft_states) |entry| if (std.mem.eql(u8, entry[0], name)) return entry[1];
+    return null;
+}
+
+/// The message of a soft input error no raise site described: the
+/// input function's generic text for `type_name`.
+pub fn softInputMessage(report: *Report, err: anyerror, type_name: []const u8, input: []const u8) void {
+    const name = @errorName(err);
+    if (std.mem.eql(u8, name, "IntegerOverflow")) return report.print(.message, "integer out of range", .{});
+    if (std.mem.eql(u8, name, "DivisionByZero")) return report.print(.message, "division by zero", .{});
+    if (std.mem.eql(u8, name, "NumericValueOutOfRange")) return report.print(.message, "value \"{s}\" is out of range for type {s}", .{ input, type_name });
+    if (std.mem.eql(u8, name, "DatetimeFieldOverflow")) return report.print(.message, "date/time field value out of range: \"{s}\"", .{input});
+    report.print(.message, "invalid input syntax for type {s}: \"{s}\"", .{ type_name, input });
 }
 
 /// The longest prefix of `bytes` of at most `limit` bytes that ends on a

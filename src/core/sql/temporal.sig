@@ -72,6 +72,16 @@ pub const Resolver = struct {
     lookup: ?*const fn (?*anyopaque, []const u8, *Zone) Error!void = null,
 };
 
+/// Whether `zone` has one UTC offset at every date (a time-of-day input
+/// may then name it without a date).
+pub fn fixedOffset(zone: *const Zone) bool {
+    return switch (zone.kind) {
+        .utc, .fixed => true,
+        .posix => !zone.posix.has_dst,
+        .tzif => tzif.singleOffset(zone.bytes),
+    };
+}
+
 pub fn validDate(days: i64) bool {
     return days >= min_date and days < end_date;
 }
@@ -266,6 +276,37 @@ fn zoneNameByte(byte: u8) bool {
 
 /// ISO date[/time[/zone]] fields; specials are handled by the callers.
 fn parseFields(text: []const u8, kind: Kind) Error!Fields {
+    const out = try scanFields(text, kind);
+    if (out.month < 1 or out.month > 12) return error.DatetimeFieldOverflow;
+    if (out.day < 1 or out.day > monthLength(out.year, out.month)) return error.DatetimeFieldOverflow;
+    return out;
+}
+
+/// Whether `text` is rejected for a month outside 1-12 or a day outside
+/// 1-31 (ValidateDate's DTERR_MD_FIELD_OVERFLOW, whose message carries
+/// the DateStyle hint; a day past its month's end does not).
+pub fn monthDayFieldOverflow(text: []const u8) bool {
+    const out = scanFields(trim(text), .date) catch return false;
+    return out.month < 1 or out.month > 12 or out.day < 1 or out.day > 31;
+}
+
+/// Whether `text` decodes to valid fields (date_in / timestamp_in's
+/// DecodeDateTime and ValidateDate pass) that the type's range then
+/// rejects ("date out of range" / "timestamp out of range").
+pub fn decodesOutOfRange(text: []const u8, kind: Kind) bool {
+    const trimmed = trim(text);
+    if (special(trimmed) != null) return false;
+    _ = parseFields(trimmed, kind) catch return false;
+    return true;
+}
+
+/// The zone name of a date/time text, as its fields name it.
+pub fn zoneNameOf(text: []const u8) ?[]const u8 {
+    const out = scanFields(trim(text), .timestamptz) catch return null;
+    return out.named;
+}
+
+fn scanFields(text: []const u8, kind: Kind) Error!Fields {
     var s: Scanner = .{ .text = text };
     var out: Fields = .{};
     var year: i64 = 0;
@@ -331,8 +372,6 @@ fn parseFields(text: []const u8, kind: Kind) Error!Fields {
         } else if (!insensitive(rest, "ad")) return error.InvalidDatetimeFormat;
     }
     if (year == 0) return error.DatetimeFieldOverflow;
-    if (out.month < 1 or out.month > 12) return error.DatetimeFieldOverflow;
-    if (out.day < 1 or out.day > monthLength(out.year, out.month)) return error.DatetimeFieldOverflow;
     _ = kind;
     return out;
 }

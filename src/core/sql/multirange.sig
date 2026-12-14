@@ -281,7 +281,7 @@ pub fn MultirangeText(comptime config: types.Config, comptime Io: type) type {
             M.empty(range_data, &result);
             var at: usize = 0;
             while (at < input.len and space(input[at])) at += 1;
-            if (at == input.len or input[at] != '{') return error.InvalidTextRepresentation;
+            if (at == input.len or input[at] != '{') return malformed(session, input, "Missing left brace.");
             at += 1;
             while (at < input.len and space(input[at])) at += 1;
             if (at < input.len and input[at] == '}') {
@@ -293,11 +293,11 @@ pub fn MultirangeText(comptime config: types.Config, comptime Io: type) type {
                     var quoted = false;
                     at += 1;
                     while (true) {
-                        if (at == input.len) return error.InvalidTextRepresentation;
+                        if (at == input.len) return malformed(session, input, "Unexpected end of input.");
                         const c = input[at];
                         at += 1;
                         if (c == '\\') {
-                            if (at == input.len) return error.InvalidTextRepresentation;
+                            if (at == input.len) return malformed(session, input, "Unexpected end of input.");
                             at += 1;
                         } else if (c == '"') {
                             quoted = !quoted;
@@ -305,22 +305,33 @@ pub fn MultirangeText(comptime config: types.Config, comptime Io: type) type {
                     }
                 } else {
                     while (at < input.len and input[at] != ',' and input[at] != '}' and !space(input[at])) at += 1;
+                    // Only `empty` may stand for a range.
+                    if (start == input.len) return malformed(session, input, "Unexpected end of input.");
+                    if (!(at - start == 5 and types.keyword(input[start..at][0..5], "empty"))) return malformed(session, input, "Expected range start.");
                 }
                 const cell = try Io.RangeText.parse(range_type, input[start..at], session);
                 const range = V.Ranges.decode(cell.range.slice());
                 try M.add(&result, &range, &scratch);
                 while (at < input.len and space(input[at])) at += 1;
-                if (at == input.len) return error.InvalidTextRepresentation;
+                if (at == input.len) return malformed(session, input, "Unexpected end of input.");
                 if (input[at] == '}') {
                     at += 1;
                     break;
                 }
-                if (input[at] != ',') return error.InvalidTextRepresentation;
+                if (input[at] != ',') return malformed(session, input, "Expected comma or end of multirange.");
                 at += 1;
             }
             while (at < input.len and space(input[at])) at += 1;
-            if (at != input.len) return error.InvalidTextRepresentation;
+            if (at != input.len) return malformed(session, input, "Junk after closing right brace.");
             return .{ .multirange = result };
+        }
+
+        /// multirange_in's 22P02: `malformed multirange literal: "x"` and why.
+        noinline fn malformed(session: *const Io.SessionValues, input: []const u8, detail: []const u8) Error {
+            const report = session.report orelse return error.InvalidTextRepresentation;
+            _ = report.begin(error.InvalidTextRepresentation).message("malformed multirange literal: \"{s}\"", .{input});
+            report.print(.detail, "{s}", .{detail});
+            return error.InvalidTextRepresentation;
         }
 
         pub fn format(bytes: []const u8, session: *const Io.SessionValues, buffer: []u8) Error![]const u8 {
