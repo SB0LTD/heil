@@ -23,6 +23,7 @@ const stack_guard = @import("stack_guard.sig");
 const expr = @import("expr.sig");
 const catalog = @import("catalog.sig");
 const value = @import("value.sig");
+const geo_ops = @import("geo_ops.sig");
 const sequence = @import("sequence.sig");
 const parser = @import("parser.sig");
 const array_module = @import("array.sig");
@@ -326,6 +327,8 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "acldefault", .func = .acldefault },
     };
     for (table) |entry| if (types.same(name, entry.name)) return entry.func;
+    // geo_ops.c's support functions by name (poly_center, close_ls, ...).
+    if (geo_ops.byName(name) != null) return .geo_call;
     return .none;
 }
 
@@ -716,6 +719,9 @@ pub fn Binder(comptime config: types.Config) type {
             whens: [Ast.merge_clauses]MergeWhen = undefined,
             when_count: usize = 0,
             checks: [config.table_constraints]u16 = @splat(none),
+            /// Target rows outside it are neither matched nor unmatched by
+            /// source (a view's WHERE, Ast.Merge.target_where).
+            target_where: u16 = none,
         };
 
         /// DROP SCHEMA target: its slot and OID.
@@ -4911,7 +4917,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     // pg_get_viewdef(text [, bool]) names the view (B11 wave 6).
                     if (n.func == .pg_get_viewdef and n.b != none and context.node(n.b).kind == .text_literal) try regclassArgument(context, n);
-                    const signature: []const ast.Type = if (count == 1) &.{.oid} else &.{ .oid, .boolean };
+                    // pg_get_viewdef(oid, wrap_column int4): pretty.
+                    const wrap = n.func == .pg_get_viewdef and count == 2 and value.integral(context.node(context.node(n.b).next).ty);
+                    const signature: []const ast.Type = if (count == 1) &.{.oid} else if (wrap) &.{ .oid, .int4 } else &.{ .oid, .boolean };
                     try bindSignature(context, n, signature, .text, true);
                     n.constant = false;
                 },
@@ -5304,7 +5312,15 @@ pub fn Binder(comptime config: types.Config) type {
             const T = ast.Type;
             const name = toName(context, n.name);
             const which = std.meta.stringToEnum(ast.GeoFn, name.slice()) orelse
-                (if (types.same(name.slice(), "char_length") or types.same(name.slice(), "character_length")) ast.GeoFn.length else return error.UndefinedFunction);
+                (if (types.same(name.slice(), "char_length") or types.same(name.slice(), "character_length")) ast.GeoFn.length else {
+                    // A support function by name: its pg_proc signature.
+                    const support = geo_ops.byName(name.slice()) orelse return error.UndefinedFunction;
+                    const signature = geo_ops.signature(support);
+                    if (count != signature.arity) return error.UndefinedFunction;
+                    try bindSignature(context, n, signature.args[0..signature.arity], signature.result, true);
+                    n.integer = geo_ops.encode(support);
+                    return;
+                });
             n.integer = @intFromEnum(which);
             const first: T = if (count >= 1) context.node(n.b).ty else .unknown;
             const second: T = if (count >= 2) context.node(context.node(n.b).next).ty else .unknown;
@@ -5331,6 +5347,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .isparallel, .isperp => {
                     const kind: T = if (first == .line or second == .line) .line else .lseg;
                     try bindSignature(context, n, &[_]T{ kind, kind }, .boolean, true);
+                    // line_parallel / line_perp / lseg_parallel / lseg_perp.
+                    n.integer = geo_ops.encode(if (which == .isparallel) (if (kind == .line) .line_parallel else .lseg_parallel) else if (kind == .line) .line_perp else .lseg_perp);
                 },
                 .pt_contained_circle => try bindSignature(context, n, &[_]T{ .point, .circle }, .boolean, true),
                 .pt_contained_poly => try bindSignature(context, n, &[_]T{ .point, .polygon }, .boolean, true),
@@ -5501,117 +5519,64 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
-        fn newGeometry(ty: ast.Type) bool {
-            return ty == .lseg or ty == .line or ty == .path or ty == .polygon or ty == .circle;
-        }
-
-        /// One geometric operator signature: left, op, right -> result.
-        const GeoOperator = struct { left: ast.Type, op: ast.Op, right: ast.Type, result: ast.Type };
-        const geo_operators = blk: {
-            const T = ast.Type;
-            var list: []const GeoOperator = &.{};
-            for ([_]ast.Op{ .add, .sub, .mul, .div }) |op| {
-                list = list ++ [_]GeoOperator{
-                    .{ .left = T.point, .op = op, .right = T.point, .result = T.point },
-                    .{ .left = T.box, .op = op, .right = T.point, .result = T.box },
-                    .{ .left = T.circle, .op = op, .right = T.point, .result = T.circle },
-                    .{ .left = T.path, .op = op, .right = T.point, .result = T.path },
-                };
-            }
-            list = list ++ [_]GeoOperator{.{ .left = T.path, .op = .add, .right = T.path, .result = T.path }};
-            for ([_]ast.Op{ .eq, .lt, .gt, .le, .ge }) |op| {
-                list = list ++ [_]GeoOperator{
-                    .{ .left = T.box, .op = op, .right = T.box, .result = T.boolean },
-                    .{ .left = T.circle, .op = op, .right = T.circle, .result = T.boolean },
-                    .{ .left = T.lseg, .op = op, .right = T.lseg, .result = T.boolean },
-                    .{ .left = T.path, .op = op, .right = T.path, .result = T.boolean },
-                };
-            }
-            list = list ++ [_]GeoOperator{
-                .{ .left = T.circle, .op = .ne, .right = T.circle, .result = T.boolean },
-                .{ .left = T.lseg, .op = .ne, .right = T.lseg, .result = T.boolean },
-                .{ .left = T.point, .op = .ne, .right = T.point, .result = T.boolean },
-                .{ .left = T.line, .op = .eq, .right = T.line, .result = T.boolean },
-                .{ .left = T.circle, .op = .same, .right = T.circle, .result = T.boolean },
-                .{ .left = T.polygon, .op = .same, .right = T.polygon, .result = T.boolean },
-            };
-            const distances = [_][2]T{
-                .{ T.point, T.circle }, .{ T.circle, T.point }, .{ T.circle, T.circle }, .{ T.point, T.lseg }, .{ T.lseg, T.point },
-                .{ T.point, T.line },   .{ T.line, T.point },   .{ T.point, T.box },     .{ T.box, T.point },   .{ T.line, T.line },
-                .{ T.point, T.path },   .{ T.path, T.point },   .{ T.point, T.polygon }, .{ T.polygon, T.point },
-            };
-            for (distances) |pair| list = list ++ [_]GeoOperator{.{ .left = pair[0], .op = .distance, .right = pair[1], .result = T.float8 }};
-            list = list ++ [_]GeoOperator{
-                .{ .left = T.circle, .op = .contains, .right = T.point, .result = T.boolean },
-                .{ .left = T.circle, .op = .contains, .right = T.circle, .result = T.boolean },
-                .{ .left = T.polygon, .op = .contains, .right = T.point, .result = T.boolean },
-                .{ .left = T.path, .op = .contains, .right = T.point, .result = T.boolean },
-                .{ .left = T.box, .op = .contains, .right = T.box, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.circle, .result = T.boolean },
-                .{ .left = T.circle, .op = .contained, .right = T.circle, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.polygon, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.path, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.lseg, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.line, .result = T.boolean },
-                .{ .left = T.box, .op = .contained, .right = T.box, .result = T.boolean },
-                .{ .left = T.circle, .op = .overlap, .right = T.circle, .result = T.boolean },
-            };
-            for ([_]ast.Op{ .shift_left, .shift_right, .over_left, .over_right }) |op| {
-                list = list ++ [_]GeoOperator{
-                    .{ .left = T.circle, .op = op, .right = T.circle, .result = T.boolean },
-                    .{ .left = T.box, .op = op, .right = T.box, .result = T.boolean },
-                };
-            }
-            const array: [list.len]GeoOperator = list[0..list.len].*;
-            break :blk array;
-        };
-
         /// Geometric operators of geo_ops.c beyond point/box's original set;
         /// an untyped operand takes the other's type when that signature
         /// exists, else the single signature's.
         fn geometryOperator(context: *const Context, n: *ast.Node) Error!bool {
             const left = context.node(n.a).ty;
             const right = context.node(n.b).ty;
-            if (!value.geometryType(left) and !value.geometryType(right)) return false;
-            if (!newGeometry(left) and !newGeometry(right)) {
-                // point/box: only the operators the original lane lacked.
-                const original = switch (n.op) {
-                    .distance => left != .box and right != .box,
-                    .same, .overlap => true,
-                    .contains => left == .box and right != .box,
-                    .contained => left != .box and right == .box,
-                    else => false,
-                };
-                if (original) return false;
-                if (n.op == .eq or n.op == .lt or n.op == .gt or n.op == .le or n.op == .ge or n.op == .ne) {
-                    if (!(left == .box or right == .box or ((left == .point or right == .point) and n.op == .ne))) return false;
+            // Two untyped operands: an operator only geometric types have.
+            if (!value.geometryType(left) and !value.geometryType(right)) {
+                if (left != .unknown or right != .unknown) return false;
+                switch (n.op) {
+                    .below, .above, .strict_below, .strict_above, .over_below, .over_above, .intersects, .horizontal, .perpendicular, .parallel, .closest, .same, .distance => {},
+                    else => return false,
                 }
             }
-            var match: ?GeoOperator = null;
+            // pg_operator's geometric entries (geo_ops.sig): an untyped
+            // operand takes the other's type when that signature exists,
+            // else the single candidate's.
+            var match: ?geo_ops.Fn = null;
             var candidates: usize = 0;
-            for (geo_operators) |signature| {
-                if (signature.op != n.op) continue;
-                if (left != .unknown and signature.left != left) continue;
-                if (right != .unknown and signature.right != right) continue;
-                if (left == .unknown and right != .unknown and signature.left == right) {
-                    match = signature;
+            for (geo_ops.operators) |entry| {
+                if (entry.op != n.op) continue;
+                const signature = geo_ops.signature(entry.func);
+                if (signature.arity != 2) continue;
+                if (left != .unknown and signature.args[0] != left) continue;
+                if (right != .unknown and signature.args[1] != right) continue;
+                if ((left == .unknown and right != .unknown and signature.args[0] == right) or
+                    (right == .unknown and left != .unknown and signature.args[1] == left))
+                {
+                    match = entry.func;
                     candidates = 1;
                     break;
                 }
-                if (right == .unknown and left != .unknown and signature.right == left) {
-                    match = signature;
-                    candidates = 1;
-                    break;
-                }
-                match = signature;
+                match = entry.func;
                 candidates += 1;
             }
             const found = match orelse return error.UndefinedFunction;
             if (candidates > 1) return error.AmbiguousFunction;
-            if (left == .unknown) try coerce(context, n.a, found.left);
-            if (right == .unknown) try coerce(context, n.b, found.right);
-            extOperatorCall(context, n, n.a, n.b, found.result);
+            const signature = geo_ops.signature(found);
+            if (left == .unknown) try coerce(context, n.a, signature.args[0]);
+            if (right == .unknown) try coerce(context, n.b, signature.args[1]);
+            extOperatorCall(context, n, n.a, n.b, signature.result);
+            n.integer |= geo_ops.encode(found);
             return true;
+        }
+
+        /// The geometric prefix operators # @@ @-@ ?- ?| (geo_ops.sig).
+        fn geometryUnary(context: *const Context, n: *ast.Node) Error!bool {
+            const ty = context.node(n.a).ty;
+            if (!value.geometryType(ty)) return false;
+            for (geo_ops.operators) |entry| {
+                if (entry.op != n.op) continue;
+                const signature = geo_ops.signature(entry.func);
+                if (signature.arity != 1 or signature.args[0] != ty) continue;
+                extOperatorCall(context, n, n.a, none, signature.result);
+                n.integer |= geo_ops.encode(entry.func);
+                return true;
+            }
+            return error.UndefinedFunction;
         }
 
         fn macType(ty: ast.Type) bool {
@@ -5626,6 +5591,7 @@ pub fn Binder(comptime config: types.Config) type {
             n.integer = @intFromEnum(n.op);
             n.kind = .function;
             n.func = .ext_op;
+            n.text = .{ .start = 0, .end = 0, .len = 0 };
             n.a = none;
             n.b = left;
             n.name = .{};
@@ -7628,7 +7594,8 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .binary => {
                     const symbol = operatorSymbol(n.op) orelse return err;
-                    _ = fail(context, err).message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(context.node(n.a).ty), symbol, typeDisplayName(context.node(n.b).ty) })
+                    const builder = if (n.text.start != 0 and n.text.end == 0) failAt(context, err, n.text.start - 1) else fail(context, err);
+                    _ = builder.message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(context.node(n.a).ty), symbol, typeDisplayName(context.node(n.b).ty) })
                         .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
                 },
                 .unary => {
@@ -7675,6 +7642,24 @@ pub fn Binder(comptime config: types.Config) type {
                 .contains => "@>",
                 .contained => "<@",
                 .overlap => "&&",
+                .over_left => "&<",
+                .over_right => "&>",
+                .distance => "<->",
+                .same => "~=",
+                .below => "<^",
+                .above => ">^",
+                .strict_below => "<<|",
+                .strict_above => "|>>",
+                .over_below => "&<|",
+                .over_above => "|&>",
+                .intersects => "?#",
+                .horizontal => "?-",
+                .perpendicular => "?-|",
+                .parallel => "?||",
+                .closest => "##",
+                .length => "@-@",
+                .exists_any => "?|",
+                .path_match => "@@",
                 else => null,
             };
         }
@@ -7963,6 +7948,8 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (ty == .unknown) return error.AmbiguousFunction;
                     if (try extUnary(context, n)) return;
+                    if (try geometryUnary(context, n)) return;
+                    if (n.op != .neg and n.op != .pos and n.op != .bit_not) return error.UndefinedFunction;
                     if (!value.numericCategory(ty) and ty != .interval) return error.UndefinedFunction;
                     if (n.op == .bit_not and !value.integral(ty)) return error.UndefinedFunction;
                     n.ty = ty;
@@ -8052,6 +8039,8 @@ pub fn Binder(comptime config: types.Config) type {
                             try comparableRecords(context, &n.a, &n.b);
                             n.ty = .boolean;
                         },
+                        // Geometric only (geometryOperator above).
+                        .below, .above, .strict_below, .strict_above, .over_below, .over_above, .intersects, .horizontal, .perpendicular, .parallel, .closest, .length => return error.UndefinedFunction,
                         .neg, .pos, .bit_not => unreachable,
                     }
                 },
@@ -19622,6 +19611,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
             result.* = .{ .merge = .{ .table = index, .source = none, .on = none } };
             const out = &result.merge;
+            if (merge.target_where != none) {
+                var target_scope = scope;
+                out.target_where = try bindWhere(context, &target_scope, merge.target_where);
+            }
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
             out.on = try bindWhere(context, &scope, merge.on);
             try bindChecks(context, index, entry, &out.checks);

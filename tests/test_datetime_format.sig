@@ -1,7 +1,8 @@
 //! to_char / to_timestamp / to_date / to_number (formatting.sig): PostgreSQL
 //! formatting.c behavior over caller-owned buffers.
 const std = @import("std");
-const fmt = @import("sql").formatting;
+const parts = @import("sql_parts");
+const fmt = parts.formatting;
 const decode = fmt.decode;
 const temporal = fmt.temporal;
 
@@ -54,6 +55,7 @@ fn numberText(input: []const u8, template: []const u8, want: []const u8) !void {
 }
 
 pub fn main() !void {
+    try legacyOwnership();
     const t = local(1997, 2, 10, 17, 32, 1, 0);
     // Calendar, ISO week and Roman month fields.
     try timestampText("YYYY-MM-DD HH24:MI:SS", t, 0, null, "1997-02-10 17:32:01");
@@ -145,3 +147,22 @@ pub fn main() !void {
     }
     std.debug.print("PASS datetime and number templates: {d} assertions\n", .{assertions});
 }
+
+/// The older template renderer (datetime_format.sig) keeps its buffer
+/// ownership contract.
+fn legacyOwnership() !void {
+    const old = parts.datetime_format;
+
+    var bytes:[64]u8=@splat(0xa5);
+    const before=bytes;
+    if(old.format(0,"YYYY-MM-DD",bytes[0..9])) |_| return error.ExpectedCapacity else |err| try check(err==error.TextCapacity);
+    try check(std.mem.eql(u8,&bytes,&before));
+    if(old.format(0,"YYYY IYYY",&bytes)) |_| return error.ExpectedUnsupported else |err| try check(err==error.UnsupportedStatement);
+    try check(std.mem.eql(u8,&bytes,&before));
+    if(old.format(-9223372036854775808,"YYYY",&bytes)) |_| return error.ExpectedRange else |err| try check(err==error.DatetimeFieldOverflow);
+    try check(std.mem.eql(u8,&bytes,&before));
+    @memcpy(bytes[0..4],"YYYY");const alias_before=bytes;
+    if(old.format(0,bytes[0..4],bytes[1..])) |_| return error.ExpectedAlias else |err| try check(err==error.InvalidParameterValue);
+    try check(std.mem.eql(u8,&bytes,&alias_before));
+    const n=try old.format(0,"YYYY-MM-DD",&bytes);try check(n==10 and std.mem.eql(u8,bytes[0..n],"2000-01-01"));
+    }

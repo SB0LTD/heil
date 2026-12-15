@@ -837,6 +837,12 @@ pub fn Eval(comptime config: types.Config) type {
                     const second = node(ctx, n.b).next;
                     const pretty = if (second == none) V.Cell{ .boolean = false } else try eval(ctx, second);
                     if (pretty == .null_value) return .null_value;
+                    // pg_get_viewdef_wrap: pretty, wrapping every target
+                    // list entry (wrap column 0) as ruleutils.sig prints.
+                    if (pretty == .integer) {
+                        if (pretty.integer != 0) return error.UnsupportedStatement;
+                        return renderCatalogDefinition(hook.ptr, definition, @intCast(first.integer), true, ctx.session.value_bytes);
+                    }
                     return renderCatalogDefinition(hook.ptr, definition, @intCast(first.integer), pretty.boolean, ctx.session.value_bytes);
                 },
                 .pg_get_statisticsobjdef_columns, .pg_get_partkeydef => {

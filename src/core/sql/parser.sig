@@ -5425,7 +5425,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const after = try self.peek();
                 // COLLATE and SIMILAR (not lexer keywords) continue the expression.
                 if (ends(after) and !wordIs(self.source, after, "collate") and !wordIs(self.source, after, "similar") and
-                    !wordIs(self.source, after, "operator") and !(typeWord(self.current) and multiwordType(self.current, after))) {
+                    !wordIs(self.source, after, "operator") and !wordIs(self.source, after, "isnull") and !wordIs(self.source, after, "notnull") and !(typeWord(self.current) and multiwordType(self.current, after))) {
                     const name = try self.identifier();
                     return self.pool.add(.{ .kind = .column, .name = name });
                 }
@@ -5461,7 +5461,19 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn isExpr(self: *Self) Error!u16 {
             var left = try self.comparison();
-            while (try self.takeWord("IS")) {
+            while (true) {
+                // PostgreSQL's postfix ISNULL / NOTNULL (a_expr ISNULL).
+                if (self.tokens.dialect == .postgres) {
+                    if (try self.takeRaw("isnull")) {
+                        left = try self.pool.add(.{ .kind = .test_op, .test_kind = .is_null, .a = left });
+                        continue;
+                    }
+                    if (try self.takeRaw("notnull")) {
+                        left = try self.pool.add(.{ .kind = .test_op, .test_kind = .is_not_null, .a = left });
+                        continue;
+                    }
+                }
+                if (!try self.takeWord("IS")) break;
                 const negated = try self.takeWord("NOT");
                 if (try self.takeWord("DISTINCT")) {
                     try self.expectWord("FROM");
@@ -5703,6 +5715,17 @@ pub fn Parser(comptime config: types.Config) type {
                     .contains_eq => .contains_eq,
                     .distance => .distance,
                     .same => .same,
+                    .below => .below,
+                    .above => .above,
+                    .strict_below => .strict_below,
+                    .strict_above => .strict_above,
+                    .over_below => .over_below,
+                    .over_above => .over_above,
+                    .intersects => .intersects,
+                    .horizontal => .horizontal,
+                    .perpendicular => .perpendicular,
+                    .parallel => .parallel,
+                    .closest => .closest,
                     .question_pipe => .exists_any,
                     .question_amp => .exists_all,
                     .hash_minus => .delete_path,
@@ -5725,6 +5748,8 @@ pub fn Parser(comptime config: types.Config) type {
                     } else break,
                 };
                 const comparison_op = if (qualified) self.comparisonOp() else null;
+                // The operator's offset (+1; 0 none) for op_error's position.
+                const op_at = self.current.start + 1;
                 try self.advance();
                 if (qualified) try self.expectSymbol(.rparen);
                 if (comparison_op) |comparison_operator| {
@@ -5735,7 +5760,7 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 const right = try self.additive();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right,
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = if (qualified) 0 else op_at, .end = 0, .len = 0 },
                     .insensitive = symbol == .regex_icase or symbol == .not_regex_icase, .negated = symbol == .not_regex or symbol == .not_regex_icase });
             }
             return runs.finish(self, left);
@@ -5901,6 +5926,23 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 const operand = try self.additive();
                 return self.pool.add(.{ .kind = .unary, .op = .bit_not, .a = operand });
+            }
+            // The geometric prefix operators # @@ @-@ ?- ?| (geo_ops.sig)
+            // bind the same way.
+            const prefix: ?ast.Op = if (self.mode != .standard or self.current.kind != .symbol) null else switch (self.current.symbol) {
+                .hash => .bit_xor,
+                .at_at => .path_match,
+                .length => .length,
+                .horizontal => .horizontal,
+                .question_pipe => .exists_any,
+                else => null,
+            };
+            if (prefix) |op| {
+                try self.enter();
+                defer self.leave();
+                try self.advance();
+                const operand = try self.additive();
+                return self.pool.add(.{ .kind = .unary, .op = op, .a = operand });
             }
             if (!self.isSymbol(.minus) and !self.isSymbol(.plus)) return self.castExpr();
             const negative = self.isSymbol(.minus);

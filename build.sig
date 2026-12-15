@@ -97,7 +97,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const test_all = try ctx.addStep("test", "Run all ZPM unit and compliance tests", &noopStep);
 
     // Core modules.
-    _ = try ctx.addModule("sql", "src/core/sql.sig");
+    // sql's normalize() reads the unicode module's tables: one module owns
+    // them, so a program may link both.
+    _ = try ctx.addModule("unicode", "src/core/unicode/unicode.sig");
+    const sql_module = try ctx.addModule("sql", "src/core/sql.sig");
+    try wire(ctx, sql_module, "unicode", "src/core/unicode/unicode.sig");
     _ = try ctx.addModule("db_store", "src/db/store.sig");
     // Contracts may import this public module; register it before those steps.
     _ = try ctx.addModule("math", "src/core/math.sig");
@@ -121,7 +125,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-row-null-candidates", "tests/test_sql_row_null_candidates.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-between", "tests/test_sql_between.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-like-escape", "tests/test_sql_like_escape.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-sql-like-scalar-validation", "tests/test_sql_like_scalar_validation.sig", &.{importEntry("expr", "src/core/sql/expr.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-like-scalar-validation", "tests/test_sql_like_scalar_validation.sig", &.{importEntry("sql_parts", "src/core/sql_parts.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-expression-sources", "tests/test_sql_expression_sources.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-generated-restrictions", "tests/test_sql_generated_restrictions.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-nullif-types", "tests/test_sql_nullif_types.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -134,7 +138,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-range-types", "tests/test_sql_range_types.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-xml", "tests/test_sql_xml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-json-operators", "tests/test_sql_json_operators.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-sql-json-canonical", "tests/test_sql_json_canonical.sig", &.{importEntry("jsonb", "src/core/sql/jsonb.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-json-canonical", "tests/test_sql_json_canonical.sig", &.{importEntry("sql_parts", "src/core/sql_parts.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-query", "tests/test_sql_query.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dml", "tests/test_sql_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dml-stream", "tests/test_sql_dml_stream.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -175,7 +179,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-window-values", "tests/test_sql_window_values.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-conditional-ddl", "tests/test_sql_conditional_ddl.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-numeric-functions", "tests/test_sql_numeric_functions.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig") });
-    _ = try addContract(ctx, test_sql, "contract-numeric-digit-count", "tests/test_numeric_digit_count.sig", &.{importEntry("numeric", "src/core/sql/numeric.sig")});
+    _ = try addContract(ctx, test_sql, "contract-numeric-digit-count", "tests/test_numeric_digit_count.sig", &.{importEntry("sql_parts", "src/core/sql_parts.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-functions-core", "tests/test_sql_functions_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // B12 wave 7 functions lane: built-ins, JSON set-returning functions,
     // extensions, index kinds and full-text ranking.
@@ -186,7 +190,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-aggregate-demand", "tests/test_sql_aggregate_demand.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-math-composition", "tests/test_sql_math_composition.sig", &.{importEntry("sql", "src/core/sql.sig"),importEntry("math", "src/core/math.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-named-windows", "tests/test_sql_named_windows.sig", &.{importEntry("sql", "src/core/sql.sig")});
-    _ = try addContract(ctx, test_sql, "contract-datetime-format", "tests/test_datetime_format.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-datetime-format", "tests/test_datetime_format.sig", &.{importEntry("sql_parts", "src/core/sql_parts.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-dimension-distinct", "tests/test_sql_dimension_distinct.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-projected-filter", "tests/test_sql_projected_filter.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-projected-cache", "tests/test_sql_projected_cache.sig", &.{importEntry("sql", "src/core/sql.sig")});
@@ -1298,7 +1302,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
 
     // ── Unicode text (UAX #29 characters, UAX #15 NFC/NFD, case mapping) ──
-    _ = try ctx.addModule("unicode", "src/core/unicode/unicode.sig");
+    // (the unicode module is registered with the core modules, before sql)
     const test_unicode = try ctx.addStep("test-unicode", "Execute Unicode character, normalization and case contracts", &noopStep);
     try ctx.addDependency(test_all, test_unicode);
     _ = try addTest(ctx, test_unicode, "test-unicode-text", "src/core/unicode/unicode.sig", &.{});

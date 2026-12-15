@@ -146,6 +146,33 @@ fn fails(source: []const u8, wanted: anyerror) !void {
     try rejects(source, wanted, "SELECT 1", "1");
 }
 
+/// `source` fails with `wanted` and PostgreSQL's message and, when given,
+/// DETAIL and HINT.
+fn failsWith(source: []const u8, wanted: anyerror, message: []const u8, detail: ?[]const u8, hint: ?[]const u8) !void {
+    var result: DB.Result = .{};
+    result.bindValueMemory(&query_values);
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err);
+        for ([_]?[]const u8{ message, detail, hint }, 0..) |text, field| {
+            const want = text orelse continue;
+            const got = if (report) |r| switch (field) {
+                0 => r.text(.message),
+                1 => r.text(.detail),
+                else => r.text(.hint),
+            } else "";
+            if (!std.mem.eql(u8, got, want)) std.debug.print("{s}: field {d} \"{s}\", expected \"{s}\"\n", .{ source, field, got, want });
+            try check(std.mem.eql(u8, got, want));
+        }
+    }
+    const usage = db.usage();
+    try check(usage.transactions == 0 and usage.pending_versions == 0);
+}
+
 fn statement(slot: u16, source: []const u8) !void {
     var result: DB.Result = .{};
     db.statement(slot, source, &result, .{}) catch |err| {
@@ -657,6 +684,7 @@ fn rules() !void {
     try run("CREATE RULE r_noins AS ON INSERT TO r DO INSTEAD NOTHING");
     try completes("INSERT INTO r VALUES (9, 9)", .insert, 0);
     try rejects("INSERT INTO r VALUES (9, 9) RETURNING id", error.UnsupportedStatement, "SELECT count(*) FROM r", "2");
+    try failsWith("INSERT INTO r VALUES (9, 9) RETURNING id", error.UnsupportedStatement, "cannot perform INSERT RETURNING on relation \"r\"", null, "You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.");
     try run("CREATE RULE r_also AS ON UPDATE TO r DO ALSO NOTHING");
     try completes("UPDATE r SET v = v + 1", .update, 2);
     try expect("SELECT id, v FROM r ORDER BY id", "1|11;2|21");
@@ -668,9 +696,10 @@ fn rules() !void {
     // INSERT / UPDATE / DELETE actions run (B11 wave 4, contract-sql-nested-stmts);
     // SELECT actions are outside the subset (0A000).
     try fails("CREATE RULE x AS ON DELETE TO r DO INSTEAD SELECT 1", error.UnsupportedStatement);
-    try fails("CREATE RULE x AS ON SELECT TO r DO INSTEAD NOTHING", error.UnsupportedStatement);
-    try fails("MERGE INTO r USING (SELECT 1 AS id) s ON r.id = s.id WHEN MATCHED THEN DELETE", error.UnsupportedStatement);
-    try fails("INSERT INTO r VALUES (1, 1) ON CONFLICT DO NOTHING", error.UnsupportedStatement);
+    // ON SELECT rules belong to views (DefineQueryRewrite, 42809).
+    try failsWith("CREATE RULE x AS ON SELECT TO r DO INSTEAD SELECT * FROM r", error.WrongObjectType, "relation \"r\" cannot have ON SELECT rules", "This operation is not supported for tables.", null);
+    try failsWith("MERGE INTO r USING (SELECT 1 AS id) s ON r.id = s.id WHEN MATCHED THEN DELETE", error.UnsupportedStatement, "cannot execute MERGE on relation \"r\"", "MERGE is not supported for relations with rules.", null);
+    try failsWith("INSERT INTO r VALUES (1, 1) ON CONFLICT DO NOTHING", error.UnsupportedStatement, "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", null, null);
     try fails("WITH d AS (DELETE FROM r RETURNING id) SELECT count(*) FROM d", error.UnsupportedStatement);
     try fails("DROP RULE nosuch ON r", error.UndefinedObject);
     // PostgreSQL 18.7's deparsed qualifications (checked natively; catalog
@@ -685,11 +714,60 @@ fn rules() !void {
     );
     try sameState(&.{ rule_probe, "SELECT id, v FROM r ORDER BY id" });
     try sameEffect("DELETE FROM r");
+    // ALTER RULE ... RENAME TO keeps the rule's OID and definition.
+    try completes("ALTER RULE r_also ON r RENAME TO r_upd", .alter_rule, 0);
+    try expect("SELECT oid, rulename FROM pg_rewrite ORDER BY oid", "16387|r_protect;16388|r_noins;16389|r_upd");
+    try failsWith("ALTER RULE nosuch ON r RENAME TO y", error.UndefinedObject, "rule \"nosuch\" for relation \"r\" does not exist", null, null);
+    try failsWith("ALTER RULE r_upd ON r RENAME TO r_noins", error.DuplicateObject, "rule \"r_noins\" for relation \"r\" already exists", null, null);
+    try failsWith("ALTER RULE r_upd ON r RENAME TO \"_RETURN\"", error.InvalidObjectDefinition, "non-view rule for \"r\" must not be named \"_RETURN\"", null, null);
+    try completes("COMMENT ON RULE r_upd ON r IS 'renamed'", .comment, 0);
+    try expect("SELECT objoid, description FROM pg_description WHERE classoid = 2618", "16389|renamed");
+    try failsWith("COMMENT ON RULE nosuch ON r IS 'x'", error.UndefinedObject, "rule \"nosuch\" for relation \"r\" does not exist", null, null);
+    // Postfix ISNULL / NOTNULL.
+    try expect("SELECT count(*) FROM r WHERE v NOTNULL", "2");
+    try expect("SELECT count(*) FROM r WHERE v ISNULL", "0");
+    // A view's ON SELECT rule is the view itself.
+    try run("CREATE VIEW rv AS SELECT id FROM r");
+    try failsWith("DROP RULE \"_RETURN\" ON rv", error.DependentObjects, "cannot drop rule _RETURN on view rv because view rv requires it", null, "You can drop view rv instead.");
+    try failsWith("ALTER RULE \"_RETURN\" ON rv RENAME TO x", error.UnsupportedStatement, "renaming an ON SELECT rule is not allowed", null, null);
+    try run("DROP VIEW rv");
     try completes("DROP RULE r_noins ON r", .drop_rule, 0);
     try completes("INSERT INTO r VALUES (12, 500)", .insert, 1);
     try completes("DROP TABLE r", .drop_table, 0);
     try expect("SELECT count(*) FROM pg_rewrite", "0");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 2618", "0");
     try sameState(&.{rule_probe});
+}
+
+// ---- automatically updatable views ------------------------------------------------
+
+fn updatableViews() !void {
+    reset();
+    try run("CREATE TABLE b(id INT PRIMARY KEY, v INT)");
+    try run("INSERT INTO b VALUES (1, 10), (2, -20)");
+    try run("CREATE VIEW bv AS SELECT id, v, v * 2 AS w FROM b WHERE v > 0 WITH CHECK OPTION");
+    // rewriteTargetView's column and check-option errors.
+    try failsWith("INSERT INTO bv(id, w) VALUES (3, 6)", error.UnsupportedStatement, "cannot insert into column \"w\" of view \"bv\"", "View columns that are not columns of their base relation are not updatable.", null);
+    try failsWith("UPDATE bv SET w = 1", error.UnsupportedStatement, "cannot update column \"w\" of view \"bv\"", "View columns that are not columns of their base relation are not updatable.", null);
+    try failsWith("INSERT INTO bv(id, v) VALUES (3, -1)", error.WithCheckOptionViolation, "new row violates check option for view \"bv\"", "Failing row contains (3, -1).", null);
+    // ON CONFLICT through the view: the conflicting row must be visible
+    // through it (WCO_VIEW_CONFLICT_CHECK).
+    try completes("INSERT INTO bv(id, v) VALUES (1, 5) ON CONFLICT (id) DO UPDATE SET v = excluded.v + bv.v", .insert, 1);
+    try expect("SELECT id, v FROM b ORDER BY id", "1|15;2|-20");
+    try failsWith("INSERT INTO bv(id, v) VALUES (2, 5) ON CONFLICT (id) DO UPDATE SET v = 7", error.ObjectNotInPrerequisiteState, "conflicting row is not visible through view \"bv\"", null, null);
+    try completes("INSERT INTO bv(id, v) VALUES (2, 5) ON CONFLICT (id) DO NOTHING", .insert, 0);
+    // MERGE into the view acts on the base table, restricted to the
+    // view's rows.
+    try completes("MERGE INTO bv USING (VALUES (1, 3), (2, 8), (5, 4)) s(id, v) ON bv.id = s.id WHEN MATCHED THEN UPDATE SET v = s.v WHEN NOT MATCHED AND s.id > 2 THEN INSERT (id, v) VALUES (s.id, s.v)", .merge, 2);
+    try expect("SELECT id, v FROM b ORDER BY id", "1|3;2|-20;5|4");
+    try failsWith("MERGE INTO bv USING (SELECT 1 AS id) s ON bv.id = s.id WHEN MATCHED THEN UPDATE SET w = 0", error.UnsupportedStatement, "cannot merge into column \"w\" of view \"bv\"", "View columns that are not columns of their base relation are not updatable.", null);
+    // Not automatically updatable views name the reason and the remedy.
+    try run("CREATE VIEW dv AS SELECT DISTINCT v FROM b");
+    try failsWith("DELETE FROM dv", error.ObjectNotInPrerequisiteState, "cannot delete from view \"dv\"", "Views containing DISTINCT are not automatically updatable.", "To enable deleting from the view, provide an INSTEAD OF DELETE trigger or an unconditional ON DELETE DO INSTEAD rule.");
+    try failsWith("MERGE INTO dv USING (SELECT 3 AS v) s ON dv.v = s.v WHEN MATCHED THEN DELETE", error.ObjectNotInPrerequisiteState, "cannot delete from view \"dv\"", "Views containing DISTINCT are not automatically updatable.", "To enable deleting from the view using MERGE, provide an INSTEAD OF DELETE trigger.");
+    try run("DROP VIEW dv");
+    try run("DROP VIEW bv");
+    try run("DROP TABLE b");
 }
 
 // ---- concurrency -------------------------------------------------------------------
@@ -1719,6 +1797,7 @@ pub fn main() !void {
     try triggers();
     try triggerDefinitions();
     try rules();
+    try updatableViews();
     try concurrency();
     try workControl();
     try capacity();

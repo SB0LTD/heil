@@ -4403,6 +4403,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_trigger => "DROP TRIGGER",
                 .create_rule => "CREATE RULE",
                 .drop_rule => "DROP RULE",
+                .alter_rule => "ALTER RULE",
                 .create_cast => "CREATE CAST",
                 .drop_cast => "DROP CAST",
                 .alter_type => "ALTER TYPE",
