@@ -3,6 +3,7 @@
 //! normalization (sql/functions_unicode.sig) imports; this root sits one
 //! level up, so each part keeps its real import graph.
 pub const datetime_format = @import("sql/datetime_format.sig");
+pub const formatting = @import("sql/formatting.sig");
 pub const expr = @import("sql/expr.sig");
 pub const jsonb = @import("sql/jsonb.sig");
 pub const numeric = @import("sql/numeric.sig");

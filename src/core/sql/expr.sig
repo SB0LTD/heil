@@ -17,7 +17,8 @@ const stack_guard = @import("stack_guard.sig");
 const value_module = @import("value.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
-const datetime_format = @import("datetime_format.sig");
+const formatting = @import("formatting.sig");
+const tzif = @import("tzif.sig");
 const float_text = @import("float_text.sig");
 const bytea_module = @import("bytea.sig");
 const functions_builtin = @import("functions_builtin.sig");
@@ -1887,6 +1888,56 @@ pub fn Eval(comptime config: types.Config) type {
             return @min(config.max_value_bytes, session.max_value_bytes);
         }
 
+        /// to_char for timestamps, intervals and numbers (formatting.sig);
+        /// a result longer than a cell is out of line (Io.Growing).
+        noinline fn toChar(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const argument = try eval(ctx, n.b);
+            const format = try eval(ctx, node(ctx, n.b).next);
+            if (argument == .null_value or format == .null_value) return .null_value;
+            const template = format.text.slice();
+            const report = ctx.session.report;
+            const control = ctx.session.control;
+            var tm: formatting.Tm = undefined;
+            var interval = false;
+            var zone_name: tzif.Name = .{};
+            switch (argument) {
+                .timestamp, .timestamptz => |us| {
+                    if (template.len == 0 or !temporal.finiteTimestamp(us)) return .null_value;
+                    if (argument == .timestamptz) {
+                        temporal.zoneAbbrev(&ctx.session.zone, us, &zone_name);
+                        const offset = temporal.offsetAt(&ctx.session.zone, us);
+                        tm = formatting.timestampTm(us + @as(i64, offset) * temporal.usecs_per_second, offset, zone_name.slice());
+                    } else tm = formatting.timestampTm(us, 0, null);
+                },
+                .interval => |value| {
+                    if (template.len == 0 or !temporal.finiteInterval(value)) return .null_value;
+                    tm = formatting.intervalTm(value);
+                    interval = true;
+                },
+                else => {},
+            }
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            const out = result.out.bytes[result.out.len..];
+            const written = switch (argument) {
+                .timestamp, .timestamptz, .interval => formatting.toChar(&tm, interval, template, out, report, control),
+                .integer => |value| formatting.intToChar(value, node(ctx, n.b).ty == .int8, template, out, report, control),
+                .float4 => |value| formatting.floatToChar(value, true, template, out, report, control),
+                .float8 => |value| formatting.floatToChar(value, false, template, out, report, control),
+                .numeric => |*value| blk: {
+                    var digits: [2048]u8 = undefined;
+                    const text = Io.Numerics.format(value, &digits) catch |err| break :blk err;
+                    break :blk formatting.numericToChar(text, template, out, report, control);
+                },
+                else => return error.UndefinedFunction,
+            } catch |err| {
+                if (err == error.TextCapacity) result.out.full = true;
+                return result.failure(err);
+            };
+            result.out.len += written;
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
         /// json_build_object / json_build_array (json: `{"k" : v, ...}`,
         /// `[v, ...]`) and their jsonb forms. NULL values are JSON null;
         /// a NULL key is 22004.
@@ -2052,16 +2103,7 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     return best;
                 },
-                .to_char => {
-                    const argument=try eval(ctx,n.b);const format=try eval(ctx,node(ctx,n.b).next);
-                    if(argument==.null_value or format==.null_value or format.text.len==0) return .null_value;
-                    const us=if(argument==.timestamp) argument.timestamp else argument.timestamptz;
-                    if(!temporal.finiteTimestamp(us)) return .null_value;
-                    const local=if(argument==.timestamptz) temporal.toLocal(&ctx.session.zone,us) else us;
-                    var text:V.Text=.{};
-                    text.len=try datetime_format.format(local,format.text.slice(),&text.bytes);
-                    return .{.text=text};
-                },
+                .to_char => return toChar(ctx, n),
                 .abs, .ceil, .floor, .trunc, .sign, .sqrt => {
                     if(n.planned_null) return .null_value;
                     const argument=try eval(ctx,n.b);
@@ -2187,7 +2229,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .overlay, .to_hex => return builtins.Builtins(config, @This()).call(ctx, n),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return builtins.Builtins(config, @This()).call(ctx, n),
-                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => return builtins.Builtins(config, @This()).call(ctx, n),
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => return builtins.Builtins(config, @This()).call(ctx, n),
                 .tds_dateadd => {
                     const number = try eval(ctx, n.b);
                     const date = try eval(ctx, node(ctx, n.b).next);
@@ -2425,7 +2467,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .overlay, .to_hex, .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
                 .gcd, .lcm, .scale, .min_scale, .trim_scale, .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial,
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date,
-                .make_timestamp, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
+                .make_time, .make_timestamp, .make_timestamptz, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
                 .builtin_immutable, .builtin_stable, .builtin_volatile => &functions_builtin.Eval(config, @This()).call,
                 .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
                 .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove, .array_position, .array_positions, .array_replace, .trim_array, .array_fill,
@@ -2467,6 +2509,15 @@ pub fn Eval(comptime config: types.Config) type {
         /// binder's field casts); an untyped field is text.
         fn evalRecord(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             if (n.ty != .record) return error.UnsupportedStatement;
+            // A whole-row reference to a FROM item an outer join
+            // NULL-extended is NULL, not a row of NULLs.
+            if (n.star and n.b != none) {
+                const first = node(ctx, n.b);
+                if (first.kind == .column and first.relation < config.relations + 1) {
+                    const owner = columnOwner(ctx, first);
+                    if (!(owner.row != null and first.relation == 0) and owner.tuple[first.relation] == null) return .null_value;
+                }
+            }
             // A record longer than a cell is out of line (value-heap lane);
             // a field may spill while it is written (held).
             var out: V.Text = .{};

@@ -192,6 +192,8 @@ pub const temporal = temporal_module;
 pub const tzif = tzif_module;
 /// PostgreSQL date/time text input (ParseDateTime, DecodeDateTime).
 pub const datetime_decode = @import("sql/datetime_decode.sig");
+/// to_char / to_timestamp / to_date / to_number templates (formatting.c).
+pub const formatting = @import("sql/formatting.sig");
 /// REAL/DOUBLE text I/O.
 pub const float_text = float_module;
 /// The executor's stable merge sort over caller-owned index arrays
