@@ -330,6 +330,11 @@ fn joins() !void {
     // An aliased join with column aliases hides its items' names.
     try expect(&db, &r, "SELECT x.a, x.e FROM (t JOIN u USING (id)) AS x (a, b, c, d, e) ORDER BY 1", "1|joined;3|three");
     try rejects(&db, &r, "SELECT t.id FROM (t JOIN u USING (id)) AS x", error.TableNotFound);
+    // A recursive union keeps the non-recursive term's type and typmod
+    // (42804); columns without a typmod mix freely.
+    try rejects(&db, &r, "WITH RECURSIVE c(x) AS (SELECT 1::NUMERIC(3,0) UNION ALL SELECT (x + 1)::NUMERIC(10,0) FROM c WHERE x < 3) SELECT x FROM c", error.TypeMismatch);
+    try rejects(&db, &r, "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT (x + 1)::NUMERIC FROM c WHERE x < 3) SELECT x FROM c", error.TypeMismatch);
+    try expect(&db, &r, "WITH RECURSIVE c(x) AS (SELECT id FROM t WHERE id = 1 UNION ALL SELECT t.id FROM t JOIN c ON t.id = c.x + 1) SELECT COUNT(*) FROM c", "5");
     // Subqueries.
     try expect(&db, &r, "SELECT (SELECT tag FROM u WHERE u.id = t.id) FROM t ORDER BY id", "joined;NULL;three;NULL;NULL");
     try names(&r, &.{"tag"});

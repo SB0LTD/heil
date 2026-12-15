@@ -9766,7 +9766,9 @@ pub fn Binder(comptime config: types.Config) type {
             var overall = lt;
             var overall_mod = lmod;
             if (rt == lt) {
-                if (r.typmods[column] != lmod) overall_mod = -1;
+                // Only a declared typmod (numeric(p,s), varchar(n): >= 4)
+                // can be lost; types without one store 0 or -1.
+                if (lmod >= 4 and r.typmods[column] != lmod) overall_mod = -1;
             } else if (value.integral(rt) and value.integral(lt)) {
                 return;
             } else if (rt != .unknown and value.castable(lt, rt, .implicit) and !value.castable(rt, lt, .implicit)) {
