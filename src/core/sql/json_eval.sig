@@ -14,6 +14,7 @@
 //! array paths hold one element per JSONB nesting level that a setPath
 //! can reach; a two-dimensional path is 2202E, a NULL element 22004 where
 //! it is reached and a non-integer one over an array 22P02.
+const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value = @import("value.sig");
@@ -122,6 +123,61 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             return .{ .jsonb = V.Text.fromValueBytes(available[0..len]) };
         }
 
+        fn reportFailure(ctx: *const E.Context, err: Error, comptime format: []const u8, args: anytype) Error {
+            if (ctx.session.report) |r| _ = r.begin(err).message(format, args);
+            return err;
+        }
+
+        /// setPath's diagnostics (jsonfuncs.c setPath / setPathObject /
+        /// setPathArray) for a failed jsonb_set / jsonb_insert / #- /
+        /// jsonb_delete_path: the path walked as far as it reaches.
+        fn describeSetPath(ctx: *const E.Context, err: Error, target: []const u8, path: []const ?[]const u8, op: J.PathOp) Error {
+            const r = ctx.session.report orelse return err;
+            var at: usize = 0;
+            for (path, 0..) |maybe, level| {
+                const step = maybe orelse {
+                    _ = r.begin(error.NullValueNotAllowed).message("path element at position {d} is null", .{level + 1});
+                    return error.NullValueNotAllowed;
+                };
+                const last = level + 1 == path.len;
+                const tag: jsonb.Tag = @enumFromInt(target[at]);
+                switch (tag) {
+                    .object => {
+                        var members = jsonb.Members.init(target, at);
+                        const found = while (members.next()) |member| {
+                            if (std.mem.eql(u8, member.key, step)) break member.value;
+                        } else return err;
+                        if (last) {
+                            if (op == .insert_before or op == .insert_after) {
+                                _ = r.begin(error.InvalidParameterValue).message("cannot replace existing key", .{}).hint("Try using the function jsonb_set to replace key value.", .{});
+                                return error.InvalidParameterValue;
+                            }
+                            return err;
+                        }
+                        at = found;
+                    },
+                    .array => {
+                        const trimmed = std.mem.trimStart(u8, step, " \t\n\r\x0b\x0c");
+                        const index = std.fmt.parseInt(i32, trimmed, 10) catch {
+                            _ = r.begin(error.InvalidTextRepresentation).message("path element at position {d} is not an integer: \"{s}\"", .{ level + 1, step });
+                            return error.InvalidTextRepresentation;
+                        };
+                        if (last) return err;
+                        const count: i64 = @intCast(jsonb.countAt(target, at));
+                        const wanted: i64 = if (index < 0) count + index else index;
+                        if (wanted < 0 or wanted >= count) return err;
+                        var members = jsonb.Members.init(target, at);
+                        var position: i64 = 0;
+                        at = while (members.next()) |member| : (position += 1) {
+                            if (position == wanted) break member.value;
+                        } else return err;
+                    },
+                    else => return err,
+                }
+            }
+            return err;
+        }
+
         fn scalarRoot(bytes: []const u8) bool {
             return bytes[0] != @intFromEnum(jsonb.Tag.array) and bytes[0] != @intFromEnum(jsonb.Tag.object);
         }
@@ -136,6 +192,10 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             return A.textSlices(bytes, out);
         }
 
+        fn treatmentInvalid(ctx: *const E.Context) Error {
+            return reportFailure(ctx, error.InvalidParameterValue, "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"", .{});
+        }
+
         pub fn call(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             if (n.planned_null) return .null_value;
             var args: Args = .{};
@@ -148,7 +208,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     var path: [J.max_path]?[]const u8 = undefined;
                     const path_len = try textArray(&args.cells[1], &path, true);
                     const deleting = n.func == .jsonb_delete_path or n.func == .jsonb_delete_path_op;
-                    if (scalarRoot(target)) return error.InvalidParameterValue;
+                    if (scalarRoot(target)) return reportFailure(ctx, error.InvalidParameterValue, "cannot {s} path in scalar", .{if (deleting) "delete" else "set"});
                     const flag = args.count > 3 and args.cells[3].boolean;
                     const create = n.func != .jsonb_set or args.count < 4 or flag;
                     if (n.func == .jsonb_set and jsonb.countAt(target, 0) == 0 and !create) return args.cells[0];
@@ -162,7 +222,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     const new_value = if (deleting) "" else args.cells[2].jsonb.slice();
                     var out: J.Buffer = .{};
                     J.setPath(target, path[0..@min(path_len, path.len)], path_len, op, new_value, &out, control) catch |err| {
-                        if (err != error.TextCapacity) return err;
+                        if (err != error.TextCapacity) return describeSetPath(ctx, err, target, path[0..@min(path_len, path.len)], op);
                         return setPathOutOfLine(ctx, target, path[0..@min(path_len, path.len)], path_len, op, new_value);
                     };
                     return jsonbCell(&out);
@@ -172,11 +232,11 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     // NULL treatment is 22023; a NULL value follows it.
                     const create_null = args.count > 3 and args.cells[3] == .null_value;
                     if (args.cells[0] == .null_value or args.cells[1] == .null_value or create_null) return .null_value;
-                    if (args.count > 4 and args.cells[4] == .null_value) return error.InvalidParameterValue;
+                    if (args.count > 4 and args.cells[4] == .null_value) return treatmentInvalid(ctx);
                     const target = args.cells[0].jsonb.slice();
                     var path: [J.max_path]?[]const u8 = undefined;
                     const path_len = try textArray(&args.cells[1], &path, true);
-                    if (scalarRoot(target)) return error.InvalidParameterValue;
+                    if (scalarRoot(target)) return reportFailure(ctx, error.InvalidParameterValue, "cannot set path in scalar", .{});
                     const create = args.count < 4 or args.cells[3].boolean;
                     var op: J.PathOp = if (create) .create else .replace;
                     var new_value: []const u8 = "";
@@ -185,20 +245,25 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                         new_value = args.cells[2].jsonb.slice();
                     } else {
                         const treatment: []const u8 = if (args.count > 4) args.cells[4].text.slice() else "use_json_null";
-                        if (types.same(treatment, "raise_exception")) return error.NullValueNotAllowed;
+                        if (types.same(treatment, "raise_exception")) {
+                            if (ctx.session.report) |r| _ = r.begin(error.NullValueNotAllowed).message("JSON value must not be null", .{})
+                                .detail("Exception was raised because null_value_treatment is \"raise_exception\".", .{})
+                                .hint("To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.", .{});
+                            return error.NullValueNotAllowed;
+                        }
                         if (types.same(treatment, "return_target")) return args.cells[0];
                         if (types.same(treatment, "use_json_null")) {
                             new_value = &json_null;
                         } else if (types.same(treatment, "delete_key")) {
                             op = .delete;
-                        } else return error.InvalidParameterValue;
+                        } else return treatmentInvalid(ctx);
                     }
                     if (op != .delete and jsonb.countAt(target, 0) == 0 and !create) return args.cells[0];
                     if (op == .delete and jsonb.countAt(target, 0) == 0) return args.cells[0];
                     if (path_len == 0) return args.cells[0];
                     var out: J.Buffer = .{};
                     J.setPath(target, path[0..@min(path_len, path.len)], path_len, op, new_value, &out, control) catch |err| {
-                        if (err != error.TextCapacity) return err;
+                        if (err != error.TextCapacity) return describeSetPath(ctx, err, target, path[0..@min(path_len, path.len)], op);
                         return setPathOutOfLine(ctx, target, path[0..@min(path_len, path.len)], path_len, op, new_value);
                     };
                     return jsonbCell(&out);
@@ -210,8 +275,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     var claim: Io.TopClaim = .{};
                     defer claim.release();
                     var out = claimedBuffer(&claim, ctx.session, 2);
+                    if (scalarRoot(target)) return reportFailure(ctx, error.InvalidParameterValue, "cannot delete from scalar", .{});
                     switch (args.cells[1]) {
-                        .integer => |index| try J.deleteIndex(target, index, &out, control),
+                        .integer => |index| {
+                            if (target[0] == @intFromEnum(jsonb.Tag.object)) return reportFailure(ctx, error.InvalidParameterValue, "cannot delete from object using integer index", .{});
+                            try J.deleteIndex(target, index, &out, control);
+                        },
                         .text => |*key| {
                             const keys = [1]?[]const u8{key.slice()};
                             try J.deleteKeys(target, &keys, &out, control);
@@ -359,6 +428,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                         else => {},
                     };
                     if (silent) return .null_value;
+                    if (session.report) |report| _ = report.begin(error.SingletonSqlJsonItemRequired).message("single boolean result is expected", .{});
                     return error.SingletonSqlJsonItemRequired;
                 },
                 .array => {
@@ -752,8 +822,17 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                             J.render(argument.jsonb.slice(), 0, &rendered) catch |err| return if (err == error.TextCapacity) out.overflow() else err;
                             out.len += rendered.len;
                         } else {
-                            const bytes = if (argument == .bpchar) argument.bpchar.slice() else argument.text.slice();
+                            const bytes = switch (argument) {
+                                .bpchar => |*text| text.slice(),
+                                .bytea => |*text| text.slice(),
+                                else => argument.text.slice(),
+                            };
                             if (ty != .json) try J.validateJsonControlled(bytes, session.control);
+                            // JSON(... WITH UNIQUE KEYS): duplicate keys are 22030.
+                            if (n.integer & 8 != 0 and !(try J.inspectJson(bytes, session.control)).unique) {
+                                if (session.report) |r| _ = r.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value", .{});
+                                return error.DuplicateJsonObjectKeyValue;
+                            }
                             try out.append(bytes);
                         }
                     } else try JB.append(out, &argument, ty, false, jsonb_result, session);

@@ -59,6 +59,12 @@ pub const Fn = enum(u8) {
     // pg_input_is_valid(text, text) -> boolean and pg_input_error_info(text,
     // text) -> record (PostgreSQL 16 soft-error input; expr.sig inputCheck).
     pg_input_is_valid, pg_input_error_info,
+    // json_object(text[] [, text[]]) / jsonb_object (json lane).
+    json_object, jsonb_object,
+    // getdatabaseencoding() -> name: databases are UTF8.
+    getdatabaseencoding,
+    // json_strip_nulls(json [, boolean]) (json lane).
+    json_strip_nulls,
     _,
 };
 
@@ -91,6 +97,9 @@ const entries = [_]Entry{
     .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
     .{ .name = "pg_input_is_valid", .f = .pg_input_is_valid },
     .{ .name = "pg_input_error_info", .f = .pg_input_error_info },
+    .{ .name = "json_object", .f = .json_object },         .{ .name = "jsonb_object", .f = .jsonb_object },
+    .{ .name = "getdatabaseencoding", .f = .getdatabaseencoding },
+    .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -113,7 +122,7 @@ pub fn volatility(f: Fn) u8 {
         .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
-        .pg_input_is_valid, .pg_input_error_info => 's',
+        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
         else => 'i',
     };
 }
@@ -683,6 +692,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_sleep, .pg_sleep_for, .pg_sleep_until => return sleepCall(ctx, n, f),
                 .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => return xactCall(ctx, n, f),
                 .array_to_json => return arrayToJson(ctx, n),
+                .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
+                .getdatabaseencoding => return E.textCell("UTF8"),
+                .json_strip_nulls => return stripNulls(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
@@ -901,6 +913,153 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             result.init(ctx.session);
             strings.quoteSql(textOf(&argument), false, false, &result.out, ctx.session.control) catch |err| return result.failure(err);
             return .{ .text = try result.finish(ctx.session) };
+        }
+
+        /// json_object / jsonb_object over a text[] of alternating keys
+        /// and values (one dimension, or two of two columns), or over a
+        /// text[] of keys and one of values (json.c json_object[_two_arg]).
+        noinline fn jsonObject(ctx: *const E.Context, n: *const ast.Node, jsonb: bool) Error!V.Cell {
+            const first = try E.eval(ctx, n.b);
+            const second_id = node(ctx, n.b).next;
+            const second: V.Cell = if (second_id == none) .null_value else try E.eval(ctx, second_id);
+            if (first == .null_value or (second_id != none and second == .null_value)) return .null_value;
+            const A = V.Arrays;
+            const keys = first.array.slice();
+            const key_shape = A.shape(keys);
+            var pairs: usize = 0;
+            if (second_id == none) {
+                switch (key_shape.ndim) {
+                    0 => {},
+                    1 => if (key_shape.dims[0] % 2 != 0) return describe(ctx, error.ArraySubscriptError, "array must have even number of elements", .{}),
+                    2 => if (key_shape.dims[1] != 2) return describe(ctx, error.ArraySubscriptError, "array must have two columns", .{}),
+                    else => return describe(ctx, error.ArraySubscriptError, "wrong number of array subscripts", .{}),
+                }
+                pairs = key_shape.count() / 2;
+            } else {
+                const value_shape = A.shape(second.array.slice());
+                if (key_shape.ndim > 1 or value_shape.ndim > 1) return describe(ctx, error.ArraySubscriptError, "wrong number of array subscripts", .{});
+                if (key_shape.count() != value_shape.count()) return describe(ctx, error.ArraySubscriptError, "mismatched array dimensions", .{});
+                pairs = key_shape.count();
+            }
+            var buffer: [JB.buffer_bytes]u8 = undefined;
+            var out: Out = .{ .bytes = &buffer };
+            var key_reader = A.Reader.init(keys);
+            var value_reader = A.Reader.init(if (second_id == none) keys else second.array.slice());
+            try out.byte('{');
+            for (0..pairs) |index| {
+                if (ctx.session.control) |c| try c.checkpoint();
+                var key: V.Cell = .null_value;
+                var item: V.Cell = .null_value;
+                _ = key_reader.next(&key);
+                if (second_id == none) {
+                    _ = key_reader.next(&item);
+                } else _ = value_reader.next(&item);
+                if (key == .null_value) return describe(ctx, error.NullValueNotAllowed, "null value not allowed for object key", .{});
+                if (index != 0) try out.append(", ");
+                try json_build.escaped(&out, key.text.slice());
+                try out.append(" : ");
+                if (item == .null_value) try out.append("null") else try json_build.escaped(&out, item.text.slice());
+            }
+            try out.byte('}');
+            if (jsonb) return Io.jsonbCellIn(out.slice(), ctx.session);
+            return .{ .text = try Io.textIn(out.slice(), ctx.session) };
+        }
+
+        /// json_strip_nulls(json [, strip_in_arrays]): the document without
+        /// object fields whose value is null (and null array elements when
+        /// asked), whitespace dropped (jsonfuncs.c json_strip_nulls).
+        noinline fn stripNulls(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const document = try E.eval(ctx, n.b);
+            const flag_id = node(ctx, n.b).next;
+            const flag: V.Cell = if (flag_id == none) .{ .boolean = false } else try E.eval(ctx, flag_id);
+            if (document == .null_value or flag == .null_value) return .null_value;
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            stripNullsInto(document.text.slice(), flag.boolean, &result.out, ctx.session.control) catch |err| return result.failure(err);
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
+        fn stripNullsInto(text: []const u8, strip_arrays: bool, out: *Out, control: ?*types.ExecutionControl) Error!void {
+            const Level = struct { object: bool, first: bool };
+            var levels: [J.max_path]Level = undefined;
+            var depth: usize = 0;
+            var after_key = false;
+            var at: usize = 0;
+            const blank = struct {
+                fn skip(t: []const u8, from: usize) usize {
+                    var i = from;
+                    while (i < t.len and (t[i] == ' ' or t[i] == '\t' or t[i] == '\n' or t[i] == '\r')) i += 1;
+                    return i;
+                }
+                fn stringEnd(t: []const u8, from: usize) usize {
+                    var i = from + 1;
+                    while (i < t.len and t[i] != '"') : (i += 1) {
+                        if (t[i] == '\\') i += 1;
+                    }
+                    return @min(i + 1, t.len);
+                }
+                fn isNull(t: []const u8, from: usize) bool {
+                    if (from + 4 > t.len or !std.mem.eql(u8, t[from..][0..4], "null")) return false;
+                    return from + 4 == t.len or !std.ascii.isAlphanumeric(t[from + 4]);
+                }
+            };
+            while (true) {
+                if (control) |c| try c.checkpoint();
+                at = blank.skip(text, at);
+                if (at >= text.len) break;
+                const c = text[at];
+                if (c == ',' or c == ':') {
+                    at += 1;
+                    continue;
+                }
+                if (c == '}' or c == ']') {
+                    try out.byte(c);
+                    if (depth > 0) depth -= 1;
+                    at += 1;
+                    continue;
+                }
+                if (depth > 0 and levels[depth - 1].object and !after_key) {
+                    // A key: dropped with its value when that is null.
+                    const key_end = blank.stringEnd(text, at);
+                    var probe = blank.skip(text, key_end);
+                    if (probe < text.len and text[probe] == ':') probe += 1;
+                    probe = blank.skip(text, probe);
+                    if (blank.isNull(text, probe)) {
+                        at = probe + 4;
+                        continue;
+                    }
+                    if (!levels[depth - 1].first) try out.byte(',');
+                    levels[depth - 1].first = false;
+                    try out.append(text[at..key_end]);
+                    try out.byte(':');
+                    at = probe;
+                    after_key = true;
+                    continue;
+                }
+                if (depth > 0 and !after_key) {
+                    if (strip_arrays and blank.isNull(text, at)) {
+                        at += 4;
+                        continue;
+                    }
+                    if (!levels[depth - 1].first) try out.byte(',');
+                    levels[depth - 1].first = false;
+                }
+                after_key = false;
+                if (c == '{' or c == '[') {
+                    if (depth == levels.len) return error.StatementTooComplex;
+                    levels[depth] = .{ .object = c == '{', .first = true };
+                    depth += 1;
+                    try out.byte(c);
+                    at += 1;
+                    continue;
+                }
+                var end = if (c == '"') blank.stringEnd(text, at) else at;
+                if (c != '"') {
+                    while (end < text.len and std.mem.indexOfScalar(u8, ",:}] \t\n\r", text[end]) == null) end += 1;
+                }
+                try out.append(text[at..end]);
+                at = end;
+            }
         }
 
         noinline fn arrayToJson(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {

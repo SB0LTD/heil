@@ -34,6 +34,7 @@ const geometry = @import("geometry.sig");
 const multirange = @import("multirange.sig");
 const xml = @import("xml.sig");
 const jsonpath = @import("jsonpath.sig");
+const json_errors = @import("json_errors.sig");
 const text_search = @import("text_search.sig");
 const record_module = @import("record.sig");
 const catalog_objects = @import("catalog_objects.sig");
@@ -672,6 +673,8 @@ pub fn castable(from: Type, to: Type, context: Context) bool {
     // Explicit only.
     if (stringType(from)) return true;
     if ((from == .boolean and to == .int4) or (from == .int4 and to == .boolean)) return true;
+    // jsonb -> boolean / numeric / int2 / int4 / int8 / float4 / float8.
+    if (from == .jsonb and (to == .boolean or numericCategory(to))) return true;
     return false;
 }
 
@@ -1538,7 +1541,7 @@ pub fn Io(comptime config: types.Config) type {
                 } },
                 .boolean => .{ .boolean = try expr.parseBoolean(input) },
                 .text, .unknown, .json, .refcursor => blk: {
-                    if (ty == .json) J.validateJsonControlled(input, session.control) catch |err| return jsonInputFailure(session, err, input);
+                    if (ty == .json) J.validateJsonControlled(input, session.control) catch |err| return jsonInputFailure(session, err, input, false);
                     break :blk .{ .text = try textIn(input, session) };
                 },
                 .name => try textCell(clipName(input)),
@@ -1550,7 +1553,7 @@ pub fn Io(comptime config: types.Config) type {
                 .timestamp => .{ .timestamp = try timestampIn(input, false, session) },
                 .timestamptz => .{ .timestamptz = try timestampIn(input, true, session) },
                 .interval => .{ .interval = try temporal.parseIntervalStyled(input, typmod, session.interval_style) },
-                .jsonb => jsonbCellIn(input, session) catch |err| return jsonInputFailure(session, err, input),
+                .jsonb => jsonbCellIn(input, session) catch |err| return jsonInputFailure(session, err, input, true),
                 .varchar, .bpchar => {
                     try character.validateText(input);
                     // An out-of-line input owns its bytes first (value-heap lane).
@@ -1596,7 +1599,7 @@ pub fn Io(comptime config: types.Config) type {
                     const Paths = jsonpath.Engine(config);
                     var buffer: [config.text_bytes]u8 = undefined;
                     if (Paths.canonical(input, &buffer, session.control)) |printed| break :blk try textCell(printed) else |err| {
-                        if (err != error.TextCapacity) return err;
+                        if (err != error.TextCapacity) return jsonpathFailure(session, err, input);
                     }
                     // A canonical text longer than a cell is printed into
                     // the statement value region and kept there.
@@ -1882,9 +1885,12 @@ pub fn Io(comptime config: types.Config) type {
 
         /// json_in / jsonb_in's 22P02 (json_errsave_error): one message
         /// for both types, with the lexer's detail where it is known.
-        noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8) Error {
-            if (err != error.InvalidTextRepresentation) return err;
+        noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8, escapes: bool) Error {
+            if (err != error.InvalidTextRepresentation and err != error.UntranslatableCharacter) return err;
             const report = session.report orelse return err;
+            // PostgreSQL's lexer and parser decisions: DETAIL and CONTEXT.
+            if (json_errors.describe(report, err, input, escapes)) return err;
+            if (err != error.InvalidTextRepresentation) return err;
             _ = report.begin(err).message("invalid input syntax for type json", .{});
             if (J.endedUnexpectedly(input)) report.print(.detail, "The input string ended unexpectedly.", .{});
             return err;
@@ -1965,6 +1971,87 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         /// Explicit, assignment or implicit cast of a value of type `from`.
+        /// jsonpath_in's errors (jsonpath_scan.l jsonpath_yyerror, the
+        /// grammar's and flattenJsonPathParseItem's).
+        noinline fn jsonpathFailure(session: *const Session, err: Error, input: []const u8) Error {
+            const report = session.report orelse return err;
+            if (err != error.Syntax and err != error.UnsupportedStatement) return err;
+            const failure = jsonpath.Engine(config).diagnose(input);
+            const what: []const u8 = switch (failure.message) {
+                .last_outside => {
+                    _ = report.begin(err).message("LAST is allowed only in array subscripts", .{});
+                    return err;
+                },
+                .current_at_root => {
+                    _ = report.begin(err).message("@ is not allowed in root expressions", .{});
+                    return err;
+                },
+                .flag => {
+                    _ = report.begin(err).message("invalid input syntax for type jsonpath", .{}).detail("Unrecognized flag character \"{c}\" in LIKE_REGEX predicate.", .{failure.flag});
+                    return err;
+                },
+                .xquery_flag => {
+                    _ = report.begin(err).message("XQuery \"x\" flag (expanded regular expressions) is not implemented", .{});
+                    return err;
+                },
+                .empty => {
+                    _ = report.begin(err).message("invalid input syntax for type jsonpath: \"{s}\"", .{input});
+                    return err;
+                },
+                .syntax => "syntax error",
+                .trailing_junk => "trailing junk after numeric literal",
+                .invalid_numeric => "invalid numeric literal",
+                .unterminated_string => "unterminated quoted string",
+                .unexpected_backslash => "unexpected end after backslash",
+                .invalid_unicode => "invalid Unicode escape sequence",
+                .invalid_hex => "invalid hexadecimal character sequence",
+                .unsupported_unicode => "unsupported Unicode escape sequence",
+                .unexpected_comment_end => "unexpected end of comment",
+            };
+            if (failure.at_end) {
+                _ = report.begin(err).message("{s} at end of jsonpath input", .{what});
+            } else _ = report.begin(err).message("{s} at or near \"{s}\" of jsonpath input", .{ what, input[failure.start..failure.end] });
+            return err;
+        }
+
+        /// The jsonb -> scalar casts (jsonb.c jsonb_bool, jsonb_numeric,
+        /// jsonb_int2 ...): their target type's name.
+        fn jsonbScalarTarget(to: Type) ?[]const u8 {
+            return switch (to) {
+                .boolean => "boolean",
+                .numeric => "numeric",
+                .int2 => "smallint",
+                .int4 => "integer",
+                .int8 => "bigint",
+                .float4 => "real",
+                .float8 => "double precision",
+                else => null,
+            };
+        }
+
+        /// A jsonb null is NULL; a boolean or number of the right kind
+        /// converts (numbers through numeric); others are 22023
+        /// (cannotCastJsonbValue).
+        noinline fn jsonbScalar(bytes: []const u8, to: Type, name: []const u8, typmod: i32, session: *const Session) Error!V.Cell {
+            const tag: jsonb.Tag = @enumFromInt(bytes[0]);
+            switch (tag) {
+                .null_value => return .null_value,
+                .true_value, .false_value => if (to == .boolean) return .{ .boolean = tag == .true_value },
+                .number => if (to != .boolean) return cast(.{ .numeric = jsonb.numberAt(bytes, 0) }, .numeric, to, typmod, session),
+                else => {},
+            }
+            const kind = switch (tag) {
+                .string => "string",
+                .number => "numeric",
+                .true_value, .false_value => "boolean",
+                .array => "array",
+                .object => "object",
+                .null_value => "null",
+            };
+            if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message("cannot cast jsonb {s} to type {s}", .{ kind, name });
+            return error.InvalidParameterValue;
+        }
+
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
             if (from == to and typmod < 0) return cell;
@@ -1982,6 +2069,7 @@ pub fn Io(comptime config: types.Config) type {
                 if (cell.xml.indirect()) return cast(.{ .text = cell.xml }, .text, to, typmod, session);
                 return cast(try textCell(cell.xml.slice()), .text, to, typmod, session);
             }
+            if (cell == .jsonb and from == .jsonb) if (jsonbScalarTarget(to)) |name| return jsonbScalar(cell.jsonb.slice(), to, name, typmod, session);
             if ((cell == .regtype and to != .regtype) or (cell == .regproc and to != .regproc)) {
                 const oid = if (cell == .regtype) cell.regtype else cell.regproc;
                 if (to == .oid or to == .int8) return .{ .integer = oid };
