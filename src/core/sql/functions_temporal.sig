@@ -272,6 +272,34 @@ fn inf() f64 {
     return @bitCast(@as(u64, 0x7ff0000000000000));
 }
 
+/// time_part_common: time (`zone` null) or timetz (`zone` seconds west).
+pub fn timePart(field: Field, us: i64, zone: ?i64, numeric: bool) Error!Part {
+    const hour = @divTrunc(us, temporal.usecs_per_hour);
+    const minute = @rem(@divTrunc(us, temporal.usecs_per_minute), 60);
+    const micro = @rem(us, temporal.usecs_per_minute);
+    return switch (field) {
+        .microsecond => .{ .integer = micro },
+        .millisecond => if (numeric) .{ .decimal = .{ .value = micro, .scale = 3 } } else .{ .float = @as(f64, @floatFromInt(micro)) / 1000.0 },
+        .second => if (numeric) .{ .decimal = .{ .value = micro, .scale = 6 } } else .{ .float = @as(f64, @floatFromInt(micro)) / 1000000.0 },
+        .minute => .{ .integer = minute },
+        .hour => .{ .integer = hour },
+        .timezone, .timezone_hour, .timezone_minute => {
+            const west = zone orelse return error.UnsupportedStatement;
+            return .{ .integer = switch (field) {
+                .timezone => -west,
+                .timezone_hour => @divTrunc(-west, 3600),
+                else => @rem(@divTrunc(-west, 60), 60),
+            } };
+        },
+        .epoch => blk: {
+            const total: i128 = @as(i128, us) + @as(i128, zone orelse 0) * temporal.usecs_per_second;
+            break :blk if (numeric) .{ .decimal = .{ .value = total, .scale = 6 } } else .{ .float = @as(f64, @floatFromInt(total)) / 1000000.0 };
+        },
+        .unknown => error.InvalidParameterValue,
+        else => error.UnsupportedStatement,
+    };
+}
+
 /// interval2itm.
 const Itm = struct { year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, usec: i64 };
 

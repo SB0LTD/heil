@@ -4852,6 +4852,29 @@ pub fn Parser(comptime config: types.Config) type {
                     const start = out.item_count;
                     try self.fromItem(out, .cross);
                     out.items[start].comma_separated = true;
+                    // JOIN binds tighter than the comma: `a, b FULL JOIN c`
+                    // joins b and c, then crosses a with the result. Inner
+                    // and LEFT joins associate either way; a RIGHT or FULL
+                    // join makes the chain one operand.
+                    var joined = false;
+                    while (try self.joinClause(out)) joined = true;
+                    if (joined) {
+                        var nullable = false;
+                        var lateral = false;
+                        for (out.items[start + 1 .. out.item_count]) |*item| {
+                            if (item.join == .right or item.join == .full) nullable = true;
+                        }
+                        for (out.items[start..out.item_count]) |*item| {
+                            if (item.lateral or item.function != none) lateral = true;
+                        }
+                        if (nullable) {
+                            // The engine runs a parenthesized operand on its own:
+                            // a LATERAL item there cannot see the items before it.
+                            if (lateral or out.items[start].group_end != none) return error.UnsupportedStatement;
+                            out.items[start].group_end = @intCast(out.item_count - 1);
+                            self.pool.complex = true;
+                        }
+                    }
                     continue;
                 }
                 if (!try self.joinClause(out)) break;
@@ -4881,8 +4904,44 @@ pub fn Parser(comptime config: types.Config) type {
                 return;
             }
             // `((a JOIN b ON ...))`: redundant parentheses keep the inner group.
-            if (self.isWord("AS") or self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword))) return error.UnsupportedStatement;
+            if (self.mode == .standard and (self.isWord("AS") or self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword)))) {
+                // `(a JOIN b ...) AS alias [(columns)]`: the join's columns
+                // under one name, its own items hidden (transformFromClauseItem
+                // with a join alias): a LATERAL `SELECT *` over the group.
+                const index = try self.pool.newQuery();
+                const inner = &self.pool.queries[index];
+                const count = out.item_count - start;
+                for (out.items[start..out.item_count], 0..) |*moved, position| {
+                    var copy = moved.*;
+                    if (position == 0) copy.join = .first;
+                    if (copy.group_end != none) copy.group_end -= @intCast(start);
+                    inner.items[position] = copy;
+                }
+                inner.item_count = count;
+                try self.pool.pushTarget(inner, .{ .star = true });
+                out.item_count = start;
+                var item: Ast.FromItem = .{ .join = kind, .query = index, .lateral = true };
+                try self.itemAliases(&item);
+                out.items[start] = item;
+                out.item_count = start + 1;
+                return;
+            }
             if (kind != .first) out.items[start].group_end = @intCast(out.item_count - 1);
+        }
+
+        /// `[AS] alias [(column, ...)]` after a derived join group.
+        fn itemAliases(self: *Self, item: *Ast.FromItem) Error!void {
+            item.alias = try self.bareAlias();
+            if (item.alias == null or !self.isSymbol(.lparen)) return;
+            try self.advance();
+            var last: u16 = none;
+            while (true) {
+                const node = try self.pool.add(.{ .kind = .column, .name = try self.columnAlias() });
+                if (last == none) item.column_aliases = node else self.pool.nodes[last].next = node;
+                last = node;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
         }
 
         /// A FROM item the simple single-table path can scan as written.
@@ -4920,6 +4979,17 @@ pub fn Parser(comptime config: types.Config) type {
             const start = out.item_count;
             try self.fromItem(out, kind);
             if (kind == .cross) return true;
+            // `a LEFT JOIN b LEFT JOIN c ON x ON y`: without ON / USING
+            // yet, the right operand is itself a joined table (b ... c).
+            if (!natural and self.mode == .standard and self.tokens.dialect == .postgres and !self.isWord("ON") and !self.isWord("USING")) {
+                var nested = false;
+                while (try self.joinClause(out)) nested = true;
+                if (nested) {
+                    if (out.items[start].group_end != none) return error.UnsupportedStatement;
+                    out.items[start].group_end = @intCast(out.item_count - 1);
+                    self.pool.complex = true;
+                }
+            }
             const item = &out.items[start];
             if (natural) {
                 item.natural = true;
@@ -5425,7 +5495,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const after = try self.peek();
                 // COLLATE and SIMILAR (not lexer keywords) continue the expression.
                 if (ends(after) and !wordIs(self.source, after, "collate") and !wordIs(self.source, after, "similar") and
-                    !wordIs(self.source, after, "operator") and !(typeWord(self.current) and multiwordType(self.current, after))) {
+                    !wordIs(self.source, after, "operator") and !wordIs(self.source, after, "isnull") and !wordIs(self.source, after, "notnull") and !(typeWord(self.current) and multiwordType(self.current, after))) {
                     const name = try self.identifier();
                     return self.pool.add(.{ .kind = .column, .name = name });
                 }
@@ -5461,7 +5531,19 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn isExpr(self: *Self) Error!u16 {
             var left = try self.comparison();
-            while (try self.takeWord("IS")) {
+            while (true) {
+                // PostgreSQL's postfix ISNULL / NOTNULL (a_expr ISNULL).
+                if (self.tokens.dialect == .postgres) {
+                    if (try self.takeRaw("isnull")) {
+                        left = try self.pool.add(.{ .kind = .test_op, .test_kind = .is_null, .a = left });
+                        continue;
+                    }
+                    if (try self.takeRaw("notnull")) {
+                        left = try self.pool.add(.{ .kind = .test_op, .test_kind = .is_not_null, .a = left });
+                        continue;
+                    }
+                }
+                if (!try self.takeWord("IS")) break;
                 const negated = try self.takeWord("NOT");
                 if (try self.takeWord("DISTINCT")) {
                     try self.expectWord("FROM");
@@ -5703,6 +5785,17 @@ pub fn Parser(comptime config: types.Config) type {
                     .contains_eq => .contains_eq,
                     .distance => .distance,
                     .same => .same,
+                    .below => .below,
+                    .above => .above,
+                    .strict_below => .strict_below,
+                    .strict_above => .strict_above,
+                    .over_below => .over_below,
+                    .over_above => .over_above,
+                    .intersects => .intersects,
+                    .horizontal => .horizontal,
+                    .perpendicular => .perpendicular,
+                    .parallel => .parallel,
+                    .closest => .closest,
                     .question_pipe => .exists_any,
                     .question_amp => .exists_all,
                     .hash_minus => .delete_path,
@@ -5725,6 +5818,8 @@ pub fn Parser(comptime config: types.Config) type {
                     } else break,
                 };
                 const comparison_op = if (qualified) self.comparisonOp() else null;
+                // The operator's offset (+1; 0 none) for op_error's position.
+                const op_at = self.current.start + 1;
                 try self.advance();
                 if (qualified) try self.expectSymbol(.rparen);
                 if (comparison_op) |comparison_operator| {
@@ -5735,7 +5830,7 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 const right = try self.additive();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right,
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = if (qualified) 0 else op_at, .end = 0, .len = 0 },
                     .insensitive = symbol == .regex_icase or symbol == .not_regex_icase, .negated = symbol == .not_regex or symbol == .not_regex_icase });
             }
             return runs.finish(self, left);
@@ -5902,6 +5997,23 @@ pub fn Parser(comptime config: types.Config) type {
                 const operand = try self.additive();
                 return self.pool.add(.{ .kind = .unary, .op = .bit_not, .a = operand });
             }
+            // The geometric prefix operators # @@ @-@ ?- ?| (geo_ops.sig)
+            // bind the same way.
+            const prefix: ?ast.Op = if (self.mode != .standard or self.current.kind != .symbol) null else switch (self.current.symbol) {
+                .hash => .bit_xor,
+                .at_at => .path_match,
+                .length => .length,
+                .horizontal => .horizontal,
+                .question_pipe => .exists_any,
+                else => null,
+            };
+            if (prefix) |op| {
+                try self.enter();
+                defer self.leave();
+                try self.advance();
+                const operand = try self.additive();
+                return self.pool.add(.{ .kind = .unary, .op = op, .a = operand });
+            }
             if (!self.isSymbol(.minus) and !self.isSymbol(.plus)) return self.castExpr();
             const negative = self.isSymbol(.minus);
             try self.enter();
@@ -6007,6 +6119,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (which) |kind| return self.jsonQueryFunction(name, kind);
                 const form: ?u8 = if (types.keyword(raw_name, "json_object")) 0 else if (types.keyword(raw_name, "json_array")) 1 else if (types.keyword(raw_name, "json_scalar")) 2 else if (types.keyword(raw_name, "json_serialize")) 3 else null;
                 if (form) |shape| return self.jsonConstructor(name, shape);
+                if (types.keyword(raw_name, "json")) return self.jsonParse(name);
                 if (types.keyword(raw_name, "json_arrayagg")) return self.jsonAggregate(name, false);
                 if (types.keyword(raw_name, "json_objectagg")) return self.jsonAggregate(name, true);
             }
@@ -6450,6 +6563,32 @@ pub fn Parser(comptime config: types.Config) type {
             return unique;
         }
 
+        /// JSON(expr [FORMAT JSON [ENCODING UTF8]] [WITH | WITHOUT UNIQUE
+        /// [KEYS]]) after `(`: a json_constructor of form 3 (the argument's
+        /// JSON text) returning json; `integer` bit 4 marks JSON(), bit 3
+        /// WITH UNIQUE KEYS, bit 5 FORMAT JSON, bit 6 ENCODING.
+        fn jsonParse(self: *Self, name: ast.Ident) Error!u16 {
+            try self.enter();
+            defer self.leave();
+            const argument = try self.expression();
+            var flags: i64 = 3 | 16;
+            if (try self.takeRaw("format")) {
+                if (!try self.takeRaw("json")) return error.Syntax;
+                flags |= 32;
+                if (try self.takeRaw("encoding")) {
+                    if (!try self.takeRaw("utf8")) return error.Syntax;
+                    flags |= 64;
+                }
+            }
+            if (try self.jsonUniqueClause()) |unique| {
+                if (unique) flags |= 8;
+            }
+            try self.expectSymbol(.rparen);
+            const id = try self.pool.add(.{ .kind = .function, .func = .json_constructor, .name = name, .cast_type = .json, .b = argument, .integer = flags });
+            try self.pool.raise(id, argument);
+            return id;
+        }
+
         /// JSON_OBJECT / JSON_ARRAY / JSON_SCALAR / JSON_SERIALIZE after
         /// `(` (wave 4 text-json).
         fn jsonConstructor(self: *Self, name: ast.Ident, form: u8) Error!u16 {
@@ -6471,7 +6610,22 @@ pub fn Parser(comptime config: types.Config) type {
                 0, 1 => if (!try clause.starts(self)) {
                     while (true) {
                         if (form == 0) {
-                            list.push(self.pool, try self.expression());
+                            const key = try self.expression();
+                            // json_object(text[] [, text[]]): the function.
+                            if (list.head == none and (self.isSymbol(.comma) or self.isSymbol(.rparen))) {
+                                const call = try self.pool.add(.{ .kind = .function, .name = name, .b = key });
+                                try self.pool.raise(call, key);
+                                var last = key;
+                                while (try self.takeSymbol(.comma)) {
+                                    const item = try self.expression();
+                                    self.pool.nodes[last].next = item;
+                                    try self.pool.raise(call, item);
+                                    last = item;
+                                }
+                                try self.expectSymbol(.rparen);
+                                return call;
+                            }
+                            list.push(self.pool, key);
                             if (!try self.takeRaw("value") and !try self.takeSymbol(.colon)) return error.Syntax;
                         }
                         list.push(self.pool, try self.jsonValueArgument());

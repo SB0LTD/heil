@@ -263,5 +263,97 @@ pub fn main() !void {
     try row("SELECT ('1'::json #> '{0}') AS value", null, .json);
     try row("SELECT ('\"\\ud800\"'::json) AS value", "\"\\ud800\"", .json);
     try row("SELECT ('\"\\u0000\"'::json) AS value", "\"\\u0000\"", .json);
+    try regressionLane();
     std.debug.print("{{\"suite\":\"json-operators\",\"pass\":true,\"assertions\":{d}}}\n",.{assertions});
+}
+
+/// `source` fails with `wanted` and PostgreSQL's message (DETAIL, HINT).
+fn fails(source: []const u8, wanted: anyerror, message: []const u8, detail: ?[]const u8, hint: ?[]const u8) !void {
+    try rejects(source, wanted);
+    const report = db.errorReport(wanted);
+    for ([_]?[]const u8{ message, detail, hint }, 0..) |text, field| {
+        const want = text orelse continue;
+        const got = if (report) |r| switch (field) {
+            0 => r.text(.message),
+            1 => r.text(.detail),
+            else => r.text(.hint),
+        } else "";
+        if (!std.mem.eql(u8, got, want)) std.debug.print("{s}: field {d} \"{s}\", expected \"{s}\"\n", .{ source, field, got, want });
+        try check(std.mem.eql(u8, got, want));
+    }
+}
+
+/// PostgreSQL 18 json / jsonb / jsonpath regression behavior (json lane).
+fn regressionLane() !void {
+    // #> / #>> over any text[] expression; the operators' own functions.
+    try row("SELECT ('{\"a\":{\"b\":[1,2]}}'::json #> ARRAY['a','b']) AS value", "[1,2]", .json);
+    try row("SELECT ('{\"a\":{\"b\":[1,2]}}'::jsonb #>> ARRAY['a','b','1']) AS value", "2", .text);
+    try row("SELECT jsonb_contains('{\"a\":1,\"b\":2}', '{\"a\":1}')::text AS value", "true", .text);
+    try row("SELECT jsonb_contained('{\"a\":1}', '{\"a\":1,\"b\":2}')::text AS value", "true", .text);
+    try row("SELECT jsonb_exists('{\"a\":1}', 'b')::text AS value", "false", .text);
+    try row("SELECT jsonb_concat('[1]', '[2]') AS value", "[1, 2]", .jsonb);
+    try row("SELECT jsonb_delete('{\"a\":1,\"b\":2}', 'a') AS value", "{\"b\": 2}", .jsonb);
+    // json_object / jsonb_object over text arrays.
+    try row("SELECT json_object('{a,1,b,NULL}') AS value", "{\"a\" : \"1\", \"b\" : null}", .json);
+    try row("SELECT json_object('{a,b}', '{1,2}') AS value", "{\"a\" : \"1\", \"b\" : \"2\"}", .json);
+    try row("SELECT jsonb_object('{{b,2},{a,1}}') AS value", "{\"a\": \"1\", \"b\": \"2\"}", .jsonb);
+    try row("SELECT json_object('{}') AS value", "{}", .json);
+    try fails("SELECT json_object('{a,b,c}')", error.ArraySubscriptError, "array must have even number of elements", null, null);
+    try fails("SELECT json_object('{{a},{b}}')", error.ArraySubscriptError, "array must have two columns", null, null);
+    try fails("SELECT json_object('{a,b}', '{1}')", error.ArraySubscriptError, "mismatched array dimensions", null, null);
+    try fails("SELECT json_object('{a,NULL}', '{1,2}')", error.NullValueNotAllowed, "null value not allowed for object key", null, null);
+    // json_strip_nulls, getdatabaseencoding.
+    try row("SELECT json_strip_nulls('{\"a\":1,\"b\":null,\"c\":[2,null,3],\"d\":{\"e\":4,\"f\":null}}') AS value", "{\"a\":1,\"c\":[2,null,3],\"d\":{\"e\":4}}", .json);
+    try row("SELECT json_strip_nulls('[1, null, {\"a\": null}]', true) AS value", "[1,{}]", .json);
+    try row("SELECT getdatabaseencoding()::text AS value", "UTF8", .text);
+    // VARIADIC build functions and their errors.
+    try row("SELECT json_build_object(VARIADIC '{a,1,b,2}'::text[]) AS value", "{\"a\" : \"1\", \"b\" : \"2\"}", .json);
+    try row("SELECT jsonb_build_array(VARIADIC '{1,2}'::int[]) AS value", "[1, 2]", .jsonb);
+    try row("SELECT json_build_object(VARIADIC NULL::text[]) AS value", null, .json);
+    try fails("SELECT json_build_object(1, 2, 3)", error.InvalidParameterValue, "argument list must have even number of elements", null, "The arguments of json_build_object() must consist of alternating keys and values.");
+    try fails("SELECT jsonb_build_object(VARIADIC '{a,b,c}'::text[])", error.InvalidParameterValue, "argument list must have even number of elements", null, "The arguments of jsonb_build_object() must consist of alternating keys and values.");
+    try fails("SELECT jsonb_build_object(NULL, 1)", error.InvalidParameterValue, "argument 1: key must not be null", null, null);
+    try fails("SELECT json_build_object(NULL, 1)", error.NullValueNotAllowed, "null value not allowed for object key", null, null);
+    try fails("SELECT json_build_object('{1}'::int[], 1)", error.InvalidParameterValue, "key value must be scalar, not array, composite, or json", null, null);
+    // to_tsvector over JSON documents.
+    try row("SELECT to_tsvector('simple', '{\"a\":\"aaa bbb\",\"b\":[\"ccc\"]}'::json)::text AS value", "'aaa':1 'bbb':2 'ccc':4", .text);
+    try row("SELECT json_to_tsvector('simple', '{\"a\":\"x\",\"b\":12,\"c\":true}'::json, '[\"numeric\",\"boolean\"]')::text AS value", "'12':1 'true':3", .text);
+    try row("SELECT jsonb_to_tsvector('simple', '{\"b\":\"x\",\"a\":12}'::jsonb, '\"key\"')::text AS value", "'a':1 'b':3", .text);
+    try fails("SELECT json_to_tsvector('{}'::json, '\"foo\"')", error.InvalidParameterValue, "wrong flag in flag array: \"foo\"", null, "Possible values are: \"string\", \"numeric\", \"boolean\", \"key\", and \"all\".");
+    // jsonb -> scalar casts.
+    try row("SELECT ('12345.05'::jsonb::int4)::text AS value", "12345", .text);
+    try row("SELECT ('true'::jsonb::bool)::text AS value", "true", .text);
+    try row("SELECT ('null'::jsonb::int4)::text AS value", null, .text);
+    try fails("SELECT '[]'::jsonb::bool", error.InvalidParameterValue, "cannot cast jsonb array to type boolean", null, null);
+    try fails("SELECT '\"x\"'::jsonb::int2", error.InvalidParameterValue, "cannot cast jsonb string to type smallint", null, null);
+    // jsonb modification errors.
+    try fails("SELECT jsonb_array_length('{}')", error.InvalidParameterValue, "cannot get array length of a non-array", null, null);
+    try fails("SELECT jsonb_array_length('1')", error.InvalidParameterValue, "cannot get array length of a scalar", null, null);
+    try fails("SELECT jsonb_set('1', '{a}', '2')", error.InvalidParameterValue, "cannot set path in scalar", null, null);
+    try fails("SELECT jsonb_insert('{\"a\":1}', '{a}', '2')", error.InvalidParameterValue, "cannot replace existing key", null, "Try using the function jsonb_set to replace key value.");
+    try fails("SELECT jsonb_set('[1]', '{x}', '2')", error.InvalidTextRepresentation, "path element at position 1 is not an integer: \"x\"", null, null);
+    try fails("SELECT '1'::jsonb - 'a'", error.InvalidParameterValue, "cannot delete from scalar", null, null);
+    try fails("SELECT '{\"a\":1}'::jsonb - 0", error.InvalidParameterValue, "cannot delete from object using integer index", null, null);
+    try fails("SELECT jsonb_set_lax('{\"a\":1}', '{a}', NULL, true, 'raise_exception')", error.NullValueNotAllowed, "JSON value must not be null", "Exception was raised because null_value_treatment is \"raise_exception\".", "To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.");
+    // Named arguments of the jsonpath functions.
+    try row("SELECT jsonb_path_query_first('{\"a\":1}', 'strict $.b', silent => true) AS value", null, .jsonb);
+    try row("SELECT jsonb_path_query_first('{\"a\":2}', '$.a ? (@ > $x)', vars => '{\"x\":1}') AS value", "2", .jsonb);
+    // jsonpath input errors (jsonpath_scan.l / jsonpath_gram.y wording).
+    try fails("SELECT '1a'::jsonpath", error.Syntax, "trailing junk after numeric literal at or near \"1a\" of jsonpath input", null, null);
+    try fails("SELECT '1.type()'::jsonpath", error.Syntax, "trailing junk after numeric literal at or near \"1.t\" of jsonpath input", null, null);
+    try fails("SELECT '0755'::jsonpath", error.Syntax, "syntax error at end of jsonpath input", null, null);
+    try fails("SELECT '$ $'::jsonpath", error.Syntax, "syntax error at or near \"$\" of jsonpath input", null, null);
+    try fails("SELECT 'last'::jsonpath", error.Syntax, "LAST is allowed only in array subscripts", null, null);
+    try fails("SELECT '@ + 1'::jsonpath", error.Syntax, "@ is not allowed in root expressions", null, null);
+    try fails("SELECT ''::jsonpath", error.Syntax, "invalid input syntax for type jsonpath: \"\"", null, null);
+    try fails("SELECT '$ ? (@ like_regex \"p\" flag \"a\")'::jsonpath", error.Syntax, "invalid input syntax for type jsonpath", "Unrecognized flag character \"a\" in LIKE_REGEX predicate.", null);
+    try fails("SELECT '$ ? (@ like_regex \"p\" flag \"x\")'::jsonpath", error.UnsupportedStatement, "XQuery \"x\" flag (expanded regular expressions) is not implemented", null, null);
+    try row("SELECT ('1.2e3'::jsonpath)::text AS value", "1200", .text);
+    // JSON() and json input diagnostics.
+    try row("SELECT JSON('{\"a\" : 1}') AS value", "{\"a\" : 1}", .json);
+    try fails("SELECT JSON('{\"a\":1,\"a\":2}' WITH UNIQUE KEYS)", error.DuplicateJsonObjectKeyValue, "duplicate JSON object key value", null, null);
+    try fails("SELECT JSON('1' FORMAT JSON ENCODING UTF8)", error.InvalidParameterValue, "JSON ENCODING clause is only allowed for bytea input type", null, null);
+    try fails("SELECT '{\"a\":1,}'::json", error.InvalidTextRepresentation, "invalid input syntax for type json", "Expected string, but found \"}\".", null);
+    // A mutable index expression.
+    try fails("CREATE INDEX docs_random ON docs ((random() > 0.5))", error.InvalidObjectDefinition, "functions in index expression must be marked IMMUTABLE", null, null);
 }

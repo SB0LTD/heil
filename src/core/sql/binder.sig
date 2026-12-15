@@ -24,6 +24,7 @@ const expr = @import("expr.sig");
 const catalog = @import("catalog.sig");
 const text_search_module = @import("text_search.sig");
 const value = @import("value.sig");
+const geo_ops = @import("geo_ops.sig");
 const sequence = @import("sequence.sig");
 const parser = @import("parser.sig");
 const array_module = @import("array.sig");
@@ -152,7 +153,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "overlaps", .func = .overlaps },
         .{ .name = "justify_days", .func = .justify_days }, .{ .name = "justify_hours", .func = .justify_hours },
         .{ .name = "justify_interval", .func = .justify_interval }, .{ .name = "make_date", .func = .make_date },
-        .{ .name = "make_timestamp", .func = .make_timestamp }, .{ .name = "isfinite", .func = .isfinite },
+        .{ .name = "make_timestamp", .func = .make_timestamp }, .{ .name = "make_timestamptz", .func = .make_timestamptz }, .{ .name = "make_time", .func = .make_time }, .{ .name = "isfinite", .func = .isfinite },
         // Formatting input functions (B11).
         .{ .name = "to_date", .func = .to_date },           .{ .name = "to_number", .func = .to_number },
         .{ .name = "to_timestamp", .func = .to_timestamp },
@@ -308,6 +309,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "regexp_substr", .func = .regexp_substr },
         // Full text search (B11 text lane).
         .{ .name = "to_tsvector", .func = .to_tsvector },
+        .{ .name = "json_to_tsvector", .func = .to_tsvector }, .{ .name = "jsonb_to_tsvector", .func = .to_tsvector },
         .{ .name = "to_tsquery", .func = .to_tsquery },
         .{ .name = "plainto_tsquery", .func = .plainto_tsquery },
         .{ .name = "phraseto_tsquery", .func = .phraseto_tsquery },
@@ -327,6 +329,8 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "acldefault", .func = .acldefault },
     };
     for (table) |entry| if (types.same(name, entry.name)) return entry.func;
+    // geo_ops.c's support functions by name (poly_center, close_ls, ...).
+    if (geo_ops.byName(name) != null) return .geo_call;
     return .none;
 }
 
@@ -717,6 +721,9 @@ pub fn Binder(comptime config: types.Config) type {
             whens: [Ast.merge_clauses]MergeWhen = undefined,
             when_count: usize = 0,
             checks: [config.table_constraints]u16 = @splat(none),
+            /// Target rows outside it are neither matched nor unmatched by
+            /// source (a view's WHERE, Ast.Merge.target_where).
+            target_where: u16 = none,
         };
 
         /// DROP SCHEMA target: its slot and OID.
@@ -1217,6 +1224,9 @@ pub fn Binder(comptime config: types.Config) type {
             inside_window:bool=false,
             window_defs:u16=none,
             saw_aggregate: ?*bool = null,
+            /// The block is binding a LATERAL derived table of its FROM
+            /// clause: an aggregate of its own level is 42803 there.
+            from_clause: bool = false,
             ctes: ?*const CteEnv = null,
             /// Set-returning calls may appear (one select-list target): the
             /// count of those seen (wave 4 text-json).
@@ -2690,6 +2700,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// forms (`integer` 1) read default_text_search_config when they
         /// run (STABLE).
         fn typeTextSearchFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
+            if (n.func == .to_tsvector and try jsonTextSearch(context, n, count)) return;
             if (count == 1) {
                 try bindSignature(context, n, &[_]ast.Type{.text}, if (n.func == .to_tsvector) .tsvector else .tsquery, true);
                 n.integer = 1;
@@ -2701,6 +2712,53 @@ pub fn Binder(comptime config: types.Config) type {
             if (config_node.ty != .unknown) return error.UndefinedFunction;
             if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
             try bindSignature(context, n, &[_]ast.Type{ .text, .text }, if (n.func == .to_tsvector) .tsvector else .tsquery, true);
+        }
+
+        /// to_tsvector([regconfig,] json | jsonb) (`integer` bit 1) and
+        /// json[b]_to_tsvector([regconfig,] document, jsonb flags) (bit 2);
+        /// bit 3 marks a jsonb document, bit 0 the default configuration.
+        fn jsonTextSearch(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            const T = ast.Type;
+            const name = toName(context, n.name).slice();
+            const flagged: ?T = if (types.same(name, "json_to_tsvector")) .json else if (types.same(name, "jsonb_to_tsvector")) .jsonb else null;
+            var document: T = undefined;
+            if (flagged) |ty| {
+                if (count != 2 and count != 3) return error.UndefinedFunction;
+                document = ty;
+            } else {
+                var last = n.b;
+                while (context.node(last).next != none) last = context.node(last).next;
+                document = context.node(last).ty;
+                if (document != .json and document != .jsonb) return false;
+                if (count != 1 and count != 2) return error.UndefinedFunction;
+            }
+            const with_config = count == (if (flagged != null) @as(usize, 3) else 2);
+            if (with_config) {
+                const config_node = context.node(n.b);
+                if (config_node.ty != .unknown) return error.UndefinedFunction;
+                if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
+            }
+            var params: [3]T = undefined;
+            var used: usize = 0;
+            if (with_config) {
+                params[used] = .text;
+                used += 1;
+            }
+            params[used] = document;
+            used += 1;
+            if (flagged != null) {
+                params[used] = .jsonb;
+                used += 1;
+            }
+            try bindSignature(context, n, params[0..used], .tsvector, true);
+            var flags: i64 = if (flagged != null) 4 else 2;
+            if (document == .jsonb) flags |= 8;
+            if (!with_config) {
+                flags |= 1;
+                n.constant = false;
+            }
+            n.integer = flags;
+            return true;
         }
 
         /// The regular-expression functions (pg_proc signatures over text
@@ -3029,8 +3087,24 @@ pub fn Binder(comptime config: types.Config) type {
                     n.ty = if (n.op == .arrow) left else .text;
                 },
                 .path, .path_text => {
-                    // The right operand is a text[] literal only.
-                    if (right_node.ty != .unknown or right_node.kind != .text_literal) return error.UndefinedFunction;
+                    // A text[] expression: the operator's function,
+                    // json[b]_extract_path[_text](doc, VARIADIC path).
+                    if (right_node.ty != .unknown or right_node.kind != .text_literal) {
+                        const text_array = types.arrayType(.text).?;
+                        const right = right_node.ty;
+                        if (right != .unknown and right != text_array and !(types.isArray(right) and value.castable(right, text_array, .implicit))) return error.UndefinedFunction;
+                        const f: FB.Fn = if (left == .jsonb)
+                            (if (n.op == .path) .jsonb_extract_path else .jsonb_extract_path_text)
+                        else if (n.op == .path) .json_extract_path else .json_extract_path_text;
+                        var args = [2]u16{ n.a, try convert(context, n.b, text_array, -1, .implicit) };
+                        n.kind = .function;
+                        n.func = FB.funcOf(FB.volatility(f));
+                        n.integer = @intFromEnum(f) | FB.variadic_flag;
+                        n.name = .{};
+                        n.a = none;
+                        finishBuiltin(context, n, &args, if (n.op == .path) left else .text, true);
+                        return;
+                    }
                     if (E.longLiteral(right_node.text)) return error.TextCapacity;
                     const text = E.literalText(context.source, right_node.text);
                     var items: [32][]const u8 = undefined;
@@ -3111,7 +3185,15 @@ pub fn Binder(comptime config: types.Config) type {
                 // takes key / value pairs (22023 for an odd count).
                 .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => {
                     const object = n.func == .json_build_object or n.func == .jsonb_build_object;
-                    if (object and count % 2 != 0) return error.InvalidParameterValue;
+                    if (n.integer & FB.variadic_flag != 0) {
+                        const ty = context.node(n.b).ty;
+                        if (ty == .unknown or !types.isArray(ty)) return variadicNotArray(context);
+                        n.ty = if (n.func == .json_build_object or n.func == .json_build_array) .json else .jsonb;
+                        n.constant = isConstant(context, n.b);
+                        return;
+                    }
+                    if (object and count % 2 != 0) return fail(context, error.InvalidParameterValue).message("argument list must have even number of elements", .{})
+                        .hint("The arguments of {s}() must consist of alternating keys and values.", .{@tagName(n.func)}).raise();
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown and context.node(item).kind != .null_literal) try coerce(context, item, .text);
@@ -3270,6 +3352,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .uuidv7 => &.{"shift"},
                 .jsonb_extract_path, .jsonb_extract_path_text, .json_extract_path, .json_extract_path_text => &.{ "from_json", "path_elems" },
                 .pg_get_sequence_data => &.{"sequence_oid"},
+                .json_strip_nulls => &.{ "target", "strip_in_arrays" },
                 .pg_input_is_valid, .pg_input_error_info => &.{ "value", "type_name" },
                 else => &.{},
             };
@@ -3449,6 +3532,16 @@ pub fn Binder(comptime config: types.Config) type {
                         args[1] = try convert(context, args[1], .boolean, -1, .implicit);
                     }
                     finishBuiltin(context, n, args[0..count], .json, true);
+                },
+                .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
+                .json_strip_nulls => {
+                    if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
+                    return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
+                },
+                .json_object, .jsonb_object => {
+                    const result: T = if (f == .jsonb_object) .jsonb else .json;
+                    if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{text_array}, result);
+                    return builtinSignature(context, n, args[0..count], &[_]T{ text_array, text_array }, result);
                 },
                 .json_typeof => return builtinSignature(context, n, args[0..count], &[_]T{.json}, .text),
                 .json_array_length => return builtinSignature(context, n, args[0..count], &[_]T{.json}, .int4),
@@ -4079,6 +4172,38 @@ pub fn Binder(comptime config: types.Config) type {
             if (scope.saw_aggregate) |flag| flag.* = true;
         }
 
+        /// PostgreSQL's check_agglevels_and_constraints: an aggregate whose
+        /// arguments read only enclosing blocks' columns belongs to the
+        /// nearest of those blocks; when that block is binding a LATERAL
+        /// derived table of its FROM clause, the call is 42803.
+        fn outerLevelAggregate(context: *const Context, scope: *const Scope, n: *const ast.Node) Error!void {
+            const level = @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
+            if (level == no_level or level == 0) return;
+            var owner: *const Scope = scope;
+            for (0..level) |_| owner = owner.parent orelse return;
+            if (owner.from_clause) return failAt(context, error.GroupingError, identStart(n.name)).message("aggregate functions are not allowed in FROM clause of their own query level", .{}).raise();
+        }
+
+        const no_level: u8 = 0xff;
+
+        /// The smallest query level of the columns `id` reads in its own
+        /// expression tree (sub-selects excluded), or no_level.
+        fn minimumLevel(context: *const Context, id: u16) u8 {
+            if (id == none) return no_level;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid => return n.level,
+                .scalar_subquery, .exists_subquery, .in_subquery => return no_level,
+                else => {},
+            }
+            var level = @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) level = @min(level, minimumLevel(context, item));
+            } else level = @min(level, minimumLevel(context, n.b));
+            return level;
+        }
+
         /// corr/covar/regr_*(Y, X): both float8 (implicit numeric casts),
         /// wrapped in one aggregate_pair input; DISTINCT pairs are not provided.
         fn typePairAggregate(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
@@ -4620,7 +4745,10 @@ pub fn Binder(comptime config: types.Config) type {
                 return;
             }
             // Named notation and VARIADIC reach user routines only (B11
-            // wave 4; built-in functions have no parameter names here).
+            // wave 4; built-in functions have no parameter names here),
+            // but for the JSON functions with pg_proc parameter names.
+            if (n.func == .none and n.window == none) try positionalJsonCall(context, n);
+            if (n.func == .none and n.window == none and try jsonOperatorFunction(context, scope, n)) return;
             if (n.func == .none and n.window == none and !n.within_group and n.order == none and namedArguments(context, n)) {
                 if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
                 var count: usize = 0;
@@ -4663,7 +4791,10 @@ pub fn Binder(comptime config: types.Config) type {
                 else => {},
             }
             const agg = aggregateKind(context, n);
-            if (agg != .none) return typeAggregate(context, scope, n, agg);
+            if (agg != .none) {
+                try typeAggregate(context, scope, n, agg);
+                return outerLevelAggregate(context, scope, n);
+            }
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
             // GREATEST/LEAST are grammar forms, not ordinary named functions.
             // GREATEST/LEAST and SQL-syntax calls (TRIM, POSITION) arrive bound.
@@ -4746,7 +4877,8 @@ pub fn Binder(comptime config: types.Config) type {
                     const first=n.b;const second=context.node(first).next;
                     const ty=context.node(first).ty;
                     if(ty==.unknown) return error.AmbiguousFunction;
-                    const target:ast.Type=switch(ty){.date=>.timestamptz,.timestamp,.timestamptz=>ty,else=>return error.UndefinedFunction};
+                    // to_char(timestamp[tz] | interval | int4 | int8 | numeric | float4 | float8, text).
+                    const target:ast.Type=switch(ty){.date=>.timestamptz,.int2=>.int4,.time=>.interval,.timestamp,.timestamptz,.interval,.int4,.int8,.numeric,.float4,.float8=>ty,else=>return error.UndefinedFunction};
                     const argument=try convert(context,first,target,-1,.implicit);
                     const format=try convert(context,second,.text,-1,.implicit);
                     context.node(argument).next=format;context.node(format).next=none;
@@ -4923,7 +5055,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     // pg_get_viewdef(text [, bool]) names the view (B11 wave 6).
                     if (n.func == .pg_get_viewdef and n.b != none and context.node(n.b).kind == .text_literal) try regclassArgument(context, n);
-                    const signature: []const ast.Type = if (count == 1) &.{.oid} else &.{ .oid, .boolean };
+                    // pg_get_viewdef(oid, wrap_column int4): pretty.
+                    const wrap = n.func == .pg_get_viewdef and count == 2 and value.integral(context.node(context.node(n.b).next).ty);
+                    const signature: []const ast.Type = if (count == 1) &.{.oid} else if (wrap) &.{ .oid, .int4 } else &.{ .oid, .boolean };
                     try bindSignature(context, n, signature, .text, true);
                     n.constant = false;
                 },
@@ -4939,7 +5073,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .overlay, .to_hex => try typeStringFunction(context, n, count),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => try typeMathFunction(context, n, count),
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => try typeMathFunction(context, n, count),
-                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => try typeTemporalFunction(context, n, count),
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => try typeTemporalFunction(context, n, count),
                 .tds_dateadd => {
                     if (context.dialect != .tds or count != 2) return error.UnsupportedStatement;
                     const number = context.node(n.b);
@@ -5316,7 +5450,15 @@ pub fn Binder(comptime config: types.Config) type {
             const T = ast.Type;
             const name = toName(context, n.name);
             const which = std.meta.stringToEnum(ast.GeoFn, name.slice()) orelse
-                (if (types.same(name.slice(), "char_length") or types.same(name.slice(), "character_length")) ast.GeoFn.length else return error.UndefinedFunction);
+                (if (types.same(name.slice(), "char_length") or types.same(name.slice(), "character_length")) ast.GeoFn.length else {
+                    // A support function by name: its pg_proc signature.
+                    const support = geo_ops.byName(name.slice()) orelse return error.UndefinedFunction;
+                    const signature = geo_ops.signature(support);
+                    if (count != signature.arity) return error.UndefinedFunction;
+                    try bindSignature(context, n, signature.args[0..signature.arity], signature.result, true);
+                    n.integer = geo_ops.encode(support);
+                    return;
+                });
             n.integer = @intFromEnum(which);
             const first: T = if (count >= 1) context.node(n.b).ty else .unknown;
             const second: T = if (count >= 2) context.node(context.node(n.b).next).ty else .unknown;
@@ -5343,6 +5485,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .isparallel, .isperp => {
                     const kind: T = if (first == .line or second == .line) .line else .lseg;
                     try bindSignature(context, n, &[_]T{ kind, kind }, .boolean, true);
+                    // line_parallel / line_perp / lseg_parallel / lseg_perp.
+                    n.integer = geo_ops.encode(if (which == .isparallel) (if (kind == .line) .line_parallel else .lseg_parallel) else if (kind == .line) .line_perp else .lseg_perp);
                 },
                 .pt_contained_circle => try bindSignature(context, n, &[_]T{ .point, .circle }, .boolean, true),
                 .pt_contained_poly => try bindSignature(context, n, &[_]T{ .point, .polygon }, .boolean, true),
@@ -5513,117 +5657,64 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
-        fn newGeometry(ty: ast.Type) bool {
-            return ty == .lseg or ty == .line or ty == .path or ty == .polygon or ty == .circle;
-        }
-
-        /// One geometric operator signature: left, op, right -> result.
-        const GeoOperator = struct { left: ast.Type, op: ast.Op, right: ast.Type, result: ast.Type };
-        const geo_operators = blk: {
-            const T = ast.Type;
-            var list: []const GeoOperator = &.{};
-            for ([_]ast.Op{ .add, .sub, .mul, .div }) |op| {
-                list = list ++ [_]GeoOperator{
-                    .{ .left = T.point, .op = op, .right = T.point, .result = T.point },
-                    .{ .left = T.box, .op = op, .right = T.point, .result = T.box },
-                    .{ .left = T.circle, .op = op, .right = T.point, .result = T.circle },
-                    .{ .left = T.path, .op = op, .right = T.point, .result = T.path },
-                };
-            }
-            list = list ++ [_]GeoOperator{.{ .left = T.path, .op = .add, .right = T.path, .result = T.path }};
-            for ([_]ast.Op{ .eq, .lt, .gt, .le, .ge }) |op| {
-                list = list ++ [_]GeoOperator{
-                    .{ .left = T.box, .op = op, .right = T.box, .result = T.boolean },
-                    .{ .left = T.circle, .op = op, .right = T.circle, .result = T.boolean },
-                    .{ .left = T.lseg, .op = op, .right = T.lseg, .result = T.boolean },
-                    .{ .left = T.path, .op = op, .right = T.path, .result = T.boolean },
-                };
-            }
-            list = list ++ [_]GeoOperator{
-                .{ .left = T.circle, .op = .ne, .right = T.circle, .result = T.boolean },
-                .{ .left = T.lseg, .op = .ne, .right = T.lseg, .result = T.boolean },
-                .{ .left = T.point, .op = .ne, .right = T.point, .result = T.boolean },
-                .{ .left = T.line, .op = .eq, .right = T.line, .result = T.boolean },
-                .{ .left = T.circle, .op = .same, .right = T.circle, .result = T.boolean },
-                .{ .left = T.polygon, .op = .same, .right = T.polygon, .result = T.boolean },
-            };
-            const distances = [_][2]T{
-                .{ T.point, T.circle }, .{ T.circle, T.point }, .{ T.circle, T.circle }, .{ T.point, T.lseg }, .{ T.lseg, T.point },
-                .{ T.point, T.line },   .{ T.line, T.point },   .{ T.point, T.box },     .{ T.box, T.point },   .{ T.line, T.line },
-                .{ T.point, T.path },   .{ T.path, T.point },   .{ T.point, T.polygon }, .{ T.polygon, T.point },
-            };
-            for (distances) |pair| list = list ++ [_]GeoOperator{.{ .left = pair[0], .op = .distance, .right = pair[1], .result = T.float8 }};
-            list = list ++ [_]GeoOperator{
-                .{ .left = T.circle, .op = .contains, .right = T.point, .result = T.boolean },
-                .{ .left = T.circle, .op = .contains, .right = T.circle, .result = T.boolean },
-                .{ .left = T.polygon, .op = .contains, .right = T.point, .result = T.boolean },
-                .{ .left = T.path, .op = .contains, .right = T.point, .result = T.boolean },
-                .{ .left = T.box, .op = .contains, .right = T.box, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.circle, .result = T.boolean },
-                .{ .left = T.circle, .op = .contained, .right = T.circle, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.polygon, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.path, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.lseg, .result = T.boolean },
-                .{ .left = T.point, .op = .contained, .right = T.line, .result = T.boolean },
-                .{ .left = T.box, .op = .contained, .right = T.box, .result = T.boolean },
-                .{ .left = T.circle, .op = .overlap, .right = T.circle, .result = T.boolean },
-            };
-            for ([_]ast.Op{ .shift_left, .shift_right, .over_left, .over_right }) |op| {
-                list = list ++ [_]GeoOperator{
-                    .{ .left = T.circle, .op = op, .right = T.circle, .result = T.boolean },
-                    .{ .left = T.box, .op = op, .right = T.box, .result = T.boolean },
-                };
-            }
-            const array: [list.len]GeoOperator = list[0..list.len].*;
-            break :blk array;
-        };
-
         /// Geometric operators of geo_ops.c beyond point/box's original set;
         /// an untyped operand takes the other's type when that signature
         /// exists, else the single signature's.
         fn geometryOperator(context: *const Context, n: *ast.Node) Error!bool {
             const left = context.node(n.a).ty;
             const right = context.node(n.b).ty;
-            if (!value.geometryType(left) and !value.geometryType(right)) return false;
-            if (!newGeometry(left) and !newGeometry(right)) {
-                // point/box: only the operators the original lane lacked.
-                const original = switch (n.op) {
-                    .distance => left != .box and right != .box,
-                    .same, .overlap => true,
-                    .contains => left == .box and right != .box,
-                    .contained => left != .box and right == .box,
-                    else => false,
-                };
-                if (original) return false;
-                if (n.op == .eq or n.op == .lt or n.op == .gt or n.op == .le or n.op == .ge or n.op == .ne) {
-                    if (!(left == .box or right == .box or ((left == .point or right == .point) and n.op == .ne))) return false;
+            // Two untyped operands: an operator only geometric types have.
+            if (!value.geometryType(left) and !value.geometryType(right)) {
+                if (left != .unknown or right != .unknown) return false;
+                switch (n.op) {
+                    .below, .above, .strict_below, .strict_above, .over_below, .over_above, .intersects, .horizontal, .perpendicular, .parallel, .closest, .same, .distance => {},
+                    else => return false,
                 }
             }
-            var match: ?GeoOperator = null;
+            // pg_operator's geometric entries (geo_ops.sig): an untyped
+            // operand takes the other's type when that signature exists,
+            // else the single candidate's.
+            var match: ?geo_ops.Fn = null;
             var candidates: usize = 0;
-            for (geo_operators) |signature| {
-                if (signature.op != n.op) continue;
-                if (left != .unknown and signature.left != left) continue;
-                if (right != .unknown and signature.right != right) continue;
-                if (left == .unknown and right != .unknown and signature.left == right) {
-                    match = signature;
+            for (geo_ops.operators) |entry| {
+                if (entry.op != n.op) continue;
+                const signature = geo_ops.signature(entry.func);
+                if (signature.arity != 2) continue;
+                if (left != .unknown and signature.args[0] != left) continue;
+                if (right != .unknown and signature.args[1] != right) continue;
+                if ((left == .unknown and right != .unknown and signature.args[0] == right) or
+                    (right == .unknown and left != .unknown and signature.args[1] == left))
+                {
+                    match = entry.func;
                     candidates = 1;
                     break;
                 }
-                if (right == .unknown and left != .unknown and signature.right == left) {
-                    match = signature;
-                    candidates = 1;
-                    break;
-                }
-                match = signature;
+                match = entry.func;
                 candidates += 1;
             }
             const found = match orelse return error.UndefinedFunction;
             if (candidates > 1) return error.AmbiguousFunction;
-            if (left == .unknown) try coerce(context, n.a, found.left);
-            if (right == .unknown) try coerce(context, n.b, found.right);
-            extOperatorCall(context, n, n.a, n.b, found.result);
+            const signature = geo_ops.signature(found);
+            if (left == .unknown) try coerce(context, n.a, signature.args[0]);
+            if (right == .unknown) try coerce(context, n.b, signature.args[1]);
+            extOperatorCall(context, n, n.a, n.b, signature.result);
+            n.integer |= geo_ops.encode(found);
             return true;
+        }
+
+        /// The geometric prefix operators # @@ @-@ ?- ?| (geo_ops.sig).
+        fn geometryUnary(context: *const Context, n: *ast.Node) Error!bool {
+            const ty = context.node(n.a).ty;
+            if (!value.geometryType(ty)) return false;
+            for (geo_ops.operators) |entry| {
+                if (entry.op != n.op) continue;
+                const signature = geo_ops.signature(entry.func);
+                if (signature.arity != 1 or signature.args[0] != ty) continue;
+                extOperatorCall(context, n, n.a, none, signature.result);
+                n.integer |= geo_ops.encode(entry.func);
+                return true;
+            }
+            return error.UndefinedFunction;
         }
 
         fn macType(ty: ast.Type) bool {
@@ -5638,6 +5729,7 @@ pub fn Binder(comptime config: types.Config) type {
             n.integer = @intFromEnum(n.op);
             n.kind = .function;
             n.func = .ext_op;
+            n.text = .{ .start = 0, .end = 0, .len = 0 };
             n.a = none;
             n.b = left;
             n.name = .{};
@@ -6285,13 +6377,19 @@ pub fn Binder(comptime config: types.Config) type {
                     const ty: T = switch (source) {
                         .unknown => return error.AmbiguousFunction,
                         .date => if (extract) .date else .timestamp,
-                        .timestamp, .timestamptz, .interval => source,
+                        .timestamp, .timestamptz, .interval, .time, .timetz => source,
                         else => return error.UndefinedFunction,
                     };
                     try bindSignature(context, n, &[_]T{ .text, ty }, if (extract) .numeric else .float8, true);
                     n.func = if (ty == .timestamptz) (if (extract) .extract_tz else .date_part_tz) else (if (extract) .extract else .date_part);
                 },
                 .date_trunc, .date_trunc_tz => {
+                    if (count == 3) {
+                        // date_trunc(text, timestamptz, zone text).
+                        try bindSignature(context, n, &[_]T{ .text, .timestamptz, .text }, .timestamptz, true);
+                        n.func = .date_trunc_tz;
+                        return;
+                    }
                     if (count != 2) return error.UndefinedFunction;
                     const source = argumentType(context, n, 1);
                     const ty: T = switch (source) {
@@ -6333,6 +6431,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .justify_days, .justify_hours, .justify_interval => try bindSignature(context, n, &[_]T{.interval}, .interval, true),
                 .make_date => try bindSignature(context, n, &[_]T{ .int4, .int4, .int4 }, .date, true),
                 .make_timestamp => try bindSignature(context, n, &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8 }, .timestamp, true),
+                .make_time => try bindSignature(context, n, &[_]T{ .int4, .int4, .float8 }, .time, true),
+                // make_timestamptz(y, m, d, h, mi, s [, zone text]).
+                .make_timestamptz => try bindSignature(context, n, if (count == 7) &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8, .text } else &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8 }, .timestamptz, true),
                 .isfinite => {
                     if (count != 1) return error.UndefinedFunction;
                     const ty = argumentType(context, n, 0);
@@ -7631,7 +7732,8 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .binary => {
                     const symbol = operatorSymbol(n.op) orelse return err;
-                    _ = fail(context, err).message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(context.node(n.a).ty), symbol, typeDisplayName(context.node(n.b).ty) })
+                    const builder = if (n.text.start != 0 and n.text.end == 0) failAt(context, err, n.text.start - 1) else fail(context, err);
+                    _ = builder.message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(context.node(n.a).ty), symbol, typeDisplayName(context.node(n.b).ty) })
                         .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
                 },
                 .unary => {
@@ -7678,6 +7780,24 @@ pub fn Binder(comptime config: types.Config) type {
                 .contains => "@>",
                 .contained => "<@",
                 .overlap => "&&",
+                .over_left => "&<",
+                .over_right => "&>",
+                .distance => "<->",
+                .same => "~=",
+                .below => "<^",
+                .above => ">^",
+                .strict_below => "<<|",
+                .strict_above => "|>>",
+                .over_below => "&<|",
+                .over_above => "|&>",
+                .intersects => "?#",
+                .horizontal => "?-",
+                .perpendicular => "?-|",
+                .parallel => "?||",
+                .closest => "##",
+                .length => "@-@",
+                .exists_any => "?|",
+                .path_match => "@@",
                 else => null,
             };
         }
@@ -7966,6 +8086,8 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     if (ty == .unknown) return error.AmbiguousFunction;
                     if (try extUnary(context, n)) return;
+                    if (try geometryUnary(context, n)) return;
+                    if (n.op != .neg and n.op != .pos and n.op != .bit_not) return error.UndefinedFunction;
                     if (!value.numericCategory(ty) and ty != .interval) return error.UndefinedFunction;
                     if (n.op == .bit_not and !value.integral(ty)) return error.UndefinedFunction;
                     n.ty = ty;
@@ -8056,6 +8178,8 @@ pub fn Binder(comptime config: types.Config) type {
                             try comparableRecords(context, &n.a, &n.b);
                             n.ty = .boolean;
                         },
+                        // Geometric only (geometryOperator above).
+                        .below, .above, .strict_below, .strict_above, .over_below, .over_above, .intersects, .horizontal, .perpendicular, .parallel, .closest, .length => return error.UndefinedFunction,
                         .neg, .pos, .bit_not => unreachable,
                     }
                 },
@@ -9173,7 +9297,12 @@ pub fn Binder(comptime config: types.Config) type {
                         .array_constructor => break :blk .{ .name = "array", .strength = 2 },
                         .array_subscript => break :blk figure(context, n.b, buffer),
                         .array_any => break :blk .{ .name = "?column?", .strength = 0 },
-                        .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op, .is_json => break :blk .{ .name = "?column?", .strength = 0 },
+                        .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op, .is_json => {
+                            // jsonb_delete(...) called by name.
+                            if (n.name.len == 0 or n.func != .jsonb_minus_op) break :blk .{ .name = "?column?", .strength = 0 };
+                            buffer.* = toName(context, n.name);
+                            break :blk .{ .name = buffer.slice(), .strength = 2 };
+                        },
                         .ext_op => break :blk .{ .name = "?column?", .strength = 0 },
                         .xmlelement, .xmlforest, .xmlpi, .xmlroot => break :blk .{ .name = @tagName(n.func), .strength = 2 },
                         .xml_call => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
@@ -9188,6 +9317,8 @@ pub fn Binder(comptime config: types.Config) type {
                         // A user cast's function call (no name) is named
                         // like its argument (composite lane).
                         .routine => if (n.name.len == 0) break :blk figure(context, n.b, buffer),
+                        // An operator bound as its function (json #> text[]).
+                        .builtin_immutable, .builtin_stable, .builtin_volatile => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
                         else => {},
                     }
                     buffer.* = toName(context, n.name);
@@ -9247,6 +9378,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const named_type = types.elementType(n.cast_type) orelse n.cast_type;
                     break :blk .{ .name = types.typeInfo(types.dataTypeOf(named_type)).name, .strength = 1 };
                 },
+                // An operator's function called by name (jsonb_contains).
+                .binary => if (n.name.len != 0) blk: {
+                    buffer.* = toName(context, n.name);
+                    break :blk .{ .name = buffer.slice(), .strength = 2 };
+                } else .{ .name = "?column?", .strength = 0 },
                 else => .{ .name = "?column?", .strength = 0 },
             };
         }
@@ -9536,7 +9672,8 @@ pub fn Binder(comptime config: types.Config) type {
             const scope = tableScope(&sub, table);
             try typeExpr(&sub, &scope, id);
             if (predicate) try booleanArgument(&sub, id);
-            if (!immutableExpression(&sub, id, false)) return error.InvalidObjectDefinition;
+            if (!immutableExpression(&sub, id, false)) return fail(context, error.InvalidObjectDefinition)
+                .message("functions in {s} must be marked IMMUTABLE", .{if (predicate) "index predicate" else "index expression"}).raise();
             return id;
         }
 
@@ -9742,6 +9879,55 @@ pub fn Binder(comptime config: types.Config) type {
             if (method != .btree and IC.defaultClass(method, create.hash, ty) == 0)
                 return fail(context, error.UndefinedObject).message("data type {s} has no default operator class for access method \"{s}\"", .{ type_name, am }).hint("You must specify an operator class for the index or define a default operator class for the data type.", .{}).raise();
             return 0;
+        }
+
+        /// checkWellFormedRecursion's type rule: the union of the terms must
+        /// keep the non-recursive term's type and typmod (42804).
+        fn recursiveColumnType(context: *const Context, l: *const Plan, r: *const Plan, column: usize, name: []const u8) Error!void {
+            const lt = l.tys[column];
+            const rt = r.tys[column];
+            const lmod = l.typmods[column];
+            var overall = lt;
+            var overall_mod = lmod;
+            if (rt == lt) {
+                // Only a declared typmod (numeric(p,s), varchar(n): >= 4)
+                // can be lost; types without one store 0 or -1.
+                if (lmod >= 4 and r.typmods[column] != lmod) overall_mod = -1;
+            } else if (value.integral(rt) and value.integral(lt)) {
+                return;
+            } else if (rt != .unknown and value.castable(lt, rt, .implicit) and !value.castable(rt, lt, .implicit)) {
+                overall = rt;
+                overall_mod = -1;
+            }
+            if (overall == lt and overall_mod == lmod) return;
+            var left_buffer: [64]u8 = undefined;
+            var overall_buffer: [64]u8 = undefined;
+            const located = if (leftmostStart(context, l.targets[column])) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch);
+            return located.message("recursive query \"{s}\" column {d} has type {s} in non-recursive term but type {s} overall", .{
+                name, column + 1, typeModText(lt, lmod, &left_buffer), typeModText(overall, overall_mod, &overall_buffer),
+            }).hint("Cast the output of the non-recursive term to the correct type.", .{}).raise();
+        }
+
+        /// The source offset of an expression's leftmost column (exprLocation
+        /// of a column or a cast of one), if any.
+        fn leftmostStart(context: *const Context, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .column => if (n.name.len != 0) identStart(n.name) else null,
+                .cast => leftmostStart(context, n.a),
+                else => null,
+            };
+        }
+
+        /// format_type_with_typemod for a numeric or character typmod.
+        fn typeModText(ty: ast.Type, typmod: i32, out: *[64]u8) []const u8 {
+            if (ty == .numeric and typmod >= 4) {
+                const packed_value = typmod - 4;
+                return std.fmt.bufPrint(out, "numeric({d},{d})", .{ (packed_value >> 16) & 0xffff, ((packed_value & 0x7ff) ^ 1024) - 1024 }) catch "numeric";
+            }
+            if (ty == .varchar and typmod >= 4) return std.fmt.bufPrint(out, "character varying({d})", .{typmod - 4}) catch "character varying";
+            return typeNameText(ty, out);
         }
 
         /// format_type of a bound key type (messages).
@@ -11805,6 +11991,125 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
+        /// The jsonb operators' own functions (pg_operator oprcode):
+        /// jsonb_contains / jsonb_contained (@> <@), jsonb_exists (?),
+        /// jsonb_concat (||) and jsonb_delete(jsonb, text | int) (-), bound
+        /// as the operator over a jsonb first argument. Whether `n` was one.
+        fn jsonOperatorFunction(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.distinct or n.star or n.c != none or n.order != none or n.within_group) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            const name = toName(context, n.name).slice();
+            const op: ast.Op = if (types.same(name, "jsonb_contains")) .contains else if (types.same(name, "jsonb_contained")) .contained else if (types.same(name, "jsonb_exists")) .exists else if (types.same(name, "jsonb_concat")) .concat else if (types.same(name, "jsonb_delete")) .sub else return false;
+            const first = n.b;
+            if (first == none or context.node(first).kind == .named_argument) return false;
+            const second = context.node(first).next;
+            if (second == none or context.node(second).kind == .named_argument or context.node(second).next != none) return false;
+            // The first parameter is jsonb: an untyped literal is one.
+            const left = switch (context.node(first).kind) {
+                .text_literal, .null_literal => try context.pool.add(.{ .kind = .cast, .cast_type = .jsonb, .a = first }),
+                else => first,
+            };
+            context.node(first).next = none;
+            const id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
+            const function_name = n.name;
+            n.kind = .binary;
+            n.op = op;
+            n.a = left;
+            n.b = second;
+            try typeExpr(context, scope, id);
+            if (n.kind == .binary and context.node(n.a).ty != .jsonb) return error.UndefinedFunction;
+            // The output column is named after the function.
+            n.name = function_name;
+            return true;
+        }
+
+        /// pg_proc proargnames of the JSON functions bound by
+        /// typeJsonFunction that take named notation.
+        fn jsonParams(f: ast.Func) []const []const u8 {
+            return switch (f) {
+                .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query, .jsonb_path_query_array, .jsonb_path_query_first => &.{ "target", "path", "vars", "silent" },
+                .jsonb_set, .jsonb_set_lax => &.{ "jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment" },
+                .jsonb_insert => &.{ "jsonb_in", "path", "replacement", "insert_after" },
+                .jsonb_strip_nulls => &.{ "target", "strip_in_arrays" },
+                else => &.{},
+            };
+        }
+
+        /// Named notation for the JSON functions (jsonb_path_query(...,
+        /// silent => true)): the arguments in parameter order, the
+        /// parameters skipped before the last one given taking their
+        /// defaults (vars '{}', silent false, create_if_missing true,
+        /// insert_after false). Leaves other calls alone.
+        fn positionalJsonCall(context: *const Context, n: *ast.Node) Error!void {
+            if (!namedArguments(context, n)) return;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return;
+            const f = functionName(context, n);
+            switch (f) {
+                // json[b]_build_object / _array(VARIADIC "any"): the array
+                // argument's elements are the arguments.
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => {
+                    const wrapper = context.node(n.b);
+                    if (wrapper.next != none or wrapper.kind != .named_argument or wrapper.name.len != 0) return;
+                    n.b = wrapper.a;
+                    n.integer = FB.variadic_flag;
+                    return;
+                },
+                else => {},
+            }
+            const params = jsonParams(f);
+            if (params.len == 0) return;
+            // jsonb_set has no null_value_treatment.
+            const usable = if (f == .jsonb_set) params[0..4] else params;
+            var ordered: [5]u16 = @splat(none);
+            var position: usize = 0;
+            var named = false;
+            var item = n.b;
+            while (item != none) {
+                const next = context.node(item).next;
+                const wrapper = context.node(item);
+                var slot = position;
+                var value_id = item;
+                if (wrapper.kind == .named_argument) {
+                    if (wrapper.name.len == 0) return; // VARIADIC: not these functions
+                    const name = toName(context, wrapper.name);
+                    slot = for (usable, 0..) |param, index| {
+                        if (types.same(param, name.slice())) break index;
+                    } else return error.UndefinedFunction;
+                    if (ordered[slot] != none) return fail(context, error.Syntax).message("argument name \"{s}\" used more than once", .{name.slice()}).raise();
+                    value_id = wrapper.a;
+                    named = true;
+                } else {
+                    if (named) return error.Syntax;
+                    position += 1;
+                }
+                if (slot >= usable.len) return error.UndefinedFunction;
+                ordered[slot] = value_id;
+                item = next;
+            }
+            var last: usize = 0;
+            for (ordered[0..usable.len], 0..) |arg, index| {
+                if (arg != none) last = index + 1;
+            }
+            for (ordered[0..last], 0..) |*arg, index| {
+                if (arg.* != none) continue;
+                // Parameters without a default: target and path, or
+                // jsonb_in, path and replacement.
+                const required: usize = switch (f) {
+                    .jsonb_strip_nulls => 1,
+                    .jsonb_set, .jsonb_set_lax, .jsonb_insert => 3,
+                    else => 2,
+                };
+                if (index < required) return error.UndefinedFunction;
+                arg.* = switch (index) {
+                    // vars: '{}' (an empty jsonb_build_object()).
+                    2 => try context.pool.add(.{ .kind = .function, .func = .jsonb_build_object, .ty = .jsonb, .constant = true }),
+                    else => try context.pool.add(.{ .kind = .bool_literal, .ty = .boolean, .constant = true, .boolean = (f == .jsonb_set or f == .jsonb_set_lax) and index == 3 }),
+                };
+            }
+            for (ordered[0..last], 0..) |arg, index| context.node(arg).next = if (index + 1 < last) ordered[index + 1] else none;
+            n.b = if (last == 0) none else ordered[0];
+        }
+
         /// A routine found through `path` is hidden by one with the same
         /// input types in an earlier namespace (or is outside the path).
         fn routineHidden(set: *const RC.Set, index: usize, path: []const u32, snap: storage.Snapshot) bool {
@@ -12669,6 +12974,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..p.count) |column| {
                     const rt = r.tys[column];
                     const lt = p.tys[column];
+                    if (plans.ctes[id].referenced) try recursiveColumnType(context, l, r, column, plans.ctes[id].name.slice());
                     if (rt == lt or (value.integral(rt) and value.integral(lt))) continue;
                     if (rt != .unknown and !value.castable(rt, lt, .implicit)) return error.TypeMismatch;
                     try castColumn(context, right, column, lt);
@@ -12980,6 +13286,25 @@ pub fn Binder(comptime config: types.Config) type {
                 return true;
             }
             return false;
+        }
+
+        /// The name a JOIN ... USING alias shares with another FROM item of
+        /// this block (its own alias against earlier names, or this item's
+        /// name against an earlier USING alias), if any.
+        fn usingAliasConflict(context: *const Context, scope: *const Scope, rel: *const Relation, index: usize) ?V.Name {
+            const own: ?V.Name = if (rel.using_alias.len != 0) toName(context, rel.using_alias) else null;
+            if (own) |alias| if (rel.name.len != 0 and std.mem.eql(u8, alias.slice(), rel.name.slice())) return alias;
+            for (scope.rels[0..index]) |*other| {
+                if (own) |alias| {
+                    if (other.name.len != 0 and std.mem.eql(u8, other.name.slice(), alias.slice())) return alias;
+                    if (other.using_alias.len != 0 and std.mem.eql(u8, toName(context, other.using_alias).slice(), alias.slice())) return alias;
+                }
+                if (other.using_alias.len != 0 and rel.name.len != 0) {
+                    const earlier = toName(context, other.using_alias);
+                    if (std.mem.eql(u8, earlier.slice(), rel.name.slice())) return earlier;
+                }
+            }
+            return null;
         }
 
         fn correlatedSublink(context: *const Context, id: u16) bool {
@@ -13514,7 +13839,20 @@ pub fn Binder(comptime config: types.Config) type {
                     only = index;
                     break;
                 };
-                if (only == null) return error.TableNotFound;
+                if (only == null) {
+                    // `alias.*` of JOIN ... USING (...) AS alias: the merged columns.
+                    for (scope.rels[0..scope.rel_count], 0..) |*rel, index| {
+                        if (rel.using_alias.len == 0 or !types.same(toName(context, rel.using_alias).slice(), qualifier.slice())) continue;
+                        for (scope.using[0..scope.using_count]) |*entry| {
+                            if (entry.item != index) continue;
+                            const id = try context.pool.add(.{ .kind = .column });
+                            try bindUsing(context, scope, context.node(id), scope, 0, entry);
+                            try addTarget(context, p, id, entry.name);
+                        }
+                        return;
+                    }
+                    return error.TableNotFound;
+                }
             } else {
                 if (scope.rel_count == 0) return error.Syntax;
                 // A joined table lists each join's merged columns, then its
@@ -14127,7 +14465,17 @@ pub fn Binder(comptime config: types.Config) type {
                 .json, .jsonb, .text, .varchar, .bpchar => {},
                 else => return error.CannotCoerce,
             }
-            if (n.integer & 3 == 3) switch (context.node(n.b).ty) {
+            if (n.integer & 16 != 0) {
+                // JSON(): text / bytea (FORMAT JSON) / json / jsonb input.
+                const ty = context.node(n.b).ty;
+                if (n.integer & 64 != 0 and ty != .bytea) return fail(context, error.InvalidParameterValue).message("JSON ENCODING clause is only allowed for bytea input type", .{}).raise();
+                if (n.integer & 8 != 0 and (ty == .json or ty == .jsonb)) return fail(context, error.InvalidParameterValue).message("cannot use non-string types with WITH UNIQUE KEYS clause", .{}).raise();
+                switch (ty) {
+                    .json, .jsonb, .text, .varchar, .bpchar => {},
+                    .bytea => if (n.integer & 32 == 0) return error.CannotCoerce,
+                    else => return fail(context, error.CannotCoerce).message("cannot cast type {s} to json", .{types.sqlTypeName(types.dataTypeOf(ty))}).raise(),
+                }
+            } else if (n.integer & 3 == 3) switch (context.node(n.b).ty) {
                 .json, .jsonb, .text, .varchar, .bpchar => {},
                 else => return error.TypeMismatch,
             };
@@ -14377,6 +14725,7 @@ pub fn Binder(comptime config: types.Config) type {
             } else if (item.schema == null and context.dialect == .postgres and ast.setFunction(functionName(context, call))) {
                 // regexp_matches / regexp_split_to_table (wave 4 text-json).
                 if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
+                try positionalJsonCall(context, call);
                 call.func = functionName(context, call);
                 var count: usize = 0;
                 var arg = call.b;
@@ -15230,7 +15579,9 @@ pub fn Binder(comptime config: types.Config) type {
                     const saved = scope.rel_first;
                     scope.rel_first = enclosingGroup(q, index);
                     plans.sublink = .lateral;
+                    scope.from_clause = true;
                     const child = bindPlan(context, item.query, &scope, env, false);
+                    scope.from_clause = false;
                     plans.sublink = .none;
                     scope.rel_first = saved;
                     rel.plan = try child;
@@ -15317,6 +15668,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (item.column_aliases != none) try applyColumnAliases(context, item, &rel, &source);
                 if (item.using_alias) |alias| rel.using_alias = alias;
                 if (nameConflict(&scope, &rel, index)) return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
+                // A JOIN ... USING alias shares the FROM namespace with the
+                // relation names (checkNameSpaceConflicts).
+                if (usingAliasConflict(context, &scope, &rel, index)) |name| return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{name.slice()}).raise();
                 scope.rels[index] = rel;
                 scope.rel_count = index + 1;
                 plans.items[id].sources[index] = source;
@@ -19718,6 +20072,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
             result.* = .{ .merge = .{ .table = index, .source = none, .on = none } };
             const out = &result.merge;
+            if (merge.target_where != none) {
+                var target_scope = scope;
+                out.target_where = try bindWhere(context, &target_scope, merge.target_where);
+            }
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
             out.on = try bindWhere(context, &scope, merge.on);
             try bindChecks(context, index, entry, &out.checks);

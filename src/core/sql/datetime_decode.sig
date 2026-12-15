@@ -806,6 +806,11 @@ fn decodeTime(text: []const u8, tmask: *u32, tm: *Tm) ?Failure {
     return null;
 }
 
+/// DecodeTimezone for callers (parse_sane_timezone): seconds WEST.
+pub fn numericTimezone(text: []const u8, tzp: *i32) ?Failure {
+    return decodeTimezone(text, tzp);
+}
+
 /// DecodeTimezone: +-hh[:mm[:ss]] or +-hhmm; seconds WEST.
 fn decodeTimezone(text: []const u8, tzp: *i32) ?Failure {
     if (text.len == 0 or (text[0] != '+' and text[0] != '-')) return .bad_format;
@@ -857,6 +862,86 @@ fn decodeTimezoneAbbrev(token: []const u8, ctx: *const Context) AbbrevResult {
     const entry = searchAbbrevs(token) orelse return .{};
     if (entry.zone.len != 0) return .{ .type = DYNTZ, .zone_name = entry.zone };
     return .{ .type = if (entry.dst) DTZ else TZ, .offset = entry.offset };
+}
+
+/// DecodeTimezoneAbbrevPrefix: the longest prefix (at most TOKMAXLEN
+/// letters) of `text` that is a zone abbreviation, the session zone's own
+/// first. A fixed abbreviation gives its `offset` (seconds east); a dynamic
+/// one its `zone`, whose meaning the caller resolves at the parsed time.
+pub const AbbrevPrefix = struct { len: usize = 0, offset: i32 = 0, dynamic: bool = false, zone: Zone = .{} };
+
+pub fn timezoneAbbrevPrefix(text: []const u8, ctx: *const Context) AbbrevPrefix {
+    var low: [10]u8 = undefined;
+    var len: usize = 0;
+    while (len < low.len and len < text.len and isAlpha(text[len])) : (len += 1) low[len] = toLower(text[len]);
+    while (len > 0) : (len -= 1) {
+        var upper: [16]u8 = undefined;
+        const name = upperName(low[0..len], &upper);
+        if (temporal.zoneAbbrevKnown(ctx.zone, name)) |known| {
+            if (known.fixed) return .{ .len = len, .offset = known.offset };
+            return .{ .len = len, .dynamic = true, .zone = ctx.zone.* };
+        }
+        if (searchAbbrevs(low[0..len])) |entry| {
+            if (entry.zone.len == 0) return .{ .len = len, .offset = entry.offset };
+            var zone: Zone = .{};
+            if (lookupZone(ctx, entry.zone, &zone)) return .{ .len = len, .dynamic = true, .zone = zone };
+        }
+    }
+    return .{};
+}
+
+/// DecodeTimezoneName's abbreviation step: `name` (any case) as a whole
+/// zone abbreviation, the session zone's own first; len 0 when it is not
+/// one (the caller then tries a full zone name).
+pub fn timezoneAbbrevName(name: []const u8, ctx: *const Context) AbbrevPrefix {
+    var low: [16]u8 = undefined;
+    if (name.len == 0 or name.len > low.len) return .{};
+    for (name, 0..) |byte, index| low[index] = toLower(byte);
+    const found = decodeTimezoneAbbrev(low[0..name.len], ctx);
+    switch (found.type) {
+        TZ, DTZ => return .{ .len = name.len, .offset = found.offset },
+        DYNTZ => {
+            if (found.dynamic_session) return .{ .len = name.len, .dynamic = true, .zone = ctx.zone.* };
+            var zone: Zone = .{};
+            if (lookupZone(ctx, found.zone_name, &zone)) return .{ .len = name.len, .dynamic = true, .zone = zone };
+            return .{};
+        },
+        else => return .{},
+    }
+}
+
+/// DetermineTimeZoneAbbrevOffsetTS: seconds EAST that the abbreviation
+/// `name` of `zone` means at the instant `utc_us` (the zone's own offset
+/// there when the abbreviation is not in use then).
+pub fn abbrevOffsetAt(name: []const u8, zone: *const Zone, utc_us: i64) i32 {
+    var upper: [16]u8 = undefined;
+    if (temporal.zoneInterpretAbbrev(zone, upperName(name, &upper), utc_us)) |info| return info.offset;
+    return temporal.offsetAt(zone, utc_us);
+}
+
+/// DetermineTimeZoneAbbrevOffset for local microseconds: seconds WEST.
+pub fn abbrevOffsetLocal(name: []const u8, zone: *const Zone, local_us: i64) i32 {
+    var tm: Tm = .{};
+    const days = @divFloor(local_us, temporal.usecs_per_day);
+    var time = local_us - days * temporal.usecs_per_day;
+    j2date(days + postgres_epoch_jdate, &tm);
+    tm.hour = @divTrunc(time, temporal.usecs_per_hour);
+    time -= tm.hour * temporal.usecs_per_hour;
+    tm.min = @divTrunc(time, temporal.usecs_per_minute);
+    time -= tm.min * temporal.usecs_per_minute;
+    tm.sec = @divTrunc(time, temporal.usecs_per_second);
+    tm.fsec = time - tm.sec * temporal.usecs_per_second;
+    return determineAbbrevOffset(&tm, name, zone);
+}
+
+/// DetermineTimeZoneOffset: seconds WEST for tm's local time in `zone`.
+pub fn timeZoneOffset(tm: *Tm, zone: *const Zone) i32 {
+    return determineOffset(tm, zone);
+}
+
+/// DetermineTimeZoneAbbrevOffset: seconds WEST for `abbrev` at tm's time.
+pub fn timeZoneAbbrevOffset(tm: *Tm, abbrev: []const u8, zone: *const Zone) i32 {
+    return determineAbbrevOffset(tm, abbrev, zone);
 }
 
 fn lookupZone(ctx: *const Context, name: []const u8, out: *Zone) bool {

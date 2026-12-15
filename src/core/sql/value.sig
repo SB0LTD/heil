@@ -34,6 +34,7 @@ const geometry = @import("geometry.sig");
 const multirange = @import("multirange.sig");
 const xml = @import("xml.sig");
 const jsonpath = @import("jsonpath.sig");
+const json_errors = @import("json_errors.sig");
 const text_search = @import("text_search.sig");
 const record_module = @import("record.sig");
 const catalog_objects = @import("catalog_objects.sig");
@@ -672,6 +673,8 @@ pub fn castable(from: Type, to: Type, context: Context) bool {
     // Explicit only.
     if (stringType(from)) return true;
     if ((from == .boolean and to == .int4) or (from == .int4 and to == .boolean)) return true;
+    // jsonb -> boolean / numeric / int2 / int4 / int8 / float4 / float8.
+    if (from == .jsonb and (to == .boolean or numericCategory(to))) return true;
     return false;
 }
 
@@ -857,7 +860,7 @@ pub fn Io(comptime config: types.Config) type {
                 .inet => |*value| network.format(value, value.cidr or verbose, buffer),
                 .macaddr => |*value| network.formatMac(value, buffer),
                 .macaddr8 => |*value| network.formatMac8(value, buffer),
-                .geo => |*value| geometry.format(value.slice(), session.extra_float_digits, buffer),
+                .geo => |*value| if (geometry.formatBytes(value.len) > buffer.len) error.TextCapacity else geometry.format(value.slice(), session.extra_float_digits, buffer),
                 .multirange => |*value| try MultirangeText.format(value.slice(), session, buffer),
                 .point => |value| geometric.formatPoint(value, session.extra_float_digits, buffer),
                 .box => |value| geometric.formatBox(value, session.extra_float_digits, buffer),
@@ -1096,9 +1099,10 @@ pub fn Io(comptime config: types.Config) type {
         /// lseg | polygon | circle), box(point | polygon | circle),
         /// lseg(box), circle(box | polygon), polygon(box | circle | path)
         /// and path(polygon).
-        pub fn geometryCast(cell: *const V.Cell, to: Type) Error!V.Cell {
-            var text: V.Text = .{};
-            var out: geometry.Writer = .{ .bytes = &text.bytes };
+        pub fn geometryCast(cell: *const V.Cell, to: Type, session: *const Session) Error!V.Cell {
+            var build: GeoBuild = undefined;
+            build.init(session);
+            const out = &build.out;
             const bytes: []const u8 = if (cell.* == .geo) cell.geo.slice() else &.{};
             const kind: ?geometry.Kind = if (cell.* == .geo) geometry.kindOf(bytes) else null;
             switch (to) {
@@ -1123,33 +1127,78 @@ pub fn Io(comptime config: types.Config) type {
                 } },
                 .lseg => {
                     if (cell.* != .box) return error.CannotCoerce;
-                    try geometry.writeLseg(&out, .{ .a = cell.box.high, .b = cell.box.low });
+                    try geometry.writeLseg(out, .{ .a = cell.box.high, .b = cell.box.low });
                 },
                 .circle => {
                     if (cell.* == .box) {
-                        try geometry.writeCircle(&out, try geometry.boxCircle(cell.box));
+                        try geometry.writeCircle(out, try geometry.boxCircle(cell.box));
                     } else if (kind == .polygon) {
-                        try geometry.writeCircle(&out, try geometry.polygonCircle(bytes));
+                        try geometry.writeCircle(out, try geometry.polygonCircle(bytes));
                     } else return error.CannotCoerce;
                 },
                 .polygon => {
                     if (cell.* == .box) {
-                        try geometry.boxPolygon(cell.box, &out);
+                        try geometry.boxPolygon(cell.box, out);
                     } else if (kind == .circle) {
-                        try geometry.circlePolygon(12, geometry.circle(bytes), &out);
+                        geometry.circlePolygon(12, geometry.circle(bytes), out) catch |err| {
+                            if (err == error.UnsupportedStatement) if (session.report) |report| {
+                                _ = report.begin(err).message("cannot convert circle with radius zero to polygon", .{});
+                            };
+                            return err;
+                        };
                     } else if (kind == .path) {
-                        try geometry.repoint(bytes, .polygon, &out);
+                        geometry.repoint(bytes, .polygon, out) catch |err| {
+                            if (err == error.InvalidParameterValue) if (session.report) |report| {
+                                _ = report.begin(err).message("open path cannot be converted to polygon", .{});
+                            };
+                            return err;
+                        };
                     } else return error.CannotCoerce;
                 },
                 .path => {
                     if (kind != .polygon) return error.CannotCoerce;
-                    try geometry.repoint(bytes, .path, &out);
+                    try geometry.repoint(bytes, .path, out);
                 },
                 else => return error.CannotCoerce,
             }
-            text.len = out.len;
-            return .{ .geo = text };
+            return build.finish(session);
         }
+
+        /// Builds a geometric value (geometry.sig bytes) into the statement
+        /// value region when there is one, so a path or polygon longer than
+        /// a cell stays there out of line; else into a cell (TextCapacity
+        /// past it).
+        pub const GeoBuild = struct {
+            text: V.Text,
+            region: ?*types.ValueBytes,
+            out: geometry.Writer,
+
+            pub fn init(self: *GeoBuild, session: *const Session) void {
+                self.text = .{};
+                self.region = null;
+                if (comptime config.text_bytes >= @sizeOf(usize)) if (spillRegion(session)) |region| {
+                    if (region.available().len > config.text_bytes) {
+                        self.region = region;
+                        self.out = .{ .bytes = region.available() };
+                        return;
+                    }
+                };
+                self.out = .{ .bytes = &self.text.bytes };
+            }
+
+            pub fn finish(self: *GeoBuild, session: *const Session) Error!V.Cell {
+                const bytes = self.out.slice();
+                const region = self.region orelse {
+                    self.text.len = bytes.len;
+                    return .{ .geo = self.text };
+                };
+                if (bytes.len > config.text_bytes) {
+                    if (bytes.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+                    region.used += bytes.len;
+                }
+                return .{ .geo = V.Text.fromValueBytes(bytes) };
+            }
+        };
 
         /// Range text I/O and constructors (range_text.sig).
         pub const RangeText = range_text.RangeText(config, @This());
@@ -1538,7 +1587,7 @@ pub fn Io(comptime config: types.Config) type {
                 } },
                 .boolean => .{ .boolean = try expr.parseBoolean(input) },
                 .text, .unknown, .json, .refcursor => blk: {
-                    if (ty == .json) J.validateJsonControlled(input, session.control) catch |err| return jsonInputFailure(session, err, input);
+                    if (ty == .json) J.validateJsonControlled(input, session.control) catch |err| return jsonInputFailure(session, err, input, false);
                     break :blk .{ .text = try textIn(input, session) };
                 },
                 .name => try textCell(clipName(input)),
@@ -1550,7 +1599,7 @@ pub fn Io(comptime config: types.Config) type {
                 .timestamp => .{ .timestamp = try timestampIn(input, false, session) },
                 .timestamptz => .{ .timestamptz = try timestampIn(input, true, session) },
                 .interval => .{ .interval = try temporal.parseIntervalStyled(input, typmod, session.interval_style) },
-                .jsonb => jsonbCellIn(input, session) catch |err| return jsonInputFailure(session, err, input),
+                .jsonb => jsonbCellIn(input, session) catch |err| return jsonInputFailure(session, err, input, true),
                 .varchar, .bpchar => {
                     try character.validateText(input);
                     // An out-of-line input owns its bytes first (value-heap lane).
@@ -1570,17 +1619,16 @@ pub fn Io(comptime config: types.Config) type {
                 .macaddr8 => .{ .macaddr8 = try network.parseMac8(input) },
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr => return MultirangeText.parse(ty, input, session),
                 .lseg, .line, .path, .polygon, .circle => blk: {
-                    var text: V.Text = .{};
-                    var writer: geometry.Writer = .{ .bytes = &text.bytes };
+                    var build: GeoBuild = undefined;
+                    build.init(session);
                     switch (ty) {
-                        .lseg => try geometry.parseLseg(input, &writer),
-                        .line => try geometry.parseLine(input, &writer),
-                        .path => try geometry.parsePath(input, &writer),
-                        .polygon => try geometry.parsePolygon(input, &writer),
-                        else => try geometry.parseCircle(input, &writer),
+                        .lseg => try geometry.parseLseg(input, &build.out),
+                        .line => try geometry.parseLine(input, &build.out),
+                        .path => try geometry.parsePath(input, &build.out),
+                        .polygon => try geometry.parsePolygon(input, &build.out),
+                        else => try geometry.parseCircle(input, &build.out),
                     }
-                    text.len = writer.len;
-                    break :blk .{ .geo = text };
+                    break :blk try build.finish(session);
                 },
                 .point => .{ .point = try geometric.parsePoint(input) },
                 .box => .{ .box = try geometric.parseBox(input) },
@@ -1596,7 +1644,7 @@ pub fn Io(comptime config: types.Config) type {
                     const Paths = jsonpath.Engine(config);
                     var buffer: [config.text_bytes]u8 = undefined;
                     if (Paths.canonical(input, &buffer, session.control)) |printed| break :blk try textCell(printed) else |err| {
-                        if (err != error.TextCapacity) return err;
+                        if (err != error.TextCapacity) return jsonpathFailure(session, err, input);
                     }
                     // A canonical text longer than a cell is printed into
                     // the statement value region and kept there.
@@ -1882,9 +1930,12 @@ pub fn Io(comptime config: types.Config) type {
 
         /// json_in / jsonb_in's 22P02 (json_errsave_error): one message
         /// for both types, with the lexer's detail where it is known.
-        noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8) Error {
-            if (err != error.InvalidTextRepresentation) return err;
+        noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8, escapes: bool) Error {
+            if (err != error.InvalidTextRepresentation and err != error.UntranslatableCharacter) return err;
             const report = session.report orelse return err;
+            // PostgreSQL's lexer and parser decisions: DETAIL and CONTEXT.
+            if (json_errors.describe(report, err, input, escapes)) return err;
+            if (err != error.InvalidTextRepresentation) return err;
             _ = report.begin(err).message("invalid input syntax for type json", .{});
             if (J.endedUnexpectedly(input)) report.print(.detail, "The input string ended unexpectedly.", .{});
             return err;
@@ -1965,6 +2016,87 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         /// Explicit, assignment or implicit cast of a value of type `from`.
+        /// jsonpath_in's errors (jsonpath_scan.l jsonpath_yyerror, the
+        /// grammar's and flattenJsonPathParseItem's).
+        noinline fn jsonpathFailure(session: *const Session, err: Error, input: []const u8) Error {
+            const report = session.report orelse return err;
+            if (err != error.Syntax and err != error.UnsupportedStatement) return err;
+            const failure = jsonpath.Engine(config).diagnose(input);
+            const what: []const u8 = switch (failure.message) {
+                .last_outside => {
+                    _ = report.begin(err).message("LAST is allowed only in array subscripts", .{});
+                    return err;
+                },
+                .current_at_root => {
+                    _ = report.begin(err).message("@ is not allowed in root expressions", .{});
+                    return err;
+                },
+                .flag => {
+                    _ = report.begin(err).message("invalid input syntax for type jsonpath", .{}).detail("Unrecognized flag character \"{c}\" in LIKE_REGEX predicate.", .{failure.flag});
+                    return err;
+                },
+                .xquery_flag => {
+                    _ = report.begin(err).message("XQuery \"x\" flag (expanded regular expressions) is not implemented", .{});
+                    return err;
+                },
+                .empty => {
+                    _ = report.begin(err).message("invalid input syntax for type jsonpath: \"{s}\"", .{input});
+                    return err;
+                },
+                .syntax => "syntax error",
+                .trailing_junk => "trailing junk after numeric literal",
+                .invalid_numeric => "invalid numeric literal",
+                .unterminated_string => "unterminated quoted string",
+                .unexpected_backslash => "unexpected end after backslash",
+                .invalid_unicode => "invalid Unicode escape sequence",
+                .invalid_hex => "invalid hexadecimal character sequence",
+                .unsupported_unicode => "unsupported Unicode escape sequence",
+                .unexpected_comment_end => "unexpected end of comment",
+            };
+            if (failure.at_end) {
+                _ = report.begin(err).message("{s} at end of jsonpath input", .{what});
+            } else _ = report.begin(err).message("{s} at or near \"{s}\" of jsonpath input", .{ what, input[failure.start..failure.end] });
+            return err;
+        }
+
+        /// The jsonb -> scalar casts (jsonb.c jsonb_bool, jsonb_numeric,
+        /// jsonb_int2 ...): their target type's name.
+        fn jsonbScalarTarget(to: Type) ?[]const u8 {
+            return switch (to) {
+                .boolean => "boolean",
+                .numeric => "numeric",
+                .int2 => "smallint",
+                .int4 => "integer",
+                .int8 => "bigint",
+                .float4 => "real",
+                .float8 => "double precision",
+                else => null,
+            };
+        }
+
+        /// A jsonb null is NULL; a boolean or number of the right kind
+        /// converts (numbers through numeric); others are 22023
+        /// (cannotCastJsonbValue).
+        noinline fn jsonbScalar(bytes: []const u8, to: Type, name: []const u8, typmod: i32, session: *const Session) Error!V.Cell {
+            const tag: jsonb.Tag = @enumFromInt(bytes[0]);
+            switch (tag) {
+                .null_value => return .null_value,
+                .true_value, .false_value => if (to == .boolean) return .{ .boolean = tag == .true_value },
+                .number => if (to != .boolean) return cast(.{ .numeric = jsonb.numberAt(bytes, 0) }, .numeric, to, typmod, session),
+                else => {},
+            }
+            const kind = switch (tag) {
+                .string => "string",
+                .number => "numeric",
+                .true_value, .false_value => "boolean",
+                .array => "array",
+                .object => "object",
+                .null_value => "null",
+            };
+            if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message("cannot cast jsonb {s} to type {s}", .{ kind, name });
+            return error.InvalidParameterValue;
+        }
+
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
             if (from == to and typmod < 0) return cell;
@@ -1982,6 +2114,7 @@ pub fn Io(comptime config: types.Config) type {
                 if (cell.xml.indirect()) return cast(.{ .text = cell.xml }, .text, to, typmod, session);
                 return cast(try textCell(cell.xml.slice()), .text, to, typmod, session);
             }
+            if (cell == .jsonb and from == .jsonb) if (jsonbScalarTarget(to)) |name| return jsonbScalar(cell.jsonb.slice(), to, name, typmod, session);
             if ((cell == .regtype and to != .regtype) or (cell == .regproc and to != .regproc)) {
                 const oid = if (cell == .regtype) cell.regtype else cell.regproc;
                 if (to == .oid or to == .int8) return .{ .integer = oid };
@@ -2243,8 +2376,8 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .lseg, .line, .path, .polygon, .circle => switch (cell) {
                     .text => |*value| try parse(to, -1, value.slice(), session),
-                    .geo => if (geometryKind(to) == geometry.kindOf(cell.geo.slice())) cell else try geometryCast(&cell, to),
-                    .box => try geometryCast(&cell, to),
+                    .geo => if (geometryKind(to) == geometry.kindOf(cell.geo.slice())) cell else try geometryCast(&cell, to, session),
+                    .box => try geometryCast(&cell, to, session),
                     else => return error.CannotCoerce,
                 },
                 .macaddr8 => switch (cell) {
@@ -2287,7 +2420,7 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .point, .box => switch (cell) {
                     .text => |*value| try parse(to, -1, value.slice(), session),
-                    else => if (@as(V.CellTag, cell) == V.cellTag(types.dataTypeOf(to))) cell else try geometryCast(&cell, to),
+                    else => if (@as(V.CellTag, cell) == V.cellTag(types.dataTypeOf(to))) cell else try geometryCast(&cell, to, session),
                 },
                 .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr => switch (cell) {
                     .range => cell,
@@ -2545,6 +2678,35 @@ pub fn Io(comptime config: types.Config) type {
         /// AT TIME ZONE: timestamptz -> timestamp in the zone, timestamp ->
         /// timestamptz interpreting it as local time in the zone.
         pub fn atZone(cell: *const V.Cell, zone_name: []const u8, session: *const Session) Error!V.Cell {
+            // DecodeTimezoneName: a zone abbreviation before a full name.
+            const ctx = decodeContext(session);
+            const abbrev = datetime_decode.timezoneAbbrevName(zone_name, &ctx);
+            if (abbrev.len != 0) {
+                if (!abbrev.dynamic) {
+                    const fixed: temporal.Zone = .{ .kind = .fixed, .offset = abbrev.offset };
+                    return atZoneResolved(cell, &fixed, session);
+                }
+                // A dynamic abbreviation means its offset at the value's time.
+                switch (cell.*) {
+                    .timestamptz => |value| {
+                        if (!temporal.finiteTimestamp(value)) return .{ .timestamp = value };
+                        const east = datetime_decode.abbrevOffsetAt(zone_name, &abbrev.zone, value);
+                        return .{ .timestamp = try validShift(value + @as(i64, east) * temporal.usecs_per_second) };
+                    },
+                    .timestamp => |value| {
+                        if (!temporal.finiteTimestamp(value)) return .{ .timestamptz = value };
+                        const west = datetime_decode.abbrevOffsetLocal(zone_name, &abbrev.zone, value);
+                        return .{ .timestamptz = try validShift(value + @as(i64, west) * temporal.usecs_per_second) };
+                    },
+                    .time, .timetz => {
+                        const now = session.transaction_us orelse session.statement_us orelse 0;
+                        const east = datetime_decode.abbrevOffsetAt(zone_name, &abbrev.zone, now);
+                        const fixed: temporal.Zone = .{ .kind = .fixed, .offset = east };
+                        return atZoneResolved(cell, &fixed, session);
+                    },
+                    else => return error.UndefinedFunction,
+                }
+            }
             var zone: temporal.Zone = .{};
             try resolveZone(zone_name, session, &zone);
             return atZoneResolved(cell, &zone, session);
@@ -2627,6 +2789,18 @@ pub fn Io(comptime config: types.Config) type {
             }
             const lookup = session.resolver.lookup orelse return unknownZone(name, session);
             lookup(session.resolver.context, name, zone) catch return unknownZone(name, session);
+        }
+
+        /// DecodeTimezoneNameToTz: a fixed abbreviation as a fixed-offset
+        /// zone, a dynamic one as its zone, else a full zone name.
+        pub fn resolveZoneName(name: []const u8, session: *const Session, zone: *temporal.Zone) Error!void {
+            const ctx = decodeContext(session);
+            const abbrev = datetime_decode.timezoneAbbrevName(name, &ctx);
+            if (abbrev.len != 0) {
+                zone.* = if (abbrev.dynamic) abbrev.zone else .{ .kind = .fixed, .offset = abbrev.offset };
+                return;
+            }
+            return resolveZone(name, session, zone);
         }
 
         /// timestamp_zone's refusal of a zone name, spelled as given.

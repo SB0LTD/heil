@@ -57,6 +57,10 @@ pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, n
     within_eq, contains_eq,
     // Geometric <-> (distance) and ~= (same as).
     distance, same,
+    // The other geometric operators (geo_ops.sig): <^ >^ <<| |>> &<| |&>
+    // ?# ?- ?-| ?|| ## and prefix @-@ (# is bit_xor, ?| exists_any and
+    // prefix @@ path_match).
+    below, above, strict_below, strict_above, over_below, over_above, intersects, horizontal, perpendicular, parallel, closest, length,
     // JSONB #- ?| ?& and SQL/JSON path @? @@ (B11 json-agg lane); the
     // binder rewrites them into calls of the *_op functions.
     delete_path, exists_any, exists_all, path_exists, path_match,
@@ -80,7 +84,7 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     power, ln, log, log10, exp, mod, div, pi, degrees, radians, cbrt, sin, cos, tan, cot, asin, acos, atan, atan2, gcd, lcm, scale, min_scale, trim_scale,
     // Date/time functions (B11, functions_temporal.sig); *_tz are the STABLE
     // timestamptz (session time zone) overloads chosen by the binder.
-    extract, extract_tz, date_part, date_part_tz, date_trunc, date_trunc_tz, date_bin, age, age_tz, justify_days, justify_hours, justify_interval, make_date, make_timestamp, isfinite, tds_dateadd, tds_isnull,
+    extract, extract_tz, date_part, date_part_tz, date_trunc, date_trunc_tz, date_bin, age, age_tz, justify_days, justify_hours, justify_interval, make_date, make_time, make_timestamp, make_timestamptz, isfinite, tds_dateadd, tds_isnull,
     // (a, b) OVERLAPS (c, d); overlaps_tz includes session-dependent zone arithmetic or coercion.
     overlaps, overlaps_tz,
     // Internal: the (Y, X) input of a two-argument aggregate, NULL when either is.
@@ -411,7 +415,7 @@ pub fn immutableBuiltin(func: Func) bool {
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
         .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
-        .extract, .date_part, .date_trunc, .date_bin, .age, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => true,
+        .extract, .date_part, .date_trunc, .date_bin, .age, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .isfinite => true,
         .overlaps, .aggregate_pair, .normalize, .is_normalized, .mysql_date_add => true,
         .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
         .array_append, .array_prepend, .array_cat, .array_remove => true,
@@ -450,7 +454,7 @@ pub fn strictFunction(func: Func) bool {
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
         .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
-        .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => true,
+        .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => true,
         .to_date, .to_number, .to_timestamp, .aggregate_pair, .normalize, .is_normalized => true,
         .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper => true,
         .trim_array, .array_reverse, .array_sort, .array_sample, .array_shuffle => true,
@@ -1546,6 +1550,10 @@ pub fn Ast(comptime config: types.Config) type {
             on: u16 = none,
             whens: [merge_clauses]MergeWhen = undefined,
             when_count: usize = 0,
+            /// The rows of the target that exist for the statement: the
+            /// WHERE of the auto-updatable view a MERGE names (rewritten
+            /// onto its base relation), over the target only.
+            target_where: u16 = none,
         };
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the

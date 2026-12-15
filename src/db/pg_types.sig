@@ -91,6 +91,7 @@ pub fn Types(comptime Result: type) type {
                 (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()) or
                 (cell.* == .jsonb and cell.jsonb.indirect()) or (cell.* == .bytea and cell.bytea.indirect()) or
                 (cell.* == .tsvector and cell.tsvector.indirect()) or (cell.* == .tsquery and cell.tsquery.indirect()) or
+                (cell.* == .geo and cell.geo.indirect()) or
                 (cell.* == .numeric and cell.numeric.long);
         }
 

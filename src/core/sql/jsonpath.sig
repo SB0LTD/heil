@@ -154,6 +154,122 @@ fn keyword(text: []const u8, word: []const u8) bool {
     return true;
 }
 
+/// A jsonpath input error as PostgreSQL reports it: the message and the
+/// scanner's yytext (`text[start..end]`, or the end of input).
+pub const Failure = struct {
+    pub const Message = enum { syntax, trailing_junk, invalid_numeric, last_outside, current_at_root, flag, xquery_flag, empty, unterminated_string, unexpected_backslash, invalid_unicode, invalid_hex, unsupported_unicode, unexpected_comment_end };
+    message: Message = .syntax,
+    start: usize = 0,
+    end: usize = 0,
+    at_end: bool = true,
+    /// The flag character (Unrecognized flag character).
+    flag: u8 = 0,
+};
+
+/// The flex rule a jsonpath token starting with a digit (or `.digit`)
+/// matches (jsonpath_scan.l: longest match, the earlier rule on a tie).
+const NumberRule = enum { number, realfail, junk, other };
+
+fn blankByte(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0c;
+}
+
+fn otherByte(c: u8) bool {
+    return !special(c);
+}
+
+/// End of `digit(_?digit)*` from `at` (`at` itself when no digit).
+fn digitsEnd(text: []const u8, at: usize) usize {
+    if (at >= text.len or !digit(text[at])) return at;
+    var end = at + 1;
+    while (true) {
+        if (end < text.len and digit(text[end])) {
+            end += 1;
+        } else if (end + 1 < text.len and text[end] == '_' and digit(text[end + 1])) {
+            end += 2;
+        } else break;
+    }
+    return end;
+}
+
+fn scanNumberRule(text: []const u8, start: usize) struct { rule: NumberRule, end: usize } {
+    var best: usize = 0;
+    var rule: NumberRule = .other;
+    var rank_best: usize = 99;
+    const Offer = struct {
+        fn offer(best_end: *usize, best_rule: *NumberRule, best_priority: *usize, end: usize, which: NumberRule, rank: usize) void {
+            if (end > best_end.* or (end == best_end.* and rank < best_priority.*)) {
+                best_end.* = end;
+                best_rule.* = which;
+                best_priority.* = rank;
+            }
+        }
+    };
+    // decinteger: 0 | [1-9](_?digit)*
+    var integer_end: ?usize = null;
+    if (start < text.len and text[start] == '0') {
+        integer_end = start + 1;
+    } else if (start < text.len and digit(text[start])) integer_end = digitsEnd(text, start);
+    // decimal: decinteger . decdigits? | . decdigits
+    var decimal_end: ?usize = null;
+    if (integer_end) |e| {
+        if (e < text.len and text[e] == '.') decimal_end = digitsEnd(text, e + 1);
+    } else if (start < text.len and text[start] == '.' and start + 1 < text.len and digit(text[start + 1])) decimal_end = digitsEnd(text, start + 1);
+    // real / realfail: (decinteger | decimal) [Ee] [-+]? decdigits
+    var real_end: ?usize = null;
+    if (decimal_end orelse integer_end) |base| {
+        if (base < text.len and lower(text[base]) == 'e') {
+            var at = base + 1;
+            const signed = at < text.len and (text[at] == '+' or text[at] == '-');
+            if (signed) at += 1;
+            if (at < text.len and digit(text[at])) {
+                real_end = digitsEnd(text, at);
+            } else if (signed) Offer.offer(&best, &rule, &rank_best, at, .realfail, 6);
+        }
+    }
+    if (real_end) |e| Offer.offer(&best, &rule, &rank_best, e, .number, 0);
+    if (decimal_end) |e| Offer.offer(&best, &rule, &rank_best, e, .number, 1);
+    if (integer_end) |e| Offer.offer(&best, &rule, &rank_best, e, .number, 2);
+    // 0x / 0o / 0b integers: no underscore right after the prefix.
+    if (start + 2 < text.len and text[start] == '0') {
+        const base: u21 = switch (lower(text[start + 1])) {
+            'x' => 16,
+            'o' => 8,
+            'b' => 2,
+            else => 0,
+        };
+        if (base != 0) {
+            const Radix = struct {
+                fn ok(c: u8, b: u21) bool {
+                    const v = hexValue(c) orelse return false;
+                    return v < b;
+                }
+            };
+            var at = start + 2;
+            if (Radix.ok(text[at], base)) {
+                at += 1;
+                while (true) {
+                    if (at < text.len and Radix.ok(text[at], base)) {
+                        at += 1;
+                    } else if (at + 1 < text.len and text[at] == '_' and Radix.ok(text[at + 1], base)) {
+                        at += 2;
+                    } else break;
+                }
+                Offer.offer(&best, &rule, &rank_best, at, .number, 3);
+            }
+        }
+    }
+    // {decinteger,decimal,real}{other}: trailing junk.
+    if (integer_end) |e| if (e < text.len and otherByte(text[e])) Offer.offer(&best, &rule, &rank_best, e + 1, .junk, 7);
+    if (decimal_end) |e| if (e < text.len and otherByte(text[e])) Offer.offer(&best, &rule, &rank_best, e + 1, .junk, 8);
+    if (real_end) |e| if (e < text.len and otherByte(text[e])) Offer.offer(&best, &rule, &rank_best, e + 1, .junk, 9);
+    // {other}+: a non-quoted string.
+    var other_end = start;
+    while (other_end < text.len and otherByte(text[other_end])) other_end += 1;
+    Offer.offer(&best, &rule, &rank_best, other_end, .other, 10);
+    return .{ .rule = rule, .end = best };
+}
+
 pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
     if (node_capacity == 0 or node_capacity >= none) @compileError("jsonpath_nodes must be 1..65534");
     return struct {
@@ -164,6 +280,8 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
         data_len: usize = 0,
         root: u16 = none,
         lax: bool = true,
+        /// Why the last parse failed (jsonpath_errors.sig reports it).
+        failure: Failure = .{},
 
         pub fn bytes(self: *const Self, node: *const Node) []const u8 {
             return self.data[node.data..][0..node.len];
@@ -218,6 +336,11 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
             filters: usize = 0,
             subscripts: usize = 0,
             control: ?*types.ExecutionControl = null,
+            failure: Failure = .{},
+            failed: bool = false,
+            /// LAST / @ misplaced: reported once the input parsed
+            /// (flattenJsonPathParseItem).
+            pending: ?Failure.Message = null,
 
             fn skip(self: *Parser) void {
                 while (self.at < self.text.len) {
@@ -316,8 +439,20 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         try self.skipString();
                     },
                     .number => {
-                        self.at = start;
-                        try self.scanNumber();
+                        const scanned = scanNumberRule(self.text, start);
+                        switch (scanned.rule) {
+                            .number => self.at = scanned.end,
+                            .other => {
+                                self.at = scanned.end;
+                                self.current = .{ .tok = .ident, .start = start, .end = self.at };
+                                return;
+                            },
+                            .junk, .realfail => {
+                                self.failure = .{ .message = if (scanned.rule == .junk) .trailing_junk else .invalid_numeric, .start = start, .end = scanned.end, .at_end = false };
+                                self.failed = true;
+                                return error.Syntax;
+                            },
+                        }
                     },
                     .ident => {
                         self.at = start;
@@ -332,47 +467,45 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                 // At the opening quote.
                 self.at += 1;
                 while (true) {
-                    if (self.at >= self.text.len) return error.Syntax;
+                    if (self.at >= self.text.len) return self.failAtEnd(.unterminated_string);
                     const c = self.text[self.at];
                     self.at += 1;
                     if (c == '"') return;
                     if (c == '\\') {
-                        if (self.at >= self.text.len) return error.Syntax;
+                        if (self.at >= self.text.len) return self.failAtEnd(.unexpected_backslash);
                         self.at += 1;
                     }
                 }
             }
 
-            fn scanNumber(self: *Parser) Error!void {
-                const text = self.text;
-                var at = self.at;
-                // Radix integers (0x 0o 0b) with single underscores.
-                if (text[at] == '0' and at + 1 < text.len and (lower(text[at + 1]) == 'x' or lower(text[at + 1]) == 'o' or lower(text[at + 1]) == 'b')) {
-                    at += 2;
-                    var digits: usize = 0;
-                    while (at < text.len and (hexValue(text[at]) != null or text[at] == '_')) : (at += 1) digits += 1;
-                    if (digits == 0) return error.Syntax;
-                } else {
-                    while (at < text.len and (digit(text[at]) or text[at] == '_')) at += 1;
-                    if (at < text.len and text[at] == '.' and !(at + 1 < text.len and text[at + 1] == '.')) {
-                        // A point followed by a letter is an accessor (`1.type()`).
-                        if (!(at + 1 < text.len and !special(text[at + 1]) and !digit(text[at + 1]))) {
-                            at += 1;
-                            while (at < text.len and (digit(text[at]) or text[at] == '_')) at += 1;
-                        }
-                    }
-                    if (at < text.len and lower(text[at]) == 'e') {
-                        var exponent = at + 1;
-                        if (exponent < text.len and (text[exponent] == '+' or text[exponent] == '-')) exponent += 1;
-                        if (exponent < text.len and digit(text[exponent])) {
-                            at = exponent;
-                            while (at < text.len and digit(text[at])) at += 1;
-                        }
-                    }
+            fn failAtEnd(self: *Parser, message: Failure.Message) Error {
+                self.failure = .{ .message = message };
+                self.failed = true;
+                return error.Syntax;
+            }
+
+            /// jsonpath_yyerror's yytext for a grammar error at the
+            /// current token: a non-quoted string or keyword ends at a
+            /// blank run (that run) or else at the end; a quoted string or
+            /// variable at its closing quote.
+            fn markToken(self: *Parser) void {
+                const t = self.current;
+                self.failed = true;
+                self.failure = .{};
+                switch (t.tok) {
+                    .end => {},
+                    .ident => {
+                        var after = t.end;
+                        while (after < self.text.len and blankByte(self.text[after])) after += 1;
+                        if (after > t.end) self.failure = .{ .start = t.end, .end = after, .at_end = false };
+                    },
+                    .string => self.failure = .{ .start = t.end - 1, .end = t.end, .at_end = false },
+                    .variable => self.failure = if (t.start + 1 < self.text.len and self.text[t.start + 1] == '"')
+                        .{ .start = t.end - 1, .end = t.end, .at_end = false }
+                    else
+                        .{ .start = t.start, .end = t.end, .at_end = false },
+                    else => self.failure = .{ .start = t.start, .end = t.end, .at_end = false },
                 }
-                // Trailing junk after a numeric literal.
-                if (at < text.len and !special(text[at])) return error.Syntax;
-                self.at = at;
             }
 
             fn raw(self: *const Parser) []const u8 {
@@ -642,8 +775,18 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                             'm' => 4,
                             'x' => 8,
                             'q' => 16,
-                            else => return error.InvalidParameterValue,
+                            else => {
+                                self.failure = .{ .message = .flag, .flag = c };
+                                self.failed = true;
+                                return error.Syntax;
+                            },
                         };
+                        // jspConvertRegexFlags: x only with q.
+                        if (flags & 8 != 0 and flags & 16 == 0) {
+                            self.failure = .{ .message = .xquery_flag };
+                            self.failed = true;
+                            return error.UnsupportedStatement;
+                        }
                         try self.next();
                     }
                     return self.path.add(.{ .kind = .like_regex, .a = left, .data = pattern.data, .len = pattern.len, .flags = flags });
@@ -728,7 +871,7 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         try self.next();
                     },
                     .at => {
-                        if (self.filters == 0) return error.Syntax;
+                        if (self.filters == 0 and self.pending == null) self.pending = .current_at_root;
                         head = try self.path.add(.{ .kind = .current });
                         try self.next();
                     },
@@ -763,7 +906,7 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         } else if (self.isExact("null")) {
                             head = try self.path.add(.{ .kind = .null_value });
                         } else if (self.isWord("last")) {
-                            if (self.subscripts == 0) return error.Syntax;
+                            if (self.subscripts == 0 and self.pending == null) self.pending = .last_outside;
                             head = try self.path.add(.{ .kind = .last });
                         } else return error.Syntax;
                         try self.next();
@@ -936,17 +1079,35 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
         pub fn parse(self: *Self, text: []const u8, control: ?*types.ExecutionControl) Error!void {
             self.* = .{};
             var parser: Parser = .{ .path = self, .text = text, .control = control };
+            self.parseWith(&parser) catch |err| {
+                if (!parser.failed) parser.markToken();
+                self.failure = parser.failure;
+                return err;
+            };
+            if (parser.pending) |message| {
+                self.failure = .{ .message = message };
+                return error.Syntax;
+            }
+        }
+
+        fn parseWith(self: *Self, parser_in: *Parser) Error!void {
+            const parser = parser_in;
             try parser.next();
             if (parser.isWord("strict") or parser.isWord("lax")) {
-                const save = parser;
+                const save = parser.*;
                 const strict = parser.isWord("strict");
                 try parser.next();
                 // `lax` / `strict` alone are keys of nothing: a mode needs a path.
                 if (parser.current.tok == .end) {
-                    parser = save;
+                    parser.* = save;
                 } else self.lax = !strict;
             }
-            if (parser.current.tok == .end) return error.Syntax;
+            if (parser.current.tok == .end) {
+                // An empty input parses to nothing (jsonpath_in's error).
+                parser.failure = .{ .message = .empty };
+                parser.failed = true;
+                return error.Syntax;
+            }
             self.root = try parser.orExpr();
             if (parser.current.tok != .end) return error.Syntax;
         }
@@ -1254,6 +1415,13 @@ pub fn Engine(comptime config: types.Config) type {
             return out[0..printed.len];
         }
 
+        /// Why `text` does not parse (the input error path only).
+        pub noinline fn diagnose(text: []const u8) Failure {
+            var path: P = undefined;
+            path.parse(text, null) catch return path.failure;
+            return .{};
+        }
+
         /// A stored jsonpath value is its own canonical text (compared as
         /// it prints, so a path of any length is checked).
         pub fn validStored(text: []const u8) bool {
@@ -1276,7 +1444,11 @@ pub fn Engine(comptime config: types.Config) type {
         /// As init, with an item of another evaluation as `$` (JSON_TABLE
         /// column paths over a row item).
         pub fn initItem(ctx: *Context, path: *const P, root: Item, vars: ?[]const u8, control: ?*types.ExecutionControl, session: *const value_module.Session) Error!void {
-            if (vars) |object| if (object[0] != @intFromEnum(Tag.object)) return error.InvalidParameterValue;
+            if (vars) |object| if (object[0] != @intFromEnum(Tag.object)) {
+                if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message("\"vars\" argument is not an object", .{})
+                    .detail("Jsonpath parameters should be encoded as key-value pairs of \"vars\" object.", .{});
+                return error.InvalidParameterValue;
+            };
             ctx.* = .{ .path = path, .root = root, .current = root, .vars = vars, .lax = path.lax, .ignore_structural = path.lax, .control = control, .session = session,
                 .base_bytes = root.bytes, .base_at = root.at, .next_object_id = 1 + @as(i64, @intCast(if (vars) |object| jsonb.countAt(object, 0) else 0)) };
             // Computed values may outgrow a cell (value-heap lane).
@@ -1314,6 +1486,39 @@ pub fn Engine(comptime config: types.Config) type {
             if (ctx.control) |control| try control.checkpoint();
             ctx.depth += 1;
             if (ctx.depth > config.jsonpath_nodes + config.json_depth + 8) return error.StatementTooComplex;
+        }
+
+        /// Raises `err` with jsonpath_exec.c's message for it.
+        fn fail(ctx: *const Context, err: Error, comptime format: []const u8, args: anytype) Error {
+            if (ctx.session.report) |report| _ = report.begin(err).message(format, args);
+            return err;
+        }
+
+        /// An item method's "can only be applied to ..." error.
+        fn methodFail(ctx: *const Context, err: Error, which: Method, comptime what: []const u8) Error {
+            return fail(ctx, err, "jsonpath item method .{s}() can only be applied to " ++ what, .{method_names[@intFromEnum(which)]});
+        }
+
+        /// A conversion method's argument its target type rejects.
+        fn argumentFail(ctx: *const Context, which: Method, argument: []const u8, type_name: []const u8) Error {
+            return fail(ctx, error.NonNumericSqlJsonItem, "argument \"{s}\" of jsonpath item method .{s}() is invalid for type {s}", .{ argument, method_names[@intFromEnum(which)], type_name });
+        }
+
+        /// make_numeric_typmod_safe's 22023 (suppressible here: a silent
+        /// .decimal() call yields nothing, as PostgreSQL's soft error).
+        fn typmodFail(ctx: *const Context, comptime format: []const u8, value: i64) Error {
+            if (ctx.session.report) |report| _ = report.begin(error.NonNumericSqlJsonItem).message(format, .{value}).state("22023");
+            return error.NonNumericSqlJsonItem;
+        }
+
+        fn nanFail(ctx: *const Context, which: Method) Error {
+            return fail(ctx, error.NonNumericSqlJsonItem, "NaN or Infinity is not allowed for jsonpath item method .{s}()", .{method_names[@intFromEnum(which)]});
+        }
+
+        /// numeric_out of a number item (its text in an error message).
+        fn numberText(item: Item, buffer: *[numeric.format_bytes]u8) []const u8 {
+            const value = numberOf(item);
+            return N.format(&value, buffer) catch "";
         }
 
         const Mark = struct { items: usize, scratch: usize, kept: usize };
@@ -1419,7 +1624,7 @@ pub fn Engine(comptime config: types.Config) type {
                         return found;
                     }
                     if (ctx.lax) return next(ctx, node, item, sink);
-                    if (!ctx.ignore_structural) return error.SqlJsonArrayNotFound;
+                    if (!ctx.ignore_structural) return fail(ctx, error.SqlJsonArrayNotFound, "jsonpath wildcard array accessor can only be applied to an array", .{});
                     return false;
                 },
                 .index_array => return indexArray(ctx, node, item, sink),
@@ -1446,10 +1651,10 @@ pub fn Engine(comptime config: types.Config) type {
 
         fn variable(ctx: *Context, node: *const Node) Error!Item {
             const name = ctx.path.bytes(node);
-            const object = ctx.vars orelse return error.UndefinedObject;
+            const object = ctx.vars orelse return fail(ctx, error.UndefinedObject, "could not find jsonpath variable \"{s}\"", .{name});
             var members = jsonb.Members.init(object, 0);
             while (members.next()) |member| if (types.same(member.key, name)) return .{ .bytes = object, .at = member.value };
-            return error.UndefinedObject;
+            return fail(ctx, error.UndefinedObject, "could not find jsonpath variable \"{s}\"", .{name});
         }
 
         fn literal(ctx: *Context, node: *const Node) Error!Item {
@@ -1479,7 +1684,7 @@ pub fn Engine(comptime config: types.Config) type {
                     while (members.next()) |member| {
                         if (types.same(member.key, key)) return next(ctx, node, .{ .bytes = item.bytes, .at = member.value }, sink);
                     }
-                    if (!ctx.ignore_structural) return error.SqlJsonMemberNotFound;
+                    if (!ctx.ignore_structural) return fail(ctx, error.SqlJsonMemberNotFound, "JSON object does not contain key \"{s}\"", .{key});
                     return false;
                 },
                 .array => if (unwrap) {
@@ -1493,7 +1698,7 @@ pub fn Engine(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            if (!ctx.ignore_structural) return error.SqlJsonMemberNotFound;
+            if (!ctx.ignore_structural) return fail(ctx, error.SqlJsonMemberNotFound, "jsonpath member accessor can only be applied to an object", .{});
             return false;
         }
 
@@ -1509,7 +1714,7 @@ pub fn Engine(comptime config: types.Config) type {
                 }
                 return found;
             }
-            if (!ctx.ignore_structural) return error.SqlJsonObjectNotFound;
+            if (!ctx.ignore_structural) return fail(ctx, error.SqlJsonObjectNotFound, "jsonpath wildcard member accessor can only be applied to an object", .{});
             return false;
         }
 
@@ -1525,10 +1730,10 @@ pub fn Engine(comptime config: types.Config) type {
             const at = mark(ctx);
             defer release(ctx, at);
             const range = try collect(ctx, id, item, false);
-            if (range.end - range.start != 1 or tagOf(ctx.items[range.start]) != .number) return error.InvalidSqlJsonSubscript;
+            if (range.end - range.start != 1 or tagOf(ctx.items[range.start]) != .number) return fail(ctx, error.InvalidSqlJsonSubscript, "jsonpath array subscript is not a single numeric value", .{});
             const value = numberOf(ctx.items[range.start]);
             const whole = try N.trunc(&value, 0);
-            return N.toInt(&whole, -2147483648, 2147483647) catch error.InvalidSqlJsonSubscript;
+            return N.toInt(&whole, -2147483648, 2147483647) catch fail(ctx, error.InvalidSqlJsonSubscript, "jsonpath array subscript is out of integer range", .{});
         }
 
         fn indexArray(ctx: *Context, node: *const Node, item: Item, sink: *const Sink) Error!bool {
@@ -1537,7 +1742,7 @@ pub fn Engine(comptime config: types.Config) type {
             if (array) {
                 size = @intCast(jsonb.countAt(item.bytes, item.at));
             } else if (!ctx.lax) {
-                if (!ctx.ignore_structural) return error.SqlJsonArrayNotFound;
+                if (!ctx.ignore_structural) return fail(ctx, error.SqlJsonArrayNotFound, "jsonpath array accessor can only be applied to an array", .{});
                 return false;
             }
             const saved = ctx.array_size;
@@ -1549,7 +1754,7 @@ pub fn Engine(comptime config: types.Config) type {
                 const s = &ctx.path.nodes[subscript];
                 var from = try arrayIndex(ctx, s.a, item);
                 var to = if (s.b != none) try arrayIndex(ctx, s.b, item) else from;
-                if (!ctx.ignore_structural and (from < 0 or from > to or to >= size)) return error.InvalidSqlJsonSubscript;
+                if (!ctx.ignore_structural and (from < 0 or from > to or to >= size)) return fail(ctx, error.InvalidSqlJsonSubscript, "jsonpath array subscript is out of bounds", .{});
                 if (from < 0) from = 0;
                 if (to >= size) to = size - 1;
                 var index = from;
@@ -1663,8 +1868,10 @@ pub fn Engine(comptime config: types.Config) type {
             errdefer release(ctx, at);
             const left = try collect(ctx, node.a, item, true);
             const right = try collect(ctx, node.b, item, true);
-            if (left.end - left.start != 1 or tagOf(ctx.items[left.start]) != .number) return error.SingletonSqlJsonItemRequired;
-            if (right.end - right.start != 1 or tagOf(ctx.items[right.start]) != .number) return error.SingletonSqlJsonItemRequired;
+            if (left.end - left.start != 1 or tagOf(ctx.items[left.start]) != .number)
+                return fail(ctx, error.SingletonSqlJsonItemRequired, "left operand of jsonpath operator {s} is not a single numeric value", .{operatorName(node.kind)});
+            if (right.end - right.start != 1 or tagOf(ctx.items[right.start]) != .number)
+                return fail(ctx, error.SingletonSqlJsonItemRequired, "right operand of jsonpath operator {s} is not a single numeric value", .{operatorName(node.kind)});
             const a = numberOf(ctx.items[left.start]);
             const b = numberOf(ctx.items[right.start]);
             const value = switch (node.kind) {
@@ -1684,7 +1891,7 @@ pub fn Engine(comptime config: types.Config) type {
 
         fn unaryApply(unary: *Unary, operand: Item) Error!void {
             const ctx = unary.ctx;
-            if (tagOf(operand) != .number) return error.SqlJsonNumberNotFound;
+            if (tagOf(operand) != .number) return fail(ctx, error.SqlJsonNumberNotFound, "operand of unary jsonpath operator {s} is not a numeric value", .{if (unary.node.kind == .plus) "+" else "-"});
             if (unary.node.kind == .plus) {
                 unary.found = try next(ctx, unary.node, operand, unary.sink) or unary.found;
                 return;
@@ -1744,7 +1951,7 @@ pub fn Engine(comptime config: types.Config) type {
                     if (tag == .array) {
                         size = @intCast(jsonb.countAt(item.bytes, item.at));
                     } else if (!ctx.lax) {
-                        if (!ctx.ignore_structural) return error.SqlJsonArrayNotFound;
+                        if (!ctx.ignore_structural) return methodFail(ctx, error.SqlJsonArrayNotFound, .size, "an array");
                         return false;
                     }
                     const at = ctx.scratch.len;
@@ -1770,7 +1977,7 @@ pub fn Engine(comptime config: types.Config) type {
             var result = item;
             switch (node.method) {
                 .abs, .floor, .ceiling => {
-                    if (tag != .number) return error.NonNumericSqlJsonItem;
+                    if (tag != .number) return methodFail(ctx, error.NonNumericSqlJsonItem, node.method, "a numeric value");
                     const value = numberOf(item);
                     const computed = switch (node.method) {
                         .abs => N.absolute(&value),
@@ -1782,15 +1989,12 @@ pub fn Engine(comptime config: types.Config) type {
                 .double => {
                     var buffer: [numeric.format_bytes]u8 = undefined;
                     const text = switch (tag) {
-                        .number => blk: {
-                            const value = numberOf(item);
-                            break :blk try N.format(&value, &buffer);
-                        },
+                        .number => numberText(item, &buffer),
                         .string => stringOf(item),
-                        else => return error.NonNumericSqlJsonItem,
+                        else => return methodFail(ctx, error.NonNumericSqlJsonItem, .double, "a string or numeric value"),
                     };
-                    const double = float_text.parse(f64, text) catch return error.NonNumericSqlJsonItem;
-                    if (double != double or float_text.isInf(double)) return error.NonNumericSqlJsonItem;
+                    const double = float_text.parse(f64, text) catch return argumentFail(ctx, .double, text, "double precision");
+                    if (double != double or float_text.isInf(double)) return nanFail(ctx, .double);
                     if (tag == .string) {
                         const converted = try Io.cast(.{ .float8 = double }, .float8, .numeric, -1, ctx.session);
                         result = try numberItem(ctx, &converted.numeric);
@@ -1798,34 +2002,53 @@ pub fn Engine(comptime config: types.Config) type {
                 },
                 .number, .decimal => {
                     var value: numeric.Numeric = undefined;
+                    var buffer: [numeric.format_bytes]u8 = undefined;
+                    var text: []const u8 = "";
                     switch (tag) {
-                        .number => value = numberOf(item),
-                        .string => {
-                            value = N.parse(stringOf(item)) catch return error.NonNumericSqlJsonItem;
-                            if (value.special != .finite) return error.NonNumericSqlJsonItem;
+                        .number => {
+                            value = numberOf(item);
+                            text = numberText(item, &buffer);
                         },
-                        else => return error.NonNumericSqlJsonItem,
+                        .string => {
+                            text = stringOf(item);
+                            value = N.parse(text) catch return argumentFail(ctx, node.method, text, "numeric");
+                            if (value.special != .finite) return nanFail(ctx, node.method);
+                        },
+                        else => return methodFail(ctx, error.NonNumericSqlJsonItem, node.method, "a string or numeric value"),
                     }
                     if (node.method == .decimal and node.a != none) {
+                        const int4_low: i64 = -2147483648;
+                        const int4_high: i64 = 2147483647;
                         const precision = N.parse(ctx.path.bytes(&ctx.path.nodes[node.a])) catch return error.InvalidParameterValue;
-                        const scale_value: numeric.Numeric = if (node.b != none) (N.parse(ctx.path.bytes(&ctx.path.nodes[node.b])) catch return error.InvalidParameterValue) else .{};
-                        const p = N.toInt(&precision, 1, 1000) catch return error.InvalidParameterValue;
-                        const s = N.toInt(&scale_value, -1000, 1000) catch return error.InvalidParameterValue;
+                        const p = N.toInt(&precision, int4_low, int4_high) catch
+                            return fail(ctx, error.NonNumericSqlJsonItem, "precision of jsonpath item method .{s}() is out of range for type integer", .{method_names[@intFromEnum(node.method)]});
+                        var s: i64 = 0;
+                        if (node.b != none) {
+                            const scale_value = N.parse(ctx.path.bytes(&ctx.path.nodes[node.b])) catch return error.InvalidParameterValue;
+                            s = N.toInt(&scale_value, int4_low, int4_high) catch
+                                return fail(ctx, error.NonNumericSqlJsonItem, "scale of jsonpath item method .{s}() is out of range for type integer", .{method_names[@intFromEnum(node.method)]});
+                        }
+                        // make_numeric_typmod_safe (22023; a silent call
+                        // suppresses it).
+                        if (p < 1 or p > 1000) return typmodFail(ctx, "NUMERIC precision {d} must be between 1 and 1000", p);
+                        if (s < -1000 or s > 1000) return typmodFail(ctx, "NUMERIC scale {d} must be between -1000 and 1000", s);
                         const typmod = N.encodeTypmod(@intCast(p), @intCast(s)) catch return error.InvalidParameterValue;
-                        value = N.applyTypmod(&value, typmod) catch return error.NonNumericSqlJsonItem;
+                        value = N.applyTypmod(&value, typmod) catch return argumentFail(ctx, node.method, text, "numeric");
                     }
                     result = try numberItem(ctx, &value);
                 },
                 .integer, .bigint => {
                     const low: i64 = if (node.method == .integer) -2147483648 else -9223372036854775808;
                     const high: i64 = if (node.method == .integer) 2147483647 else 9223372036854775807;
+                    const type_name: []const u8 = if (node.method == .integer) "integer" else "bigint";
+                    var buffer: [numeric.format_bytes]u8 = undefined;
                     const whole: i64 = switch (tag) {
                         .number => blk: {
                             const value = numberOf(item);
-                            break :blk N.toInt(&value, low, high) catch return error.NonNumericSqlJsonItem;
+                            break :blk N.toInt(&value, low, high) catch return argumentFail(ctx, node.method, numberText(item, &buffer), type_name);
                         },
-                        .string => expr_module.parseInteger(stringOf(item), if (node.method == .integer) .int4 else .int8) catch return error.NonNumericSqlJsonItem,
-                        else => return error.NonNumericSqlJsonItem,
+                        .string => expr_module.parseInteger(stringOf(item), if (node.method == .integer) .int4 else .int8) catch return argumentFail(ctx, node.method, stringOf(item), type_name),
+                        else => return methodFail(ctx, error.NonNumericSqlJsonItem, node.method, "a string or numeric value"),
                     };
                     const value = N.fromInt(whole);
                     result = try numberItem(ctx, &value);
@@ -1840,22 +2063,23 @@ pub fn Engine(comptime config: types.Config) type {
                         .string => stringOf(item),
                         .true_value => "true",
                         .false_value => "false",
-                        else => return error.NonNumericSqlJsonItem,
+                        else => return methodFail(ctx, error.NonNumericSqlJsonItem, .string, "a boolean, string, numeric, or datetime value"),
                     };
                     result = try stringItem(ctx, text);
                 },
                 .boolean => {
+                    var buffer: [numeric.format_bytes]u8 = undefined;
                     const truth: bool = switch (tag) {
                         .true_value => true,
                         .false_value => false,
                         .number => blk: {
-                            const value = numberOf(item);
-                            const whole = N.trunc(&value, 0) catch return error.NonNumericSqlJsonItem;
-                            if (numeric.compareValues(&whole, &value) != 0) return error.NonNumericSqlJsonItem;
-                            break :blk !value.isZero();
+                            // int4in of numeric_out's text.
+                            const text = numberText(item, &buffer);
+                            const whole = expr_module.parseInteger(text, .int4) catch return argumentFail(ctx, .boolean, text, "boolean");
+                            break :blk whole != 0;
                         },
-                        .string => expr_module.parseBoolean(stringOf(item)) catch return error.NonNumericSqlJsonItem,
-                        else => return error.NonNumericSqlJsonItem,
+                        .string => expr_module.parseBoolean(stringOf(item)) catch return argumentFail(ctx, .boolean, stringOf(item), "boolean"),
+                        else => return methodFail(ctx, error.NonNumericSqlJsonItem, .boolean, "a boolean, string, or numeric value"),
                     };
                     result = try tagItem(ctx, if (truth) .true_value else .false_value);
                 },
@@ -1876,8 +2100,17 @@ pub fn Engine(comptime config: types.Config) type {
 
         /// checkTimezoneIsUsedForCast: a conversion that needs the session
         /// time zone is 0A000 outside the *_tz functions.
-        fn needsZone(ctx: *const Context) Error!void {
-            if (!ctx.use_tz) return error.UnsupportedStatement;
+        fn needsZone(ctx: *const Context, from: []const u8, to: []const u8) Error!void {
+            if (ctx.use_tz) return;
+            if (ctx.session.report) |report| _ = report.begin(error.UnsupportedStatement).message("cannot convert value from {s} to {s} without time zone usage", .{ from, to })
+                .hint("Use *_tz() function for time zone support.", .{});
+            return error.UnsupportedStatement;
+        }
+
+        /// A datetime method's input its formats do not fit (22031, as
+        /// PostgreSQL's executeDateTimeMethod words it).
+        fn formatFail(ctx: *const Context, name: []const u8, text: []const u8) Error {
+            return fail(ctx, error.InvalidArgumentForSqlJsonDatetimeFunction, "{s} format is not recognized: \"{s}\"", .{ name, text });
         }
 
         /// Seconds west of UTC the session zone has at local time `local`.
@@ -1890,7 +2123,8 @@ pub fn Engine(comptime config: types.Config) type {
         /// .timestamp([p]) and .timestamp_tz([p]) of a string: the value
         /// in its best fitting type, converted to the method's type.
         fn datetimeMethod(ctx: *Context, node: *const Node, item: Item, sink: *const Sink) Error!bool {
-            if (tagOf(item) != .string or item.dt.kind != null) return error.InvalidArgumentForSqlJsonDatetimeFunction;
+            if (tagOf(item) != .string or item.dt.kind != null) return methodFail(ctx, error.InvalidArgumentForSqlJsonDatetimeFunction, node.method, "a string");
+            const name = method_names[@intFromEnum(node.method)];
             const text = stringOf(item);
             var precision: i32 = -1;
             var parsed: formats.Datetime = undefined;
@@ -1899,7 +2133,8 @@ pub fn Engine(comptime config: types.Config) type {
             } else {
                 if (node.method != .datetime and node.method != .date and node.a != none) {
                     const value = N.parse(ctx.path.bytes(&ctx.path.nodes[node.a])) catch return error.InvalidArgumentForSqlJsonDatetimeFunction;
-                    const whole = N.toInt(&value, -2147483648, 2147483647) catch return error.InvalidArgumentForSqlJsonDatetimeFunction;
+                    const whole = N.toInt(&value, -2147483648, 2147483647) catch
+                        return fail(ctx, error.InvalidArgumentForSqlJsonDatetimeFunction, "time precision of jsonpath item method .{s}() is out of range for type integer", .{name});
                     if (whole < 0) return error.InvalidParameterValue;
                     // Above 6 is reduced to 6 (PostgreSQL warns).
                     precision = @intCast(@min(whole, 6));
@@ -1914,33 +2149,38 @@ pub fn Engine(comptime config: types.Config) type {
                     found = true;
                     break;
                 }
-                if (!found) return error.InvalidArgumentForSqlJsonDatetimeFunction;
+                if (!found) {
+                    if (node.method != .datetime) return formatFail(ctx, name, text);
+                    if (ctx.session.report) |report| _ = report.begin(error.InvalidArgumentForSqlJsonDatetimeFunction).message("datetime format is not recognized: \"{s}\"", .{text})
+                        .hint("Use a datetime template argument to specify the input data format.", .{});
+                    return error.InvalidArgumentForSqlJsonDatetimeFunction;
+                }
             }
             var result: Datetime = .{ .kind = parsed.kind, .value = parsed.value, .tz = parsed.tz };
             switch (node.method) {
                 .date => switch (parsed.kind) {
                     .date => {},
-                    .time, .timetz => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .time, .timetz => return formatFail(ctx, name, text),
                     .timestamp => result.value = @divFloor(parsed.value, temporal.usecs_per_day),
                     .timestamptz => {
-                        try needsZone(ctx);
+                        try needsZone(ctx, "timestamptz", "date");
                         result.value = @divFloor(temporal.toLocal(&ctx.session.zone, parsed.value), temporal.usecs_per_day);
                     },
                 },
                 .time => switch (parsed.kind) {
-                    .date => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .date => return formatFail(ctx, name, text),
                     .time => {},
-                    .timetz => try needsZone(ctx),
+                    .timetz => try needsZone(ctx, "timetz", "time"),
                     .timestamp => result.value = @mod(parsed.value, temporal.usecs_per_day),
                     .timestamptz => {
-                        try needsZone(ctx);
+                        try needsZone(ctx, "timestamptz", "time");
                         result.value = @mod(temporal.toLocal(&ctx.session.zone, parsed.value), temporal.usecs_per_day);
                     },
                 },
                 .time_tz => switch (parsed.kind) {
-                    .date, .timestamp => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .date, .timestamp => return formatFail(ctx, name, text),
                     .time => {
-                        try needsZone(ctx);
+                        try needsZone(ctx, "time", "timetz");
                         const now = ctx.session.transaction_us orelse ctx.session.statement_us orelse 0;
                         const today = @divFloor(temporal.toLocal(&ctx.session.zone, now), temporal.usecs_per_day);
                         result.tz = try sessionWest(ctx, today * temporal.usecs_per_day + parsed.value);
@@ -1955,23 +2195,23 @@ pub fn Engine(comptime config: types.Config) type {
                 },
                 .timestamp => switch (parsed.kind) {
                     .date => result.value = try temporal.dateToTimestamp(@intCast(parsed.value)),
-                    .time, .timetz => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .time, .timetz => return formatFail(ctx, name, text),
                     .timestamp => {},
                     .timestamptz => {
-                        try needsZone(ctx);
+                        try needsZone(ctx, "timestamptz", "timestamp");
                         result.value = temporal.toLocal(&ctx.session.zone, parsed.value);
                     },
                 },
                 .timestamp_tz => switch (parsed.kind) {
                     .date => {
-                        try needsZone(ctx);
+                        try needsZone(ctx, "date", "timestamptz");
                         const local = try temporal.dateToTimestamp(@intCast(parsed.value));
                         result.tz = try sessionWest(ctx, local);
                         result.value = local + @as(i64, result.tz) * temporal.usecs_per_second;
                     },
-                    .time, .timetz => return error.InvalidArgumentForSqlJsonDatetimeFunction,
+                    .time, .timetz => return formatFail(ctx, name, text),
                     .timestamp => {
-                        try needsZone(ctx);
+                        try needsZone(ctx, "timestamp", "timestamptz");
                         result.tz = try sessionWest(ctx, parsed.value);
                         result.value = parsed.value + @as(i64, result.tz) * temporal.usecs_per_second;
                     },
@@ -2043,7 +2283,7 @@ pub fn Engine(comptime config: types.Config) type {
 
         /// time -> timetz in the session zone (castTimeToTimeTz).
         fn timeZoneOf(ctx: *const Context, us: i64) Error!i32 {
-            try needsZone(ctx);
+            try needsZone(ctx, "time", "timetz");
             const now = ctx.session.transaction_us orelse ctx.session.statement_us orelse 0;
             const today = @divFloor(temporal.toLocal(&ctx.session.zone, now), temporal.usecs_per_day);
             return sessionWest(ctx, today * temporal.usecs_per_day + us);
@@ -2058,7 +2298,7 @@ pub fn Engine(comptime config: types.Config) type {
                 else => return value.value,
             };
             if (other != .timestamptz) return local;
-            try needsZone(ctx);
+            try needsZone(ctx, if (kind == .date) "date" else "timestamp", "timestamptz");
             return temporal.toUtc(&ctx.session.zone, local);
         }
 
@@ -2068,7 +2308,7 @@ pub fn Engine(comptime config: types.Config) type {
         /// base object's id times 10^10. Each generated object is a new
         /// base object.
         fn keyValue(ctx: *Context, node: *const Node, item: Item, sink: *const Sink) Error!bool {
-            if (tagOf(item) != .object) return error.SqlJsonObjectNotFound;
+            if (tagOf(item) != .object) return methodFail(ctx, error.SqlJsonObjectNotFound, .keyvalue, "an object");
             if (jsonb.countAt(item.bytes, item.at) == 0) return false;
             var offset: i64 = 0;
             if (item.bytes.ptr == ctx.base_bytes.ptr) offset = layoutOffset(item.bytes, ctx.base_at, item.at) orelse 0;

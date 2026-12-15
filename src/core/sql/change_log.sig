@@ -560,6 +560,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .xml => 27,
                     .tsvector => 28,
                     .tsquery => 29,
+                    // A path or polygon longer than a cell: geo's tag 41.
+                    .geo => 41,
                     // A long numeric: inner tag 6, dscale and sign first.
                     .numeric => {
                         const number = &cell.numeric;
@@ -1643,6 +1645,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     return false;
                 }
 
+                /// A live rule (COMMENT ON RULE).
+                pub fn objectRuleLive(self: *const @This(), oid: u32) bool {
+                    for (&self.scratch.objects.objects) |*object| if (object.live and object.class == .rule and object.oid == oid) return true;
+                    return false;
+                }
+
                 pub fn objectPrivateSchemaOwner(self: *const @This(), oid: u32) ?u32 {
                     for (&self.scratch.schemas) |*schema| {
                         if (schema.live and schema.private_usage and schema.oid == oid) return schema.owner;
@@ -2108,7 +2116,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 return .{ .numeric = out };
             }
             const len: usize = try reader.int(u32);
-            if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27 and inner != 28 and inner != 29) return error.InvalidChangeRecord;
+            if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27 and inner != 28 and inner != 29 and inner != 41) return error.InvalidChangeRecord;
             const bytes = try reader.take(len);
             if (len > config.max_value_bytes) return error.ChangeRecordConflict;
             if (len > config.text_bytes and comptime config.text_bytes < @sizeOf(usize)) return error.ChangeRecordConflict;
@@ -2130,6 +2138,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     }
                     if (!TS.canonicalQuery(bytes)) return error.InvalidChangeRecord;
                     break :blk .{ .tsquery = text };
+                },
+                41 => blk: {
+                    if (!@import("geometry.sig").valid(bytes)) return error.InvalidChangeRecord;
+                    break :blk .{ .geo = text };
                 },
                 else => .{ .xml = text },
             };
