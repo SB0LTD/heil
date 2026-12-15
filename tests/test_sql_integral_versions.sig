@@ -596,6 +596,20 @@ fn typedSlots() !void {
         try check(result.row(0)[0].integer == 201 and result.row(0)[1].integer == 6 and result.row(0)[2].integer == 205);
         try check(result.row(1)[0].integer == 1 and result.row(1)[1].integer == 1);
     }
+
+    // tsvector and tsquery values longer than a cell (ddl-objects lane):
+    // stored out of line (value tag 51, inner tags 28 and 29) and rebuilt
+    // by replay.
+    try changeOn(primary, replica, "DROP TABLE recs");
+    try changeOn(primary, replica, "CREATE TABLE longts (id INT PRIMARY KEY, v TSVECTOR, q TSQUERY)");
+    try changeOn(primary, replica, "INSERT INTO longts SELECT 1, string_agg('w' || x, ' ')::tsvector, (SELECT string_agg('w' || x || repeat('q', 30), ' | ')::tsquery FROM generate_series(1, 8) x) FROM generate_series(1, 200) x");
+    primary.collectValues();
+    replica.collectValues();
+    for ([_]*DB{ primary, replica }) |store| {
+        try execute(store, "SELECT length(v), v @@ 'w150'::tsquery, v @@ q, length(q::text) > 200, q @> ('w7' || repeat('q', 30))::tsquery FROM longts");
+        const row = result.cells[0..];
+        try check(row[0].integer == 200 and row[1].boolean and !row[2].boolean and row[3].boolean and row[4].boolean);
+    }
 }
 
 fn mixedPayloads() !void {

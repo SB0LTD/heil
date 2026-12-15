@@ -1354,11 +1354,6 @@ fn textSearch() !void {
     try rejects("SELECT tsquery_phrase('a'::tsquery, 'b'::tsquery, -1)", error.InvalidParameterValue);
     try rejects("SELECT * FROM ts_parse('nope', 'x')", error.UndefinedObject);
 
-    // A tsvector longer than a cell's inline bytes is stored out of line.
-    try exec("CREATE TABLE longtsv(id INT PRIMARY KEY, tsv TSVECTOR)");
-    try exec("INSERT INTO longtsv SELECT 1, string_agg('w' || x, ' ')::tsvector FROM generate_series(1, 200) x");
-    try rows("SELECT length(tsv), tsv @@ 'w150'::tsquery FROM longtsv", "200|t");
-    try exec("DROP TABLE longtsv");
 
     // Wire: text both ways, and PostgreSQL's binary forms (tsvectorsend /
     // tsvectorrecv, tsquerysend / tsqueryrecv; B11 wave 7, U-37). Bytes
