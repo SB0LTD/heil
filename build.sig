@@ -97,7 +97,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const test_all = try ctx.addStep("test", "Run all ZPM unit and compliance tests", &noopStep);
 
     // Core modules.
-    _ = try ctx.addModule("sql", "src/core/sql.sig");
+    // sql's normalize() reads the unicode module's tables: one module owns
+    // them, so a program may link both.
+    _ = try ctx.addModule("unicode", "src/core/unicode/unicode.sig");
+    const sql_module = try ctx.addModule("sql", "src/core/sql.sig");
+    try wire(ctx, sql_module, "unicode", "src/core/unicode/unicode.sig");
     _ = try ctx.addModule("db_store", "src/db/store.sig");
     // Contracts may import this public module; register it before those steps.
     _ = try ctx.addModule("math", "src/core/math.sig");
@@ -1298,7 +1302,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
 
     // ── Unicode text (UAX #29 characters, UAX #15 NFC/NFD, case mapping) ──
-    _ = try ctx.addModule("unicode", "src/core/unicode/unicode.sig");
+    // (the unicode module is registered with the core modules, before sql)
     const test_unicode = try ctx.addStep("test-unicode", "Execute Unicode character, normalization and case contracts", &noopStep);
     try ctx.addDependency(test_all, test_unicode);
     _ = try addTest(ctx, test_unicode, "test-unicode-text", "src/core/unicode/unicode.sig", &.{});
