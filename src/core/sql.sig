@@ -24711,7 +24711,7 @@ pub fn Database(comptime config: Config) type {
             const plan = try self.target(slot, merge.table, version, snap, .write, &waits);
             const goal = switch (plan) {
                 .wait => return self.parkRow(slot, waits, merge.table, version, .write),
-                .authored => return error.CardinalityViolation,
+                .authored => return self.raiseWith(error.CardinalityViolation).message("MERGE command cannot affect row a second time", .{}).hint("Ensure that not more than one source row matches any one target row.", .{}).raise(),
                 .skip => return,
                 .ready => |newest| newest,
             };

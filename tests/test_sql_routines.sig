@@ -670,6 +670,14 @@ fn triggers() !void {
     try completes("DROP TABLE a", .drop_table, 0);
     try expect("SELECT tgname FROM pg_trigger ORDER BY tgname", "b_bs");
     try sameState(&.{ trigger_probe, proc_probe });
+    // A bare NEW / OLD is the whole row (PL/pgSQL row variables).
+    try run("CREATE TABLE w(id INT, v INT, seen TEXT)");
+    try run("CREATE FUNCTION whole() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN NEW.seen := format('%s', CASE WHEN TG_OP = 'UPDATE' THEN format('%s -> %s', OLD, NEW) ELSE format('%s', NEW) END); RETURN NEW; END$$");
+    try run("CREATE TRIGGER w_b BEFORE INSERT OR UPDATE ON w FOR EACH ROW EXECUTE FUNCTION whole()");
+    try completes("INSERT INTO w VALUES (1, 2, NULL)", .insert, 1);
+    try expect("SELECT seen FROM w", "(1,2,)");
+    try completes("UPDATE w SET v = 3", .update, 1);
+    try expect("SELECT seen FROM w", "(1,2,\"(1,2,)\") -> (1,3,\"(1,2,)\")");
 }
 
 // ---- rules ----------------------------------------------------------------------

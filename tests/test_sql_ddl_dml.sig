@@ -1254,5 +1254,20 @@ fn regressDml() !void {
     const fields = "SELECT id, (c).a, (c).b, (cs[1]).a FROM cf ORDER BY id";
     try rejectsSaying("UPDATE cf SET cf.id = 3", error.ColumnNotFound, "column \"cf\" of relation \"cf\" does not exist", null, fields, "1|5|y|NULL;2|NULL|z|7");
     try rejectsSaying("INSERT INTO cf (id, c.a) VALUES (3, DEFAULT)", error.UnsupportedStatement, "cannot set a subfield to DEFAULT", null, fields, "1|5|y|NULL;2|NULL|z|7");
-    try sameState(&.{ options, "SELECT key, fruit FROM kt ORDER BY key", arrays, fields });
+    // A field step then a subscript, twice on one column.
+    try run("CREATE TYPE cnest AS (n INT, tags TEXT[])");
+    try run("CREATE TABLE cn (c cnest)");
+    try affects("INSERT INTO cn (c.tags[1], c.tags[2]) VALUES ('p', 'q') RETURNING (c).tags", 1, "{p,q}");
+    // RETURNING (new).* expands the row image's fields.
+    try affects("UPDATE cf SET id = 4 WHERE id = 2 RETURNING (old).id, (new).*", 1, "2|4|(,z)|{\"(7,)\"}");
+    // ON CONFLICT inference and MERGE: PostgreSQL's messages.
+    try run("CREATE TABLE oc (k INT, v TEXT)");
+    const oc = "SELECT k, v FROM oc ORDER BY k";
+    try rejectsSaying("INSERT INTO oc VALUES (1, 'a') ON CONFLICT (k) DO NOTHING", error.InvalidColumnReference, "there is no unique or exclusion constraint matching the ON CONFLICT specification", null, oc, "");
+    try rejectsSaying("INSERT INTO oc VALUES (1, 'a') ON CONFLICT (kk) DO NOTHING", error.ColumnNotFound, "column \"kk\" does not exist", null, oc, "");
+    try rejectsSaying("INSERT INTO oc VALUES (1, 'a') ON CONFLICT DO UPDATE SET v = 'b'", error.Syntax, "ON CONFLICT DO UPDATE requires inference specification or constraint name", null, oc, "");
+    try affects("INSERT INTO oc VALUES (1, 'a')", 1, "");
+    try rejectsSaying("MERGE INTO oc t USING (VALUES (1), (1)) s(k) ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = 'x'", error.CardinalityViolation, "MERGE command cannot affect row a second time", null, oc, "1|a");
+    try rejectsSaying("MERGE INTO oc t USING (VALUES (1)) s(k) ON t.k = s.k WHEN MATCHED THEN DELETE WHEN MATCHED AND t.v = 'a' THEN DELETE", error.Syntax, "unreachable WHEN clause specified after unconditional WHEN clause", null, oc, "1|a");
+    try sameState(&.{ options, "SELECT key, fruit FROM kt ORDER BY key", arrays, fields, oc, "SELECT c FROM cn" });
 }

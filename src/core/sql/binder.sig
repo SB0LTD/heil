@@ -537,6 +537,11 @@ pub fn Binder(comptime config: types.Config) type {
 
         pub const Arbiter = union(enum) { primary, constraint: usize, index: usize, any };
 
+        /// infer_arbiter_indexes found no arbiter (42P10).
+        fn noArbiter(context: *const Context) Error {
+            return fail(context, error.InvalidColumnReference).message("there is no unique or exclusion constraint matching the ON CONFLICT specification", .{}).raise();
+        }
+
         /// The unique index whose key columns are exactly `used` (42P10 when
         /// none); deferrable constraints are not arbiters (42809).
         fn inferArbiter(context: *const Context, table: usize, entry: *const S.Table, used: *const [config.columns]bool, where: u16) Error!Arbiter {
@@ -7150,13 +7155,22 @@ pub fn Binder(comptime config: types.Config) type {
                 };
             } else if (conflict.columns.len + conflict.expressions.len != 0) {
                 var used: [config.columns]bool = @splat(false);
-                for (context.pool.namesOf(conflict.columns)) |ident| used[try columnIndex(context, entry, ident)] = true;
+                for (context.pool.namesOf(conflict.columns)) |ident| {
+                    // The inference element is an expression over the
+                    // table: PostgreSQL's plain "does not exist" (42703).
+                    const column = columnIndex(context, entry, ident) catch |err| {
+                        if (err != error.ColumnNotFound) return err;
+                        return fail(context, err).message("column \"{s}\" does not exist", .{toName(context, ident).slice()}).position(identStart(ident)).raise();
+                    };
+                    used[column] = true;
+                }
                 if (conflict.expressions.len != 0) {
                     // Expression elements infer a unique expression index
                     // (wave 6): every element matches, in any order.
                     const scope = tableScope(context, index);
                     for (context.pool.nodeListOf(conflict.expressions)) |id| try typeExpr(context, &scope, id);
-                    out.arbiter = try inferExpressionArbiter(context, index, entry, &used, context.pool.nodeListOf(conflict.expressions));
+                    out.arbiter = inferExpressionArbiter(context, index, entry, &used, context.pool.nodeListOf(conflict.expressions)) catch |err|
+                        return if (err == error.InvalidColumnReference) noArbiter(context) else err;
                 } else {
                     // The inference WHERE (B11 wave 7): bound over the table.
                     if (conflict.index_where != none) {
@@ -7164,9 +7178,12 @@ pub fn Binder(comptime config: types.Config) type {
                         try typeExpr(context, &scope, conflict.index_where);
                         try booleanArgument(context, conflict.index_where);
                     }
-                    out.arbiter = try inferArbiter(context, index, entry, &used, conflict.index_where);
+                    out.arbiter = inferArbiter(context, index, entry, &used, conflict.index_where) catch |err|
+                        return if (err == error.InvalidColumnReference) noArbiter(context) else err;
                 }
-            } else if (conflict.action == .update) return error.Syntax else {
+            } else if (conflict.action == .update) {
+                return fail(context, error.Syntax).message("ON CONFLICT DO UPDATE requires inference specification or constraint name", .{}).hint("For example, ON CONFLICT (column_name).", .{}).raise();
+            } else {
                 out.arbiter = .any;
             }
             out.action = conflict.action;
@@ -10117,6 +10134,21 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     continue;
                 }
+                if (!list.output and recordStar(context, target.expr)) {
+                    // `(a).*`: one output column per field.
+                    const width = try recordStarWidth(context, &scope, target.expr);
+                    for (0..width) |field_index| {
+                        if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                        const field = (try recordField(context, &scope, context.node(target.expr).a, null, field_index)) orelse return error.ColumnNotFound;
+                        const item = try recordStarField(context, &scope, target.expr, field_index);
+                        out.targets[out.count] = item;
+                        out.names[out.count] = literalName(field.name);
+                        out.types[out.count] = types.dataTypeOf(context.node(item).ty);
+                        out.typmods[out.count] = outputTypmod(context, item);
+                        out.count += 1;
+                    }
+                    continue;
+                }
                 if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
                 try valueExpr(context, &scope, target.expr);
                 out.targets[out.count] = target.expr;
@@ -10370,7 +10402,10 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (!found) return error.ColumnNotFound;
                 context.node(last).next = none;
-                updated = try context.pool.add(.{ .kind = .row_constructor, .b = head });
+                // ROW(...)::container type, so a later step on the same
+                // column reads its fields by name.
+                const row = try context.pool.add(.{ .kind = .row_constructor, .b = head });
+                updated = try context.pool.add(.{ .kind = .cast, .cast_type = .record, .typmod = shape.typmod, .a = row });
             } else {
                 // A copy of this step's subscripts (each target's own).
                 var subscripts: u16 = none;
@@ -12275,6 +12310,32 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return false;
             }
+            // A trigger's bare NEW / OLD: the whole row, typed as the
+            // table's row type (PL/pgSQL's row variables).
+            if (variables.record_table) |table| if (n.qualifier.len == 0 and !columnVisible(context, scope, wanted.slice())) {
+                const record: u8 = if (types.same(wanted.slice(), "new")) 1 else if (types.same(wanted.slice(), "old")) 2 else 0;
+                if (record != 0 and variables.find(wanted.slice()) == null) {
+                    const id = nodeIndex(context, n);
+                    var head: u16 = none;
+                    var last: u16 = none;
+                    for (table.columns[0..table.column_count], 0..) |*column, position| {
+                        const item = try context.pool.add(.{});
+                        bindVariableNode(context.node(item), record, 0, @intCast(position), types.typeOfData(column.data_type), column.typmod);
+                        if (last == none) head = item else context.node(last).next = item;
+                        last = item;
+                        try context.pool.raise(id, item);
+                    }
+                    const node = context.node(id);
+                    node.kind = .row_constructor;
+                    node.a = none;
+                    node.b = head;
+                    node.star = true;
+                    node.ty = .record;
+                    node.typmod = if (row_types.hasRowType(table.relkind)) @intCast(row_types.rowTypeOf(table.oid)) else -1;
+                    node.constant = false;
+                    return true;
+                }
+            };
             const index = variables.find(wanted.slice()) orelse return false;
             if (columnVisible(context, scope, wanted.slice())) {
                 if (variables.conflict_error) return error.AmbiguousColumn;
@@ -20120,6 +20181,15 @@ pub fn Binder(comptime config: types.Config) type {
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
             out.on = try bindWhere(context, &scope, merge.on);
             try bindChecks(context, index, entry, &out.checks);
+            // transformMergeStmt: after an unconditional WHEN of one kind
+            // (MATCHED, NOT MATCHED BY SOURCE, NOT MATCHED [BY TARGET]),
+            // another of that kind never runs (42601).
+            var unconditional: [3]bool = @splat(false);
+            for (merge.whens[0..merge.when_count]) |*when| {
+                const kind: usize = if (!when.matched) 2 else if (when.by_source) 1 else 0;
+                if (unconditional[kind]) return fail(context, error.Syntax).message("unreachable WHEN clause specified after unconditional WHEN clause", .{}).raise();
+                if (when.condition == none) unconditional[kind] = true;
+            }
             for (merge.whens[0..merge.when_count]) |*when| {
                 var bound: MergeWhen = .{ .matched = when.matched, .by_source = when.by_source, .action = when.action };
                 if (when.condition != none) bound.condition = try bindWhere(context, &scope, when.condition);
