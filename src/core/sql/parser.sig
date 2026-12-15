@@ -5495,7 +5495,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const after = try self.peek();
                 // COLLATE and SIMILAR (not lexer keywords) continue the expression.
                 if (ends(after) and !wordIs(self.source, after, "collate") and !wordIs(self.source, after, "similar") and
-                    !wordIs(self.source, after, "operator") and !(typeWord(self.current) and multiwordType(self.current, after))) {
+                    !wordIs(self.source, after, "operator") and !wordIs(self.source, after, "isnull") and !wordIs(self.source, after, "notnull") and !(typeWord(self.current) and multiwordType(self.current, after))) {
                     const name = try self.identifier();
                     return self.pool.add(.{ .kind = .column, .name = name });
                 }
@@ -5531,7 +5531,19 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn isExpr(self: *Self) Error!u16 {
             var left = try self.comparison();
-            while (try self.takeWord("IS")) {
+            while (true) {
+                // PostgreSQL's postfix ISNULL / NOTNULL (a_expr ISNULL).
+                if (self.tokens.dialect == .postgres) {
+                    if (try self.takeRaw("isnull")) {
+                        left = try self.pool.add(.{ .kind = .test_op, .test_kind = .is_null, .a = left });
+                        continue;
+                    }
+                    if (try self.takeRaw("notnull")) {
+                        left = try self.pool.add(.{ .kind = .test_op, .test_kind = .is_not_null, .a = left });
+                        continue;
+                    }
+                }
+                if (!try self.takeWord("IS")) break;
                 const negated = try self.takeWord("NOT");
                 if (try self.takeWord("DISTINCT")) {
                     try self.expectWord("FROM");
