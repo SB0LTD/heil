@@ -2467,6 +2467,15 @@ pub fn Eval(comptime config: types.Config) type {
         /// binder's field casts); an untyped field is text.
         fn evalRecord(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             if (n.ty != .record) return error.UnsupportedStatement;
+            // A whole-row reference to a FROM item an outer join
+            // NULL-extended is NULL, not a row of NULLs.
+            if (n.star and n.b != none) {
+                const first = node(ctx, n.b);
+                if (first.kind == .column and first.relation < config.relations + 1) {
+                    const owner = columnOwner(ctx, first);
+                    if (!(owner.row != null and first.relation == 0) and owner.tuple[first.relation] == null) return .null_value;
+                }
+            }
             // A record longer than a cell is out of line (value-heap lane);
             // a field may spill while it is written (held).
             var out: V.Text = .{};

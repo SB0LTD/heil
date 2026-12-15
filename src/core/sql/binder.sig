@@ -1222,6 +1222,9 @@ pub fn Binder(comptime config: types.Config) type {
             inside_window:bool=false,
             window_defs:u16=none,
             saw_aggregate: ?*bool = null,
+            /// The block is binding a LATERAL derived table of its FROM
+            /// clause: an aggregate of its own level is 42803 there.
+            from_clause: bool = false,
             ctes: ?*const CteEnv = null,
             /// Set-returning calls may appear (one select-list target): the
             /// count of those seen (wave 4 text-json).
@@ -4072,6 +4075,38 @@ pub fn Binder(comptime config: types.Config) type {
             if (scope.saw_aggregate) |flag| flag.* = true;
         }
 
+        /// PostgreSQL's check_agglevels_and_constraints: an aggregate whose
+        /// arguments read only enclosing blocks' columns belongs to the
+        /// nearest of those blocks; when that block is binding a LATERAL
+        /// derived table of its FROM clause, the call is 42803.
+        fn outerLevelAggregate(context: *const Context, scope: *const Scope, n: *const ast.Node) Error!void {
+            const level = @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
+            if (level == no_level or level == 0) return;
+            var owner: *const Scope = scope;
+            for (0..level) |_| owner = owner.parent orelse return;
+            if (owner.from_clause) return failAt(context, error.GroupingError, identStart(n.name)).message("aggregate functions are not allowed in FROM clause of their own query level", .{}).raise();
+        }
+
+        const no_level: u8 = 0xff;
+
+        /// The smallest query level of the columns `id` reads in its own
+        /// expression tree (sub-selects excluded), or no_level.
+        fn minimumLevel(context: *const Context, id: u16) u8 {
+            if (id == none) return no_level;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid => return n.level,
+                .scalar_subquery, .exists_subquery, .in_subquery => return no_level,
+                else => {},
+            }
+            var level = @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) level = @min(level, minimumLevel(context, item));
+            } else level = @min(level, minimumLevel(context, n.b));
+            return level;
+        }
+
         /// corr/covar/regr_*(Y, X): both float8 (implicit numeric casts),
         /// wrapped in one aggregate_pair input; DISTINCT pairs are not provided.
         fn typePairAggregate(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
@@ -4656,7 +4691,10 @@ pub fn Binder(comptime config: types.Config) type {
                 else => {},
             }
             const agg = aggregateKind(context, n);
-            if (agg != .none) return typeAggregate(context, scope, n, agg);
+            if (agg != .none) {
+                try typeAggregate(context, scope, n, agg);
+                return outerLevelAggregate(context, scope, n);
+            }
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
             // GREATEST/LEAST are grammar forms, not ordinary named functions.
             // GREATEST/LEAST and SQL-syntax calls (TRIM, POSITION) arrive bound.
@@ -9719,6 +9757,55 @@ pub fn Binder(comptime config: types.Config) type {
             return 0;
         }
 
+        /// checkWellFormedRecursion's type rule: the union of the terms must
+        /// keep the non-recursive term's type and typmod (42804).
+        fn recursiveColumnType(context: *const Context, l: *const Plan, r: *const Plan, column: usize, name: []const u8) Error!void {
+            const lt = l.tys[column];
+            const rt = r.tys[column];
+            const lmod = l.typmods[column];
+            var overall = lt;
+            var overall_mod = lmod;
+            if (rt == lt) {
+                // Only a declared typmod (numeric(p,s), varchar(n): >= 4)
+                // can be lost; types without one store 0 or -1.
+                if (lmod >= 4 and r.typmods[column] != lmod) overall_mod = -1;
+            } else if (value.integral(rt) and value.integral(lt)) {
+                return;
+            } else if (rt != .unknown and value.castable(lt, rt, .implicit) and !value.castable(rt, lt, .implicit)) {
+                overall = rt;
+                overall_mod = -1;
+            }
+            if (overall == lt and overall_mod == lmod) return;
+            var left_buffer: [64]u8 = undefined;
+            var overall_buffer: [64]u8 = undefined;
+            const located = if (leftmostStart(context, l.targets[column])) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch);
+            return located.message("recursive query \"{s}\" column {d} has type {s} in non-recursive term but type {s} overall", .{
+                name, column + 1, typeModText(lt, lmod, &left_buffer), typeModText(overall, overall_mod, &overall_buffer),
+            }).hint("Cast the output of the non-recursive term to the correct type.", .{}).raise();
+        }
+
+        /// The source offset of an expression's leftmost column (exprLocation
+        /// of a column or a cast of one), if any.
+        fn leftmostStart(context: *const Context, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .column => if (n.name.len != 0) identStart(n.name) else null,
+                .cast => leftmostStart(context, n.a),
+                else => null,
+            };
+        }
+
+        /// format_type_with_typemod for a numeric or character typmod.
+        fn typeModText(ty: ast.Type, typmod: i32, out: *[64]u8) []const u8 {
+            if (ty == .numeric and typmod >= 4) {
+                const packed_value = typmod - 4;
+                return std.fmt.bufPrint(out, "numeric({d},{d})", .{ (packed_value >> 16) & 0xffff, ((packed_value & 0x7ff) ^ 1024) - 1024 }) catch "numeric";
+            }
+            if (ty == .varchar and typmod >= 4) return std.fmt.bufPrint(out, "character varying({d})", .{typmod - 4}) catch "character varying";
+            return typeNameText(ty, out);
+        }
+
         /// format_type of a bound key type (messages).
         fn typeNameText(ty: ast.Type, out: *[64]u8) []const u8 {
             const data_type = types.dataTypeOf(ty);
@@ -12614,6 +12701,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (0..p.count) |column| {
                     const rt = r.tys[column];
                     const lt = p.tys[column];
+                    if (plans.ctes[id].referenced) try recursiveColumnType(context, l, r, column, plans.ctes[id].name.slice());
                     if (rt == lt or (value.integral(rt) and value.integral(lt))) continue;
                     if (rt != .unknown and !value.castable(rt, lt, .implicit)) return error.TypeMismatch;
                     try castColumn(context, right, column, lt);
@@ -12925,6 +13013,25 @@ pub fn Binder(comptime config: types.Config) type {
                 return true;
             }
             return false;
+        }
+
+        /// The name a JOIN ... USING alias shares with another FROM item of
+        /// this block (its own alias against earlier names, or this item's
+        /// name against an earlier USING alias), if any.
+        fn usingAliasConflict(context: *const Context, scope: *const Scope, rel: *const Relation, index: usize) ?V.Name {
+            const own: ?V.Name = if (rel.using_alias.len != 0) toName(context, rel.using_alias) else null;
+            if (own) |alias| if (rel.name.len != 0 and std.mem.eql(u8, alias.slice(), rel.name.slice())) return alias;
+            for (scope.rels[0..index]) |*other| {
+                if (own) |alias| {
+                    if (other.name.len != 0 and std.mem.eql(u8, other.name.slice(), alias.slice())) return alias;
+                    if (other.using_alias.len != 0 and std.mem.eql(u8, toName(context, other.using_alias).slice(), alias.slice())) return alias;
+                }
+                if (other.using_alias.len != 0 and rel.name.len != 0) {
+                    const earlier = toName(context, other.using_alias);
+                    if (std.mem.eql(u8, earlier.slice(), rel.name.slice())) return earlier;
+                }
+            }
+            return null;
         }
 
         fn correlatedSublink(context: *const Context, id: u16) bool {
@@ -13459,7 +13566,20 @@ pub fn Binder(comptime config: types.Config) type {
                     only = index;
                     break;
                 };
-                if (only == null) return error.TableNotFound;
+                if (only == null) {
+                    // `alias.*` of JOIN ... USING (...) AS alias: the merged columns.
+                    for (scope.rels[0..scope.rel_count], 0..) |*rel, index| {
+                        if (rel.using_alias.len == 0 or !types.same(toName(context, rel.using_alias).slice(), qualifier.slice())) continue;
+                        for (scope.using[0..scope.using_count]) |*entry| {
+                            if (entry.item != index) continue;
+                            const id = try context.pool.add(.{ .kind = .column });
+                            try bindUsing(context, scope, context.node(id), scope, 0, entry);
+                            try addTarget(context, p, id, entry.name);
+                        }
+                        return;
+                    }
+                    return error.TableNotFound;
+                }
             } else {
                 if (scope.rel_count == 0) return error.Syntax;
                 // A joined table lists each join's merged columns, then its
@@ -15113,7 +15233,9 @@ pub fn Binder(comptime config: types.Config) type {
                     const saved = scope.rel_first;
                     scope.rel_first = enclosingGroup(q, index);
                     plans.sublink = .lateral;
+                    scope.from_clause = true;
                     const child = bindPlan(context, item.query, &scope, env, false);
+                    scope.from_clause = false;
                     plans.sublink = .none;
                     scope.rel_first = saved;
                     rel.plan = try child;
@@ -15200,6 +15322,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (item.column_aliases != none) try applyColumnAliases(context, item, &rel, &source);
                 if (item.using_alias) |alias| rel.using_alias = alias;
                 if (nameConflict(&scope, &rel, index)) return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{rel.name.slice()}).raise();
+                // A JOIN ... USING alias shares the FROM namespace with the
+                // relation names (checkNameSpaceConflicts).
+                if (usingAliasConflict(context, &scope, &rel, index)) |name| return fail(context, error.DuplicateAlias).message("table name \"{s}\" specified more than once", .{name.slice()}).raise();
                 scope.rels[index] = rel;
                 scope.rel_count = index + 1;
                 plans.items[id].sources[index] = source;

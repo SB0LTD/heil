@@ -4852,6 +4852,29 @@ pub fn Parser(comptime config: types.Config) type {
                     const start = out.item_count;
                     try self.fromItem(out, .cross);
                     out.items[start].comma_separated = true;
+                    // JOIN binds tighter than the comma: `a, b FULL JOIN c`
+                    // joins b and c, then crosses a with the result. Inner
+                    // and LEFT joins associate either way; a RIGHT or FULL
+                    // join makes the chain one operand.
+                    var joined = false;
+                    while (try self.joinClause(out)) joined = true;
+                    if (joined) {
+                        var nullable = false;
+                        var lateral = false;
+                        for (out.items[start + 1 .. out.item_count]) |*item| {
+                            if (item.join == .right or item.join == .full) nullable = true;
+                        }
+                        for (out.items[start..out.item_count]) |*item| {
+                            if (item.lateral or item.function != none) lateral = true;
+                        }
+                        if (nullable) {
+                            // The engine runs a parenthesized operand on its own:
+                            // a LATERAL item there cannot see the items before it.
+                            if (lateral or out.items[start].group_end != none) return error.UnsupportedStatement;
+                            out.items[start].group_end = @intCast(out.item_count - 1);
+                            self.pool.complex = true;
+                        }
+                    }
                     continue;
                 }
                 if (!try self.joinClause(out)) break;
@@ -4881,8 +4904,44 @@ pub fn Parser(comptime config: types.Config) type {
                 return;
             }
             // `((a JOIN b ON ...))`: redundant parentheses keep the inner group.
-            if (self.isWord("AS") or self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword))) return error.UnsupportedStatement;
+            if (self.mode == .standard and (self.isWord("AS") or self.current.kind == .quoted_word or (self.current.kind == .word and !lexer.reserved(self.current.keyword)))) {
+                // `(a JOIN b ...) AS alias [(columns)]`: the join's columns
+                // under one name, its own items hidden (transformFromClauseItem
+                // with a join alias): a LATERAL `SELECT *` over the group.
+                const index = try self.pool.newQuery();
+                const inner = &self.pool.queries[index];
+                const count = out.item_count - start;
+                for (out.items[start..out.item_count], 0..) |*moved, position| {
+                    var copy = moved.*;
+                    if (position == 0) copy.join = .first;
+                    if (copy.group_end != none) copy.group_end -= @intCast(start);
+                    inner.items[position] = copy;
+                }
+                inner.item_count = count;
+                try self.pool.pushTarget(inner, .{ .star = true });
+                out.item_count = start;
+                var item: Ast.FromItem = .{ .join = kind, .query = index, .lateral = true };
+                try self.itemAliases(&item);
+                out.items[start] = item;
+                out.item_count = start + 1;
+                return;
+            }
             if (kind != .first) out.items[start].group_end = @intCast(out.item_count - 1);
+        }
+
+        /// `[AS] alias [(column, ...)]` after a derived join group.
+        fn itemAliases(self: *Self, item: *Ast.FromItem) Error!void {
+            item.alias = try self.bareAlias();
+            if (item.alias == null or !self.isSymbol(.lparen)) return;
+            try self.advance();
+            var last: u16 = none;
+            while (true) {
+                const node = try self.pool.add(.{ .kind = .column, .name = try self.columnAlias() });
+                if (last == none) item.column_aliases = node else self.pool.nodes[last].next = node;
+                last = node;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
         }
 
         /// A FROM item the simple single-table path can scan as written.
@@ -4920,6 +4979,17 @@ pub fn Parser(comptime config: types.Config) type {
             const start = out.item_count;
             try self.fromItem(out, kind);
             if (kind == .cross) return true;
+            // `a LEFT JOIN b LEFT JOIN c ON x ON y`: without ON / USING
+            // yet, the right operand is itself a joined table (b ... c).
+            if (!natural and self.mode == .standard and self.tokens.dialect == .postgres and !self.isWord("ON") and !self.isWord("USING")) {
+                var nested = false;
+                while (try self.joinClause(out)) nested = true;
+                if (nested) {
+                    if (out.items[start].group_end != none) return error.UnsupportedStatement;
+                    out.items[start].group_end = @intCast(out.item_count - 1);
+                    self.pool.complex = true;
+                }
+            }
             const item = &out.items[start];
             if (natural) {
                 item.natural = true;
