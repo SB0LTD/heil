@@ -377,6 +377,7 @@ pub fn main() !void {
     try recorded();
     try transactions();
     try craftedRecords();
+    try ddlObjects();
     std.debug.print("contract-sql-collations: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 
@@ -894,4 +895,94 @@ const misc_steps = [_]Step{
     .{ .sql = "CREATE COLLATION mc2 (locale = 'C.UTF-8')", .want = "" },
     .{ .sql = "SELECT grantee, object_schema, object_name, object_type, privilege_type, is_grantable FROM information_schema.usage_privileges WHERE object_type = 'COLLATION' AND object_schema <> 'pg_catalog'", .want = "PUBLIC|public|mc2|COLLATION|USAGE|NO" },
     .{ .sql = "SELECT count(*) FROM information_schema.role_usage_grants WHERE object_type = 'COLLATION' AND object_schema <> 'pg_catalog'", .want = "1" },
+};
+
+// ---- operator families and classes, text search objects, conversions and
+// languages (ddl-objects lane; native PostgreSQL 18.7, alter_generic) ------
+
+fn ddlObjects() !void {
+    reset();
+    try steps(&ddl_object_steps);
+    try sameState(&ddl_object_probes);
+}
+
+const ddl_object_probes = [_][]const u8{
+    "SELECT n.nspname, o.opfname, r.rolname FROM pg_opfamily o JOIN pg_namespace n ON n.oid = o.opfnamespace JOIN pg_roles r ON r.oid = o.opfowner WHERE o.oid >= 16384 ORDER BY 1, 2",
+    "SELECT n.nspname, o.opcname, o.opcdefault FROM pg_opclass o JOIN pg_namespace n ON n.oid = o.opcnamespace WHERE o.oid >= 16384 ORDER BY 1, 2",
+    "SELECT dictname, dictinitoption FROM pg_ts_dict WHERE oid >= 16384 ORDER BY 1",
+    "SELECT cfgname, cfgparser FROM pg_ts_config WHERE oid >= 16384 ORDER BY 1",
+    "SELECT prsname FROM pg_ts_parser WHERE oid >= 16384 ORDER BY 1",
+    "SELECT tmplname FROM pg_ts_template WHERE oid >= 16384 ORDER BY 1",
+    "SELECT conname, conforencoding, contoencoding FROM pg_conversion ORDER BY 1",
+    "SELECT lanname, lanpltrusted FROM pg_language WHERE oid >= 16384 ORDER BY 1",
+};
+
+const ddl_object_steps = [_]Step{
+    .{ .sql = "CREATE SCHEMA d1", .want = "" },
+    .{ .sql = "CREATE SCHEMA d2", .want = "" },
+    .{ .sql = "SET search_path = d1, public", .want = "" },
+    .{ .sql = "CREATE ROLE ddl_a", .want = "" },
+    .{ .sql = "CREATE ROLE ddl_b", .want = "" },
+    .{ .sql = "GRANT CREATE ON SCHEMA d1, d2 TO ddl_a, ddl_b", .want = "" },
+    // Operator families and classes (a class without FAMILY gets one).
+    .{ .sql = "CREATE OPERATOR FAMILY f1 USING hash", .want = "" },
+    .{ .sql = "CREATE OPERATOR FAMILY f1 USING hash", .want = "!DuplicateObject" },
+    .{ .sql = "CREATE OPERATOR FAMILY f1 USING btree", .want = "" },
+    .{ .sql = "CREATE OPERATOR FAMILY f9 USING nosuch", .want = "!UndefinedObject" },
+    .{ .sql = "CREATE OPERATOR CLASS c1 FOR TYPE uuid USING hash AS STORAGE uuid", .want = "" },
+    .{ .sql = "CREATE OPERATOR CLASS c2 DEFAULT FOR TYPE int4 USING hash FAMILY f1 AS STORAGE int4", .want = "" },
+    .{ .sql = "SELECT f.opfname FROM pg_opclass c JOIN pg_opfamily f ON f.oid = c.opcfamily WHERE c.opcname IN ('c1', 'c2') ORDER BY 1", .want = "c1;f1" },
+    .{ .sql = "ALTER OPERATOR FAMILY f1 USING hash RENAME TO c1", .want = "!DuplicateObject" },
+    .{ .sql = "ALTER OPERATOR FAMILY f1 USING hash RENAME TO f2", .want = "" },
+    .{ .sql = "ALTER OPERATOR FAMILY f2 USING hash OWNER TO ddl_a", .want = "" },
+    .{ .sql = "ALTER OPERATOR FAMILY f2 USING hash SET SCHEMA d2", .want = "" },
+    .{ .sql = "ALTER OPERATOR FAMILY nosuch USING hash RENAME TO x", .want = "!UndefinedObject" },
+    .{ .sql = "ALTER OPERATOR CLASS c1 USING hash OWNER TO ddl_b", .want = "" },
+    .{ .sql = "SET ROLE ddl_b", .want = "" },
+    .{ .sql = "ALTER OPERATOR FAMILY d2.f2 USING hash RENAME TO f3", .want = "!InsufficientPrivilege" },
+    .{ .sql = "ALTER OPERATOR CLASS c1 USING hash OWNER TO ddl_a", .want = "!InsufficientPrivilege" },
+    .{ .sql = "ALTER OPERATOR CLASS c1 USING hash RENAME TO c3", .want = "" },
+    .{ .sql = "CREATE OPERATOR FAMILY f4 USING hash", .want = "!InsufficientPrivilege" },
+    .{ .sql = "RESET ROLE", .want = "" },
+    // Text search objects.
+    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td1 (template = simple, stopwords = english)", .want = "" },
+    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td1 (template = simple)", .want = "!PrimaryKeyViolation" },
+    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td2 (stopwords = english)", .want = "!InvalidParameterValue" },
+    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td2 (template = ispell)", .want = "!UndefinedObject" },
+    .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc1 (copy = english)", .want = "" },
+    .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc2 (parser = default)", .want = "" },
+    .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc3 (parser = default, copy = english)", .want = "!Syntax" },
+    .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc3 (foo = bar)", .want = "!Syntax" },
+    .{ .sql = "CREATE TEXT SEARCH TEMPLATE tt1 (lexize = dsimple_lexize)", .want = "" },
+    .{ .sql = "CREATE TEXT SEARCH TEMPLATE tt2 (\"Init\" = init_function)", .want = "!Syntax" },
+    .{ .sql = "CREATE TEXT SEARCH TEMPLATE tt2 (init = dsimple_init)", .want = "!InvalidObjectDefinition" },
+    .{ .sql = "CREATE TEXT SEARCH PARSER tp1 (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, lextypes = prsd_lextype)", .want = "" },
+    .{ .sql = "CREATE TEXT SEARCH PARSER tp2 (start = nosuch)", .want = "!UndefinedFunction" },
+    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td3 (template = tt1)", .want = "" },
+    .{ .sql = "DROP TEXT SEARCH TEMPLATE tt1", .want = "!DependentObjects" },
+    .{ .sql = "ALTER TEXT SEARCH DICTIONARY td1 RENAME TO td3", .want = "!DuplicateObject" },
+    .{ .sql = "ALTER TEXT SEARCH DICTIONARY td1 SET SCHEMA d2", .want = "" },
+    .{ .sql = "ALTER TEXT SEARCH CONFIGURATION tc1 OWNER TO ddl_a", .want = "" },
+    .{ .sql = "ALTER TEXT SEARCH PARSER tp1 RENAME TO tp2", .want = "" },
+    // Conversions and languages.
+    .{ .sql = "CREATE CONVERSION cv1 FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8", .want = "" },
+    .{ .sql = "CREATE CONVERSION cv1 FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8", .want = "!DuplicateObject" },
+    .{ .sql = "CREATE CONVERSION cv2 FOR 'NOPE' TO 'UTF8' FROM iso8859_1_to_utf8", .want = "!UndefinedObject" },
+    .{ .sql = "CREATE CONVERSION cv2 FOR 'LATIN1' TO 'UTF8' FROM nosuch", .want = "!UndefinedFunction" },
+    .{ .sql = "ALTER CONVERSION cv1 RENAME TO cv2", .want = "" },
+    .{ .sql = "CREATE LANGUAGE l1 HANDLER plpgsql_call_handler", .want = "" },
+    .{ .sql = "CREATE LANGUAGE l1 HANDLER plpgsql_call_handler", .want = "!DuplicateObject" },
+    .{ .sql = "ALTER LANGUAGE l1 RENAME TO plpgsql", .want = "!DuplicateObject" },
+    .{ .sql = "ALTER LANGUAGE l1 OWNER TO ddl_a", .want = "" },
+    .{ .sql = "SELECT lanname, r.rolname FROM pg_language l JOIN pg_roles r ON r.oid = l.lanowner WHERE lanname = 'l1'", .want = "l1|ddl_a" },
+    // DROP, IF EXISTS, CASCADE and DROP SCHEMA.
+    .{ .sql = "DROP OPERATOR FAMILY nosuch USING hash", .want = "!UndefinedObject" },
+    .{ .sql = "DROP OPERATOR FAMILY IF EXISTS nosuch USING hash", .want = "" },
+    .{ .sql = "DROP OPERATOR CLASS c3 USING hash", .want = "" },
+    .{ .sql = "DROP TEXT SEARCH TEMPLATE tt1 CASCADE", .want = "" },
+    .{ .sql = "SELECT count(*) FROM pg_ts_dict WHERE dictname = 'td3'", .want = "0" },
+    .{ .sql = "DROP LANGUAGE l1", .want = "" },
+    .{ .sql = "DROP CONVERSION IF EXISTS cv2, nosuch", .want = "" },
+    .{ .sql = "DROP SCHEMA d2 CASCADE", .want = "" },
+    .{ .sql = "SELECT opfname FROM pg_opfamily WHERE oid >= 16384 ORDER BY 1", .want = "c1;f1" },
 };

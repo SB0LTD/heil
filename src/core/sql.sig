@@ -7912,7 +7912,7 @@ pub fn Database(comptime config: Config) type {
             }
             var type_count: usize = 0;
             for (&self.catalog_objects.items) |*o| {
-                if ((!CO.userType(o.kind) and o.kind != .statistics and o.kind != .collation) or o.target != drop.oid or !O.visible(o, current)) continue;
+                if ((!CO.userType(o.kind) and o.kind != .statistics and o.kind != .collation and !schemaDdlObject(o.kind)) or o.target != drop.oid or !O.visible(o, current)) continue;
                 if (!drop.cascade) return error.DependentObjects;
                 type_count += 1;
             }
@@ -8012,8 +8012,11 @@ pub fn Database(comptime config: Config) type {
                     self.catalog_objects.byOid(.composite_type, o.target, current) orelse continue;
                 if (self.catalog_objects.items[type_index].target == drop.oid) self.objectDelete(slot, index, current);
             }
+            // Operator families and classes, text search objects and
+            // conversions of the schema (DDL-objects lane).
+            self.noteDdlCascade(drop.oid, current);
             for (&self.catalog_objects.items, 0..) |*o, index| {
-                if ((CO.userType(o.kind) or o.kind == .collation) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
+                if ((CO.userType(o.kind) or o.kind == .collation or schemaDdlObject(o.kind)) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
             }
             // Comments on its collations go with them (B11 wave 6).
             for (&self.catalog_objects.items) |*o| {
@@ -9689,6 +9692,18 @@ pub fn Database(comptime config: Config) type {
                 .drop_collation => |*drop| blk: {
                     try self.dropCollations(slot, source, drop, snap);
                     break :blk .drop_collation;
+                },
+                .create_ddl_object => |*create| blk: {
+                    try self.createDdlObject(slot, source, create, snap);
+                    break :blk ddlCommand(create.kind, .create);
+                },
+                .alter_ddl_object => |*alter| blk: {
+                    try self.alterDdlObject(slot, source, alter, snap);
+                    break :blk if (alter.kind == .statistics) .alter_statistics else ddlCommand(alter.kind, .alter);
+                },
+                .drop_ddl_objects => |*drop| blk: {
+                    try self.dropDdlObjects(slot, source, drop, snap);
+                    break :blk ddlCommand(drop.kind, .drop);
                 },
                 .create_role => |*spec| blk: {
                     try self.createRole(slot, source, spec, snap);
@@ -12762,6 +12777,682 @@ pub fn Database(comptime config: Config) type {
             for (found[0..count]) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, snap);
         }
 
+        // ---- DDL-objects lane: operator families and classes, text search
+        // parsers / templates / dictionaries / configurations, conversions
+        // and procedural languages (and ALTER STATISTICS RENAME / OWNER /
+        // SET SCHEMA). Each is a catalog object with a name, a namespace
+        // (`target`; none for languages) and an owner.
+
+        const DdlVerb = enum { create, alter, drop };
+
+        fn ddlCommand(kind: CO.Kind, verb: DdlVerb) CommandTag {
+            return switch (kind) {
+                .opfamily => switch (verb) {
+                    .create => .create_operator_family,
+                    .alter => .alter_operator_family,
+                    .drop => .drop_operator_family,
+                },
+                .opclass => switch (verb) {
+                    .create => .create_operator_class,
+                    .alter => .alter_operator_class,
+                    .drop => .drop_operator_class,
+                },
+                .ts_parser => switch (verb) {
+                    .create => .create_text_search_parser,
+                    .alter => .alter_text_search_parser,
+                    .drop => .drop_text_search_parser,
+                },
+                .ts_template => switch (verb) {
+                    .create => .create_text_search_template,
+                    .alter => .alter_text_search_template,
+                    .drop => .drop_text_search_template,
+                },
+                .ts_dict => switch (verb) {
+                    .create => .create_text_search_dictionary,
+                    .alter => .alter_text_search_dictionary,
+                    .drop => .drop_text_search_dictionary,
+                },
+                .ts_config => switch (verb) {
+                    .create => .create_text_search_configuration,
+                    .alter => .alter_text_search_configuration,
+                    .drop => .drop_text_search_configuration,
+                },
+                .conversion => switch (verb) {
+                    .create => .create_conversion,
+                    .alter => .alter_conversion,
+                    .drop => .drop_conversion,
+                },
+                .language => switch (verb) {
+                    .create => .create_language,
+                    .alter => .alter_language,
+                    .drop => .drop_language,
+                },
+                else => .none,
+            };
+        }
+
+        /// Lane kinds that live in a schema (all but languages).
+        fn schemaDdlObject(kind: CO.Kind) bool {
+            return CO.ddlKind(kind) and kind != .language;
+        }
+
+        /// Kinds without an owner column (pg_ts_parser, pg_ts_template):
+        /// only superusers change them.
+        fn ownerlessDdl(kind: CO.Kind) bool {
+            return kind == .ts_parser or kind == .ts_template;
+        }
+
+        /// An index access method by name (operator families and classes).
+        fn ddlAccessMethod(self: *Self, source: []const u8, method: CO.Ident) Error!u32 {
+            const name = objectName(source, method);
+            for (catalog_module.access_methods) |am| {
+                if (am.kind == 'i' and types.same(am.name, name.slice())) return am.oid;
+            }
+            return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name.slice()}).raise();
+        }
+
+        fn accessMethodName(oid: u32) []const u8 {
+            for (catalog_module.access_methods) |am| if (am.oid == oid) return am.name;
+            return "";
+        }
+
+        /// The visible lane object of `kind` named `name` in `namespace`
+        /// (operator families and classes: of access method `method`).
+        fn ddlObjectIn(self: *const Self, kind: CO.Kind, namespace: u32, name: []const u8, method: u32, snap: Snapshot) ?usize {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != kind or o.target != namespace or !O.visible(o, snap)) continue;
+                if ((kind == .opfamily or kind == .opclass) and o.grantee != method) continue;
+                if (types.same(o.name.slice(), name)) return index;
+            }
+            return null;
+        }
+
+        /// The name as written (schema-qualified when it was) for messages.
+        fn qualifiedText(source: []const u8, name: CO.Qualified, out: []u8) []const u8 {
+            const last = objectName(source, name.name);
+            if (!name.has_schema) return std.fmt.bufPrint(out, "{s}", .{last.slice()}) catch out[0..0];
+            const schema = objectName(source, name.schema);
+            return std.fmt.bufPrint(out, "{s}.{s}", .{ schema.slice(), last.slice() }) catch out[0..0];
+        }
+
+        /// get_*_oid: the lane object a statement names. Unqualified names
+        /// search the path; null when there is none (the caller reports
+        /// it). A missing schema is 3F000.
+        fn findDdlObject(self: *Self, source: []const u8, kind: CO.Kind, name: CO.Qualified, method: u32, snap: Snapshot) Error!?usize {
+            const wanted = objectName(source, name.name);
+            if (kind == .language) return self.ddlObjectIn(kind, 0, wanted.slice(), 0, snap);
+            if (name.has_schema) {
+                const schema = objectName(source, name.schema);
+                const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                return self.ddlObjectIn(kind, namespace, wanted.slice(), method, snap);
+            }
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(snap, &path);
+            for (path[0..count]) |namespace| {
+                if (self.ddlObjectIn(kind, namespace, wanted.slice(), method, snap)) |index| return index;
+            }
+            return null;
+        }
+
+        /// The "does not exist" error (or IF EXISTS notice) of a lane object.
+        fn ddlMissing(self: *Self, source: []const u8, kind: CO.Kind, name: CO.Qualified, method: u32, skipping: bool) Error!void {
+            var buffer: [2 * config.name_bytes + 2]u8 = undefined;
+            const text = qualifiedText(source, name, &buffer);
+            const family = kind == .opfamily or kind == .opclass;
+            if (skipping) {
+                if (family) {
+                    self.collationNotice("00000", "{s} \"{s}\" does not exist for access method \"{s}\", skipping", .{ CO.ddlNoun(kind), text, accessMethodName(method) });
+                } else self.collationNotice("00000", "{s} \"{s}\" does not exist, skipping", .{ CO.ddlNoun(kind), text });
+                return;
+            }
+            if (family)
+                return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist for access method \"{s}\"", .{ CO.ddlNoun(kind), text, accessMethodName(method) }).raise();
+            return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ CO.ddlNoun(kind), text }).raise();
+        }
+
+        /// report_namespace_conflict / report_name_conflict wording.
+        fn ddlConflict(self: *Self, kind: CO.Kind, name: []const u8, namespace: u32, method: u32) Error {
+            if (kind == .language) return self.raiseWith(error.DuplicateObject).message("language \"{s}\" already exists", .{name}).raise();
+            if (kind == .opfamily or kind == .opclass)
+                return self.raiseWith(error.DuplicateObject).message("{s} \"{s}\" for access method \"{s}\" already exists in schema \"{s}\"", .{ CO.ddlNoun(kind), name, accessMethodName(method), self.namespaceName(namespace) }).raise();
+            return self.raiseWith(error.DuplicateObject).message("{s} \"{s}\" already exists in schema \"{s}\"", .{ CO.ddlNoun(kind), name, self.namespaceName(namespace) }).raise();
+        }
+
+        /// The namespace a CREATE puts a new object in (the first schema of
+        /// the path unless qualified), after the CREATE privilege check.
+        fn ddlCreateNamespace(self: *Self, slot: u16, source: []const u8, name: CO.Qualified, snap: Snapshot) Error!u32 {
+            var path: [routine_path_capacity]u32 = undefined;
+            const namespace = if (name.has_schema) blk: {
+                const schema = objectName(source, name.schema);
+                break :blk (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+            } else blk: {
+                const count = self.routinePath(snap, &path);
+                if (count == 0) return self.raiseWith(error.UndefinedSchema).message("no schema has been selected to create in", .{}).raise();
+                break :blk path[0];
+            };
+            if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.UnsupportedStatement;
+            try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
+            for (&self.schemas) |*schema| {
+                if (schema.live and schema.oid == namespace and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
+            }
+            return namespace;
+        }
+
+        /// A definition item's value as text (an identifier, a qualified
+        /// name's last part, or a string).
+        fn defValue(source: []const u8, item: *const CO.DefItem, out: []u8) []const u8 {
+            if (item.string) |quoted| {
+                if (quoted.len > out.len) return out[0..0];
+                lexer.decodeQuoted(source, quoted, out[0..quoted.len]);
+                return out[0..quoted.len];
+            }
+            const name = objectName(source, item.value.name);
+            const length = @min(name.len, out.len);
+            @memcpy(out[0..length], name.slice()[0..length]);
+            return out[0..length];
+        }
+
+        /// A built-in callback (text search parser and template methods)
+        /// by name; 42883 with PostgreSQL's signature text otherwise.
+        fn ddlCallback(self: *Self, name: []const u8, comptime signature: []const u8) Error!u32 {
+            for (catalog_module.builtin_callbacks) |callback| {
+                if (types.same(callback.name, name)) return callback.oid;
+            }
+            return self.raiseWith(error.UndefinedFunction).message("function {s}(" ++ signature ++ ") does not exist", .{name}).raise();
+        }
+
+        fn putOid(object: *O.Object, position: usize, oid: u32) void {
+            std.mem.writeInt(u32, object.text[position * 4 ..][0..4], oid, .little);
+            object.text_len = @max(object.text_len, @as(u16, @intCast(position * 4 + 4)));
+        }
+
+        fn getOid(object: *const O.Object, position: usize) u32 {
+            if (object.text_len < position * 4 + 4) return 0;
+            return std.mem.readInt(u32, object.text[position * 4 ..][0..4], .little);
+        }
+
+        fn builtinLanguage(name: []const u8) bool {
+            return types.same(name, "sql") or types.same(name, "plpgsql") or types.same(name, "internal") or types.same(name, "c");
+        }
+
+        fn textSearchConfigKnown(name: []const u8) bool {
+            _ = text_search_module.configByNameImpl(name) catch return false;
+            return true;
+        }
+
+        fn ddlNameIndex(kind: CO.Kind) []const u8 {
+            return switch (kind) {
+                .ts_parser => "pg_ts_parser_prsname_index",
+                .ts_template => "pg_ts_template_tmplname_index",
+                .ts_dict => "pg_ts_dict_dictname_index",
+                else => "pg_ts_config_cfgname_index",
+            };
+        }
+
+        fn ddlNameColumn(kind: CO.Kind) []const u8 {
+            return switch (kind) {
+                .ts_parser => "prsname",
+                .ts_template => "tmplname",
+                .ts_dict => "dictname",
+                else => "cfgname",
+            };
+        }
+
+        fn ddlNamespaceColumn(kind: CO.Kind) []const u8 {
+            return switch (kind) {
+                .ts_parser => "prsnamespace",
+                .ts_template => "tmplnamespace",
+                .ts_dict => "dictnamespace",
+                else => "cfgnamespace",
+            };
+        }
+
+        /// CREATE TEXT SEARCH PARSER's methods: start, gettoken, end,
+        /// headline, lextypes.
+        fn ddlParserMethods(self: *Self, source: []const u8, create: *const CO.DdlObject, object: *O.Object) Error!void {
+            var value_buffer: [O.text_capacity]u8 = undefined;
+            var oids: [5]u32 = @splat(0);
+            for (create.items[0..create.item_count]) |*item| {
+                const key = objectName(source, item.key);
+                const value = defValue(source, item, &value_buffer);
+                if (types.same(key.slice(), "start")) {
+                    oids[0] = try self.ddlCallback(value, "internal, integer");
+                } else if (types.same(key.slice(), "gettoken")) {
+                    oids[1] = try self.ddlCallback(value, "internal, internal, internal");
+                } else if (types.same(key.slice(), "end")) {
+                    oids[2] = try self.ddlCallback(value, "internal");
+                } else if (types.same(key.slice(), "headline")) {
+                    oids[3] = try self.ddlCallback(value, "internal, internal, tsquery");
+                } else if (types.same(key.slice(), "lextypes")) {
+                    oids[4] = try self.ddlCallback(value, "internal");
+                } else return self.raiseWith(error.Syntax).message("text search parser parameter \"{s}\" not recognized", .{key.slice()}).raise();
+            }
+            if (oids[0] == 0) return self.raiseWith(error.InvalidObjectDefinition).message("text search parser start method is required", .{}).raise();
+            if (oids[1] == 0) return self.raiseWith(error.InvalidObjectDefinition).message("text search parser gettoken method is required", .{}).raise();
+            if (oids[2] == 0) return self.raiseWith(error.InvalidObjectDefinition).message("text search parser end method is required", .{}).raise();
+            if (oids[4] == 0) return self.raiseWith(error.InvalidObjectDefinition).message("text search parser lextypes method is required", .{}).raise();
+            for (oids, 0..) |oid, at| putOid(object, at, oid);
+        }
+
+        /// CREATE TEXT SEARCH TEMPLATE's methods: init, lexize.
+        fn ddlTemplateMethods(self: *Self, source: []const u8, create: *const CO.DdlObject, object: *O.Object) Error!void {
+            var value_buffer: [O.text_capacity]u8 = undefined;
+            var oids: [2]u32 = @splat(0);
+            for (create.items[0..create.item_count]) |*item| {
+                const key = objectName(source, item.key);
+                const value = defValue(source, item, &value_buffer);
+                if (types.same(key.slice(), "init")) {
+                    oids[0] = try self.ddlCallback(value, "internal");
+                } else if (types.same(key.slice(), "lexize")) {
+                    oids[1] = try self.ddlCallback(value, "internal, internal, internal, internal");
+                } else return self.raiseWith(error.Syntax).message("text search template parameter \"{s}\" not recognized", .{key.slice()}).raise();
+            }
+            if (oids[1] == 0) return self.raiseWith(error.InvalidObjectDefinition).message("text search template lexize method is required", .{}).raise();
+            for (oids, 0..) |oid, at| putOid(object, at, oid);
+        }
+
+        /// CREATE TEXT SEARCH DICTIONARY: its template and options
+        /// (dictinitoption text).
+        fn ddlDictionary(self: *Self, source: []const u8, create: *const CO.DdlObject, object: *O.Object, snap: Snapshot) Error!void {
+            var value_buffer: [O.text_capacity]u8 = undefined;
+            var options: [O.text_capacity]u8 = undefined;
+            var used: usize = 0;
+            for (create.items[0..create.item_count]) |*item| {
+                const key = objectName(source, item.key);
+                const value = defValue(source, item, &value_buffer);
+                if (types.same(key.slice(), "template")) {
+                    if (item.string == null and !item.value.has_schema and types.same(value, catalog_module.simple_template.name)) {
+                        object.grantee = catalog_module.simple_template.oid;
+                        continue;
+                    }
+                    const found = (if (item.string == null) try self.findDdlObject(source, .ts_template, item.value, 0, snap) else null) orelse
+                        return self.raiseWith(error.UndefinedObject).message("text search template \"{s}\" does not exist", .{value}).raise();
+                    object.grantee = self.catalog_objects.items[found].oid;
+                    continue;
+                }
+                var writer: std.Io.Writer = .fixed(options[used..]);
+                writer.print("{s}{s} = '{s}'", .{ if (used == 0) "" else ", ", key.slice(), value }) catch return error.TextCapacity;
+                used += writer.end;
+            }
+            if (object.grantee == 0) return self.raiseWith(error.InvalidParameterValue).message("text search template is required", .{}).raise();
+            if (object.grantee == catalog_module.simple_template.oid) {
+                // dsimple_init's options.
+                for (create.items[0..create.item_count]) |*item| {
+                    const key = objectName(source, item.key);
+                    if (types.same(key.slice(), "template")) continue;
+                    if (!std.ascii.eqlIgnoreCase(key.slice(), "stopwords") and !std.ascii.eqlIgnoreCase(key.slice(), "accept"))
+                        return self.raiseWith(error.InvalidParameterValue).message("unrecognized simple dictionary parameter: \"{s}\"", .{key.slice()}).raise();
+                }
+            }
+            @memcpy(object.text[0..used], options[0..used]);
+            object.text_len = @intCast(used);
+        }
+
+        /// CREATE TEXT SEARCH CONFIGURATION: PARSER or COPY.
+        fn ddlConfiguration(self: *Self, source: []const u8, create: *const CO.DdlObject, object: *O.Object, snap: Snapshot) Error!void {
+            var value_buffer: [O.text_capacity]u8 = undefined;
+            var parser: u32 = 0;
+            var copied = false;
+            var parsers: usize = 0;
+            for (create.items[0..create.item_count]) |*item| {
+                const key = objectName(source, item.key);
+                const value = defValue(source, item, &value_buffer);
+                if (types.same(key.slice(), "parser")) {
+                    parsers += 1;
+                    if (item.string == null and !item.value.has_schema and types.same(value, catalog_module.text_parser.name)) {
+                        parser = catalog_module.text_parser.oid;
+                        continue;
+                    }
+                    const found = (if (item.string == null) try self.findDdlObject(source, .ts_parser, item.value, 0, snap) else null) orelse
+                        return self.raiseWith(error.UndefinedObject).message("text search parser \"{s}\" does not exist", .{value}).raise();
+                    parser = self.catalog_objects.items[found].oid;
+                } else if (types.same(key.slice(), "copy")) {
+                    copied = true;
+                    const found = if (item.string == null) self.findDdlObject(source, .ts_config, item.value, 0, snap) catch null else null;
+                    if (found) |index| {
+                        parser = self.catalog_objects.items[index].grantee;
+                    } else if (textSearchConfigKnown(value)) {
+                        parser = catalog_module.text_parser.oid;
+                    } else return self.raiseWith(error.UndefinedObject).message("text search configuration \"{s}\" does not exist", .{value}).raise();
+                } else return self.raiseWith(error.Syntax).message("text search configuration parameter \"{s}\" not recognized", .{key.slice()}).raise();
+            }
+            if (copied and parsers != 0) return self.raiseWith(error.Syntax).message("cannot specify both PARSER and COPY options", .{}).raise();
+            if (parser == 0) return self.raiseWith(error.InvalidObjectDefinition).message("text search parser is required", .{}).raise();
+            object.grantee = parser;
+        }
+
+        /// CREATE CONVERSION: its encodings (pg_enc numbers) and function.
+        fn ddlConversion(self: *Self, source: []const u8, create: *const CO.DdlObject, object: *O.Object) Error!void {
+            var encoding_buffer: [64]u8 = undefined;
+            const from_quoted = create.source_encoding orelse return error.Syntax;
+            const to_quoted = create.target_encoding orelse return error.Syntax;
+            if (from_quoted.len > encoding_buffer.len or to_quoted.len > encoding_buffer.len) return error.NameCapacity;
+            lexer.decodeQuoted(source, from_quoted, encoding_buffer[0..from_quoted.len]);
+            const from = catalog_module.encodingId(encoding_buffer[0..from_quoted.len]) orelse
+                return self.raiseWith(error.UndefinedObject).message("source encoding \"{s}\" does not exist", .{encoding_buffer[0..from_quoted.len]}).raise();
+            lexer.decodeQuoted(source, to_quoted, encoding_buffer[0..to_quoted.len]);
+            const to = catalog_module.encodingId(encoding_buffer[0..to_quoted.len]) orelse
+                return self.raiseWith(error.UndefinedObject).message("destination encoding \"{s}\" does not exist", .{encoding_buffer[0..to_quoted.len]}).raise();
+            if (from == 0 or to == 0) return self.raiseWith(error.InvalidParameterValue).message("encoding conversion to or from \"SQL_ASCII\" is not supported", .{}).raise();
+            const function = objectName(source, create.function.name);
+            for (catalog_module.conversion_procs) |proc| {
+                if (types.same(proc, function.slice())) break;
+            } else return self.raiseWith(error.UndefinedFunction).message("function {s}(integer, integer, cstring, internal, integer, boolean) does not exist", .{function.slice()}).raise();
+            object.flags = from;
+            object.sub = to;
+            object.grant_flags = @intFromBool(create.is_default);
+            if (function.len > O.text_capacity) return error.TextCapacity;
+            @memcpy(object.text[0..function.len], function.slice());
+            object.text_len = @intCast(function.len);
+        }
+
+        /// CREATE OPERATOR FAMILY / OPERATOR CLASS / TEXT SEARCH ... /
+        /// CONVERSION / LANGUAGE.
+        noinline fn createDdlObject(self: *Self, slot: u16, source: []const u8, create: *const CO.DdlObject, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            const kind = create.kind;
+            const superuser = self.privilegedRole(snap);
+            switch (kind) {
+                .opfamily => if (!superuser) return self.denied("must be superuser to create an operator family", .{}),
+                .opclass => if (!superuser) return self.denied("must be superuser to create an operator class", .{}),
+                .ts_parser => if (!superuser) return self.denied("must be superuser to create text search parsers", .{}),
+                .ts_template => if (!superuser) return self.denied("must be superuser to create text search templates", .{}),
+                .language => if (!superuser) return self.denied("must be superuser to create custom procedural language", .{}),
+                else => {},
+            }
+            var latest = snap;
+            latest.csn = self.csn;
+            const owner = self.session.role;
+            if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+            const namespace: u32 = if (kind == .language) 0 else try self.ddlCreateNamespace(slot, source, create.name, snap);
+            const name = objectName(source, create.name.name);
+            if (name.len == 0) return error.Syntax;
+            var object: O.Object = .{ .kind = kind, .target = namespace, .owner = owner, .name = name };
+            var family_needed = false;
+            switch (kind) {
+                .opfamily => object.grantee = try self.ddlAccessMethod(source, create.method),
+                .opclass => {
+                    object.grantee = try self.ddlAccessMethod(source, create.method);
+                    var type_buffer: [64]u8 = undefined;
+                    const raw = source[create.for_type.start..][0..create.for_type.len];
+                    if (raw.len > type_buffer.len) return error.NameCapacity;
+                    const lowered = std.ascii.lowerString(&type_buffer, raw);
+                    const data_type = types.typeByCatalogName(lowered) orelse
+                        return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{raw}).raise();
+                    object.flags = types.typeOid(data_type);
+                    object.grant_flags = @intFromBool(create.is_default);
+                    if (create.family) |family_name| {
+                        const family = (try self.findDdlObject(source, .opfamily, family_name, object.grantee, latest)) orelse {
+                            try self.ddlMissing(source, .opfamily, family_name, object.grantee, false);
+                            return;
+                        };
+                        object.sub = @bitCast(self.catalog_objects.items[family].oid);
+                    } else if (self.ddlObjectIn(.opfamily, namespace, name.slice(), object.grantee, latest)) |family| {
+                        object.sub = @bitCast(self.catalog_objects.items[family].oid);
+                    } else family_needed = true;
+                },
+                .ts_parser => try self.ddlParserMethods(source, create, &object),
+                .ts_template => try self.ddlTemplateMethods(source, create, &object),
+                .ts_dict => try self.ddlDictionary(source, create, &object, latest),
+                .ts_config => try self.ddlConfiguration(source, create, &object, latest),
+                .conversion => try self.ddlConversion(source, create, &object),
+                .language => {
+                    if (create.function.name.len == 0)
+                        return self.raiseWith(error.UndefinedObject).message("unsupported language \"{s}\"", .{name.slice()}).raise();
+                    const handler = objectName(source, create.function.name);
+                    if (!types.same(handler.slice(), catalog_module.plpgsql_call_handler))
+                        return self.raiseWith(error.UndefinedFunction).message("function {s}() does not exist", .{handler.slice()}).raise();
+                    object.flags = 1;
+                    object.grant_flags = @intFromBool(create.is_default);
+                },
+                else => return error.UnsupportedStatement,
+            }
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            if (self.ddlObjectIn(kind, namespace, name.slice(), object.grantee, latest) != null or (kind == .language and builtinLanguage(name.slice()))) {
+                if (kind == .language and create.or_replace) return;
+                return switch (kind) {
+                    .opfamily, .opclass => self.raiseWith(error.DuplicateObject).message("{s} \"{s}\" for access method \"{s}\" already exists", .{ CO.ddlNoun(kind), name.slice(), accessMethodName(object.grantee) }).raise(),
+                    .conversion, .language => self.raiseWith(error.DuplicateObject).message("{s} \"{s}\" already exists", .{ CO.ddlNoun(kind), name.slice() }).raise(),
+                    else => self.raiseWith(error.PrimaryKeyViolation).message("duplicate key value violates unique constraint \"{s}\"", .{ddlNameIndex(kind)})
+                        .detail("Key ({s}, {s})=({s}, {d}) already exists.", .{ ddlNameColumn(kind), ddlNamespaceColumn(kind), name.slice(), namespace }).raise(),
+                };
+            }
+            try self.reserveWrites(slot, 1 + @as(usize, @intFromBool(family_needed)));
+            if (family_needed) {
+                // DefineOpClass: a family of the class's name comes with it.
+                var family: O.Object = .{ .kind = .opfamily, .target = namespace, .owner = owner, .name = name, .grantee = object.grantee };
+                _ = try self.objectInsert(slot, &family, true, snap);
+                object.sub = @bitCast(family.oid);
+            }
+            _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        /// check_object_ownership for a lane object (or a statistics
+        /// object): the owner's members and superusers; superusers only for
+        /// the ownerless text search parsers and templates.
+        fn ddlOwnerCheck(self: *Self, index: usize, snap: Snapshot) Error!void {
+            const object = &self.catalog_objects.items[index];
+            if (self.privilegedRole(snap)) return;
+            if (ownerlessDdl(object.kind)) return self.denied("must be superuser", .{});
+            if (!self.catalog_objects.memberOf(self.session.role, object.owner, true, snap))
+                return self.denied("must be owner of {s} {s}", .{ CO.ddlNoun(object.kind), object.name.slice() });
+        }
+
+        /// ALTER ... RENAME TO / OWNER TO / SET SCHEMA of a lane object or
+        /// a statistics object (AlterObjectRename / AlterObjectOwner /
+        /// AlterObjectNamespace).
+        noinline fn alterDdlObject(self: *Self, slot: u16, source: []const u8, alter: *const CO.DdlObject, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            const kind = alter.kind;
+            if (ownerlessDdl(kind) and alter.action == .owner) return error.Syntax;
+            const method: u32 = if (kind == .opfamily or kind == .opclass) try self.ddlAccessMethod(source, alter.method) else 0;
+            var latest = snap;
+            latest.csn = self.csn;
+            const found = if (kind == .statistics) blk: {
+                const namespace = try self.typeNamespace(source, alter.name, snap);
+                break :blk self.catalog_objects.byName(.statistics, namespace, objectName(source, alter.name.name).slice(), latest);
+            } else try self.findDdlObject(source, kind, alter.name, method, latest);
+            const at = found orelse {
+                try self.ddlMissing(source, kind, alter.name, method, false);
+                return;
+            };
+            const current = &self.catalog_objects.items[at];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+            var next = current.*;
+            const family = kind == .opfamily or kind == .opclass;
+            switch (alter.action) {
+                .rename => {
+                    try self.ddlOwnerCheck(at, snap);
+                    const name = objectName(source, alter.new_name);
+                    if (name.len == 0) return error.Syntax;
+                    if (kind != .language and !self.privilegedRole(snap)) try bindNamespaceCreate(self, self.session.role, current.target, snap, true);
+                    next.name = name;
+                    if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
+                    const taken = if (kind == .statistics) self.catalog_objects.byName(.statistics, current.target, name.slice(), latest) != null else
+                        self.ddlObjectIn(kind, current.target, name.slice(), current.grantee, latest) != null or (kind == .language and builtinLanguage(name.slice()));
+                    if (taken) return self.ddlConflict(kind, name.slice(), current.target, if (family) current.grantee else 0);
+                },
+                .owner => {
+                    const owner = try self.objectRole(source, alter.owner, latest);
+                    if (owner == current.owner) return;
+                    if (!self.privilegedRole(snap)) {
+                        try self.ddlOwnerCheck(at, snap);
+                        if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap))
+                            return self.denied("must be able to SET ROLE \"{s}\"", .{self.catalog_objects.roleName(owner, latest) orelse ""});
+                        if (kind != .language) try bindNamespaceCreate(self, owner, current.target, snap, true);
+                    }
+                    if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+                    next.owner = owner;
+                },
+                .set_schema => {
+                    if (kind == .language) return error.Syntax;
+                    const schema = objectName(source, alter.new_name);
+                    const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse {
+                        if (types.same(schema.slice(), "pg_temp")) return error.UnsupportedStatement;
+                        return error.UndefinedSchema;
+                    };
+                    if (self.temporaryNamespace(namespace) or self.temporaryNamespace(current.target)) return error.UnsupportedStatement;
+                    if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.UnsupportedStatement;
+                    try self.ddlOwnerCheck(at, snap);
+                    if (!self.privilegedRole(snap)) try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
+                    if (namespace == current.target) return;
+                    for (&self.schemas) |*entry| {
+                        if (entry.live and entry.oid == namespace and entry.pending_drop and entry.creator != slot) return self.objectPark(slot, entry.creator);
+                    }
+                    next.target = namespace;
+                    if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
+                    const taken = if (kind == .statistics) self.catalog_objects.byName(.statistics, namespace, current.name.slice(), latest) != null else
+                        self.ddlObjectIn(kind, namespace, current.name.slice(), current.grantee, latest) != null;
+                    if (taken) return self.ddlConflict(kind, current.name.slice(), namespace, if (family) current.grantee else 0);
+                },
+                .refresh_version => return error.UnsupportedStatement,
+            }
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, at, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// Lane objects that depend on `oid` (a dictionary on its template,
+        /// a configuration on its parser, a class on its family).
+        fn ddlDependent(o: *const O.Object, oid: u32) bool {
+            return switch (o.kind) {
+                .ts_dict, .ts_config => o.grantee == oid,
+                .opclass => @as(u32, @bitCast(o.sub)) == oid,
+                else => false,
+            };
+        }
+
+        fn namespaceOnPath(self: *const Self, namespace: u32) bool {
+            const latest: Snapshot = .{ .csn = self.csn };
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(latest, &path);
+            return std.mem.indexOfScalar(u32, path[0..count], namespace) != null;
+        }
+
+        /// getObjectDescription of a lane object, schema-qualified when its
+        /// schema is not on the search path.
+        fn ddlDescription(self: *const Self, object: *const O.Object, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            writer.print("{s} ", .{CO.ddlNoun(object.kind)}) catch {};
+            if (object.kind != .language and !self.namespaceOnPath(object.target)) writer.print("{s}.", .{self.namespaceName(object.target)}) catch {};
+            writer.writeAll(object.name.slice()) catch {};
+            if (object.kind == .opfamily or object.kind == .opclass) writer.print(" for access method {s}", .{accessMethodName(object.grantee)}) catch {};
+            return out[0..writer.end];
+        }
+
+        /// DROP OPERATOR FAMILY / CLASS, TEXT SEARCH ..., CONVERSION,
+        /// LANGUAGE [IF EXISTS] name [, ...] [CASCADE | RESTRICT].
+        noinline fn dropDdlObjects(self: *Self, slot: u16, source: []const u8, drop: *const CO.DropDdlObjects, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            var found: [CO.list_capacity]usize = undefined;
+            var count: usize = 0;
+            for (drop.names[0..drop.count], drop.methods[0..drop.count]) |name, method_ident| {
+                const method: u32 = if (drop.kind == .opfamily or drop.kind == .opclass) try self.ddlAccessMethod(source, method_ident) else 0;
+                const located = self.findDdlObject(source, drop.kind, name, method, latest) catch |err| {
+                    if (err == error.UndefinedSchema and drop.if_exists) {
+                        self.collationNotice("00000", "schema \"{s}\" does not exist, skipping", .{objectName(source, name.schema).slice()});
+                        continue;
+                    }
+                    return err;
+                };
+                const index = located orelse {
+                    try self.ddlMissing(source, drop.kind, name, method, drop.if_exists);
+                    continue;
+                };
+                const object = &self.catalog_objects.items[index];
+                if (O.pendingOf(object, snap)) |other| return self.objectPark(slot, other);
+                try self.ddlOwnerCheck(index, snap);
+                if (std.mem.indexOfScalar(usize, found[0..count], index) == null) {
+                    found[count] = index;
+                    count += 1;
+                }
+            }
+            // Dependents: classes go with their family silently; others are
+            // 2BP01 unless CASCADE.
+            var dependents: usize = 0;
+            for (found[0..count]) |index| {
+                const oid = self.catalog_objects.items[index].oid;
+                for (&self.catalog_objects.items) |*o| {
+                    if (!O.visible(o, latest) or o.xmax.epoch != 0 or !ddlDependent(o, oid)) continue;
+                    dependents += 1;
+                    if (o.kind == .opclass) continue;
+                    var buffer: [3 * config.name_bytes + 64]u8 = undefined;
+                    var other: [3 * config.name_bytes + 64]u8 = undefined;
+                    const dropped = self.ddlDescription(&self.catalog_objects.items[index], &other);
+                    if (!drop.cascade) {
+                        return self.raiseWith(error.DependentObjects).message("cannot drop {s} because other objects depend on it", .{dropped})
+                            .detail("{s} depends on {s}", .{ self.ddlDescription(o, &buffer), dropped })
+                            .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                    }
+                    self.noteCascade("{s}", .{self.ddlDescription(o, &buffer)});
+                }
+            }
+            try self.reserveWrites(slot, count + dependents);
+            for (found[0..count]) |index| {
+                const oid = self.catalog_objects.items[index].oid;
+                for (&self.catalog_objects.items, 0..) |*o, position| {
+                    if (O.visible(o, latest) and o.xmax.epoch == 0 and ddlDependent(o, oid)) self.objectDelete(slot, position, snap);
+                }
+                self.objectDelete(slot, index, snap);
+            }
+            for (found[0..count]) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, snap);
+        }
+
+        /// DROP SCHEMA ... CASCADE: the NOTICE lines of its lane objects
+        /// (by kind, then creation order; classes go with their families).
+        fn noteDdlCascade(self: *Self, namespace: u32, snap: Snapshot) void {
+            const order = [_]CO.Kind{ .conversion, .opfamily, .ts_dict, .ts_config, .ts_template, .ts_parser };
+            for (order) |kind| {
+                var last: u32 = 0;
+                while (true) {
+                    var next: ?usize = null;
+                    for (&self.catalog_objects.items, 0..) |*o, index| {
+                        if (o.kind != kind or o.target != namespace or !O.visible(o, snap) or o.oid <= last) continue;
+                        if (next == null or o.oid < self.catalog_objects.items[next.?].oid) next = index;
+                    }
+                    const index = next orelse break;
+                    last = self.catalog_objects.items[index].oid;
+                    var buffer: [3 * config.name_bytes + 64]u8 = undefined;
+                    self.noteCascade("{s}", .{self.ddlDescription(&self.catalog_objects.items[index], &buffer)});
+                }
+            }
+        }
+
+        /// Catalog rows of the lane objects (after the built-in ones).
+        noinline fn ddlCatalogRows(self: *const Self, view: catalog_module.View, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (!CO.ddlKind(o.kind) or !O.visible(o, snapshot)) continue;
+                const name = nameCell(o.name.slice());
+                switch (view) {
+                    .pg_opfamily => if (o.kind == .opfamily)
+                        try sink.add(&.{ intCell(o.oid), intCell(o.grantee), name, intCell(o.target), intCell(o.owner) }),
+                    .pg_opclass => if (o.kind == .opclass)
+                        try sink.add(&.{ intCell(o.oid), intCell(o.grantee), name, intCell(o.target), intCell(o.owner),
+                            intCell(@as(u32, @bitCast(o.sub))), intCell(o.flags), boolCell(o.grant_flags & 1 != 0), intCell(0) }),
+                    .pg_ts_parser => if (o.kind == .ts_parser)
+                        try sink.add(&.{ intCell(o.oid), name, intCell(o.target), .{ .regproc = getOid(o, 0) }, .{ .regproc = getOid(o, 1) },
+                            .{ .regproc = getOid(o, 2) }, .{ .regproc = getOid(o, 3) }, .{ .regproc = getOid(o, 4) } }),
+                    .pg_ts_template => if (o.kind == .ts_template)
+                        try sink.add(&.{ intCell(o.oid), name, intCell(o.target), .{ .regproc = getOid(o, 0) }, .{ .regproc = getOid(o, 1) } }),
+                    .pg_ts_dict => if (o.kind == .ts_dict)
+                        try sink.add(&.{ intCell(o.oid), name, intCell(o.target), intCell(o.owner), intCell(o.grantee),
+                            if (o.text_len == 0) Cell.null_value else try sinkTextCell(sink, o.textSlice()) }),
+                    .pg_ts_config => if (o.kind == .ts_config)
+                        try sink.add(&.{ intCell(o.oid), name, intCell(o.target), intCell(o.owner), intCell(o.grantee) }),
+                    .pg_conversion => if (o.kind == .conversion)
+                        try sink.add(&.{ intCell(o.oid), name, intCell(o.target), intCell(o.owner), intCell(o.flags),
+                            intCell(@as(u32, @bitCast(o.sub))), .{ .regproc = 0 }, boolCell(o.grant_flags & 1 != 0) }),
+                    .pg_language => if (o.kind == .language)
+                        try sink.add(&.{ intCell(o.oid), name, intCell(o.owner), boolCell(true), boolCell(o.grant_flags & 1 != 0),
+                            intCell(0), intCell(0), intCell(0), .null_value }),
+                    else => return,
+                }
+            }
+        }
+
         /// Stored expression text names user collation `oid` in a COLLATE
         /// clause (resolved as of now, on the search path).
         noinline fn textUsesCollation(self: *Self, slot: u16, text: []const u8, query: bool, oid: u32, snap: Snapshot) Error!bool {
@@ -13585,6 +14276,7 @@ pub fn Database(comptime config: Config) type {
                 if (!O.visible(o, s) or o.owner != old) continue;
                 switch (o.kind) {
                     .domain, .enum_type, .composite_type, .statistics, .fdw, .server, .publication, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
+                    .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => try self.objectOwnerTo(slot, index, new_owner, s),
                     .large_object => try self.largeObjectOwnerTo(slot, index, new_owner, s),
                     else => continue,
                 }
@@ -13749,6 +14441,7 @@ pub fn Database(comptime config: Config) type {
                 switch (o.kind) {
                     .domain, .enum_type => try self.dropOwnedType(slot, index, s),
                     .composite_type, .statistics, .publication, .server => try self.dropOwnedObject(slot, index, s),
+                    .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => try self.dropOwnedObject(slot, index, s),
                     // A collation after the relations: what still uses it
                     // belongs to another role (2BP01, or dropped by CASCADE).
                     .collation => try self.dropOwnedCollation(slot, index, spec.cascade, s),
@@ -13837,7 +14530,7 @@ pub fn Database(comptime config: Config) type {
             }
             for (&self.catalog_objects.items) |*o| {
                 if (!O.visible(o, snap) or std.mem.indexOfScalar(u32, roles, o.owner) != null) continue;
-                if ((CO.userType(o.kind) or o.kind == .collation) and Owned.schema(self, roles, o.target, snap)) return error.DependentObjects;
+                if ((CO.userType(o.kind) or o.kind == .collation or (CO.ddlKind(o.kind) and o.kind != .language)) and Owned.schema(self, roles, o.target, snap)) return error.DependentObjects;
                 // A domain over a type the roles own (domains lane).
                 if (o.kind == .domain and o.domain.version != 1 and o.domain.base_oid >= change_log.first_oid and
                     (Owned.has(self, roles, o.domain.base_oid, snap) or Owned.has(self, roles, o.domain.base_oid -% 1, snap))) return error.DependentObjects;
@@ -19236,7 +19929,10 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_parameter_acl) return true;
             // UTF-8 is the only client and server encoding. Identity
             // transfer does not invoke a catalog conversion procedure.
-            if (view == .pg_conversion) return true;
+            if (view == .pg_conversion) {
+                try self.ddlCatalogRows(view, snapshot, sink);
+                return true;
+            }
             // Relation triggers and DDL event triggers have separate catalogs.
             if (view == .pg_event_trigger) return true;
             // Publication metadata does not create logical replication subscriptions.
@@ -19330,6 +20026,7 @@ pub fn Database(comptime config: Config) type {
                             intCell(family.oid), intCell(types.typeOid(class.input)), boolCell(true), intCell(0) });
                     }
                 }
+                try self.ddlCatalogRows(view, snapshot, sink);
                 return true;
             }
             if (view == .pg_ts_parser) {
@@ -19340,30 +20037,35 @@ pub fn Database(comptime config: Config) type {
                     .{ .regproc = parser.start.oid }, .{ .regproc = parser.next.oid }, .{ .regproc = parser.end.oid },
                     .{ .regproc = 0 }, .{ .regproc = parser.lex_type.oid },
                 });
+                try self.ddlCatalogRows(view, snapshot, sink);
                 return true;
             }
             if (view == .pg_ts_template) {
                 const template = catalog_module.simple_template;
                 try sink.add(&.{ intCell(template.oid), nameCell(template.name), intCell(catalog_module.catalog_namespace),
                     .{ .regproc = template.init.oid }, .{ .regproc = template.lexize.oid } });
+                try self.ddlCatalogRows(view, snapshot, sink);
                 return true;
             }
             if (view == .pg_ts_dict) {
                 const dictionary = catalog_module.simple_dictionary;
                 try sink.add(&.{ intCell(dictionary.oid), nameCell(dictionary.name), intCell(catalog_module.catalog_namespace),
                     intCell(CO.bootstrap_role), intCell(dictionary.template_oid), .null_value });
+                try self.ddlCatalogRows(view, snapshot, sink);
                 return true;
             }
             if (view == .pg_ts_config) {
                 const configuration = catalog_module.simple_configuration;
                 try sink.add(&.{ intCell(configuration.oid), nameCell(configuration.name), intCell(catalog_module.catalog_namespace),
                     intCell(CO.bootstrap_role), intCell(configuration.parser_oid) });
+                try self.ddlCatalogRows(view, snapshot, sink);
                 return true;
             }
             if (view == .pg_language) {
                 try sink.add(&.{ intCell(operator_catalog.internal_language_oid), nameCell("internal"), intCell(CO.bootstrap_role), boolCell(false), boolCell(false), intCell(0), intCell(0), intCell(0), .null_value });
                 try self.languageRow(CO.language_sql, snapshot, sink);
                 try self.languageRow(CO.language_plpgsql, snapshot, sink);
+                try self.ddlCatalogRows(view, snapshot, sink);
                 return true;
             }
             if (view == .pg_tablespace) {

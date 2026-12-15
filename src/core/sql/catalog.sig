@@ -25,6 +25,7 @@
 const types = @import("types.sig");
 const storage = @import("storage.sig");
 const math = @import("std").math;
+const std = @import("std");
 const Error = types.Error;
 
 pub const Relation = enum(u8) { relations = 0, attributes = 1, attrdef = 2, sequences = 3 };
@@ -654,6 +655,60 @@ pub const record_io: TypeIo = .{ .oid = 0, .receive = 2402, .send = 2403, .outpu
 pub const enum_io: TypeIo = .{ .oid = 0, .receive = 3532, .send = 3533, .output = 3507, .alignment = 'i', .byval = true };
 pub const domain_receive: u32 = 2598;
 pub const range_io: TypeIo = .{ .oid = 0, .receive = 3836, .send = 3837, .output = 3835, .analyze = 3916, .alignment = 'i' };
+
+/// PostgreSQL encoding IDs (pg_enc order) describe names independently of
+/// conversion support.
+pub const encoding_names = [_][]const u8{
+    "SQL_ASCII", "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "UTF8", "MULE_INTERNAL",
+    "LATIN1", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10",
+    "WIN1256", "WIN1258", "WIN866", "WIN874", "KOI8R", "WIN1251", "WIN1252",
+    "ISO_8859_5", "ISO_8859_6", "ISO_8859_7", "ISO_8859_8", "WIN1250",
+    "WIN1253", "WIN1254", "WIN1255", "WIN1257", "KOI8U", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "SHIFT_JIS_2004",
+};
+
+/// pg_char_to_encoding: an encoding name, compared ignoring case and the
+/// characters other than letters and digits.
+pub fn encodingId(name: []const u8) ?u8 {
+    for (encoding_names, 0..) |candidate, id| {
+        if (encodingSame(candidate, name)) return @intCast(id);
+    }
+    return null;
+}
+
+fn encodingSame(a: []const u8, b: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        while (i < a.len and !std.ascii.isAlphanumeric(a[i])) i += 1;
+        while (j < b.len and !std.ascii.isAlphanumeric(b[j])) j += 1;
+        if (i == a.len or j == b.len) return i == a.len and j == b.len;
+        if (std.ascii.toLower(a[i]) != std.ascii.toLower(b[j])) return false;
+        i += 1;
+        j += 1;
+    }
+}
+
+/// The encoding conversion functions PostgreSQL ships (the conproc of
+/// pg_conversion.dat): CREATE CONVERSION may name one.
+pub const conversion_procs = [_][]const u8{
+    "koi8r_to_mic", "mic_to_koi8r", "iso_to_mic", "mic_to_iso", "win1251_to_mic", "mic_to_win1251", "win866_to_mic",
+    "mic_to_win866", "koi8r_to_win1251", "win1251_to_koi8r", "koi8r_to_win866", "win866_to_koi8r", "win866_to_win1251",
+    "win1251_to_win866", "iso_to_koi8r", "koi8r_to_iso", "iso_to_win1251", "win1251_to_iso", "iso_to_win866", "win866_to_iso",
+    "euc_cn_to_mic", "mic_to_euc_cn", "euc_jp_to_sjis", "sjis_to_euc_jp", "euc_jp_to_mic", "sjis_to_mic", "mic_to_euc_jp",
+    "mic_to_sjis", "euc_kr_to_mic", "mic_to_euc_kr", "euc_tw_to_big5", "big5_to_euc_tw", "euc_tw_to_mic", "big5_to_mic",
+    "mic_to_euc_tw", "mic_to_big5", "latin2_to_mic", "mic_to_latin2", "win1250_to_mic", "mic_to_win1250", "latin2_to_win1250",
+    "win1250_to_latin2", "latin1_to_mic", "mic_to_latin1", "latin3_to_mic", "mic_to_latin3", "latin4_to_mic", "mic_to_latin4",
+    "big5_to_utf8", "utf8_to_big5", "utf8_to_koi8r", "koi8r_to_utf8", "utf8_to_koi8u", "koi8u_to_utf8", "utf8_to_win",
+    "win_to_utf8", "euc_cn_to_utf8", "utf8_to_euc_cn", "euc_jp_to_utf8", "utf8_to_euc_jp", "euc_kr_to_utf8", "utf8_to_euc_kr",
+    "euc_tw_to_utf8", "utf8_to_euc_tw", "gb18030_to_utf8", "utf8_to_gb18030", "gbk_to_utf8", "utf8_to_gbk", "utf8_to_iso8859",
+    "iso8859_to_utf8", "iso8859_1_to_utf8", "utf8_to_iso8859_1", "johab_to_utf8", "utf8_to_johab", "sjis_to_utf8", "utf8_to_sjis",
+    "uhc_to_utf8", "utf8_to_uhc", "euc_jis_2004_to_utf8", "utf8_to_euc_jis_2004", "shift_jis_2004_to_utf8",
+    "utf8_to_shift_jis_2004", "euc_jis_2004_to_shift_jis_2004", "shift_jis_2004_to_euc_jis_2004",
+};
+
+/// The call handler of the built-in PL/pgSQL language (CREATE LANGUAGE ...
+/// HANDLER).
+pub const plpgsql_call_handler = "plpgsql_call_handler";
 
 pub const builtin_callbacks = [_]BuiltinCallback{
     // array_recv: Npgsql tells array types by their typreceive (U-06).

@@ -1839,7 +1839,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B12 wave 7 (ddl-compat lane): REINDEX, CLUSTER, CHECKPOINT.
     reindex, cluster, checkpoint,
     // B11 wave 7 (functions lane).
-    drop_extension };
+    drop_extension,
+    // DDL-objects lane.
+    create_operator_family, alter_operator_family, drop_operator_family, create_operator_class, alter_operator_class, drop_operator_class, create_text_search_parser, alter_text_search_parser, drop_text_search_parser, create_text_search_template, alter_text_search_template, drop_text_search_template, create_text_search_dictionary, alter_text_search_dictionary, drop_text_search_dictionary, create_text_search_configuration, alter_text_search_configuration, drop_text_search_configuration, create_conversion, alter_conversion, drop_conversion, create_language, alter_language, drop_language };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
