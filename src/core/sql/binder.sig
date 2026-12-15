@@ -17261,9 +17261,12 @@ pub fn Binder(comptime config: types.Config) type {
                     var targets: Targets = .{};
                     if (insert.source == .values) try variableValueStars(context, insert.rows);
                     if (insert.explicit_columns) {
+                        var templates: [config.columns]u16 = @splat(none);
+                        var carrier = insert.indirection;
+                        while (carrier != none) : (carrier = context.node(carrier).next) templates[@intCast(context.node(carrier).integer)] = context.node(carrier).a;
                         for (context.pool.namesOf(insert.columns), 0..) |ident, position| {
                             const column = try columnIndex(context, entry, ident);
-                            const template = insert.indirection[position];
+                            const template = templates[position];
                             targets.columns[position] = column;
                             targets.templates[position] = template;
                             if (mapped[column]) {
@@ -17272,7 +17275,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 for (0..position) |earlier| if (targets.columns[earlier] == column and targets.templates[earlier] == none) {
                                     plain = true;
                                 };
-                                if (plain) return if (template != none or insert.indirect) multipleAssignments(context, entry, column) else error.DuplicateColumn;
+                                if (plain) return if (template != none or insert.indirection != none) multipleAssignments(context, entry, column) else error.DuplicateColumn;
                                 continue;
                             }
                             mapping[count] = column;
@@ -17280,7 +17283,7 @@ pub fn Binder(comptime config: types.Config) type {
                             count += 1;
                         }
                         targets.count = context.pool.namesOf(insert.columns).len;
-                        targets.indirect = insert.indirect;
+                        targets.indirect = insert.indirection != none;
                     } else {
                         count = entry.column_count;
                         for (0..count) |column| mapping[column] = column;

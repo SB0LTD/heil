@@ -3981,6 +3981,7 @@ pub fn Parser(comptime config: types.Config) type {
             };
             if (!query_ahead and try self.takeSymbol(.lparen)) {
                 out.explicit_columns = true;
+                var indirect_tail: u16 = none;
                 while (true) {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
                     const name = try self.identifier();
@@ -3989,8 +3990,10 @@ pub fn Parser(comptime config: types.Config) type {
                         // `f[1]`, `f.x`: the binder folds the targets of one
                         // column over NULL (transformAssignmentIndirection).
                         const base = try self.pool.add(.{ .kind = .null_literal, .name = name });
-                        out.indirection[out.columns.len - 1] = try self.fieldTail(try self.subscriptTail(base));
-                        out.indirect = true;
+                        const tree = try self.fieldTail(try self.subscriptTail(base));
+                        const carrier = try self.pool.add(.{ .kind = .null_literal, .integer = @intCast(out.columns.len - 1), .a = tree });
+                        if (indirect_tail == none) out.indirection = carrier else self.pool.nodes[indirect_tail].next = carrier;
+                        indirect_tail = carrier;
                     }
                     if (!try self.takeSymbol(.comma)) break;
                 }

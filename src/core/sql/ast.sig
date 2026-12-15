@@ -1675,11 +1675,11 @@ pub fn Ast(comptime config: types.Config) type {
             /// WITH list, or none. An INSERT ... SELECT's query takes them.
             with: u16 = none,
             /// Target columns with subscripts or fields (`f[1]`, `f.x[2]`):
-            /// per position a read tree (array_subscript / field_select
-            /// nodes) over a null_literal leaf (none: the plain column);
-            /// `indirect` when any has one.
-            indirection: [config.columns]u16 = @splat(none),
-            indirect: bool = false,
+            /// a list (linked by `next`) of carrier nodes, each with the
+            /// target position in `integer` and in `a` its read tree
+            /// (array_subscript / field_select nodes) over a null_literal
+            /// leaf; none when every target is a plain column.
+            indirection: u16 = none,
         };
 
         pub const OrderKey = struct {
