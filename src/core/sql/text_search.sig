@@ -1284,6 +1284,7 @@ pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type 
     const max_positions = text_bytes / 2 + 2;
     const max_nodes = text_bytes / 3 + 4;
     return struct {
+        pub const text_capacity = text_bytes;
         /// Output text being built.
         pub const Out = struct {
             bytes: [text_bytes]u8 = undefined,
@@ -1659,8 +1660,27 @@ pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type 
         /// lexeme (none for a stop word) comes from the configuration's
         /// dictionary for its type.
         fn parseText(text: []const u8, vector: *Vector, control: ?*types.ExecutionControl, config: Config) Error!void {
-            var parser = Parser.init(text);
             var position: usize = 0;
+            try parseTextAt(text, vector, control, config, &position);
+        }
+
+        /// add_to_tsvector (to_tsany.c): one JSON element's words from
+        /// `position.*` on, then a one-position break when it had any.
+        pub fn addElement(text: []const u8, vector: *Vector, control: ?*types.ExecutionControl, config: Config, position: *usize) Error!void {
+            const before = vector.count;
+            try parseTextAt(text, vector, control, config, position);
+            if (vector.count > before) position.* += 1;
+        }
+
+        /// make_tsvector of the words gathered by addElement.
+        pub fn finishVector(vector: *Vector, out: *Out) Error!void {
+            try writeVector(vector, out, max_positions_per_lexeme - 1);
+        }
+
+        fn parseTextAt(text: []const u8, vector: *Vector, control: ?*types.ExecutionControl, config: Config, at: *usize) Error!void {
+            var parser = Parser.init(text);
+            var position = at.*;
+            defer at.* = position;
             var buffer: [text_bytes]u8 = undefined;
             var stemmed: [@max(text_bytes, snowball_english.max_word) + 8]u8 = undefined;
             while (try parser.next()) |token| {

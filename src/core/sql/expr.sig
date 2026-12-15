@@ -1888,6 +1888,33 @@ pub fn Eval(comptime config: types.Config) type {
             return @min(config.max_value_bytes, session.max_value_bytes);
         }
 
+        /// to_tsvector(json | jsonb) and json[b]_to_tsvector (binder
+        /// jsonTextSearch flags in `integer`).
+        noinline fn jsonToVector(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            const JT = @import("json_tsvector.sig");
+            const W = JT.Walk(TS, config.numeric_digits, config.expr_depth);
+            const default_config = n.integer & 1 != 0;
+            var item = n.b;
+            const config_cell = if (default_config) V.Cell{ .text = .{} } else blk: {
+                const cell = try eval(ctx, item);
+                item = node(ctx, item).next;
+                break :blk cell;
+            };
+            const document = try eval(ctx, item);
+            const flags_id = node(ctx, item).next;
+            const flags_cell: V.Cell = if (flags_id == none) .null_value else try eval(ctx, flags_id);
+            if (config_cell == .null_value or document == .null_value or (flags_id != none and flags_cell == .null_value)) return .null_value;
+            const ts_config = if (default_config) defaultTextSearch(ctx) else try TS.configByName(config_cell.text.slice());
+            const flags = if (flags_id == none) JT.string else try JT.parseFlags(flags_cell.jsonb.slice(), ctx.session.report);
+            var vector: TS.Vector = .{};
+            var state: W.State = .{ .vector = &vector, .config = ts_config, .control = ctx.session.control, .flags = flags };
+            if (n.integer & 8 != 0) try W.jsonbValues(&state, document.jsonb.slice(), 0, 0) else try W.jsonValues(&state, document.text.slice());
+            var out: TS.Out = .{};
+            try TS.finishVector(&vector, &out);
+            return .{ .tsvector = (try textCell(out.slice())).text };
+        }
+
         /// to_char for timestamps, intervals and numbers (formatting.sig);
         /// a result longer than a cell is out of line (Io.Growing).
         noinline fn toChar(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
@@ -1944,11 +1971,18 @@ pub fn Eval(comptime config: types.Config) type {
         noinline fn jsonBuild(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             const object = n.func == .json_build_object or n.func == .jsonb_build_object;
             const jsonb_result = n.func == .jsonb_build_object or n.func == .jsonb_build_array;
+            // VARIADIC array: its elements are the arguments; NULL is NULL.
+            var spread: V.Cell = .null_value;
+            if (n.integer & functions_builtin.variadic_flag != 0) {
+                spread = try eval(ctx, n.b);
+                if (spread == .null_value) return .null_value;
+                if (object and V.Arrays.shape(spread.array.slice()).count() % 2 != 0) return buildArgumentsOdd(ctx, n);
+            }
             // A result longer than a cell is out of line (Io.Growing).
             var result: Io.Growing = undefined;
             result.init(ctx.session);
             var evaluating = false;
-            jsonBuildInto(ctx, n, object, jsonb_result, &result, &evaluating) catch |err| {
+            jsonBuildInto(ctx, n, object, jsonb_result, &spread, &result, &evaluating) catch |err| {
                 if (evaluating) {
                     result.discard();
                     return err;
@@ -1959,27 +1993,59 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .text = try result.finish(ctx.session) };
         }
 
-        fn jsonBuildInto(ctx: *const Context, n: *const ast.Node, object: bool, jsonb_result: bool, result: *Io.Growing, evaluating: *bool) Error!void {
-            const JB = @import("json_build.sig").JsonBuild(config);
+        fn buildArgumentsOdd(ctx: *const Context, n: *const ast.Node) Error {
+            if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("argument list must have even number of elements", .{})
+                .hint("The arguments of {s}() must consist of alternating keys and values.", .{@tagName(n.func)});
+            return error.InvalidParameterValue;
+        }
+
+        fn jsonBuildInto(ctx: *const Context, n: *const ast.Node, object: bool, jsonb_result: bool, spread: *const V.Cell, result: *Io.Growing, evaluating: *bool) Error!void {
             const out = &result.out;
             try out.byte(if (object) '{' else '[');
-            var item = n.b;
-            var position: usize = 0;
-            while (item != none) : ({
-                item = node(ctx, item).next;
-                position += 1;
-            }) {
-                result.hold();
-                evaluating.* = true;
-                const cell = try eval(ctx, item);
-                evaluating.* = false;
-                try result.rejoin();
-                const key = object and position % 2 == 0;
-                if (position != 0) try out.append(if (object and !key) " : " else ", ");
-                if (key and cell == .null_value) return error.NullValueNotAllowed;
-                try JB.append(out, &cell, node(ctx, item).ty, key, jsonb_result, ctx.session);
+            if (spread.* != .null_value) {
+                const element = types.elementType(node(ctx, n.b).ty) orelse return error.UndefinedFunction;
+                var reader = V.Arrays.Reader.init(spread.array.slice());
+                var cell: V.Cell = .null_value;
+                var position: usize = 0;
+                while (reader.next(&cell)) : (position += 1) try jsonBuildItem(ctx, out, &cell, element, object, jsonb_result, position);
+            } else {
+                var item = n.b;
+                var position: usize = 0;
+                while (item != none) : ({
+                    item = node(ctx, item).next;
+                    position += 1;
+                }) {
+                    result.hold();
+                    evaluating.* = true;
+                    const cell = try eval(ctx, item);
+                    evaluating.* = false;
+                    try result.rejoin();
+                    try jsonBuildItem(ctx, out, &cell, node(ctx, item).ty, object, jsonb_result, position);
+                }
             }
             try out.byte(if (object) '}' else ']');
+        }
+
+        /// One json[b]_build_object / _array argument (json.c
+        /// json_build_object_worker, jsonb.c jsonb_build_object_worker).
+        fn jsonBuildItem(ctx: *const Context, out: anytype, cell: *const V.Cell, ty: ast.Type, object: bool, jsonb_result: bool, position: usize) Error!void {
+            const JB = @import("json_build.sig").JsonBuild(config);
+            const key = object and position % 2 == 0;
+            if (position != 0) try out.append(if (object and !key) " : " else ", ");
+            if (key and cell.* == .null_value) {
+                if (jsonb_result) {
+                    if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("argument {d}: key must not be null", .{position + 1});
+                    return error.InvalidParameterValue;
+                }
+                if (ctx.session.report) |report| _ = report.begin(error.NullValueNotAllowed).message("null value not allowed for object key", .{});
+                return error.NullValueNotAllowed;
+            }
+            JB.append(out, cell, ty, key, jsonb_result, ctx.session) catch |err| {
+                if (key and err == error.InvalidParameterValue) {
+                    if (ctx.session.report) |report| _ = report.begin(err).message("key value must be scalar, not array, composite, or json", .{});
+                }
+                return err;
+            };
         }
 
         fn functionCatalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
@@ -2136,7 +2202,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const argument = try eval(ctx, n.b);
                     if (argument == .null_value) return .null_value;
                     const bytes = argument.jsonb.slice();
-                    if (n.func == .jsonb_array_length) return .{ .integer = try J.arrayLength(bytes) };
+                    if (n.func == .jsonb_array_length) return .{ .integer = J.arrayLength(bytes) catch |err| {
+                        const scalar = bytes[0] != @intFromEnum(@import("jsonb.sig").Tag.object);
+                        if (ctx.session.report) |report| _ = report.begin(err).message("cannot get array length of a {s}", .{if (scalar) "scalar" else "non-array"});
+                        return err;
+                    } };
                     var text: V.Text = .{};
                     const name = J.typeName(bytes);
                     @memcpy(text.bytes[0..name.len], name);
@@ -2157,9 +2227,10 @@ pub fn Eval(comptime config: types.Config) type {
                 .has_parameter_privilege, .has_largeobject_privilege, .row_security_active => return privilegeInquiry(ctx, n),
                 .makeaclitem => return makeAclItem(ctx, n),
                 .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => {
+                    if (n.func == .to_tsvector and n.integer & 6 != 0) return jsonToVector(ctx, n);
                     const TS = Io.TextSearch;
                     // One argument: default_text_search_config.
-                    const default_config = n.integer == 1;
+                    const default_config = n.integer & 1 != 0;
                     const config_cell = if (default_config) V.Cell{ .text = .{} } else try eval(ctx, n.b);
                     const input = try eval(ctx, if (default_config) n.b else ctx.pool.nodes[n.b].next);
                     if (config_cell == .null_value or input == .null_value) return .null_value;

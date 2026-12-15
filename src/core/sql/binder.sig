@@ -308,6 +308,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "regexp_substr", .func = .regexp_substr },
         // Full text search (B11 text lane).
         .{ .name = "to_tsvector", .func = .to_tsvector },
+        .{ .name = "json_to_tsvector", .func = .to_tsvector }, .{ .name = "jsonb_to_tsvector", .func = .to_tsvector },
         .{ .name = "to_tsquery", .func = .to_tsquery },
         .{ .name = "plainto_tsquery", .func = .plainto_tsquery },
         .{ .name = "phraseto_tsquery", .func = .phraseto_tsquery },
@@ -2695,6 +2696,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// forms (`integer` 1) read default_text_search_config when they
         /// run (STABLE).
         fn typeTextSearchFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
+            if (n.func == .to_tsvector and try jsonTextSearch(context, n, count)) return;
             if (count == 1) {
                 try bindSignature(context, n, &[_]ast.Type{.text}, if (n.func == .to_tsvector) .tsvector else .tsquery, true);
                 n.integer = 1;
@@ -2706,6 +2708,53 @@ pub fn Binder(comptime config: types.Config) type {
             if (config_node.ty != .unknown) return error.UndefinedFunction;
             if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
             try bindSignature(context, n, &[_]ast.Type{ .text, .text }, if (n.func == .to_tsvector) .tsvector else .tsquery, true);
+        }
+
+        /// to_tsvector([regconfig,] json | jsonb) (`integer` bit 1) and
+        /// json[b]_to_tsvector([regconfig,] document, jsonb flags) (bit 2);
+        /// bit 3 marks a jsonb document, bit 0 the default configuration.
+        fn jsonTextSearch(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            const T = ast.Type;
+            const name = toName(context, n.name).slice();
+            const flagged: ?T = if (types.same(name, "json_to_tsvector")) .json else if (types.same(name, "jsonb_to_tsvector")) .jsonb else null;
+            var document: T = undefined;
+            if (flagged) |ty| {
+                if (count != 2 and count != 3) return error.UndefinedFunction;
+                document = ty;
+            } else {
+                var last = n.b;
+                while (context.node(last).next != none) last = context.node(last).next;
+                document = context.node(last).ty;
+                if (document != .json and document != .jsonb) return false;
+                if (count != 1 and count != 2) return error.UndefinedFunction;
+            }
+            const with_config = count == (if (flagged != null) @as(usize, 3) else 2);
+            if (with_config) {
+                const config_node = context.node(n.b);
+                if (config_node.ty != .unknown) return error.UndefinedFunction;
+                if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
+            }
+            var params: [3]T = undefined;
+            var used: usize = 0;
+            if (with_config) {
+                params[used] = .text;
+                used += 1;
+            }
+            params[used] = document;
+            used += 1;
+            if (flagged != null) {
+                params[used] = .jsonb;
+                used += 1;
+            }
+            try bindSignature(context, n, params[0..used], .tsvector, true);
+            var flags: i64 = if (flagged != null) 4 else 2;
+            if (document == .jsonb) flags |= 8;
+            if (!with_config) {
+                flags |= 1;
+                n.constant = false;
+            }
+            n.integer = flags;
+            return true;
         }
 
         /// The regular-expression functions (pg_proc signatures over text
@@ -3034,8 +3083,24 @@ pub fn Binder(comptime config: types.Config) type {
                     n.ty = if (n.op == .arrow) left else .text;
                 },
                 .path, .path_text => {
-                    // The right operand is a text[] literal only.
-                    if (right_node.ty != .unknown or right_node.kind != .text_literal) return error.UndefinedFunction;
+                    // A text[] expression: the operator's function,
+                    // json[b]_extract_path[_text](doc, VARIADIC path).
+                    if (right_node.ty != .unknown or right_node.kind != .text_literal) {
+                        const text_array = types.arrayType(.text).?;
+                        const right = right_node.ty;
+                        if (right != .unknown and right != text_array and !(types.isArray(right) and value.castable(right, text_array, .implicit))) return error.UndefinedFunction;
+                        const f: FB.Fn = if (left == .jsonb)
+                            (if (n.op == .path) .jsonb_extract_path else .jsonb_extract_path_text)
+                        else if (n.op == .path) .json_extract_path else .json_extract_path_text;
+                        var args = [2]u16{ n.a, try convert(context, n.b, text_array, -1, .implicit) };
+                        n.kind = .function;
+                        n.func = FB.funcOf(FB.volatility(f));
+                        n.integer = @intFromEnum(f) | FB.variadic_flag;
+                        n.name = .{};
+                        n.a = none;
+                        finishBuiltin(context, n, &args, if (n.op == .path) left else .text, true);
+                        return;
+                    }
                     if (E.longLiteral(right_node.text)) return error.TextCapacity;
                     const text = E.literalText(context.source, right_node.text);
                     var items: [32][]const u8 = undefined;
@@ -3116,7 +3181,15 @@ pub fn Binder(comptime config: types.Config) type {
                 // takes key / value pairs (22023 for an odd count).
                 .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => {
                     const object = n.func == .json_build_object or n.func == .jsonb_build_object;
-                    if (object and count % 2 != 0) return error.InvalidParameterValue;
+                    if (n.integer & FB.variadic_flag != 0) {
+                        const ty = context.node(n.b).ty;
+                        if (ty == .unknown or !types.isArray(ty)) return variadicNotArray(context);
+                        n.ty = if (n.func == .json_build_object or n.func == .json_build_array) .json else .jsonb;
+                        n.constant = isConstant(context, n.b);
+                        return;
+                    }
+                    if (object and count % 2 != 0) return fail(context, error.InvalidParameterValue).message("argument list must have even number of elements", .{})
+                        .hint("The arguments of {s}() must consist of alternating keys and values.", .{@tagName(n.func)}).raise();
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown and context.node(item).kind != .null_literal) try coerce(context, item, .text);
@@ -3275,6 +3348,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .uuidv7 => &.{"shift"},
                 .jsonb_extract_path, .jsonb_extract_path_text, .json_extract_path, .json_extract_path_text => &.{ "from_json", "path_elems" },
                 .pg_get_sequence_data => &.{"sequence_oid"},
+                .json_strip_nulls => &.{ "target", "strip_in_arrays" },
                 .pg_input_is_valid, .pg_input_error_info => &.{ "value", "type_name" },
                 else => &.{},
             };
@@ -3454,6 +3528,16 @@ pub fn Binder(comptime config: types.Config) type {
                         args[1] = try convert(context, args[1], .boolean, -1, .implicit);
                     }
                     finishBuiltin(context, n, args[0..count], .json, true);
+                },
+                .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
+                .json_strip_nulls => {
+                    if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
+                    return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
+                },
+                .json_object, .jsonb_object => {
+                    const result: T = if (f == .jsonb_object) .jsonb else .json;
+                    if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{text_array}, result);
+                    return builtinSignature(context, n, args[0..count], &[_]T{ text_array, text_array }, result);
                 },
                 .json_typeof => return builtinSignature(context, n, args[0..count], &[_]T{.json}, .text),
                 .json_array_length => return builtinSignature(context, n, args[0..count], &[_]T{.json}, .int4),
@@ -4648,7 +4732,10 @@ pub fn Binder(comptime config: types.Config) type {
                 return;
             }
             // Named notation and VARIADIC reach user routines only (B11
-            // wave 4; built-in functions have no parameter names here).
+            // wave 4; built-in functions have no parameter names here),
+            // but for the JSON functions with pg_proc parameter names.
+            if (n.func == .none and n.window == none) try positionalJsonCall(context, n);
+            if (n.func == .none and n.window == none and try jsonOperatorFunction(context, scope, n)) return;
             if (n.func == .none and n.window == none and !n.within_group and n.order == none and namedArguments(context, n)) {
                 if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
                 var count: usize = 0;
@@ -9196,7 +9283,12 @@ pub fn Binder(comptime config: types.Config) type {
                         .array_constructor => break :blk .{ .name = "array", .strength = 2 },
                         .array_subscript => break :blk figure(context, n.b, buffer),
                         .array_any => break :blk .{ .name = "?column?", .strength = 0 },
-                        .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op, .is_json => break :blk .{ .name = "?column?", .strength = 0 },
+                        .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op, .is_json => {
+                            // jsonb_delete(...) called by name.
+                            if (n.name.len == 0 or n.func != .jsonb_minus_op) break :blk .{ .name = "?column?", .strength = 0 };
+                            buffer.* = toName(context, n.name);
+                            break :blk .{ .name = buffer.slice(), .strength = 2 };
+                        },
                         .ext_op => break :blk .{ .name = "?column?", .strength = 0 },
                         .xmlelement, .xmlforest, .xmlpi, .xmlroot => break :blk .{ .name = @tagName(n.func), .strength = 2 },
                         .xml_call => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
@@ -9211,6 +9303,8 @@ pub fn Binder(comptime config: types.Config) type {
                         // A user cast's function call (no name) is named
                         // like its argument (composite lane).
                         .routine => if (n.name.len == 0) break :blk figure(context, n.b, buffer),
+                        // An operator bound as its function (json #> text[]).
+                        .builtin_immutable, .builtin_stable, .builtin_volatile => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
                         else => {},
                     }
                     buffer.* = toName(context, n.name);
@@ -9270,6 +9364,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const named_type = types.elementType(n.cast_type) orelse n.cast_type;
                     break :blk .{ .name = types.typeInfo(types.dataTypeOf(named_type)).name, .strength = 1 };
                 },
+                // An operator's function called by name (jsonb_contains).
+                .binary => if (n.name.len != 0) blk: {
+                    buffer.* = toName(context, n.name);
+                    break :blk .{ .name = buffer.slice(), .strength = 2 };
+                } else .{ .name = "?column?", .strength = 0 },
                 else => .{ .name = "?column?", .strength = 0 },
             };
         }
@@ -9559,7 +9658,8 @@ pub fn Binder(comptime config: types.Config) type {
             const scope = tableScope(&sub, table);
             try typeExpr(&sub, &scope, id);
             if (predicate) try booleanArgument(&sub, id);
-            if (!immutableExpression(&sub, id, false)) return error.InvalidObjectDefinition;
+            if (!immutableExpression(&sub, id, false)) return fail(context, error.InvalidObjectDefinition)
+                .message("functions in {s} must be marked IMMUTABLE", .{if (predicate) "index predicate" else "index expression"}).raise();
             return id;
         }
 
@@ -11845,6 +11945,125 @@ pub fn Binder(comptime config: types.Config) type {
                 if (context.node(item).kind == .named_argument) return true;
             }
             return false;
+        }
+
+        /// The jsonb operators' own functions (pg_operator oprcode):
+        /// jsonb_contains / jsonb_contained (@> <@), jsonb_exists (?),
+        /// jsonb_concat (||) and jsonb_delete(jsonb, text | int) (-), bound
+        /// as the operator over a jsonb first argument. Whether `n` was one.
+        fn jsonOperatorFunction(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.distinct or n.star or n.c != none or n.order != none or n.within_group) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            const name = toName(context, n.name).slice();
+            const op: ast.Op = if (types.same(name, "jsonb_contains")) .contains else if (types.same(name, "jsonb_contained")) .contained else if (types.same(name, "jsonb_exists")) .exists else if (types.same(name, "jsonb_concat")) .concat else if (types.same(name, "jsonb_delete")) .sub else return false;
+            const first = n.b;
+            if (first == none or context.node(first).kind == .named_argument) return false;
+            const second = context.node(first).next;
+            if (second == none or context.node(second).kind == .named_argument or context.node(second).next != none) return false;
+            // The first parameter is jsonb: an untyped literal is one.
+            const left = switch (context.node(first).kind) {
+                .text_literal, .null_literal => try context.pool.add(.{ .kind = .cast, .cast_type = .jsonb, .a = first }),
+                else => first,
+            };
+            context.node(first).next = none;
+            const id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
+            const function_name = n.name;
+            n.kind = .binary;
+            n.op = op;
+            n.a = left;
+            n.b = second;
+            try typeExpr(context, scope, id);
+            if (n.kind == .binary and context.node(n.a).ty != .jsonb) return error.UndefinedFunction;
+            // The output column is named after the function.
+            n.name = function_name;
+            return true;
+        }
+
+        /// pg_proc proargnames of the JSON functions bound by
+        /// typeJsonFunction that take named notation.
+        fn jsonParams(f: ast.Func) []const []const u8 {
+            return switch (f) {
+                .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query, .jsonb_path_query_array, .jsonb_path_query_first => &.{ "target", "path", "vars", "silent" },
+                .jsonb_set, .jsonb_set_lax => &.{ "jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment" },
+                .jsonb_insert => &.{ "jsonb_in", "path", "replacement", "insert_after" },
+                .jsonb_strip_nulls => &.{ "target", "strip_in_arrays" },
+                else => &.{},
+            };
+        }
+
+        /// Named notation for the JSON functions (jsonb_path_query(...,
+        /// silent => true)): the arguments in parameter order, the
+        /// parameters skipped before the last one given taking their
+        /// defaults (vars '{}', silent false, create_if_missing true,
+        /// insert_after false). Leaves other calls alone.
+        fn positionalJsonCall(context: *const Context, n: *ast.Node) Error!void {
+            if (!namedArguments(context, n)) return;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return;
+            const f = functionName(context, n);
+            switch (f) {
+                // json[b]_build_object / _array(VARIADIC "any"): the array
+                // argument's elements are the arguments.
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => {
+                    const wrapper = context.node(n.b);
+                    if (wrapper.next != none or wrapper.kind != .named_argument or wrapper.name.len != 0) return;
+                    n.b = wrapper.a;
+                    n.integer = FB.variadic_flag;
+                    return;
+                },
+                else => {},
+            }
+            const params = jsonParams(f);
+            if (params.len == 0) return;
+            // jsonb_set has no null_value_treatment.
+            const usable = if (f == .jsonb_set) params[0..4] else params;
+            var ordered: [5]u16 = @splat(none);
+            var position: usize = 0;
+            var named = false;
+            var item = n.b;
+            while (item != none) {
+                const next = context.node(item).next;
+                const wrapper = context.node(item);
+                var slot = position;
+                var value_id = item;
+                if (wrapper.kind == .named_argument) {
+                    if (wrapper.name.len == 0) return; // VARIADIC: not these functions
+                    const name = toName(context, wrapper.name);
+                    slot = for (usable, 0..) |param, index| {
+                        if (types.same(param, name.slice())) break index;
+                    } else return error.UndefinedFunction;
+                    if (ordered[slot] != none) return fail(context, error.Syntax).message("argument name \"{s}\" used more than once", .{name.slice()}).raise();
+                    value_id = wrapper.a;
+                    named = true;
+                } else {
+                    if (named) return error.Syntax;
+                    position += 1;
+                }
+                if (slot >= usable.len) return error.UndefinedFunction;
+                ordered[slot] = value_id;
+                item = next;
+            }
+            var last: usize = 0;
+            for (ordered[0..usable.len], 0..) |arg, index| {
+                if (arg != none) last = index + 1;
+            }
+            for (ordered[0..last], 0..) |*arg, index| {
+                if (arg.* != none) continue;
+                // Parameters without a default: target and path, or
+                // jsonb_in, path and replacement.
+                const required: usize = switch (f) {
+                    .jsonb_strip_nulls => 1,
+                    .jsonb_set, .jsonb_set_lax, .jsonb_insert => 3,
+                    else => 2,
+                };
+                if (index < required) return error.UndefinedFunction;
+                arg.* = switch (index) {
+                    // vars: '{}' (an empty jsonb_build_object()).
+                    2 => try context.pool.add(.{ .kind = .function, .func = .jsonb_build_object, .ty = .jsonb, .constant = true }),
+                    else => try context.pool.add(.{ .kind = .bool_literal, .ty = .boolean, .constant = true, .boolean = (f == .jsonb_set or f == .jsonb_set_lax) and index == 3 }),
+                };
+            }
+            for (ordered[0..last], 0..) |arg, index| context.node(arg).next = if (index + 1 < last) ordered[index + 1] else none;
+            n.b = if (last == 0) none else ordered[0];
         }
 
         /// A routine found through `path` is hidden by one with the same
@@ -14202,7 +14421,17 @@ pub fn Binder(comptime config: types.Config) type {
                 .json, .jsonb, .text, .varchar, .bpchar => {},
                 else => return error.CannotCoerce,
             }
-            if (n.integer & 3 == 3) switch (context.node(n.b).ty) {
+            if (n.integer & 16 != 0) {
+                // JSON(): text / bytea (FORMAT JSON) / json / jsonb input.
+                const ty = context.node(n.b).ty;
+                if (n.integer & 64 != 0 and ty != .bytea) return fail(context, error.InvalidParameterValue).message("JSON ENCODING clause is only allowed for bytea input type", .{}).raise();
+                if (n.integer & 8 != 0 and (ty == .json or ty == .jsonb)) return fail(context, error.InvalidParameterValue).message("cannot use non-string types with WITH UNIQUE KEYS clause", .{}).raise();
+                switch (ty) {
+                    .json, .jsonb, .text, .varchar, .bpchar => {},
+                    .bytea => if (n.integer & 32 == 0) return error.CannotCoerce,
+                    else => return fail(context, error.CannotCoerce).message("cannot cast type {s} to json", .{types.sqlTypeName(types.dataTypeOf(ty))}).raise(),
+                }
+            } else if (n.integer & 3 == 3) switch (context.node(n.b).ty) {
                 .json, .jsonb, .text, .varchar, .bpchar => {},
                 else => return error.TypeMismatch,
             };
@@ -14412,6 +14641,7 @@ pub fn Binder(comptime config: types.Config) type {
             } else if (item.schema == null and context.dialect == .postgres and ast.setFunction(functionName(context, call))) {
                 // regexp_matches / regexp_split_to_table (wave 4 text-json).
                 if (call.star or call.distinct or call.c != none or call.order != none) return error.UndefinedFunction;
+                try positionalJsonCall(context, call);
                 call.func = functionName(context, call);
                 var count: usize = 0;
                 var arg = call.b;

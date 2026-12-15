@@ -6119,6 +6119,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (which) |kind| return self.jsonQueryFunction(name, kind);
                 const form: ?u8 = if (types.keyword(raw_name, "json_object")) 0 else if (types.keyword(raw_name, "json_array")) 1 else if (types.keyword(raw_name, "json_scalar")) 2 else if (types.keyword(raw_name, "json_serialize")) 3 else null;
                 if (form) |shape| return self.jsonConstructor(name, shape);
+                if (types.keyword(raw_name, "json")) return self.jsonParse(name);
                 if (types.keyword(raw_name, "json_arrayagg")) return self.jsonAggregate(name, false);
                 if (types.keyword(raw_name, "json_objectagg")) return self.jsonAggregate(name, true);
             }
@@ -6562,6 +6563,32 @@ pub fn Parser(comptime config: types.Config) type {
             return unique;
         }
 
+        /// JSON(expr [FORMAT JSON [ENCODING UTF8]] [WITH | WITHOUT UNIQUE
+        /// [KEYS]]) after `(`: a json_constructor of form 3 (the argument's
+        /// JSON text) returning json; `integer` bit 4 marks JSON(), bit 3
+        /// WITH UNIQUE KEYS, bit 5 FORMAT JSON, bit 6 ENCODING.
+        fn jsonParse(self: *Self, name: ast.Ident) Error!u16 {
+            try self.enter();
+            defer self.leave();
+            const argument = try self.expression();
+            var flags: i64 = 3 | 16;
+            if (try self.takeRaw("format")) {
+                if (!try self.takeRaw("json")) return error.Syntax;
+                flags |= 32;
+                if (try self.takeRaw("encoding")) {
+                    if (!try self.takeRaw("utf8")) return error.Syntax;
+                    flags |= 64;
+                }
+            }
+            if (try self.jsonUniqueClause()) |unique| {
+                if (unique) flags |= 8;
+            }
+            try self.expectSymbol(.rparen);
+            const id = try self.pool.add(.{ .kind = .function, .func = .json_constructor, .name = name, .cast_type = .json, .b = argument, .integer = flags });
+            try self.pool.raise(id, argument);
+            return id;
+        }
+
         /// JSON_OBJECT / JSON_ARRAY / JSON_SCALAR / JSON_SERIALIZE after
         /// `(` (wave 4 text-json).
         fn jsonConstructor(self: *Self, name: ast.Ident, form: u8) Error!u16 {
@@ -6583,7 +6610,22 @@ pub fn Parser(comptime config: types.Config) type {
                 0, 1 => if (!try clause.starts(self)) {
                     while (true) {
                         if (form == 0) {
-                            list.push(self.pool, try self.expression());
+                            const key = try self.expression();
+                            // json_object(text[] [, text[]]): the function.
+                            if (list.head == none and (self.isSymbol(.comma) or self.isSymbol(.rparen))) {
+                                const call = try self.pool.add(.{ .kind = .function, .name = name, .b = key });
+                                try self.pool.raise(call, key);
+                                var last = key;
+                                while (try self.takeSymbol(.comma)) {
+                                    const item = try self.expression();
+                                    self.pool.nodes[last].next = item;
+                                    try self.pool.raise(call, item);
+                                    last = item;
+                                }
+                                try self.expectSymbol(.rparen);
+                                return call;
+                            }
+                            list.push(self.pool, key);
                             if (!try self.takeRaw("value") and !try self.takeSymbol(.colon)) return error.Syntax;
                         }
                         list.push(self.pool, try self.jsonValueArgument());

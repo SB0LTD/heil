@@ -249,6 +249,8 @@ pub fn scalarInput(ty: types.Type) bool {
 /// (int4in, numeric_in, float8in, date_in ...); other errors and types
 /// are left undescribed.
 pub noinline fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
+    // jsonpath_in describes its own failures (value.sig jsonpathFailure).
+    if (ty == .jsonpath and report.describes(err)) return;
     if (describeOwnInput(report, err, ty, input)) return;
     if (!scalarInput(ty)) return;
     // Date/time input describes its own failures (DateTimeParseError:
