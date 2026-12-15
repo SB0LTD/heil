@@ -24,6 +24,11 @@ const std = @import("std");
 const nt = @import("normalization_tables.sig");
 const tt = @import("text_tables.sig");
 
+/// The generated normalization data, for other modules (sql's normalize())
+/// that need the raw tables: a program that links both sql and unicode then
+/// holds one copy of them.
+pub const normalization_tables = nt;
+
 pub const version = "16.0.0";
 
 comptime {

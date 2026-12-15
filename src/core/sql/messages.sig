@@ -240,6 +240,7 @@ pub fn scalarInput(ty: types.Type) bool {
     return switch (ty) {
         .int2, .int4, .int8, .oid, .xid, .numeric, .float4, .float8, .boolean, .uuid, .date, .time, .timetz,
         .timestamp, .timestamptz, .interval, .money, .inet, .cidr, .macaddr, .macaddr8, .bytea, .pg_lsn, .xid8 => true,
+        .point, .lseg, .line, .box, .path, .polygon, .circle => true,
         else => false,
     };
 }
@@ -384,8 +385,10 @@ fn describeOwnInput(report: *Report, err: Error, ty: types.Type, input: []const 
                     numbers[count] = std.fmt.parseFloat(f64, token) catch return false;
                     count += 1;
                 }
+                // A well-formed {A,B,C} (line_decode accepted it).
+                const trimmed = std.mem.trim(u8, input, " \t\n\r\x0b\x0c");
                 const braced = std.mem.indexOfScalar(u8, input, '{') != null;
-                if (braced and count == 3 and numbers[0] == 0 and numbers[1] == 0) {
+                if (braced and trimmed.len > 0 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}' and count == 3 and numbers[0] == 0 and numbers[1] == 0) {
                     _ = report.begin(err).message("invalid line specification: A and B cannot both be zero", .{});
                     return true;
                 }

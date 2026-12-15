@@ -179,6 +179,9 @@ pub const CatalogView = catalog_module.View;
 pub const ZoneResolver = temporal_module.Resolver;
 pub const Interval = temporal_module.Interval;
 pub const Numeric = numeric_module.Numeric;
+/// NUMERIC arithmetic and text (numeric_out: `numeric.Ops(config.numeric_digits).format`),
+/// for embedders that read a numeric cell as text.
+pub const numeric = numeric_module;
 pub const Type = types.Type;
 pub const typeInfo = types.typeInfo;
 pub const typeByName = types.typeByName;

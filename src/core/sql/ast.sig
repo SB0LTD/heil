@@ -57,6 +57,10 @@ pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, n
     within_eq, contains_eq,
     // Geometric <-> (distance) and ~= (same as).
     distance, same,
+    // The other geometric operators (geo_ops.sig): <^ >^ <<| |>> &<| |&>
+    // ?# ?- ?-| ?|| ## and prefix @-@ (# is bit_xor, ?| exists_any and
+    // prefix @@ path_match).
+    below, above, strict_below, strict_above, over_below, over_above, intersects, horizontal, perpendicular, parallel, closest, length,
     // JSONB #- ?| ?& and SQL/JSON path @? @@ (B11 json-agg lane); the
     // binder rewrites them into calls of the *_op functions.
     delete_path, exists_any, exists_all, path_exists, path_match,

@@ -10,7 +10,7 @@ const ast = @import("ast.sig");
 const value = @import("value.sig");
 const network = @import("network.sig");
 const geometry = @import("geometry.sig");
-const geometric = @import("geometric.sig");
+const geo_ops = @import("geo_ops.sig");
 const multirange = @import("multirange.sig");
 const xml_publish = @import("xml_publish.sig");
 const lexer = @import("lexer.sig");
@@ -51,9 +51,10 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             for (args.cells[0..args.count]) |*cell| if (cell.* == .null_value) return .null_value;
             const a = &args.cells[0];
             const b = &args.cells[1];
+            if (n.func == .ext_op or n.func == .geo_call) if (geo_ops.decode(n.integer)) |which| return geoOps(ctx, which, &args);
             return switch (n.func) {
-                .ext_op => if (a.* == .multirange or b.* == .multirange) multirangeOperator(@enumFromInt(n.integer), a, b) else if (a.* == .geo or b.* == .geo or a.* == .point or a.* == .box) geometryOperator(@enumFromInt(n.integer), a, b) else operator(@enumFromInt(n.integer), a, b, args.count, n.ty),
-                .geo_call => geometryCall(@enumFromInt(n.integer), &args),
+                .ext_op => if (a.* == .multirange or b.* == .multirange) multirangeOperator(@enumFromInt(n.integer), a, b) else operator(@enumFromInt(n.integer), a, b, args.count, n.ty),
+                .geo_call => geometryCall(ctx, @enumFromInt(n.integer), &args),
                 .multirange_of => value.Io(config).multirangeOf(a, n.ty),
                 .range_merge => blk: {
                     if (args.count == 2) {
@@ -494,28 +495,17 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             } };
         }
 
-        fn geoCell(bytes: []const u8) Error!V.Cell {
-            if (bytes.len > config.text_bytes) return error.TextCapacity;
-            var text: V.Text = .{ .len = bytes.len };
-            @memcpy(text.bytes[0..bytes.len], bytes);
-            return .{ .geo = text };
-        }
-
-        fn writtenCell(text: *V.Text, out: *const geometry.Writer) V.Cell {
-            text.len = out.len;
-            return .{ .geo = text.* };
-        }
-
         fn kind(cell: *const V.Cell) ?geometry.Kind {
             return if (cell.* == .geo) geometry.kindOf(cell.geo.slice()) else null;
         }
 
         /// The geometric functions (geo_call).
-        fn geometryCall(which: ast.GeoFn, args: *const Args) Error!V.Cell {
+        fn geometryCall(ctx: *const E.Context, which: ast.GeoFn, args: *const Args) Error!V.Cell {
             const a = &args.cells[0];
             const b = &args.cells[1];
-            var text: V.Text = .{};
-            var out: geometry.Writer = .{ .bytes = &text.bytes };
+            var build: Io.GeoBuild = undefined;
+            build.init(ctx.session);
+            const out = &build.out;
             const bytes: []const u8 = if (a.* == .geo) a.geo.slice() else &.{};
             switch (which) {
                 .area => {
@@ -536,53 +526,58 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                 .isclosed => return .{ .boolean = geometry.closed(bytes) },
                 .isopen => return .{ .boolean = !geometry.closed(bytes) },
                 .pclose, .popen => {
-                    var copy = a.*;
-                    copy.geo.bytes[1] = @intFromBool(which == .pclose);
-                    return copy;
+                    try out.beginPoints(.path, which == .pclose, geometry.count(bytes));
+                    for (0..geometry.count(bytes)) |i| try out.point(geometry.pointAt(bytes, i));
+                    return build.finish(ctx.session);
                 },
                 .slope => return .{ .float8 = try geometry.slope(a.point, b.point) },
                 .diagonal => {
-                    try geometry.writeLseg(&out, .{ .a = a.box.high, .b = a.box.low });
-                    return writtenCell(&text, &out);
+                    try geometry.writeLseg(out, .{ .a = a.box.high, .b = a.box.low });
+                    return build.finish(ctx.session);
                 },
                 .bound_box => return .{ .box = .{
                     .high = .{ .x = @max(a.box.high.x, b.box.high.x), .y = @max(a.box.high.y, b.box.high.y) },
                     .low = .{ .x = @min(a.box.low.x, b.box.low.x), .y = @min(a.box.low.y, b.box.low.y) },
                 } },
-                .box => return E.cast(a.*, if (a.* == .point) .point else if (kind(a) == .circle) .circle else .polygon, .box, -1, &default_session),
+                .box => return E.cast(a.*, if (a.* == .point) .point else if (kind(a) == .circle) .circle else .polygon, .box, -1, ctx.session),
                 .circle => {
                     if (args.count == 2) {
-                        try geometry.writeCircle(&out, .{ .center = a.point, .radius = b.float8 });
-                        return writtenCell(&text, &out);
+                        try geometry.writeCircle(out, .{ .center = a.point, .radius = b.float8 });
+                        return build.finish(ctx.session);
                     }
-                    return E.cast(a.*, if (a.* == .box) .box else .polygon, .circle, -1, &default_session);
+                    return E.cast(a.*, if (a.* == .box) .box else .polygon, .circle, -1, ctx.session);
                 },
                 .line => {
-                    try geometry.writeLine(&out, try geometry.lineFromPoints(a.point, b.point));
-                    return writtenCell(&text, &out);
+                    const value_line = geometry.lineFromPoints(a.point, b.point) catch |err|
+                        return described(ctx, err, error.InvalidParameterValue, "invalid line specification: must be two distinct points");
+                    try geometry.writeLine(out, value_line);
+                    return build.finish(ctx.session);
                 },
                 .lseg => {
                     if (args.count == 2) {
-                        try geometry.writeLseg(&out, .{ .a = a.point, .b = b.point });
-                    } else try geometry.writeLseg(&out, .{ .a = a.box.high, .b = a.box.low });
-                    return writtenCell(&text, &out);
+                        try geometry.writeLseg(out, .{ .a = a.point, .b = b.point });
+                    } else try geometry.writeLseg(out, .{ .a = a.box.high, .b = a.box.low });
+                    return build.finish(ctx.session);
                 },
                 .path => {
-                    try geometry.repoint(bytes, .path, &out);
-                    return writtenCell(&text, &out);
+                    try geometry.repoint(bytes, .path, out);
+                    return build.finish(ctx.session);
                 },
                 .polygon => {
                     if (args.count == 2) {
-                        try geometry.circlePolygon(a.integer, geometry.circle(b.geo.slice()), &out);
-                        return writtenCell(&text, &out);
+                        geometry.circlePolygon(a.integer, geometry.circle(b.geo.slice()), out) catch |err| {
+                            if (err == error.UnsupportedStatement) return described(ctx, err, err, "cannot convert circle with radius zero to polygon");
+                            return described(ctx, err, error.InvalidParameterValue, "must request at least 2 points");
+                        };
+                        return build.finish(ctx.session);
                     }
-                    return E.cast(a.*, if (a.* == .box) .box else if (kind(a) == .circle) .circle else .path, .polygon, -1, &default_session);
+                    return E.cast(a.*, if (a.* == .box) .box else if (kind(a) == .circle) .circle else .path, .polygon, -1, ctx.session);
                 },
                 .point => return E.cast(a.*, if (a.* == .box) .box else switch (kind(a).?) {
                     .circle => .circle,
                     .lseg => .lseg,
                     else => .polygon,
-                }, .point, -1, &default_session),
+                }, .point, -1, ctx.session),
                 .ishorizontal, .isvertical => {
                     const horizontal = which == .ishorizontal;
                     if (args.count == 2) return .{ .boolean = if (horizontal) geometry.fpEq(a.point.y, b.point.y) else geometry.fpEq(a.point.x, b.point.x) };
@@ -604,178 +599,47 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     const s2 = geometry.lseg(b.geo.slice());
                     return .{ .boolean = if (parallel) try geometry.lsegParallel(s1, s2) else try geometry.lsegPerpendicular(s1, s2) };
                 },
-                .pt_contained_circle => return geometryOperator(.contained, a, b),
-                .pt_contained_poly => return geometryOperator(.contained, a, b),
+                .pt_contained_circle => return geoOps(ctx, .pt_contained_circle, args),
+                .pt_contained_poly => return geoOps(ctx, .pt_contained_poly, args),
             }
         }
 
-        const default_session: value.Session = .{};
+        /// `err`, with PostgreSQL's message when it is `which`.
+        fn described(ctx: *const E.Context, err: Error, which: Error, comptime message: []const u8) Error {
+            if (err == which) if (ctx.session.report) |report| {
+                _ = report.begin(err).message(message, .{});
+            };
+            return err;
+        }
 
-        /// geo_ops.c operators over non-NULL operands (bound signatures only).
-        fn geometryOperator(op: ast.Op, a: *const V.Cell, b: *const V.Cell) Error!V.Cell {
-            const G = geometry;
-            const left = kind(a);
-            const right = kind(b);
-            var text: V.Text = .{};
-            var out: G.Writer = .{ .bytes = &text.bytes };
-            switch (op) {
-                .add, .sub, .mul, .div => {
-                    const arithmetic: G.Arithmetic = switch (op) {
-                        .add => .add,
-                        .sub => .sub,
-                        .mul => .mul,
-                        else => .div,
-                    };
-                    if (a.* == .point) return .{ .point = try G.pointArithmetic(arithmetic, a.point, b.point) };
-                    if (a.* == .box) {
-                        const high = try G.pointArithmetic(arithmetic, a.box.high, b.point);
-                        const low = try G.pointArithmetic(arithmetic, a.box.low, b.point);
-                        return .{ .box = geometric.fromCorners(high, low) };
-                    }
-                    if (left == .circle) {
-                        try G.writeCircle(&out, try G.circleArithmetic(arithmetic, G.circle(a.geo.slice()), b.point));
-                        return writtenCell(&text, &out);
-                    }
-                    const bytes = a.geo.slice();
-                    if (b.* == .geo) {
-                        // path + path: open paths concatenate; NULL otherwise.
-                        const other = b.geo.slice();
-                        if (G.closed(bytes) or G.closed(other)) return .null_value;
-                        try out.beginPoints(.path, false, G.count(bytes) + G.count(other));
-                        for (0..G.count(bytes)) |i| try out.point(G.pointAt(bytes, i));
-                        for (0..G.count(other)) |i| try out.point(G.pointAt(other, i));
-                        return writtenCell(&text, &out);
-                    }
-                    try out.beginPoints(.path, G.closed(bytes), G.count(bytes));
-                    for (0..G.count(bytes)) |i| try out.point(try G.pointArithmetic(arithmetic, G.pointAt(bytes, i), b.point));
-                    return writtenCell(&text, &out);
-                },
-                .eq, .ne, .lt, .gt, .le, .ge => {
-                    if (a.* == .point) return .{ .boolean = !G.samePoint(a.point, b.point) };
-                    if (left == .line) return .{ .boolean = try G.sameLine(G.line(a.geo.slice()), G.line(b.geo.slice())) };
-                    if (left == .path) {
-                        const x = G.count(a.geo.slice());
-                        const y = G.count(b.geo.slice());
-                        return .{ .boolean = switch (op) {
-                            .eq => x == y,
-                            .lt => x < y,
-                            .gt => x > y,
-                            .le => x <= y,
-                            else => x >= y,
-                        } };
-                    }
-                    if (left == .lseg and (op == .eq or op == .ne)) {
-                        const s = G.lseg(a.geo.slice());
-                        const t = G.lseg(b.geo.slice());
-                        const same = G.samePoint(s.a, t.a) and G.samePoint(s.b, t.b);
-                        return .{ .boolean = if (op == .eq) same else !same };
-                    }
-                    // Measures: box and circle areas, lseg lengths.
-                    const x: f64 = if (a.* == .box) try G.boxArea(a.box) else if (left == .circle) try G.circleArea(G.circle(a.geo.slice())) else blk: {
-                        const s = G.lseg(a.geo.slice());
-                        break :blk try G.distance(s.a, s.b);
-                    };
-                    const y: f64 = if (b.* == .box) try G.boxArea(b.box) else if (right == .circle) try G.circleArea(G.circle(b.geo.slice())) else blk: {
-                        const s = G.lseg(b.geo.slice());
-                        break :blk try G.distance(s.a, s.b);
-                    };
-                    return .{ .boolean = switch (op) {
-                        .eq => G.fpEq(x, y),
-                        .ne => G.fpNe(x, y),
-                        .lt => G.fpLt(x, y),
-                        .gt => G.fpGt(x, y),
-                        .le => G.fpLe(x, y),
-                        else => G.fpGe(x, y),
-                    } };
-                },
-                .same => {
-                    if (left == .polygon) return .{ .boolean = G.samePolygon(a.geo.slice(), b.geo.slice()) };
-                    const c1 = G.circle(a.geo.slice());
-                    const c2 = G.circle(b.geo.slice());
-                    return .{ .boolean = ((c1.radius != c1.radius and c2.radius != c2.radius) or G.fpEq(c1.radius, c2.radius)) and G.samePoint(c1.center, c2.center) };
-                },
-                .distance => {
-                    // Put the point (or the first circle/line) on the left.
-                    const swapped = b.* == .point;
-                    const p = if (swapped) b else a;
-                    const q = if (swapped) a else b;
-                    if (p.* == .point) {
-                        const point = p.point;
-                        if (q.* == .box) return .{ .float8 = try G.boxDistance(q.box, point) };
-                        const bytes = q.geo.slice();
-                        return .{ .float8 = switch (G.kindOf(bytes)) {
-                            .circle => blk: {
-                                const c = G.circle(bytes);
-                                const d = try G.minus(try G.distance(point, c.center), c.radius);
-                                break :blk if (d < 0.0) 0.0 else d;
-                            },
-                            .lseg => try G.lsegDistance(G.lseg(bytes), point),
-                            .line => try G.lineDistance(G.line(bytes), point),
-                            .path => try G.pathDistance(bytes, point),
-                            .polygon => try G.polygonDistance(bytes, point),
-                        } };
-                    }
-                    if (left == .line) return .{ .float8 = try G.lineLineDistance(G.line(a.geo.slice()), G.line(b.geo.slice())) };
-                    const c1 = G.circle(a.geo.slice());
-                    const c2 = G.circle(b.geo.slice());
-                    const d = try G.minus(try G.distance(c1.center, c2.center), try G.plus(c1.radius, c2.radius));
-                    return .{ .float8 = if (d < 0.0) 0.0 else d };
-                },
-                .contains, .contained => {
-                    const outer = if (op == .contains) a else b;
-                    const inner = if (op == .contains) b else a;
-                    if (outer.* == .box) {
-                        const x = outer.box;
-                        const y = inner.box;
-                        return .{ .boolean = G.fpGe(x.high.x, y.high.x) and G.fpLe(x.low.x, y.low.x) and G.fpGe(x.high.y, y.high.y) and G.fpLe(x.low.y, y.low.y) };
-                    }
-                    const bytes = outer.geo.slice();
-                    switch (G.kindOf(bytes)) {
-                        .circle => {
-                            const c = G.circle(bytes);
-                            if (inner.* == .point) return .{ .boolean = G.fpLe(try G.distance(c.center, inner.point), c.radius) };
-                            const d = G.circle(inner.geo.slice());
-                            return .{ .boolean = G.fpLe(try G.plus(try G.distance(c.center, d.center), d.radius), c.radius) };
-                        },
-                        .polygon => return .{ .boolean = try G.inside(bytes, inner.point) != 0 },
-                        .path => return .{ .boolean = try G.pathContains(bytes, inner.point) },
-                        .lseg => return .{ .boolean = try G.lsegContains(G.lseg(bytes), inner.point) },
-                        .line => return .{ .boolean = try G.lineContains(G.line(bytes), inner.point) },
-                    }
-                },
-                .overlap => {
-                    const c1 = G.circle(a.geo.slice());
-                    const c2 = G.circle(b.geo.slice());
-                    return .{ .boolean = G.fpLe(try G.distance(c1.center, c2.center), try G.plus(c1.radius, c2.radius)) };
-                },
-                .shift_left, .shift_right, .over_left, .over_right => {
-                    // Horizontal extents: box corners or circle center +- radius.
-                    var low1: f64 = undefined;
-                    var high1: f64 = undefined;
-                    var low2: f64 = undefined;
-                    var high2: f64 = undefined;
-                    if (a.* == .box) {
-                        low1 = a.box.low.x;
-                        high1 = a.box.high.x;
-                        low2 = b.box.low.x;
-                        high2 = b.box.high.x;
-                    } else {
-                        const c1 = G.circle(a.geo.slice());
-                        const c2 = G.circle(b.geo.slice());
-                        low1 = try G.minus(c1.center.x, c1.radius);
-                        high1 = try G.plus(c1.center.x, c1.radius);
-                        low2 = try G.minus(c2.center.x, c2.radius);
-                        high2 = try G.plus(c2.center.x, c2.radius);
-                    }
-                    return .{ .boolean = switch (op) {
-                        .shift_left => G.fpLt(high1, low2),
-                        .shift_right => G.fpGt(low1, high2),
-                        .over_left => G.fpLe(high1, high2),
-                        else => G.fpGe(low1, low2),
-                    } };
-                },
-                else => return error.UndefinedFunction,
-            }
+        /// A geo_ops.c support function (an operator, or one called by
+        /// name) over non-NULL arguments of its signature.
+        fn geoOps(ctx: *const E.Context, which: geo_ops.Fn, args: *const Args) Error!V.Cell {
+            const signature = geo_ops.signature(which);
+            var in: [2]geo_ops.Arg = undefined;
+            for (0..signature.arity) |i| in[i] = switch (args.cells[i]) {
+                .point => |p| .{ .point = p },
+                .box => |b| .{ .box = b },
+                .geo => |*t| .{ .geo = t.slice() },
+                else => return error.UnsupportedStatement,
+            };
+            var build: Io.GeoBuild = undefined;
+            build.init(ctx.session);
+            const result = geo_ops.evaluate(which, in[0..signature.arity], &build.out) catch |err| {
+                if (err == error.NumericValueOutOfRange) if (ctx.session.report) |report| {
+                    _ = report.begin(err).message("value out of range: {s}", .{if (geo_ops.underflow) "underflow" else "overflow"});
+                };
+                return err;
+            };
+            return switch (result) {
+                .null_value => .null_value,
+                .boolean => |v| .{ .boolean = v },
+                .float8 => |v| .{ .float8 = v },
+                .int4 => |v| .{ .integer = v },
+                .point => |v| .{ .point = v },
+                .box => |v| .{ .box = v },
+                .written => build.finish(ctx.session),
+            };
         }
 
         /// Operators over non-NULL operands.

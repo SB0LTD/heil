@@ -558,6 +558,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .bpchar => 12,
                     .bytea => 14,
                     .xml => 27,
+                    // A path or polygon longer than a cell: geo's tag 41.
+                    .geo => 41,
                     // A long numeric: inner tag 6, dscale and sign first.
                     .numeric => {
                         const number = &cell.numeric;
@@ -2112,7 +2114,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 return .{ .numeric = out };
             }
             const len: usize = try reader.int(u32);
-            if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27) return error.InvalidChangeRecord;
+            if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27 and inner != 41) return error.InvalidChangeRecord;
             const bytes = try reader.take(len);
             if (len > config.max_value_bytes) return error.ChangeRecordConflict;
             if (len > config.text_bytes and comptime config.text_bytes < @sizeOf(usize)) return error.ChangeRecordConflict;
@@ -2125,6 +2127,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 },
                 12 => .{ .bpchar = text },
                 14 => .{ .bytea = text },
+                41 => blk: {
+                    if (!@import("geometry.sig").valid(bytes)) return error.InvalidChangeRecord;
+                    break :blk .{ .geo = text };
+                },
                 else => .{ .xml = text },
             };
         }
