@@ -1004,6 +1004,9 @@ pub fn Storage(comptime config: types.Config) type {
             /// View options security_barrier and security_invoker (view_*
             /// bits below; B11 wave 6, change-log op 125).
             view_flags: u8 = 0,
+            /// A table's storage parameters (CREATE TABLE ... WITH (...)) as
+            /// pg_class.reloptions shows them; change-log op 157.
+            reloptions: RelOptions = .{},
             /// OIDs of the relations a view reads (DROP dependency checks).
             depend_count: usize = 0,
             depends: [depend_capacity]u32 = @splat(0),
@@ -1300,7 +1303,20 @@ pub fn Storage(comptime config: types.Config) type {
             check_option: u8 = 0,
             on_commit: u8 = 0,
             view_flags: u8 = 0,
+            reloptions: RelOptions = .{},
         };
+
+        /// pg_class.reloptions of a table: "name=value" items in written
+        /// order, each ended by a zero byte.
+        pub const RelOptions = struct {
+            bytes: [reloptions_capacity]u8 = @splat(0),
+            len: u8 = 0,
+
+            pub fn slice(self: *const RelOptions) []const u8 {
+                return self.bytes[0..self.len];
+            }
+        };
+        pub const reloptions_capacity: usize = 120;
 
         /// Table.view_flags bits (B11 wave 6): an option is set (it shows in
         /// reloptions) and its value.
@@ -1337,12 +1353,12 @@ pub fn Storage(comptime config: types.Config) type {
 
         pub fn extrasOf(table: *const Table) Extras {
             if (comptime dynamic_schema) {
-                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = indexArray(table), .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
+                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = indexArray(table), .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags, .reloptions = table.reloptions };
                 @memcpy(out.query.bytes[0..table.query.len], table.query.slice());
                 out.query.len = table.query.len;
                 return out;
             }
-            return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
+            return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags, .reloptions = table.reloptions };
         }
 
         /// Installs the extras after reset(); index entries are rebuilt by
@@ -1377,6 +1393,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.check_option = extras.check_option;
             table.on_commit = extras.on_commit;
             table.view_flags = extras.view_flags;
+            table.reloptions = extras.reloptions;
         }
 
         /// Whether a partition bound admits a key value (NULL only into a

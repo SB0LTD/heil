@@ -7243,13 +7243,13 @@ pub fn Database(comptime config: Config) type {
             work.ref_high -= count;
             const out: X.List = .{ .start = @intCast(work.ref_high), .count = @intCast(count) };
             var ctx = self.evalContext(source);
-            var row_scratch: S.VersionRowScratch = undefined;
+            var row_scratch: [3]S.VersionRowScratch = undefined;
             const table = &self.tables[table_index];
             var row: usize = 0;
             for (writes) |entry| {
                 if (!rowWrite(entry.kind) or entry.table != table_index or self.writeCid(entry) != cid) continue;
                 try self.session.checkpoint();
-                ctx.row = S.borrowVersionRow(table, if (entry.kind == .delete) entry.old else entry.new, &row_scratch);
+                returningImages(&ctx, table, entry, &row_scratch);
                 const at = work.cell_high + row * width;
                 for (list.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
                 work.refs[out.start + row] = @intCast(at);
@@ -7288,7 +7288,7 @@ pub fn Database(comptime config: Config) type {
             } else if (fresh) X.resetWork(work);
             const width = list.count;
             const base = try X.stageCells(work, count * width);
-            var row_scratch: S.VersionRowScratch = undefined;
+            var row_scratch: [3]S.VersionRowScratch = undefined;
             var cell_scratch: Cell = undefined;
             var row: usize = 0;
             for (writes) |entry| {
@@ -7303,7 +7303,7 @@ pub fn Database(comptime config: Config) type {
                         work.cells[base + row * width + column] = S.borrowVersionCell(table, version, source_column, &cell_scratch).*;
                     }
                 } else {
-                    ctx.row = S.borrowVersionRow(table, if (entry.kind == .delete) entry.old else entry.new, &row_scratch);
+                    returningImages(&ctx, table, entry, &row_scratch);
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
                 }
                 row += 1;
@@ -7313,6 +7313,16 @@ pub fn Database(comptime config: Config) type {
             @memcpy(returned.types[0..width], list.types[0..width]);
             @memcpy(returned.typmods[0..width], list.typmods[0..width]);
             self.outcome.returning = returned;
+        }
+
+        /// RETURNING's rows of one write: relation 0 the statement's image
+        /// (old for DELETE, new otherwise), 1 OLD and 2 NEW (PostgreSQL 18;
+        /// NULL where the write has no such image).
+        fn returningImages(ctx: *E.Context, table: *const S.Table, entry: anytype, scratch: *[3]S.VersionRowScratch) void {
+            ctx.row = S.borrowVersionRow(table, if (entry.kind == .delete) entry.old else entry.new, &scratch[0]);
+            if (comptime config.relations < 3) return;
+            ctx.tuple[1] = if (entry.kind == .insert) null else S.borrowVersionRow(table, entry.old, &scratch[1]);
+            ctx.tuple[2] = if (entry.kind == .delete) null else S.borrowVersionRow(table, entry.new, &scratch[2]);
         }
 
         fn returningQueries(self: *const Self, list: *const B.Returning) bool {
@@ -18754,6 +18764,25 @@ pub fn Database(comptime config: Config) type {
             return .{ .array = out };
         }
 
+        /// pg_class.reloptions of a table: its storage parameters as
+        /// written (CREATE TABLE ... WITH).
+        fn tableOptionsCell(table: *const S.Table) Error!Cell {
+            const bytes = table.reloptions.slice();
+            var count: usize = 0;
+            for (bytes) |byte| count += @intFromBool(byte == 0);
+            var out: V.Text = .{};
+            var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
+            shape.dims[0] = @intCast(count);
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            var items = std.mem.splitScalar(u8, bytes[0 .. bytes.len - 1], 0);
+            while (items.next()) |item| {
+                var cell: Cell = .{ .text = .{} };
+                R.setText(&cell.text, item);
+                try writer.append(&cell);
+            }
+            return .{ .array = out };
+        }
+
         fn tableClass(self: *const Self, table: *const S.Table, snapshot: Snapshot, relations: []const K.Found, session_values: *const value_module.Session, include_acl: bool, values: ?*types.ValueBytes) Error!ClassProperties {
             var properties: ClassProperties = .{
                 .has_index = S.keyed(table) or table.index_count != 0,
@@ -18768,7 +18797,7 @@ pub fn Database(comptime config: Config) type {
                 .temporary = self.temporaryNamespace(table.namespace),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
-            if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table);
+            if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (table.reloptions.len != 0) properties.reloptions = try tableOptionsCell(table);
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
                 .check => properties.checks += 1,
                 .unique, .exclusion => properties.has_index = true,

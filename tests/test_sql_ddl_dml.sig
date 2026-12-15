@@ -996,6 +996,7 @@ pub fn main() !void {
     try rowSecurity();
     try columnCommands();
     try searchPath();
+    try regressDml();
     std.debug.print("ddl-dml: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 
@@ -1168,4 +1169,90 @@ fn searchPath() !void {
     try expect("SELECT f()", "42");
     try run("RESET search_path");
     try sameState(&.{ homes, "SELECT a FROM s2.t ORDER BY a", "SELECT COUNT(*) FROM pg_tables WHERE schemaname = 's1'" });
+}
+
+// ---- regression dml lane: storage parameters, KEY as a column name, INSERT
+// ---- count errors, parenthesized INSERT queries, RETURNING OLD / NEW
+
+/// As `rejects`, and the error's message (and detail / hint when given)
+/// reads as PostgreSQL 18.7's.
+fn rejectsSaying(source: []const u8, wanted: anyerror, message: []const u8, detail: ?[]const u8, probe: []const u8, unchanged: []const u8) !void {
+    var result: DB.Result = .{};
+    var used: usize = 0;
+    if (db.executeChanges(source, &result, &record, &used, null, null)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.DdlDmlContractFailed;
+        try same(report.text(.message), message);
+        if (detail) |text| try same(report.text(.detail), text);
+    }
+    try same(try query(&db, probe), unchanged);
+}
+
+fn regressDml() !void {
+    reset();
+    // CREATE TABLE ... WITH (...): reloptions as written, replayed.
+    try run("CREATE TABLE ro (i INT) WITH (FiLLFaCToR=30, autovacuum_enabled = false, autovacuum_analyze_scale_factor = 0.2)");
+    const options = "SELECT relname, reloptions FROM pg_class WHERE relname IN ('ro', 'ro2', 'ro3') ORDER BY 1";
+    try expect(options, "ro|{fillfactor=30,autovacuum_enabled=false,autovacuum_analyze_scale_factor=0.2}");
+    try run("CREATE TABLE ro2 (i INT) WITH (autovacuum_enabled, toast.autovacuum_enabled = off, oids = false)");
+    try run("CREATE TABLE ro3 (i INT) WITHOUT OIDS");
+    try expect(options, "ro|{fillfactor=30,autovacuum_enabled=false,autovacuum_analyze_scale_factor=0.2};ro2|{autovacuum_enabled=true};ro3|NULL");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (fillfactor=2)", error.InvalidParameterValue, "value 2 out of bounds for option \"fillfactor\"", "Valid values are between \"10\" and \"100\".", options, "ro|{fillfactor=30,autovacuum_enabled=false,autovacuum_analyze_scale_factor=0.2};ro2|{autovacuum_enabled=true};ro3|NULL");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (autovacuum_analyze_scale_factor = -10.0)", error.InvalidParameterValue, "value -10.0 out of bounds for option \"autovacuum_analyze_scale_factor\"", "Valid values are between \"0.000000\" and \"100.000000\".", "SELECT COUNT(*) FROM ro", "0");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (not_existing_option=2)", error.InvalidParameterValue, "unrecognized parameter \"not_existing_option\"", null, "SELECT COUNT(*) FROM ro", "0");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (nsp.fillfactor=2)", error.InvalidParameterValue, "unrecognized parameter namespace \"nsp\"", null, "SELECT COUNT(*) FROM ro", "0");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (fillfactor='string')", error.InvalidParameterValue, "invalid value for integer option \"fillfactor\": string", null, "SELECT COUNT(*) FROM ro", "0");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (fillfactor)", error.InvalidParameterValue, "invalid value for integer option \"fillfactor\": true", null, "SELECT COUNT(*) FROM ro", "0");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (autovacuum_enabled=12)", error.InvalidParameterValue, "invalid value for boolean option \"autovacuum_enabled\": 12", null, "SELECT COUNT(*) FROM ro", "0");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (fillfactor=30, fillfactor=40)", error.InvalidParameterValue, "parameter \"fillfactor\" specified more than once", null, "SELECT COUNT(*) FROM ro", "0");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (oids = true)", error.UnsupportedStatement, "tables declared WITH OIDS are not supported", null, "SELECT COUNT(*) FROM ro", "0");
+    try rejectsSaying("CREATE TABLE bad (i INT) WITH (toast.fillfactor = 50)", error.InvalidParameterValue, "unrecognized parameter \"fillfactor\"", null, "SELECT COUNT(*) FROM ro", "0");
+    // ALTER TABLE keeps them, on the primary and on replay.
+    try run("ALTER TABLE ro ADD COLUMN j INT");
+    try sameState(&.{options});
+    // KEY is an unreserved keyword: a column name.
+    try run("CREATE TABLE kt (key INT, fruit TEXT)");
+    try run("INSERT INTO kt (key, fruit) VALUES (1, 'apple')");
+    try expect("SELECT key, kt.key + 1 FROM kt WHERE key = 1 ORDER BY key", "1|2");
+    // INSERT count errors (42601) with PostgreSQL's words.
+    try rejectsSaying("INSERT INTO kt (key, fruit) VALUES (1)", error.Syntax, "INSERT has more target columns than expressions", null, "SELECT COUNT(*) FROM kt", "1");
+    try rejectsSaying("INSERT INTO kt (key) VALUES (1, 'x')", error.Syntax, "INSERT has more expressions than target columns", null, "SELECT COUNT(*) FROM kt", "1");
+    try rejectsSaying("INSERT INTO kt VALUES (1, 'x', 3)", error.Syntax, "INSERT has more expressions than target columns", null, "SELECT COUNT(*) FROM kt", "1");
+    try rejectsSaying("INSERT INTO kt VALUES (1, 'x'), (2)", error.Syntax, "VALUES lists must all be the same length", null, "SELECT COUNT(*) FROM kt", "1");
+    try rejectsSaying("INSERT INTO kt (key, fruit) SELECT 1", error.Syntax, "INSERT has more target columns than expressions", null, "SELECT COUNT(*) FROM kt", "1");
+    try rejectsSaying("UPDATE kt SET key = 1, key = 2", error.Syntax, "multiple assignments to same column \"key\"", null, "SELECT COUNT(*) FROM kt", "1");
+    // A parenthesized query source.
+    try affects("INSERT INTO kt (SELECT 2, 'pear')", 1, "");
+    try affects("INSERT INTO kt ((SELECT 3, 'fig'))", 1, "");
+    try expect("SELECT key, fruit FROM kt ORDER BY key", "1|apple;2|pear;3|fig");
+    // RETURNING OLD / NEW (PostgreSQL 18).
+    try affects("UPDATE kt SET key = key * 10 WHERE key < 3 RETURNING old.key, new.key, key, new.key - old.key", 2, "1|10|10|9;2|20|20|18");
+    try affects("INSERT INTO kt VALUES (4, 'kiwi') RETURNING old.key, new.*", 1, "NULL|4|kiwi");
+    try affects("DELETE FROM kt WHERE key = 4 RETURNING WITH (OLD AS o, NEW AS n) o.fruit, n.fruit, fruit", 1, "kiwi|NULL|kiwi");
+    try rejectsSaying("INSERT INTO kt DEFAULT VALUES RETURNING WITH (old AS o, old AS p) *", error.Syntax, "OLD cannot be specified multiple times", null, "SELECT COUNT(*) FROM kt", "3");
+    try rejectsSaying("INSERT INTO kt DEFAULT VALUES RETURNING WITH (new AS kt) *", error.DuplicateAlias, "table name \"kt\" specified more than once", null, "SELECT COUNT(*) FROM kt", "3");
+    try rejectsSaying("UPDATE kt AS k SET key = 5 WHERE kt.key = 3", error.TableNotFound, "invalid reference to FROM-clause entry for table \"kt\"", null, "SELECT COUNT(*) FROM kt", "3");
+    // Subscripted INSERT targets fold into one array per column.
+    try run("CREATE TABLE ar (f1 INT, f2 INT[])");
+    try affects("INSERT INTO ar (f2[1], f2[2]) VALUES (1, 2), (3, 4)", 2, "");
+    try affects("INSERT INTO ar (f2[1], f2[2]) SELECT 7, 8", 1, "");
+    try affects("INSERT INTO ar (f2[(SELECT 2)], f1, f2[1]) VALUES (10, 5, 9) RETURNING f1, f2", 1, "5|{9,10}");
+    const arrays = "SELECT f1, f2 FROM ar ORDER BY f2[1]";
+    try rejectsSaying("INSERT INTO ar (f2[1], f2[2]) VALUES (1, DEFAULT)", error.UnsupportedStatement, "cannot set an array element to DEFAULT", null, arrays, "NULL|{1,2};NULL|{3,4};NULL|{7,8};5|{9,10}");
+    try rejectsSaying("INSERT INTO ar (f2, f2[1]) VALUES ('{1}', 2)", error.Syntax, "multiple assignments to same column \"f2\"", null, arrays, "NULL|{1,2};NULL|{3,4};NULL|{7,8};5|{9,10}");
+    // Composite field targets: INSERT folds them over NULL, UPDATE over
+    // the column's value; a target qualified by the table name is no column.
+    try run("CREATE TYPE cpair AS (a INT, b TEXT)");
+    try run("CREATE TABLE cf (id INT, c cpair, cs cpair[])");
+    try affects("INSERT INTO cf (id, c.a, c.b) VALUES (1, 5, 'x')", 1, "");
+    try affects("INSERT INTO cf (id, cs[1].a, c.b) VALUES (2, 7, 'z')", 1, "");
+    try affects("UPDATE cf SET c.b = 'y' WHERE id = 1", 1, "");
+    const fields = "SELECT id, (c).a, (c).b, (cs[1]).a FROM cf ORDER BY id";
+    try rejectsSaying("UPDATE cf SET cf.id = 3", error.ColumnNotFound, "column \"cf\" of relation \"cf\" does not exist", null, fields, "1|5|y|NULL;2|NULL|z|7");
+    try rejectsSaying("INSERT INTO cf (id, c.a) VALUES (3, DEFAULT)", error.UnsupportedStatement, "cannot set a subfield to DEFAULT", null, fields, "1|5|y|NULL;2|NULL|z|7");
+    try sameState(&.{ options, "SELECT key, fruit FROM kt ORDER BY key", arrays, fields });
 }

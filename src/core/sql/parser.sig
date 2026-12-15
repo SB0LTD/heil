@@ -3865,9 +3865,52 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!self.isSymbol(.rparen)) return error.UnsupportedStatement;
                 try self.expectSymbol(.rparen);
             }
+            if (self.mode == .standard and self.tokens.dialect == .postgres) try self.tableOptions(&out);
             if (self.mode == .standard) out.on_commit = try self.onCommit();
             try self.finish();
             return out;
+        }
+
+        /// CREATE TABLE's WITH (name [= value], ...) storage parameters or
+        /// WITHOUT OIDS; the binder validates them (reloptions).
+        fn tableOptions(self: *Self, out: *Ast.CreateTable) Error!void {
+            if (self.rawWord("without") and wordIs(self.source, try self.peek(), "oids")) {
+                try self.advance();
+                try self.advance();
+                return;
+            }
+            if (!self.isWord("WITH")) return;
+            const next = try self.peek();
+            if (next.kind != .symbol or next.symbol != .lparen) return;
+            try self.advance();
+            try self.advance();
+            while (true) {
+                if (out.option_count == Ast.rel_options) return self.overList("storage parameters in one statement", Ast.rel_options, error.StatementTooComplex);
+                var option: Ast.RelOption = .{ .name = try self.label() };
+                if (try self.takeSymbol(.dot)) {
+                    option.space = option.name;
+                    option.name = try self.label();
+                }
+                if (try self.takeSymbol(.eq)) {
+                    option.has_value = true;
+                    if (self.isSymbol(.minus)) {
+                        option.negative = true;
+                        try self.advance();
+                    }
+                    const token = self.current;
+                    switch (token.kind) {
+                        .string => option.string = true,
+                        .word, .quoted_word, .integer, .decimal => if (option.negative and (token.kind == .word or token.kind == .quoted_word)) return error.Syntax,
+                        else => return error.Syntax,
+                    }
+                    option.value = .{ .start = token.start, .len = token.end - token.start };
+                    try self.advance();
+                }
+                out.options[out.option_count] = option;
+                out.option_count += 1;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
         }
 
         /// CREATE TABLE ... AS query [WITH [NO] DATA].
@@ -3931,11 +3974,24 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.catalogTail(&out.schema, &out.table);
             }
             if (self.mode == .standard and try self.takeWord("AS")) out.alias = try self.identifier();
-            if (try self.takeSymbol(.lparen)) {
+            // INSERT INTO t (SELECT ...): a parenthesized query, not a column list.
+            const query_ahead = self.mode == .standard and self.isSymbol(.lparen) and blk: {
+                const next = try self.peek();
+                break :blk next.isWord("SELECT") or next.isWord("WITH") or next.isWord("VALUES") or (next.kind == .symbol and next.symbol == .lparen);
+            };
+            if (!query_ahead and try self.takeSymbol(.lparen)) {
                 out.explicit_columns = true;
                 while (true) {
                     if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
-                    try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                    const name = try self.identifier();
+                    try self.pool.pushName(&out.columns, name, 0);
+                    if (self.mode == .standard and (self.isSymbol(.lbracket) or (self.tokens.dialect == .postgres and self.isSymbol(.dot)))) {
+                        // `f[1]`, `f.x`: the binder folds the targets of one
+                        // column over NULL (transformAssignmentIndirection).
+                        const base = try self.pool.add(.{ .kind = .null_literal, .name = name });
+                        out.indirection[out.columns.len - 1] = try self.fieldTail(try self.subscriptTail(base));
+                        out.indirect = true;
+                    }
                     if (!try self.takeSymbol(.comma)) break;
                 }
                 try self.expectSymbol(.rparen);
@@ -3951,15 +4007,18 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and try self.takeWord("DEFAULT")) {
                 try self.expectWord("VALUES");
                 out.source = .default_values;
-            } else if (self.mode == .standard and (self.isWord("SELECT") or self.isWord("WITH"))) {
+            } else if (self.mode == .standard and (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen))) {
                 out.source = .query;
                 out.query = try self.query();
             } else {
                 try self.expectWord("VALUES");
                 var previous: u16 = none;
                 while (true) {
+                    // The row's `(` offset (name.span.start, len 0) places
+                    // the binder's count errors on an item.
+                    const row_start = self.tokenStart();
                     try self.expectSymbol(.lparen);
-                    const row = try self.pool.add(.{ .kind = .values_row });
+                    const row = try self.pool.add(.{ .kind = .values_row, .name = .{ .span = .{ .start = row_start } } });
                     var last: u16 = none;
                     var items: usize = 0;
                     while (true) {
@@ -4030,6 +4089,35 @@ pub fn Parser(comptime config: types.Config) type {
         fn returningClause(self: *Self, out: *Ast.Returning) Error!void {
             if (self.mode != .standard or !try self.takeWord("RETURNING")) return;
             if (out.output) return error.UnsupportedStatement;
+            if (self.tokens.dialect == .postgres and self.isWord("WITH") and (try self.peek()).symbol == .lparen and (try self.peek()).kind == .symbol) {
+                try self.advance();
+                try self.advance();
+                while (true) {
+                    const at = self.tokenStart();
+                    const old = self.rawWord("old");
+                    if (!old and !self.rawWord("new")) return error.Syntax;
+                    try self.advance();
+                    try self.expectWord("AS");
+                    const alias = try self.identifier();
+                    if (old) {
+                        if (out.old_alias != null and out.repeated == .none) {
+                            out.repeated = .old;
+                            out.repeated_at = at;
+                        }
+                        out.old_alias = alias;
+                        out.old_at = at;
+                    } else {
+                        if (out.new_alias != null and out.repeated == .none) {
+                            out.repeated = .new;
+                            out.repeated_at = at;
+                        }
+                        out.new_alias = alias;
+                        out.new_at = at;
+                    }
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
+            }
             try self.returningTargets(out);
         }
 
@@ -5110,7 +5198,14 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode != .standard or !self.isSymbol(.lparen)) {
                 if (items.len == config.columns) return error.DuplicateColumn;
                 const column = try self.identifier();
-                if (self.mode == .standard and self.isSymbol(.lbracket)) return self.subscriptedSetItem(items, column);
+                var indirection: u16 = none;
+                if (self.mode == .standard and (self.isSymbol(.lbracket) or (self.tokens.dialect == .postgres and self.isSymbol(.dot)))) {
+                    const base = try self.pool.add(.{ .kind = .column, .name = column });
+                    const tree = try self.fieldTail(try self.subscriptTail(base));
+                    // Subscripts only: array_set over the column here.
+                    if (self.pool.nodes[tree].kind == .function and self.pool.nodes[tree].b == base) return self.subscriptedSetItem(items, column, base, tree);
+                    indirection = tree;
+                }
                 try self.expectSymbol(.eq);
                 // A plain assignment after a subscripted one: 42601.
                 if (self.mode == .standard) for (self.pool.assignmentsOf(items.*)) |*item| {
@@ -5123,7 +5218,7 @@ pub fn Parser(comptime config: types.Config) type {
                     if (types.same(left, right)) return error.Syntax;
                 };
                 const value = try self.valueItem();
-                return self.pool.pushAssignment(items, .{ .column = column, .value = value });
+                return self.pool.pushAssignment(items, .{ .column = column, .value = value, .indirection = indirection });
             }
             try self.advance();
             // The target columns, kept in the statement's name list.
@@ -5181,9 +5276,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// `column[...] = value` (B11 wave 4): the column becomes
         /// array_set(column, value, subscripts...). Further subscripted
         /// assignments to the same column apply to the previous result.
-        fn subscriptedSetItem(self: *Self, items: *ast.Run, column: ast.Ident) Error!void {
-            const base = try self.pool.add(.{ .kind = .column, .name = column });
-            const node = try self.subscriptTail(base);
+        fn subscriptedSetItem(self: *Self, items: *ast.Run, column: ast.Ident, base: u16, node: u16) Error!void {
             try self.expectSymbol(.eq);
             const assigned = try self.valueItem();
             if (self.pool.nodes[assigned].kind == .default_value) return error.UnsupportedStatement;

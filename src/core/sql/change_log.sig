@@ -100,6 +100,11 @@
 //!                     byte for byte. An op-12 redefinition of a view may
 //!                     change its namespace (ALTER VIEW SET SCHEMA) to a live
 //!                     schema where its name is free; 126 stays reserved.
+//!    157 table_options (regression dml lane): oid u32, len u8 (1-120) and
+//!                     the table's storage parameters ("name=value" items,
+//!                     each ended by a zero byte), written after the
+//!                     definition of a table created WITH (...). Tables
+//!                     without them keep their records byte for byte.
 //!    85 create_rule_action (B11 wave 4): a rule with INSERT / UPDATE /
 //!                     DELETE actions, payload_len u32 + payload: the op 64
 //!                     payload, flags u8 (1: parenthesized actions) and the
@@ -293,7 +298,9 @@ pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update =
     // B11 wave 5 (composite lane): user casts.
     create_cast = 121, drop_cast = 122,
     // B11 wave 6 (routines lane): view options beyond WITH CHECK OPTION.
-    view_options = 125 };
+    view_options = 125,
+    // Regression dml lane: a table's storage parameters (reloptions).
+    table_options = 157 };
 
 fn Unsigned(comptime T: type) type {
     return switch (T) {
@@ -824,6 +831,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u32, table.oid);
                 try writer.int(u8, table.check_option);
                 try writer.int(u8, table.view_flags);
+                return;
+            }
+            if (table.relkind != 'v' and table.reloptions.len != 0) {
+                try writer.op(.table_options);
+                try writer.int(u32, table.oid);
+                try writer.int(u8, table.reloptions.len);
+                for (table.reloptions.slice()) |byte| try writer.int(u8, byte);
                 return;
             }
             if (table.relkind != 'v' or table.check_option == 0) return;
@@ -3168,7 +3182,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     const owned_schema = image.full and required == .create_schema and tag == @intFromEnum(Op.create_owned_schema);
                     if (image.full and image.op == .create_table and part == 1) {
                         // Only the definition's own view options follow it.
-                        if (tag != @intFromEnum(Op.view_check_option) and tag != @intFromEnum(Op.view_options)) return error.InvalidChangeRecord;
+                        if (tag != @intFromEnum(Op.view_check_option) and tag != @intFromEnum(Op.view_options) and tag != @intFromEnum(Op.table_options)) return error.InvalidChangeRecord;
                     } else if (tag != @intFromEnum(required) and !cached_definition and !scoped_sequence and !private_schema and !owned_schema) return error.InvalidChangeRecord;
                 }
                 switch (tag) {
@@ -3340,6 +3354,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (scratch.tables[index].relkind != 'v') return error.InvalidChangeRecord;
                         const option = try reader.int(u8);
                         if (option == 0 or option > 2) return error.InvalidChangeRecord;
+                    },
+                    // Storage parameters: len u8, then "name=value" items each
+                    // ended by a zero byte.
+                    @intFromEnum(Op.table_options) => {
+                        const index = try findVTable(scratch, try reader.int(u32));
+                        if (scratch.tables[index].relkind == 'v') return error.InvalidChangeRecord;
+                        const len = try reader.int(u8);
+                        if (len == 0 or len > S.reloptions_capacity) return error.InvalidChangeRecord;
+                        var last: u8 = 0;
+                        for (0..len) |_| last = try reader.int(u8);
+                        if (last != 0) return error.InvalidChangeRecord;
                     },
                     // B11 wave 6: check_option u8 (0-2) and the view flags u8.
                     @intFromEnum(Op.view_options) => {
@@ -3798,6 +3823,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const table = try tableByOid(db, try reader.int(u32));
             var definition: Definition = .{ .oid = table.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
             try decodeDefinition(reader, &definition);
+            // ALTER TABLE keeps the storage parameters (op 157).
+            definition.extras.reloptions = table.reloptions;
             const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);
             try resolveConstraintOids(&definition, &prior, &db.next_constraint_oid);
             const rewrite = tag == @intFromEnum(Op.alter_table_rewrite);
@@ -3912,6 +3939,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const table = try tableByOid(db, try reader.int(u32));
                         table.check_option = try reader.int(u8);
                         table.view_flags = try reader.int(u8);
+                    },
+                    @intFromEnum(Op.table_options) => {
+                        const table = try tableByOid(db, try reader.int(u32));
+                        const len = try reader.int(u8);
+                        if (len > table.reloptions.bytes.len) return error.InvalidChangeRecord;
+                        for (table.reloptions.bytes[0..len]) |*byte| byte.* = try reader.int(u8);
+                        if (len != 0 and table.reloptions.bytes[len - 1] != 0) return error.InvalidChangeRecord;
+                        table.reloptions.len = len;
                     },
                     @intFromEnum(Op.truncate) => {
                         const table = try tableByOid(db, try reader.int(u32));
