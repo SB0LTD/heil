@@ -3411,6 +3411,8 @@ pub fn Database(comptime config: Config) type {
         /// Roles, grants, policies, comments, wrappers, servers and
         /// publications (catalog_objects.sig, B11 wave 3).
         catalog_objects: O = .{},
+        /// Storage parameters of the tables created WITH (...), by OID.
+        rel_options: S.RelOptionPool = .{},
         /// GRANT / REVOKE scratch (privileges lane).
         privilege_scratch: PrivilegeScratch = .{},
         large_pages: ?large_object_pages.Pages = null,
@@ -18875,10 +18877,24 @@ pub fn Database(comptime config: Config) type {
             return .{ .array = out };
         }
 
+        /// Whether a live table has an OID (RelOptionPool.set reuses the
+        /// entries of dropped tables).
+        pub const LiveTables = struct {
+            tables: []const S.Table,
+            pub fn has(self: LiveTables, oid: u32) bool {
+                for (self.tables) |*table| if (table.live and table.oid == oid) return true;
+                return false;
+            }
+        };
+
+        pub fn liveTables(self: *const Self) LiveTables {
+            return .{ .tables = self.tables[0..] };
+        }
+
         /// pg_class.reloptions of a table: its storage parameters as
         /// written (CREATE TABLE ... WITH).
-        fn tableOptionsCell(table: *const S.Table) Error!Cell {
-            const bytes = table.reloptions.slice();
+        fn tableOptionsCell(self: *const Self, table: *const S.Table) Error!Cell {
+            const bytes = self.rel_options.find(table.oid);
             var count: usize = 0;
             for (bytes) |byte| count += @intFromBool(byte == 0);
             var out: V.Text = .{};
@@ -18908,7 +18924,7 @@ pub fn Database(comptime config: Config) type {
                 .temporary = self.temporaryNamespace(table.namespace),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
-            if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (table.reloptions.len != 0) properties.reloptions = try tableOptionsCell(table);
+            if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (self.rel_options.find(table.oid).len != 0) properties.reloptions = try self.tableOptionsCell(table);
             for (table.constraints[0..table.constraint_count]) |*constraint| switch (constraint.kind) {
                 .check => properties.checks += 1,
                 .unique, .exclusion => properties.has_index = true,
@@ -21775,6 +21791,7 @@ pub fn Database(comptime config: Config) type {
             table.namespace = create.namespace;
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
+            try self.rel_options.set(table.oid, create.extras.reloptions.slice(), self.liveTables());
             _ = try self.compileKeyPrograms(index, snap, .{});
             // A primary key's index owns the next OID (pg_class relkind i);
             // the constraints take the OIDs after it.
@@ -25099,7 +25116,10 @@ pub fn Database(comptime config: Config) type {
                         const table = &self.tables[entry.table];
                         try C.encodeDelete(writer, table.oid, table.rows[table.versions[entry.old].rowSlot()].rowid);
                     },
-                    .create_table => try C.encodeCreate(writer, self.createForWal(entry.table, tx.writes[0..tx.write_len])),
+                    .create_table => {
+                        const created = self.createForWal(entry.table, tx.writes[0..tx.write_len]);
+                        try C.encodeCreate(writer, created, self.rel_options.find(created.oid));
+                    },
                     .drop_table => try C.encodeDrop(writer, self.tables[entry.table].oid),
                     .create_sequence => try C.encodeCreateSequence(writer, &self.seqs[entry.table], entry.new != 0),
                     .drop_sequence => try C.encodeDropSequence(writer, self.seqs[entry.table].oid),
@@ -25125,7 +25145,7 @@ pub fn Database(comptime config: Config) type {
                             try self.encodeRewrite(writer, slot, entry.table, entry.new);
                             continue;
                         }
-                        try C.encodeAlter(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count]);
+                        try C.encodeAlter(writer, table, alter.sources[0..table.column_count], alter.fills[0..table.column_count], self.rel_options.find(table.oid));
                     },
                     .catalog_insert, .catalog_delete => {},
                     .create_object, .drop_object => try self.encodeObject(writer, entry.kind == .create_object, @enumFromInt(entry.new), entry.table),

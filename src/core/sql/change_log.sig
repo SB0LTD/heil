@@ -798,34 +798,35 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
         }
 
-        pub fn encodeCreate(writer: *Writer, table: *const S.Table) Error!void {
+        /// `reloptions`: the table's storage parameters (Database.rel_options).
+        pub fn encodeCreate(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             try writer.op(.create_table);
             try writer.int(u32, table.oid);
             try encodeDefinition(writer, table);
-            try encodeViewOptions(writer, table);
+            try encodeViewOptions(writer, table, reloptions);
         }
 
         /// Op 1 with only the constraints `filter.keep(constraint)` holds
         /// (RSBASE11: a foreign key of a reference cycle follows as op 12,
         /// encodeConstraintsAdded). The definition keeps the format version
         /// of the whole table; its constraint list and OIDs shrink alike.
-        pub fn encodeCreateKeeping(writer: *Writer, table: *const S.Table, filter: anytype) Error!void {
+        pub fn encodeCreateKeeping(writer: *Writer, table: *const S.Table, filter: anytype, reloptions: []const u8) Error!void {
             try writer.op(.create_table);
             try writer.int(u32, table.oid);
             try encodeDefinitionWith(writer, table, false, filter);
-            try encodeViewOptions(writer, table);
+            try encodeViewOptions(writer, table, reloptions);
         }
 
         /// Op 12 as ALTER TABLE ... ADD CONSTRAINT logs it: the whole
         /// definition, every column its own source.
-        pub fn encodeConstraintsAdded(writer: *Writer, table: *const S.Table) Error!void {
+        pub fn encodeConstraintsAdded(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             var sources: [config.columns]Column = undefined;
             for (sources[0..table.column_count], 0..) |*source, column| source.* = @intCast(column);
-            try encodeAlter(writer, table, sources[0..table.column_count], &.{});
+            try encodeAlter(writer, table, sources[0..table.column_count], &.{}, reloptions);
         }
 
         /// Op 115 after a view definition with a check option.
-        fn encodeViewOptions(writer: *Writer, table: *const S.Table) Error!void {
+        fn encodeViewOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             // security_barrier / security_invoker (B11 wave 6): op 125 carries
             // every option; views without them keep op 115 byte for byte.
             if (table.relkind == 'v' and table.view_flags != 0) {
@@ -835,11 +836,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u8, table.view_flags);
                 return;
             }
-            if (table.relkind != 'v' and table.reloptions.len != 0) {
+            if (table.relkind != 'v' and reloptions.len != 0) {
                 try writer.op(.table_options);
                 try writer.int(u32, table.oid);
-                try writer.int(u8, table.reloptions.len);
-                for (table.reloptions.slice()) |byte| try writer.int(u8, byte);
+                try writer.int(u8, @intCast(reloptions.len));
+                for (reloptions) |byte| try writer.int(u8, byte);
                 return;
             }
             if (table.relkind != 'v' or table.check_option == 0) return;
@@ -1114,7 +1115,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         /// ALTER TABLE: the definition after the statement and how each new
         /// column is obtained from the previous one.
-        pub fn encodeAlter(writer: *Writer, table: *const S.Table, sources: []const Column, fills: []const V.Cell) Error!void {
+        pub fn encodeAlter(writer: *Writer, table: *const S.Table, sources: []const Column, fills: []const V.Cell, reloptions: []const u8) Error!void {
             try writer.op(.alter_table);
             try writer.int(u32, table.oid);
             const wide = wideSources(table, sources, 0xff);
@@ -1123,7 +1124,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.number(wide, sourceCode(wide, origin));
                 if (origin == S.added_column) try encodeValue(writer, &fills[column]);
             }
-            try encodeViewOptions(writer, table);
+            try encodeViewOptions(writer, table, reloptions);
         }
 
         /// Format 10 for an ALTER: the definition needs it, or a source
@@ -3835,8 +3836,6 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const table = try tableByOid(db, try reader.int(u32));
             var definition: Definition = .{ .oid = table.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
             try decodeDefinition(reader, &definition);
-            // ALTER TABLE keeps the storage parameters (op 157).
-            definition.extras.reloptions = table.reloptions;
             const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);
             try resolveConstraintOids(&definition, &prior, &db.next_constraint_oid);
             const rewrite = tag == @intFromEnum(Op.alter_table_rewrite);
@@ -3955,10 +3954,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     @intFromEnum(Op.table_options) => {
                         const table = try tableByOid(db, try reader.int(u32));
                         const len = try reader.int(u8);
-                        if (len > table.reloptions.bytes.len) return error.InvalidChangeRecord;
-                        for (table.reloptions.bytes[0..len]) |*byte| byte.* = try reader.int(u8);
-                        if (len != 0 and table.reloptions.bytes[len - 1] != 0) return error.InvalidChangeRecord;
-                        table.reloptions.len = len;
+                        var bytes: [S.reloptions_capacity]u8 = undefined;
+                        if (len > bytes.len) return error.InvalidChangeRecord;
+                        for (bytes[0..len]) |*byte| byte.* = try reader.int(u8);
+                        if (len != 0 and bytes[len - 1] != 0) return error.InvalidChangeRecord;
+                        try db.rel_options.set(table.oid, bytes[0..len], db.liveTables());
                     },
                     @intFromEnum(Op.truncate) => {
                         const table = try tableByOid(db, try reader.int(u32));

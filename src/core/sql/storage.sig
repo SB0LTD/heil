@@ -1004,9 +1004,6 @@ pub fn Storage(comptime config: types.Config) type {
             /// View options security_barrier and security_invoker (view_*
             /// bits below; B11 wave 6, change-log op 125).
             view_flags: u8 = 0,
-            /// A table's storage parameters (CREATE TABLE ... WITH (...)) as
-            /// pg_class.reloptions shows them; change-log op 157.
-            reloptions: RelOptions = .{},
             /// OIDs of the relations a view reads (DROP dependency checks).
             depend_count: usize = 0,
             depends: [depend_capacity]u32 = @splat(0),
@@ -1318,6 +1315,48 @@ pub fn Storage(comptime config: types.Config) type {
         };
         pub const reloptions_capacity: usize = 120;
 
+        /// The storage parameters of the tables that have them, by table
+        /// OID (Database.rel_options): kept out of Table so slots without
+        /// them cost nothing.
+        pub const RelOptionPool = struct {
+            oids: [rel_option_tables]u32 = @splat(0),
+            items: [rel_option_tables]RelOptions = @splat(.{}),
+
+            pub fn find(self: *const RelOptionPool, oid: u32) []const u8 {
+                for (self.oids, 0..) |held, at| if (oid != 0 and held == oid) return self.items[at].slice();
+                return &.{};
+            }
+
+            /// Records `bytes` for `oid` (none: forgets it). Full: entries
+            /// whose table `live` no longer finds are reused first.
+            pub fn set(self: *RelOptionPool, oid: u32, bytes: []const u8, live: anytype) Error!void {
+                if (bytes.len > reloptions_capacity) return error.InvalidChangeRecord;
+                var free: ?usize = null;
+                for (self.oids, 0..) |held, at| {
+                    if (held == oid) {
+                        free = at;
+                        break;
+                    }
+                    if (held == 0 and free == null) free = at;
+                }
+                if (bytes.len == 0) {
+                    if (free) |at| if (self.oids[at] == oid) {
+                        self.oids[at] = 0;
+                    };
+                    return;
+                }
+                if (free == null) for (self.oids, 0..) |held, at| if (!live.has(held)) {
+                    free = at;
+                    break;
+                };
+                const at = free orelse return error.ProgramLimitExceeded;
+                self.oids[at] = oid;
+                @memcpy(self.items[at].bytes[0..bytes.len], bytes);
+                self.items[at].len = @intCast(bytes.len);
+            }
+        };
+        pub const rel_option_tables: usize = 64;
+
         /// Table.view_flags bits (B11 wave 6): an option is set (it shows in
         /// reloptions) and its value.
         pub const view_barrier_set: u8 = 1;
@@ -1353,12 +1392,12 @@ pub fn Storage(comptime config: types.Config) type {
 
         pub fn extrasOf(table: *const Table) Extras {
             if (comptime dynamic_schema) {
-                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = indexArray(table), .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags, .reloptions = table.reloptions };
+                var out: Extras = .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = indexArray(table), .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
                 @memcpy(out.query.bytes[0..table.query.len], table.query.slice());
                 out.query.len = table.query.len;
                 return out;
             }
-            return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags, .reloptions = table.reloptions };
+            return .{ .relkind = table.relkind, .index_count = table.index_count, .indexes = table.indexes, .query = table.query, .populated = table.populated, .depend_count = table.depend_count, .depends = table.depends, .parent = table.parent, .more_parents = table.more_parents, .more_parent_count = table.more_parent_count, .parent_seqnos = table.parent_seqnos, .partition = table.partition, .check_option = table.check_option, .on_commit = table.on_commit, .view_flags = table.view_flags };
         }
 
         /// Installs the extras after reset(); index entries are rebuilt by
@@ -1393,7 +1432,6 @@ pub fn Storage(comptime config: types.Config) type {
             table.check_option = extras.check_option;
             table.on_commit = extras.on_commit;
             table.view_flags = extras.view_flags;
-            table.reloptions = extras.reloptions;
         }
 
         /// Whether a partition bound admits a key value (NULL only into a

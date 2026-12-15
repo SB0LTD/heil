@@ -667,7 +667,7 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
                 if (!dry) for (db.tables[0..], 0..) |*table, bank| {
                     if (!deferred.isSet(bank)) continue;
                     var writer = try change_log.Writer.init(scratch, 0);
-                    try C.encodeConstraintsAdded(&writer, table);
+                    try C.encodeConstraintsAdded(&writer, table, db.rel_options.find(table.oid));
                     try appendPart(sink, .alter_table, scratch[0..try writer.finish()]);
                 };
                 for (&db.seqs, 0..) |*seq, index| {
@@ -1090,7 +1090,8 @@ pub fn Image(comptime config: types.Config, comptime Database: type) type {
         /// rather than seal a header its rows contradict.
         fn writeTableWith(v: *const View, table: *const S.Table, rows: u32, sink: anytype, scratch: []u8, filter: anytype) !void {
             var definition = try change_log.Writer.init(scratch, 0);
-            if (@TypeOf(filter) == void) try C.encodeCreate(&definition, table) else try C.encodeCreateKeeping(&definition, table, filter);
+            const reloptions = v.db.rel_options.find(table.oid);
+            if (@TypeOf(filter) == void) try C.encodeCreate(&definition, table, reloptions) else try C.encodeCreateKeeping(&definition, table, filter, reloptions);
             try appendPart(sink, .create_table, scratch[0..try definition.finish()]);
 
             const snap = v.snap();
