@@ -2545,6 +2545,35 @@ pub fn Io(comptime config: types.Config) type {
         /// AT TIME ZONE: timestamptz -> timestamp in the zone, timestamp ->
         /// timestamptz interpreting it as local time in the zone.
         pub fn atZone(cell: *const V.Cell, zone_name: []const u8, session: *const Session) Error!V.Cell {
+            // DecodeTimezoneName: a zone abbreviation before a full name.
+            const ctx = decodeContext(session);
+            const abbrev = datetime_decode.timezoneAbbrevName(zone_name, &ctx);
+            if (abbrev.len != 0) {
+                if (!abbrev.dynamic) {
+                    const fixed: temporal.Zone = .{ .kind = .fixed, .offset = abbrev.offset };
+                    return atZoneResolved(cell, &fixed, session);
+                }
+                // A dynamic abbreviation means its offset at the value's time.
+                switch (cell.*) {
+                    .timestamptz => |value| {
+                        if (!temporal.finiteTimestamp(value)) return .{ .timestamp = value };
+                        const east = datetime_decode.abbrevOffsetAt(zone_name, &abbrev.zone, value);
+                        return .{ .timestamp = try validShift(value + @as(i64, east) * temporal.usecs_per_second) };
+                    },
+                    .timestamp => |value| {
+                        if (!temporal.finiteTimestamp(value)) return .{ .timestamptz = value };
+                        const west = datetime_decode.abbrevOffsetLocal(zone_name, &abbrev.zone, value);
+                        return .{ .timestamptz = try validShift(value + @as(i64, west) * temporal.usecs_per_second) };
+                    },
+                    .time, .timetz => {
+                        const now = session.transaction_us orelse session.statement_us orelse 0;
+                        const east = datetime_decode.abbrevOffsetAt(zone_name, &abbrev.zone, now);
+                        const fixed: temporal.Zone = .{ .kind = .fixed, .offset = east };
+                        return atZoneResolved(cell, &fixed, session);
+                    },
+                    else => return error.UndefinedFunction,
+                }
+            }
             var zone: temporal.Zone = .{};
             try resolveZone(zone_name, session, &zone);
             return atZoneResolved(cell, &zone, session);
@@ -2627,6 +2656,18 @@ pub fn Io(comptime config: types.Config) type {
             }
             const lookup = session.resolver.lookup orelse return unknownZone(name, session);
             lookup(session.resolver.context, name, zone) catch return unknownZone(name, session);
+        }
+
+        /// DecodeTimezoneNameToTz: a fixed abbreviation as a fixed-offset
+        /// zone, a dynamic one as its zone, else a full zone name.
+        pub fn resolveZoneName(name: []const u8, session: *const Session, zone: *temporal.Zone) Error!void {
+            const ctx = decodeContext(session);
+            const abbrev = datetime_decode.timezoneAbbrevName(name, &ctx);
+            if (abbrev.len != 0) {
+                zone.* = if (abbrev.dynamic) abbrev.zone else .{ .kind = .fixed, .offset = abbrev.offset };
+                return;
+            }
+            return resolveZone(name, session, zone);
         }
 
         /// timestamp_zone's refusal of a zone name, spelled as given.

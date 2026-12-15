@@ -151,7 +151,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "overlaps", .func = .overlaps },
         .{ .name = "justify_days", .func = .justify_days }, .{ .name = "justify_hours", .func = .justify_hours },
         .{ .name = "justify_interval", .func = .justify_interval }, .{ .name = "make_date", .func = .make_date },
-        .{ .name = "make_timestamp", .func = .make_timestamp }, .{ .name = "isfinite", .func = .isfinite },
+        .{ .name = "make_timestamp", .func = .make_timestamp }, .{ .name = "make_timestamptz", .func = .make_timestamptz }, .{ .name = "make_time", .func = .make_time }, .{ .name = "isfinite", .func = .isfinite },
         // Formatting input functions (B11).
         .{ .name = "to_date", .func = .to_date },           .{ .name = "to_number", .func = .to_number },
         .{ .name = "to_timestamp", .func = .to_timestamp },
@@ -4733,7 +4733,8 @@ pub fn Binder(comptime config: types.Config) type {
                     const first=n.b;const second=context.node(first).next;
                     const ty=context.node(first).ty;
                     if(ty==.unknown) return error.AmbiguousFunction;
-                    const target:ast.Type=switch(ty){.date=>.timestamptz,.timestamp,.timestamptz=>ty,else=>return error.UndefinedFunction};
+                    // to_char(timestamp[tz] | interval | int4 | int8 | numeric | float4 | float8, text).
+                    const target:ast.Type=switch(ty){.date=>.timestamptz,.int2=>.int4,.time=>.interval,.timestamp,.timestamptz,.interval,.int4,.int8,.numeric,.float4,.float8=>ty,else=>return error.UndefinedFunction};
                     const argument=try convert(context,first,target,-1,.implicit);
                     const format=try convert(context,second,.text,-1,.implicit);
                     context.node(argument).next=format;context.node(format).next=none;
@@ -4926,7 +4927,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .overlay, .to_hex => try typeStringFunction(context, n, count),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => try typeMathFunction(context, n, count),
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => try typeMathFunction(context, n, count),
-                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => try typeTemporalFunction(context, n, count),
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => try typeTemporalFunction(context, n, count),
                 .tds_dateadd => {
                     if (context.dialect != .tds or count != 2) return error.UnsupportedStatement;
                     const number = context.node(n.b);
@@ -6272,13 +6273,19 @@ pub fn Binder(comptime config: types.Config) type {
                     const ty: T = switch (source) {
                         .unknown => return error.AmbiguousFunction,
                         .date => if (extract) .date else .timestamp,
-                        .timestamp, .timestamptz, .interval => source,
+                        .timestamp, .timestamptz, .interval, .time, .timetz => source,
                         else => return error.UndefinedFunction,
                     };
                     try bindSignature(context, n, &[_]T{ .text, ty }, if (extract) .numeric else .float8, true);
                     n.func = if (ty == .timestamptz) (if (extract) .extract_tz else .date_part_tz) else (if (extract) .extract else .date_part);
                 },
                 .date_trunc, .date_trunc_tz => {
+                    if (count == 3) {
+                        // date_trunc(text, timestamptz, zone text).
+                        try bindSignature(context, n, &[_]T{ .text, .timestamptz, .text }, .timestamptz, true);
+                        n.func = .date_trunc_tz;
+                        return;
+                    }
                     if (count != 2) return error.UndefinedFunction;
                     const source = argumentType(context, n, 1);
                     const ty: T = switch (source) {
@@ -6320,6 +6327,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .justify_days, .justify_hours, .justify_interval => try bindSignature(context, n, &[_]T{.interval}, .interval, true),
                 .make_date => try bindSignature(context, n, &[_]T{ .int4, .int4, .int4 }, .date, true),
                 .make_timestamp => try bindSignature(context, n, &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8 }, .timestamp, true),
+                .make_time => try bindSignature(context, n, &[_]T{ .int4, .int4, .float8 }, .time, true),
+                // make_timestamptz(y, m, d, h, mi, s [, zone text]).
+                .make_timestamptz => try bindSignature(context, n, if (count == 7) &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8, .text } else &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8 }, .timestamptz, true),
                 .isfinite => {
                     if (count != 1) return error.UndefinedFunction;
                     const ty = argumentType(context, n, 0);
