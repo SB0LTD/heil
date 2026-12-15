@@ -33355,6 +33355,9 @@ pub fn Database(comptime config: Config) type {
         /// actions is refused.
         fn rewriteMergeTarget(self: *Self, current: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, merge: *A.Merge, snap: Snapshot) Error!void {
             const pool = self.workspace.pool();
+            // The source is in scope too: substituted columns name the target.
+            self.view_qualifier = shape.item.alias orelse shape.item.name;
+            defer self.view_qualifier = null;
             try self.substituteView(current, view, shape, names, merge.on);
             try self.substituteView(current, view, shape, names, merge.target_where);
             for (merge.whens[0..merge.when_count]) |*when| {
