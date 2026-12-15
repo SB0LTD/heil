@@ -48,7 +48,9 @@ fn groupedDateKeys() !void {
     try db.execute("SELECT to_char(d,'YYYY-MM-DD') AS day,COUNT(*) FROM sales GROUP BY to_char(d,'YYYY-MM-DD') ORDER BY 1 NULLS LAST",&result);
     try check(result.row_count == 5 and result.row(0)[1].integer == 4);
     try check(std.mem.eql(u8,result.row(0)[0].text.slice(),"2024-01-01"));
-    try reject("SELECT to_char(d,'IYYY-IW'),COUNT(*) FROM sales GROUP BY to_char(d,'IYYY-IW')",error.UnsupportedStatement);
+    // ISO week keys group through the same memo (2024-01-01 is ISO 2024-W01).
+    try db.execute("SELECT to_char(d,'IYYY-IW'),COUNT(*) FROM sales GROUP BY to_char(d,'IYYY-IW') ORDER BY 1 NULLS LAST",&result);
+    try check(result.row_count > 1 and std.mem.eql(u8,result.row(0)[0].text.slice(),"2024-01") and result.row(0)[1].integer == 4);
 }
 
 fn executeDateJoin(statement: []const u8) !void {
@@ -96,12 +98,11 @@ fn compactDateGroups() !void {
     try check(date_fast.workspace.query.stream_stats.narrow_dimension_group_plans == 1);
     try check(date_fast.workspace.query.stream_stats.nonnull_dimension_group_plans == 0);
     try check(date_fast.workspace.query.stream_stats.dimension_date_keys == 4);
-    const unsupported = "SELECT r.name,to_char(f.day,'IYYY-IW'),COUNT(*)" ++ source ++
-        "GROUP BY r.name,to_char(f.day,'IYYY-IW')";
-    if (date_fast.execute(unsupported, &fast_result)) |_| return error.ExpectedError else |err| {
-        try check(err == error.UnsupportedStatement);
-    }
-    try check(fast_result.row_count == 3 and fast_result.row(0)[2].integer == 3);
+    // ISO week keys: the dimension fast path and the ordinary plan agree.
+    const iso_weeks = "SELECT r.name,to_char(f.day,'IYYY-IW'),COUNT(*)" ++ source ++
+        "GROUP BY r.name,to_char(f.day,'IYYY-IW') ORDER BY 1,2";
+    try executeDateJoin(iso_weeks);
+    try check(fast_result.row_count > 0);
     // Non-null join and date keys alone must not hide nullable SUM/AVG input.
     try executeDateJoin("UPDATE fact SET day='2024-03-01' WHERE id=5");
     try executeDateJoin(query);
@@ -127,7 +128,7 @@ fn compactDateGroups() !void {
     try check(date_fast.workspace.query.stream_stats.nonnull_dimension_group_plans == 1);
     try check(date_fast.workspace.query.stream_stats.dimension_group_rows == 6);
     try executeDateJoin("UPDATE fact SET store=9");
-    try executeDateJoin(unsupported);
+    try executeDateJoin(iso_weeks);
     try check(fast_result.row_count == 0 and date_fast.workspace.query.stream_stats.dimension_date_keys == 0);
     try executeDateJoin("INSERT INTO fact VALUES (7,1,'infinity',12)");
     try executeDateJoin(query);
@@ -154,10 +155,14 @@ pub fn main() !void {
     for([_] []const u8{"SELECT to_char(DATE '2024-01-01','')","SELECT to_char(NULL::timestamp,'YYYY')","SELECT to_char(DATE '2024-01-01',NULL)","SELECT to_char(TIMESTAMP 'infinity','YYYY')","SELECT to_char(TIMESTAMP '-infinity','YYYY')"}) |q| {
         try db.execute(q,&result);try check(result.row(0)[0]==.null_value);
     }
-    try reject("SELECT to_char(1,'YYYY')",error.UndefinedFunction);
+    // Number templates (formatting.c NUM): non-pattern characters are copied.
+    try text("SELECT to_char(1,'YYYY')","YYYY");
+    try text("SELECT to_char(-1234.5,'FM9,999.99')","-1,234.5");
+    try text("SELECT to_char(12::int8,'FM999th')","12th");
     try reject("SELECT to_char('2024-01-01','YYYY')",error.AmbiguousFunction);
-    try reject("SELECT to_char(TIMESTAMP '2024-01-01','IYYY-IW')",error.UnsupportedStatement);
-    try reject("SELECT to_char(TIMESTAMP '2024-01-01','iyyy-iw')",error.UnsupportedStatement);
+    // ISO week fields (2024-01-01 is a Monday of ISO week 1).
+    try text("SELECT to_char(TIMESTAMP '2024-01-01','IYYY-IW')","2024-01");
+    try text("SELECT to_char(TIMESTAMP '2024-01-01','iyyy-iw')","2024-01");
     try reject("SELECT to_char(DATE '2024-01-01')",error.UndefinedFunction);
     try reject("SELECT to_char(DATE '2024-01-01','YYYY',1)",error.UndefinedFunction);
     db.session.zone=.{.kind=.fixed,.offset=7200};

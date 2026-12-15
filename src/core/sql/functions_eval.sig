@@ -15,7 +15,8 @@ const float_text = @import("float_text.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
 const times = @import("functions_temporal.sig");
-const formats = @import("functions_format.sig");
+const formatting = @import("formatting.sig");
+const datetime_decode = @import("datetime_decode.sig");
 const unicode = @import("functions_unicode.sig");
 const std = @import("std");
 const messages = @import("messages.sig");
@@ -26,7 +27,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
     const V = types.Values(config);
     const Io = @import("value.sig").Io(config);
     return struct {
-        const max_args = 6;
+        const max_args = 7;
 
         fn node(ctx: *const E.Context, id: u16) *const ast.Node {
             return &ctx.pool.nodes[id];
@@ -152,7 +153,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)) catch |err| return mathFailure(ctx, n, &cells, count, err),
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)),
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours,
-                .justify_interval, .make_date, .make_timestamp, .isfinite => return temporalValue(ctx, n, &cells, count),
+                .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => return temporalValue(ctx, n, &cells, count),
                 .to_date, .to_number, .to_timestamp => return formatValue(ctx, n, &cells, count),
                 .normalize, .is_normalized => {
                     const form = if (count == 2) unicode.formOf(textOf(&cells[1])) orelse return error.InvalidParameterValue else .nfc;
@@ -689,37 +690,44 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
         }
 
         fn temporalValue(ctx: *const E.Context, n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize) Error!V.Cell {
-            const zone = &ctx.session.zone;
+            var zone = &ctx.session.zone;
             switch (n.func) {
                 .extract, .extract_tz, .date_part, .date_part_tz => {
                     const numeric_result = n.func == .extract or n.func == .extract_tz;
                     const field = times.decodeField(textOf(&cells[0]), true);
                     const part: times.Part = switch (cells[1]) {
-                        .date => |days| try times.datePart(field, days),
-                        .timestamp => |us| try times.timestampPart(field, us, @as(i128, us) + 946684800000000, null, numeric_result),
+                        .date => |days| times.datePart(field, days) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "date"),
+                        .timestamp => |us| times.timestampPart(field, us, @as(i128, us) + 946684800000000, null, numeric_result) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "timestamp without time zone"),
                         .timestamptz => |us| blk: {
                             const local = if (temporal.finiteTimestamp(us)) temporal.toLocal(zone, us) else us;
-                            break :blk try times.timestampPart(field, local, @as(i128, us) + 946684800000000, offsetSeconds(local, us), numeric_result);
+                            break :blk times.timestampPart(field, local, @as(i128, us) + 946684800000000, offsetSeconds(local, us), numeric_result) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "timestamp with time zone");
                         },
-                        .interval => |span| try times.intervalPart(field, span, numeric_result),
+                        .interval => |span| times.intervalPart(field, span, numeric_result) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "interval"),
+                        .time => |us| times.timePart(field, us, null, numeric_result) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "time without time zone"),
+                        .timetz => |value| times.timePart(field, value.us, value.zone, numeric_result) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "time with time zone"),
                         else => unreachable,
                     };
                     return if (numeric_result) partCell(part) else floatPart(part);
                 },
                 .date_trunc, .date_trunc_tz => {
                     const field = times.decodeField(textOf(&cells[0]), false);
+                    var named_zone: temporal.Zone = .{};
+                    if (count == 3) {
+                        try Io.resolveZoneName(textOf(&cells[2]), ctx.session, &named_zone);
+                        zone = &named_zone;
+                    }
                     switch (cells[1]) {
-                        .interval => |span| return .{ .interval = try times.truncateInterval(field, span) },
+                        .interval => |span| return .{ .interval = times.truncateInterval(field, span) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "interval") },
                         .timestamp, .timestamptz => |us| {
                             const zoned = cells[1] == .timestamptz;
                             if (!temporal.finiteTimestamp(us)) {
                                 var ignored = false;
-                                _ = times.truncate(field, 0, &ignored) catch |err| return err;
+                                _ = times.truncate(field, 0, &ignored) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), if (zoned) "timestamp with time zone" else "timestamp without time zone");
                                 return cells[1];
                             }
                             const local = if (zoned) temporal.toLocal(zone, us) else us;
                             var whole_days = false;
-                            const truncated = try times.truncate(field, local, &whole_days);
+                            const truncated = times.truncate(field, local, &whole_days) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), if (zoned) "timestamp with time zone" else "timestamp without time zone");
                             if (!zoned) return .{ .timestamp = truncated };
                             // Units of a day or more re-resolve the zone offset
                             // (DetermineTimeZoneOffset); smaller ones keep it.
@@ -757,8 +765,15 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .justify_days => return .{ .interval = try times.justifyDays(cells[0].interval) },
                 .justify_hours => return .{ .interval = try times.justifyHours(cells[0].interval) },
                 .justify_interval => return .{ .interval = try times.justifyInterval(cells[0].interval) },
-                .make_date => return .{ .date = try times.makeDate(cells[0].integer, cells[1].integer, cells[2].integer) },
-                .make_timestamp => return .{ .timestamp = try times.makeTimestamp(cells[0].integer, cells[1].integer, cells[2].integer, cells[3].integer, cells[4].integer, cells[5].float8) },
+                .make_date => return .{ .date = try makeDate(ctx, cells[0].integer, cells[1].integer, cells[2].integer) },
+                .make_time => return .{ .time = try makeTime(ctx, cells[0].integer, cells[1].integer, cells[2].float8) },
+                .make_timestamp => return .{ .timestamp = try makeTimestamp(ctx, cells[0].integer, cells[1].integer, cells[2].integer, cells[3].integer, cells[4].integer, cells[5].float8) },
+                .make_timestamptz => {
+                    const local = try makeTimestamp(ctx, cells[0].integer, cells[1].integer, cells[2].integer, cells[3].integer, cells[4].integer, cells[5].float8);
+                    const utc = if (count == 7) try saneZoneUtc(ctx, local, textOf(&cells[6])) else temporal.toUtc(zone, local) catch return timestampRange(ctx);
+                    if (!temporal.validTimestamp(utc)) return timestampRange(ctx);
+                    return .{ .timestamptz = utc };
+                },
                 .isfinite => return .{ .boolean = switch (cells[0]) {
                     .date => |days| temporal.finiteDate(days),
                     .timestamp, .timestamptz => |us| temporal.finiteTimestamp(us),
@@ -825,35 +840,243 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             };
         }
 
+        /// EXTRACT / date_part / date_trunc unit errors: 'unit "x" not
+        /// supported for type T' (0A000) or 'not recognized' (22023), the
+        /// unit lower-cased as PostgreSQL's downcase_truncate_identifier.
+        noinline fn unitFailure(ctx: *const E.Context, err: Error, unit: []const u8, type_name: []const u8) Error {
+            const report = ctx.session.report orelse return err;
+            var low: [63]u8 = undefined;
+            const len = @min(unit.len, low.len);
+            for (unit[0..len], 0..) |c, i| low[i] = if (c >= 'A' and c <= 'Z') c + 32 else c;
+            switch (err) {
+                error.UnsupportedStatement => _ = report.begin(err).message("unit \"{s}\" not supported for type {s}", .{ low[0..len], type_name }),
+                error.InvalidParameterValue => _ = report.begin(err).message("unit \"{s}\" not recognized for type {s}", .{ low[0..len], type_name }),
+                else => {},
+            }
+            return err;
+        }
+
+        /// make_date: ValidateDate with BC for negative years; the
+        /// message shows the fields as ValidateDate left them.
+        fn makeDate(ctx: *const E.Context, year_in: i64, month: i64, day: i64) Error!i32 {
+            var year = year_in;
+            const report = ctx.session.report;
+            if (year < 0) {
+                if (year == -2147483648) return dateField(report, year, month, day);
+                year = -year;
+                if (year <= 0) return dateField(report, year, month, day);
+                year = -(year - 1);
+            } else if (year <= 0) return dateField(report, year, month, day);
+            if (month < 1 or month > 12 or day < 1 or day > 31 or day > temporal.monthLength(year, month)) return dateField(report, year, month, day);
+            if (!datetime_decode.validJulian(year, month)) return dateRange(report, year, month, day);
+            const days = datetime_decode.date2j(year, month, day) - datetime_decode.postgres_epoch_jdate;
+            if (!temporal.validDate(days)) return dateRange(report, year, month, day);
+            return @intCast(days);
+        }
+
+        noinline fn dateField(report: ?*messages.Report, year: i64, month: i64, day: i64) Error {
+            if (report) |r| _ = r.begin(error.DatetimeFieldOverflow).message("date field value out of range: {d}-{s}-{s}", .{ year, twoDigits(month).slice(), twoDigits(day).slice() });
+            return error.DatetimeFieldOverflow;
+        }
+
+        noinline fn dateRange(report: ?*messages.Report, year: i64, month: i64, day: i64) Error {
+            if (report) |r| _ = r.begin(error.DatetimeFieldOverflow).message("date out of range: {d}-{s}-{s}", .{ year, twoDigits(month).slice(), twoDigits(day).slice() });
+            return error.DatetimeFieldOverflow;
+        }
+
+        noinline fn timestampRange(ctx: *const E.Context) Error {
+            if (ctx.session.report) |r| _ = r.begin(error.DatetimeFieldOverflow).message("timestamp out of range", .{});
+            return error.DatetimeFieldOverflow;
+        }
+
+        const Short = struct {
+            bytes: [24]u8 = undefined,
+            len: usize = 0,
+            fn slice(self: *const Short) []const u8 {
+                return self.bytes[0..self.len];
+            }
+        };
+
+        /// printf "%02d".
+        fn twoDigits(value: i64) Short {
+            var out: Short = .{};
+            const text = std.fmt.bufPrint(&out.bytes, "{d}", .{value}) catch unreachable;
+            if (text.len == 1) {
+                out.bytes[1] = out.bytes[0];
+                out.bytes[0] = '0';
+                out.len = 2;
+            } else out.len = text.len;
+            return out;
+        }
+
+        /// printf "%02g": six significant digits, trailing zeros dropped.
+        fn twoDigitsG(value: f64) Short {
+            var out: Short = .{};
+            if (value != value) {
+                @memcpy(out.bytes[0..3], "nan");
+                out.len = 3;
+                return out;
+            }
+            if (value == 0) {
+                @memcpy(out.bytes[0..2], "00");
+                out.len = 2;
+                return out;
+            }
+            var probe: [64]u8 = undefined;
+            const sci = std.fmt.bufPrint(&probe, "{e:.5}", .{value}) catch return out;
+            const e_at = std.mem.indexOfScalar(u8, sci, 'e') orelse return out;
+            const exponent = std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch 0;
+            var text: []const u8 = undefined;
+            var buf: [48]u8 = undefined;
+            if (exponent >= -4 and exponent < 6) {
+                text = std.fmt.bufPrint(&buf, "{d:.[1]}", .{ value, @as(usize, @intCast(5 - exponent)) }) catch return out;
+                if (std.mem.indexOfScalar(u8, text, '.') != null) {
+                    while (text[text.len - 1] == '0') text = text[0 .. text.len - 1];
+                    if (text[text.len - 1] == '.') text = text[0 .. text.len - 1];
+                }
+            } else {
+                var mantissa = sci[0..e_at];
+                if (std.mem.indexOfScalar(u8, mantissa, '.') != null) {
+                    while (mantissa[mantissa.len - 1] == '0') mantissa = mantissa[0 .. mantissa.len - 1];
+                    if (mantissa[mantissa.len - 1] == '.') mantissa = mantissa[0 .. mantissa.len - 1];
+                }
+                const magnitude: u32 = @abs(exponent);
+                text = std.fmt.bufPrint(&buf, "{s}e{c}{d:0>2}", .{ mantissa, @as(u8, if (exponent < 0) '-' else '+'), magnitude }) catch return out;
+            }
+            const negative = text[0] == '-';
+            const digits = if (negative) text[1..] else text;
+            if (negative) {
+                out.bytes[0] = '-';
+                out.len = 1;
+            }
+            if (text.len < 2) {
+                out.bytes[out.len] = '0';
+                out.len += 1;
+            }
+            @memcpy(out.bytes[out.len..][0..digits.len], digits);
+            out.len += digits.len;
+            return out;
+        }
+
+        /// float_time_overflows.
+        fn timeOverflows(hour: i64, minute: i64, second: f64) bool {
+            if (hour < 0 or hour > 24 or minute < 0 or minute >= 60) return true;
+            if (second != second) return true;
+            const micros = float_text.rint(second * 1000000.0);
+            if (micros < 0 or micros > 60000000.0) return true;
+            return ((hour * 60 + minute) * 60) * temporal.usecs_per_second + @as(i64, @intFromFloat(micros)) > temporal.usecs_per_day;
+        }
+
+        noinline fn timeField(report: ?*messages.Report, hour: i64, minute: i64, second: f64) Error {
+            if (report) |r| _ = r.begin(error.DatetimeFieldOverflow).message("time field value out of range: {d}:{s}:{s}", .{ hour, twoDigits(minute).slice(), twoDigitsG(second).slice() });
+            return error.DatetimeFieldOverflow;
+        }
+
+        /// make_time.
+        fn makeTime(ctx: *const E.Context, hour: i64, minute: i64, second: f64) Error!i64 {
+            if (timeOverflows(hour, minute, second)) return timeField(ctx.session.report, hour, minute, second);
+            return ((hour * 60 + minute) * 60) * temporal.usecs_per_second + @as(i64, @intFromFloat(float_text.rint(second * 1000000.0)));
+        }
+
+        /// make_timestamp_internal.
+        fn makeTimestamp(ctx: *const E.Context, year_in: i64, month: i64, day: i64, hour: i64, minute: i64, second: f64) Error!i64 {
+            const report = ctx.session.report;
+            var year = year_in;
+            if (year < 0) {
+                year = -year;
+                year = -(year - 1);
+            } else if (year == 0) return dateField(report, year_in, month, day);
+            if (month < 1 or month > 12 or day < 1 or day > 31 or day > temporal.monthLength(year, month)) return dateField(report, year_in, month, day);
+            if (!datetime_decode.validJulian(year, month)) return dateRange(report, year_in, month, day);
+            const days = datetime_decode.date2j(year, month, day) - datetime_decode.postgres_epoch_jdate;
+            if (timeOverflows(hour, minute, second)) return timeField(report, hour, minute, second);
+            const time = ((hour * 60 + minute) * 60) * temporal.usecs_per_second + @as(i64, @intFromFloat(float_text.rint(second * 1000000.0)));
+            const product = @mulWithOverflow(days, temporal.usecs_per_day);
+            const total = @addWithOverflow(product[0], time);
+            if (product[1] != 0 or total[1] != 0 or !temporal.validTimestamp(total[0])) {
+                if (report) |r| _ = r.begin(error.DatetimeFieldOverflow).message("timestamp out of range: {d}-{s}-{s} {d}:{s}:{s}", .{ year_in, twoDigits(month).slice(), twoDigits(day).slice(), hour, twoDigits(minute).slice(), twoDigitsG(second).slice() });
+                return error.DatetimeFieldOverflow;
+            }
+            return total[0];
+        }
+
+        /// parse_sane_timezone, applied: UTC microseconds of `local` in
+        /// the zone named by `name`.
+        fn saneZoneUtc(ctx: *const E.Context, local: i64, name: []const u8) Error!i64 {
+            const report = ctx.session.report;
+            if (name.len > 0 and name[0] >= '0' and name[0] <= '9') {
+                if (report) |r| _ = r.begin(error.InvalidParameterValue).message("invalid input syntax for type numeric time zone: \"{s}\"", .{name})
+                    .hint("Numeric time zones must have \"-\" or \"+\" as first character.", .{});
+                return error.InvalidParameterValue;
+            }
+            var west: i32 = 0;
+            if (datetime_decode.numericTimezone(name, &west)) |failure| {
+                if (failure == .tzdisp_overflow) {
+                    if (report) |r| _ = r.begin(error.InvalidParameterValue).message("numeric time zone \"{s}\" out of range", .{name});
+                    return error.InvalidParameterValue;
+                }
+                if (failure != .bad_format) {
+                    if (report) |r| _ = r.begin(error.InvalidParameterValue).message("time zone \"{s}\" not recognized", .{name});
+                    return error.InvalidParameterValue;
+                }
+                const decode_ctx: datetime_decode.Context = .{ .order = ctx.session.date_style.order, .zone = &ctx.session.zone, .resolver = ctx.session.resolver };
+                const abbrev = datetime_decode.timezoneAbbrevName(name, &decode_ctx);
+                if (abbrev.len != 0) {
+                    west = if (abbrev.dynamic) datetime_decode.abbrevOffsetLocal(name, &abbrev.zone, local) else -abbrev.offset;
+                } else {
+                    var zone: temporal.Zone = .{};
+                    try Io.resolveZone(name, ctx.session, &zone);
+                    return temporal.toUtc(&zone, local) catch timestampRange(ctx);
+                }
+            }
+            const moved = @addWithOverflow(local, @as(i64, west) * temporal.usecs_per_second);
+            if (moved[1] != 0) return timestampRange(ctx);
+            return moved[0];
+        }
+
         /// to_date / to_timestamp / to_number.
         fn formatValue(ctx: *const E.Context, n: *const ast.Node, cells: *const [max_args]V.Cell, count: usize) Error!V.Cell {
             const control = ctx.session.control;
+            const report = ctx.session.report;
+            const decode_ctx: datetime_decode.Context = .{ .order = ctx.session.date_style.order, .zone = &ctx.session.zone, .resolver = ctx.session.resolver };
             switch (n.func) {
-                .to_date => return .{ .date = try formats.toDate(try formats.parseTimestamp(textOf(&cells[0]), textOf(&cells[1]), control)) },
+                .to_date => return .{ .date = try formatting.toDate(textOf(&cells[0]), textOf(&cells[1]), &decode_ctx, report, control) },
                 .to_timestamp => {
                     if (count == 1) return .{ .timestamptz = try epochTimestamp(cells[0].float8) };
-                    const local = try formats.toLocalTimestamp(try formats.parseTimestamp(textOf(&cells[0]), textOf(&cells[1]), control));
-                    const utc = try temporal.toUtc(&ctx.session.zone, local);
-                    if (!temporal.validTimestamp(utc)) return error.DatetimeFieldOverflow;
-                    return .{ .timestamptz = utc };
+                    return .{ .timestamptz = try formatting.toTimestamp(textOf(&cells[0]), textOf(&cells[1]), &decode_ctx, report, control) };
                 },
                 .to_number => {
                     // An empty template is NULL (numeric_to_number).
                     if (textOf(&cells[1]).len == 0) return .null_value;
-                    var number: formats.Number = .{};
-                    try formats.toNumber(textOf(&cells[0]), textOf(&cells[1]), &number, control);
-                    const text = number.bytes[0..number.len];
-                    var any_digit = false;
-                    for (text) |byte| if (byte >= '0' and byte <= '9') {
-                        any_digit = true;
+                    var number: formatting.Number = .{};
+                    try formatting.toNumber(textOf(&cells[0]), textOf(&cells[1]), &number, report, control);
+                    const text = number.slice();
+                    const parsed = NOps.parse(text) catch |err| {
+                        if (report) |r| _ = r.begin(error.InvalidTextRepresentation).message("invalid input syntax for type numeric: \"{s}\"", .{text});
+                        return if (err == error.NumericValueOutOfRange) err else error.InvalidTextRepresentation;
                     };
-                    if (!any_digit) return error.InvalidTextRepresentation;
-                    const parsed = try NOps.parse(text);
                     // numeric_in with typmod (pre + post, post): round, then
                     // the integer digits must fit (22003).
-                    const rounded = try NOps.round(&parsed, @intCast(number.post));
-                    const digits = numeric.coefficientDigits(&rounded) -| rounded.dscale;
-                    if (digits > number.pre) return error.NumericValueOutOfRange;
+                    const precision = number.precision;
+                    const scale = number.scale;
+                    var rounded = try NOps.round(&parsed, @intCast(scale));
+                    const digits: i64 = @intCast(numeric.coefficientDigits(&rounded) -| rounded.dscale);
+                    if (!rounded.isZero() and digits > precision - scale) {
+                        if (report) |r| {
+                            _ = r.begin(error.NumericValueOutOfRange).message("numeric field overflow", .{});
+                            if (precision - scale > 0) {
+                                r.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, precision - scale });
+                            } else r.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
+                        }
+                        return error.NumericValueOutOfRange;
+                    }
+                    if (number.multi != 0) {
+                        // numeric_mul(result, 10 ^ -multi): an exact shift.
+                        var shifted: [formatting.Number.capacity + 64]u8 = undefined;
+                        var digits_buf: [formatting.Number.capacity]u8 = undefined;
+                        const shown = try NOps.format(&rounded, &digits_buf);
+                        rounded = try NOps.parse(try formatting.shiftDecimal(shown, number.multi, 16, &shifted));
+                    }
                     return .{ .numeric = rounded };
                 },
                 else => unreachable,
