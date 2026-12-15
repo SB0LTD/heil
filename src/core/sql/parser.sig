@@ -5425,7 +5425,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const after = try self.peek();
                 // COLLATE and SIMILAR (not lexer keywords) continue the expression.
                 if (ends(after) and !wordIs(self.source, after, "collate") and !wordIs(self.source, after, "similar") and
-                    !wordIs(self.source, after, "operator") and !(typeWord(self.current) and multiwordType(self.current, after))) {
+                    !wordIs(self.source, after, "operator") and !wordIs(self.source, after, "isnull") and !wordIs(self.source, after, "notnull") and !(typeWord(self.current) and multiwordType(self.current, after))) {
                     const name = try self.identifier();
                     return self.pool.add(.{ .kind = .column, .name = name });
                 }
