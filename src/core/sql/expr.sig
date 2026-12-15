@@ -18,7 +18,6 @@ const value_module = @import("value.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
 const datetime_format = @import("datetime_format.sig");
-const numeric_format = @import("numeric_format.sig");
 const float_text = @import("float_text.sig");
 const bytea_module = @import("bytea.sig");
 const functions_builtin = @import("functions_builtin.sig");
@@ -2050,10 +2049,6 @@ pub fn Eval(comptime config: types.Config) type {
                 .to_char => {
                     const argument=try eval(ctx,n.b);const format=try eval(ctx,node(ctx,n.b).next);
                     if(argument==.null_value or format==.null_value or format.text.len==0) return .null_value;
-                    switch (node(ctx, n.b).ty) {
-                        .int4, .int8, .numeric, .float4, .float8 => |ty| return numberToChar(ctx, ty, &argument, format.text.slice()),
-                        else => {},
-                    }
                     const us=if(argument==.timestamp) argument.timestamp else argument.timestamptz;
                     if(!temporal.finiteTimestamp(us)) return .null_value;
                     const local=if(argument==.timestamptz) temporal.toLocal(&ctx.session.zone,us) else us;
@@ -2464,37 +2459,6 @@ pub fn Eval(comptime config: types.Config) type {
         /// A bound row constructor's record (B11 wave 5, composite lane):
         /// a composite type's fields carry their declared typmods (the
         /// binder's field casts); an untyped field is text.
-        /// to_char of a number (numeric_format: int4/int8/float4/float8/
-        /// numeric_to_char); a bad picture is 42601 with PostgreSQL's text.
-        noinline fn numberToChar(ctx: *const Context, ty: ast.Type, argument: *const V.Cell, format: []const u8) Error!V.Cell {
-            var text: V.Text = .{};
-            var failure: numeric_format.Failure = .{};
-            const result = switch (ty) {
-                .int4, .int8 => numeric_format.integer(argument.integer, ty == .int8, format, &text.bytes, &failure),
-                .float4 => numeric_format.float(@as(f64, argument.float4), true, format, &text.bytes, &failure),
-                .float8 => numeric_format.float(argument.float8, false, format, &text.bytes, &failure),
-                .numeric => blk: {
-                    var digits: [4096]u8 = undefined;
-                    const decimal = try Io.Numerics.format(&argument.numeric, &digits);
-                    break :blk numeric_format.numeric(decimal, format, &text.bytes, &failure);
-                },
-                else => unreachable,
-            } catch |err| switch (err) {
-                error.Syntax => {
-                    if (ctx.session.report) |report| {
-                        const builder = report.begin(error.Syntax).message("{s}", .{failure.message});
-                        _ = if (failure.detail.len != 0) builder.detail("{s}", .{failure.detail}) else builder;
-                    }
-                    return error.Syntax;
-                },
-                error.TextCapacity => return error.TextCapacity,
-                error.IntegerOverflow => return error.IntegerOverflow,
-                error.InvalidTextRepresentation => return error.InvalidTextRepresentation,
-            };
-            text.len = result.len;
-            return .{ .text = text };
-        }
-
         fn evalRecord(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             if (n.ty != .record) return error.UnsupportedStatement;
             // A whole-row reference to a FROM item an outer join

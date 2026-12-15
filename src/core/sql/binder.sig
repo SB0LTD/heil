@@ -4774,8 +4774,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const first=n.b;const second=context.node(first).next;
                     const ty=context.node(first).ty;
                     if(ty==.unknown) return error.AmbiguousFunction;
-                    // Numbers: int4/int8/float4/float8/numeric_to_char (int2 widens).
-                    const target:ast.Type=switch(ty){.date=>.timestamptz,.timestamp,.timestamptz=>ty,.int2,.int4=>.int4,.int8,.numeric,.float4,.float8=>ty,else=>return error.UndefinedFunction};
+                    const target:ast.Type=switch(ty){.date=>.timestamptz,.timestamp,.timestamptz=>ty,else=>return error.UndefinedFunction};
                     const argument=try convert(context,first,target,-1,.implicit);
                     const format=try convert(context,second,.text,-1,.implicit);
                     context.node(argument).next=format;context.node(format).next=none;

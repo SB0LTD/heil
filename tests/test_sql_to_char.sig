@@ -135,40 +135,6 @@ fn compactDateGroups() !void {
     try check(date_fast.workspace.query.stream_stats.dimension_date_group_plans == 0);
 }
 
-/// Numeric to_char (PostgreSQL's documented examples): int4, int8,
-/// numeric and float8 pictures, and the picture errors.
-fn numericPictures() !void {
-    try text("SELECT to_char(1,'YYYY')","YYYY");
-    try text("SELECT to_char(42,'FM0000')","0042");
-    try text("SELECT to_char(-0.1,'99.99')","  -.10");
-    try text("SELECT to_char(-0.1,'FM9.99')","-.1");
-    try text("SELECT to_char(-0.1,'FM90.99')","-0.1");
-    try text("SELECT to_char(0.1,'0.9')"," 0.1");
-    try text("SELECT to_char(12,'9990999.9')","    0012.0");
-    try text("SELECT to_char(12,'FM9990999.9')","0012.");
-    try text("SELECT to_char(485,'999')"," 485");
-    try text("SELECT to_char(-485,'999')","-485");
-    try text("SELECT to_char(1485,'9,999')"," 1,485");
-    try text("SELECT to_char(148.5,'999.999')"," 148.500");
-    try text("SELECT to_char(148.5,'FM999.999')","148.5");
-    try text("SELECT to_char(-485,'999S')","485-");
-    try text("SELECT to_char(-485,'999MI')","485-");
-    try text("SELECT to_char(485,'PL999')","+485");
-    try text("SELECT to_char(-485,'999PR')","<485>");
-    try text("SELECT to_char(485,'RN')","        CDLXXXV");
-    try text("SELECT to_char(485,'FMRN')","CDLXXXV");
-    try text("SELECT to_char(5.2,'FMRN')","V");
-    try text("SELECT to_char(482,'999th')"," 482nd");
-    try text("SELECT to_char(12,'99V999')"," 12000");
-    try text("SELECT to_char(12.45,'99V9')"," 125");
-    try text("SELECT to_char(0.0004859,'9.99EEEE')"," 4.86e-04");
-    try text("SELECT to_char(1234,'999')"," ###");
-    try text("SELECT to_char(4567890123456789::int8,'FM9999999999999999999')","4567890123456789");
-    try text("SELECT to_char(1.5::float8,'9.9')"," 1.5");
-    try reject("SELECT to_char(1,'9.9.9')",error.Syntax);
-    try reject("SELECT to_char(1,'RNRN')",error.Syntax);
-}
-
 pub fn main() !void {
     var fixtures=std.mem.splitScalar(u8,@embedFile("evidence/to-char-pg16.tsv"),'\n');
     while(fixtures.next()) |line| {
@@ -188,7 +154,7 @@ pub fn main() !void {
     for([_] []const u8{"SELECT to_char(DATE '2024-01-01','')","SELECT to_char(NULL::timestamp,'YYYY')","SELECT to_char(DATE '2024-01-01',NULL)","SELECT to_char(TIMESTAMP 'infinity','YYYY')","SELECT to_char(TIMESTAMP '-infinity','YYYY')"}) |q| {
         try db.execute(q,&result);try check(result.row(0)[0]==.null_value);
     }
-    try numericPictures();
+    try reject("SELECT to_char(1,'YYYY')",error.UndefinedFunction);
     try reject("SELECT to_char('2024-01-01','YYYY')",error.AmbiguousFunction);
     try reject("SELECT to_char(TIMESTAMP '2024-01-01','IYYY-IW')",error.UnsupportedStatement);
     try reject("SELECT to_char(TIMESTAMP '2024-01-01','iyyy-iw')",error.UnsupportedStatement);
