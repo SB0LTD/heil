@@ -3620,6 +3620,10 @@ pub fn Database(comptime config: Config) type {
         /// A MERGE on a view: unqualified names that are no view column
         /// read the source (rewriteViewTarget).
         view_lenient: bool = false,
+        /// ON CONFLICT through a view: the base relation's name in the
+        /// rewritten statement, qualifying substituted columns (EXCLUDED is
+        /// in scope there too).
+        view_qualifier: ?ast.Ident = null,
         /// Index walks of UPDATE / DELETE targets and unique-index probes
         /// through a tree (ON CONFLICT arbiters, UNIQUE checks) since the
         /// top-level statement began (wave 6 planner); contracts read it to
@@ -33016,8 +33020,12 @@ pub fn Database(comptime config: Config) type {
                     const base = pool.nodes[source_node];
                     n.name = base.name;
                     n.qualifier = base.qualifier;
+                    if (base.qualifier.len == 0) if (self.view_qualifier) |q| {
+                        n.qualifier = q;
+                    };
                 } else {
                     const copy = try copyTree(pool, source_node);
+                    if (self.view_qualifier) |q| qualifyBare(pool, copy, q);
                     pool.nodes[id] = pool.nodes[copy];
                 }
                 pool.nodes[id].next = keep_next;
@@ -33403,6 +33411,8 @@ pub fn Database(comptime config: Config) type {
         /// base relation's.
         fn rewriteConflictTarget(self: *Self, current: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, conflict: *A.OnConflict) Error!void {
             const pool = self.workspace.pool();
+            self.view_qualifier = shape.item.alias orelse shape.item.name;
+            defer self.view_qualifier = null;
             var columns: ast.Run = .{};
             for (0..conflict.columns.len) |position| {
                 const ident = pool.names[conflict.columns.start + position];
@@ -33453,6 +33463,17 @@ pub fn Database(comptime config: Config) type {
             for ([_]u16{ n.a, n.b, n.c }) |child| {
                 var item = child;
                 while (item != ast.none) : (item = pool.nodes[item].next) try self.substituteExcluded(text, view, shape, item);
+            }
+        }
+
+        /// Unqualified column references under `id` read relation `qualifier`.
+        fn qualifyBare(pool: *A.Pool, id: u16, qualifier: ast.Ident) void {
+            if (id == ast.none) return;
+            const n = &pool.nodes[id];
+            if (n.kind == .column and !n.star and n.qualifier.len == 0) n.qualifier = qualifier;
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) qualifyBare(pool, item, qualifier);
             }
         }
 
