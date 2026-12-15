@@ -1231,9 +1231,9 @@ pub fn Exec(comptime config: types.Config) type {
                     if (args[count] == .null_value) return self.finish(p, rows);
                     count += 1;
                 }
-                var config: TSM.Config = if (ctx.session.text_search_config == 0) .simple else .english;
+                var ts_config: TSM.Config = if (ctx.session.text_search_config == 0) .simple else .english;
                 if (which == .debug) {
-                    if (count == 2) config = try TSM.configByNameImpl(args[0].text.slice());
+                    if (count == 2) ts_config = try TSM.configByNameImpl(args[0].text.slice());
                 } else if (args[0] == .text) {
                     const name = args[0].text.slice();
                     if (!TSM.defaultParserName(name)) {
@@ -1272,7 +1272,7 @@ pub fn Exec(comptime config: types.Config) type {
                         row_cells[0] = try E.textCell(kind.alias);
                         row_cells[1] = try E.textCell(kind.description);
                         row_cells[2] = .{ .text = try Io.textIn(token.bytes, ctx.session) };
-                        const dictionary = TSM.configDictionary(config, token.kind);
+                        const dictionary = TSM.configDictionary(ts_config, token.kind);
                         var dictionaries: V.Text = .{};
                         var listed = try V.Arrays.Writer.begin(&dictionaries, &.{ .element = .text, .ndim = if (dictionary == null) 0 else 1, .dims = .{ if (dictionary == null) 0 else 1, 0, 0, 0, 0, 0 } });
                         if (dictionary) |chosen| {

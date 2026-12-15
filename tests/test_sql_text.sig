@@ -1334,6 +1334,32 @@ fn textSearch() !void {
     try controlled("SELECT to_tsvector('simple', 'alpha beta-gamma http://x.org/a 1.2.3 x@y.com') @@ to_tsquery('simple', 'beta <-> gamma | x.org')", "t");
     try controlled("SELECT id FROM docs WHERE tsv @@ to_tsquery('simple', '(fat & !rat) | (lean <-> rat)') ORDER BY id", "1;2");
 
+    // tsquery operators and functions, ts_lexize and the parser's
+    // set-returning functions (ddl-objects lane; native PostgreSQL 18.7).
+    for ([_][2][]const u8{
+        .{ "SELECT 'a'::tsquery && 'b | c'::tsquery", "'a' & ( 'b' | 'c' )" },
+        .{ "SELECT 'a'::tsquery || 'b'::tsquery", "'a' | 'b'" },
+        .{ "SELECT tsquery_phrase('a'::tsquery, 'b'::tsquery)", "'a' <-> 'b'" },
+        .{ "SELECT tsquery_phrase('a'::tsquery, 'b'::tsquery, 3)", "'a' <3> 'b'" },
+        .{ "SELECT 'a & b'::tsquery @> 'a'::tsquery", "t" },
+        .{ "SELECT 'a'::tsquery <@ 'b'::tsquery", "f" },
+        .{ "SELECT ts_lexize('english_stem', 'stars')", "{star}" },
+        .{ "SELECT ts_lexize('english_stem', 'a')", "{}" },
+        .{ "SELECT ts_lexize('simple', 'Word')", "{word}" },
+        .{ "SELECT count(*) FROM ts_token_type('default')", "23" },
+        .{ "SELECT alias FROM ts_token_type(3722) WHERE tokid = 1", "asciiword" },
+    }) |case| try single(case[0], case[1]);
+    try rows("SELECT tokid, token FROM ts_parse('default', 'a b')", "1|a;12| ;1|b");
+    try rejects("SELECT ts_lexize('nope', 'x')", error.UndefinedObject);
+    try rejects("SELECT tsquery_phrase('a'::tsquery, 'b'::tsquery, -1)", error.InvalidParameterValue);
+    try rejects("SELECT * FROM ts_parse('nope', 'x')", error.UndefinedObject);
+
+    // A tsvector longer than a cell's inline bytes is stored out of line.
+    try exec("CREATE TABLE longtsv(id INT PRIMARY KEY, tsv TSVECTOR)");
+    try exec("INSERT INTO longtsv SELECT 1, string_agg('w' || x, ' ')::tsvector FROM generate_series(1, 200) x");
+    try rows("SELECT length(tsv), tsv @@ 'w150'::tsquery FROM longtsv", "200|t");
+    try exec("DROP TABLE longtsv");
+
     // Wire: text both ways, and PostgreSQL's binary forms (tsvectorsend /
     // tsvectorrecv, tsquerysend / tsqueryrecv; B11 wave 7, U-37). Bytes
     // from native PostgreSQL 18.7.
