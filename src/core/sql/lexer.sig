@@ -349,6 +349,19 @@ pub const Symbol = enum {
     // Geometric <-> and ~=.
     distance,
     same,
+    // Geometric <^ >^ <<| |>> &<| |&> ?# ?- ?-| ?|| ## @-@ (geo_ops.sig).
+    below,
+    above,
+    strict_below,
+    strict_above,
+    over_below,
+    over_above,
+    intersects,
+    horizontal,
+    perpendicular,
+    parallel,
+    closest,
+    length,
     // JSONB ?| ?& #- and SQL/JSON path @? @@ (B11 json-agg lane).
     question_pipe,
     question_amp,
@@ -787,8 +800,15 @@ pub const Tokenizer = struct {
             '%' => .percent,
             '=' => .eq,
             '?' => if (following == '|') blk: {
+                const parallel = third == '|' and self.dialect == .postgres;
+                width = if (parallel) 3 else 2;
+                break :blk if (parallel) Symbol.parallel else Symbol.question_pipe;
+            } else if (following == '-' and self.dialect == .postgres) blk: {
+                width = if (third == '|') 3 else 2;
+                break :blk if (third == '|') Symbol.perpendicular else Symbol.horizontal;
+            } else if (following == '#' and self.dialect == .postgres) blk: {
                 width = 2;
-                break :blk Symbol.question_pipe;
+                break :blk Symbol.intersects;
             } else if (following == '&') blk: {
                 width = 2;
                 break :blk Symbol.question_amp;
@@ -813,12 +833,18 @@ pub const Tokenizer = struct {
                 width = 2;
                 break :blk Symbol.contained;
             } else if (following == '<') blk: {
-                width = if (third == '=') 3 else 2;
-                break :blk if (third == '=') Symbol.within_eq else Symbol.shift_left;
+                width = if (third == '=' or third == '|') 3 else 2;
+                break :blk if (third == '=') Symbol.within_eq else if (third == '|') Symbol.strict_below else Symbol.shift_left;
+            } else if (following == '^' and self.dialect == .postgres) blk: {
+                width = 2;
+                break :blk Symbol.below;
             } else .lt,
             '>' => if (following == '=') blk: {
                 width = 2;
                 break :blk Symbol.ge;
+            } else if (following == '^' and self.dialect == .postgres) blk: {
+                width = 2;
+                break :blk Symbol.above;
             } else if (following == '>') blk: {
                 width = if (third == '=') 3 else 2;
                 break :blk if (third == '=') Symbol.contains_eq else Symbol.shift_right;
@@ -833,13 +859,19 @@ pub const Tokenizer = struct {
             '|' => if (following == '|') blk: {
                 width = 2;
                 break :blk Symbol.concat;
+            } else if (following == '>' and third == '>') blk: {
+                width = 3;
+                break :blk Symbol.strict_above;
+            } else if (following == '&' and third == '>') blk: {
+                width = 3;
+                break :blk Symbol.over_above;
             } else .pipe,
             '&' => if (following == '&') blk: {
                 width = 2;
                 break :blk Symbol.overlap;
             } else if (following == '<') blk: {
-                width = 2;
-                break :blk Symbol.over_left;
+                width = if (third == '|') 3 else 2;
+                break :blk if (third == '|') Symbol.over_below else Symbol.over_left;
             } else if (following == '>') blk: {
                 width = 2;
                 break :blk Symbol.over_right;
@@ -863,10 +895,16 @@ pub const Tokenizer = struct {
             } else if (following == '-') blk: {
                 width = 2;
                 break :blk Symbol.hash_minus;
+            } else if (following == '#') blk: {
+                width = 2;
+                break :blk Symbol.closest;
             } else .hash,
             '@' => if (following == '>') blk: {
                 width = 2;
                 break :blk Symbol.contains;
+            } else if (following == '-' and third == '@') blk: {
+                width = 3;
+                break :blk Symbol.length;
             } else if (following == '?') blk: {
                 width = 2;
                 break :blk Symbol.at_question;

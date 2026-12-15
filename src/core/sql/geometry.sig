@@ -17,6 +17,7 @@
 const types = @import("types.sig");
 const float_text = @import("float_text.sig");
 const geometric = @import("geometric.sig");
+const geo_ops = @import("geo_ops.sig");
 const Error = types.Error;
 pub const Point = geometric.Point;
 pub const Box = geometric.Box;
@@ -25,27 +26,15 @@ pub const Kind = enum(u8) { lseg = 1, line = 2, path = 3, polygon = 4, circle = 
 
 pub const epsilon: f64 = 1.0e-06;
 
-pub fn fpZero(a: f64) bool {
-    return @abs(a) <= epsilon;
-}
-pub fn fpEq(a: f64, b: f64) bool {
-    return a == b or @abs(a - b) <= epsilon;
-}
-pub fn fpNe(a: f64, b: f64) bool {
-    return !fpEq(a, b);
-}
-pub fn fpLt(a: f64, b: f64) bool {
-    return b - a > epsilon;
-}
-pub fn fpLe(a: f64, b: f64) bool {
-    return a - b <= epsilon;
-}
-pub fn fpGt(a: f64, b: f64) bool {
-    return a - b > epsilon;
-}
-pub fn fpGe(a: f64, b: f64) bool {
-    return b - a <= epsilon;
-}
+// geo_decls.h's FP macros and float.h's checked arithmetic (geo_ops.sig,
+// which also records whether a 22003 was an overflow or an underflow).
+pub const fpZero = geo_ops.fpZero;
+pub const fpEq = geo_ops.fpEq;
+pub const fpNe = geo_ops.fpNe;
+pub const fpLt = geo_ops.fpLt;
+pub const fpLe = geo_ops.fpLe;
+pub const fpGt = geo_ops.fpGt;
+pub const fpGe = geo_ops.fpGe;
 
 fn isInf(a: f64) bool {
     return a == a and (a - a) != (a - a);
@@ -55,48 +44,13 @@ fn isNan(a: f64) bool {
 }
 
 /// float8_pl / float8_mi / float8_mul / float8_div.
-pub fn plus(a: f64, b: f64) Error!f64 {
-    const r = a + b;
-    if (isInf(r) and !isInf(a) and !isInf(b)) return error.NumericValueOutOfRange;
-    return r;
-}
-pub fn minus(a: f64, b: f64) Error!f64 {
-    const r = a - b;
-    if (isInf(r) and !isInf(a) and !isInf(b)) return error.NumericValueOutOfRange;
-    return r;
-}
-pub fn times(a: f64, b: f64) Error!f64 {
-    const r = a * b;
-    if (isInf(r) and !isInf(a) and !isInf(b)) return error.NumericValueOutOfRange;
-    if (r == 0.0 and a != 0.0 and b != 0.0) return error.NumericValueOutOfRange;
-    return r;
-}
-pub fn divide(a: f64, b: f64) Error!f64 {
-    if (b == 0.0 and !isNan(a)) return error.DivisionByZero;
-    const r = a / b;
-    if (isInf(r) and !isInf(a)) return error.NumericValueOutOfRange;
-    if (r == 0.0 and a != 0.0 and !isInf(b)) return error.NumericValueOutOfRange;
-    return r;
-}
+pub const plus = geo_ops.pl;
+pub const minus = geo_ops.mi;
+pub const times = geo_ops.mul;
+pub const divide = geo_ops.div;
 
 /// pg_hypot.
-pub fn hypot(x_in: f64, y_in: f64) Error!f64 {
-    if (isInf(x_in) or isInf(y_in)) return @as(f64, 1.0) / @as(f64, 0.0);
-    if (isNan(x_in) or isNan(y_in)) return x_in + y_in;
-    var x = @abs(x_in);
-    var y = @abs(y_in);
-    if (x < y) {
-        const t = x;
-        x = y;
-        y = t;
-    }
-    if (y == 0.0) return x;
-    const yx = y / x;
-    const r = x * @sqrt(1.0 + yx * yx);
-    if (isInf(r)) return error.NumericValueOutOfRange;
-    if (r == 0.0) return error.NumericValueOutOfRange;
-    return r;
-}
+pub const hypot = geo_ops.hypot;
 
 /// point_dt.
 pub fn distance(a: Point, b: Point) Error!f64 {
