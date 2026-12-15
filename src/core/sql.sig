@@ -32819,6 +32819,7 @@ pub fn Database(comptime config: Config) type {
                 .update => "update",
                 else => "merge into",
             };
+            self.error_detail = view_details.column;
             return self.raiseWith(error.UnsupportedStatement).message("cannot {s} column \"{s}\" of view \"{s}\"", .{ verb, column, self.tables[view].name.slice() })
                 .detail("{s}", .{view_details.column}).raise();
         }
