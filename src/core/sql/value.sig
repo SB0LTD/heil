@@ -860,7 +860,7 @@ pub fn Io(comptime config: types.Config) type {
                 .inet => |*value| network.format(value, value.cidr or verbose, buffer),
                 .macaddr => |*value| network.formatMac(value, buffer),
                 .macaddr8 => |*value| network.formatMac8(value, buffer),
-                .geo => |*value| geometry.format(value.slice(), session.extra_float_digits, buffer),
+                .geo => |*value| if (geometry.formatBytes(value.len) > buffer.len) error.TextCapacity else geometry.format(value.slice(), session.extra_float_digits, buffer),
                 .multirange => |*value| try MultirangeText.format(value.slice(), session, buffer),
                 .point => |value| geometric.formatPoint(value, session.extra_float_digits, buffer),
                 .box => |value| geometric.formatBox(value, session.extra_float_digits, buffer),
@@ -1099,9 +1099,10 @@ pub fn Io(comptime config: types.Config) type {
         /// lseg | polygon | circle), box(point | polygon | circle),
         /// lseg(box), circle(box | polygon), polygon(box | circle | path)
         /// and path(polygon).
-        pub fn geometryCast(cell: *const V.Cell, to: Type) Error!V.Cell {
-            var text: V.Text = .{};
-            var out: geometry.Writer = .{ .bytes = &text.bytes };
+        pub fn geometryCast(cell: *const V.Cell, to: Type, session: *const Session) Error!V.Cell {
+            var build: GeoBuild = undefined;
+            build.init(session);
+            const out = &build.out;
             const bytes: []const u8 = if (cell.* == .geo) cell.geo.slice() else &.{};
             const kind: ?geometry.Kind = if (cell.* == .geo) geometry.kindOf(bytes) else null;
             switch (to) {
@@ -1126,33 +1127,78 @@ pub fn Io(comptime config: types.Config) type {
                 } },
                 .lseg => {
                     if (cell.* != .box) return error.CannotCoerce;
-                    try geometry.writeLseg(&out, .{ .a = cell.box.high, .b = cell.box.low });
+                    try geometry.writeLseg(out, .{ .a = cell.box.high, .b = cell.box.low });
                 },
                 .circle => {
                     if (cell.* == .box) {
-                        try geometry.writeCircle(&out, try geometry.boxCircle(cell.box));
+                        try geometry.writeCircle(out, try geometry.boxCircle(cell.box));
                     } else if (kind == .polygon) {
-                        try geometry.writeCircle(&out, try geometry.polygonCircle(bytes));
+                        try geometry.writeCircle(out, try geometry.polygonCircle(bytes));
                     } else return error.CannotCoerce;
                 },
                 .polygon => {
                     if (cell.* == .box) {
-                        try geometry.boxPolygon(cell.box, &out);
+                        try geometry.boxPolygon(cell.box, out);
                     } else if (kind == .circle) {
-                        try geometry.circlePolygon(12, geometry.circle(bytes), &out);
+                        geometry.circlePolygon(12, geometry.circle(bytes), out) catch |err| {
+                            if (err == error.UnsupportedStatement) if (session.report) |report| {
+                                _ = report.begin(err).message("cannot convert circle with radius zero to polygon", .{});
+                            };
+                            return err;
+                        };
                     } else if (kind == .path) {
-                        try geometry.repoint(bytes, .polygon, &out);
+                        geometry.repoint(bytes, .polygon, out) catch |err| {
+                            if (err == error.InvalidParameterValue) if (session.report) |report| {
+                                _ = report.begin(err).message("open path cannot be converted to polygon", .{});
+                            };
+                            return err;
+                        };
                     } else return error.CannotCoerce;
                 },
                 .path => {
                     if (kind != .polygon) return error.CannotCoerce;
-                    try geometry.repoint(bytes, .path, &out);
+                    try geometry.repoint(bytes, .path, out);
                 },
                 else => return error.CannotCoerce,
             }
-            text.len = out.len;
-            return .{ .geo = text };
+            return build.finish(session);
         }
+
+        /// Builds a geometric value (geometry.sig bytes) into the statement
+        /// value region when there is one, so a path or polygon longer than
+        /// a cell stays there out of line; else into a cell (TextCapacity
+        /// past it).
+        pub const GeoBuild = struct {
+            text: V.Text,
+            region: ?*types.ValueBytes,
+            out: geometry.Writer,
+
+            pub fn init(self: *GeoBuild, session: *const Session) void {
+                self.text = .{};
+                self.region = null;
+                if (comptime config.text_bytes >= @sizeOf(usize)) if (spillRegion(session)) |region| {
+                    if (region.available().len > config.text_bytes) {
+                        self.region = region;
+                        self.out = .{ .bytes = region.available() };
+                        return;
+                    }
+                };
+                self.out = .{ .bytes = &self.text.bytes };
+            }
+
+            pub fn finish(self: *GeoBuild, session: *const Session) Error!V.Cell {
+                const bytes = self.out.slice();
+                const region = self.region orelse {
+                    self.text.len = bytes.len;
+                    return .{ .geo = self.text };
+                };
+                if (bytes.len > config.text_bytes) {
+                    if (bytes.len > outOfLineLimit(session)) return error.ProgramLimitExceeded;
+                    region.used += bytes.len;
+                }
+                return .{ .geo = V.Text.fromValueBytes(bytes) };
+            }
+        };
 
         /// Range text I/O and constructors (range_text.sig).
         pub const RangeText = range_text.RangeText(config, @This());
@@ -1573,17 +1619,16 @@ pub fn Io(comptime config: types.Config) type {
                 .macaddr8 => .{ .macaddr8 = try network.parseMac8(input) },
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange, .umr_int2, .umr_int4, .umr_int8, .umr_numeric, .umr_float4, .umr_float8, .umr_text, .umr_varchar, .umr_bpchar, .umr_name, .umr_oid, .umr_date, .umr_timestamp, .umr_timestamptz, .umr_time, .umr_timetz, .umr_interval, .umr_uuid, .umr_inet, .umr_bit, .umr_varbit, .umr_bytea, .umr_money, .umr_macaddr => return MultirangeText.parse(ty, input, session),
                 .lseg, .line, .path, .polygon, .circle => blk: {
-                    var text: V.Text = .{};
-                    var writer: geometry.Writer = .{ .bytes = &text.bytes };
+                    var build: GeoBuild = undefined;
+                    build.init(session);
                     switch (ty) {
-                        .lseg => try geometry.parseLseg(input, &writer),
-                        .line => try geometry.parseLine(input, &writer),
-                        .path => try geometry.parsePath(input, &writer),
-                        .polygon => try geometry.parsePolygon(input, &writer),
-                        else => try geometry.parseCircle(input, &writer),
+                        .lseg => try geometry.parseLseg(input, &build.out),
+                        .line => try geometry.parseLine(input, &build.out),
+                        .path => try geometry.parsePath(input, &build.out),
+                        .polygon => try geometry.parsePolygon(input, &build.out),
+                        else => try geometry.parseCircle(input, &build.out),
                     }
-                    text.len = writer.len;
-                    break :blk .{ .geo = text };
+                    break :blk try build.finish(session);
                 },
                 .point => .{ .point = try geometric.parsePoint(input) },
                 .box => .{ .box = try geometric.parseBox(input) },
@@ -2331,8 +2376,8 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .lseg, .line, .path, .polygon, .circle => switch (cell) {
                     .text => |*value| try parse(to, -1, value.slice(), session),
-                    .geo => if (geometryKind(to) == geometry.kindOf(cell.geo.slice())) cell else try geometryCast(&cell, to),
-                    .box => try geometryCast(&cell, to),
+                    .geo => if (geometryKind(to) == geometry.kindOf(cell.geo.slice())) cell else try geometryCast(&cell, to, session),
+                    .box => try geometryCast(&cell, to, session),
                     else => return error.CannotCoerce,
                 },
                 .macaddr8 => switch (cell) {
@@ -2375,7 +2420,7 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .point, .box => switch (cell) {
                     .text => |*value| try parse(to, -1, value.slice(), session),
-                    else => if (@as(V.CellTag, cell) == V.cellTag(types.dataTypeOf(to))) cell else try geometryCast(&cell, to),
+                    else => if (@as(V.CellTag, cell) == V.cellTag(types.dataTypeOf(to))) cell else try geometryCast(&cell, to, session),
                 },
                 .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange, .ur_int2, .ur_int4, .ur_int8, .ur_numeric, .ur_float4, .ur_float8, .ur_text, .ur_varchar, .ur_bpchar, .ur_name, .ur_oid, .ur_date, .ur_timestamp, .ur_timestamptz, .ur_time, .ur_timetz, .ur_interval, .ur_uuid, .ur_inet, .ur_bit, .ur_varbit, .ur_bytea, .ur_money, .ur_macaddr => switch (cell) {
                     .range => cell,

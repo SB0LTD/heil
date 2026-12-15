@@ -57,7 +57,7 @@ pub fn Routines(comptime config: types.Config) type {
 
         pub const internalBody = routine_catalog.internalBody;
 
-        pub const Kind = enum { create_function, create_procedure, drop_function, drop_procedure, call, do_block, create_trigger, drop_trigger, create_rule, drop_rule, grant_execute, revoke_execute, alter_function, alter_procedure,
+        pub const Kind = enum { create_function, create_procedure, drop_function, drop_procedure, call, do_block, create_trigger, drop_trigger, create_rule, drop_rule, alter_rule, grant_execute, revoke_execute, alter_function, alter_procedure,
             // B11 wave 5 (composite lane).
             create_cast, drop_cast };
 
@@ -285,6 +285,9 @@ pub fn Routines(comptime config: types.Config) type {
             multiple: bool = false,
         };
 
+        /// ALTER RULE name ON table RENAME TO new_name.
+        pub const AlterRule = struct { name: Name = .{}, table: TableName = .{}, new_name: Name = .{} };
+
         pub const Statement = union(Kind) {
             create_function: CreateRoutine,
             create_procedure: CreateRoutine,
@@ -296,6 +299,7 @@ pub fn Routines(comptime config: types.Config) type {
             drop_trigger: DropObject,
             create_rule: CreateRule,
             drop_rule: DropObject,
+            alter_rule: AlterRule,
             grant_execute: ExecuteGrant,
             revoke_execute: ExecuteGrant,
             alter_function: AlterOwner,
@@ -418,6 +422,7 @@ pub fn Routines(comptime config: types.Config) type {
             if (cursor.is("call")) return .call;
             if (cursor.is("alter")) {
                 cursor.advance() catch return null;
+                if (cursor.is("rule")) return .alter_rule;
                 if (cursor.is("function")) return .alter_function;
                 if (cursor.is("procedure")) return .alter_procedure;
                 return null;
@@ -1451,7 +1456,16 @@ pub fn Routines(comptime config: types.Config) type {
             out.name = try cursor.identifier();
             try cursor.expect("as");
             try cursor.expect("on");
-            if (try cursor.take("select")) return error.UnsupportedStatement;
+            // ON SELECT rules: only a view's own (DefineQueryRewrite refuses
+            // them on other relations; replacing a view's is outside the
+            // subset). The action is not parsed further.
+            if (try cursor.take("select")) {
+                out.event = '1';
+                try cursor.expect("to");
+                out.table = try tableName(cursor);
+                while (!cursor.atEnd() and !cursor.symbol(.semicolon)) try cursor.advance();
+                return finish(cursor);
+            }
             out.event = if (try cursor.take("insert")) '3' else if (try cursor.take("update")) '2' else blk: {
                 try cursor.expect("delete");
                 break :blk '4';
@@ -1577,6 +1591,18 @@ pub fn Routines(comptime config: types.Config) type {
                     out.* = .{ .drop_rule = .{} };
                     try dropObject(&cursor, "rule", &out.drop_rule);
                 },
+                .alter_rule => {
+                    out.* = .{ .alter_rule = .{} };
+                    try cursor.expect("alter");
+                    try cursor.expect("rule");
+                    out.alter_rule.name = try cursor.identifier();
+                    try cursor.expect("on");
+                    out.alter_rule.table = try tableName(&cursor);
+                    try cursor.expect("rename");
+                    try cursor.expect("to");
+                    out.alter_rule.new_name = try cursor.identifier();
+                    try finish(&cursor);
+                },
                 .grant_execute => {
                     out.* = .{ .grant_execute = .{} };
                     try executeGrant(&cursor, pool, &out.grant_execute, false);
@@ -1610,6 +1636,7 @@ pub fn Routines(comptime config: types.Config) type {
                 .drop_trigger => .drop_trigger,
                 .create_rule => .create_rule,
                 .drop_rule => .drop_rule,
+                .alter_rule => .alter_rule,
                 .grant_execute => .grant,
                 .revoke_execute => .revoke,
                 .create_cast => .create_cast,
