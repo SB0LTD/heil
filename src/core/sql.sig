@@ -823,6 +823,11 @@ pub fn Database(comptime config: Config) type {
                     ast.regnamespace_typmod => if (data_type == .oid) .{ .oid = 4089, .len = 4, .representation = .regnamespace } else null,
                     ast.regprocedure_typmod => if (data_type == .oid) .{ .oid = 2202, .len = 4, .representation = .regprocedure } else null,
                     ast.regrole_typmod => if (data_type == .oid) .{ .oid = 4096, .len = 4, .representation = .regrole } else null,
+                    ast.regoper_typmod => if (data_type == .oid) .{ .oid = 2203, .len = 4, .representation = .regoper } else null,
+                    ast.regoperator_typmod => if (data_type == .oid) .{ .oid = 2204, .len = 4, .representation = .regoperator } else null,
+                    ast.regcollation_typmod => if (data_type == .oid) .{ .oid = 4191, .len = 4, .representation = .regcollation } else null,
+                    ast.regconfig_typmod => if (data_type == .oid) .{ .oid = 3734, .len = 4, .representation = .regconfig } else null,
+                    ast.regdictionary_typmod => if (data_type == .oid) .{ .oid = 3769, .len = 4, .representation = .regdictionary } else null,
                     ast.int2vector_typmod => if (data_type == comptime types.arrayData(.smallint).?) .{ .oid = 22, .len = -1, .representation = .vector } else null,
                     ast.oidvector_typmod => if (data_type == comptime types.arrayData(.oid).?) .{ .oid = 30, .len = -1, .representation = .vector } else null,
                     ast.pg_node_tree_typmod => if (data_type == .text) .{ .oid = 194, .len = -1 } else null,
@@ -841,6 +846,12 @@ pub fn Database(comptime config: Config) type {
             /// regclassout / regtypeout / regnamespaceout through the
             /// session's catalog hooks; the number when the object is gone.
             fn regText(kind: @FieldType(types.NominalColumnType, "representation"), oid: u32, session: *const value_module.Session, out: []u8) Error!usize {
+                // regoperout / regoperatorout print InvalidOid as 0.
+                if (oid == 0 and (kind == .regoper or kind == .regoperator)) {
+                    if (out.len == 0) return error.TextCapacity;
+                    out[0] = '0';
+                    return 1;
+                }
                 if (oid == 0) {
                     if (out.len == 0) return error.TextCapacity;
                     out[0] = '-';
@@ -852,6 +863,7 @@ pub fn Database(comptime config: Config) type {
                         .regnamespace => if (hook.namespace_name) |name| try name(hook.ptr, oid, out) else null,
                         .regprocedure => if (hook.procedure_name) |name| try name(hook.ptr, oid, out) else null,
                         .regrole => if (hook.role_name) |name| try name(hook.ptr, oid, out) else null,
+                        .regoper, .regoperator, .regcollation, .regconfig, .regdictionary => if (hook.reg_name) |name| try name(hook.ptr, @intFromEnum(regOfRepresentation(kind)), oid, out) else null,
                         else => null,
                     };
                     if (found) |used| return used;
@@ -866,6 +878,10 @@ pub fn Database(comptime config: Config) type {
                 return digits.len;
             }
 
+            fn regOfRepresentation(kind: @FieldType(types.NominalColumnType, "representation")) ast.Reg {
+                return switch (kind) { .regoper => .regoper, .regoperator => .regoperator, .regcollation => .regcollation, .regconfig => .regconfig, .regdictionary => .regdictionary, else => .none };
+            }
+
             /// The core driver's form: record output under the default session.
             pub fn formatNominalText(self: *const Result, column: usize, cell: *const Cell, out: []u8) Error!?usize {
                 return self.formatNominalTextIn(column, cell, default_session, out);
@@ -875,7 +891,7 @@ pub fn Database(comptime config: Config) type {
                 const identity = self.nominalColumnType(column) orelse return null;
                 switch (identity.representation) {
                     .scalar, .vector => return null,
-                    .regclass, .regtype, .regnamespace, .regprocedure, .regrole => {
+                    .regclass, .regtype, .regnamespace, .regprocedure, .regrole, .regoper, .regoperator, .regcollation, .regconfig, .regdictionary => {
                         if (cell.* != .integer) return null;
                         return try regText(identity.representation, @intCast(cell.integer & 0xffff_ffff), session, out);
                     },
@@ -2603,6 +2619,7 @@ pub fn Database(comptime config: Config) type {
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode=>return error.UnsupportedStatement,
+                        .to_regoper,.to_regoperator,.to_regcollation,.to_regtypemod,.regx_in,.regx_out=>return error.UnsupportedStatement,
                         .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         // pg_get_expr deparses through the catalog hook; a
                         // user type's name (format_type) too.
@@ -18975,6 +18992,323 @@ pub fn Database(comptime config: Config) type {
             return try self.writeNamespaceName(name, out);
         }
 
+        // ---- regoper / regoperator / regcollation / regconfig / regdictionary
+
+        /// A reg type's `[schema.]name` text split as stringToQualifiedNameList
+        /// splits it: unquoted parts fold to lower case; more than two
+        /// parts are invalid name syntax.
+        const RegName = struct { schema: ?Name = null, name: Name = .{} };
+
+        fn regQualifiedName(text: []const u8) Error!RegName {
+            const whitespace = " \t\r\n";
+            var out: RegName = .{};
+            if (regclassSeparator(text)) |dot| {
+                const tail = text[dot + 1 ..];
+                if (regclassSeparator(tail) != null) return error.InvalidName;
+                out.schema = try namespaceIdentifier(std.mem.trim(u8, text[0..dot], whitespace));
+                out.name = try regNamePart(std.mem.trim(u8, tail, whitespace));
+                return out;
+            }
+            out.name = try regNamePart(std.mem.trim(u8, text, whitespace));
+            return out;
+        }
+
+        /// An operator name (`||/`) is taken as written; an identifier
+        /// folds like namespaceIdentifier.
+        fn regNamePart(raw: []const u8) Error!Name {
+            if (raw.len != 0 and raw[0] != '"' and !std.ascii.isAlphabetic(raw[0]) and raw[0] != '_') {
+                var out: Name = .{};
+                if (raw.len > out.bytes.len) return error.NameCapacity;
+                @memcpy(out.bytes[0..raw.len], raw);
+                out.len = raw.len;
+                return out;
+            }
+            return namespaceIdentifier(raw);
+        }
+
+        /// NameListToString: the parts joined by dots, unquoted.
+        fn regNameList(name: *const RegName, out: *[2 * config.name_bytes + 1]u8) []const u8 {
+            var at: usize = 0;
+            if (name.schema) |schema| {
+                @memcpy(out[0..schema.len], schema.slice());
+                at = schema.len;
+                out[at] = '.';
+                at += 1;
+            }
+            @memcpy(out[at..][0..name.name.len], name.name.slice());
+            return out[0 .. at + name.name.len];
+        }
+
+        /// The input functions of the security lane's reg types: digits are
+        /// an OID (and `-` is 0, except for regoper / regoperator, where it
+        /// is an operator name); otherwise the object the text names.
+        /// Without `strict` (to_regoper, ...) a soft failure is NULL.
+        fn postgresRegLookup(ptr: *anyopaque, kind: u8, raw: []const u8, strict: bool) Error!?u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const reg: ast.Reg = @enumFromInt(kind);
+            const text = std.mem.trim(u8, raw, " \t\r\n");
+            const operator = reg == .regoper or reg == .regoperator;
+            if (!(operator and text.len == 1 and text[0] == '-')) {
+                if (numericRegOid(text) catch |err| return if (strict) err else null) |oid| return oid;
+            }
+            const found = switch (reg) {
+                .regoper => self.regOperLookup(text, strict),
+                .regoperator => self.regOperatorLookup(text, strict),
+                .regcollation => self.regCollationLookup(text, strict),
+                .regconfig, .regdictionary => self.regTextSearchLookup(reg == .regconfig, text, strict),
+                else => error.UnsupportedStatement,
+            } catch |err| {
+                if (strict) return err;
+                return switch (err) {
+                    error.InvalidTextRepresentation, error.UndefinedObject, error.UndefinedSchema, error.UndefinedFunction, error.AmbiguousFunction,
+                    error.InvalidName, error.NameCapacity, error.Syntax, error.ProgramLimitExceeded => null,
+                    else => err,
+                };
+            };
+            return found;
+        }
+
+        /// regoperin: the one operator with that name (pg_catalog's).
+        fn regOperLookup(self: *Self, text: []const u8, strict: bool) Error!?u32 {
+            const name = regQualifiedName(text) catch |err| {
+                if (strict and err == error.InvalidName) return self.raiseWith(error.InvalidName).message("invalid name syntax", .{}).raise();
+                return err;
+            };
+            var found: u32 = 0;
+            var count: usize = 0;
+            if (name.schema == null or types.same(name.schema.?.slice(), "pg_catalog")) {
+                for (operator_catalog.operators) |op| {
+                    if (!std.mem.eql(u8, op.name, name.name.slice())) continue;
+                    found = op.oid;
+                    count += 1;
+                }
+            }
+            if (count == 0) {
+                if (!strict) return null;
+                return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{text}).raise();
+            }
+            if (count > 1) {
+                if (!strict) return null;
+                return self.raiseWith(error.AmbiguousFunction).message("more than one operator named {s}", .{text}).raise();
+            }
+            return found;
+        }
+
+        /// regoperatorin: `name(lefttype, righttype)`, NONE for the
+        /// missing side of a prefix operator (parseNameAndArgTypes).
+        fn regOperatorLookup(self: *Self, text: []const u8, strict: bool) Error!?u32 {
+            const open = std.mem.indexOfScalar(u8, text, '(') orelse {
+                if (!strict) return null;
+                return self.raiseWith(error.InvalidTextRepresentation).message("expected a left parenthesis", .{}).raise();
+            };
+            if (text[text.len - 1] != ')') {
+                if (!strict) return null;
+                return self.raiseWith(error.InvalidTextRepresentation).message("expected a right parenthesis", .{}).raise();
+            }
+            const name = regQualifiedName(std.mem.trim(u8, text[0..open], " \t\r\n")) catch |err| {
+                if (strict and err == error.InvalidName) return self.raiseWith(error.InvalidName).message("invalid name syntax", .{}).raise();
+                return err;
+            };
+            var args: [2]u32 = .{ 0, 0 };
+            var count: usize = 0;
+            const inside = std.mem.trim(u8, text[open + 1 .. text.len - 1], " \t\r\n");
+            var depth: usize = 0;
+            var quoted = false;
+            var start: usize = 0;
+            if (inside.len != 0) for (inside, 0..) |byte, at| {
+                if (byte == '"') quoted = !quoted;
+                if (!quoted and byte == '(') depth += 1;
+                if (!quoted and byte == ')' and depth != 0) depth -= 1;
+                const separator = byte == ',' and depth == 0 and !quoted;
+                if (!separator and at + 1 != inside.len) continue;
+                const spelled = std.mem.trim(u8, inside[start..if (separator) at else at + 1], " \t\r\n");
+                start = at + 1;
+                if (count < 2) {
+                    if (types.same(spelled, "none")) {
+                        args[count] = 0;
+                    } else {
+                        const resolved = self.signatureTypeOid(spelled) catch |err| {
+                            if (strict and err == error.UndefinedSchema) return self.signatureSchemaMissing(spelled);
+                            return err;
+                        };
+                        args[count] = resolved orelse {
+                            if (!strict) return null;
+                            return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{spelled}).raise();
+                        };
+                    }
+                }
+                count += 1;
+            };
+            if (count == 1) {
+                if (!strict) return null;
+                return self.raiseWith(error.Syntax).message("missing argument", .{}).hint("Use NONE to denote the missing argument of a unary operator.", .{}).raise();
+            }
+            if (count != 2) {
+                if (!strict) return null;
+                return self.raiseWith(error.ProgramLimitExceeded).message("too many arguments", .{}).hint("Provide two argument types for operator.", .{}).state("54023").raise();
+            }
+            if (name.schema == null or types.same(name.schema.?.slice(), "pg_catalog")) {
+                for (operator_catalog.operators) |op| {
+                    if (std.mem.eql(u8, op.name, name.name.slice()) and op.left == args[0] and op.right == args[1]) return op.oid;
+                }
+            }
+            if (!strict) return null;
+            return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{text}).raise();
+        }
+
+        /// regcollationin (get_collation_oid with missing_ok): a built-in
+        /// in pg_catalog or a user collation on the path; 42704 otherwise.
+        fn regCollationLookup(self: *Self, text: []const u8, strict: bool) Error!?u32 {
+            const name = regQualifiedName(text) catch |err| {
+                if (strict and err == error.InvalidName) return self.raiseWith(error.InvalidName).message("invalid name syntax", .{}).raise();
+                return err;
+            };
+            const snap = self.seq_snap;
+            var path: [routine_path_capacity]u32 = undefined;
+            var count: usize = 0;
+            if (name.schema) |schema| {
+                if (namespaceFor(&self.catalog, schema.slice(), snap)) |namespace| {
+                    path[0] = namespace;
+                    count = 1;
+                }
+            } else count = self.routinePath(snap, &path);
+            const catalog_visible = if (name.schema) |schema| types.same(schema.slice(), "pg_catalog") else true;
+            if (catalog_visible) if (collation.builtinByName(name.name.slice())) |oid| return oid;
+            for (path[0..count]) |namespace| {
+                if (self.catalog_objects.byName(.collation, namespace, name.name.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
+            }
+            if (!strict) return null;
+            var listed: [2 * config.name_bytes + 1]u8 = undefined;
+            return self.raiseWith(error.UndefinedObject).message("collation \"{s}\" for encoding \"UTF8\" does not exist", .{regNameList(&name, &listed)}).raise();
+        }
+
+        /// regconfigin / regdictionaryin (get_ts_config_oid /
+        /// get_ts_dict_oid): a built-in in pg_catalog or a user object on
+        /// the path; a named schema that is missing is 3F000.
+        fn regTextSearchLookup(self: *Self, configuration: bool, text: []const u8, strict: bool) Error!?u32 {
+            const name = regQualifiedName(text) catch |err| {
+                if (strict and err == error.InvalidName) return self.raiseWith(error.InvalidName).message("invalid name syntax", .{}).raise();
+                return err;
+            };
+            const snap = self.seq_snap;
+            var path: [routine_path_capacity]u32 = undefined;
+            var count: usize = 0;
+            if (name.schema) |schema| {
+                path[0] = namespaceFor(&self.catalog, schema.slice(), snap) orelse {
+                    if (!strict) return null;
+                    return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema.slice()}).raise();
+                };
+                count = 1;
+            } else count = self.routinePath(snap, &path);
+            const catalog_visible = if (name.schema) |schema| types.same(schema.slice(), "pg_catalog") else true;
+            if (catalog_visible) {
+                if (regTextSearchBuiltin(configuration, name.name.slice())) |oid| return oid;
+            }
+            const kind: CO.Kind = if (configuration) .ts_config else .ts_dict;
+            for (path[0..count]) |namespace| {
+                if (self.catalog_objects.byName(kind, namespace, name.name.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
+            }
+            if (!strict) return null;
+            var listed: [2 * config.name_bytes + 1]u8 = undefined;
+            return self.raiseWith(error.UndefinedObject).message("text search {s} \"{s}\" does not exist", .{ if (configuration) "configuration" else "dictionary", regNameList(&name, &listed) }).raise();
+        }
+
+        /// The built-in text search configurations and dictionaries.
+        fn regTextSearchBuiltin(configuration: bool, name: []const u8) ?u32 {
+            if (configuration) {
+                if (types.same(name, "simple")) return text_search_module.configOid(.simple);
+                if (types.same(name, "english")) return text_search_module.configOid(.english);
+                return null;
+            }
+            if (types.same(name, catalog_module.simple_dictionary.name)) return catalog_module.simple_dictionary.oid;
+            return null;
+        }
+
+        /// The output functions of the security lane's reg types; null
+        /// (the number) when no object has the OID.
+        fn postgresRegName(ptr: *anyopaque, kind: u8, oid: u32, out: []u8) Error!?usize {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const reg: ast.Reg = @enumFromInt(kind);
+            var writer: ContextWriter = .{ .out = out };
+            switch (reg) {
+                .regoper, .regoperator => {
+                    const op = for (operator_catalog.operators) |op| {
+                        if (op.oid == oid) break op;
+                    } else return null;
+                    if (reg == .regoper) {
+                        // regoperout: the bare name when it names one operator.
+                        var count: usize = 0;
+                        for (operator_catalog.operators) |other| {
+                            if (std.mem.eql(u8, other.name, op.name)) count += 1;
+                        }
+                        if (count != 1) writer.add("pg_catalog.");
+                        writer.add(op.name);
+                    } else {
+                        // format_operator: name(lefttype,righttype).
+                        writer.add(op.name);
+                        writer.add("(");
+                        for ([_]u32{ op.left, op.right }, 0..) |arg, position| {
+                            if (position != 0) writer.add(",");
+                            if (arg == 0) {
+                                writer.add("NONE");
+                                continue;
+                            }
+                            var type_name: [type_text_bytes]u8 = undefined;
+                            writer.add(self.signatureTypeName(arg, &type_name) catch "?");
+                        }
+                        writer.add(")");
+                    }
+                },
+                .regcollation => {
+                    if (collation.builtinIndex(oid)) |index| {
+                        writer.add(collation.sql_names[index]);
+                    } else {
+                        const index = self.catalog_objects.byOid(.collation, oid, self.seq_snap) orelse return null;
+                        try self.regObjectName(.collation, index, &writer);
+                    }
+                },
+                .regconfig, .regdictionary => {
+                    const configuration = reg == .regconfig;
+                    const builtin: ?[]const u8 = if (configuration) (if (oid == text_search_module.configOid(.simple)) "simple" else if (oid == text_search_module.configOid(.english)) "english" else null)
+                        else if (oid == catalog_module.simple_dictionary.oid) catalog_module.simple_dictionary.name else null;
+                    if (builtin) |name| {
+                        writer.add(name);
+                    } else {
+                        const object_kind: CO.Kind = if (configuration) .ts_config else .ts_dict;
+                        const index = self.catalog_objects.byOid(object_kind, oid, self.seq_snap) orelse return null;
+                        try self.regObjectName(object_kind, index, &writer);
+                    }
+                },
+                else => return null,
+            }
+            if (writer.overflow) return error.TextCapacity;
+            return writer.len;
+        }
+
+        /// A schema object's name, quoted as an identifier and qualified
+        /// when the search path finds another object (or none) first.
+        fn regObjectName(self: *const Self, kind: CO.Kind, index: usize, writer: *ContextWriter) Error!void {
+            const object = &self.catalog_objects.items[index];
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(self.seq_snap, &path);
+            var visible = false;
+            for (path[0..count]) |namespace| {
+                if (self.catalog_objects.byName(kind, namespace, object.name.slice(), self.seq_snap)) |first| {
+                    visible = first == index;
+                    break;
+                }
+            }
+            var buffer: [2 * config.name_bytes + 8]u8 = undefined;
+            if (!visible) {
+                var schema: [config.name_bytes + 2]u8 = undefined;
+                const used = (try postgresNamespaceName(@constCast(@ptrCast(self)), object.target, &schema)) orelse 0;
+                writer.add(schema[0..used]);
+                writer.add(".");
+            }
+            const used = try self.writeNamespaceName(object.name.slice(), &buffer);
+            writer.add(buffer[0..used]);
+        }
+
         fn builtinShadowsRoutine(routine: *const RC.Routine) bool {
             for (operator_catalog.functions) |op| {
                 if (!types.same(op.function_name, routine.name.slice())) continue;
@@ -25360,7 +25694,7 @@ pub fn Database(comptime config: Config) type {
         /// and regtype text; the Store's wire session has no statement
         /// hooks then; S071, B11 wave 5).
         pub fn installOutputHooks(self: *Self) void {
-            self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .role_name = &postgresRoleName };
+            self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .role_name = &postgresRoleName, .reg_name = &postgresRegName };
             self.session.sequences = &self.output_hook;
             // Enum labels format after the statement too (domains lane).
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
@@ -25368,7 +25702,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();

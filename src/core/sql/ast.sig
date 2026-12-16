@@ -273,6 +273,10 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     to_regprocedure, regprocedure_in, regprocedure_out,
     // regrole input and output, to_regrole (RamSQL 0.5.0 roles).
     to_regrole, regrole_in, regrole_out,
+    // regoper / regoperator / regcollation / regconfig / regdictionary
+    // input and output (Node.reg names the type), to_regoper,
+    // to_regoperator, to_regcollation and to_regtypemod (security lane).
+    to_regoper, to_regoperator, to_regcollation, to_regtypemod, regx_in, regx_out,
     // aclexplode(aclitem[]) in a select list -> setof (grantor,
     // grantee, privilege_type, is_grantable).
     srf_aclexplode,
@@ -450,6 +454,7 @@ pub fn strictFunction(func: Func) bool {
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
         .to_regprocedure, .regprocedure_in, .regprocedure_out => true,
         .to_regrole, .regrole_in, .regrole_out => true,
+        .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
@@ -512,11 +517,48 @@ pub const regprocedure_typmod: i32 = -11;
 /// `::regrole` (RamSQL 0.5.0 roles): an OID that prints as the role name.
 pub const regrole_typmod: i32 = -12;
 
+/// `::regoper`, `::regoperator`, `::regcollation`, `::regconfig`,
+/// `::regdictionary` (security lane): OIDs that print as the object.
+pub const regoper_typmod: i32 = -13;
+pub const regoperator_typmod: i32 = -14;
+pub const regcollation_typmod: i32 = -15;
+pub const regconfig_typmod: i32 = -16;
+pub const regdictionary_typmod: i32 = -17;
+
 /// Node.reg: an OID-valued expression known to be a regclass / regtype.
-pub const Reg = enum(u8) { none, regclass, regtype, regnamespace, regprocedure, regrole };
+pub const Reg = enum(u8) { none, regclass, regtype, regnamespace, regprocedure, regrole, regoper, regoperator, regcollation, regconfig, regdictionary };
 
 pub fn regKind(typmod: i32) Reg {
-    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, regprocedure_typmod => .regprocedure, regrole_typmod => .regrole, else => .none };
+    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, regprocedure_typmod => .regprocedure, regrole_typmod => .regrole,
+        regoper_typmod => .regoper, regoperator_typmod => .regoperator, regcollation_typmod => .regcollation, regconfig_typmod => .regconfig, regdictionary_typmod => .regdictionary, else => .none };
+}
+
+/// The typmod marker of a reg type (-1 for none).
+pub fn regTypmod(reg: Reg) i32 {
+    return switch (reg) { .none => -1, .regclass => regclass_typmod, .regtype => regtype_typmod, .regnamespace => regnamespace_typmod, .regprocedure => regprocedure_typmod, .regrole => regrole_typmod,
+        .regoper => regoper_typmod, .regoperator => regoperator_typmod, .regcollation => regcollation_typmod, .regconfig => regconfig_typmod, .regdictionary => regdictionary_typmod };
+}
+
+/// The pg_type OID of a reg type (oid for none).
+pub fn regOid(reg: Reg) u32 {
+    return switch (reg) { .none => 26, .regclass => 2205, .regtype => 2206, .regnamespace => 4089, .regprocedure => 2202, .regrole => 4096,
+        .regoper => 2203, .regoperator => 2204, .regcollation => 4191, .regconfig => 3734, .regdictionary => 3769 };
+}
+
+/// The reg type of a pg_type OID (none for any other).
+pub fn regFromOid(oid: u32) Reg {
+    return switch (oid) { 2205 => .regclass, 2206 => .regtype, 4089 => .regnamespace, 2202 => .regprocedure, 4096 => .regrole,
+        2203 => .regoper, 2204 => .regoperator, 4191 => .regcollation, 3734 => .regconfig, 3769 => .regdictionary, else => .none };
+}
+
+/// The input function a text value of a reg type is read by.
+pub fn regInFunc(reg: Reg) Func {
+    return switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .regrole => .regrole_in, .none => .none, else => .regx_in };
+}
+
+/// The output function printing a reg type's OID as its object.
+pub fn regOutFunc(reg: Reg) Func {
+    return switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .regprocedure => .regprocedure_out, .regrole => .regrole_out, .none => .none, else => .regx_out };
 }
 
 pub const Test = enum { is_null, is_not_null, is_true, is_not_true, is_false, is_not_false, is_unknown, is_not_unknown };

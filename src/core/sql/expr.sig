@@ -629,6 +629,8 @@ pub fn Eval(comptime config: types.Config) type {
         fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .current_database => return textCell(ctx.session.database),
+                // Read at bind time (binder regTypmodCall).
+                .to_regtypemod => return if (n.planned_null) .null_value else .{ .integer = n.integer },
                 .version => return switch (ctx.session.postgres_version_num) {
                     160000 => textCell(if (config.product.len == 0) catalog.pg16_version_text else comptime catalog.productVersionText(config.product, "16.0")),
                     180007 => textCell(if (config.product.len == 0) catalog.version_text else comptime catalog.productVersionText(config.product, catalog.server_version)),
@@ -754,6 +756,23 @@ pub fn Eval(comptime config: types.Config) type {
                     var buffer: [config.text_bytes]u8 = undefined;
                     if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
                     const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    return textCell(buffer[0..length]);
+                },
+                .to_regoper, .to_regoperator, .to_regcollation, .regx_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.reg_lookup orelse return error.UnsupportedStatement;
+                    const reg: ast.Reg = switch (n.func) { .to_regoper => .regoper, .to_regoperator => .regoperator, .to_regcollation => .regcollation, else => n.reg };
+                    const oid = try lookup(hook.ptr, @intFromEnum(reg), first.text.slice(), n.func == .regx_in) orelse return .null_value;
+                    return .{ .integer = oid };
+                },
+                .regx_out => {
+                    const reg: ast.Reg = @enumFromInt(@as(u8, @intCast(n.integer)));
+                    if (first.integer == 0) return textCell(if (reg == .regoper or reg == .regoperator) "0" else "-");
+                    if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const name = hook.reg_name orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    const length = try name(hook.ptr, @intFromEnum(reg), @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
                     return textCell(buffer[0..length]);
                 },
                 .to_regrole, .regrole_in => {
@@ -2210,6 +2229,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
+                .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
@@ -2550,6 +2570,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
+                .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
                 .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,

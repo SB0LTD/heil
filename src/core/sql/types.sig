@@ -1385,7 +1385,7 @@ pub const NominalColumnType = struct {
     /// regclass / regtype / regnamespace: an OID value that prints as the
     /// object's name; vector: an int2vector / oidvector array (catalog
     /// lane, B11 wave 6).
-    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole } = .scalar,
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole, regoper, regoperator, regcollation, regconfig, regdictionary } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.
@@ -1774,6 +1774,16 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         4089 => return "regnamespace",
         2202 => return "regprocedure",
         4096 => return "regrole",
+        2203 => return "regoper",
+        2204 => return "regoperator",
+        4191 => return "regcollation",
+        3734 => return "regconfig",
+        3769 => return "regdictionary",
+        2208 => return "regoper[]",
+        2209 => return "regoperator[]",
+        4192 => return "regcollation[]",
+        3735 => return "regconfig[]",
+        3770 => return "regdictionary[]",
         // Catalog-only types (B11 wave 6, catalog lane).
         22 => return "int2vector",
         27 => return "tid",
@@ -1813,6 +1823,11 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
     if (keyword(input, "regnamespace")) return 4089;
     if (keyword(input, "regprocedure")) return 2202;
     if (keyword(input, "regrole")) return 4096;
+    if (keyword(input, "regoper")) return 2203;
+    if (keyword(input, "regoperator")) return 2204;
+    if (keyword(input, "regcollation")) return 4191;
+    if (keyword(input, "regconfig")) return 3734;
+    if (keyword(input, "regdictionary")) return 3769;
     const data_type = typeByName(input) orelse return error.UndefinedObject;
     return typeOid(data_type);
 }

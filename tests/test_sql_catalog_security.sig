@@ -1988,7 +1988,31 @@ fn largeObjectDefaultPrivileges() !void {
     try same(try query(&replica, "SELECT COUNT(*) FROM pg_default_acl"), "2");
 }
 
+/// regoper / regoperator / regcollation / regconfig / regdictionary input
+/// and output, to_regoper / to_regoperator / to_regcollation and
+/// to_regtypemod (regproc.sql).
+fn regTypes() !void {
+    try expect("SELECT regoper('||/')::text, regoperator('+(int4,int4)')::text, to_regoper('pg_catalog.||/')::text", "||/|+(integer,integer)|||/");
+    try expect("SELECT 551::regoper::text, 551::regoperator::text, 0::regoper::text, 484::regoperator::text", "pg_catalog.+|+(integer,integer)|0|-(NONE,bigint)");
+    try expect("SELECT to_regoper('||//') IS NULL, to_regoperator('++(int4,int4)') IS NULL, to_regoper('ng_catalog.||/') IS NULL, to_regoper('-') IS NULL", "t|t|t|t");
+    try failsMessage("SELECT regoper('||//')", error.UndefinedFunction, "operator does not exist: ||//");
+    try failsMessage("SELECT regoper('-')", error.AmbiguousFunction, "more than one operator named -");
+    try failsMessage("SELECT regoperator('ng_catalog.+(int4,int4)')", error.UndefinedFunction, "operator does not exist: ng_catalog.+(int4,int4)");
+    try failsMessage("SELECT regoperator('-')", error.InvalidTextRepresentation, "expected a left parenthesis");
+    try failsMessage("SELECT regoperator('+(int4')", error.InvalidTextRepresentation, "expected a right parenthesis");
+    try failsMessage("SELECT regoperator('+(int4)')", error.Syntax, "missing argument");
+    try failsMessage("SELECT regoperator('+(int4,int4,int4)')", error.ProgramLimitExceeded, "too many arguments");
+    try expect("SELECT regcollation('\"POSIX\"')::text, to_regcollation('pg_catalog.\"POSIX\"')::text, to_regcollation('notacollation') IS NULL, 0::regcollation::text", "\"POSIX\"|\"POSIX\"|t|-");
+    try failsMessage("SELECT regcollation('ng_catalog.\"POSIX\"')", error.UndefinedObject, "collation \"ng_catalog.POSIX\" for encoding \"UTF8\" does not exist");
+    try expect("SELECT 'english'::regconfig::text, 'simple'::regdictionary::text, 'simple'::regconfig::oid", "english|simple|3748");
+    try failsMessage("SELECT 'no_such_config'::regconfig", error.UndefinedObject, "text search configuration \"no_such_config\" does not exist");
+    try failsMessage("SELECT 'no_such_dictionary'::regdictionary", error.UndefinedObject, "text search dictionary \"no_such_dictionary\" does not exist");
+    try expect("SELECT pg_typeof(regoper('||/'))::text, pg_typeof(to_regcollation('C'))::text", "regoper|regcollation");
+    try expect("SELECT to_regtypemod('text'), to_regtypemod('timestamp(4)'), to_regtypemod('no_such_type(4)'), to_regtypemod('varchar(32)')", "-1|4|NULL|36");
+}
+
 pub fn main() !void {
+    try regTypes();
     try largeObjectDefaultPrivileges();
     try largeObjectAclValues();
     try largeObjectDelegation();

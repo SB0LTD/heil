@@ -3057,6 +3057,11 @@ pub fn Parser(comptime config: types.Config) type {
             if (types.same(name, "regprocedure")) return ast.regprocedure_typmod;
             if (types.same(name, "regrole")) return ast.regrole_typmod;
             if (types.same(name, "regtype")) return ast.regtype_typmod;
+            if (types.same(name, "regoper")) return ast.regoper_typmod;
+            if (types.same(name, "regoperator")) return ast.regoperator_typmod;
+            if (types.same(name, "regcollation")) return ast.regcollation_typmod;
+            if (types.same(name, "regconfig")) return ast.regconfig_typmod;
+            if (types.same(name, "regdictionary")) return ast.regdictionary_typmod;
             return null;
         }
 
@@ -3081,7 +3086,9 @@ pub fn Parser(comptime config: types.Config) type {
         fn catalogPlainWord(source: []const u8, token: Token) bool {
             if (token.kind != .word or token.keyword != .none) return false;
             const raw = token.raw(source);
-            return types.keyword(raw, "xid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot");
+            return types.keyword(raw, "xid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or
+                types.keyword(raw, "regoper") or types.keyword(raw, "regoperator") or types.keyword(raw, "regcollation") or
+                types.keyword(raw, "regconfig") or types.keyword(raw, "regdictionary");
         }
 
         fn catalogScalarType(self: *Self, name: []const u8) Error!TypeSpec {
