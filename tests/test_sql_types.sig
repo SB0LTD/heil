@@ -196,7 +196,8 @@ fn temporals() !void {
     try rejects("SELECT '5874898-01-01'::date", error.DatetimeFieldOverflow);
     try rejects("SELECT 'garbage'::date", error.InvalidDatetimeFormat);
     try rejects("SELECT 'garbage'::interval", error.InvalidDatetimeFormat);
-    try rejects("SELECT '2026-01-01 12:00 Mars/Base'::timestamptz", error.InvalidSettingValue);
+    // PostgreSQL: time zone "Mars/Base" not recognized (22023).
+    try rejects("SELECT '2026-01-01 12:00 Mars/Base'::timestamptz", error.InvalidParameterValue);
     // Exact text/error oracle captured from native PostgreSQL 16.15 (UTC).
     try rejects("SELECT '294277-06-01'::timestamp", error.DatetimeFieldOverflow);
     try rejects("SELECT '300000-01-01'::date::timestamp", error.DatetimeFieldOverflow);
