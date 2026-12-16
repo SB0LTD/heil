@@ -5921,6 +5921,10 @@ pub fn Database(comptime config: Config) type {
             // OF triggers, or the same statement on its base relation.
             var text = original;
             var view_owner: ?u32 = null;
+            // An automatically updatable view with ALSO rules: their
+            // actions after the INSERT (RewriteQuery orders an INSERT's
+            // original query first).
+            var also_after: ?usize = null;
             const work_bounds = viewBounds(&self.workspace.query);
             defer restoreBounds(&self.workspace.query, work_bounds);
             if (self.dmlView(original, parsed, snap)) |view| {
@@ -5950,7 +5954,19 @@ pub fn Database(comptime config: Config) type {
                     if (all_triggers) return error.UnsupportedStatement;
                 } else {
                     const event = eventOf(parsed);
-                    if (self.insteadTriggers(view, event, snap) or self.anyRuleFor(view, event, snap)) return self.viewModify(slot, original, parsed, snap, mode, view);
+                    const rule_event: u8 = switch (event) {
+                        tg.tg_insert => '3',
+                        tg.tg_update => '2',
+                        else => '4',
+                    };
+                    if (self.insteadTriggers(view, event, snap) or self.ruleKind(view, rule_event, snap) != .none) return self.viewModify(slot, original, parsed, snap, mode, view, false);
+                    // Only ALSO rules: the view is still updated automatically
+                    // and the rule actions run beside it (before an UPDATE /
+                    // DELETE, after an INSERT; with RETURNING, before).
+                    if (self.anyRuleFor(view, event, snap)) {
+                        const returns = parsed.* == .insert and (parsed.insert.returning.targets.len != 0 or parsed.insert.conflict != null);
+                        if (event == tg.tg_insert and !returns) also_after = view else try self.viewModify(slot, original, parsed, snap, mode, view, true);
+                    }
                 }
                 text = try self.rewriteViewTarget(slot, original, &statement_copy, view, snap);
                 view_owner = self.catalog_objects.owner(self.tables[view].oid, snap);
@@ -6026,6 +6042,13 @@ pub fn Database(comptime config: Config) type {
                     return X.runQuery(self.tables[0..], source, self.workspace.pool(), plans, root, snap, result, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
                 else => {},
+            }
+            if (also_after) |view| {
+                try self.runBoundMutation(slot, source, &bound, snap, result);
+                const outcome = self.outcome;
+                try self.viewModify(slot, original, parsed, snap, mode, view, true);
+                self.outcome = outcome;
+                return;
             }
             return self.runBoundMutation(slot, source, &bound, snap, result);
         }
@@ -33324,7 +33347,7 @@ pub fn Database(comptime config: Config) type {
         /// (OLD for DELETE). Statement triggers of the view fire around it.
         /// A view without a trigger for the event is not updatable here
         /// (55000).
-        fn viewModify(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize) Error!void {
+        fn viewModify(self: *Self, slot: u16, original: []const u8, parsed: *const A.Statement, snap: Snapshot, mode: ParseMode, view: usize, also_only: bool) Error!void {
             const event = eventOf(parsed);
             try self.lockTable(slot, view, .row_exclusive);
             const rule_event: u8 = switch (event) {
@@ -33336,8 +33359,10 @@ pub fn Database(comptime config: Config) type {
             // replaces the statement; other rules need INSTEAD OF triggers
             // for the rest (rules beside automatic updating are outside the
             // subset).
-            const plan: ViewPlan = .{ .triggers = self.insteadTriggers(view, event, snap), .rules = self.ruleKind(view, rule_event, snap), .rule_event = rule_event };
-            if (!plan.triggers and plan.rules != .everything) {
+            // `also_only`: the ALSO rule actions of an automatically updated
+            // view, one per view row; the statement itself runs rewritten.
+            const plan: ViewPlan = if (also_only) .{ .triggers = false, .rules = .none, .rule_event = rule_event } else .{ .triggers = self.insteadTriggers(view, event, snap), .rules = self.ruleKind(view, rule_event, snap), .rule_event = rule_event };
+            if (!also_only and !plan.triggers and plan.rules != .everything) {
                 // RewriteQuery: qualified INSTEAD rules keep the view from
                 // being updated automatically.
                 if (plan.rules == .conditional) {
@@ -33355,10 +33380,10 @@ pub fn Database(comptime config: Config) type {
                 .delete => |*delete| delete.returning.targets.len,
                 else => 0,
             };
-            _ = try self.insteadNothing(view, rule_event, returning_count != 0, snap);
+            if (!also_only) _ = try self.insteadNothing(view, rule_event, returning_count != 0, snap);
             const actions = try self.ruleEnter(view, rule_event, snap);
             defer if (actions) self.ruleLeave();
-            try self.statementTriggers(view, tg.tg_before, &.{event}, snap);
+            if (!also_only) try self.statementTriggers(view, tg.tg_before, &.{event}, snap);
             const work = &self.workspace.query;
             const bounds = viewBounds(work);
             defer restoreBounds(work, bounds);
@@ -33386,6 +33411,7 @@ pub fn Database(comptime config: Config) type {
                 .delete => |*delete| try self.viewDelete(source, delete, view, rows, snap, &staged, plan, &count),
                 else => return error.UnsupportedStatement,
             };
+            if (also_only) return;
             if (plan.rules == .everything) affected = count.total;
             try self.statementTriggers(view, 0, &.{event}, snap);
             self.outcome = .{ .affected = affected, .command = B.command(&bound) };

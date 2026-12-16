@@ -382,6 +382,22 @@ fn ruleReturning() !void {
     try run("CREATE RULE rr_hat_i AS ON INSERT TO rr_hats DO INSTEAD INSERT INTO rr_data VALUES (new.hat_name, upper(new.hat_color)) RETURNING *");
     try expect("INSERT INTO rr_hats VALUES ('h7', 'black') RETURNING *", "h7|BLACK");
     try expect("SELECT count(*) FROM rr_hats", "0");
+    // ALSO rules beside automatic updating (bug #17633: NEW of a
+    // DEFAULT item is the view column's default, here NULL).
+    try run("CREATE TABLE rr_base (a int PRIMARY KEY, b text DEFAULT 'Unspecified')");
+    try run("CREATE VIEW rr_rw AS SELECT * FROM rr_base WHERE a > 0");
+    try run("CREATE TABLE rr_hist (a int, b text, what text)");
+    try run("CREATE RULE rr_rw_log AS ON INSERT TO rr_rw DO ALSO INSERT INTO rr_hist (a, b, what) VALUES (new.a, new.b, 'ins')");
+    try run("INSERT INTO rr_rw VALUES (9, DEFAULT), (10, DEFAULT)");
+    try expect("SELECT a, b, what FROM rr_hist ORDER BY a", "9|NULL|ins;10|NULL|ins");
+    try expect("SELECT a, b FROM rr_base ORDER BY a", "9|Unspecified;10|Unspecified");
+    try run("CREATE RULE rr_rw_upd AS ON UPDATE TO rr_rw DO ALSO INSERT INTO rr_hist VALUES (old.a, new.b, 'upd')");
+    try run("UPDATE rr_rw SET b = 'x' WHERE a = 10");
+    try expect("SELECT a, b, what FROM rr_hist WHERE what = 'upd'", "10|x|upd");
+    try expect("SELECT b FROM rr_base WHERE a = 10", "x");
+    try fails("INSERT INTO rr_rw VALUES (11, 'y') ON CONFLICT (a) DO NOTHING", "INSERT with ON CONFLICT clause cannot be used with table that has INSERT or UPDATE rules", null, null);
+    try run("DROP TABLE rr_base CASCADE");
+    try run("DROP TABLE rr_hist");
     try run("DROP TABLE rr_foo CASCADE");
     try run("DROP TABLE rr_hats, rr_data");
 }
