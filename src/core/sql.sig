@@ -24166,7 +24166,15 @@ pub fn Database(comptime config: Config) type {
             if (left.* == .null_value or right.* == .null_value) return false;
             return switch (operator) {
                 .equal => V.compare(left, right) == 0,
-                .overlap => range_eval_module.RangeEval(config, E).predicate(.overlap, left, right),
+                .overlap => blk: {
+                    // A multirange period (WITHOUT OVERLAPS over a
+                    // multirange column) overlaps by any component.
+                    const MR = V.Multiranges;
+                    if (left.* == .multirange and right.* == .multirange) break :blk MR.overlapsMultirange(left.multirange.slice(), right.multirange.slice());
+                    if (left.* == .multirange and right.* == .range) break :blk MR.overlapsRange(left.multirange.slice(), &V.Ranges.decode(right.range.slice()));
+                    if (left.* == .range and right.* == .multirange) break :blk MR.overlapsRange(right.multirange.slice(), &V.Ranges.decode(left.range.slice()));
+                    break :blk range_eval_module.RangeEval(config, E).predicate(.overlap, left, right);
+                },
             };
         }
 

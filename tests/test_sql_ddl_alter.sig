@@ -857,6 +857,15 @@ fn withoutOverlaps() !void {
     try sameState(&.{ "SELECT * FROM tf", "SELECT contype, conperiod FROM pg_constraint WHERE conname = 'tf_fk'" });
     try rejects("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr (id, v))", error.InvalidForeignKey, probe, "4");
     try rejects("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr ON DELETE CASCADE)", error.UnsupportedStatement, probe, "4");
+    // A multirange period: overlap is any component's; the empty
+    // multirange is refused like an empty range.
+    try run("CREATE TABLE tm(id int4range, v int4multirange)");
+    try run("INSERT INTO tm VALUES ('[1,2)', '{[1,3), [7,9)}'), ('[1,2)', '{[3,5)}')");
+    try run("ALTER TABLE tm ADD CONSTRAINT tm_uq UNIQUE (id, v WITHOUT OVERLAPS)");
+    try rejects("INSERT INTO tm VALUES ('[1,2)', '{[8,10)}')", error.ExclusionViolation, "SELECT count(*) FROM tm", "2");
+    try rejects("INSERT INTO tm VALUES ('[1,2)', '{}')", error.CheckViolation, "SELECT count(*) FROM tm", "2");
+    try run("INSERT INTO tm VALUES ('[1,2)', '{[5,7)}'), ('[2,3)', '{[1,9)}')");
+    try expect("SELECT count(*) FROM tm", "4");
 }
 
 // ---- Identity option lists and foreign key messages (tableddl lane) -----------
