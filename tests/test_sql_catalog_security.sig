@@ -2253,7 +2253,41 @@ fn relationFileNodes() !void {
     try run("DROP SEQUENCE rfn_s");
 }
 
+/// Memberships granted by a role (PostgreSQL 16+): GRANTED BY records the
+/// grantor, DROP ROLE lists them, REASSIGN OWNED keeps them and DROP OWNED
+/// removes them; ADMIN through an INHERIT FALSE edge still counts
+/// (is_admin_of_role follows every membership).
+fn grantedMemberships() !void {
+    try run("CREATE ROLE gm_1");
+    try run("CREATE ROLE gm_2");
+    try run("CREATE ROLE gm_3");
+    try run("CREATE ROLE gm_4");
+    try run("GRANT gm_1 TO gm_2 WITH ADMIN OPTION");
+    try run("GRANT gm_1 TO gm_3 GRANTED BY gm_2");
+    try expect("SELECT pg_get_userbyid(member), pg_get_userbyid(grantor) FROM pg_auth_members WHERE roleid = 'gm_1'::regrole ORDER BY 1", "gm_2|ramsql;gm_3|gm_2");
+    try failsMessage("DROP ROLE gm_2", error.DependentObjects, "role \"gm_2\" cannot be dropped because some objects depend on it");
+    try same(db.errorReport(error.DependentObjects).?.text(.detail), "privileges for membership of role gm_3 in role gm_1");
+    try run("REASSIGN OWNED BY gm_2 TO gm_4");
+    try fails("DROP ROLE gm_2", error.DependentObjects);
+    try run("DROP OWNED BY gm_2");
+    try expect("SELECT pg_get_userbyid(member) FROM pg_auth_members WHERE roleid = 'gm_1'::regrole ORDER BY 1", "gm_2");
+    try run("DROP ROLE gm_2");
+    try same(try query(&replica, "SELECT count(*) FROM pg_auth_members WHERE roleid = 'gm_1'::regrole"), "0");
+    // ADMIN held by a group reached through an INHERIT FALSE edge.
+    try run("GRANT gm_1 TO gm_3 WITH ADMIN OPTION");
+    try run("GRANT gm_3 TO gm_4 WITH INHERIT FALSE");
+    try run("ALTER ROLE gm_4 CREATEROLE");
+    try as("gm_4");
+    try run("COMMENT ON ROLE gm_1 IS 'admin through a non-inheriting edge'");
+    try as("ramsql");
+    try run("COMMENT ON ROLE gm_1 IS NULL");
+    try run("DROP ROLE gm_4");
+    try run("DROP ROLE gm_3");
+    try run("DROP ROLE gm_1");
+}
+
 pub fn main() !void {
+    try grantedMemberships();
     try relationFileNodes();
     try settingFlags();
     try eventTriggers();

@@ -8479,14 +8479,15 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// is_admin_of_role: `role` is a superuser or has the privileges of
-        /// a role holding ADMIN OPTION on `group` (never on itself).
+        /// is_admin_of_role: `role` is a superuser or is a member (through
+        /// any edge, ROLERECURSE_MEMBERS: INHERIT FALSE edges too) of a role
+        /// holding ADMIN OPTION on `group` (never on itself).
         fn roleAdmin(self: *const Self, role: u32, group: u32, snap: Snapshot) bool {
             if (self.catalog_objects.superuser(role, snap)) return true;
             if (role == group) return false;
             for (&self.catalog_objects.items) |*row| {
                 if (row.kind == .member and row.target == group and row.grant_flags & CO.member_admin != 0 and O.visible(row, snap) and
-                    (row.grantee == role or self.catalog_objects.memberOf(role, row.grantee, true, snap))) return true;
+                    (row.grantee == role or self.catalog_objects.memberOf(role, row.grantee, false, snap))) return true;
             }
             return false;
         }
@@ -14881,6 +14882,13 @@ pub fn Database(comptime config: Config) type {
                     // belongs to another role (2BP01, or dropped by CASCADE).
                     .collation => try self.dropOwnedCollation(slot, index, spec.cascade, s),
                     .large_object => try self.unlinkLargeObject(slot, index, s, s),
+                    // Memberships the role granted (PostgreSQL 16's
+                    // shdepDropOwned of pg_auth_members grantors).
+                    .member => if (o.sub != 0) {
+                        if (self.catalog_objects.pendingConflict(o, s)) |other| return self.objectPark(slot, other);
+                        try self.reserveWrites(slot, 1);
+                        self.objectDelete(slot, index, s);
+                    },
                     else => {},
                 }
             }
