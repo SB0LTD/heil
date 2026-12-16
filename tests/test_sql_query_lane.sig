@@ -231,6 +231,14 @@ fn recursiveForms() !void {
     try db.execute("DROP VIEW nums", &result);
     try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x FOR UPDATE) SELECT * FROM x", "FOR UPDATE/SHARE in a recursive query is not implemented", null, null);
     try fails("SELECT 1 UNION SELECT 2 FOR SHARE", "FOR SHARE is not allowed with UNION/INTERSECT/EXCEPT", null, null);
+    // WITH (data-modifying ... RETURNING) INSERT ... SELECT runs the WITH first.
+    try db.execute("CREATE TABLE wq(i INTEGER)", &result);
+    try db.execute("INSERT INTO wq VALUES (1), (2), (3)", &result);
+    try db.execute("WITH t1 AS (DELETE FROM wq RETURNING *) INSERT INTO wq SELECT i * 10 FROM t1", &result);
+    try rows("SELECT i FROM wq ORDER BY i", &.{ "10", "20", "30" });
+    try db.execute("WITH t AS (UPDATE wq SET i = i + 1 WHERE i = 10 RETURNING i) INSERT INTO fd_item SELECT 9, i FROM t", &result);
+    try rows("SELECT n FROM fd_item WHERE fd_id = 9", &.{"11"});
+    try db.execute("DROP TABLE wq", &result);
     try fails("WITH RECURSIVE t AS (INSERT INTO graph SELECT * FROM t) VALUES (false)", "recursive query \"t\" must not contain data-modifying statements", "t AS", null);
 }
 

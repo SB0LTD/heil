@@ -6069,6 +6069,9 @@ pub fn Database(comptime config: Config) type {
                     if (insert.replace) try self.validateMysqlReplace(slot, insert.table, snap);
                     if (insert.replace or insert.conflict.action != .none) try self.ssiRead(slot, insert.table);
                     try self.lockSources(slot);
+                    // WITH ... (INSERT/UPDATE/DELETE ... RETURNING) INSERT ...
+                    // SELECT: the WITH queries run first (query lane).
+                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
                     // Rules and triggers (B11 wave 3).
                     const upsert = insert.conflict.action == .update;
                     if (insert.conflict.action != .none and (self.ruleKind(insert.table, '3', snap) != .none or self.anyRuleFor(insert.table, routine_catalog.tg_insert, snap) or
@@ -16525,7 +16528,15 @@ pub fn Database(comptime config: Config) type {
                     const none: [config.columns]bool = @splat(false);
                     try self.needColumns(table_slot, CO.priv_update, &none, snap);
                 },
-                .insert => |*insert| try self.insertPrivileges(insert, snap),
+                .insert => |*insert| {
+                    try self.insertPrivileges(insert, snap);
+                    const plans = &self.workspace.plans;
+                    for (plans.dml[0..plans.dml_len]) |*dml| switch (dml.*) {
+                        .insert => |*inner| try self.insertPrivileges(inner, snap),
+                        .update => |*inner| try self.updatePrivileges(inner, snap),
+                        .delete => |*inner| try self.deletePrivileges(inner, snap),
+                    };
+                },
                 .update => |*update| try self.updatePrivileges(update, snap),
                 .delete => |*delete| try self.deletePrivileges(delete, snap),
                 .query => {

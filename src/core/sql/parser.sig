@@ -4251,7 +4251,9 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("INSERT")) {
                 var out = try self.insert();
                 const block = &self.pool.queries[with];
-                for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
+                // Data-modifying entries run before an INSERT ... SELECT
+                // reads them (its query carries the WITH list).
+                if (out.query == none) for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
                 if (out.query != none) {
                     const target = &self.pool.queries[out.query];
                     if (target.cte_count + block.cte_count > config.ctes) {
