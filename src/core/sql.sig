@@ -1818,6 +1818,11 @@ pub fn Database(comptime config: Config) type {
             var policy_origins: [types.queryBlocks(config)]u32 = undefined;
             var policy_parents: [types.queryBlocks(config)]u16 = undefined;
             var policy_tracked: usize = 0;
+            // The role whose privileges and row security the relations of
+            // an introduced block are read with (0: none are checked): a
+            // view's owner (the invoker for security_invoker), the role a
+            // policy expression is applied for.
+            var block_roles: [types.queryBlocks(config)]u32 = undefined;
             var length: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
             if (bound_statement.* == .refresh_view) {
@@ -1842,6 +1847,7 @@ pub fn Database(comptime config: Config) type {
                 for (policy_tracked..pool.query_len) |untracked| {
                     policy_origins[untracked] = 0;
                     policy_parents[untracked] = ast.none;
+                    block_roles[untracked] = 0;
                 }
                 policy_tracked = pool.query_len;
                 for (q.items[0..q.item_count]) |*item| {
@@ -1849,7 +1855,10 @@ pub fn Database(comptime config: Config) type {
                     const text = if (length == 0) source else workspace.expansion[0..length];
                     const name = identName(text, item.name);
                     const in_policy = policy_origins[block] != 0;
-                    const direct = item.name.span.start < source.len or inlineSpan(workspace, item.name.span.start) or in_policy;
+                    const own = item.name.span.start < source.len or inlineSpan(workspace, item.name.span.start);
+                    // Policy texts resolve names like the statement's own.
+                    const direct = own or in_policy;
+                    const item_role: u32 = if (own) role else block_roles[block];
                     if (item.schema == null) {
                         var cte = false;
                         for (pool.queries[0..pool.query_len]) |*other| for (other.ctes[0..other.cte_count]) |*definition| {
@@ -1893,9 +1902,11 @@ pub fn Database(comptime config: Config) type {
                     const found = catalog.findIn(namespace orelse continue, name.slice(), snap) orelse continue;
                     if (executes_query) try session.restricted_relation_kinds.check(found.kind);
                     // Items the statement names (not view or expansion texts).
-                    if (!privileged and direct) {
+                    const item_privileged = if (own) privileged else item_role == 0 or item_role == CO.bootstrap_role or db.catalog_objects.superuser(item_role, snap);
+                    // A view definition is checked when it is used.
+                    if (!item_privileged and executes_query) {
                         const first_secured = pool.query_len;
-                        const secured = try secureItem(db, workspace, &length, source, role, session.row_security, found, item.only, snap);
+                        const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, snap);
                         if (secured != ast.none) {
                             const oid = tables[found.slot].oid;
                             var ancestor: u16 = @intCast(block);
@@ -1906,11 +1917,17 @@ pub fn Database(comptime config: Config) type {
                             }
                             // The wrapper reads the table itself; the
                             // policy expressions' queries come after it.
+                            for (policy_tracked..pool.query_len) |untracked| {
+                                policy_origins[untracked] = 0;
+                                policy_parents[untracked] = ast.none;
+                                block_roles[untracked] = 0;
+                            }
+                            policy_tracked = pool.query_len;
                             for (first_secured..pool.query_len) |introduced| {
                                 policy_origins[introduced] = if (introduced == secured) 0 else oid;
                                 policy_parents[introduced] = @intCast(block);
+                                block_roles[introduced] = if (introduced == secured) 0 else item_role;
                             }
-                            policy_tracked = pool.query_len;
                             item.query = secured;
                             item.view = true;
                             item.secured_table = @intCast(found.slot);
@@ -1951,9 +1968,21 @@ pub fn Database(comptime config: Config) type {
                         workspace.temp_view_text[workspace.temp_view_count] = .{ text_start, length };
                         workspace.temp_view_count += 1;
                     }
+                    // A view reads its relations with its owner's rights
+                    // (security_invoker: the reader's).
+                    const view_owner = db.catalog_objects.owner(view.oid, snap);
+                    const view_role: u32 = if (view.view_flags & S.view_invoker_on != 0) (if (item_privileged) 0 else item_role) else if (view_owner == CO.bootstrap_role or db.catalog_objects.superuser(view_owner, snap)) 0 else view_owner;
+                    for (policy_tracked..pool.query_len) |untracked| {
+                        policy_origins[untracked] = 0;
+                        policy_parents[untracked] = ast.none;
+                        block_roles[untracked] = 0;
+                    }
+                    policy_tracked = pool.query_len;
                     for (first..pool.query_len) |introduced| {
                         view_origins[introduced] = view.oid;
                         view_parents[introduced] = @intCast(block);
+                        policy_parents[introduced] = @intCast(block);
+                        block_roles[introduced] = view_role;
                     }
                     tracked_queries = pool.query_len;
                     item.view = true;
@@ -16818,7 +16847,11 @@ pub fn Database(comptime config: Config) type {
                 // PostgreSQL 17+: REFRESH needs MAINTAIN (owners hold it).
                 .refresh_view => |*refresh| try self.needTable(refresh.slot, CO.priv_maintain, snap),
                 .create_table => |create| {
-                    if (self.dialect != .postgres or !create.plain_definition) return error.InsufficientPrivilege;
+                    // CREATE [MATERIALIZED] VIEW: CREATE on the schema was
+                    // checked at bind time; the view reads its relations
+                    // with its owner's rights when used.
+                    const view = create.command == .create_view or create.command == .create_materialized_view;
+                    if (self.dialect != .postgres or (!create.plain_definition and !view)) return error.InsufficientPrivilege;
                     // INHERITS / PARTITION OF: the new table's owner must own
                     // every parent (MergeAttributes, "must be owner of table").
                     const extras = &create.extras;
@@ -17145,7 +17178,7 @@ pub fn Database(comptime config: Config) type {
         /// names (not one a view or an expansion introduced: those run with
         /// the view owner's rights, the bootstrap superuser). Returns the
         /// derived query replacing it under row security, or none.
-        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, snap: Snapshot) Error!u16 {
+        fn secureItem(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, role: u32, row_security: bool, found: K.Found, only: bool, columns: bool, snap: Snapshot) Error!u16 {
             if (found.kind == 'S') {
                 // SELECT on the sequence (privileges lane).
                 if (db.sequencePrivileges(found.slot, role, snap) & CO.priv_select == 0) return db.denied("permission denied for sequence {s}", .{db.seqs[found.slot].name.slice()});
@@ -17156,7 +17189,7 @@ pub fn Database(comptime config: Config) type {
                 // SELECT on some column admits the item; the columns it
                 // reads are checked after binding (privileges lane).
                 if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) return db.relationDenied(found.slot);
-                workspace.column_reads.checked.set(found.slot);
+                if (columns) workspace.column_reads.checked.set(found.slot);
             }
             if (table.relkind != 'r' and table.relkind != 'p') return ast.none;
             if (!try db.checkRowSecurity(role, table.oid, row_security, snap)) return ast.none;
@@ -23151,7 +23184,8 @@ pub fn Database(comptime config: Config) type {
             }
             try self.checkNamespaceForCreate(slot, create.namespace);
             const creator = self.session.role;
-            const write_owner = self.dialect == .postgres and create.plain_definition and creator != CO.bootstrap_role;
+            const view = create.command == .create_view or create.command == .create_materialized_view;
+            const write_owner = self.dialect == .postgres and (create.plain_definition or view) and creator != CO.bootstrap_role;
             if (write_owner) {
                 if (self.catalog_objects.pendingReference(creator, snap)) |other| return self.objectPark(slot, other);
                 var authority = snap;

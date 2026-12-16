@@ -266,6 +266,51 @@ fn roleOid(name: []const u8) !u32 {
 }
 
 /// SET ROLE as the session's setting (RESET ROLE for the bootstrap user).
+/// Views of roles other than superusers: CREATE on the schema suffices;
+/// a view reads its relations with its owner's privileges and row
+/// security (security_invoker: the reader's).
+fn ownedViews() !void {
+    try run("CREATE SCHEMA pv_schema");
+    try run("GRANT ALL ON SCHEMA pv_schema TO public");
+    try run("CREATE ROLE pv_owner");
+    try run("CREATE ROLE pv_reader");
+    try run("CREATE TABLE pv_schema.pv_secret (a INTEGER, b TEXT)");
+    try run("INSERT INTO pv_schema.pv_secret VALUES (1, 'x'), (2, 'y')");
+    try as("pv_owner");
+    try run("CREATE TABLE pv_schema.pv_base (a INTEGER, b TEXT)");
+    try run("INSERT INTO pv_schema.pv_base VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("CREATE VIEW pv_schema.pv1 AS SELECT * FROM pv_schema.pv_base");
+    try run("CREATE VIEW pv_schema.pv2 WITH (security_barrier) AS SELECT * FROM pv_schema.pv_base WHERE a > 1 WITH CHECK OPTION");
+    try run("CREATE VIEW pv_schema.pv_inv WITH (security_invoker) AS SELECT * FROM pv_schema.pv_base");
+    // A view over a relation its owner cannot read is refused when used.
+    try run("CREATE VIEW pv_schema.pv_steal AS SELECT * FROM pv_schema.pv_secret");
+    try failsMessage("SELECT * FROM pv_schema.pv_steal", error.InsufficientPrivilege, "permission denied for table pv_secret");
+    try run("GRANT SELECT ON pv_schema.pv1, pv_schema.pv2, pv_schema.pv_inv, pv_schema.pv_steal TO pv_reader");
+    try as("pv_reader");
+    try failsMessage("SELECT * FROM pv_schema.pv_base", error.InsufficientPrivilege, "permission denied for table pv_base");
+    try expect("SELECT a FROM pv_schema.pv1 ORDER BY a", "1;2;3");
+    try expect("SELECT a FROM pv_schema.pv2 ORDER BY a", "2;3");
+    try failsMessage("SELECT * FROM pv_schema.pv_inv", error.InsufficientPrivilege, "permission denied for table pv_base");
+    try failsMessage("SELECT * FROM pv_schema.pv_steal", error.InsufficientPrivilege, "permission denied for table pv_secret");
+    // Row security through the view applies to its owner (FORCE: the
+    // owner too), through a security_invoker view to the reader.
+    try as("pv_owner");
+    try run("GRANT SELECT ON pv_schema.pv_base TO pv_reader");
+    try run("ALTER TABLE pv_schema.pv_base ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY pv_p ON pv_schema.pv_base USING (b = current_user OR a = 1)");
+    try as("pv_reader");
+    try expect("SELECT a FROM pv_schema.pv1 ORDER BY a", "1;2;3");
+    try expect("SELECT a FROM pv_schema.pv_inv ORDER BY a", "1");
+    try as("pv_owner");
+    try run("ALTER TABLE pv_schema.pv_base FORCE ROW LEVEL SECURITY");
+    try as("pv_reader");
+    try expect("SELECT a FROM pv_schema.pv1 ORDER BY a", "1");
+    try as("ramsql");
+    try run("DROP SCHEMA pv_schema CASCADE");
+    try run("DROP ROLE pv_owner");
+    try run("DROP ROLE pv_reader");
+}
+
 fn as(name: []const u8) !void {
     var source_buffer: [96]u8 = undefined;
     const source = if (std.mem.eql(u8, name, "ramsql")) "RESET ROLE" else try std.fmt.bufPrint(&source_buffer, "SET ROLE {s}", .{name});
@@ -2075,6 +2120,7 @@ fn regTypes() !void {
 
 pub fn main() !void {
     try regTypes();
+    try ownedViews();
     try largeObjectDefaultPrivileges();
     try largeObjectAclValues();
     try largeObjectDelegation();
