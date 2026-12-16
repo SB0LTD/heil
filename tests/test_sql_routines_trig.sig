@@ -851,6 +851,16 @@ fn roundTwoTriggers() !void {
     try run("COMMENT ON TRIGGER trg_renamed ON trg_rows IS 'right'");
     try failsWith("COMMENT ON TRIGGER nope ON trg_rows IS 'wrong'", error.UndefinedObject, "trigger \"nope\" for table \"trg_rows\" does not exist");
     try expect("SELECT count(*) FROM pg_description WHERE classoid = 2620", "1");
+    // UPDATE OF columns depend on the table's columns.
+    try run("ALTER TABLE trg_rows ADD COLUMN c int, ADD COLUMN d int");
+    try run("CREATE TRIGGER trg_of_d AFTER UPDATE OF d ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
+    try run("CREATE TRIGGER trg_of_c AFTER UPDATE OF c, d ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
+    try failsWith("ALTER TABLE trg_rows DROP COLUMN d", error.DependentObjects, "cannot drop column d of table trg_rows because other objects depend on it");
+    try run("DROP TRIGGER trg_of_c ON trg_rows");
+    try run("ALTER TABLE trg_rows DROP COLUMN c");
+    try expect("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'trg_of_d'", "CREATE TRIGGER trg_of_d AFTER UPDATE OF d ON public.trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
+    try run("ALTER TABLE trg_rows DROP COLUMN d CASCADE");
+    try expect("SELECT count(*) FROM pg_trigger", "1");
     try run("DROP TABLE trg_rows");
     try run("DROP FUNCTION trg_same()");
 }

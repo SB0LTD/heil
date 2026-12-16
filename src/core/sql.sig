@@ -22933,6 +22933,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.partition_default) |default| try self.lockTable(slot, default, .access_exclusive);
             // Views using a dropped or retyped column, and foreign keys of
             // other tables referencing a dropped column (ddl-alter, wave 5).
+            try self.alterTriggerColumns(slot, alter, snap);
             if (alter.view_check) try self.alterViewCheck(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
@@ -23166,6 +23167,73 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
                 S.pruneRow(copy, @intCast(row), kept);
+            }
+        }
+
+        /// Triggers with an UPDATE OF list on `alter.table` (round 2,
+        /// routines lane): a dropped listed column is 2BP01 naming every
+        /// dependent trigger in creation order (CASCADE drops them); the
+        /// others get their column numbers renumbered past dropped ones.
+        noinline fn alterTriggerColumns(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            var moved: [config.columns]u16 = @splat(std.math.maxInt(u16));
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin == S.added_column) continue;
+                moved[origin] = @intCast(column);
+            }
+            var list: [config.triggers]u8 = undefined;
+            const count = self.objects.tableTriggers(source.oid, snap, &list);
+            // Creation (OID) order, as PostgreSQL's dependency scan reports.
+            if (count == 0) return;
+            for (1..count) |index| {
+                var at = index;
+                while (at > 0 and self.objects.triggers[list[at - 1]].oid > self.objects.triggers[list[at]].oid) : (at -= 1) std.mem.swap(u8, &list[at - 1], &list[at]);
+            }
+            var dropped_column: ?usize = null;
+            for (list[0..count]) |position| {
+                const trigger = &self.objects.triggers[position];
+                for (trigger.columns[0..trigger.column_count]) |column| {
+                    if (moved[column] == std.math.maxInt(u16) and dropped_column == null) dropped_column = column;
+                }
+            }
+            if (dropped_column) |column| if (!alter.drop_cascade) {
+                const column_name = source.columns[column].name.slice();
+                var detail: ExtensionDetail = .{};
+                for (list[0..count]) |position| {
+                    const trigger = &self.objects.triggers[position];
+                    var uses = false;
+                    for (trigger.columns[0..trigger.column_count]) |listed| uses = uses or listed == column;
+                    if (!uses) continue;
+                    const line = std.fmt.bufPrint(detail.bytes[detail.len..], "{s}trigger {s} on {f} depends on column {s} of {f}", .{ if (detail.len != 0) "\n" else "", trigger.name.slice(), self.relationLabel(source), column_name, self.relationLabel(source) }) catch break;
+                    detail.len += line.len;
+                }
+                return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of {f} because other objects depend on it", .{ column_name, self.relationLabel(source) })
+                    .detail("{s}", .{detail.slice()})
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            };
+            for (list[0..count]) |position| {
+                const trigger = &self.objects.triggers[position];
+                if (trigger.column_count == 0) continue;
+                var gone = false;
+                var same = true;
+                for (trigger.columns[0..trigger.column_count]) |column| {
+                    if (moved[column] == std.math.maxInt(u16)) gone = true else if (moved[column] != column) same = false;
+                }
+                if (!gone and same) continue;
+                if (self.objects.triggerWriter(source.oid, trigger.name.slice(), snap)) |other| return self.waitObject(slot, other);
+                if (gone) {
+                    self.noteCascade("trigger {s} on {f}", .{ trigger.name.slice(), self.relationLabel(source) });
+                    try self.dropObjectGone(slot, .trigger, position, snap);
+                    continue;
+                }
+                try self.reserveWrites(slot, 2);
+                const index = try self.objectSlot(.trigger);
+                const copy = self.objects.triggers[position];
+                try self.dropObject(slot, .trigger, position, snap);
+                const item = &self.objects.triggers[index];
+                item.* = copy;
+                for (item.columns[0..item.column_count]) |*column| column.* = @intCast(moved[column.*]);
+                self.createdObject(slot, .trigger, index, snap);
             }
         }
 
