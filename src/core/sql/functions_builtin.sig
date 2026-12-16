@@ -1121,7 +1121,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const as_text = f == .jsonb_extract_path_text or f == .json_extract_path_text;
             if (f == .json_extract_path or f == .json_extract_path_text) {
                 var out: J.Buffer = .{};
-                if (!try J.extractJsonSteps(document.text.slice(), steps[0..count], as_text, &out, ctx.session.control)) return .null_value;
+                if (!(J.extractJsonSteps(document.text.slice(), steps[0..count], as_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, document.text.slice()))) return .null_value;
                 return E.textCell(out.bytes[0..out.len]);
             }
             const bytes = document.jsonb.slice();

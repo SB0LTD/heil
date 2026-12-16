@@ -1789,7 +1789,7 @@ pub fn Eval(comptime config: types.Config) type {
                         var out: J.Buffer = .{};
                         if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
                         const selector: J.JsonSelector = if (right == .integer) .{ .index = right.integer } else .{ .field = right.text.slice() };
-                        if (!try J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control)) return .null_value;
+                        if (!(J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, left.text.slice()))) return .null_value;
                         return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
@@ -1803,7 +1803,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (node(ctx, n.a).ty == .json) {
                         var out: J.Buffer = .{};
                         if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
-                        if (!try J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control)) return .null_value;
+                        if (!(J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, left.text.slice()))) return .null_value;
                         return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();

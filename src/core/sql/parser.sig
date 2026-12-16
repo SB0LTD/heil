@@ -5737,7 +5737,10 @@ pub fn Parser(comptime config: types.Config) type {
             const all = self.isWord("ALL");
             try self.advance();
             try self.expectSymbol(.lparen);
-            const comparison_op = if (all) oppositeComparison(op) else op;
+            // A non-comparison operator (`a @@ ANY (array)`) has no
+            // opposite: `symmetric` marks it, and ALL is evaluated as is.
+            const generic = !comparisonOperator(op);
+            const comparison_op = if (all and !generic) oppositeComparison(op) else op;
             var value: u16 = undefined;
             if (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen)) {
                 const inner = try self.query();
@@ -5747,7 +5750,8 @@ pub fn Parser(comptime config: types.Config) type {
             } else {
                 const array = try self.expression();
                 try self.expectSymbol(.rparen);
-                value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = comparison_op, .negated = all, .b = left });
+                if (generic and self.isWord("SELECT")) return error.UnsupportedStatement;
+                value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = comparison_op, .negated = all, .symmetric = generic, .b = left });
                 self.pool.nodes[left].next = array;
                 try self.pool.raise(value, left);
                 try self.pool.raise(value, array);
@@ -5758,6 +5762,13 @@ pub fn Parser(comptime config: types.Config) type {
             value = try self.atZoneTail(value);
             value = try self.multiplicativeTail(value);
             return self.additiveTail(value);
+        }
+
+        fn comparisonOperator(op: ast.Op) bool {
+            return switch (op) {
+                .eq, .ne, .lt, .le, .gt, .ge => true,
+                else => false,
+            };
         }
 
         fn oppositeComparison(op: ast.Op) ast.Op {
@@ -5918,6 +5929,15 @@ pub fn Parser(comptime config: types.Config) type {
                 const op_at = self.current.start + 1;
                 try self.advance();
                 if (qualified) try self.expectSymbol(.rparen);
+                // `a @@ ANY (array)`: a quantified non-comparison operator.
+                if (comparison_op == null and symbol == .at_at and self.hasQuantifier()) {
+                    const after = try self.peek();
+                    if (after.kind == .symbol and after.symbol == .lparen) {
+                        left = try self.quantified(left, op);
+                        runs.mixed = true;
+                        continue;
+                    }
+                }
                 if (comparison_op) |comparison_operator| {
                     if (self.hasQuantifier()) {
                         left = try self.quantified(left, comparison_operator);
@@ -6101,6 +6121,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .length => .length,
                 .horizontal => .horizontal,
                 .question_pipe => .exists_any,
+                .bang_bang => .tsquery_not,
                 else => null,
             };
             if (prefix) |op| {

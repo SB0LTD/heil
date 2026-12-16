@@ -840,6 +840,27 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                 try ctx.session.checkpoint();
                 // Conflicting implicit collations (B11 wave 6): 42P22.
                 if (n.input_ctype == .indeterminate and left != .null_value and cell != .null_value) return error.IndeterminateCollation;
+                if (n.op == .text_match) {
+                    // tsvector @@ ANY / ALL (tsquery[]), either order.
+                    if (left == .null_value or cell == .null_value) {
+                        unknown = true;
+                        continue;
+                    }
+                    const vector = if (left == .tsvector) left.tsvector.slice() else cell.tsvector.slice();
+                    const query = if (left == .tsquery) left.tsquery.slice() else cell.tsquery.slice();
+                    const matched = try Io.TextSearch.matches(vector, query, ctx.session.control);
+                    // ALL (symmetric + negated): stop at the first false.
+                    if (n.symmetric and n.negated) {
+                        if (!matched) {
+                            found = true;
+                            break;
+                        }
+                    } else if (matched) {
+                        found = true;
+                        break;
+                    }
+                    continue;
+                }
                 if (E.compareOp(n.op, &left, &cell)) |matched| {
                     if (matched) {
                         found = true;

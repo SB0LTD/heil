@@ -6251,6 +6251,22 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_any => {
                     var left = n.b;
                     var right = context.node(left).next;
+                    // `v @@ ANY / ALL (tsquery[])` (and tsquery @@ tsvector[]).
+                    if (n.symmetric) {
+                        if (n.op != .path_match) return error.UndefinedFunction;
+                        const left_ty = context.node(left).ty;
+                        const element_ty: ast.Type = if (left_ty == .tsquery) .tsvector else .tsquery;
+                        if (left_ty != .tsvector and left_ty != .tsquery) {
+                            if (left_ty != .unknown) return error.UndefinedFunction;
+                            try coerce(context, left, .tsvector);
+                        }
+                        if (context.node(right).ty == .unknown) try coerce(context, right, types.arrayType(element_ty) orelse return error.UndefinedFunction);
+                        if (context.node(right).ty != (types.arrayType(element_ty) orelse return error.UndefinedFunction)) return error.UndefinedFunction;
+                        n.op = .text_match;
+                        n.ty = .boolean;
+                        n.constant = isConstant(context, left) and isConstant(context, right);
+                        return;
+                    }
                     if (context.node(right).ty == .unknown) {
                         const left_ty = context.node(left).ty;
                         try coerce(context, right, types.arrayType(if (left_ty == .unknown) .text else left_ty) orelse return error.UndefinedFunction);
@@ -8270,6 +8286,18 @@ pub fn Binder(comptime config: types.Config) type {
                         n.constant = isConstant(context, n.a);
                         return;
                     }
+                    // !! tsquery: tsquery_not(tsquery).
+                    if (n.op == .tsquery_not) {
+                        if (ty != .tsquery and ty != .unknown) return error.UndefinedFunction;
+                        try coerce(context, n.a, .tsquery);
+                        const operand = n.a;
+                        n.kind = .function;
+                        n.func = .builtin_immutable;
+                        n.integer = @intFromEnum(FB.Fn.tsquery_not);
+                        n.a = none;
+                        finishBuiltin(context, n, &.{operand}, .tsquery, true);
+                        return;
+                    }
                     if (ty == .unknown) return error.AmbiguousFunction;
                     if (try extUnary(context, n)) return;
                     if (try geometryUnary(context, n)) return;
@@ -8367,6 +8395,7 @@ pub fn Binder(comptime config: types.Config) type {
                         // Geometric only (geometryOperator above).
                         .below, .above, .strict_below, .strict_above, .over_below, .over_above, .intersects, .horizontal, .perpendicular, .parallel, .closest, .length => return error.UndefinedFunction,
                         .neg, .pos, .bit_not => unreachable,
+                        .tsquery_not => return error.UndefinedFunction,
                     }
                 },
                 .and_op, .or_op => {
