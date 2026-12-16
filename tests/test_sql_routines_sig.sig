@@ -765,6 +765,10 @@ fn aggregates() !void {
     try expect("SELECT count(*) FROM pg_proc WHERE proname = 'collect'", "0");
 }
 
+fn fixedClock() ?i64 {
+    return 850735620123456;
+}
+
 pub fn main() !void {
     try diagnostics();
     try schemas();
@@ -774,5 +778,10 @@ pub fn main() !void {
     try transactionControl();
     try polymorphism();
     try aggregates();
+    // timeofday(): PostgreSQL's "%a %b %d %H:%M:%S.%06d %Y %Z" text of
+    // the wall clock (a fixed clock here: 2026-12-16 11:27:00.123456 UTC).
+    db.session.clock = &fixedClock;
+    try expect("SELECT timeofday(), pg_typeof(timeofday())", "Wed Dec 16 11:27:00.123456 2026 UTC|text");
+    db.session.clock = null;
     std.debug.print("routines-sig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

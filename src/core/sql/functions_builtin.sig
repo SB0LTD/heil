@@ -45,6 +45,8 @@ pub const Fn = enum(u8) {
     jsonb_extract_path, jsonb_extract_path_text, json_extract_path, json_extract_path_text,
     random, random_normal, setseed, gen_random_uuid, uuidv7, uuid_extract_version, uuid_extract_timestamp,
     pg_sleep, pg_sleep_for, pg_sleep_until, txid_current, txid_current_if_assigned, pg_current_xact_id, pg_current_xact_id_if_assigned,
+    // timeofday() (round 2, routines lane).
+    timeofday,
     // Extension functions (extensions.sig): pgcrypto (ext_pgcrypto.sig),
     // uuid-ossp (ext_uuid_ossp.sig) and pg_trgm (ext_pg_trgm.sig). They
     // resolve only while their extension is installed.
@@ -96,6 +98,7 @@ const entries = [_]Entry{
     .{ .name = "txid_current_if_assigned", .f = .txid_current_if_assigned },
     .{ .name = "pg_current_xact_id", .f = .pg_current_xact_id },
     .{ .name = "pg_current_xact_id_if_assigned", .f = .pg_current_xact_id_if_assigned },
+    .{ .name = "timeofday", .f = .timeofday },
     .{ .name = "ts_rank", .f = .ts_rank },                 .{ .name = "ts_rank_cd", .f = .ts_rank_cd },
     .{ .name = "websearch_to_tsquery", .f = .websearch_to_tsquery },
     .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
@@ -126,7 +129,7 @@ pub fn of(n: *const ast.Node) Fn {
 pub fn volatility(f: Fn) u8 {
     return switch (f) {
         .format, .array_to_json, .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => 's',
-        .random, .random_normal, .setseed, .gen_random_uuid, .uuidv7, .pg_sleep, .pg_sleep_for, .pg_sleep_until => 'v',
+        .random, .random_normal, .setseed, .gen_random_uuid, .uuidv7, .pg_sleep, .pg_sleep_for, .pg_sleep_until, .timeofday => 'v',
         .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
@@ -698,6 +701,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .random, .random_normal, .setseed => return randomCall(ctx, n, f),
                 .gen_random_uuid, .uuidv7 => return uuidCall(ctx, n, f),
                 .pg_sleep, .pg_sleep_for, .pg_sleep_until => return sleepCall(ctx, n, f),
+                .timeofday => return timeOfDay(ctx),
                 .txid_current, .txid_current_if_assigned, .pg_current_xact_id, .pg_current_xact_id_if_assigned => return xactCall(ctx, n, f),
                 .array_to_json => return arrayToJson(ctx, n),
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
@@ -1422,6 +1426,30 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             var tail: [8]u8 = undefined;
             try strongRandom(ctx, &tail);
             return .{ .uuid = uuidV7(ns, &tail) };
+        }
+
+        /// timeofday(): the current wall-clock time as text, PostgreSQL's
+        /// "%a %b %d %H:%M:%S.%06d %Y %Z" in the session time zone.
+        noinline fn timeOfDay(ctx: *const E.Context) Error!V.Cell {
+            const clock = ctx.session.clock orelse return error.ClockUnavailable;
+            const now = clock() orelse return error.ClockUnavailable;
+            var zone_name: @import("tzif.sig").Name = .{};
+            temporal.zoneAbbrev(&ctx.session.zone, now, &zone_name);
+            const offset = temporal.offsetAt(&ctx.session.zone, now);
+            const local = now + @as(i64, offset) * temporal.usecs_per_second;
+            const days = @divFloor(local, temporal.usecs_per_day);
+            const in_day: u64 = @intCast(local - days * temporal.usecs_per_day);
+            const civil = temporal.civilOf(days);
+            // Day 0 of the PostgreSQL epoch (2000-01-01) was a Saturday.
+            const day_names = [_][]const u8{ "Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri" };
+            const month_names = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+            const seconds = in_day / 1000000;
+            var buffer: [128]u8 = undefined;
+            const text = std.fmt.bufPrint(&buffer, "{s} {s} {d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>6} {d} {s}", .{
+                day_names[@intCast(@mod(days, 7))], month_names[@intCast(civil.month - 1)], @as(u64, @intCast(civil.day)),
+                seconds / 3600, (seconds / 60) % 60, seconds % 60, in_day % 1000000, civil.year, zone_name.slice(),
+            }) catch return error.TextCapacity;
+            return E.textCell(text);
         }
 
         noinline fn sleepCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

@@ -3780,6 +3780,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .uuid_extract_timestamp => return builtinSignature(context, n, args[0..count], &[_]T{.uuid}, .timestamptz),
                 .pg_sleep => return builtinSignature(context, n, args[0..count], &[_]T{.float8}, .void),
                 .pg_sleep_for => return builtinSignature(context, n, args[0..count], &[_]T{.interval}, .void),
+                .timeofday => return builtinSignature(context, n, args[0..count], &[_]T{}, .text),
                 .pg_sleep_until => return builtinSignature(context, n, args[0..count], &[_]T{.timestamptz}, .void),
                 .txid_current, .txid_current_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .int8),
                 .pg_current_xact_id, .pg_current_xact_id_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .xid8),
