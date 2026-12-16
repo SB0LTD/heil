@@ -5902,6 +5902,9 @@ pub fn Database(comptime config: Config) type {
             // write that does not come through body() (COPY) checks none.
             self.workspace.view_check_count = 0;
             defer self.workspace.view_check_count = 0;
+            // CREATE TABLE ... OF type: expanded into its columns.
+            if (parsed.* == .create_table and parsed.create_table.of_type != null and parsed.create_table.of_type_oid == 0)
+                return self.createTypedTable(slot, original, &parsed.create_table, snap, result, execution_options);
             // Catalog objects (B11 wave 3); a READ ONLY transaction writes none (25006).
             if (parsed.* == .catalog_object) {
                 if (self.txs[slot].read_only) return self.readOnlyFailure(parsed);
@@ -10599,6 +10602,135 @@ pub fn Database(comptime config: Config) type {
 
         /// format_type_be of a cast's type: a user type's name, else the
         /// built-in type's.
+        /// A typed table's composite type (pg_class.reloftype), else 0.
+        fn typedTableType(self: *const Self, table_oid: u32) u32 {
+            const value = rel_settings.find(self.rel_options.find(table_oid), rel_settings.of_type_key) orelse return 0;
+            return std.fmt.parseInt(u32, value, 10) catch 0;
+        }
+
+        /// CREATE TABLE name OF type [(elements)] (transformOfType): the
+        /// statement again with the type's attributes as its columns, each
+        /// with its WITH OPTIONS clauses, then the table constraints; the
+        /// table records the type (reloftype).
+        noinline fn createTypedTable(self: *Self, slot: u16, source: []const u8, create: *const A.CreateTable, snap: Snapshot, result: *Result, options: BodyOptions) Error!void {
+            const of_type = create.of_type.?;
+            const type_name = identName(source, of_type.name);
+            const index = (try self.userTypeIndex(source, of_type.name, of_type.schema orelse .{}, snap)) orelse {
+                if (try self.rowTypeNamed(source, of_type.schema orelse .{}, type_name.slice(), snap))
+                    return self.raiseWith(error.WrongObjectType).message("type {s} is the row type of another table", .{type_name.slice()})
+                        .detail("A typed table must use a stand-alone composite type created with CREATE TYPE.", .{}).raise();
+                return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{type_name.slice()}).position(create.of_at).raise();
+            };
+            const object = &self.catalog_objects.items[index];
+            if (object.kind != .composite_type)
+                return self.raiseWith(error.WrongObjectType).message("type {s} is not a composite type", .{type_name.slice()}).raise();
+            try self.needTypeUsage(object.oid, snap);
+            // Elements: column options (name [WITH OPTIONS] clauses) and
+            // table constraints, split at top-level commas.
+            const elements = create.of_elements.slice(source);
+            var starts: [2 * config.columns + 2]usize = undefined;
+            var ends: [2 * config.columns + 2]usize = undefined;
+            var count: usize = 0;
+            if (std.mem.trim(u8, elements, " \t\r\n").len != 0) {
+                var tokens: lexer.Tokenizer = .{ .source = elements, .text_limit = config.text_bytes, .dialect = .postgres };
+                var depth: usize = 0;
+                var element_start: usize = 0;
+                while (true) {
+                    const token = try tokens.next();
+                    if (token.kind == .end or (token.kind == .symbol and token.symbol == .comma and depth == 0)) {
+                        if (count == starts.len) return error.ColumnCapacity;
+                        starts[count] = element_start;
+                        ends[count] = if (token.kind == .end) elements.len else token.start;
+                        count += 1;
+                        if (token.kind == .end) break;
+                        element_start = token.end;
+                        continue;
+                    }
+                    if (token.kind == .symbol and token.symbol == .lparen) depth += 1;
+                    if (token.kind == .symbol and token.symbol == .rparen and depth != 0) depth -= 1;
+                }
+            }
+            // Each column element's name and clauses.
+            var element_names: [2 * config.columns + 2]Name = undefined;
+            var clause_at: [2 * config.columns + 2]usize = undefined;
+            var is_column: [2 * config.columns + 2]bool = @splat(false);
+            for (0..count) |at| {
+                const text = elements[starts[at]..ends[at]];
+                var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = config.text_bytes, .dialect = .postgres };
+                const first = try tokens.next();
+                if (first.kind != .word and first.kind != .quoted_word) return error.Syntax;
+                const raw = first.raw(text);
+                is_column[at] = true;
+                if (first.kind == .word) for ([_][]const u8{ "constraint", "primary", "unique", "check", "foreign", "exclude" }) |keyword| {
+                    if (types.keyword(raw, keyword)) is_column[at] = false;
+                };
+                if (!is_column[at]) continue;
+                element_names[at] = if (first.kind == .word) lowerName(raw) else identName(text, .{ .span = .{ .start = first.start, .len = first.end - first.start }, .len = @intCast(first.end - first.start), .quoted = true });
+                clause_at[at] = first.end;
+                const save = tokens;
+                const with = try tokens.next();
+                if (with.kind == .word and types.keyword(with.raw(text), "with")) {
+                    const opts = try tokens.next();
+                    if (opts.kind == .word and types.keyword(opts.raw(text), "options")) clause_at[at] = opts.end else tokens = save;
+                }
+                // transformOfType: a name that is no attribute (42703), or
+                // one given twice (42701).
+                var known = false;
+                var fields = object.compositeFields();
+                while (fields.next()) |field| known = known or types.same(field.name, element_names[at].slice());
+                if (!known) return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" does not exist", .{element_names[at].slice()}).raise();
+                for (0..at) |earlier| if (is_column[earlier] and types.same(element_names[earlier].slice(), element_names[at].slice()))
+                    return self.raiseWith(error.DuplicateColumn).message("column \"{s}\" specified more than once", .{element_names[at].slice()}).raise();
+            }
+            var buffer: [8192]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&buffer);
+            writer.writeAll(source[0..create.of_head]) catch return error.StatementTooComplex;
+            writer.writeAll("(") catch return error.StatementTooComplex;
+            var written: usize = 0;
+            var fields = object.compositeFields();
+            while (fields.next()) |field| {
+                if (written != 0) writer.writeAll(", ") catch return error.StatementTooComplex;
+                written += 1;
+                writer.writeByte('"') catch return error.StatementTooComplex;
+                for (field.name) |byte| {
+                    if (byte == '"') writer.writeByte('"') catch return error.StatementTooComplex;
+                    writer.writeByte(byte) catch return error.StatementTooComplex;
+                }
+                writer.writeAll("\" ") catch return error.StatementTooComplex;
+                var type_text: [256]u8 = undefined;
+                var out: ruleutils_module.Out = .{ .buf = &type_text };
+                const used = if (postgresTypeName(@ptrCast(self), field.oid, &type_text) catch null) |len| len else blk: {
+                    ruleutils_module.formatType(field.oid, field.typmod, &out) catch return error.UnsupportedStatement;
+                    break :blk out.slice().len;
+                };
+                writer.writeAll(type_text[0..used]) catch return error.StatementTooComplex;
+                for (0..count) |at| if (is_column[at] and types.same(element_names[at].slice(), field.name)) {
+                    writer.writeByte(' ') catch return error.StatementTooComplex;
+                    writer.writeAll(elements[starts[at]..ends[at]][clause_at[at]..]) catch return error.StatementTooComplex;
+                };
+            }
+            for (0..count) |at| if (!is_column[at]) {
+                if (written != 0) writer.writeAll(", ") catch return error.StatementTooComplex;
+                written += 1;
+                writer.writeAll(elements[starts[at]..ends[at]]) catch return error.StatementTooComplex;
+            };
+            writer.writeAll(") ") catch return error.StatementTooComplex;
+            writer.writeAll(create.of_rest.slice(source)) catch return error.StatementTooComplex;
+            const text = buffer[0..writer.end];
+            var parsed = try P.parse(text, self.workspace.pool(), .standard);
+            if (parsed != .create_table) return error.Syntax;
+            parsed.create_table.of_type_oid = object.oid;
+            return self.body(slot, text, &parsed, snap, result, options);
+        }
+
+        fn lowerName(raw: []const u8) Name {
+            var out: Name = .{};
+            const length = @min(raw.len, config.name_bytes);
+            for (raw[0..length], 0..) |byte, at| out.bytes[at] = std.ascii.toLower(byte);
+            out.len = length;
+            return out;
+        }
+
         fn castTypeText(self: *Self, oid: u32, out: []u8) usize {
             if (postgresTypeName(@ptrCast(self), oid, out) catch null) |used| return used;
             var text: ruleutils_module.Out = .{ .buf = out };
@@ -19657,6 +19789,8 @@ pub fn Database(comptime config: Config) type {
             populated: bool = true,
             partition_bound: Cell = .null_value,
             row_type: u32 = 0,
+            /// A typed table's composite type (reloftype).
+            of_type: u32 = 0,
             owner: u32 = CO.bootstrap_role,
             acl: Cell = .null_value,
             /// An index's access method (0: btree).
@@ -19684,7 +19818,7 @@ pub fn Database(comptime config: Config) type {
                 intCell(oid), nameCell(name), intCell(namespace), .{ .pg_internal_char = kind }, intCell(@intCast(columns)),
                 intCell(properties.checks), boolCell(properties.has_index), boolCell(properties.has_rule), boolCell(properties.has_trigger),
                 boolCell(properties.security & CO.rls_enabled != 0), boolCell(properties.security & CO.rls_forced != 0), boolCell(properties.partition),
-                intCell(0), intCell(0), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
+                intCell(0), intCell(properties.of_type), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
                 // This engine does not use pages, visibility maps or native
                 // PostgreSQL transaction IDs. It has no ANALYZE row estimate.
                 intCell(properties.row_type), intCell(properties.owner),
@@ -19772,6 +19906,7 @@ pub fn Database(comptime config: Config) type {
                 .temporary = self.temporaryNamespace(table.namespace),
                 .unlogged = self.unloggedTable(table.oid),
                 .replica = if (self.relSetting(table.oid, rel_settings.replica_key)) |value| value[0] else 0,
+                .of_type = self.typedTableType(table.oid),
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
             if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (self.rel_options.find(table.oid).len != 0) properties.reloptions = try self.tableOptionsCell(table);

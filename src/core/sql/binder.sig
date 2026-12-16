@@ -17489,6 +17489,21 @@ pub fn Binder(comptime config: types.Config) type {
                     const on_commit: u8 = if (create.on_commit) |action| @intFromEnum(action) else 0;
                     var reloptions: S.RelOptions = .{};
                     try bindRelOptions(context, create.options[0..create.option_count], &reloptions);
+                    if (create.of_type_oid != 0) {
+                        // A typed table's composite type (reloftype).
+                        var digits: [16]u8 = undefined;
+                        const oid_text = std.fmt.bufPrint(&digits, "{d}", .{create.of_type_oid}) catch unreachable;
+                        const parts = [_][]const u8{ RS.of_type_key, "=", oid_text };
+                        var need: usize = 1;
+                        for (parts) |part| need += part.len;
+                        if (reloptions.len + need > reloptions.bytes.len) return error.ProgramLimitExceeded;
+                        for (parts) |part| {
+                            @memcpy(reloptions.bytes[reloptions.len..][0..part.len], part);
+                            reloptions.len += @intCast(part.len);
+                        }
+                        reloptions.bytes[reloptions.len] = 0;
+                        reloptions.len += 1;
+                    }
                     if (create.unlogged) {
                         if (create.partition_by != .none) return fail(context, error.UnsupportedStatement).message("partitioned tables cannot be unlogged", .{}).raise();
                         if (namespace == context.temp_namespace and context.temp_namespace != 0) return fail(context, error.InvalidTableDefinition).message("only temporary relations may be created in temporary schemas", .{}).raise();

@@ -934,6 +934,33 @@ fn insertTargetBounds() !void {
     try sameState(&.{"SELECT id, f FROM ia"});
 }
 
+/// Typed tables (CREATE TABLE ... OF type; transformOfType).
+fn typedTables() !void {
+    reset();
+    const tables = "SELECT relname FROM pg_class WHERE relname LIKE 'person%' AND relkind = 'r' ORDER BY relname";
+    try rejectsSaying("CREATE TABLE ttable1 OF nothing", error.UndefinedObject, "type \"nothing\" does not exist", null, tables, "");
+    try run("CREATE TYPE person_type AS (id int, name text)");
+    try run("CREATE TABLE persons OF person_type");
+    try run("CREATE TABLE IF NOT EXISTS persons OF person_type");
+    try expect("SELECT reloftype = 'person_type'::regtype FROM pg_class WHERE relname = 'persons'", "t");
+    try run("INSERT INTO persons VALUES (1, 'test')");
+    try expect("SELECT id, name FROM persons", "1|test");
+    try rejectsSaying("CREATE TABLE personsx OF person_type (myname WITH OPTIONS NOT NULL)", error.ColumnNotFound, "column \"myname\" does not exist", null, tables, "persons");
+    try run("CREATE TABLE persons2 OF person_type (id WITH OPTIONS PRIMARY KEY, UNIQUE (name))");
+    try rejects("INSERT INTO persons2 VALUES (NULL, 'x')", error.NotNullViolation, tables, "persons;persons2");
+    try run("CREATE TABLE persons3 OF person_type (PRIMARY KEY (id), name NOT NULL DEFAULT '')");
+    try run("INSERT INTO persons3 (id) VALUES (4)");
+    try expect("SELECT id, name = '' FROM persons3", "4|t");
+    try rejectsSaying("CREATE TABLE persons4 OF person_type (name WITH OPTIONS NOT NULL, name WITH OPTIONS DEFAULT '')", error.DuplicateColumn,
+        "column \"name\" specified more than once", null, tables, "persons;persons2;persons3");
+    try run("CREATE TABLE stuff (id int)");
+    try rejectsSaying("CREATE TABLE persons5 OF stuff", error.WrongObjectType, "type stuff is the row type of another table",
+        "A typed table must use a stand-alone composite type created with CREATE TYPE.", tables, "persons;persons2;persons3");
+    try run("CREATE TYPE tt_enum_type AS ENUM ('a')");
+    try rejectsSaying("CREATE TABLE persons6 OF tt_enum_type", error.WrongObjectType, "type tt_enum_type is not a composite type", null, tables, "persons;persons2;persons3");
+    try sameState(&.{ tables, "SELECT id, name FROM persons", "SELECT relname, reloftype <> 0 FROM pg_class WHERE relname LIKE 'person%' AND relkind = 'r' ORDER BY 1" });
+}
+
 fn tableddlMessages() !void {
     reset();
     const tables = "SELECT count(*) FROM pg_class WHERE relname LIKE 'm%'";
@@ -1014,6 +1041,7 @@ fn tableddlMessages() !void {
 }
 
 pub fn main() !void {
+    try typedTables();
     try insertTargetBounds();
     try tableddlMessages();
     try identityOptionLists();

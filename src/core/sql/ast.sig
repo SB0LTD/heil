@@ -1499,6 +1499,18 @@ pub fn Ast(comptime config: types.Config) type {
             /// WITH (storage_parameter [= value], ...) in written order.
             options: [rel_options]RelOption = undefined,
             option_count: u8 = 0,
+            /// CREATE TABLE name OF type [(elements)] [rest] (typed tables;
+            /// tableddl lane): the type, its offset, the element list
+            /// inside the parentheses and the clauses after it, as written.
+            /// The Database expands it into a column list.
+            of_type: ?TableRef = null,
+            of_head: usize = 0,
+            of_at: usize = 0,
+            of_elements: Span = .{},
+            of_rest: Span = .{},
+            /// The composite type OID a typed table is created OF (set by
+            /// the Database for the expanded statement; pg_class.reloftype).
+            of_type_oid: u32 = 0,
         };
 
         /// One storage parameter of CREATE TABLE ... WITH (...): an optional

@@ -23,6 +23,8 @@ pub const persistence_key = "\x01p";
 pub const replica_key = "\x01r";
 pub const replica_index_key = "\x01i";
 pub const cluster_key = "\x01c";
+/// "\x01o=<oid>": the composite type of a typed table (pg_class.reloftype).
+pub const of_type_key = "\x01o";
 
 /// An internal item (not part of reloptions).
 pub fn internal(item: []const u8) bool {

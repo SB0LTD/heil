@@ -4021,6 +4021,34 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.finish();
                     return out;
                 }
+                // CREATE TABLE t OF type [(elements)] [clauses] (typed tables).
+                if (self.tokens.dialect == .postgres and self.rawWord("of")) {
+                    out.of_head = self.tokenStart();
+                    try self.advance();
+                    out.of_at = self.tokenStart();
+                    out.of_type = try self.qualifiedName();
+                    if (self.isSymbol(.lparen)) {
+                        try self.advance();
+                        const first = self.tokenStart();
+                        var depth: usize = 0;
+                        while (true) {
+                            if (self.current.kind == .end) return error.Syntax;
+                            if (self.isSymbol(.lparen)) depth += 1;
+                            if (self.isSymbol(.rparen)) {
+                                if (depth == 0) break;
+                                depth -= 1;
+                            }
+                            try self.advance();
+                        }
+                        out.of_elements = self.spanTo(first);
+                        try self.advance();
+                    }
+                    const rest = self.tokenStart();
+                    while (self.current.kind != .end and !self.isSymbol(.semicolon)) try self.advance();
+                    out.of_rest = self.spanTo(rest);
+                    try self.finish();
+                    return out;
+                }
                 // CREATE TABLE t (a, b) AS query: a bare column-name list.
                 if (self.isSymbol(.lparen)) {
                     const next = try self.peek();
