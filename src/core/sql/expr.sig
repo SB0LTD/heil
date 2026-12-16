@@ -624,14 +624,7 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .array = result };
         }
 
-        // PostgreSQL encoding IDs describe names independently of conversion support.
-        const encoding_names = [_][]const u8{
-            "SQL_ASCII", "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "UTF8", "MULE_INTERNAL",
-            "LATIN1", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10",
-            "WIN1256", "WIN1258", "WIN866", "WIN874", "KOI8R", "WIN1251", "WIN1252",
-            "ISO_8859_5", "ISO_8859_6", "ISO_8859_7", "ISO_8859_8", "WIN1250",
-            "WIN1253", "WIN1254", "WIN1255", "WIN1257", "KOI8U", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "SHIFT_JIS_2004",
-        };
+        const encoding_names = catalog.encoding_names;
 
         fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
@@ -1546,7 +1539,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .ts_numnode => return .{ .integer = @intCast(try TS.queryItemCount(args[0].tsquery.slice())) },
                 .ts_querytree => {
                     try TS.queryTree(args[0].tsquery.slice(), &out);
-                    return textCell(out.slice());
+                    return .{ .text = try Io.textIn(out.slice(), ctx.session) };
                 },
                 .ts_strip => try TS.editVector(args[0].tsvector.slice(), .strip, &out),
                 .ts_setweight => {
@@ -1600,7 +1593,7 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 else => return error.UnsupportedStatement,
             }
-            return .{ .tsvector = (try textCell(out.slice())).text };
+            return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
         }
 
         fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {
@@ -1756,7 +1749,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (n.ty == .tsvector) {
                         var out: Io.TextSearch.Out = .{};
                         try Io.TextSearch.concatVectors(left.tsvector.slice(), right.tsvector.slice(), &out);
-                        return .{ .tsvector = (try textCell(out.slice())).text };
+                        return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
                     }
                     if (n.ty == .jsonb) {
                         var out: J.Buffer = .{};
@@ -2240,13 +2233,13 @@ pub fn Eval(comptime config: types.Config) type {
                     switch (n.func) {
                         .to_tsvector => {
                             try TS.toVector(text, ts_config, &out, ctx.session.control);
-                            return .{ .tsvector = (try textCell(out.slice())).text };
+                            return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
                         },
                         .to_tsquery => try TS.toQuery(text, .to, ts_config, &out),
                         .plainto_tsquery => try TS.toQuery(text, .plain, ts_config, &out),
                         else => try TS.toQuery(text, .phrase, ts_config, &out),
                     }
-                    return .{ .tsquery = (try textCell(out.slice())).text };
+                    return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
                 },
                 .regexp_like => {
                     const subject = try eval(ctx, n.b);

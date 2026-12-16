@@ -883,7 +883,7 @@ pub fn Io(comptime config: types.Config) type {
                     break :blk integerText(oid, buffer);
                 },
                 // Stored as their canonical output text.
-                .tsvector, .tsquery => |*value| copy(buffer, value.slice()),
+                .tsvector, .tsquery => |*value| if (value.len > buffer.len) error.TextCapacity else copy(buffer, value.slice()),
                 .pg_internal_char => |value| if (value == 0)
                     buffer[0..0]
                 else if (value < 128)
@@ -1685,7 +1685,7 @@ pub fn Io(comptime config: types.Config) type {
                 .tsvector, .tsquery => blk: {
                     var out: TS.Out = .{};
                     if (ty == .tsvector) try TS.vectorIn(input, &out) else try TS.queryIn(input, &out);
-                    const text = (try textCell(out.slice())).text;
+                    const text = try textIn(out.slice(), session);
                     break :blk if (ty == .tsvector) V.Cell{ .tsvector = text } else V.Cell{ .tsquery = text };
                 },
                 // array_in applies the typmod to every element itself.

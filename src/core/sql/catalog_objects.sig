@@ -138,7 +138,63 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     // two OIDs, the multirange right after its range.
     range_type = 112,
     multirange_type = 113,
+    // DDL-objects lane: schema objects with a name, a namespace (`target`)
+    // and an owner. opfamily / opclass keep their access method in
+    // `grantee` (an opclass its family in `sub` and input type in
+    // `flags`); a text search dictionary its template, a configuration
+    // its parser in `grantee`; a parser / template its method OIDs in
+    // text; a conversion its encodings in `flags` / `sub` and function in
+    // text; a language has no namespace. grant_flags bit 0: an opclass's
+    // DEFAULT, a conversion's DEFAULT, a language's TRUSTED.
+    opfamily = 114,
+    opclass = 115,
+    ts_parser = 116,
+    ts_template = 117,
+    ts_dict = 118,
+    ts_config = 119,
+    conversion = 120,
+    language = 121,
     _ };
+
+/// Kind numbers of the DDL-objects lane.
+pub const first_ddl_kind: u8 = @intFromEnum(Kind.opfamily);
+pub const last_ddl_kind: u8 = @intFromEnum(Kind.language);
+
+pub fn ddlKind(kind: Kind) bool {
+    const raw = @intFromEnum(kind);
+    return raw >= first_ddl_kind and raw <= last_ddl_kind;
+}
+
+/// pg_class OIDs of the DDL-objects lane's catalogs (pg_description.classoid).
+pub fn ddlClass(kind: Kind) u32 {
+    return switch (kind) {
+        .opfamily => 2753,
+        .opclass => 2616,
+        .ts_parser => 3601,
+        .ts_template => 3764,
+        .ts_dict => 3600,
+        .ts_config => 3602,
+        .conversion => 2607,
+        .language => 2612,
+        else => 0,
+    };
+}
+
+/// The object type words of error messages ("must be owner of ...").
+pub fn ddlNoun(kind: Kind) []const u8 {
+    return switch (kind) {
+        .opfamily => "operator family",
+        .opclass => "operator class",
+        .ts_parser => "text search parser",
+        .ts_template => "text search template",
+        .ts_dict => "text search dictionary",
+        .ts_config => "text search configuration",
+        .conversion => "conversion",
+        .language => "language",
+        .statistics => "statistics object",
+        else => "object",
+    };
+}
 
 /// Kind numbers of the domains lane (B11 wave 6).
 pub const first_domain_kind: u8 = @intFromEnum(Kind.domain_constraint);
@@ -1017,6 +1073,51 @@ pub const Statement = union(enum) {
     alter_type: AlterType,
     /// B11 wave 7 (functions lane).
     drop_extension: Drop,
+    /// DDL-objects lane: operator families and classes, text search
+    /// objects, conversions and languages.
+    create_ddl_object: DdlObject,
+    alter_ddl_object: DdlObject,
+    drop_ddl_objects: DropDdlObjects,
+};
+
+/// One `key = value` of a definition list (CREATE TEXT SEARCH ...).
+pub const DefItem = struct { key: Ident = .{}, value: Qualified = .{}, string: ?lexer.Quoted = null, has_value: bool = false };
+pub const def_capacity: usize = 8;
+
+/// CREATE / ALTER of a DDL-objects lane object (and ALTER STATISTICS
+/// RENAME / OWNER / SET SCHEMA).
+pub const DdlObject = struct {
+    kind: Kind = .opfamily,
+    name: Qualified = .{},
+    /// USING access method (operator families and classes).
+    method: Ident = .{},
+    if_not_exists: bool = false,
+    /// CREATE OPERATOR CLASS ... DEFAULT; CREATE DEFAULT CONVERSION;
+    /// CREATE TRUSTED LANGUAGE.
+    is_default: bool = false,
+    or_replace: bool = false,
+    /// CREATE OPERATOR CLASS ... FOR TYPE (raw type text) [FAMILY f].
+    for_type: Span = .{},
+    family: ?Qualified = null,
+    items: [def_capacity]DefItem = @splat(.{}),
+    item_count: usize = 0,
+    /// CREATE CONVERSION ... FOR 'source' TO 'target' FROM function.
+    source_encoding: ?lexer.Quoted = null,
+    target_encoding: ?lexer.Quoted = null,
+    function: Qualified = .{},
+    /// ALTER: RENAME TO / OWNER TO / SET SCHEMA.
+    action: AlterCollationAction = .rename,
+    new_name: Ident = .{},
+    owner: Grantee = .{},
+};
+
+pub const DropDdlObjects = struct {
+    kind: Kind = .opfamily,
+    names: [list_capacity]Qualified = @splat(.{}),
+    methods: [list_capacity]Ident = @splat(.{}),
+    count: usize = 0,
+    if_exists: bool = false,
+    cascade: bool = false,
 };
 
 // ---- parser -------------------------------------------------------------------
@@ -1033,6 +1134,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
     try p.advance();
     if (try p.take("create")) {
         if (dialect == .postgres and try p.take("collation")) return .{ .create_collation = try p.createCollation() };
+        if (dialect == .postgres) if (try p.createDdlObject()) |object| return .{ .create_ddl_object = object };
         if (try p.take("domain")) return .{ .create_domain = try p.createDomain() };
         if (try p.take("type")) {
             // Enum literals are checked against the PostgreSQL label limit
@@ -1101,7 +1203,11 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
             if (owner.kind == .public or !p.atEnd()) return error.Syntax;
             return .{ .alter_schema_owner = .{ .name = name, .owner = owner } };
         }
-        if (dialect == .postgres and try p.take("statistics")) return .{ .alter_statistics = try p.alterStatistics() };
+        if (dialect == .postgres and try p.take("statistics")) {
+            if (try p.alterDdlTail(.statistics)) |object| return .{ .alter_ddl_object = object };
+            return .{ .alter_statistics = try p.alterStatistics() };
+        }
+        if (dialect == .postgres) if (try p.ddlKindWords()) |kind| return .{ .alter_ddl_object = (try p.alterDdlTail(kind)) orelse return error.Syntax };
         if (dialect == .postgres and try p.take("collation")) return .{ .alter_collation = try p.alterCollation() };
         if (dialect == .postgres and try p.take("type")) return .{ .alter_type = try p.alterType() };
         if (dialect == .postgres and try p.take("domain")) return .{ .alter_domain = try p.alterDomain() };
@@ -1144,6 +1250,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
             return .{ .drop_owned = out };
         }
         if (dialect == .postgres and try p.take("statistics")) return .{ .drop_statistics = try p.dropQualifiedList() };
+        if (dialect == .postgres) if (try p.ddlKindWords()) |kind| return .{ .drop_ddl_objects = try p.dropDdlObjects(kind) };
         if (dialect == .postgres and try p.take("collation")) return .{ .drop_collation = try p.dropQualifiedList() };
         if (try p.take("domain")) return .{ .drop_domain = try p.dropQualifiedList() };
         if (try p.take("type")) return .{ .drop_type = try p.dropQualifiedList() };
@@ -1441,6 +1548,216 @@ const Parser = struct {
             if (!try self.takeSymbol(.comma)) break;
         }
         try self.expectSymbol(.rparen);
+        try self.finish();
+        return out;
+    }
+
+    /// Any word or quoted identifier, reserved or not (definition keys
+    /// and values such as `end` or `default`).
+    fn anyName(self: *Parser) Error!Ident {
+        const token = self.current;
+        if (token.kind == .quoted_word) return self.ident();
+        if (token.kind != .word) return error.Syntax;
+        if (token.len > self.name_bytes) return error.NameCapacity;
+        try self.advance();
+        return .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len };
+    }
+
+    /// The object words after CREATE / ALTER / DROP: OPERATOR FAMILY,
+    /// OPERATOR CLASS, TEXT SEARCH PARSER | TEMPLATE | DICTIONARY |
+    /// CONFIGURATION, CONVERSION, [PROCEDURAL] LANGUAGE. Null (nothing
+    /// taken) for anything else.
+    fn ddlKindWords(self: *Parser) Error!?Kind {
+        if (self.word("operator")) {
+            var probe = self.*;
+            try probe.advance();
+            if (probe.word("family")) {
+                try probe.advance();
+                self.* = probe;
+                return .opfamily;
+            }
+            if (probe.word("class")) {
+                try probe.advance();
+                self.* = probe;
+                return .opclass;
+            }
+            return null;
+        }
+        if (self.word("text")) {
+            var probe = self.*;
+            try probe.advance();
+            if (!probe.word("search")) return null;
+            try probe.advance();
+            const kind: Kind = if (probe.word("parser")) .ts_parser else if (probe.word("template")) .ts_template else if (probe.word("dictionary")) .ts_dict else if (probe.word("configuration")) .ts_config else return error.Syntax;
+            try probe.advance();
+            self.* = probe;
+            return kind;
+        }
+        if (try self.take("conversion")) return .conversion;
+        if (try self.take("language")) return .language;
+        if (self.word("procedural")) {
+            try self.advance();
+            try self.expect("language");
+            return .language;
+        }
+        return null;
+    }
+
+    /// A `( key = value [, ...] )` definition list.
+    fn definitionList(self: *Parser, out: *DdlObject) Error!void {
+        try self.expectSymbol(.lparen);
+        while (true) {
+            if (out.item_count == def_capacity) return error.ProgramLimitExceeded;
+            var item: DefItem = .{ .key = try self.anyName() };
+            if (try self.takeSymbol(.eq)) {
+                item.has_value = true;
+                if (self.current.kind == .string) {
+                    item.string = try self.string();
+                } else {
+                    item.value = .{ .name = try self.anyName() };
+                    if (try self.takeSymbol(.dot)) {
+                        item.value.schema = item.value.name;
+                        item.value.has_schema = true;
+                        item.value.name = try self.anyName();
+                    }
+                }
+            }
+            out.items[out.item_count] = item;
+            out.item_count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.expectSymbol(.rparen);
+    }
+
+    /// CREATE OPERATOR FAMILY | OPERATOR CLASS | TEXT SEARCH ... |
+    /// [DEFAULT] CONVERSION | [OR REPLACE] [TRUSTED] [PROCEDURAL] LANGUAGE.
+    fn createDdlObject(self: *Parser) Error!?DdlObject {
+        var out: DdlObject = .{};
+        if (self.word("or") or self.word("trusted") or self.word("default")) {
+            var probe = self.*;
+            if (try probe.take("or")) {
+                try probe.expect("replace");
+                out.or_replace = true;
+            }
+            if (try probe.take("trusted")) out.is_default = true;
+            if (try probe.take("default")) {
+                if (!probe.word("conversion")) return null;
+                out.is_default = true;
+            }
+            const kind = (try probe.ddlKindWords()) orelse return null;
+            if (kind != .language and kind != .conversion) return null;
+            if (kind == .language and out.is_default and probe.word("conversion")) return null;
+            self.* = probe;
+            out.kind = kind;
+        } else out.kind = (try self.ddlKindWords()) orelse return null;
+        switch (out.kind) {
+            .opfamily => {
+                out.name = try self.qualified();
+                try self.expect("using");
+                out.method = try self.ident();
+            },
+            .opclass => {
+                out.name = try self.qualified();
+                if (try self.take("default")) out.is_default = true;
+                try self.expect("for");
+                try self.expect("type");
+                const start = self.current.start;
+                var end = self.current.end;
+                while (!self.atEnd() and !self.word("using")) {
+                    end = self.current.end;
+                    try self.advance();
+                }
+                out.for_type = .{ .start = start, .len = end - start };
+                try self.expect("using");
+                out.method = try self.ident();
+                if (try self.take("family")) out.family = try self.qualified();
+                try self.expect("as");
+                // The items (OPERATOR / FUNCTION / STORAGE) are not kept.
+                while (!self.atEnd()) try self.advance();
+            },
+            .ts_parser, .ts_template, .ts_dict, .ts_config => {
+                out.name = try self.qualified();
+                try self.definitionList(&out);
+            },
+            .conversion => {
+                out.name = try self.qualified();
+                try self.expect("for");
+                out.source_encoding = try self.string();
+                try self.expect("to");
+                out.target_encoding = try self.string();
+                try self.expect("from");
+                out.function = try self.qualified();
+            },
+            .language => {
+                out.name = .{ .name = try self.ident() };
+                if (try self.take("handler")) {
+                    out.function = try self.qualified();
+                    if (try self.take("inline")) _ = try self.qualified();
+                    if (try self.take("validator")) {
+                        _ = try self.qualified();
+                    } else if (try self.take("no")) try self.expect("validator");
+                }
+            },
+            else => unreachable,
+        }
+        try self.finish();
+        return out;
+    }
+
+    /// The rest of ALTER kind name [USING method] RENAME TO new | OWNER TO
+    /// role | SET SCHEMA s; null (ALTER STATISTICS only) for other forms.
+    fn alterDdlTail(self: *Parser, kind: Kind) Error!?DdlObject {
+        var probe = self.*;
+        var out: DdlObject = .{ .kind = kind };
+        out.name = if (kind == .language) .{ .name = try probe.ident() } else try probe.qualified();
+        if (kind == .opfamily or kind == .opclass) {
+            try probe.expect("using");
+            out.method = try probe.ident();
+        }
+        if (try probe.take("rename")) {
+            try probe.expect("to");
+            out.action = .rename;
+            out.new_name = try probe.ident();
+        } else if (try probe.take("owner")) {
+            try probe.expect("to");
+            out.action = .owner;
+            out.owner = try probe.grantee();
+            if (out.owner.kind == .public) return error.Syntax;
+        } else if (probe.word("set")) {
+            var after = probe;
+            try after.advance();
+            if (!after.word("schema")) {
+                if (kind == .statistics) return null;
+                return error.UnsupportedStatement;
+            }
+            try after.advance();
+            probe = after;
+            if (kind == .language) return error.Syntax;
+            out.action = .set_schema;
+            out.new_name = try probe.ident();
+        } else {
+            if (kind == .statistics) return null;
+            return error.UnsupportedStatement;
+        }
+        try probe.finish();
+        self.* = probe;
+        return out;
+    }
+
+    /// DROP kind [IF EXISTS] name [USING method] [, ...] [CASCADE | RESTRICT].
+    fn dropDdlObjects(self: *Parser, kind: Kind) Error!DropDdlObjects {
+        var out: DropDdlObjects = .{ .kind = kind, .if_exists = try self.ifExists() };
+        while (true) {
+            if (out.count == list_capacity) return error.ProgramLimitExceeded;
+            out.names[out.count] = if (kind == .language) .{ .name = try self.ident() } else try self.qualified();
+            if (kind == .opfamily or kind == .opclass) {
+                try self.expect("using");
+                out.methods[out.count] = try self.ident();
+            }
+            out.count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        out.cascade = try self.dropBehavior();
         try self.finish();
         return out;
     }
@@ -2626,7 +2943,7 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .domain_constraint or kind == .extension;
+        kind == .domain_constraint or kind == .extension or ddlKind(kind);
 }
 
 /// Kinds whose objects carry a unique name.
@@ -2635,7 +2952,7 @@ fn named(kind: Kind) bool {
 }
 
 fn scoped(kind: Kind) bool {
-    return kind == .policy or kind == .statistics or userType(kind) or kind == .collation;
+    return kind == .policy or kind == .statistics or userType(kind) or kind == .collation or (ddlKind(kind) and kind != .language);
 }
 
 pub fn Objects(comptime config: types.Config) type {
@@ -2806,6 +3123,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
+                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => a.oid == b.oid,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
@@ -3347,7 +3665,8 @@ pub fn Objects(comptime config: types.Config) type {
             const raw = try cursor.int(u8);
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
-                raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type);
+                raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or
+                (raw >= first_ddl_kind and raw <= last_ddl_kind);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -3371,6 +3690,9 @@ pub fn Objects(comptime config: types.Config) type {
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 // B11 wave 7 (functions lane): oid, schema.
                 .extension => o.oid >= first_oid and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                // DDL-objects lane: keyed by OID (the rest of the version
+                // travels in op 70 only).
+                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => o.oid >= first_oid,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
@@ -3517,6 +3839,11 @@ pub fn Objects(comptime config: types.Config) type {
                 // Collations (wave 6): the payload a CREATE COLLATION stores.
                 .collation => has_name and o.owner != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     collation_module.validPayload(o.flags, o.textSlice()),
+                // DDL-objects lane: a name, an owner and a namespace
+                // (languages have none).
+                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion => has_name and o.owner != 0 and o.target != 0 and
+                    o.grant_flags & ~@as(u32, 1) == 0 and o.role_count == 0 and o.split == 0,
+                .language => has_name and o.owner != 0 and o.target == 0 and o.grant_flags & ~@as(u32, 1) == 0 and o.role_count == 0 and o.split == 0,
                 _ => false,
             };
             if (!valid) return error.InvalidChangeRecord;

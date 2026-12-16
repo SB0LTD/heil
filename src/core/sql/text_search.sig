@@ -1013,6 +1013,63 @@ pub fn configOid(config: Config) u32 {
     };
 }
 
+/// The built-in dictionaries ts_lexize reads: `simple` (dsimple, no stop
+/// words) and `english_stem` (the Snowball English stemmer).
+pub const Dictionary = enum(u8) { simple, english_stem };
+
+/// regdictionaryin over the built-in dictionaries: a name, optionally
+/// qualified by pg_catalog (unquoted parts fold to lower case); null for
+/// anything else.
+pub fn dictionaryByName(input: []const u8) ?Dictionary {
+    var text = std.mem.trim(u8, input, " ");
+    if (text.len > 11 and std.ascii.eqlIgnoreCase(text[0..11], "pg_catalog.")) text = text[11..];
+    if (std.ascii.eqlIgnoreCase(text, "simple") or std.mem.eql(u8, text, "\"simple\"")) return .simple;
+    if (std.ascii.eqlIgnoreCase(text, "english_stem") or std.mem.eql(u8, text, "\"english_stem\"")) return .english_stem;
+    return null;
+}
+
+pub fn dictionaryName(dictionary: Dictionary) []const u8 {
+    return switch (dictionary) {
+        .simple => "simple",
+        .english_stem => "english_stem",
+    };
+}
+
+/// The dictionary a configuration maps a token type to (pg_ts_config_map:
+/// english sends the word types to english_stem, the other indexed types
+/// to simple); null for a type it does not index.
+pub fn configDictionary(config: Config, kind: u8) ?Dictionary {
+    if (!simpleIndexes(kind)) return null;
+    if (config == .english) switch (kind) {
+        1, 2, 10, 11, 16, 17 => return .english_stem,
+        else => {},
+    };
+    return .simple;
+}
+
+/// The default parser's OID (pg_ts_parser).
+pub const default_parser_oid: u32 = 3722;
+
+/// regparser input for the default parser: `default`, optionally
+/// qualified by pg_catalog.
+pub fn defaultParserName(input: []const u8) bool {
+    var text = std.mem.trim(u8, input, " ");
+    if (text.len > 11 and std.ascii.eqlIgnoreCase(text[0..11], "pg_catalog.")) text = text[11..];
+    return std.ascii.eqlIgnoreCase(text, "default") or std.mem.eql(u8, text, "\"default\"");
+}
+
+/// The text-search set-returning functions in FROM (wparser.c and
+/// ts_debug): ts_token_type(parser), ts_parse(parser, text) and
+/// ts_debug([config,] text).
+pub const SetFunction = enum(u8) { token_type = 1, parse = 2, debug = 3 };
+
+pub fn setFunctionByName(name: []const u8) ?SetFunction {
+    if (types.same(name, "ts_token_type")) return .token_type;
+    if (types.same(name, "ts_parse")) return .parse;
+    if (types.same(name, "ts_debug")) return .debug;
+    return null;
+}
+
 /// The canonical default_text_search_config text of a configuration.
 pub fn settingText(config: Config) []const u8 {
     return switch (config) {
@@ -1276,7 +1333,18 @@ pub const QueryKeyBytes = struct {
     }
 };
 
-pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type {
+/// The working size of a tsvector or tsquery: a value longer than a cell
+/// lives out of line (value-heap lane), so builds that can hold out-of-line
+/// values parse and build values up to `long_value_bytes`; inline-only
+/// builds keep the cell's size.
+pub const long_value_bytes: usize = 2048;
+
+pub fn workBytes(comptime cell_bytes: usize) usize {
+    return if (cell_bytes >= @sizeOf(usize)) @max(cell_bytes, long_value_bytes) else cell_bytes;
+}
+
+pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type {
+    const text_bytes = workBytes(cell_bytes);
     // Every query node takes at least three bytes of output text ('x',
     // ` & `), every token two of input and every position two of output:
     // larger values cannot fit a cell anyway (54000).
@@ -1655,6 +1723,20 @@ pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type 
                 else => false,
             };
         }
+
+        /// ts_lexize over a built-in dictionary: the word's lexeme, null
+        /// for a stop word (an empty array). `buffer` and `stemmed` hold
+        /// the result.
+        pub fn lexizeWord(dictionary: Dictionary, word: []const u8, buffer: *[text_bytes]u8, stemmed: *[@max(text_bytes, snowball_english.max_word) + 8]u8) Error!?[]const u8 {
+            if (word.len > text_bytes) return error.TextCapacity;
+            return switch (dictionary) {
+                .simple => try simpleLexize(word, buffer),
+                .english_stem => try englishLexize(word, buffer, stemmed),
+            };
+        }
+
+        pub const StemBuffer = [@max(text_bytes, snowball_english.max_word) + 8]u8;
+        pub const WordBuffer = [text_bytes]u8;
 
         /// parsetext: each indexed token takes the next position; its
         /// lexeme (none for a stop word) comes from the configuration's
@@ -2180,6 +2262,76 @@ pub fn TextSearch(comptime text_bytes: usize, comptime depth_limit: usize) type 
             var query: Query = .{};
             try readQuery(input, &query, .as_is);
             try writeQuery(&query, out);
+        }
+
+        /// Appends `other`'s nodes and operand bytes to `query`; returns
+        /// other's root as a node of `query` (null: other is empty).
+        fn graft(query: *Query, other: *const Query) Error!?u16 {
+            const root = other.root orelse return null;
+            if (other.count > max_nodes - query.count) return error.TextCapacity;
+            if (other.bytes_len > text_bytes - query.bytes_len) return error.TextCapacity;
+            const base: u16 = @intCast(query.count);
+            const shift: u32 = @intCast(query.bytes_len);
+            @memcpy(query.bytes[query.bytes_len..][0..other.bytes_len], other.bytes[0..other.bytes_len]);
+            query.bytes_len += other.bytes_len;
+            for (other.nodes[0..other.count]) |item| {
+                var copy = item;
+                switch (copy.kind) {
+                    .operand => copy.start += shift,
+                    .not => copy.right += base,
+                    .@"and", .@"or", .phrase => {
+                        copy.left += base;
+                        copy.right += base;
+                    },
+                    .void => {},
+                }
+                query.nodes[query.count] = copy;
+                query.count += 1;
+            }
+            return root + base;
+        }
+
+        /// tsquery_and / tsquery_or / tsquery_phrase (tsquery_op.c): the
+        /// two queries joined by one operator; an empty side yields the
+        /// other query unchanged.
+        pub fn joinQueries(left_text: []const u8, right_text: []const u8, kind: Kind, distance: u16, out: *Out) Error!void {
+            var left: Query = .{};
+            try readQuery(left_text, &left, .as_is);
+            var right: Query = .{};
+            try readQuery(right_text, &right, .as_is);
+            out.len = 0;
+            if (left.root == null) return writeQuery(&right, out);
+            if (right.root == null) return writeQuery(&left, out);
+            const grafted = (try graft(&left, &right)).?;
+            left.root = try left.node(.{ .kind = kind, .left = left.root.?, .right = grafted, .distance = distance });
+            try writeQuery(&left, out);
+        }
+
+        /// tsquery_not (`!!`): the query negated; an empty one is unchanged.
+        pub fn negateQuery(text: []const u8, out: *Out) Error!void {
+            var query: Query = .{};
+            try readQuery(text, &query, .as_is);
+            if (query.root) |root| query.root = try query.node(.{ .kind = .not, .right = root });
+            try writeQuery(&query, out);
+        }
+
+        /// tsq_mcontains (`@>`): every operand text of `inner` is an
+        /// operand of `outer`, and `outer` has at least as many items.
+        pub fn queryContains(outer_text: []const u8, inner_text: []const u8) Error!bool {
+            var outer: Query = .{};
+            try readQuery(outer_text, &outer, .as_is);
+            var inner: Query = .{};
+            try readQuery(inner_text, &inner, .as_is);
+            if (outer.count < inner.count) return false;
+            for (inner.nodes[0..inner.count]) |wanted| {
+                if (wanted.kind != .operand) continue;
+                const word = inner.bytes[wanted.start..][0..wanted.len];
+                const found = for (outer.nodes[0..outer.count]) |have| {
+                    if (have.kind == .operand and std.mem.eql(u8, outer.bytes[have.start..][0..have.len], word)) break true;
+                } else false;
+                if (!found) return false;
+            }
+            return true;
         }
 
         /// to_tsquery (phrase), plainto_tsquery (and: the whole text is one

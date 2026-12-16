@@ -90,6 +90,7 @@ pub fn Types(comptime Result: type) type {
             return (cell.* == .array and cell.array.indirect()) or (cell.* == .text and cell.text.indirect()) or
                 (cell.* == .bpchar and cell.bpchar.indirect()) or (cell.* == .xml and cell.xml.indirect()) or
                 (cell.* == .jsonb and cell.jsonb.indirect()) or (cell.* == .bytea and cell.bytea.indirect()) or
+                (cell.* == .tsvector and cell.tsvector.indirect()) or (cell.* == .tsquery and cell.tsquery.indirect()) or
                 (cell.* == .geo and cell.geo.indirect()) or
                 (cell.* == .numeric and cell.numeric.long);
         }

@@ -34,6 +34,7 @@ const pgcrypto = @import("ext_pgcrypto.sig");
 const uuid_ossp = @import("ext_uuid_ossp.sig");
 const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
+const text_search = @import("text_search.sig");
 const sequence_data = @import("sequence_data.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -59,6 +60,9 @@ pub const Fn = enum(u8) {
     // pg_input_is_valid(text, text) -> boolean and pg_input_error_info(text,
     // text) -> record (PostgreSQL 16 soft-error input; expr.sig inputCheck).
     pg_input_is_valid, pg_input_error_info,
+    // tsquery operators and dictionaries (text_search.sig): && || !! @>
+    // <@ and tsquery_phrase([distance]), ts_lexize(regdictionary, text).
+    tsquery_and, tsquery_or, tsquery_not, tsquery_phrase, tsq_mcontains, tsq_mcontained, ts_lexize,
     // json_object(text[] [, text[]]) / jsonb_object (json lane).
     json_object, jsonb_object,
     // getdatabaseencoding() -> name: databases are UTF8.
@@ -97,6 +101,10 @@ const entries = [_]Entry{
     .{ .name = "pg_get_sequence_data", .f = .pg_get_sequence_data },
     .{ .name = "pg_input_is_valid", .f = .pg_input_is_valid },
     .{ .name = "pg_input_error_info", .f = .pg_input_error_info },
+    .{ .name = "tsquery_and", .f = .tsquery_and },         .{ .name = "tsquery_or", .f = .tsquery_or },
+    .{ .name = "tsquery_not", .f = .tsquery_not },         .{ .name = "tsquery_phrase", .f = .tsquery_phrase },
+    .{ .name = "tsq_mcontains", .f = .tsq_mcontains },     .{ .name = "tsq_mcontained", .f = .tsq_mcontained },
+    .{ .name = "ts_lexize", .f = .ts_lexize },
     .{ .name = "json_object", .f = .json_object },         .{ .name = "jsonb_object", .f = .jsonb_object },
     .{ .name = "getdatabaseencoding", .f = .getdatabaseencoding },
     .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
@@ -700,6 +708,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
                 .ts_rank, .ts_rank_cd => return rankCall(ctx, n, f),
                 .websearch_to_tsquery => return webSearchCall(ctx, n),
+                .tsquery_and, .tsquery_or, .tsquery_not, .tsquery_phrase, .tsq_mcontains, .tsq_mcontained, .ts_lexize => return tsqueryCall(ctx, n, f),
                 .pg_get_sequence_data => return sequence_data.Eval(config, E).call(ctx, n),
                 .pg_input_is_valid, .pg_input_error_info => return E.inputCheck(ctx, n, f == .pg_input_error_info),
                 else => {},
@@ -1630,6 +1639,52 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .float4 = result };
         }
 
+        /// The tsquery operators (tsquery_op.c) and ts_lexize over the
+        /// built-in dictionaries (an empty array for a stop word).
+        noinline fn tsqueryCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            const TS = Io.TextSearch;
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            var out: TS.Out = .{};
+            switch (f) {
+                .tsquery_and => try TS.joinQueries(cells[0].tsquery.slice(), cells[1].tsquery.slice(), .@"and", 0, &out),
+                .tsquery_or => try TS.joinQueries(cells[0].tsquery.slice(), cells[1].tsquery.slice(), .@"or", 0, &out),
+                .tsquery_phrase => {
+                    var distance: i64 = 1;
+                    if (evaluated.count == 3) {
+                        distance = cells[2].integer;
+                        if (distance < 0 or distance > text_search_max_distance)
+                            return describe(ctx, error.InvalidParameterValue, "distance in phrase operator must be an integer value between zero and {d} inclusive", .{text_search_max_distance});
+                    }
+                    try TS.joinQueries(cells[0].tsquery.slice(), cells[1].tsquery.slice(), .phrase, @intCast(distance), &out);
+                },
+                .tsquery_not => try TS.negateQuery(cells[0].tsquery.slice(), &out),
+                .tsq_mcontains => return .{ .boolean = try TS.queryContains(cells[0].tsquery.slice(), cells[1].tsquery.slice()) },
+                .tsq_mcontained => return .{ .boolean = try TS.queryContains(cells[1].tsquery.slice(), cells[0].tsquery.slice()) },
+                .ts_lexize => {
+                    const name = cells[0].text.slice();
+                    const dictionary = text_search.dictionaryByName(name) orelse
+                        return describe(ctx, error.UndefinedObject, "text search dictionary \"{s}\" does not exist", .{name});
+                    var buffer: TS.WordBuffer = undefined;
+                    var stemmed: TS.StemBuffer = undefined;
+                    const lexeme = try TS.lexizeWord(dictionary, cells[1].text.slice(), &buffer, &stemmed);
+                    var result: V.Text = .{};
+                    var writer = try V.Arrays.Writer.begin(&result, &.{ .element = .text, .ndim = if (lexeme == null) 0 else 1, .dims = .{ if (lexeme == null) 0 else 1, 0, 0, 0, 0, 0 } });
+                    if (lexeme) |word| {
+                        const cell = try E.textCell(word);
+                        try writer.append(&cell);
+                    }
+                    return .{ .array = result };
+                },
+                else => unreachable,
+            }
+            return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+        }
+
+        /// MAXENTRYPOS: the largest phrase distance.
+        const text_search_max_distance: i64 = 16384;
+
         /// websearch_to_tsquery([config,] text): one argument uses
         /// default_text_search_config.
         noinline fn webSearchCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
@@ -1644,9 +1699,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 try TS.configByName(cells[0].text.slice());
             var out: TS.Out = .{};
             try TS.webQuery(cells[if (default_config) 0 else 1].text.slice(), ts_config, &out);
-            var text: V.Text = .{ .len = out.len };
-            @memcpy(text.bytes[0..out.len], out.slice());
-            return .{ .tsquery = text };
+            return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {

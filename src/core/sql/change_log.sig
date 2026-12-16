@@ -170,7 +170,7 @@
 //!   u8, per field: built-in type OID u32, typmod i32, value (never a
 //!   record)} (B11 wave 5, composite lane)
 //!   | 51 out-of-line value (B12 wave 7, value-heap lane; docs/SQL_VALUE_HEAP.md):
-//!   inner tag u8 (3 text, 11 jsonb, 12 bpchar, 14 bytea, 27 xml), len u32
+//!   inner tag u8 (3 text, 11 jsonb, 12 bpchar, 14 bytea, 27 xml, 28 tsvector, 29 tsquery), len u32
 //!   (more than the writer's Config.text_bytes) + bytes. A value of at most
 //!   text_bytes keeps its own tag, so older records stay byte-identical;
 //!   replay copies tag-51 values into the value heap (ChangeRecordConflict
@@ -565,6 +565,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .bpchar => 12,
                     .bytea => 14,
                     .xml => 27,
+                    .tsvector => 28,
+                    .tsquery => 29,
                     // A path or polygon longer than a cell: geo's tag 41.
                     .geo => 41,
                     // A long numeric: inner tag 6, dscale and sign first.
@@ -2129,7 +2131,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 return .{ .numeric = out };
             }
             const len: usize = try reader.int(u32);
-            if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27 and inner != 41) return error.InvalidChangeRecord;
+            if (inner != 3 and inner != 11 and inner != 12 and inner != 14 and inner != 27 and inner != 28 and inner != 29 and inner != 41) return error.InvalidChangeRecord;
             const bytes = try reader.take(len);
             if (len > config.max_value_bytes) return error.ChangeRecordConflict;
             if (len > config.text_bytes and comptime config.text_bytes < @sizeOf(usize)) return error.ChangeRecordConflict;
@@ -2142,6 +2144,16 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 },
                 12 => .{ .bpchar = text },
                 14 => .{ .bytea = text },
+                28, 29 => blk: {
+                    // Only canonical text (what the engine writes) replays.
+                    const TS = text_search.TextSearch(config.text_bytes, config.expr_depth);
+                    if (inner == 28) {
+                        if (!TS.canonicalVector(bytes)) return error.InvalidChangeRecord;
+                        break :blk .{ .tsvector = text };
+                    }
+                    if (!TS.canonicalQuery(bytes)) return error.InvalidChangeRecord;
+                    break :blk .{ .tsquery = text };
+                },
                 41 => blk: {
                     if (!@import("geometry.sig").valid(bytes)) return error.InvalidChangeRecord;
                     break :blk .{ .geo = text };
