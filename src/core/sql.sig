@@ -23148,7 +23148,7 @@ pub fn Database(comptime config: Config) type {
             // DROP IDENTITY / RESTART: the column's own sequence (ddl-dml).
             if (alter.restart_identity) |column| {
                 const position = self.ownedSequence(copy.oid, column, snap) orelse return error.UndefinedObject;
-                try self.alterSequence(slot, position, .{ .restart = true, .restart_value = alter.restart_value }, null, snap);
+                try self.alterSequence(slot, position, if (alter.identity_altered) alter.identity_options else .{ .restart = true, .restart_value = alter.restart_value }, null, snap);
             }
             if (alter.drop_identity) |column| {
                 const position = self.ownedSequence(copy.oid, column, snap) orelse return error.UndefinedObject;
@@ -23482,7 +23482,10 @@ pub fn Database(comptime config: Config) type {
                 // An added FOREIGN KEY: every existing row must reference a row.
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                     if (constraint.kind != .foreign or !alter.check_constraint[position]) continue;
-                    if (!try S.foreignKeySkipped(constraint, cells)) try self.referencedRow(slot, index, constraint, cells, snap);
+                    if (!try self.foreignKeySkippedReport(table, constraint, cells)) self.referencedRow(slot, index, constraint, cells, snap) catch |err| {
+                        if (err == error.ForeignKeyViolation) return self.foreignKeyViolation(table, constraint, cells, snap);
+                        return err;
+                    };
                 }
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                     if (!alter.check_constraint[position]) continue;
@@ -23962,6 +23965,16 @@ pub fn Database(comptime config: Config) type {
         /// ri_ReportViolation for a referencing row: `insert or update on
         /// table "c" violates foreign key constraint "f"`, `Key (a)=(1) is
         /// not present in table "p".`
+        /// S.foreignKeySkipped with PostgreSQL's MATCH FULL report.
+        fn foreignKeySkippedReport(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row) Error!bool {
+            return S.foreignKeySkipped(constraint, cells) catch {
+                _ = self.raiseWith(error.ForeignKeyViolation).message("insert or update on table \"{s}\" violates foreign key constraint \"{s}\"", .{ table.name.slice(), constraint.name.slice() })
+                    .detail("MATCH FULL does not allow mixing of null and nonnull key values.", .{});
+                _ = self.amendFailure(error.ForeignKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
+                return error.ForeignKeyViolation;
+            };
+        }
+
         noinline fn foreignKeyViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, snap: Snapshot) Error {
             const parent_name: []const u8 = if (self.visibleTableSlot(constraint.ref_oid, snap)) |index| self.tables[index].name.slice() else "";
             _ = self.raiseWith(error.ForeignKeyViolation).message("insert or update on table \"{s}\" violates foreign key constraint \"{s}\"", .{ table.name.slice(), constraint.name.slice() });
@@ -24341,7 +24354,7 @@ pub fn Database(comptime config: Config) type {
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .foreign or constraint.not_enforced) continue;
                 if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
-                const skipped = S.foreignKeySkipped(constraint, cells) catch |err| {
+                const skipped = self.foreignKeySkippedReport(table, constraint, cells) catch |err| {
                     // A deferred MATCH FULL mix fails at COMMIT.
                     if (!constraint.deferrable) return err;
                     self.txs[slot].deferred_checks = true;
@@ -24690,7 +24703,7 @@ pub fn Database(comptime config: Config) type {
                         .free, .wait => {},
                     },
                     .foreign => {
-                        if (try S.foreignKeySkipped(constraint, cells)) continue;
+                        if (try self.foreignKeySkippedReport(table, constraint, cells)) continue;
                         const parent_index = self.visibleTableSlot(constraint.ref_oid, snap) orelse return self.foreignKeyViolation(table, constraint, cells, snap);
                         if (try liveReference(&self.tables[parent_index], constraint, constraint.refColumns(), cells, constraint.keyColumns(), snap) == .missing) return self.foreignKeyViolation(table, constraint, cells, snap);
                     },

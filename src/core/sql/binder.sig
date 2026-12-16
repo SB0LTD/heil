@@ -773,6 +773,10 @@ pub fn Binder(comptime config: types.Config) type {
             drop_identity: ?u8 = null,
             restart_identity: ?u8 = null,
             restart_value: ?i64 = null,
+            /// SET sequence options of the identity column `restart_identity`
+            /// (tableddl lane; RESTART rides restart_value).
+            identity_options: sequence.Options = .{},
+            identity_altered: bool = false,
             /// ALTER COLUMN TYPE (ddl-alter, wave 5): per new column, the
             /// bound expression over the old row that rewrites it (none:
             /// kept). `rewrite_source` is the text they were bound against.
@@ -19114,9 +19118,26 @@ pub fn Binder(comptime config: types.Config) type {
                         .identity_always, .identity_by_default => {},
                         else => return notIdentity(context, out, &out.columns[position]),
                     }
-                    if (out.restart_identity != null) return error.UnsupportedStatement;
+                    if (out.restart_identity != null and out.restart_identity.? != position) return error.UnsupportedStatement;
                     out.restart_identity = @intCast(position);
                     out.restart_value = restart.value;
+                    out.identity_options.restart = true;
+                    out.identity_options.restart_value = restart.value;
+                },
+                .identity_options => |*set| {
+                    const position = try alterColumnNamed(context, out, set.column);
+                    switch (out.columns[position].default_kind) {
+                        .identity_always, .identity_by_default => {},
+                        else => return notIdentity(context, out, &out.columns[position]),
+                    }
+                    if (out.restart_identity != null and out.restart_identity.? != position) return error.UnsupportedStatement;
+                    out.restart_identity = @intCast(position);
+                    const restart = out.identity_options.restart;
+                    const restart_value = out.identity_options.restart_value;
+                    out.identity_options = set.options;
+                    out.identity_options.restart = restart;
+                    out.identity_options.restart_value = restart_value;
+                    out.identity_altered = true;
                 },
                 .validate_constraint => |ident| {
                     // ddl-dml (wave 4): 42704 when missing, 42809 for a kind

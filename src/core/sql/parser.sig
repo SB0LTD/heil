@@ -1850,15 +1850,10 @@ pub fn Parser(comptime config: types.Config) type {
                             try self.expectSymbol(.rparen);
                         }
                         try self.pushAction(&out, action);
+                    } else if (self.mode == .standard and self.isWord("SET") and self.identityOptionAhead(try self.peek())) {
+                        try self.identityOptionList(&out, name);
                     } else if (try self.takeWord("SET")) {
-                        if (self.mode == .standard and try self.takeWord("GENERATED")) {
-                            const always = try self.takeWord("ALWAYS");
-                            if (!always) {
-                                try self.expectWord("BY");
-                                try self.expectWord("DEFAULT");
-                            }
-                            try self.pushAction(&out, .{ .set_generated = .{ .column = name, .always = always } });
-                        } else if (try self.takeWord("DEFAULT")) {
+                        if (try self.takeWord("DEFAULT")) {
                             const start = self.tokenStart();
                             _ = try self.expression();
                             try self.pushAction(&out, .{ .set_default = .{ .column = name, .expression = try self.storedSpan(start) } });
@@ -1890,18 +1885,66 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (self.mode == .standard and try self.takeRaw("expression")) {
                             try self.pushAction(&out, .{ .drop_expression = .{ .column = name, .if_exists = try self.ifExists() } });
                         } else return error.UnsupportedStatement;
-                    } else if (self.mode == .standard and try self.takeRaw("restart")) {
-                        var value: ?i64 = null;
-                        if (try self.takeWord("WITH") or self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.plus)) {
-                            value = try self.signedInteger();
-                        }
-                        try self.pushAction(&out, .{ .restart_identity = .{ .column = name, .value = value } });
+                    } else if (self.mode == .standard and self.rawWord("restart")) {
+                        try self.identityOptionList(&out, name);
                     } else return error.UnsupportedStatement;
                 } else return error.Syntax;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.finish();
             return out;
+        }
+
+        /// A token after SET that starts an identity column option.
+        fn identityOptionAhead(self: *Self, next: lexer.Token) bool {
+            _ = self;
+            return next.isWord("GENERATED") or next.isWord("INCREMENT") or next.isWord("MINVALUE") or next.isWord("MAXVALUE") or
+                next.isWord("START") or next.isWord("CACHE") or next.isWord("CYCLE") or next.isWord("NO");
+        }
+
+        /// ALTER COLUMN c {SET GENERATED ... | SET sequence_option |
+        /// RESTART [[WITH] n]} ... (PostgreSQL's alter_identity_column_
+        /// option_list; tableddl lane).
+        fn identityOptionList(self: *Self, out: *Ast.AlterTable, name: ast.Ident) Error!void {
+            var options: sequence.Options = .{};
+            var any_option = false;
+            while (true) {
+                if (self.rawWord("restart")) {
+                    try self.advance();
+                    var value: ?i64 = null;
+                    if (try self.takeWord("WITH") or self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.plus)) {
+                        value = try self.signedInteger();
+                    }
+                    try self.pushAction(out, .{ .restart_identity = .{ .column = name, .value = value } });
+                } else if (self.isWord("SET") and self.identityOptionAhead(try self.peek())) {
+                    try self.advance();
+                    if (try self.takeWord("GENERATED")) {
+                        const always = try self.takeWord("ALWAYS");
+                        if (!always) {
+                            try self.expectWord("BY");
+                            try self.expectWord("DEFAULT");
+                        }
+                        try self.pushAction(out, .{ .set_generated = .{ .column = name, .always = always } });
+                    } else {
+                        var one: sequence.Options = .{};
+                        try self.sequenceOptions(&one, null);
+                        if (one.increment) |v| options.increment = v;
+                        if (one.min) |v| options.min = v;
+                        if (one.max) |v| options.max = v;
+                        if (one.no_min) options.no_min = true;
+                        if (one.no_max) options.no_max = true;
+                        if (one.start) |v| options.start = v;
+                        if (one.cache) |v| options.cache = v;
+                        if (one.cycle_set) {
+                            options.cycle_set = true;
+                            options.cycle = one.cycle;
+                        }
+                        if (one.restart) try self.pushAction(out, .{ .restart_identity = .{ .column = name, .value = one.restart_value } });
+                        any_option = true;
+                    }
+                } else break;
+            }
+            if (any_option) try self.pushAction(out, .{ .identity_options = .{ .column = name, .options = options } });
         }
 
         /// After `ALTER [COLUMN] c [SET DATA] TYPE`: the type, an optional

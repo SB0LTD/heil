@@ -1991,6 +1991,10 @@ pub fn Ast(comptime config: types.Config) type {
             drop_expression: struct { column: Ident, if_exists: bool = false },
             set_generated: struct { column: Ident, always: bool },
             restart_identity: struct { column: Ident, value: ?i64 = null },
+            /// ALTER COLUMN c SET sequence_option ... in an identity option
+            /// list (tableddl lane); RESTART and SET GENERATED in the same
+            /// list are their own actions.
+            identity_options: struct { column: Ident, options: sequence.Options },
             /// ALTER CONSTRAINT name [NOT] ENFORCED.
             alter_enforced: struct { name: Ident, enforced: bool },
             /// ALTER [COLUMN] c [SET DATA] TYPE t [COLLATE n] [USING expr]
