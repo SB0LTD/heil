@@ -1,10 +1,12 @@
 //! Query-lane semantics (regression round 2): GROUP BY errors and
 //! functional dependency on primary keys, aggregate / window placement
 //! errors, and RANGE frames with offsets over float, numeric and
-//! date/time keys (PostgreSQL's in_range).
+//! date/time keys (PostgreSQL's in_range); ORDER BY ... USING, ordered-set
+//! aggregate forms and errors, aggregate state functions, function-style
+//! casts, degenerate HAVING, data-modifying WITH placement.
 const std = @import("std");
 const sql = @import("sql");
-const DB = sql.Database(.{ .tables = 6, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
+const DB = sql.Database(.{ .tables = 10, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
 var db: DB = .{};
 var result: DB.Result = .{};
 var assertions: usize = 0;
@@ -176,6 +178,54 @@ fn exponents() !void {
     try rows("SELECT n, trim_scale(abs(1 - 10.0^(-n))) FROM generate_series(-1, 1) n", &.{ "-1|9", "0|0", "1|0.9" });
 }
 
+fn orderingAndAggregates() !void {
+    // ORDER BY ... USING: < / > and the text pattern operators.
+    try rows("SELECT a FROM g ORDER BY a USING >", &.{ "3", "2", "1" });
+    try rows("SELECT string_agg(c, ',' ORDER BY c USING ~>~) FROM g", &.{"z,y,x"});
+    try rows("SELECT min(x), max(x) FROM (VALUES ('\\xaa'::bytea), ('\\xff'::bytea)) v(x)", &.{"\\xaa|\\xff"});
+    // percentile_disc / percentile_cont over an array of fractions.
+    try rows("SELECT percentile_disc(ARRAY[0, 0.5, 1]) WITHIN GROUP (ORDER BY a) FROM g", &.{"{1,2,3}"});
+    try rows("SELECT percentile_cont(ARRAY[0.25, NULL]::float8[]) WITHIN GROUP (ORDER BY a) FROM g", &.{"{1.5,NULL}"});
+    try rows("SELECT rank(3) WITHIN GROUP (ORDER BY x) FROM (VALUES (1), (5)) v(x)", &.{"2"});
+    try fails("SELECT sum() WITHIN GROUP (ORDER BY a) FROM g", "sum is not an ordered-set aggregate, so it cannot have WITHIN GROUP", "sum", null);
+    try fails("SELECT percentile_cont(a, a) FROM g", "WITHIN GROUP is required for ordered-set aggregate percentile_cont", "percentile_cont", null);
+    try fails("SELECT rank(3) WITHIN GROUP (ORDER BY c) FROM g", "WITHIN GROUP types text and integer cannot be matched", "3)", null);
+    try fails("SELECT rank(3) WITHIN GROUP (ORDER BY c, c) FROM g", "function rank(integer, text, text) does not exist", "rank", "To use the hypothetical-set aggregate rank, the number of hypothetical direct arguments (here 1) must match the number of ordering columns (here 2).");
+    // DISTINCT: ORDER BY keys must be arguments (implicit casts looked through).
+    try rows("SELECT string_agg(DISTINCT x, ',' ORDER BY x) FROM (VALUES ('b'::varchar), ('a'), ('b')) v(x)", &.{"a,b"});
+    try fails("SELECT string_agg(DISTINCT c, ',' ORDER BY a) FROM g", "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", "a) FROM", null);
+    try fails("SELECT GROUPING(c) FROM g GROUP BY a", "arguments to GROUPING must be grouping expressions of the associated query level", "c) FROM", null);
+    // erf / erfc and the float8 / bool aggregate state functions.
+    try rows("SELECT erf(0.5), erf(0), erfc(0)", &.{"0.5204998778130465|0|1"});
+    try rows("SELECT float8_accum('{0,0,0}'::float8[], 2), float8_combine('{1,2,0}'::float8[], '{1,4,0}'::float8[])", &.{"{1,2,0}|{2,6,2}"});
+    try rows("SELECT float8_regr_accum('{0,0,0,0,0,0}'::float8[], 1, 2)", &.{"{1,2,0,1,0,0}"});
+    try fails("SELECT float8_accum('{0,0}'::float8[], 2)", "float8_accum: expected 3-element float8 array", null, null);
+    try rows("SELECT booland_statefunc(true, false), boolor_statefunc(true, false), booland_statefunc(NULL, true) IS NULL", &.{"f|t|t"});
+    // Function-style casts to a type name.
+    try rows("SELECT int4(2.5), int8(4.5), text(1), float8(3::bigint), pg_catalog.int4('7')", &.{"3|5|1|3|7"});
+    try fails("SELECT nosuch(1)", "function nosuch(integer) does not exist", "nosuch", null);
+    // bit varying || bit varying.
+    try rows("SELECT B'101' || B'0011', pg_typeof(B'1' || B'1'), B'10101010' || B'1'", &.{"1010011|bit varying|101010101"});
+}
+
+fn havingAndIn() !void {
+    // HAVING without aggregates or GROUP BY: one group, FROM/WHERE unread.
+    try rows("SELECT 1 AS one FROM g WHERE 1 / (a - a) = 1 HAVING 1 < 2", &.{"1"});
+    try rows("SELECT 1 AS one FROM g WHERE 1 / (a - a) = 1 HAVING 1 > 2", &.{});
+    try fails("SELECT point '(1,1)' IN (box '(0,0),(1,1)', point '(1,1)')", "operator does not exist: point = box", "IN (", null);
+    // Precision above 6 is reduced to 6 (with a WARNING).
+    db.session.transaction_us = fixedClock();
+    try rows("SELECT localtimestamp(7) = localtimestamp(6), current_time(9) = current_time", &.{"t|t"});
+    db.session.transaction_us = null;
+    // Shared RANGE offset frames over interval keys, with LIMIT (this
+    // configuration sorts NULLs first ascending).
+    try rows("SELECT id, sum(id) OVER w, count(*) OVER w FROM r WINDOW w AS (ORDER BY iv RANGE BETWEEN '1 day' PRECEDING AND '1 day' FOLLOWING) ORDER BY id LIMIT 2", &.{ "1|3|2", "2|3|2" });
+    try rows("SELECT id, lag(id) OVER w, sum(id) OVER w FROM r WINDOW w AS (ORDER BY f RANGE BETWEEN 0.5 PRECEDING AND CURRENT ROW) ORDER BY id LIMIT 3", &.{ "1|5|1", "2|1|3", "3|2|3" });
+    // Data-modifying WITH only at the top level.
+    try fails("SELECT * FROM (WITH t AS (DELETE FROM graph RETURNING *) SELECT * FROM t) s", "WITH clause containing a data-modifying statement must be at the top level", "t AS", null);
+    try rows("SELECT count(*) FROM graph", &.{"3"});
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -183,5 +233,7 @@ pub fn main() !void {
     try ranges();
     try withQueries();
     try exponents();
+    try orderingAndAggregates();
+    try havingAndIn();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
