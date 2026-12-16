@@ -319,6 +319,10 @@ fn regressionLane() !void {
     try fails("SELECT i FROM jsonb_populate_record(NULL::jdrec, '{\"i\": null}') q", error.NotNullViolation, "domain jdom_nn does not allow null values", null, null);
     try fails("SELECT a FROM jsonb_populate_record(NULL::jdrec, '{\"i\": 1, \"a\": [1, 2, 3, 4]}') q", error.CheckViolation, "value for domain jdom_a3 violates check constraint \"jdom_a3_check\"", null, null);
     try rejects("DROP DOMAIN jdom_nn", error.DependentObjects);
+    // `AS (column definition list)` with no alias.
+    try row("SELECT x::text || coalesce(y::text, '-') AS value FROM json_populate_record(null::record, '{\"x\": 776}') AS (x int, y int)", "776-", .text);
+    try row("SELECT count(*)::text AS value FROM jsonb_populate_recordset(null::record, '[]') AS (x int, y int)", "0", .text);
+    try row("SELECT a || b AS value FROM jsonb_to_record('{\"a\": \"p\", \"b\": \"q\"}') AS (a text, b text)", "pq", .text);
     // A domain over a composite type as populate_record's base.
     try db.execute("CREATE TYPE jdpair AS (x int, y int)", &result);
     try db.execute("CREATE DOMAIN jdordered AS jdpair CHECK((VALUE).x <= (VALUE).y)", &result);

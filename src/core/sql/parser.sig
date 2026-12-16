@@ -5170,9 +5170,19 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.mode == .standard and !item.only) _ = try self.takeSymbol(.star);
                 }
             }
-            item.alias = if (self.mode == .standard and self.rawWord("tablesample")) null else try self.bareAlias();
+            // `AS (name type, ...)`: a column definition list with no
+            // alias (a function returning record keeps its own name).
+            var coldefs_only = false;
+            if (self.mode == .standard and item.function != none and self.isWord("AS") and blk: {
+                const after = try self.peek();
+                break :blk after.kind == .symbol and after.symbol == .lparen;
+            }) {
+                try self.advance();
+                coldefs_only = true;
+            }
+            item.alias = if (coldefs_only or (self.mode == .standard and self.rawWord("tablesample"))) null else try self.bareAlias();
             // `alias (column, ...)`: column aliases (B11).
-            if (self.mode == .standard and item.alias != null and self.isSymbol(.lparen)) {
+            if (self.mode == .standard and (item.alias != null or coldefs_only) and self.isSymbol(.lparen)) {
                 try self.advance();
                 var last: u16 = none;
                 while (true) {

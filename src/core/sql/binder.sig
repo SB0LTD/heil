@@ -3405,6 +3405,13 @@ pub fn Binder(comptime config: types.Config) type {
         /// The arguments and result of a JSON set-returning call or
         /// string_to_table (pg_proc signatures; not strict for NULL rows).
         fn typeJsonSetCall(context: *const Context, scope: *const Scope, n: *ast.Node, f: JS.SetFn) Error!void {
+            return typeJsonSetCallWith(context, scope, n, f, false);
+        }
+
+        /// `coldefs`: a FROM call with a column definition list, which
+        /// gives an anonymous record base (null::record, ROW(...)) its
+        /// row type.
+        fn typeJsonSetCallWith(context: *const Context, scope: *const Scope, n: *ast.Node, f: JS.SetFn, coldefs: bool) Error!void {
             if (n.star or n.distinct or n.c != none or n.order != none) return error.UndefinedFunction;
             if (n.window != none) return error.WindowingError;
             var count: usize = 0;
@@ -3423,6 +3430,16 @@ pub fn Binder(comptime config: types.Config) type {
                     if (count != 2) return error.UndefinedFunction;
                     const base = context.node(n.b);
                     if (base.ty == .unknown) return fail(context, error.TypeMismatch).message("could not determine polymorphic type because input has type unknown", .{}).raise();
+                    if (base.ty == .record and base.typmod <= 0 and coldefs) {
+                        const second = context.node(n.b).next;
+                        const second_ty = context.node(second).ty;
+                        if (second_ty != .unknown and !value.castable(second_ty, document, .implicit)) return error.UndefinedFunction;
+                        context.node(n.b).next = try convert(context, second, document, -1, .implicit);
+                        n.ty = .record;
+                        n.typmod = -1;
+                        n.constant = false;
+                        return;
+                    }
                     if (base.ty == .record and base.typmod <= 0) return fail(context, error.UnsupportedStatement).message("could not determine row type for result of {s}", .{JS.nameOf(f)}).hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list.", .{}).raise();
                     if (base.ty != .record or base.typmod <= 0) return fail(context, error.TypeMismatch).message("first argument of {s} must be a row type", .{JS.nameOf(f)}).raise();
                     const second = context.node(n.b).next;
@@ -3464,7 +3481,8 @@ pub fn Binder(comptime config: types.Config) type {
             p.series = .json_set;
             p.ordinality = item.ordinality;
             const typed_aliases = item.column_aliases != none and context.node(item.column_aliases).boolean;
-            if (typed_aliases and JS.shape(f) != .coldef) {
+            const anonymous = JS.shape(f) == .composite and call.typmod <= 0;
+            if (typed_aliases and JS.shape(f) != .coldef and !anonymous) {
                 if (JS.shape(f) == .composite) return fail(context, error.Syntax).message("a column definition list is redundant for a function returning a named composite type", .{}).raise();
                 return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
             }
@@ -3483,7 +3501,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try jsonSetColumn(context, p, 1, literalName("value"), JS.valueType(f), -1);
                     column = 2;
                 },
-                .coldef => {
+                .composite, .coldef => if (JS.shape(f) == .coldef or anonymous) {
                     if (!typed_aliases) return fail(context, error.Syntax).message("a column definition list is required for functions returning \"record\"", .{}).raise();
                     var alias = item.column_aliases;
                     while (alias != none) : (alias = context.node(alias).next) {
@@ -3492,8 +3510,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try jsonSetColumn(context, p, column, toName(context, entry.name), entry.cast_type, entry.typmod);
                         column += 1;
                     }
-                },
-                .composite => {
+                } else {
                     const oid: u32 = @intCast(call.typmod);
                     var fields = rowFields(context, oid) orelse return error.UndefinedObject;
                     while (fields.next()) |field| : (column += 1) {
@@ -15380,7 +15397,7 @@ pub fn Binder(comptime config: types.Config) type {
             {
                 // JSON set-returning functions (B11 wave 7, functions lane).
                 const f = JS.lookup(name.slice()).?;
-                try typeJsonSetCall(context, &inner, call, f);
+                try typeJsonSetCallWith(context, &inner, call, f, item.column_aliases != none and context.node(item.column_aliases).boolean);
                 return bindJsonSetFrom(context, id, item, call, f, name);
             } else if (context.dialect == .postgres and !call.name.quoted and text_search_module.setFunctionByName(name.slice()) != null and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
