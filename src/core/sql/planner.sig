@@ -425,9 +425,18 @@ pub const Planner = struct {
         rel.rows = clampRows(rel.tuples * rel.sel);
         var best = self.newNode(.{ .kind = .seq_scan, .rel = r, .member = member, .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = self.costSeqScan(rel) }) orelse return null;
         for (rel.indexes[0..rel.index_count], 0..) |*index, position| {
-            if (!index.usable or index.quals == 0) continue;
-            const residual: u8 = rel.quals -| index.quals;
+            if (!index.usable) continue;
             const only = index.covering and !index.hash;
+            if (index.quals == 0) {
+                // A whole-index Index Only Scan (build_index_paths).
+                if (!only or !index.ordered) continue;
+                const cost = self.costIndex(rel, index, true, 1, 0, 1, rel.quals);
+                if (costLess(cost, self.nodes[best].cost)) {
+                    best = self.newNode(.{ .kind = .index_only_scan, .rel = r, .member = member, .index = @intCast(position), .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = cost }) orelse return null;
+                }
+                continue;
+            }
+            const residual: u8 = rel.quals -| index.quals;
             const scan = self.costIndex(rel, index, only, 1, 0, 1, residual);
             if (costLess(scan, self.nodes[best].cost)) {
                 best = self.newNode(.{ .kind = if (only) .index_only_scan else .index_scan, .rel = r, .member = member, .index = @intCast(position), .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = scan }) orelse return null;
@@ -750,9 +759,17 @@ pub const Planner = struct {
                 self.addPath(jr, seq);
                 for (rel.indexes[0..rel.index_count], 0..) |*index, position| {
                     if (!index.usable) continue;
-                    if (index.quals == 0) continue;
-                    const residual: u8 = rel.quals -| index.quals;
                     const only = index.covering and !index.hash;
+                    // build_index_paths: an index with no usable quals
+                    // still gives an Index Only Scan of the whole index.
+                    if (index.quals == 0) {
+                        if (!only or !index.ordered) continue;
+                        const cost = self.costIndex(rel, index, true, 1, 0, 1, rel.quals);
+                        const oid = self.newNode(.{ .kind = .index_only_scan, .rel = r, .index = @intCast(position), .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = cost }) orelse return null;
+                        self.addPath(jr, oid);
+                        continue;
+                    }
+                    const residual: u8 = rel.quals -| index.quals;
                     const scan = self.costIndex(rel, index, false, 1, 0, 1, residual);
                     const id = self.newNode(.{ .kind = .index_scan, .rel = r, .index = @intCast(position), .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = scan }) orelse return null;
                     self.addPath(jr, id);

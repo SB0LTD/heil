@@ -289,6 +289,9 @@ pub fn Explain(comptime config: types.Config) type {
         failed: bool = false,
         semi_inner: [planner.max_clauses]Ref = @splat(.{ .node = none, .plan = none }),
         pulled_up: [max_plans]bool = @splat(false),
+        /// A pulled-up EXISTS: its select list and GROUP BY are dropped
+        /// (simplify_EXISTS_query), so they read no columns.
+        exists_pulled: [max_plans]bool = @splat(false),
         sub_out: [max_plans]u16 = @splat(none),
         sub_init: [max_plans]bool = @splat(false),
         sub_seen: [max_plans]bool = @splat(false),
@@ -1043,8 +1046,10 @@ pub fn Explain(comptime config: types.Config) type {
             const n = self.nd(root);
             switch (n.kind) {
                 .column => {
+                    // `plan_id` is the block the expression is in; a column
+                    // `level` blocks up belongs to that block.
                     if (n.level < depth) return 0;
-                    const scope = self.up(plan_id, n.level - depth);
+                    const scope = self.up(plan_id, n.level);
                     if (scope == none or scope >= max_plans) return 0;
                     return self.columnRels(scope, n.relation, n.column);
                 },
@@ -1104,7 +1109,7 @@ pub fn Explain(comptime config: types.Config) type {
         }
 
         /// The base column a plain column reference resolves to.
-        const BaseColumn = struct { rel: u8, table: ?usize, column: u16 };
+        const BaseColumn = struct { rel: u8, table: ?usize, column: u16, plan: u16 = none, item: u8 = 0xff };
 
         fn baseColumn(self: *const Self, plan_id: u16, root: u16) ?BaseColumn {
             if (root == none) return null;
@@ -1123,7 +1128,7 @@ pub fn Explain(comptime config: types.Config) type {
                 return self.baseColumn(s.plan, child.targets[n.column]);
             }
             if (m.rel == planner.no_rel) return null;
-            return .{ .rel = m.rel, .table = s.table, .column = n.column };
+            return .{ .rel = m.rel, .table = s.table, .column = n.column, .plan = scope, .item = n.relation };
         }
 
         // ---- selectivity ---------------------------------------------------------
@@ -1660,7 +1665,16 @@ pub fn Explain(comptime config: types.Config) type {
             const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
             if (child >= self.plans.len or child >= max_plans) return false;
             const c = self.plan(child);
-            if (c.set_op != .none or c.values != none or c.function != none or c.grouped or c.agg_count != 0 or c.window_count != 0 or c.limit != 0xffffffffffffffff or c.offset != 0 or c.limit_expr != none or c.source_count == 0 or c.set_call_count != 0 or c.general_join) return false;
+            // simplify_EXISTS_query: an EXISTS ignores a constant LIMIT
+            // above zero (or LIMIT NULL) and a GROUP BY without aggregates
+            // or HAVING.
+            const exists = n.kind == .exists_subquery;
+            const limited = c.limit != 0xffffffffffffffff or c.limit_expr != none;
+            const limit_dropped = exists and c.limit != 0 and c.limit_expr == none and c.offset == 0 and c.offset_expr == none;
+            if (limited and !limit_dropped) return false;
+            const group_dropped = exists and c.grouped and c.agg_count == 0 and c.having == none and c.grouping_sets == none and !c.rollup;
+            if (c.grouped and !group_dropped) return false;
+            if (c.set_op != .none or c.values != none or c.function != none or c.agg_count != 0 or c.window_count != 0 or c.offset != 0 or c.offset_expr != none or c.source_count == 0 or c.set_call_count != 0 or c.general_join) return false;
             for (c.sources[0..c.source_count]) |*cs| if (cs.view != null or cs.sample_method != 0 or cs.lateral) return false;
             if (n.kind == .in_subquery and c.count != 1) return false;
             // Correlation only to this block.
@@ -1668,6 +1682,7 @@ pub fn Explain(comptime config: types.Config) type {
             const lhs_all = self.allRels(js);
             self.parent[child] = plan_id;
             self.pulled_up[child] = true;
+            self.exists_pulled[child] = exists;
             const rhs = try self.addItems(js, child, 0, c.source_count - 1);
             // Child WHERE: inner restrictions and the correlation quals.
             const corr = self.relsOf(child, whereOf(c), 0) & ~rhs;
@@ -1785,6 +1800,36 @@ pub fn Explain(comptime config: types.Config) type {
             _ = plan_id;
             const pl = &js.planner;
             for (pl.specials[0..pl.special_count], 0..) |*sj, index| {
+                if (sj.kind == .full) {
+                    // A full join with a strict WHERE qual over one side
+                    // keeps that side's rows only: a left join from it (or
+                    // inner, when both sides are forced non-null).
+                    var nonnull: planner.Set = 0;
+                    for (js.restrict[0..js.restrict_count]) |*rs| {
+                        if (rs.rel != planner.no_rel and self.isPushedWhere(rs.ref)) nonnull |= self.strictRels(rs.ref.plan, rs.ref.node);
+                    }
+                    for (pl.clauses[0..pl.clause_count], 0..) |*c, ci| {
+                        if (c.special != planner.no_rel) continue;
+                        const ref = js.clause_refs[ci];
+                        if (self.isPushedWhere(ref)) nonnull |= self.strictRels(ref.plan, ref.node);
+                    }
+                    const left_forced = planner.overlap(nonnull, sj.syn_lhs);
+                    const right_forced = planner.overlap(nonnull, sj.syn_rhs);
+                    if (left_forced and right_forced) {
+                        sj.kind = .inner;
+                        for (pl.clauses[0..pl.clause_count]) |*c| if (c.special == index) {
+                            c.special = planner.no_rel;
+                            c.delay = 0;
+                        };
+                    } else if (left_forced) {
+                        sj.kind = .left;
+                    } else if (right_forced) {
+                        sj.kind = .left;
+                        std.mem.swap(planner.Set, &sj.syn_lhs, &sj.syn_rhs);
+                        std.mem.swap(planner.Set, &sj.min_lhs, &sj.min_rhs);
+                    }
+                    continue;
+                }
                 if (sj.kind != .left) continue;
                 var nonnull: planner.Set = 0;
                 // WHERE quals (no special) that are strict over the rhs.
@@ -1882,10 +1927,11 @@ pub fn Explain(comptime config: types.Config) type {
             for (self.plans.items[0..@min(self.plans.len, max_plans)], 0..) |*p, id| {
                 if (p.set_op != .none) continue;
                 const pid: u16 = @intCast(id);
-                for (p.targets[0..@min(p.targets.len, p.width)]) |t| self.markUsed(js, pid, t);
+                const dropped = id < max_plans and self.exists_pulled[id];
+                if (!dropped) for (p.targets[0..@min(p.targets.len, p.width)]) |t| self.markUsed(js, pid, t);
                 self.markUsed(js, pid, whereOf(p));
                 self.markUsed(js, pid, p.having);
-                for (p.keys[0..p.key_count]) |k| self.markUsed(js, pid, k);
+                if (!dropped) for (p.keys[0..p.key_count]) |k| self.markUsed(js, pid, k);
                 for (p.aggs[0..p.agg_count]) |*agg| {
                     self.markUsed(js, pid, agg.arg);
                     self.markUsed(js, pid, agg.filter);
@@ -1942,20 +1988,29 @@ pub fn Explain(comptime config: types.Config) type {
             return sel;
         }
 
+        /// A column of one of this planner's relations (every block's
+        /// planner numbers its relations from 0).
+        fn ownRel(js: *const JoinState, c: BaseColumn) bool {
+            if (c.rel >= js.planner.rel_count) return false;
+            return js.rel_plan[c.rel] == c.plan and js.rel_item[c.rel] == c.item;
+        }
+
         fn markUsed(self: *const Self, js: *JoinState, plan_id: u16, root: u16) void {
             if (root == none or root >= self.pool.nodes.len) return;
             const n = self.nd(root);
             if (n.kind == .column) {
                 if (n.star) {
                     // Whole-row reference: every column.
-                    if (self.baseColumn(plan_id, root)) |c| js.used[c.rel] = ~@as(u64, 0);
+                    if (self.baseColumn(plan_id, root)) |c| if (ownRel(js, c)) {
+                        js.used[c.rel] = ~@as(u64, 0);
+                    };
                 }
-                if (self.baseColumn(plan_id, root)) |c| {
+                if (self.baseColumn(plan_id, root)) |c| if (ownRel(js, c)) {
                     const source = &self.plan(js.rel_plan[c.rel]).sources[js.rel_item[c.rel]];
                     if (source.table != null or source.family) {
                         js.used[c.rel] |= @as(u64, 1) << @intCast(@min(c.column, 63));
                     }
-                }
+                };
                 self.markUsed(js, plan_id, n.next);
                 return;
             }
@@ -2328,14 +2383,33 @@ pub fn Explain(comptime config: types.Config) type {
             }
         }
 
+        /// A relation's quals in baserestrictinfo order: clauses kept as
+        /// written first, then `column = constant` equalities, which
+        /// PostgreSQL turns into equivalence classes and regenerates after
+        /// them (generate_base_implied_equalities); sublinks last
+        /// (order_qual_clauses puts the costly ones at the end).
         fn restrictProps(self: *Self, js: *JoinState, out: u16, r: u8, skip: u64, label: Label) Error!void {
             const start = self.ref_count;
-            for (js.restrict[0..js.restrict_count], 0..) |*rs, i| {
-                if (rs.rel != r) continue;
-                if (skip & (@as(u64, 1) << @intCast(@min(i, 63))) != 0) continue;
-                try self.pushRef(rs.ref);
+            for (0..3) |pass| {
+                for (js.restrict[0..js.restrict_count], 0..) |*rs, i| {
+                    if (rs.rel != r) continue;
+                    if (skip & (@as(u64, 1) << @intCast(@min(i, 63))) != 0) continue;
+                    const rank: usize = if (self.hasSublink(rs.ref.node)) 2 else if (self.constEquality(rs.ref)) 1 else 0;
+                    if (rank != pass) continue;
+                    try self.pushRef(rs.ref);
+                }
             }
             self.propFrom(out, label, start, false);
+        }
+
+        /// `column = constant` (either way round): an equivalence class
+        /// member with a constant.
+        fn constEquality(self: *const Self, ref: Ref) bool {
+            const n = self.nd(ref.node);
+            if (n.kind != .binary or n.op != .eq) return false;
+            if (self.baseColumn(ref.plan, n.a) != null and self.isConst(n.b)) return true;
+            if (self.baseColumn(ref.plan, n.b) != null and self.isConst(n.a)) return true;
+            return false;
         }
 
         fn pushConjuncts(self: *Self, plan_id: u16, root: u16) Error!void {
@@ -2369,10 +2443,13 @@ pub fn Explain(comptime config: types.Config) type {
         fn wantedOrder(self: *const Self, plan_id: u16, r: u8, want: *Want) bool {
             const p = self.plan(plan_id);
             if (p.grouped or p.agg_count != 0 or p.window_count != 0 or p.set_call_count != 0 or p.set_op != .none) return false;
-            if (p.distinct == .all or p.order_count == 0) return false;
+            if (p.order_count == 0) return false;
+            if (self.plainDistinct(plan_id)) return false;
             var kept: [8]u16 = undefined;
             var distinct_kept: usize = 0;
-            for (p.order[0..p.order_count], 0..) |key, k| {
+            const keys = if (p.distinct == .on) p.order_count else self.userOrderCount(plan_id);
+            if (keys == 0) return false;
+            for (p.order[0..keys], 0..) |key, k| {
                 const expr = self.outputExpr(p, key.column);
                 if (self.exprRedundant(plan_id, expr, kept[0..want.count])) continue;
                 if (want.count == want.col.len) return false;
@@ -2400,10 +2477,46 @@ pub fn Explain(comptime config: types.Config) type {
             return self.pool.queries[p.block].order_count != 0;
         }
 
+        /// The statement's own ORDER BY keys: the binder appends DISTINCT's
+        /// keys (every output column, or DISTINCT ON's) to the plan's order
+        /// to order the rows the way its executor groups them.
+        fn userOrderCount(self: *const Self, plan_id: u16) usize {
+            const p = self.plan(plan_id);
+            if (p.block == none or p.block >= self.pool.queries.len) return p.order_count;
+            const q = &self.pool.queries[p.block];
+            if (q.set_op != .none) return p.order_count;
+            return @min(q.order_count, p.order_count);
+        }
+
+        /// A plain SELECT DISTINCT (the binder may bind it as grouping by
+        /// the select list).
+        fn plainDistinct(self: *const Self, plan_id: u16) bool {
+            const p = self.plan(plan_id);
+            if (p.distinct == .all) return true;
+            if (p.block == none or p.block >= self.pool.queries.len) return false;
+            const q = &self.pool.queries[p.block];
+            return q.distinct and q.distinct_on_count == 0 and q.group_count == 0;
+        }
+
+        /// Every output column of a plain DISTINCT is pinned to a constant
+        /// (distinct_pathkeys is empty: one row, Limit 1).
+        fn distinctAllRedundant(self: *const Self, plan_id: u16) bool {
+            const p = self.plan(plan_id);
+            if (p.agg_count != 0 or p.having != none or p.set_op != .none) return false;
+            // Bound as grouping by the select list: its keys are the columns.
+            if (keysOf(p).len != 0) {
+                for (keysOf(p)) |k| if (!self.exprRedundant(plan_id, k, &.{})) return false;
+                return true;
+            }
+            for (0..p.count) |c| if (!self.exprRedundant(plan_id, self.outputExpr(p, @intCast(c)), &.{})) return false;
+            return true;
+        }
+
         /// pathkey_is_redundant for an expression: pinned to a constant by
         /// a WHERE equality, or in an earlier key's equivalence class.
         fn exprRedundant(self: *const Self, plan_id: u16, expr: u16, earlier: []const u16) bool {
             const p = self.plan(plan_id);
+            if (expr != none and self.isConst(expr)) return true;
             if (expr == none or self.nd(expr).kind != .column) return false;
             var class: [16]u16 = undefined;
             var count: usize = 1;
@@ -2531,8 +2644,13 @@ pub fn Explain(comptime config: types.Config) type {
             dummy.params = self.params;
             const pl = &dummy;
             var sorted_by_group = false;
-            // Aggregation.
-            if (p.grouped or p.agg_count != 0) {
+            const user_order = self.userOrderCount(plan_id);
+            // A plain DISTINCT whose columns WHERE pins to constants: one
+            // row (create_final_distinct_paths' Limit 1).
+            if (self.plainDistinct(plan_id) and self.distinctAllRedundant(plan_id)) {
+                const id = try self.wrap(.limit, cur.out, 1, cur.width, cur.cost);
+                cur = .{ .out = id, .rows = 1, .width = cur.width, .cost = cur.cost, .ordered = true };
+            } else if (p.grouped or p.agg_count != 0) {
                 const aggs: f64 = @floatFromInt(p.agg_count);
                 if (keysOf(p).len == 0) {
                     const cost = pl.costAgg(.plain, aggs, 0, 1, cur.cost, cur.rows, cur.width);
@@ -2617,7 +2735,7 @@ pub fn Explain(comptime config: types.Config) type {
                 const id = try self.wrap(.unique, cur.out, groups, cur.width, unique);
                 cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = unique, .ordered = true };
                 sorted_by_group = true;
-            } else if (p.distinct != .none) {
+            } else if (p.distinct != .none and !cur.ordered) {
                 const keys: f64 = @floatFromInt(if (p.distinct == .on) p.distinct_on_count else p.count);
                 const groups = if (p.distinct == .on) self.estimateGroups(plan_id, self.distinctExprs(plan_id, &distinct_buffer), cur.rows) else self.estimateOutputGroups(plan_id, cur.rows);
                 const hashed = pl.costAgg(.hashed, 0, keys, groups, cur.cost, cur.rows, cur.width);
@@ -2639,7 +2757,7 @@ pub fn Explain(comptime config: types.Config) type {
             }
             // ORDER BY.
             const limit: f64 = if (p.limit != 0xffffffffffffffff) @floatFromInt(p.limit + p.offset) else if (p.limit_expr != none) 10 else 0;
-            if (p.order_count != 0 and !cur.ordered and !(sorted_by_group and (p.distinct != .none or self.orderOnKeys(p))) and !self.orderAllRedundant(plan_id)) {
+            if (user_order != 0 and !cur.ordered and !(sorted_by_group and (p.distinct != .none or self.orderOnKeys(p))) and !self.orderAllRedundant(plan_id)) {
                 const sort = pl.costSort(cur.cost, cur.rows, cur.width, limit);
                 const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
                 try self.orderSortKeys(s, plan_id);
@@ -2743,14 +2861,20 @@ pub fn Explain(comptime config: types.Config) type {
             var desc: u32 = 0;
             var nulls: u32 = 0;
             var i: usize = 0;
-            for (p.order[0..p.order_count], 0..) |key, k| {
+            const keys = if (p.distinct == .on) p.order_count else self.userOrderCount(plan_id);
+            // A set operation's columns print as its first branch's.
+            var leaf = plan_id;
+            while (self.plan(leaf).set_op != .none) leaf = self.plan(leaf).left;
+            const lp = self.plan(leaf);
+            const prefix = self.rtable_size > 1 or leaf != plan_id;
+            for (p.order[0..keys], 0..) |key, k| {
                 if (self.orderKeyRedundant(plan_id, k)) continue;
-                try self.pushRef(.{ .node = self.outputExpr(p, key.column), .plan = plan_id });
+                try self.pushRef(.{ .node = self.outputExpr(lp, key.column), .plan = leaf });
                 if (key.descending) desc |= @as(u32, 1) << @intCast(@min(i, 31));
                 if (key.nulls_first != key.descending) nulls |= @as(u32, 1) << @intCast(@min(i, 31));
                 i += 1;
             }
-            self.addProp(out, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .desc = desc, .nulls_first = nulls, .prefix = self.rtable_size > 1, .count = 0xffff });
+            self.addProp(out, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .desc = desc, .nulls_first = nulls, .prefix = prefix, .count = 0xffff });
         }
 
         /// Equivalence classes of a block's WHERE: `a = b` conjuncts (not
@@ -2808,7 +2932,8 @@ pub fn Explain(comptime config: types.Config) type {
 
         fn orderAllRedundant(self: *const Self, plan_id: u16) bool {
             const p = self.plan(plan_id);
-            for (0..p.order_count) |k| if (!self.orderKeyRedundant(plan_id, k)) return false;
+            const keys = if (p.distinct == .on) p.order_count else self.userOrderCount(plan_id);
+            for (0..keys) |k| if (!self.orderKeyRedundant(plan_id, k)) return false;
             return true;
         }
 

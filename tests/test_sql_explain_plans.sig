@@ -90,13 +90,15 @@ fn scans() !void {
     try plan("SELECT * FROM tenk1 WHERE hundred = 1", "Bitmap Heap Scan on tenk1\n  Recheck Cond: (hundred = 1)\n  ->  Bitmap Index Scan on tenk1_hundred\n        Index Cond: (hundred = 1)");
     try plan("SELECT * FROM tenk1 WHERE ten = 1", "Seq Scan on tenk1\n  Filter: (ten = 1)");
     try plan("SELECT * FROM int4_tbl WHERE f1 > 0", "Seq Scan on int4_tbl\n  Filter: (f1 > 0)");
-    try plan("SELECT count(*) FROM tenk1", "Aggregate\n  ->  Seq Scan on tenk1");
+    try plan("SELECT count(*) FROM tenk1 WHERE ten = 1", "Aggregate\n  ->  Seq Scan on tenk1\n        Filter: (ten = 1)");
+    // A whole-index Index Only Scan (all-visible table, covering index).
+    try plan("SELECT a.* FROM tenk1 a WHERE unique1 IN (SELECT unique2 FROM tenk1 b)", "Hash Semi Join\n  Hash Cond: (a.unique1 = b.unique2)\n  ->  Seq Scan on tenk1 a\n  ->  Hash\n        ->  Index Only Scan using tenk1_unique2 on tenk1 b");
     try plan("SELECT ten, count(*) FROM tenk1 GROUP BY ten", "HashAggregate\n  Group Key: ten\n  ->  Seq Scan on tenk1");
 }
 
 fn joins() !void {
     try plan("SELECT * FROM J1_TBL CROSS JOIN J2_TBL", "Nested Loop\n  ->  Seq Scan on j2_tbl\n  ->  Materialize\n        ->  Seq Scan on j1_tbl");
-    try plan("SELECT t1.unique1, t2.two FROM onek t1 LEFT JOIN onek t2 ON t1.unique1 = t2.unique1", "Hash Left Join\n  Hash Cond: (t1.unique1 = t2.unique1)\n  ->  Seq Scan on onek t1\n  ->  Hash\n        ->  Seq Scan on onek t2");
+    try plan("SELECT t1.ten, t2.two FROM onek t1 LEFT JOIN onek t2 ON t1.unique1 = t2.unique1", "Hash Left Join\n  Hash Cond: (t1.unique1 = t2.unique1)\n  ->  Seq Scan on onek t1\n  ->  Hash\n        ->  Seq Scan on onek t2");
     try plan("SELECT a.ten, b.ten FROM tenk1 a, tenk1 b WHERE a.unique1 = b.unique2", "Hash Join\n  Hash Cond: (a.unique1 = b.unique2)\n  ->  Seq Scan on tenk1 a\n  ->  Hash\n        ->  Seq Scan on tenk1 b");
     try plan("SELECT a.ten, i.f1 FROM tenk1 a JOIN int4_tbl i ON a.unique1 = i.f1", "Nested Loop\n  ->  Seq Scan on int4_tbl i\n  ->  Index Scan using tenk1_unique1 on tenk1 a\n        Index Cond: (unique1 = i.f1)");
     try plan("SELECT * FROM int4_tbl a WHERE EXISTS (SELECT 1 FROM tenk1 b WHERE b.unique2 = a.f1)", "Nested Loop Semi Join\n  ->  Seq Scan on int4_tbl a\n  ->  Index Only Scan using tenk1_unique2 on tenk1 b\n        Index Cond: (unique2 = a.f1)");
