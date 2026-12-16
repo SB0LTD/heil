@@ -1355,7 +1355,9 @@ pub fn Storage(comptime config: types.Config) type {
                 self.items[at].len = @intCast(bytes.len);
             }
         };
-        pub const rel_option_tables: usize = 64;
+        /// One entry per table slot, at most 64: a database with few table
+        /// slots does not carry 64 entries (about 125 bytes each).
+        pub const rel_option_tables: usize = @min(config.tables, 64);
 
         /// Table.view_flags bits (B11 wave 6): an option is set (it shows in
         /// reloptions) and its value.
