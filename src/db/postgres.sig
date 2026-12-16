@@ -843,6 +843,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         bad_text_len: u8 = 0,
         /// The Bind parameter (1-based) whose binary value was refused.
         bad_parameter: u32 = 0,
+        /// A protocol violation's PostgreSQL text (exec_bind_message's
+        /// parameter count checks); empty: the generic text.
+        violation_text: [192]u8 = undefined,
+        violation_len: u8 = 0,
         /// Bytes of a SCRAM client's startup packet kept in copy.sql until
         /// it authenticates (its settings then apply; RB-30).
         deferred_startup: usize = 0,
@@ -2186,6 +2190,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn writeError(self: *Self, db: *DB, w: *Writer, err: anyerror) !void {
             if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
                 if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
+            }
+            if (err == error.ProtocolViolation and self.violation_len != 0) {
+                const length = self.violation_len;
+                self.violation_len = 0;
+                return failure(w, "08P01", self.violation_text[0..length]);
             }
             // pq_getmsgint / pq_getmsgbyte short of bytes (protocol violation).
             if (err == error.NoDataLeftInMessage) return failure(w, "08P01", "no data left in message");
@@ -3958,6 +3967,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const declared = try r.take(@as(usize, count) * 4);
             try r.done();
             self.messageQuery(source, 0);
+            // exec_parse_message: one raw statement at most (42601).
+            {
+                var statements: sql.PostgresStatements = .{ .source = source };
+                var commands: usize = 0;
+                while (statements.next() catch null) |_| commands += 1;
+                if (commands > 1) {
+                    if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.Syntax).message("cannot insert multiple commands into a prepared statement", .{});
+                    return error.Syntax;
+                }
+            }
             const list = self.statementSlots();
             if (list.len == 0) return self.capacityError(.statements);
             // exec_parse_message drops the old unnamed statement first.
@@ -4075,6 +4094,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return count;
         }
 
+        fn violation(self: *Self, comptime format: []const u8, args: anytype) error{ProtocolViolation} {
+            const text = std.fmt.bufPrint(&self.violation_text, format, args) catch self.violation_text[0..];
+            self.violation_len = @intCast(text.len);
+            return error.ProtocolViolation;
+        }
+
         fn bind(self: *Self, db: *DB, r: *Reader, w: *Writer) !void {
             const name = try r.string();
             const statement_name = try r.string();
@@ -4083,7 +4108,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const parameter_formats = try r.take(@as(usize, nf) * 2);
             for (0..nf) |index| if (read16(parameter_formats[2 * index ..][0..2]) > 1) return error.ProtocolViolation;
             const count = try r.u16be();
-            if (count != s.count or (nf > 1 and nf != count)) return error.ProtocolViolation;
+            // exec_bind_message's 08P01 texts.
+            if (nf > 1 and nf != count) {
+                return self.violation("bind message has {d} parameter formats but {d} parameters", .{ nf, count });
+            }
+            if (count != s.count) {
+                return self.violation("bind message supplies {d} parameters, but prepared statement \"{s}\" requires {d}", .{ count, statement_name, s.count });
+            }
             const values_start = r.at;
             for (0..count) |_| {
                 const size = try r.u32be();

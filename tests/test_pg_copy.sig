@@ -865,6 +865,148 @@ fn copyFramesStartClean() !void {
     try quiet(store);
 }
 
+/// Field `kind` of the `index`-th NoticeResponse (null: none).
+fn noticeField(bytes: []const u8, index: usize, kind: u8) ?[]const u8 {
+    var frames: Frames = .{ .bytes = bytes };
+    var seen: usize = 0;
+    while (frames.next() catch return null) |f| if (f.tag == 'N') {
+        defer seen += 1;
+        if (seen != index) continue;
+        var i: usize = 0;
+        while (i < f.body.len and f.body[i] != 0) {
+            const field = f.body[i];
+            i += 1;
+            const begin = i;
+            while (i < f.body.len and f.body[i] != 0) : (i += 1) {}
+            if (field == kind) return f.body[begin..i];
+            i += 1;
+        }
+    };
+    return null;
+}
+
+/// A COPY FROM STDIN of `rows` (one CopyData, then CopyDone); returns
+/// every response after the CopyInResponse.
+fn copyIn(client: *Client, statement: []const u8, rows: []const u8) ![]const u8 {
+    var buffer: [512]u8 = undefined;
+    @memcpy(buffer[5..][0..statement.len], statement);
+    buffer[5 + statement.len] = 0;
+    var reply = try client.handle(frame(&buffer, 'Q', buffer[5..][0 .. statement.len + 1]));
+    var frames: Frames = .{ .bytes = output[0..reply.written] };
+    try check((try frames.next()).?.tag == 'G');
+    reply = try client.data(rows);
+    if (reply.written != 0) {
+        // The COPY failed on a row: the rest of the stream is discarded.
+        const failed = output[0..reply.written];
+        @memcpy(saved[0..failed.len], failed);
+        _ = try client.done();
+        return saved[0..failed.len];
+    }
+    return client.done();
+}
+
+var saved: [64 * 1024]u8 = undefined;
+
+fn expectError(bytes: []const u8, state: []const u8, text: []const u8, context: ?[]const u8) !void {
+    try check(equal(sqlstate(bytes) orelse "", state));
+    try check(equal(messageOf(bytes) orelse "", text));
+    if (context) |wanted| try check(equal(errorField(bytes, 'W') orelse "", wanted));
+}
+
+/// PostgreSQL 18's COPY semantics (psqlcopy lane): ProcessCopyOptions'
+/// errors, CopyFromErrorCallback's CONTEXT lines, HEADER MATCH, the
+/// end-of-copy marker, ON_ERROR IGNORE / LOG_VERBOSITY / REJECT_LIMIT,
+/// DEFAULT markers, FORCE_NULL / FORCE_NOT_NULL, WHERE, FREEZE, views,
+/// and CREATE TABLE ... AS VALUES plus psql's catalog helpers.
+fn postgresSemantics() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    _ = try a.query("CREATE TABLE t (id INTEGER, label TEXT DEFAULT 'dflt', n INTEGER)");
+    // Option errors, first error of the option list, with positions.
+    var bytes = try a.query("COPY t FROM STDIN (format CSV, FORMAT CSV)");
+    try expectError(bytes, "42601", "conflicting or redundant options", null);
+    try check(equal(errorField(bytes, 'P') orelse "", "32"));
+    try expectError(try a.query("COPY t FROM STDIN (on_error unsupported)"), "22023", "COPY ON_ERROR \"unsupported\" not recognized", null);
+    try expectError(try a.query("COPY t FROM STDIN (reject_limit 1)"), "22023", "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE", null);
+    try expectError(try a.query("COPY t FROM STDIN (format TEXT, force_quote *)"), "0A000", "COPY FORCE_QUOTE requires CSV mode", null);
+    try expectError(try a.query("COPY t TO STDOUT (format CSV, force_null (id))"), "22023", "COPY FORCE_NULL cannot be used with COPY TO", null);
+    try expectError(try a.query("COPY t FROM STDIN (format BINARY, null 'x')"), "42601", "cannot specify NULL in BINARY mode", null);
+    try expectError(try a.query("COPY t FROM STDIN (DELIMITER 'a')"), "22023", "COPY delimiter cannot be \"a\"", null);
+    try expectError(try a.query("COPY t TO STDOUT (header match)"), "0A000", "cannot use \"match\" with HEADER in COPY TO", null);
+    try expectError(try a.query("COPY t (id, id) FROM STDIN"), "42701", "column \"id\" specified more than once", null);
+    try expectError(try a.query("COPY t (nope) FROM STDIN"), "42703", "column \"nope\" of relation \"t\" does not exist", null);
+    try expectError(try a.query("COPY t TO STDOUT WHERE id = 1"), "0A000", "WHERE clause not allowed with COPY TO", null);
+    try expectError(try a.query("COPY t FROM STDIN WHERE id = max(n)"), "42803", "aggregate functions are not allowed in COPY FROM WHERE conditions", null);
+    try expectError(try a.query("COPY t FROM STDIN WHERE id IN (SELECT 1)"), "0A000", "cannot use subquery in COPY FROM WHERE condition", null);
+    try expectError(try a.query("COPY (SELECT id FROM t INTO x) TO STDOUT"), "0A000", "COPY (SELECT INTO) is not supported", null);
+    // Data errors and their CONTEXT lines.
+    try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\t2\nzz\ty\t3\n"), "22P02", "invalid input syntax for type integer: \"zz\"", "COPY t, line 2, column id: \"zz\"");
+    try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\n"), "22P04", "missing data for column \"n\"", "COPY t, line 1: \"1\tx\"");
+    try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\t2\t3\n"), "22P04", "extra data after last expected column", "COPY t, line 1: \"1\tx\t2\t3\"");
+    try expectError(try copyIn(a, "COPY t FROM STDIN", "1\tx\t2\nfoo\\.\n"), "22P04", "end-of-copy marker is not alone on its line", "COPY t, line 2");
+    try expectError(try copyIn(a, "COPY t FROM STDIN (header match)", "id\tlabel\tm\n"), "22P04", "column name mismatch in header line field 3: got \"m\", expected \"n\"", "COPY t, line 1: \"id\tlabel\tm\"");
+    try expectError(try copyIn(a, "COPY t FROM STDIN (header match)", "id\tlabel\n"), "22P04", "wrong number of fields in header line: got 2, expected 3", null);
+    try expectError(try copyIn(a, "COPY t FROM STDIN (default '\\D')", "\\D\tx\t1\n"), "22P04", "unexpected default marker in COPY data", "COPY t, line 1: \"\\D\tx\t1\"");
+    try check(equal(errorField(try copyIn(a, "COPY t FROM STDIN (default '\\D')", "\\D\tx\t1\n"), 'D') orelse "", "Column \"id\" has no default value."));
+    try check(try a.count("t") == 0);
+    // DEFAULT marker on a column with a default; header match accepted.
+    bytes = try copyIn(a, "COPY t FROM STDIN (header match, default '\\D')", "id\tlabel\tn\n1\t\\D\t10\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    _ = try a.query("SELECT label FROM t WHERE id = 1");
+    try check(equal(a.session.result.row(0)[0].text.slice(), "dflt"));
+    // ON_ERROR IGNORE: verbose NOTICEs, the summary, then COPY n.
+    bytes = try copyIn(a, "COPY t FROM STDIN (on_error ignore, log_verbosity verbose)", "2\ta\t1\nx\tb\t2\n3\tc\ty\n4\td\t4\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 2"));
+    try check(equal(noticeField(bytes, 0, 'M') orelse "", "skipping row due to data type incompatibility at line 2 for column \"id\": \"x\""));
+    try check(equal(noticeField(bytes, 0, 'W') orelse "", "COPY t"));
+    try check(equal(noticeField(bytes, 1, 'M') orelse "", "skipping row due to data type incompatibility at line 3 for column \"n\": \"y\""));
+    try check(equal(noticeField(bytes, 2, 'M') orelse "", "2 rows were skipped due to data type incompatibility"));
+    bytes = try copyIn(a, "COPY t FROM STDIN (on_error ignore, log_verbosity silent)", "x\tb\t2\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 0") and noticeField(bytes, 0, 'M') == null);
+    try expectError(try copyIn(a, "COPY t FROM STDIN (on_error ignore, reject_limit 1)", "x\tb\t2\ny\tb\t2\n"), "22P02", "skipped more than REJECT_LIMIT (1) rows due to data type incompatibility", "COPY t, line 2: \"y\tb\t2\"");
+    try check(try a.count("t") == 3);
+    // FORCE_NOT_NULL / FORCE_NULL (CSV) and WHERE.
+    bytes = try copyIn(a, "COPY t FROM STDIN (format csv, force_not_null (label))", "5,,5\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    _ = try a.query("SELECT label IS NULL, label FROM t WHERE id = 5");
+    try check(!a.session.result.row(0)[0].boolean and a.session.result.row(0)[1].text.slice().len == 0);
+    bytes = try copyIn(a, "COPY t FROM STDIN (format csv, force_null (label))", "6,\"\",6\n");
+    _ = try a.query("SELECT label IS NULL FROM t WHERE id = 6");
+    try check(a.session.result.row(0)[0].boolean);
+    try expectError(try a.query("COPY t (id) FROM STDIN (format csv, force_null (label))"), "42P10", "FORCE_NULL column \"label\" not referenced by COPY", null);
+    bytes = try copyIn(a, "COPY t FROM STDIN WHERE n > 100", "7\ta\t1\n8\tb\t200\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    try check(try a.count("t") == 6);
+    // FREEZE: only after CREATE or TRUNCATE in the subtransaction.
+    try expectError(try copyIn(a, "COPY t FROM STDIN (freeze)", "9\ta\t1\n"), "55000", "cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction", null);
+    _ = try a.query("BEGIN");
+    _ = try a.query("TRUNCATE t");
+    try check(equal(tagOf(try copyIn(a, "COPY t FROM STDIN (freeze)", "9\ta\t1\n")) orelse "", "COPY 1"));
+    _ = try a.query("COMMIT");
+    try check(try a.count("t") == 1);
+    // Views: COPY TO and COPY FROM without INSTEAD OF triggers.
+    _ = try a.query("CREATE VIEW v AS SELECT id FROM t");
+    bytes = try a.query("COPY v TO STDOUT");
+    try expectError(bytes, "42809", "cannot copy from view \"v\"", null);
+    try check(equal(errorField(bytes, 'H') orelse "", "Try the COPY (SELECT ...) TO variant."));
+    try expectError(try copyIn(a, "COPY v FROM STDIN", "1\n"), "42809", "cannot copy to view \"v\"", null);
+    // CREATE TABLE ... AS VALUES and psql's catalog helpers.
+    _ = try a.query("CREATE TABLE c (x, y) AS VALUES (1, 'a'), (2, 'b')");
+    try check(try a.count("c") == 2);
+    bytes = try a.query("SELECT pg_size_pretty(10240::bigint), pg_char_to_encoding('latin1'), pg_char_to_encoding('none')");
+    try check(sqlstate(bytes) == null);
+    var row = a.session.result.row(0);
+    try check(equal(row[0].text.slice(), "10 kB") and row[1].integer == 8 and row[2].integer == -1);
+    bytes = try a.query("SELECT pg_notification_queue_usage(), pg_table_size('t'::regclass), pg_size_pretty(0::bigint)");
+    try check(sqlstate(bytes) == null);
+    row = a.session.result.row(0);
+    try check(row[0].float8 == 0 and row[1].integer == 0 and equal(row[2].text.slice(), "0 bytes"));
+    try quiet(store);
+}
+
 /// COPY FROM into a table slot past 255 (temporary tables take the last
 /// slots): the open COPY keeps its target's whole slot index.
 const WideRaw = sql.Database(.{ .tables = 300, .columns = 2, .rows_per_table = 4, .text_bytes = 16, .transactions = 2 });
@@ -920,6 +1062,7 @@ pub fn main(init: std.process.Init) !void {
     try files();
     try copyFramesStartClean();
     try wideSlots();
+    try postgresSemantics();
     var report: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"pg-copy\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);

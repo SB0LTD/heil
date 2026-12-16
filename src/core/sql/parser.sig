@@ -7419,7 +7419,7 @@ pub fn Parser(comptime config: types.Config) type {
                 },
                 .parameter => {
                     try self.advance();
-                    const param = try self.pool.add(.{ .kind = .param, .integer = @intCast(token.integer) });
+                    const param = try self.pool.add(.{ .kind = .param, .integer = @intCast(token.integer), .text = .{ .start = @intCast(token.start), .end = @intCast(token.start), .len = 0 } });
                     // `$1.field` / `$1[i]` (ParamRef indirection; B11 wave 6
                     // records lane).
                     return self.fieldTail(try self.subscriptTail(param));

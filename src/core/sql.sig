@@ -24978,7 +24978,12 @@ pub fn Database(comptime config: Config) type {
         /// does (and COPY TO's WHERE is refused there).
         fn parseCopy(self: *Self, source: []const u8) Error!A.Copy {
             const parsed = P.parse(source, self.workspace.pool(), .standard) catch |err| {
-                if (err == error.Syntax) self.syntaxFailure(source);
+                if (err == error.Syntax) {
+                    // gram.y refuses COPY (SELECT ... INTO ...) by name.
+                    if (std.mem.indexOfScalar(u8, source, '(')) |open| if (copySelectInto(source[open + 1 ..]))
+                        return self.raiseWith(error.UnsupportedStatement).message("COPY (SELECT INTO) is not supported", .{}).raise();
+                    self.syntaxFailure(source);
+                }
                 return err;
             };
             const copy = switch (parsed) {
@@ -25007,8 +25012,8 @@ pub fn Database(comptime config: Config) type {
                     },
                     .word => {
                         const word = text[token.start..token.end];
-                        if (first and depth == 0) select = types.same(word, "select");
-                        if (select and depth == 0 and types.same(word, "into")) return true;
+                        if (first and depth == 0) select = std.ascii.eqlIgnoreCase(word, "select");
+                        if (select and depth == 0 and std.ascii.eqlIgnoreCase(word, "into")) return true;
                     },
                     else => {},
                 }

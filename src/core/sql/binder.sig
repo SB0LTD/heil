@@ -3547,6 +3547,11 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// Converts each argument to its parameter type (implicit casts).
+        /// transformParamRef's 42P02, at the `$n`.
+        fn noParameter(context: *const Context, n: *const ast.Node) Error {
+            return failAt(context, error.UndefinedParameter, n.text.start).message("there is no parameter ${d}", .{n.integer}).raise();
+        }
+
         fn builtinSignature(context: *const Context, n: *ast.Node, args: []u16, params: []const ast.Type, result: ast.Type) Error!void {
             if (args.len != params.len) return error.UndefinedFunction;
             for (params, args) |target, arg| {
@@ -8215,11 +8220,11 @@ pub fn Binder(comptime config: types.Config) type {
                         bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
                         return;
                     };
-                    const params = context.params orelse return error.UndefinedParameter;
+                    const params = context.params orelse return noParameter(context, n);
                     // Extended-protocol parameters: a declared type, or
                     // unknown until the context types it (U-02).
                     if (params.inferred) |list| {
-                        if (n.integer < 1 or n.integer > list.len) return error.UndefinedParameter;
+                        if (n.integer < 1 or n.integer > list.len) return noParameter(context, n);
                         n.ty = list[@intCast(n.integer - 1)];
                         n.typmod = -1;
                         n.constant = false;
