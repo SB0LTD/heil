@@ -84,6 +84,9 @@ pub const class_large_object: u32 = 2613;
 pub const class_collation: u32 = 3456;
 /// pg_rewrite (COMMENT ON RULE).
 pub const class_rewrite: u32 = 2618;
+/// pg_proc and pg_trigger (COMMENT ON FUNCTION / TRIGGER, round 2).
+pub const class_proc: u32 = 1255;
+pub const class_trigger: u32 = 2620;
 pub const large_object_privileges = priv_select | priv_update;
 /// The owner has implicit SELECT and UPDATE until an ACL is materialized.
 pub const large_object_explicit_acl: u32 = 1 << 31;
@@ -854,7 +857,10 @@ pub const CommentTarget = enum { table, view, materialized_view, sequence, index
     // B11 wave 6 (collations lane).
     collation,
     /// COMMENT ON RULE name ON table (rules lane).
-    rule };
+    rule,
+    /// COMMENT ON FUNCTION / PROCEDURE / ROUTINE name[(args)] and ON
+    /// TRIGGER name ON table (round 2, routines lane).
+    function, procedure, routine, trigger };
 pub const Comment = struct {
     large_object: u32 = 0,
     target: CommentTarget = .table,
@@ -862,6 +868,9 @@ pub const Comment = struct {
     column: Ident = .{},
     /// COMMENT ON POLICY name ON table.
     on: Qualified = .{},
+    /// A routine's `name[(args)]` as source offsets (function targets).
+    routine_start: usize = 0,
+    routine_end: usize = 0,
     /// IS NULL removes the comment.
     has_text: bool = false,
     text: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
@@ -2698,6 +2707,33 @@ const Parser = struct {
             out.object = .{ .name = try self.ident() };
             try self.expect("on");
             out.on = try self.qualified();
+        } else if (self.word("function") or self.word("procedure") or self.word("routine")) {
+            out.target = if (self.word("function")) .function else if (self.word("procedure")) .procedure else .routine;
+            try self.advance();
+            out.routine_start = self.current.start - self.current.prefix;
+            out.object = try self.qualified();
+            if (self.symbol(.lparen)) {
+                var depth: usize = 0;
+                while (!self.atEnd()) {
+                    if (self.symbol(.lparen)) depth += 1;
+                    if (self.symbol(.rparen)) {
+                        depth -= 1;
+                        if (depth == 0) {
+                            out.routine_end = self.current.end;
+                            try self.advance();
+                            break;
+                        }
+                    }
+                    try self.advance();
+                }
+                if (depth != 0) return error.Syntax;
+            } else out.routine_end = out.routine_start;
+            if (out.routine_end == out.routine_start) out.routine_end = self.current.start;
+        } else if (try self.take("trigger")) {
+            out.target = .trigger;
+            out.object = .{ .name = try self.ident() };
+            try self.expect("on");
+            out.on = try self.qualified();
         } else if (try self.take("rule")) {
             out.target = .rule;
             out.object = .{ .name = try self.ident() };
@@ -3716,7 +3752,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .role_settings => o.oid == 0 and o.sub == 0,
                 .comment => o.oid == 0 and o.target != 0 and o.sub >= 0 and switch (o.grantee) {
                     class_relation => true,
-                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation, class_rewrite => o.sub == 0,
+                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation, class_rewrite, class_proc, class_trigger => o.sub == 0,
                     else => false,
                 },
                 _ => false,
@@ -4416,6 +4452,8 @@ pub fn Objects(comptime config: types.Config) type {
                             class_publication => self.liveOid(.publication, target),
                             class_policy => self.liveOid(.policy, target),
                             class_rewrite => ctx.objectRuleLive(target),
+                            class_proc => ctx.objectClassLive(.routine, target),
+                            class_trigger => ctx.objectClassLive(.trigger, target),
                             class_collation => collation_module.builtinIndex(target) != null or self.liveOid(.collation, target),
                             class_large_object => blk: {
                                 for (&self.items) |*entry| {

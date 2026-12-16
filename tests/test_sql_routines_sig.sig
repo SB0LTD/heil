@@ -662,6 +662,16 @@ fn polymorphism() !void {
     try expect("SELECT polyv(1, 2, 3), polyv('a'::text, 'b')", "3|b");
     try run("CREATE FUNCTION polys(a anyelement, n int) RETURNS SETOF anyelement AS $$ BEGIN FOR i IN 1..n LOOP RETURN NEXT a; END LOOP; END $$ LANGUAGE plpgsql");
     try expect("SELECT * FROM polys(7, 2)", "7;7");
+    // COMMENT ON FUNCTION (round 2): replayed, dropped with the function.
+    try run("CREATE FUNCTION cmtf(a int) RETURNS int AS 'SELECT $1' LANGUAGE sql");
+    try run("COMMENT ON FUNCTION cmtf(integer) IS 'doubled'");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 1255 AND description = 'doubled'", "1");
+    try failsWith("COMMENT ON FUNCTION cmtf(text) IS 'x'", error.UndefinedFunction, "function cmtf(text) does not exist");
+    try run("DROP FUNCTION cmtf(int)");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 1255", "0");
+    // A PL/pgSQL expression may carry FROM and WHERE (it is SELECT expr).
+    try run("CREATE FUNCTION fromexpr(n int) RETURNS boolean AS $$ BEGIN IF count(*) = n FROM pg_namespace WHERE nspname = 'public' THEN RETURN true; END IF; RETURN false; END $$ LANGUAGE plpgsql");
+    try expect("SELECT fromexpr(1), fromexpr(2)", "t|f");
     // Signature errors in PostgreSQL's words (round 2).
     try failsWith("CREATE FUNCTION sigf(a int = 1, b int) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "input parameters after one with a default value must also have defaults");
     try failsWith("CREATE FUNCTION sigf(OUT int = 20) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "only input parameters can have default values");

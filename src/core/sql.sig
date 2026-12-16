@@ -7982,9 +7982,9 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
                 if (!routine.live or routine.namespace != drop.oid or !routine.stamp.visible(current)) continue;
                 for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
-                    if (trigger.live and trigger.function_oid == routine.oid and trigger.stamp.visible(current)) try self.dropObject(slot, .trigger, position, current);
+                    if (trigger.live and trigger.function_oid == routine.oid and trigger.stamp.visible(current)) try self.dropObjectGone(slot, .trigger, position, current);
                 }
-                try self.dropObject(slot, .routine, index, current);
+                try self.dropObjectGone(slot, .routine, index, current);
             }
             // Its collations' dependents elsewhere go first (B11 wave 6).
             for (&self.catalog_objects.items) |*o| {
@@ -14375,7 +14375,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].owner = owner;
             self.objects.routines[next].acl = acl;
@@ -14563,12 +14563,12 @@ pub fn Database(comptime config: Config) type {
         fn dropRoutineAt(self: *Self, slot: u16, index: usize, snap: Snapshot) Error!void {
             const oid = self.objects.routines[index].oid;
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
-                if (trigger.live and trigger.function_oid == oid and trigger.stamp.visible(snap)) try self.dropObject(slot, .trigger, position, snap);
+                if (trigger.live and trigger.function_oid == oid and trigger.stamp.visible(snap)) try self.dropObjectGone(slot, .trigger, position, snap);
             }
             for (self.objects.casts[0..self.objects.casts_end], 0..) |*cast, position| {
                 if (cast.live and cast.function == oid and cast.stamp.visible(snap)) try self.dropObject(slot, .cast, position, snap);
             }
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
         }
 
         /// DROP of a collation the roles own: its remaining dependents
@@ -16079,6 +16079,41 @@ pub fn Database(comptime config: Config) type {
                     if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
                     key.grantee = CO.class_policy;
                     key.target = self.catalog_objects.items[index].oid;
+                },
+                .function, .procedure, .routine => {
+                    // The signature parses as DROP's (round 2, routines lane).
+                    const prefix = if (comment.target == .procedure) "DROP PROCEDURE " else "DROP FUNCTION ";
+                    const spec = std.mem.trim(u8, source[comment.routine_start..comment.routine_end], " \t\r\n");
+                    var buffer: [16 + 2 * config.routine_args * (config.name_bytes + 16) + 2 * config.name_bytes + 8]u8 = undefined;
+                    if (spec.len > buffer.len - prefix.len) return error.NameCapacity;
+                    @memcpy(buffer[0..prefix.len], prefix);
+                    @memcpy(buffer[prefix.len..][0..spec.len], spec);
+                    var parsed: R.Statement = undefined;
+                    try R.parse(buffer[0 .. prefix.len + spec.len], self.workspace.pool(), &parsed);
+                    const drop = switch (parsed) {
+                        .drop_function, .drop_procedure => |*value| value,
+                        else => return error.Syntax,
+                    };
+                    var target_drop = drop.*;
+                    target_drop.any_kind = comment.target == .routine;
+                    const index = (try self.findRoutineTarget(slot, &target_drop, snap)) orelse {
+                        try self.routineMissing(&target_drop);
+                        return error.UndefinedFunction;
+                    };
+                    const routine = &self.objects.routines[index];
+                    if (!self.ownsRoutine(routine, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of {s} {s}", .{ if (routine.kind == 'p') "procedure" else "function", routine.name.slice() }).raise();
+                    key.grantee = CO.class_proc;
+                    key.target = routine.oid;
+                },
+                .trigger => {
+                    const table_slot = try self.objectTable(slot, source, comment.on, .access_share, snap);
+                    const table = &self.tables[table_slot];
+                    const trigger_name = objectName(source, comment.object.name);
+                    const index = self.objects.findTrigger(table.oid, trigger_name.slice(), snap) orelse
+                        return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ trigger_name.slice(), table.name.slice() }).raise();
+                    if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
+                    key.grantee = CO.class_trigger;
+                    key.target = self.objects.triggers[index].oid;
                 },
                 .rule => {
                     const table_slot = try self.objectTable(slot, source, comment.on, .access_share, snap);
@@ -28907,7 +28942,18 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            _ = try P.parseExpressionAt(source, start, end, pool);
+            _ = P.parseExpressionAt(source, start, end, pool) catch |err| {
+                // PL/pgSQL expressions are `SELECT expr`: FROM, WHERE and
+                // the rest of a query may follow (round 2).
+                if (err != error.Syntax) return err;
+                poolRestore(pool, mark);
+                const prefix = "SELECT ";
+                var buffer: [config.routine_bytes + prefix.len]u8 = undefined;
+                if (end - start > config.routine_bytes) return err;
+                @memcpy(buffer[0..prefix.len], prefix);
+                @memcpy(buffer[prefix.len..][0 .. end - start], source[start..end]);
+                _ = P.parse(buffer[0 .. prefix.len + end - start], pool, .standard) catch return err;
+            };
         }
 
         /// Syntax of a statement inside a routine body.
@@ -28933,7 +28979,13 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const id = try P.parseExpressionAt(source, start, end, pool);
+            const id = P.parseExpressionAt(source, start, end, pool) catch |err| {
+                // `expr FROM ... WHERE ...`: the expression is a query
+                // (exec_eval_expr runs `SELECT expr`; round 2).
+                if (err != error.Syntax) return err;
+                poolRestore(pool, mark);
+                return self.routineQueryValue(frame, source[start..end], goal, ty);
+            };
             // An expression that reads tables runs as `SELECT expr`, like
             // PL/pgSQL's exec_eval_expr (B11 wave 4).
             for (pool.nodes[mark.len..pool.len]) |*n| {
@@ -30929,7 +30981,7 @@ pub fn Database(comptime config: Config) type {
             try acl.assignGraph(graph);
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].acl = acl;
             self.createdObject(slot, .routine, next, snap);
@@ -30964,7 +31016,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].owner = owner;
             self.objects.routines[next].acl = acl;
@@ -31031,7 +31083,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
             self.objects.routines[next] = updated;
             self.createdObject(slot, .routine, next, snap);
         }
@@ -31064,7 +31116,7 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
                 if (!trigger.live or trigger.function_oid != routine.oid or !trigger.stamp.visible(snap)) continue;
                 if (!drop.cascade) return error.DependentObjects;
-                try self.dropObject(slot, .trigger, position, snap);
+                try self.dropObjectGone(slot, .trigger, position, snap);
             }
             // Casts the function implements (composite lane).
             for (self.objects.casts[0..self.objects.casts_end], 0..) |*cast, position| {
@@ -31072,7 +31124,7 @@ pub fn Database(comptime config: Config) type {
                 if (!drop.cascade) return error.DependentObjects;
                 try self.dropObject(slot, .cast, position, snap);
             }
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
         }
 
         /// A routine argument value and its type (an untyped literal stays
@@ -32533,7 +32585,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ drop.name.slice(), self.tables[table_index].name.slice() }).raise();
             };
-            try self.dropObject(slot, .trigger, index, snap);
+            try self.dropObjectGone(slot, .trigger, index, snap);
         }
 
         // ---- rules ------------------------------------------------------------
@@ -32943,7 +32995,7 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
                 if (!trigger.live or trigger.table_oid != oid or !trigger.stamp.visible(snap)) continue;
                 if (trigger.stamp.deleterOther(snap)) |other| return self.waitObject(slot, other);
-                try self.dropObject(slot, .trigger, index, snap);
+                try self.dropObjectGone(slot, .trigger, index, snap);
             }
             for (self.objects.rules[0..self.objects.rules_end], 0..) |*rule, index| {
                 if (!rule.live or rule.table_oid != oid or !rule.stamp.visible(snap)) continue;
@@ -32951,6 +33003,24 @@ pub fn Database(comptime config: Config) type {
                 try self.dropRuleComment(slot, rule.oid, snap);
                 try self.dropObject(slot, .rule, index, snap);
             }
+        }
+
+        /// Drops a routine or trigger for good: its COMMENT goes first
+        /// (round 2; CREATE OR REPLACE keeps the OID and the comment).
+        fn dropObjectGone(self: *Self, slot: u16, class: tg.Class, index: usize, snap: Snapshot) Error!void {
+            const comment_class: u32 = switch (class) {
+                .routine => CO.class_proc,
+                .trigger => CO.class_trigger,
+                else => 0,
+            };
+            if (comment_class != 0) {
+                const comment: O.Object = .{ .kind = .comment, .grantee = comment_class, .target = self.objects.oidOf(class, index) };
+                if (self.catalog_objects.findKey(&comment, snap)) |found| {
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, found, snap);
+                }
+            }
+            return self.dropObject(slot, class, index, snap);
         }
 
         /// A dropped rule's COMMENT goes with it.
