@@ -609,6 +609,64 @@ fn transactionControl() !void {
     try sameState(&.{"SELECT v FROM tc"});
 }
 
+/// The statement fails with `wanted` and PostgreSQL's message text.
+fn failsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.message), message);
+    }
+}
+
+/// Polymorphic signatures (round 2, routines lane): family-1 agreement,
+/// family-2 common types, unknown inputs, resolution errors, CREATE
+/// checks, SQL and PL/pgSQL bodies bound per call, sets in FROM and replay.
+fn polymorphism() !void {
+    try run("CREATE FUNCTION polyf(x anyelement) RETURNS anyelement AS $$ SELECT x + 1 $$ LANGUAGE sql");
+    try expect("SELECT polyf(42), polyf(4.5)", "43|5.5");
+    try expectColumns("SELECT polyf(41) AS v", "v", &.{23}, "42");
+    try run("DROP FUNCTION polyf(x anyelement)");
+    try run("CREATE FUNCTION polyf(x anyelement) RETURNS anyarray AS $$ SELECT ARRAY[x + 1, x + 2] $$ LANGUAGE sql");
+    try expect("SELECT polyf(42), polyf(4.5)", "{43,44}|{5.5,6.5}");
+    try run("DROP FUNCTION polyf(anyelement)");
+    try run("CREATE FUNCTION polyf(x anyarray) RETURNS anyelement AS $$ SELECT x[1] $$ LANGUAGE sql");
+    try expect("SELECT polyf(ARRAY[2,4]), polyf(ARRAY[4.5, 7.7])", "2|4.5");
+    try run("DROP FUNCTION polyf(anyarray)");
+    try failsWith("CREATE FUNCTION polyf(x anyelement) RETURNS anyrange AS $$ SELECT NULL $$ LANGUAGE sql", error.InvalidFunctionDefinition, "cannot determine result data type");
+    try run("CREATE FUNCTION polyf(x anycompatible, y anycompatible) RETURNS anycompatiblearray AS $$ SELECT ARRAY[x, y] $$ LANGUAGE sql");
+    try expect("SELECT polyf(2, 4), polyf(2, 4.5)", "{2,4}|{2,4.5}");
+    try failsWith("SELECT polyf(2, point(1,2))", error.UndefinedFunction, "function polyf(integer, point) does not exist");
+    try expect("SELECT polyf('a', 'b')", "{a,b}");
+    try run("DROP FUNCTION polyf(anycompatible, anycompatible)");
+    try run("CREATE FUNCTION polyf(anyrange) RETURNS anymultirange AS 'SELECT multirange($1)' LANGUAGE sql");
+    try expect("SELECT polyf(int4range(1,10))", "{[1,10)}");
+    try failsWith("SELECT polyf(NULL)", error.TypeMismatch, "could not determine polymorphic type because input has type unknown");
+    try run("DROP FUNCTION polyf(anyrange)");
+    try run("CREATE FUNCTION polyf(anycompatiblerange) RETURNS anycompatiblemultirange AS 'SELECT multirange($1)' LANGUAGE sql");
+    try failsWith("SELECT polyf(NULL)", error.TypeMismatch, "could not determine polymorphic type anycompatiblerange because input has type unknown");
+    try run("DROP FUNCTION polyf(anycompatiblerange)");
+    // Family 1 must agree exactly.
+    try run("CREATE FUNCTION polyg(a anyelement, b anyelement) RETURNS anyelement AS 'SELECT $1' LANGUAGE sql");
+    try failsWith("SELECT polyg(1, 2.5)", error.UndefinedFunction, "function polyg(integer, numeric) does not exist");
+    try expect("SELECT polyg(1, '2')", "1");
+    try run("DROP FUNCTION polyg(anyelement, anyelement)");
+    // PL/pgSQL bodies, VARIADIC and sets in FROM.
+    try run("CREATE FUNCTION polyp(x anyelement) RETURNS anyarray AS $$ BEGIN RETURN ARRAY[x, x]; END $$ LANGUAGE plpgsql");
+    try expect("SELECT polyp(3), polyp('x'::text)", "{3,3}|{x,x}");
+    try run("CREATE FUNCTION polyv(VARIADIC anyarray) RETURNS anyelement AS 'SELECT $1[array_upper($1, 1)]' LANGUAGE sql");
+    try expect("SELECT polyv(1, 2, 3), polyv('a'::text, 'b')", "3|b");
+    try run("CREATE FUNCTION polys(a anyelement, n int) RETURNS SETOF anyelement AS $$ BEGIN FOR i IN 1..n LOOP RETURN NEXT a; END LOOP; END $$ LANGUAGE plpgsql");
+    try expect("SELECT * FROM polys(7, 2)", "7;7");
+    try run("CREATE FUNCTION anyctest(anycompatible, anycompatible) RETURNS anycompatible AS $$ SELECT greatest($1, $2) $$ LANGUAGE sql");
+    try expect("SELECT x, pg_typeof(x) FROM anyctest(11, 12.3) x", "12.3|numeric");
+    try expect("SELECT x, pg_typeof(x) FROM anyctest('11', '12.3') x", "12.3|text");
+}
+
 pub fn main() !void {
     try diagnostics();
     try schemas();
@@ -616,5 +674,6 @@ pub fn main() !void {
     try definers();
     try setFunctions();
     try transactionControl();
+    try polymorphism();
     std.debug.print("routines-sig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

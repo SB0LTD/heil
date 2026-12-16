@@ -63,6 +63,7 @@ const privilege_graph = @import("privilege_graph.sig");
 const routine_types = @import("routine_types.sig");
 const execute_privilege = @import("catalog_objects.sig").priv_execute;
 const storage = @import("storage.sig");
+const polymorphic = @import("polymorphic.sig");
 const Error = types.Error;
 
 pub const void_oid: u32 = 2278;
@@ -801,6 +802,8 @@ pub fn Catalog(comptime config: types.Config) type {
             /// Every supplied argument has exactly its parameter's type
             /// (func_get_detail's exact match; domains count as themselves).
             identical: bool = false,
+            /// A polymorphic parameter took an argument (round 2).
+            polymorphic: bool = false,
         };
 
         pub const Param = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, mode: u8 = 'i', default: bool = false, input: u8 = default_slot,
@@ -894,10 +897,21 @@ pub fn Catalog(comptime config: types.Config) type {
             }
             // Types.
             out.identical = supplied.len != 0;
+            // Polymorphic parameters (round 2, routines lane): their
+            // arguments must agree (check_generic_type_consistency).
+            var resolver: polymorphic.Resolver = .{};
             for (params, 0..) |param, position| {
                 const slot = out.slots[position];
                 if (slot == default_slot) continue;
                 if (slot == expanded_slot or suppliedOid(supplied[slot]) != param.oid) out.identical = false;
+                if (polymorphic.isPolymorphic(param.oid)) {
+                    out.polymorphic = true;
+                    if (slot == expanded_slot) {
+                        const element: u32 = if (param.oid == polymorphic.anyarray) polymorphic.anyelement else if (param.oid == polymorphic.anycompatiblearray) polymorphic.anycompatible else return false;
+                        for (supplied[out.expand_from..]) |arg| if (!resolver.add(element, polyArg(arg))) return false;
+                    } else if (!resolver.add(param.oid, polyArg(supplied[slot]))) return false;
+                    continue;
+                }
                 // A domain or enum parameter (domain-routines lane).
                 if (param.value) |typed| {
                     if (slot == expanded_slot) {
@@ -928,7 +942,14 @@ pub fn Catalog(comptime config: types.Config) type {
                     for (supplied[out.expand_from..]) |arg| if (!accepts(arg, element, &out.exact)) return false;
                 } else if (!accepts(supplied[slot], declared, &out.exact)) return false;
             }
+            if (out.polymorphic and !resolver.consistent()) return false;
             return true;
+        }
+
+        /// A supplied argument as a polymorphic resolution input.
+        pub fn polyArg(arg: Supplied) polymorphic.Arg {
+            if (arg.unknown or arg.ty == .unknown) return .{};
+            return polymorphic.known(arg.ty, arg.typmod);
         }
 
         /// An argument of exactly the candidate's types wins (PostgreSQL
@@ -1226,7 +1247,7 @@ pub fn Catalog(comptime config: types.Config) type {
         /// A built-in type, or an allocated OID: a composite type (B11
         /// wave 5, composite lane) that replay checks against the catalog.
         fn knownType(oid: u32) bool {
-            return types.typeFromOid(oid) != null or (oid >= 16384 and oid != 0xffffffff);
+            return types.typeFromOid(oid) != null or polymorphic.isPolymorphic(oid) or (oid >= 16384 and oid != 0xffffffff);
         }
 
         /// Whether `oid` names no built-in type (a composite type).
@@ -1390,7 +1411,9 @@ pub fn Catalog(comptime config: types.Config) type {
                 // A domain's or enum's array type (domain-routines lane):
                 // validateOp checks it against the catalog.
                 if (userTypeOid(out.arg_oids[index])) continue;
-                if (types.typeFromOid(out.arg_oids[index]) == null or types.elementData(types.typeFromOid(out.arg_oids[index]).?) == null) return error.InvalidChangeRecord;
+                const variadic_oid = out.arg_oids[index];
+                if (variadic_oid == polymorphic.anyarray or variadic_oid == polymorphic.anycompatiblearray) continue;
+                if (types.typeFromOid(variadic_oid) == null or types.elementData(types.typeFromOid(variadic_oid).?) == null) return error.InvalidChangeRecord;
             }
             for (out.param_modes[0..count]) |mode| if (mode == 't' and !out.retset) return error.InvalidChangeRecord;
             out.default_count = try ext.int(u8);

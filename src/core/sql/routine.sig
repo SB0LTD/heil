@@ -33,6 +33,7 @@ const catalog_objects = @import("catalog_objects.sig");
 const value_module = @import("value.sig");
 const messages = @import("messages.sig");
 const array_module = @import("array.sig");
+const polymorphic = @import("polymorphic.sig");
 const Error = types.Error;
 const Token = lexer.Token;
 
@@ -554,6 +555,22 @@ pub fn Routines(comptime config: types.Config) type {
         /// lane: CREATE resolves it). No arrays of user types.
         fn typeOrUser(cursor: *Cursor, pool: anytype) Error!Arg {
             const before = cursor.*;
+            // A polymorphic pseudo-type (round 2, routines lane), optionally
+            // pg_catalog-qualified.
+            if (cursor.current.kind == .word) {
+                var probe = cursor.*;
+                if (probe.is("pg_catalog")) {
+                    try probe.advance();
+                    if (try probe.takeSymbol(.dot)) {} else probe = cursor.*;
+                }
+                if (probe.current.kind == .word) if (polymorphic.oidOfName(probe.lexeme())) |oid| {
+                    try probe.advance();
+                    if (!probe.symbol(.dot) and !probe.symbol(.lbracket) and !probe.symbol(.lparen)) {
+                        cursor.* = probe;
+                        return .{ .oid = oid };
+                    }
+                };
+            }
             if (typeAt(cursor, pool)) |typed| return typed else |err| {
                 if (before.current.kind != .word and before.current.kind != .quoted_word) return err;
                 cursor.* = before;
@@ -650,6 +667,7 @@ pub fn Routines(comptime config: types.Config) type {
                 if (index != last_input) return error.InvalidFunctionDefinition;
                 // A user array type is checked at CREATE (domain-routines lane).
                 if (arg.user_type.named()) continue;
+                if (arg.oid == polymorphic.anyarray or arg.oid == polymorphic.anycompatiblearray) continue;
                 const data = types.typeFromOid(arg.oid) orelse return error.InvalidFunctionDefinition;
                 if (types.elementData(data) == null) return error.InvalidFunctionDefinition;
             }
@@ -757,7 +775,13 @@ pub fn Routines(comptime config: types.Config) type {
                         out.return_oid = routine_catalog.record_oid;
                     } else {
                         const before = cursor.*;
-                        if (typeAt(cursor, pool)) |ret| {
+                        var poly_probe = cursor.*;
+                        const poly_ret: ?Arg = if (cursor.current.kind == .word) (typeOrUser(&poly_probe, pool) catch null) else null;
+                        if (poly_ret != null and polymorphic.isPolymorphic(poly_ret.?.oid)) {
+                            cursor.* = poly_probe;
+                            out.return_oid = poly_ret.?.oid;
+                            out.return_typmod = -1;
+                        } else if (typeAt(cursor, pool)) |ret| {
                             out.return_oid = ret.oid;
                             out.return_typmod = ret.typmod;
                         } else |err| {

@@ -1322,6 +1322,7 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const routine: usize = @intCast(call.integer);
                 const columns = p.count - @intFromBool(p.ordinality);
+                if (call.symmetric) E.notePolymorphic(&self.pool.nodes, hook, call);
                 var sink: RoutineSink = .{ .query = self, .plan = p, .columns = columns, .list = .{ .start = @intCast(self.work.ref_low) } };
                 // A composite result yields one record per row (records
                 // lane), unless an inlined body gives the field columns.
@@ -1667,6 +1668,7 @@ pub fn Exec(comptime config: types.Config) type {
                     } else args[count] = try E.eval(ctx, item);
                     count += 1;
                 }
+                if (call.symmetric) E.notePolymorphic(&ctx.pool.nodes, hook, call);
                 const Adapter = struct {
                     sink: regex_eval.RegexEval(config, E).Sink,
                     open: bool = true,

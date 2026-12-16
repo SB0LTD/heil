@@ -133,6 +133,7 @@ const guc_catalog = @import("sql/guc_catalog.sig");
 const ssi_module = @import("sql/ssi.sig");
 const routine_catalog = @import("sql/routine_catalog.sig");
 const routine_types = @import("sql/routine_types.sig");
+const polymorphic = @import("sql/polymorphic.sig");
 const routine_module = @import("sql/routine.sig");
 const nested_module = @import("sql/nested.sig");
 const xml_eval_module = @import("sql/xml_eval.sig");
@@ -3532,6 +3533,9 @@ pub fn Database(comptime config: Config) type {
         routine_frame: ?*R.Frame = null,
         routine_depth: usize = 0,
         routine_nested: usize = 0,
+        /// The resolved argument types of the next polymorphic routine
+        /// call (round 2, routines lane; Session.routines.polymorphic).
+        poly_pending: PolyPending = .{},
         /// The last RAISE / ASSERT description, until a handler takes it
         /// (B11 wave 4: SQLSTATE, SQLERRM, GET STACKED DIAGNOSTICS).
         routine_diag: R.Diagnostics = .{},
@@ -25138,7 +25142,7 @@ pub fn Database(comptime config: Config) type {
             self.session.engine = &self.session_hook;
             // random() / setseed() (B11 wave 7, functions lane).
             self.session.prng = &self.sessionState().prng;
-            self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
+            self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition, .polymorphic = &routineHookPolymorphic };
             self.session.routines = &self.routine_hook;
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
             self.session.domains = &self.domain_hook;
@@ -30076,6 +30080,7 @@ pub fn Database(comptime config: Config) type {
             var built: RC.Routine = .{};
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
+            try self.polymorphicSignature(&built);
             const args = built.args();
             const name = definition.name.slice();
             if (self.objects.routineWriter(namespace, name, args, snap)) |other| return self.waitObject(slot, other);
@@ -30195,6 +30200,17 @@ pub fn Database(comptime config: Config) type {
             item.setting_count = definition.setting_count;
         }
 
+        /// check_valid_polymorphic_signature (round 2, routines lane): a
+        /// polymorphic result or OUT parameter needs an input of its family
+        /// to be deduced from (42P13).
+        fn polymorphicSignature(self: *Self, item: *const RC.Routine) Error!void {
+            const inputs = item.arg_oids[0..item.arg_count];
+            if (polymorphic.signatureDetail(item.return_oid, inputs)) |detail|
+                return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine result data type", .{}).detail("{s}", .{detail}).raise();
+            for (item.out_oids[0..item.out_count]) |oid| if (polymorphic.signatureDetail(oid, inputs)) |detail|
+                return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine result data type", .{}).detail("{s}", .{detail}).raise();
+        }
+
         /// DEFAULT expressions are analyzed at CREATE as in PostgreSQL:
         /// no column (42703), subquery (0A000) or aggregate (42803); the
         /// value must convert to the parameter by assignment (42804), and
@@ -30202,6 +30218,8 @@ pub fn Database(comptime config: Config) type {
         fn validateDefaults(self: *Self, item: *const RC.Routine) Error!void {
             var frame: R.Frame = .{};
             for (item.arg_count - item.default_count..item.arg_count) |input| {
+                // A polymorphic parameter's DEFAULT takes the call's type.
+                if (polymorphic.isPolymorphic(item.arg_oids[input])) continue;
                 const text = item.defaultText(input);
                 const column = self.columnOfOid(item.arg_oids[input], item.arg_typmods[input]);
                 const pool = self.workspace.pool();
@@ -30436,7 +30454,9 @@ pub fn Database(comptime config: Config) type {
         fn validateSql(self: *Self, definition: *const RC.Routine, frame: *R.Frame, snap: Snapshot) Error!void {
             const text_body = definition.body.slice();
             var statements: R.Statements = .{ .source = text_body };
-            const analyzable = true;
+            // A polymorphic body is parsed only (check_sql_fn_retval waits
+            // for the call's types, as PostgreSQL's validator does).
+            const analyzable = !polymorphic.anyPolymorphic(definition.arg_oids[0..definition.arg_count]);
             var final_type: ?types.Type = null;
             var final_typmod: i32 = -1;
             var final_types: [config.routine_args]types.Type = @splat(.unknown);
@@ -31278,7 +31298,8 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const args: [*]V.Cell = @ptrCast(@alignCast(args_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
-            const routine = &self.objects.routines[index];
+            var poly_local: RC.Routine = undefined;
+            const routine = self.hookRoutine(index, &poly_local);
             if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             for (0..count) |position| {
@@ -31295,7 +31316,8 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const given: [*]const V.Cell = @ptrCast(@alignCast(args_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
-            const routine = &self.objects.routines[index];
+            var poly_local: RC.Routine = undefined;
+            const routine = self.hookRoutine(index, &poly_local);
             if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             var args: [config.routine_args]V.Cell = undefined;
@@ -31376,6 +31398,54 @@ pub fn Database(comptime config: Config) type {
             return emit(sink, &row);
         }
 
+        /// A polymorphic call's argument types, kept until the hook runs.
+        pub const PolyPending = struct {
+            routine: usize = std.math.maxInt(usize),
+            count: u8 = 0,
+            args: [config.routine_args]polymorphic.Arg = @splat(.{}),
+        };
+
+        fn routineHookPolymorphic(ptr: *anyopaque, index: usize, types_ptr: *const anyopaque, count: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const given: [*]const polymorphic.Arg = @ptrCast(@alignCast(types_ptr));
+            const used = @min(count, config.routine_args);
+            self.poly_pending = .{ .routine = index, .count = @intCast(used) };
+            @memcpy(self.poly_pending.args[0..used], given[0..used]);
+        }
+
+        /// The routine a hook runs: for a pending polymorphic call, a copy
+        /// whose polymorphic argument, OUT and result types are the
+        /// concrete ones (PostgreSQL plans a polymorphic body per call
+        /// signature); else the catalog slot itself.
+        fn hookRoutine(self: *Self, index: usize, local: *RC.Routine) *const RC.Routine {
+            const routine = &self.objects.routines[index];
+            const pending = self.poly_pending;
+            self.poly_pending.routine = std.math.maxInt(usize);
+            if (pending.routine != index) return routine;
+            if (!polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count])) return routine;
+            const count = @min(@as(usize, pending.count), routine.arg_count);
+            const resolver = polymorphic.fromInputs(routine.arg_oids[0..count], pending.args[0..count]);
+            local.* = routine.*;
+            var failure: polymorphic.Failure = .none;
+            for (local.arg_oids[0..local.arg_count], local.arg_typmods[0..local.arg_count]) |*oid, *typmod| {
+                if (!polymorphic.isPolymorphic(oid.*)) continue;
+                const resolved = resolver.resolve(oid.*, &failure) orelse continue;
+                oid.* = polymorphic.typeOidOf(resolved);
+                typmod.* = resolved.typmod;
+            }
+            for (local.out_oids[0..local.out_count], local.out_typmods[0..local.out_count]) |*oid, *typmod| {
+                if (!polymorphic.isPolymorphic(oid.*)) continue;
+                const resolved = resolver.resolve(oid.*, &failure) orelse continue;
+                oid.* = polymorphic.typeOidOf(resolved);
+                typmod.* = resolved.typmod;
+            }
+            if (polymorphic.isPolymorphic(local.return_oid)) if (resolver.resolve(local.return_oid, &failure)) |resolved| {
+                local.return_oid = polymorphic.typeOidOf(resolved);
+                local.return_typmod = resolved.typmod;
+            };
+            return local;
+        }
+
         fn routineHookCall(ptr: *anyopaque, index: usize, args_ptr: *const anyopaque, count: usize, out_ptr: *anyopaque) Error!void {
             return routineHookDefaults(ptr, index, args_ptr, count, 0, out_ptr);
         }
@@ -31387,7 +31457,8 @@ pub fn Database(comptime config: Config) type {
             const given: [*]const V.Cell = @ptrCast(@alignCast(args_ptr));
             const out: *V.Cell = @ptrCast(@alignCast(out_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
-            const routine = &self.objects.routines[index];
+            var poly_local: RC.Routine = undefined;
+            const routine = self.hookRoutine(index, &poly_local);
             if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             var args: [config.routine_args]V.Cell = undefined;

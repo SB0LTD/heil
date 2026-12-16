@@ -37,6 +37,7 @@ const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
+const polymorphic = @import("polymorphic.sig");
 const FB = @import("functions_builtin.sig");
 const SD = @import("sequence_data.sig");
 const JS = @import("json_sets.sig");
@@ -12283,11 +12284,34 @@ pub fn Binder(comptime config: types.Config) type {
             // A domain or enum result (B11 wave 6, domain-routines lane):
             // the domain's value type and typmod (RowDescription reports
             // them; pg_typeof names the domain), an enum's own type.
-            const returned = routineValueType(context, routine.return_oid, routine.return_typmod);
+            // Polymorphic signatures (round 2, routines lane): resolve the
+            // inputs' and the result's concrete types from the arguments.
+            const poly = polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count]);
+            var resolver: polymorphic.Resolver = .{};
+            if (poly) {
+                const chosen_count = RC.callParams(routine, false, &params);
+                for (params[0..chosen_count], 0..) |param, param_at| {
+                    if (!polymorphic.isPolymorphic(param.oid)) continue;
+                    const slot = best_match.slots[param_at];
+                    if (slot == RC.default_slot) continue;
+                    if (slot == RC.expanded_slot) {
+                        const element: u32 = if (param.oid == polymorphic.anyarray) polymorphic.anyelement else polymorphic.anycompatible;
+                        for (supplied[best_match.expand_from..count]) |arg| _ = resolver.add(element, RC.polyArg(arg));
+                    } else _ = resolver.add(param.oid, RC.polyArg(supplied[slot]));
+                }
+                resolver.noteResult(routine.return_oid);
+                for (routine.out_oids[0..routine.out_count]) |oid| resolver.noteResult(oid);
+                _ = resolver.consistent();
+                const failure = resolver.enforce();
+                if (failure != .none) return polyFailure(context, &resolver, failure);
+            }
+            var poly_returned: ?routine_types.ValueType = null;
+            if (poly and polymorphic.isPolymorphic(routine.return_oid)) poly_returned = try polyValueType(context, &resolver, routine.return_oid);
+            const returned = poly_returned orelse routineValueType(context, routine.return_oid, routine.return_typmod);
             const scalar_user = if (returned) |typed| typed.scalarUser() else false;
-            const composite_result = RC.userTypeOid(routine.return_oid) and !scalar_user;
+            const composite_result = (RC.userTypeOid(routine.return_oid) or (poly_returned != null and poly_returned.?.ty == .record)) and !scalar_user;
             const record_result = !from and (routine.return_oid == routine_catalog.record_oid or composite_result);
-            const result: types.DataType = if (routine.return_oid == routine_catalog.record_oid) (if (from) .text else .record) else if (composite_result) .record else if (scalar_user) types.dataTypeOf(returned.?.ty) else types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
+            const result: types.DataType = if (routine.return_oid == routine_catalog.record_oid) (if (from) .text else .record) else if (composite_result) .record else if (scalar_user or poly_returned != null) types.dataTypeOf(returned.?.ty) else types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
             // A void routine's value is the void type (B11 wave 5): NULL from
             // a SQL body, an empty value from PL/pgSQL, as in PostgreSQL.
             // One bound argument per input, in parameter order: converted
@@ -12296,7 +12320,7 @@ pub fn Binder(comptime config: types.Config) type {
             var head: u16 = none;
             var tail: u16 = none;
             for (0..routine.arg_count) |input| {
-                const typed = routineValueType(context, routine.arg_oids[input], -1) orelse return error.UndefinedFunction;
+                const typed = if (poly and polymorphic.isPolymorphic(routine.arg_oids[input])) try polyValueType(context, &resolver, routine.arg_oids[input]) else routineValueType(context, routine.arg_oids[input], -1) orelse return error.UndefinedFunction;
                 const to = typed.ty;
                 const slot = best_match.slots[input];
                 const bound: u16 = if (slot == RC.default_slot)
@@ -12328,7 +12352,11 @@ pub fn Binder(comptime config: types.Config) type {
             n.func = .routine;
             n.integer = @intCast(chosen);
             n.ty = types.typeOfData(result);
-            n.typmod = if (result == .record) (if (composite_result) @as(i32, @intCast(routine.return_oid)) else -1) else if (scalar_user) returned.?.typmod else routine.return_typmod;
+            n.typmod = if (poly_returned) |typed| typed.typmod else if (result == .record) (if (composite_result) @as(i32, @intCast(routine.return_oid)) else -1) else if (scalar_user) returned.?.typmod else routine.return_typmod;
+            // The routine hook binds a polymorphic body with the arguments'
+            // types (Node.symmetric marks such a call; it is BETWEEN's flag
+            // and unused by function nodes).
+            n.symmetric = poly;
             if (scalar_user and !from) {
                 n.nominal = returned.?.domain;
                 n.nominal_array = returned.?.kind == .domain_array;
@@ -12341,6 +12369,8 @@ pub fn Binder(comptime config: types.Config) type {
             // A record result runs through the routine hook too (an inlined
             // body yields one column).
             if (record_result) return;
+            // A polymorphic body is bound per call by the routine hook.
+            if (poly) return;
             for (context.inline_calls) |entry| {
                 if (entry.node == node_id and entry.routine == chosen) {
                     n.c = try bindInlineBody(context, routine, entry, from);
@@ -12349,7 +12379,38 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        /// The value type of routine signature type `oid` (B11 wave 6,
+        /// The concrete value type of polymorphic signature type `oid`
+        /// (round 2, routines lane).
+        fn polyValueType(context: *const Context, resolver: *const polymorphic.Resolver, oid: u32) Error!routine_types.ValueType {
+            var failure: polymorphic.Failure = .none;
+            const resolved = resolver.resolve(oid, &failure) orelse return polyFailure(context, resolver, if (failure == .none) .unknown_family1 else failure);
+            return polymorphic.valueType(resolved);
+        }
+
+        /// The resolver of a bound polymorphic call: its arguments are
+        /// one per input, already of the resolved types.
+        fn callResolver(context: *const Context, routine: *const RC.Routine, call: *const ast.Node) polymorphic.Resolver {
+            var args: [config.routine_args]polymorphic.Arg = @splat(.{});
+            var item = call.b;
+            var position: usize = 0;
+            while (item != none and position < routine.arg_count) : ({
+                item = context.node(item).next;
+                position += 1;
+            }) {
+                const arg = context.node(item);
+                args[position] = polymorphic.known(arg.ty, arg.typmod);
+            }
+            return polymorphic.fromInputs(routine.arg_oids[0..position], args[0..position]);
+        }
+
+        noinline fn polyFailure(context: *const Context, resolver: *const polymorphic.Resolver, failure: polymorphic.Failure) Error {
+            return switch (failure) {
+                .no_array, .no_range, .no_multirange => fail(context, error.UndefinedObject).message("{s} {s}", .{ polymorphic.failureMessage(failure), typeDisplayName(resolver.failedElement()) }).raise(),
+                else => fail(context, error.TypeMismatch).message("{s}", .{polymorphic.failureMessage(failure)}).raise(),
+            };
+        }
+
+        /// The value type of the routine signature type `oid` (B11 wave 6,
         /// domain-routines lane): a domain's value type and typmod with the
         /// domain, an enum's own type, a composite type's record.
         fn routineValueType(context: *const Context, oid: u32, typmod: i32) ?routine_types.ValueType {
@@ -15427,10 +15488,15 @@ pub fn Binder(comptime config: types.Config) type {
             } else {
                 const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
                 try roomColumns(context, p, columns + @intFromBool(item.ordinality));
+                // Polymorphic result columns (round 2): resolved from the
+                // bound (converted) arguments.
+                var resolver: polymorphic.Resolver = .{};
+                const poly = polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count]);
+                if (poly) resolver = callResolver(context, routine, context.node(item.function));
                 for (0..columns) |column| {
                     const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
                     const typmod = if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod;
-                    const typed = routineValueType(context, oid, typmod) orelse return error.UnsupportedStatement;
+                    const typed = if (poly and polymorphic.isPolymorphic(oid)) try polyValueType(context, &resolver, oid) else routineValueType(context, oid, typmod) orelse return error.UnsupportedStatement;
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
                     p.tys[column] = typed.ty;
                     p.typmods[column] = typed.typmod;

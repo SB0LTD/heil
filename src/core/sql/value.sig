@@ -388,6 +388,10 @@ pub const RoutineHook = struct {
     /// Rows of a REFERENCING transition table (B11 wave 5): `code` is the
     /// firing trigger's window * 2 + 1 for OLD TABLE (+ 0 for NEW TABLE).
     transition: ?*const fn (ptr: *anyopaque, code: u64, sink: *anyopaque, emit: *const fn (sink: *anyopaque, cells: *const anyopaque) Error!void) Error!void = null,
+    /// Before the next call of a polymorphic routine (round 2, routines
+    /// lane): its arguments' resolved types (`arg_types`: `count`
+    /// polymorphic.Arg), which the Database binds the body with.
+    polymorphic: ?*const fn (ptr: *anyopaque, routine: usize, arg_types: *const anyopaque, count: usize) void = null,
 };
 
 pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,
