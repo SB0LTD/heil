@@ -750,7 +750,74 @@ fn constraintsAndCollations() !void {
     try sameState(&.{"SELECT attname, attcollation FROM pg_attribute WHERE attrelid = 'k8'::regclass AND attnum > 0"});
 }
 
+// ---- Relation settings (tableddl lane) ----------------------------------------
+
+fn relationSettings() !void {
+    reset();
+    try run("CREATE UNLOGGED TABLE ul(a INT PRIMARY KEY, b TEXT)");
+    const persistence = "SELECT relname, relpersistence FROM pg_class WHERE relname IN ('ul', 'ul_pkey', 'lg') ORDER BY 1";
+    try expect(persistence, "ul|u;ul_pkey|u");
+    try sameState(&.{persistence});
+    try run("ALTER TABLE ul SET LOGGED");
+    try expect(persistence, "ul|p;ul_pkey|p");
+    try run("ALTER TABLE ul SET UNLOGGED");
+    try run("CREATE TABLE lg(x INT REFERENCES ul)");
+    try run("ALTER TABLE ul SET LOGGED");
+    try rejects("ALTER TABLE ul SET UNLOGGED", error.InvalidTableDefinition, persistence, "lg|p;ul|p;ul_pkey|p");
+    // Storage parameters: SET merges, RESET removes, both validated.
+    const options = "SELECT reloptions FROM pg_class WHERE relname = 'ul'";
+    try run("ALTER TABLE ul SET (fillfactor = 50, autovacuum_enabled = false)");
+    try expect(options, "{fillfactor=50,autovacuum_enabled=false}");
+    try run("ALTER TABLE ul SET (fillfactor = 70)");
+    try expect(options, "{fillfactor=70,autovacuum_enabled=false}");
+    try rejects("ALTER TABLE ul SET (security_barrier = off)", error.InvalidParameterValue, options, "{fillfactor=70,autovacuum_enabled=false}");
+    try rejects("ALTER TABLE ul SET (fillfactor = 5)", error.InvalidParameterValue, options, "{fillfactor=70,autovacuum_enabled=false}");
+    try run("ALTER TABLE ul RESET (fillfactor)");
+    try expect(options, "{autovacuum_enabled=false}");
+    try sameState(&.{ options, persistence });
+    try run("ALTER TABLE ul RESET (autovacuum_enabled)");
+    try expect(options, "NULL");
+    try sameState(&.{options});
+    // Rolled back with its transaction.
+    const tx = try db.begin();
+    try statement(tx, "ALTER TABLE ul SET (fillfactor = 20)");
+    try same(try rows(tx, options), "{fillfactor=20}");
+    db.abort(tx);
+    try expect(options, "NULL");
+    // CLUSTER ON and REPLICA IDENTITY.
+    try run("CREATE INDEX ul_b ON ul(b)");
+    const clustered = "SELECT c.relname, i.indisclustered, i.indisreplident FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'ul'::regclass ORDER BY 1";
+    try run("ALTER TABLE ul CLUSTER ON ul_b");
+    try expect(clustered, "ul_b|t|f;ul_pkey|f|f");
+    try run("ALTER TABLE ul SET WITHOUT CLUSTER, REPLICA IDENTITY USING INDEX ul_pkey");
+    try expect(clustered, "ul_b|f|f;ul_pkey|f|t");
+    try expect("SELECT relreplident FROM pg_class WHERE relname = 'ul'", "i");
+    try rejects("ALTER TABLE ul REPLICA IDENTITY USING INDEX ul_b", error.WrongObjectType, clustered, "ul_b|f|f;ul_pkey|f|t");
+    try rejects("ALTER TABLE ul CLUSTER ON nope", error.UndefinedObject, clustered, "ul_b|f|f;ul_pkey|f|t");
+    try run("ALTER TABLE ul REPLICA IDENTITY FULL, SET WITHOUT OIDS");
+    try expect("SELECT relreplident FROM pg_class WHERE relname = 'ul'", "f");
+    try sameState(&.{ clustered, "SELECT relreplident FROM pg_class WHERE relname = 'ul'" });
+    // Attribute options follow their column.
+    const attoptions = "SELECT attname, attoptions FROM pg_attribute WHERE attrelid = 'ul'::regclass AND attnum > 0 ORDER BY attnum";
+    try run("ALTER TABLE ul ALTER COLUMN b SET (n_distinct = 5, pg_attver = '0/1')");
+    try expect(attoptions, "a|NULL;b|{n_distinct=5}");
+    try rejects("ALTER TABLE ul ALTER COLUMN b SET (x.n_distinct = 1)", error.InvalidParameterValue, attoptions, "a|NULL;b|{n_distinct=5}");
+    try rejects("ALTER TABLE ul ALTER COLUMN b SET (nope = 1)", error.InvalidParameterValue, attoptions, "a|NULL;b|{n_distinct=5}");
+    try run("ALTER TABLE ul ADD COLUMN c INT");
+    try run("ALTER TABLE ul DROP COLUMN a CASCADE");
+    try expect(attoptions, "b|{n_distinct=5};c|NULL");
+    try sameState(&.{attoptions});
+    try run("ALTER TABLE ul ALTER COLUMN b RESET (n_distinct)");
+    try expect(attoptions, "b|NULL;c|NULL");
+    // Partitioned tables have no storage of their own.
+    try run("CREATE TABLE pt(a INT) PARTITION BY RANGE (a)");
+    try rejects("ALTER TABLE pt SET LOGGED", error.WrongObjectType, options, "NULL");
+    try rejects("ALTER TABLE pt SET (fillfactor = 50)", error.WrongObjectType, options, "NULL");
+    try rejects("CREATE UNLOGGED TABLE pu(a INT) PARTITION BY RANGE (a)", error.UnsupportedStatement, options, "NULL");
+}
+
 pub fn main() !void {
+    try relationSettings();
     try alterColumnType();
     try alterTypeTransactions();
     try craftedRewrites();

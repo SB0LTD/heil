@@ -43,6 +43,7 @@ const JS = @import("json_sets.sig");
 const IC = @import("index_catalog.sig");
 const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
+const RS = @import("rel_settings.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -789,6 +790,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// table (wave 6 planner): the engine binds the statement again
             /// for every descendant and alters it the same way.
             family_type: bool = false,
+            /// extras.reloptions holds the table's settings list after the
+            /// statement (rel_settings.sig): the engine records it.
+            settings: bool = false,
         };
 
         /// Storage of one Bound.create_table or Bound.alter_table.
@@ -915,6 +919,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// types never search the temporary schema.
             temp_namespace: u32 = 0,
             temp_creation: bool = false,
+            /// Tables' storage parameters and settings (rel_settings.sig;
+            /// tableddl lane): ALTER TABLE SET / RESET and the persistence
+            /// and replica identity read them (null: none recorded).
+            rel_options: ?*const S.RelOptionPool = null,
             relation_path: ?[]const u32 = null,
             /// pg_temp / pg_temp_N qualifiers (null: none resolve).
             temp_schema: ?TempSchema = null,
@@ -17410,7 +17418,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // System namespaces are not writable here.
                     if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
                     // ON COMMIT belongs to temporary tables (42P16, F531).
-                    if (create.on_commit != null and (context.temp_namespace == 0 or namespace != context.temp_namespace)) return error.InvalidTableDefinition;
+                    if (create.on_commit != null and (context.temp_namespace == 0 or namespace != context.temp_namespace)) return fail(context, error.InvalidTableDefinition).message("ON COMMIT can only be used on temporary tables", .{}).raise();
                     const plain = plainTableDefinition(context.pool, create);
                     if (postgres_acl) {
                         const privilege = context.namespace_create.?;
@@ -17439,6 +17447,15 @@ pub fn Binder(comptime config: types.Config) type {
                     const on_commit: u8 = if (create.on_commit) |action| @intFromEnum(action) else 0;
                     var reloptions: S.RelOptions = .{};
                     try bindRelOptions(context, create.options[0..create.option_count], &reloptions);
+                    if (create.unlogged) {
+                        if (create.partition_by != .none) return fail(context, error.UnsupportedStatement).message("partitioned tables cannot be unlogged", .{}).raise();
+                        if (namespace == context.temp_namespace and context.temp_namespace != 0) return fail(context, error.InvalidTableDefinition).message("only temporary relations may be created in temporary schemas", .{}).raise();
+                        const item = RS.persistence_key ++ "=u";
+                        if (reloptions.len + item.len + 1 > reloptions.bytes.len) return error.ProgramLimitExceeded;
+                        @memcpy(reloptions.bytes[reloptions.len..][0..item.len], item);
+                        reloptions.bytes[reloptions.len + item.len] = 0;
+                        reloptions.len += item.len + 1;
+                    }
                     if (create.as_query != none or create.partition_of != null) {
                         if (create.partition_of) |parent| try bindPartitionOf(context, create, table_name, namespace, parent, bound) else try bindCreateAs(context, create, table_name, namespace, bound);
                         if (bound.* == .create_table) {
@@ -18559,6 +18576,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .view_options => return error.WrongObjectType,
                 else => {},
             };
+            if (context.family_target == null) try settingsRelkind(context, alter, index);
             if (kind != 'r' and !(kind == 'p' and type_only)) return error.WrongObjectType;
             const entry = &context.tables[index];
             if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
@@ -18867,6 +18885,8 @@ pub fn Binder(comptime config: types.Config) type {
                     clearNotNull(out, position);
                 },
                 .legacy_attribute_options => {},
+                // Relation settings: bindSettings after the column changes.
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .without_oids, .column_settings => {},
                 .add_constraint => |constraint_index| {
                     const definition = &alter.constraints[constraint_index];
                     // A family member gets an inheritable CHECK added to the
@@ -19225,7 +19245,196 @@ pub fn Binder(comptime config: types.Config) type {
                 },
             };
             if (has_legacy_options) try checkLegacyAttributeColumns(context, alter, out.columns[0..out.count]);
+            if (context.family_target == null) try bindSettings(context, alter, entry, out);
             return;
+        }
+
+        /// The relkind checks of the settings actions (tableddl lane):
+        /// partitioned tables have no storage of their own.
+        fn settingsRelkind(context: *const Context, alter: *const Ast.AlterTable, index: usize) Error!void {
+            const entry = &context.tables[index];
+            if (entry.relkind != 'p') return;
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                .set_persistence => |unlogged| return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ if (unlogged) "SET UNLOGGED" else "SET LOGGED", entry.name.slice() })
+                    .detail("This operation is not supported for partitioned tables.", .{}).raise(),
+                .table_options => |options| if (!options.reset) return fail(context, error.WrongObjectType).message("cannot specify storage parameters for a partitioned table", .{})
+                    .hint("Specify storage parameters for its leaf partitions instead.", .{}).raise(),
+                .cluster_on => return fail(context, error.WrongObjectType).message("cannot mark index clustered in partitioned table", .{}).raise(),
+                .without_cluster => return fail(context, error.WrongObjectType).message("ALTER action SET WITHOUT CLUSTER cannot be performed on relation \"{s}\"", .{entry.name.slice()})
+                    .detail("This operation is not supported for partitioned tables.", .{}).raise(),
+                else => {},
+            };
+        }
+
+        /// The persistence of a table: 't' temporary, 'u' unlogged, 'p'.
+        fn tablePersistence(context: *const Context, table: *const S.Table) u8 {
+            if (context.temp_namespace != 0 and table.namespace == context.temp_namespace) return 't';
+            const pool = context.rel_options orelse return 'p';
+            const setting = RS.find(pool.find(table.oid), RS.persistence_key) orelse return 'p';
+            return if (setting.len == 1) setting[0] else 'p';
+        }
+
+        /// An index of the table by name: its own indexes and the indexes
+        /// of its PRIMARY KEY / UNIQUE constraints. Null when absent; true
+        /// when it is unique.
+        fn tableIndexNamed(context: *const Context, entry: *const S.Table, out: *const AlterTable, name: []const u8) ?bool {
+            _ = context;
+            for (entry.indexes[0..entry.index_count]) |*index| if (types.same(index.name.slice(), name)) return index.unique;
+            for (out.constraints[0..out.constraint_count]) |*constraint| {
+                if ((constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion) and types.same(constraint.name.slice(), name)) return constraint.kind != .exclusion;
+            }
+            if (entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(objectName(entry.name.slice(), "", "pkey").slice(), name)) return true;
+            return null;
+        }
+
+        /// The settings actions of ALTER TABLE (rel_settings.sig; tableddl
+        /// lane): SET LOGGED / UNLOGGED, SET / RESET (storage parameters),
+        /// CLUSTER ON / SET WITHOUT CLUSTER, REPLICA IDENTITY, SET WITHOUT
+        /// OIDS and a column's SET / RESET (attribute options). The table's
+        /// list is carried over the statement's column changes first.
+        fn bindSettings(context: *const Context, alter: *const Ast.AlterTable, entry: *const S.Table, out: *AlterTable) Error!void {
+            const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
+            var any = current.len != 0;
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .column_settings => any = true,
+                else => {},
+            };
+            if (!any) return;
+            var lists: [2][2 * S.reloptions_capacity]u8 = undefined;
+            var which: usize = 0;
+            var list: RS.Builder = .{ .out = &lists[0] };
+            try RS.remapColumns(current, out.sources[0..out.count], entry.column_count, &list);
+            const Step = struct {
+                fn swap(both: *[2][2 * S.reloptions_capacity]u8, at: *usize, from: *RS.Builder) RS.Builder {
+                    at.* ^= 1;
+                    _ = from;
+                    return .{ .out = &both[at.*] };
+                }
+            };
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                .set_persistence => |unlogged| {
+                    const own = tablePersistence(context, entry);
+                    if (own == 't') return fail(context, error.InvalidTableDefinition).message("cannot change logged status of table \"{s}\" because it is temporary", .{entry.name.slice()}).raise();
+                    if ((own == 'u') == unlogged) continue;
+                    try persistenceReferences(context, entry, out, unlogged);
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.persistence_key, if (unlogged) "u" else null, &next);
+                    list = next;
+                },
+                .table_options => |options| {
+                    const given = alter.options[options.first..][0..options.count];
+                    if (!options.reset) {
+                        var validated: S.RelOptions = .{};
+                        try bindRelOptions(context, given, &validated);
+                        var items: RS.Items = .{ .bytes = validated.slice() };
+                        while (items.next()) |item| {
+                            const equals = std.mem.indexOfScalar(u8, item, '=') orelse continue;
+                            var next = Step.swap(&lists, &which, &list);
+                            try RS.put(list.slice(), item[0..equals], item[equals + 1 ..], &next);
+                            list = next;
+                        }
+                        continue;
+                    }
+                    for (given) |*option| {
+                        if (option.space) |space| {
+                            const ns = toName(context, space);
+                            if (!types.same(ns.slice(), "toast")) return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{ns.slice()}).raise();
+                            continue;
+                        }
+                        var next = Step.swap(&lists, &which, &list);
+                        try RS.put(list.slice(), toName(context, option.name).slice(), null, &next);
+                        list = next;
+                    }
+                },
+                .cluster_on => |ident| {
+                    const name = toName(context, ident);
+                    _ = tableIndexNamed(context, entry, out, name.slice()) orelse return fail(context, error.UndefinedObject).message("index \"{s}\" for table \"{s}\" does not exist", .{ name.slice(), entry.name.slice() }).raise();
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.cluster_key, name.slice(), &next);
+                    list = next;
+                },
+                .without_cluster => {
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.cluster_key, null, &next);
+                    list = next;
+                },
+                .replica_identity => |*replica| {
+                    var index_name: ?[]const u8 = null;
+                    var name: V.Name = .{};
+                    if (replica.kind == 'i') {
+                        name = toName(context, replica.index);
+                        const unique = tableIndexNamed(context, entry, out, name.slice()) orelse return fail(context, error.UndefinedObject).message("index \"{s}\" for table \"{s}\" does not exist", .{ name.slice(), entry.name.slice() }).raise();
+                        if (!unique) return fail(context, error.WrongObjectType).message("cannot use non-unique index \"{s}\" as replica identity", .{name.slice()}).raise();
+                        index_name = name.slice();
+                    }
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.replica_key, if (replica.kind == 'd') null else &[_]u8{replica.kind}, &next);
+                    list = next;
+                    next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.replica_index_key, index_name, &next);
+                    list = next;
+                },
+                .column_settings => |*settings| {
+                    const column_name = toName(context, settings.column);
+                    const position = alterColumn(out, column_name.slice()) orelse
+                        return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column_name.slice(), out.name.slice() }).raise();
+                    for (alter.options[settings.first..][0..settings.count]) |*option| {
+                        if (option.space) |space| return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{toName(context, space).slice()}).raise();
+                        const name = toName(context, option.name);
+                        // The reserved version key is kept by the engine.
+                        if (types.same(name.slice(), "pg_attver")) continue;
+                        const known = types.same(name.slice(), "n_distinct") or types.same(name.slice(), "n_distinct_inherited");
+                        if (!known) return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{name.slice()}).raise();
+                        var value_buffer: [64]u8 = undefined;
+                        var setting: ?[]const u8 = null;
+                        if (!settings.reset) {
+                            const raw = if (option.has_value) option.value.slice(context.source) else "true";
+                            const sign: []const u8 = if (option.negative) "-" else "";
+                            const text = std.fmt.bufPrint(&value_buffer, "{s}{s}", .{ sign, raw }) catch return error.ProgramLimitExceeded;
+                            const number = relOptionNumber(text) orelse return fail(context, error.InvalidParameterValue).message("invalid value for floating point option \"{s}\": {s}", .{ name.slice(), text }).raise();
+                            if (number < -1.0) return fail(context, error.InvalidParameterValue).message("value {s} out of bounds for option \"{s}\"", .{ text, name.slice() })
+                                .detail("Valid values are between \"-1.000000\" and \"179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.000000\".", .{}).raise();
+                            setting = text;
+                        }
+                        var next = Step.swap(&lists, &which, &list);
+                        try RS.putColumnOption(list.slice(), position + 1, name.slice(), setting, &next);
+                        list = next;
+                    }
+                },
+                else => {},
+            };
+            const final = list.slice();
+            if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+            @memcpy(out.extras.reloptions.bytes[0..final.len], final);
+            out.extras.reloptions.len = @intCast(final.len);
+            out.settings = true;
+        }
+
+        /// SET LOGGED needs every table its foreign keys reference to be
+        /// permanent; SET UNLOGGED needs no permanent table to reference it
+        /// (PostgreSQL's ATPrepChangePersistence; self-references aside).
+        fn persistenceReferences(context: *const Context, entry: *const S.Table, out: *const AlterTable, unlogged: bool) Error!void {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            if (!unlogged) {
+                for (out.constraints[0..out.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.ref_oid == entry.oid or constraint.ref_oid == 0) continue;
+                    for (slots[0..count]) |slot| {
+                        const other = &context.tables[slot];
+                        if (other.oid != constraint.ref_oid) continue;
+                        if (tablePersistence(context, other) != 'p') return fail(context, error.InvalidTableDefinition).message("could not change table \"{s}\" to logged because it references unlogged table \"{s}\"", .{ entry.name.slice(), other.name.slice() }).raise();
+                    }
+                }
+                return;
+            }
+            for (slots[0..count]) |slot| {
+                const other = &context.tables[slot];
+                if (other.oid == entry.oid) continue;
+                for (other.constraints[0..other.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.ref_oid != entry.oid) continue;
+                    if (tablePersistence(context, other) == 'p') return fail(context, error.InvalidTableDefinition).message("could not change table \"{s}\" to unlogged because it references logged table \"{s}\"", .{ entry.name.slice(), other.name.slice() }).raise();
+                }
+            }
         }
 
         /// What a local column named like an inherited column keeps when

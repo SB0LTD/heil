@@ -3846,6 +3846,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         noinline fn replayAlterTable(db: anytype, reader: *Reader, tag: u8, csn: u64, row: *V.Row, region: *types.ValueBytes) Error!void {
             const table = try tableByOid(db, try reader.int(u32));
+            // The record's op 157 (if any) carries the table's whole
+            // settings list after the ALTER (tableddl lane: RESET can
+            // empty it).
+            try db.rel_options.set(table.oid, &.{}, db.liveTables());
             var definition: Definition = .{ .oid = table.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
             try decodeDefinition(reader, &definition);
             const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);

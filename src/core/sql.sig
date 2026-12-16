@@ -143,6 +143,7 @@ const AclRules = @import("sql/acl_update.sig");
 const operator_catalog = @import("sql/operator_catalog.sig");
 const index_operator_catalog = @import("sql/index_operator_catalog.sig");
 const array_module = @import("sql/array.sig");
+const rel_settings = @import("sql/rel_settings.sig");
 const text_search_module = @import("sql/text_search.sig");
 /// Client messages (B11 wave 6, messages lane).
 pub const messages = @import("sql/messages.sig");
@@ -5838,6 +5839,7 @@ pub fn Database(comptime config: Config) type {
                 .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = self.tables[0..], .catalog = &self.catalog, .snapshot = snap, .pool = self.workspace.pool(), .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
                 .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null, .ddl = &self.ddl,
                 .composite_types = if (self.dialect == .postgres) &self.catalog_objects else null,
+                .rel_options = &self.rel_options,
                 .namespace_usage = .{ .ptr = self, .check = &bindNamespaceUsage },
                 .namespace_create = .{ .ptr = self, .check = &bindNamespaceCreate },
                 .report = &self.messages, .notices = &self.pending_notices };
@@ -19514,8 +19516,12 @@ pub fn Database(comptime config: Config) type {
             acl: Cell = .null_value,
             /// An index's access method (0: btree).
             access: u32 = 0,
-            /// relpersistence: 'p' permanent, 't' temporary (F531).
+            /// relpersistence: 'p' permanent, 't' temporary (F531), 'u'
+            /// unlogged (tableddl lane).
             temporary: bool = false,
+            unlogged: bool = false,
+            /// relreplident (0: the relkind's default; tableddl lane).
+            replica: u8 = 0,
             /// A view's options (B11 wave 6).
             reloptions: Cell = .null_value,
         };
@@ -19526,14 +19532,14 @@ pub fn Database(comptime config: Config) type {
                 'i', 'I' => if (properties.access != 0) properties.access else catalog_module.btree_access_method,
                 else => 0,
             };
-            const identity: u8 = switch (kind) { 'r', 'p', 'm' => 'd', else => 'n' };
+            const identity: u8 = if (properties.replica != 0) properties.replica else switch (kind) { 'r', 'p', 'm' => 'd', else => 'n' };
             // Relations use the database's tablespace and inline value
             // storage. The current engine has no typed table definitions.
             try sink.add(&.{
                 intCell(oid), nameCell(name), intCell(namespace), .{ .pg_internal_char = kind }, intCell(@intCast(columns)),
                 intCell(properties.checks), boolCell(properties.has_index), boolCell(properties.has_rule), boolCell(properties.has_trigger),
                 boolCell(properties.security & CO.rls_enabled != 0), boolCell(properties.security & CO.rls_forced != 0), boolCell(properties.partition),
-                intCell(0), intCell(0), .{ .pg_internal_char = if (properties.temporary) 't' else 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
+                intCell(0), intCell(0), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
                 // This engine does not use pages, visibility maps or native
                 // PostgreSQL transaction IDs. It has no ANALYZE row estimate.
                 intCell(properties.row_type), intCell(properties.owner),
@@ -19591,14 +19597,15 @@ pub fn Database(comptime config: Config) type {
         /// written (CREATE TABLE ... WITH).
         fn tableOptionsCell(self: *const Self, table: *const S.Table) Error!Cell {
             const bytes = self.rel_options.find(table.oid);
-            var count: usize = 0;
-            for (bytes) |byte| count += @intFromBool(byte == 0);
+            const count = rel_settings.publicCount(bytes);
+            if (count == 0) return .null_value;
             var out: V.Text = .{};
             var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
             shape.dims[0] = @intCast(count);
             var writer = try V.Arrays.Writer.begin(&out, &shape);
             var items = std.mem.splitScalar(u8, bytes[0 .. bytes.len - 1], 0);
             while (items.next()) |item| {
+                if (rel_settings.internal(item)) continue;
                 var cell: Cell = .{ .text = .{} };
                 R.setText(&cell.text, item);
                 try writer.append(&cell);
@@ -19618,6 +19625,8 @@ pub fn Database(comptime config: Config) type {
                 // Every table and view has a row type (records lane).
                 .row_type = if (row_types.hasRowType(table.relkind)) row_types.rowTypeOf(table.oid) else 0,
                 .temporary = self.temporaryNamespace(table.namespace),
+                .unlogged = self.unloggedTable(table.oid),
+                .replica = if (self.relSetting(table.oid, rel_settings.replica_key)) |value| value[0] else 0,
             };
             if (properties.partition) properties.partition_bound = try self.partitionBoundText(table, snapshot, session_values);
             if (table.relkind == 'v') properties.reloptions = try viewOptionsCell(table) else if (self.rel_options.find(table.oid).len != 0) properties.reloptions = try self.tableOptionsCell(table);
@@ -19669,6 +19678,8 @@ pub fn Database(comptime config: Config) type {
             /// A domain column's domain (or domain array) type: atttypid,
             /// with atttypmod -1 (domains lane).
             domain: u32 = 0,
+            /// attoptions (ALTER COLUMN SET (...); tableddl lane).
+            options: Cell = .null_value,
         };
 
         fn attributeRow(sink: *X.RowSink, relation: i64, name: []const u8, data_type: DataType, typmod: i32, ordinal: i64, metadata: AttributeMetadata) Error!void {
@@ -19692,7 +19703,7 @@ pub fn Database(comptime config: Config) type {
                 .{ .pg_internal_char = metadata.generated }, boolCell(metadata.has_expression),
                 intCell(if (metadata.no_collation) 0 else if (metadata.collation != 0) metadata.collation else collation.typeCollation(types.typeOfData(data_type))), intCell(info.len),
                 .{ .pg_internal_char = info.alignment }, .null_value, .{ .pg_internal_char = types.typeStorage(data_type) },
-                boolCell(metadata.local), intCell(metadata.inherited_count), .null_value, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
+                boolCell(metadata.local), intCell(metadata.inherited_count), metadata.options, .null_value, .{ .pg_internal_char = 0 }, boolCell(false), .null_value, metadata.acl,
             });
         }
 
@@ -20363,7 +20374,7 @@ pub fn Database(comptime config: Config) type {
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes()));
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
-                            try classRow(sink, entry.oid, entry.name, table.namespace, 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace) });
+                            try classRow(sink, entry.oid, entry.name, table.namespace, 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace), .unlogged = self.unloggedTable(table.oid) });
                         }
                     },
                     .pg_index => {
@@ -20445,6 +20456,7 @@ pub fn Database(comptime config: Config) type {
                                     .acl = if (sink.referencesColumn(catalog_module.pg_attribute_acl_column)) try self.columnAcl(table.oid, index, snapshot, sink.valueBytes()) else .null_value,
                                     .collation = column.collation,
                                     .domain = column.domain,
+                                    .options = try self.columnOptionsCell(oid, attnum),
                                 });
                             },
                             .pg_attrdef => if (has_expression) {
@@ -20683,8 +20695,8 @@ pub fn Database(comptime config: Config) type {
             try sink.add(&.{
                 intCell(entry.oid), intCell(table.oid), intCell(@intCast(width)), intCell(@intCast(entry.keys.len)),
                 boolCell(entry.unique), boolCell(entry.nullsNotDistinct()), boolCell(entry.primary), boolCell(false),
-                boolCell(!entry.deferrable()), boolCell(false), boolCell(true), boolCell(false),
-                boolCell(true), boolCell(true), boolCell(false),
+                boolCell(!entry.deferrable()), boolCell(self.namedSetting(table.oid, rel_settings.cluster_key, entry.name)), boolCell(true), boolCell(false),
+                boolCell(true), boolCell(true), boolCell(self.namedSetting(table.oid, rel_settings.replica_index_key, entry.name)),
                 try vectorCell(.smallint, keys[0..width], &key_cell), try vectorCell(.oid, collations[0..entry.keys.len], &collation_cell),
                 try vectorCell(.oid, classes[0..entry.keys.len], &class_cell), try vectorCell(.smallint, options[0..entry.keys.len], &option_cell),
                 if (!has_expressions) .null_value else try E.textCell(nodeTreeReference(&expression_reference, "INDEXPRS :indexrelid", entry.oid)),
@@ -23036,6 +23048,7 @@ pub fn Database(comptime config: Config) type {
                 .rewritten = rewritten,
             };
             tx.push(.{ .kind = .alter_table, .table = @intCast(index), .old = @intCast(alter.table), .new = snap.cid }) catch unreachable;
+            if (alter.settings) try self.recordSettings(index, source.oid, alter.extras.reloptions.slice());
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.drop(alter.table, source.column_count, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
@@ -23099,6 +23112,75 @@ pub fn Database(comptime config: Config) type {
                 const position = self.ownedSequence(copy.oid, column, snap) orelse return error.UndefinedObject;
                 try self.dropSequence(slot, position, snap);
             }
+        }
+
+        /// Relation settings of an ALTER (rel_settings.sig, tableddl lane):
+        /// the list before it is kept under the copy's slot (tagged key)
+        /// until the ALTER commits or aborts.
+        const settings_shadow: u32 = 0x8000_0000;
+        fn recordSettings(self: *Self, copy_slot: usize, oid: u32, bytes: []const u8) Error!void {
+            const previous = self.rel_options.find(oid);
+            var shadow: [S.reloptions_capacity]u8 = undefined;
+            if (previous.len + 2 <= shadow.len) {
+                shadow[0] = 5;
+                shadow[1] = 0;
+                @memcpy(shadow[2..][0..previous.len], previous);
+                self.rel_options.set(settings_shadow | @as(u32, @intCast(copy_slot)), shadow[0 .. previous.len + 2], self.liveTables()) catch {};
+            }
+            try self.rel_options.set(oid, bytes, self.liveTables());
+        }
+
+        /// An aborted ALTER's settings go back to the list before it.
+        pub fn undoSettings(self: *Self, copy_slot: usize, oid: u32) void {
+            const key = settings_shadow | @as(u32, @intCast(copy_slot));
+            const shadow = self.rel_options.find(key);
+            if (shadow.len < 2) return;
+            var previous: [S.reloptions_capacity]u8 = undefined;
+            const len = shadow.len - 2;
+            @memcpy(previous[0..len], shadow[2..]);
+            self.rel_options.set(key, &.{}, self.liveTables()) catch {};
+            self.rel_options.set(oid, previous[0..len], self.liveTables()) catch {};
+        }
+
+        /// A committed ALTER's shadow goes.
+        pub fn keepSettings(self: *Self, copy_slot: usize) void {
+            self.rel_options.set(settings_shadow | @as(u32, @intCast(copy_slot)), &.{}, self.liveTables()) catch {};
+        }
+
+        /// pg_attribute.attoptions of column number `attnum` of table `oid`.
+        fn columnOptionsCell(self: *const Self, oid: anytype, attnum: anytype) Error!Cell {
+            const bytes = self.rel_options.find(@intCast(oid));
+            if (bytes.len == 0) return .null_value;
+            var count: usize = 0;
+            var counting = rel_settings.ColumnOptions.init(bytes, @intCast(attnum));
+            while (counting.next()) |_| count += 1;
+            if (count == 0) return .null_value;
+            var out: V.Text = .{};
+            var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
+            shape.dims[0] = @intCast(count);
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            var items = rel_settings.ColumnOptions.init(bytes, @intCast(attnum));
+            while (items.next()) |item| {
+                var cell: Cell = .{ .text = .{} };
+                R.setText(&cell.text, item);
+                try writer.append(&cell);
+            }
+            return .{ .array = out };
+        }
+
+        fn namedSetting(self: *const Self, oid: u32, key: []const u8, name: []const u8) bool {
+            const value = self.relSetting(oid, key) orelse return false;
+            return types.same(value, name);
+        }
+
+        fn unloggedTable(self: *const Self, oid: u32) bool {
+            const value = self.relSetting(oid, rel_settings.persistence_key) orelse return false;
+            return value.len == 1 and value[0] == 'u';
+        }
+
+        /// A relation setting (rel_settings.sig) of table `oid`.
+        fn relSetting(self: *const Self, oid: u32, key: []const u8) ?[]const u8 {
+            return rel_settings.find(self.rel_options.find(oid), key);
         }
 
         /// ALTER COLUMN TYPE (ddl-alter, wave 5), as PostgreSQL's table

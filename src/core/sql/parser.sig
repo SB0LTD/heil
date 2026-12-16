@@ -79,6 +79,8 @@ pub fn Parser(comptime config: types.Config) type {
         /// The table a CREATE TABLE / ALTER TABLE defines columns of (the
         /// column-definition messages name it).
         table_ident: ast.Ident = .{},
+        /// CREATE UNLOGGED: the TABLE that follows is unlogged.
+        unlogged_prefix: bool = false,
 
         /// Parses exactly one statement. The pool is reset first.
         pub fn parse(source: []const u8, pool: *Ast.Pool, mode: Mode) Error!Ast.Statement {
@@ -1192,7 +1194,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeRaw("index")) return .{ .create_index = try self.createIndex(false) };
             const prefix = try self.temporaryPrefix();
             const temporary = prefix != .none;
-            if (!temporary) _ = try self.takeRaw("unlogged");
+            if (!temporary) self.unlogged_prefix = try self.takeRaw("unlogged");
             if (try self.takeRaw("materialized")) {
                 if (temporary or !try self.takeRaw("view")) return error.Syntax;
                 return .{ .create_view = try self.createView(true) };
@@ -1763,6 +1765,47 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.advance();
                     try self.advance();
                     try self.pushAction(&out, .{ .no_inherit = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.isWord("SET")) {
+                    // SET LOGGED | UNLOGGED | (options) | WITHOUT CLUSTER |
+                    // WITHOUT OIDS (tableddl lane).
+                    try self.advance();
+                    if (try self.takeRaw("logged")) {
+                        try self.pushAction(&out, .{ .set_persistence = false });
+                    } else if (try self.takeRaw("unlogged")) {
+                        try self.pushAction(&out, .{ .set_persistence = true });
+                    } else if (self.isSymbol(.lparen)) {
+                        const first = out.option_count;
+                        try self.relOptionList(&out.options, &out.option_count, true);
+                        try self.pushAction(&out, .{ .table_options = .{ .reset = false, .first = first, .count = out.option_count - first } });
+                    } else if (try self.takeRaw("without")) {
+                        if (try self.takeRaw("cluster")) {
+                            try self.pushAction(&out, .without_cluster);
+                        } else if (try self.takeRaw("oids")) {
+                            try self.pushAction(&out, .without_oids);
+                        } else return error.Syntax;
+                    } else return error.Syntax;
+                } else if (self.mode == .standard and self.rawWord("reset") and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
+                    try self.advance();
+                    const first = out.option_count;
+                    try self.relOptionList(&out.options, &out.option_count, false);
+                    try self.pushAction(&out, .{ .table_options = .{ .reset = true, .first = first, .count = out.option_count - first } });
+                } else if (self.mode == .standard and self.rawWord("cluster") and (try self.peek()).isWord("ON")) {
+                    try self.advance();
+                    try self.advance();
+                    try self.pushAction(&out, .{ .cluster_on = try self.identifier() });
+                } else if (self.mode == .standard and self.rawWord("replica") and wordIs(self.source, try self.peek(), "identity")) {
+                    try self.advance();
+                    try self.advance();
+                    if (try self.takeWord("DEFAULT")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'd' } });
+                    } else if (try self.takeRaw("full")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'f' } });
+                    } else if (try self.takeRaw("nothing")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'n' } });
+                    } else if (try self.takeWord("USING")) {
+                        if (!try self.takeRaw("index")) return error.Syntax;
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'i', .index = try self.identifier() } });
+                    } else return error.Syntax;
                 } else if (self.mode == .standard and try self.takeRaw("validate")) {
                     try self.expectWord("CONSTRAINT");
                     try self.pushAction(&out, .{ .validate_constraint = try self.identifier() });
@@ -1828,12 +1871,14 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (self.mode == .standard and self.tokens.dialect == .postgres and (self.rawWord("statistics") or self.rawWord("storage") or self.rawWord("compression"))) {
                             try self.pushAction(&out, try self.columnOption(name));
                         } else if (self.isSymbol(.lparen)) {
-                            try self.legacyAttributeOptions(false);
-                            try self.pushAction(&out, .{ .legacy_attribute_options = name });
+                            const first = out.option_count;
+                            try self.relOptionList(&out.options, &out.option_count, true);
+                            try self.pushAction(&out, .{ .column_settings = .{ .column = name, .reset = false, .first = first, .count = out.option_count - first } });
                         } else return error.UnsupportedStatement;
                     } else if (try self.takeRaw("reset")) {
-                        try self.legacyAttributeOptions(true);
-                        try self.pushAction(&out, .{ .legacy_attribute_options = name });
+                        const first = out.option_count;
+                        try self.relOptionList(&out.options, &out.option_count, false);
+                        try self.pushAction(&out, .{ .column_settings = .{ .column = name, .reset = true, .first = first, .count = out.option_count - first } });
                     } else if (try self.takeWord("DROP")) {
                         if (try self.takeWord("DEFAULT")) {
                             try self.pushAction(&out, .{ .drop_default = name });
@@ -3853,7 +3898,7 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("TABLE");
             const conditional = try self.ifNotExists();
             const reference = try self.qualifiedName();
-            var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional };
+            var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional, .unlogged = self.unlogged_prefix };
             self.table_ident = reference.name;
             if (self.mode == .standard) {
                 out.on_commit = try self.onCommit();
@@ -3984,14 +4029,22 @@ pub fn Parser(comptime config: types.Config) type {
             const next = try self.peek();
             if (next.kind != .symbol or next.symbol != .lparen) return;
             try self.advance();
-            try self.advance();
+            try self.relOptionList(&out.options, &out.option_count, true);
+        }
+
+        /// `( name [= value], ... )` after its `(`: storage parameters
+        /// (CREATE TABLE WITH, ALTER TABLE SET / RESET, a column's SET /
+        /// RESET). Without `values` (RESET) names only.
+        fn relOptionList(self: *Self, options: *[Ast.rel_options]Ast.RelOption, count: *u8, values: bool) Error!void {
+            try self.expectSymbol(.lparen);
             while (true) {
-                if (out.option_count == Ast.rel_options) return self.overList("storage parameters in one statement", Ast.rel_options, error.StatementTooComplex);
+                if (count.* == Ast.rel_options) return self.overList("storage parameters in one statement", Ast.rel_options, error.StatementTooComplex);
                 var option: Ast.RelOption = .{ .name = try self.label() };
                 if (try self.takeSymbol(.dot)) {
                     option.space = option.name;
                     option.name = try self.label();
                 }
+                if (!values and self.isSymbol(.eq)) return error.Syntax;
                 if (try self.takeSymbol(.eq)) {
                     option.has_value = true;
                     if (self.isSymbol(.minus)) {
@@ -4007,8 +4060,8 @@ pub fn Parser(comptime config: types.Config) type {
                     option.value = .{ .start = token.start, .len = token.end - token.start };
                     try self.advance();
                 }
-                out.options[out.option_count] = option;
-                out.option_count += 1;
+                options[count.*] = option;
+                count.* += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);

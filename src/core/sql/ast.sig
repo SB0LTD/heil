@@ -1484,6 +1484,8 @@ pub fn Ast(comptime config: types.Config) type {
             global_temp: bool = false,
             /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).
             on_commit: ?OnCommit = null,
+            /// CREATE UNLOGGED TABLE (relpersistence 'u'; tableddl lane).
+            unlogged: bool = false,
             /// WITH (storage_parameter [= value], ...) in written order.
             options: [rel_options]RelOption = undefined,
             option_count: u8 = 0,
@@ -2006,6 +2008,20 @@ pub fn Ast(comptime config: types.Config) type {
             add_not_null: NotNullDef,
             /// ALTER CONSTRAINT name [NO] INHERIT (a NOT NULL constraint).
             alter_inherit: struct { name: Ident, inherit: bool },
+            // Relation settings (tableddl lane, rel_settings.sig): SET
+            // LOGGED / UNLOGGED (true: UNLOGGED), SET / RESET (storage
+            // parameters) over AlterTable.options[first..][0..count],
+            // CLUSTER ON index / SET WITHOUT CLUSTER, REPLICA IDENTITY
+            // {DEFAULT | FULL | NOTHING | USING INDEX i} (kind d f n i),
+            // SET WITHOUT OIDS, and a column's SET / RESET (attribute
+            // options).
+            set_persistence: bool,
+            table_options: struct { reset: bool, first: u8, count: u8 },
+            cluster_on: Ident,
+            without_cluster,
+            replica_identity: struct { kind: u8, index: Ident = .{} },
+            without_oids,
+            column_settings: struct { column: Ident, reset: bool, first: u8, count: u8 },
         };
 
         /// SET STORAGE / SET COMPRESSION / SET STATISTICS (ddl-alter).
@@ -2027,6 +2043,10 @@ pub fn Ast(comptime config: types.Config) type {
             constraint_count: usize = 0,
             /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
             only: bool = false,
+            /// Storage parameters / attribute options of the actions
+            /// (table_options, column_settings), in written order.
+            options: [rel_options]RelOption = undefined,
+            option_count: u8 = 0,
         };
 
         pub const Statement = union(enum) {
