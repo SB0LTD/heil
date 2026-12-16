@@ -975,6 +975,30 @@ fn deleteSetColumns() !void {
     try sameState(&.{ "SELECT * FROM fk ORDER BY id", "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'fk'::regclass ORDER BY conname COLLATE \"C\"" });
 }
 
+/// Foreign key type pairs and messages (ATAddForeignKeyConstraint, RI triggers).
+fn foreignKeyForms() !void {
+    reset();
+    try run("CREATE TABLE pk (ptest1 numeric PRIMARY KEY)");
+    try run("INSERT INTO pk VALUES (1), (2.5)");
+    // integer widens implicitly to numeric: allowed, compared by value.
+    try run("CREATE TABLE fk (ftest1 int REFERENCES pk)");
+    try run("INSERT INTO fk VALUES (1)");
+    try rejectsSaying("INSERT INTO fk VALUES (2)", error.ForeignKeyViolation, "insert or update on table \"fk\" violates foreign key constraint \"fk_ftest1_fkey\"", "Key (ftest1)=(2) is not present in table \"pk\".", "SELECT count(*) FROM fk", "1");
+    try rejectsSaying("DELETE FROM pk WHERE ptest1 = 1", error.ForeignKeyViolation, "update or delete on table \"pk\" violates foreign key constraint \"fk_ftest1_fkey\" on table \"fk\"", "Key (ptest1)=(1) is still referenced from table \"fk\".", "SELECT count(*) FROM pk", "2");
+    // numeric does not coerce implicitly to integer.
+    try run("CREATE TABLE ipk (id int PRIMARY KEY)");
+    try rejectsSaying("CREATE TABLE nfk (n numeric REFERENCES ipk)", error.TypeMismatch, "foreign key constraint \"nfk_n_fkey\" cannot be implemented", "Key columns \"n\" of the referencing table and \"id\" of the referenced table are of incompatible types: numeric and integer.", "SELECT count(*) FROM pg_class WHERE relname = 'nfk'", "0");
+    try rejectsSaying("CREATE TABLE sfk (a int, CONSTRAINT c FOREIGN KEY (tableoid) REFERENCES ipk(id))", error.InvalidForeignKey, "system columns cannot be used in foreign keys", null, "SELECT count(*) FROM pg_class WHERE relname = 'sfk'", "0");
+    try rejectsSaying("CREATE TABLE sfk (a oid, CONSTRAINT c FOREIGN KEY (a) REFERENCES ipk(tableoid))", error.InvalidForeignKey, "system columns cannot be used in foreign keys", null, "SELECT count(*) FROM pg_class WHERE relname = 'sfk'", "0");
+    // A self reference finds the table's own PRIMARY KEY (columns).
+    try rejectsSaying("CREATE TABLE self (a int, b inet, c int, d inet, PRIMARY KEY (a, b), FOREIGN KEY (d, c) REFERENCES self)", error.TypeMismatch, "foreign key constraint \"self_d_c_fkey\" cannot be implemented", "Key columns \"d\" of the referencing table and \"a\" of the referenced table are of incompatible types: inet and integer.", "SELECT count(*) FROM pg_class WHERE relname = 'self'", "0");
+    try run("CREATE TABLE self (a int, b int, c int, d int, PRIMARY KEY (a, b), FOREIGN KEY (c, d) REFERENCES self)");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'self'::regclass AND contype = 'f'", "FOREIGN KEY (c, d) REFERENCES self(a, b)");
+    // The key's side reports first (RI_ConstraintTrigger_a_ before _c_).
+    try run("INSERT INTO self VALUES (1, 1, 1, 1)");
+    try rejectsSaying("UPDATE self SET a = 3 WHERE a = 1", error.ForeignKeyViolation, "update or delete on table \"self\" violates foreign key constraint \"self_c_d_fkey\" on table \"self\"", "Key (a, b)=(1, 1) is still referenced from table \"self\".", "SELECT a FROM self", "1");
+}
+
 /// Typed tables (CREATE TABLE ... OF type; transformOfType).
 fn typedTables() !void {
     reset();
@@ -1116,6 +1140,7 @@ fn tableddlMessages() !void {
 pub fn main() !void {
     try addComputedColumns();
     try deleteSetColumns();
+    try foreignKeyForms();
     try typedTables();
     try insertTargetBounds();
     try tableddlMessages();

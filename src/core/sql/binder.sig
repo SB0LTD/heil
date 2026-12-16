@@ -18277,6 +18277,13 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A user column named like a system column (CheckAttributeNamesTypes,
         /// check_for_column_name_collision): 42701.
+        fn systemColumnName(name: []const u8) bool {
+            for ([_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" }) |system| {
+                if (types.same(name, system)) return true;
+            }
+            return false;
+        }
+
         fn systemColumnConflict(context: *const Context, name: []const u8) Error!void {
             for ([_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" }) |system| {
                 if (types.same(name, system)) return fail(context, error.DuplicateColumn).message("column name \"{s}\" conflicts with a system column name", .{name}).raise();
@@ -20577,7 +20584,10 @@ pub fn Binder(comptime config: types.Config) type {
                 for (context.pool.namesOf(definition.columns)) |ident| {
                     const wanted = toName(context, ident);
                     const column = definitionColumn(columns, wanted.slice()) orelse switch (definition.kind) {
-                        .foreign => return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise(),
+                        .foreign => if (context.dialect == .postgres and systemColumnName(wanted.slice()))
+                            return fail(context, error.InvalidForeignKey).message("system columns cannot be used in foreign keys", .{}).raise()
+                        else
+                            return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise(),
                         .unique, .primary => return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise(),
                         else => return error.ColumnNotFound,
                     };
@@ -20700,6 +20710,20 @@ pub fn Binder(comptime config: types.Config) type {
             entry.kind = .exclusion;
         }
 
+        /// Implicit casts whose two sides the engine's key lookups compare
+        /// exactly (integers to numeric or float, float4 to float8, cidr to
+        /// inet).
+        fn foreignWidening(child: types.Type, parent: types.Type) bool {
+            const integer = child == .int2 or child == .int4 or child == .int8;
+            return switch (parent) {
+                .numeric => integer,
+                .float8 => integer or child == .float4,
+                .float4 => integer,
+                .inet => child == .cidr,
+                else => false,
+            };
+        }
+
         fn inheritedCheck(out: *const TableDraft, name: []const u8) ?*S.Constraint {
             for (out.constraints[0..out.constraint_count.*]) |*existing| {
                 if (existing.kind == .check and existing.inherited and types.same(existing.name.slice(), name)) return existing;
@@ -20793,6 +20817,10 @@ pub fn Binder(comptime config: types.Config) type {
                     if (keys.len == 0) for (candidates) |*constraint| if (constraint.kind == .exclusion and constraint.period == 'p') {
                         keys = constraint.keyColumns();
                     };
+                    // A self reference: the table's own PRIMARY KEY (columns).
+                    if (keys.len == 0 and parent == null) for (candidates) |*constraint| if (constraint.kind == .primary) {
+                        keys = constraint.keyColumns();
+                    };
                     if (keys.len == 0) return fail(context, error.InvalidForeignKey).message("there is no primary key for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
                     if (keys.len != entry.column_count) return fail(context, error.InvalidForeignKey).message("number of referencing and referenced columns for foreign key disagree", .{}).raise();
                     for (keys, 0..) |key, position| {
@@ -20803,6 +20831,8 @@ pub fn Binder(comptime config: types.Config) type {
             } else {
                 for (context.pool.namesOf(definition.ref_columns)) |ident| {
                     const wanted = toName(context, ident);
+                    if (definitionColumn(parent_columns, wanted.slice()) == null and context.dialect == .postgres and systemColumnName(wanted.slice()))
+                        return fail(context, error.InvalidForeignKey).message("system columns cannot be used in foreign keys", .{}).raise();
                     if (definitionColumn(parent_columns, wanted.slice()) == null) return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise();
                 }
                 if (definition.ref_columns.len != entry.column_count) return fail(context, error.InvalidForeignKey).message("number of referencing and referenced columns for foreign key disagree", .{}).raise();
@@ -20850,7 +20880,10 @@ pub fn Binder(comptime config: types.Config) type {
                 const integral = (a == .int2 or a == .int4 or a == .int8) and (b == .int2 or b == .int4 or b == .int8);
                 // text and varchar share text equality (T201, ddl-dml).
                 const textual = (a == .text or a == .varchar) and (b == .text or b == .varchar);
-                if (a != b and !integral and !textual) {
+                // The referencing type coerces implicitly to the referenced
+                // key's (ATAddForeignKeyConstraint's can_coerce_type): the
+                // engine compares these pairs by value.
+                if (a != b and !integral and !textual and !foreignWidening(a, b)) {
                     var a_buffer: [64]u8 = undefined;
                     var b_buffer: [64]u8 = undefined;
                     const constraint_name = if (definition.name) |ident| toName(context, ident) else objectName(out.name.slice(), name2[0..name2_len.*], "fkey");

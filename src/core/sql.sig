@@ -24603,6 +24603,24 @@ pub fn Database(comptime config: Config) type {
         /// a committed live row or one this transaction wrote; another
         /// transaction's uncommitted insert is invisible, a row it is
         /// deleting or updating means waiting for it.
+        /// Foreign key cells of two types (an implicit widening the binder
+        /// allowed: integer against numeric or float, float4 against
+        /// float8) compare by value; others as V.compare.
+        fn keyOrder(a: *const V.Cell, b: *const V.Cell) i8 {
+            const at: V.CellTag = a.*;
+            const bt: V.CellTag = b.*;
+            if (at == bt) return V.compare(a, b);
+            if (at == .integer and bt == .numeric) {
+                const left = numeric_module.Ops(config.numeric_digits).fromInt(a.integer);
+                return numeric_module.compareValues(&left, &b.numeric);
+            }
+            if (at == .numeric and bt == .integer) return -keyOrder(b, a);
+            const af: ?f64 = switch (a.*) { .integer => |v| @floatFromInt(v), .float4 => |v| v, .float8 => |v| v, else => null };
+            const bf: ?f64 = switch (b.*) { .integer => |v| @floatFromInt(v), .float4 => |v| v, .float8 => |v| v, else => null };
+            if (af != null and bf != null) return if (af.? < bf.?) -1 else if (af.? > bf.?) 1 else 0;
+            return V.compare(a, b);
+        }
+
         fn liveKey(table: *const S.Table, columns: []const S.ColumnNumber, key: *const E.Row, key_columns: []const S.ColumnNumber, snap: Snapshot) KeyLookup {
             var waiting: ?u16 = null;
             for (table.versions[0..table.version_high], 0..) |*version, index| {
@@ -24611,7 +24629,7 @@ pub fn Database(comptime config: Config) type {
                 for (columns, key_columns) |column, source| {
                     var temporary: V.Cell = undefined;
                     const stored = S.borrowVersionCell(table, index, column, &temporary);
-                    if (stored.* == .null_value or V.compare(stored, &key[source]) != 0) equal = false;
+                    if (stored.* == .null_value or keyOrder(stored, &key[source]) != 0) equal = false;
                 }
                 if (!equal) continue;
                 if (version.pendingCreation()) |creation| {
@@ -24892,7 +24910,7 @@ pub fn Database(comptime config: Config) type {
                 for (constraint.keyColumns(), constraint.refColumns()) |column, key| {
                     var temporary: V.Cell = undefined;
                     const stored = S.borrowVersionCell(child, version, column, &temporary);
-                    if (stored.* == .null_value or V.compare(stored, &old[key]) != 0) equal = false;
+                    if (stored.* == .null_value or keyOrder(stored, &old[key]) != 0) equal = false;
                 }
                 if (!equal) continue;
                 var goal = version;
@@ -25091,13 +25109,16 @@ pub fn Database(comptime config: Config) type {
                 if (entry.kind != .insert and entry.kind != .update and entry.kind != .delete) continue;
                 const table = &self.tables[entry.table];
                 if (!table.live or table.pending_drop) continue;
-                if (entry.kind != .delete) {
-                    const version = &table.versions[entry.new];
-                    if (version.rowLink() != 0 and !version.hasDeletion()) try self.deferredRow(slot, table, S.borrowVersionRow(table, entry.new, &row_scratch), version.rowSlot(), immediate_only, statement_end, snap);
-                }
+                // The referenced side first: PostgreSQL's RI triggers fire
+                // in name order, RI_ConstraintTrigger_a_ (the key's) before
+                // RI_ConstraintTrigger_c_ (the reference's check).
                 if (entry.kind != .insert) {
                     const new: ?*const E.Row = if (entry.kind == .update) S.borrowVersionRow(table, entry.new, &new_scratch) else null;
                     try self.deferredParent(slot, table, S.borrowVersionRow(table, entry.old, &row_scratch), new, immediate_only, statement_end, snap);
+                }
+                if (entry.kind != .delete) {
+                    const version = &table.versions[entry.new];
+                    if (version.rowLink() != 0 and !version.hasDeletion()) try self.deferredRow(slot, table, S.borrowVersionRow(table, entry.new, &row_scratch), version.rowSlot(), immediate_only, statement_end, snap);
                 }
             }
         }
