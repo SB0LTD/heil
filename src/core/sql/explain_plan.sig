@@ -1,0 +1,2955 @@
+//! EXPLAIN's plan tree as PostgreSQL 18 chooses it (round 2, planner lane).
+//!
+//! The bound statement (binder Plans) is the query; planner.sig is
+//! PostgreSQL's cost model and join search. This file is the glue that
+//! PostgreSQL's planner front end and explain.c are:
+//!
+//! - statistics: pg_class sizes (estimate_rel_size from the rows a table
+//!   holds now, its VACUUM / ANALYZE history and tuple widths) and, for
+//!   analyzed tables, per-column ndistinct, null fraction and order
+//!   correlation computed from the rows (ANALYZE samples every row of the
+//!   small tables the tests use, so its statistics are exact);
+//! - selectivities (clauselist_selectivity, var_eq_const, scalarineqsel,
+//!   eqjoinsel with PostgreSQL's defaults when a table has no statistics);
+//! - prep: simple subqueries and views pulled up into their parent
+//!   (pull_up_subqueries), EXISTS / IN sublinks turned into semi and anti
+//!   joins (pull_up_sublinks), outer joins reduced by strict WHERE quals
+//!   (reduce_outer_joins), SpecialJoinInfo constraints (make_outerjoininfo);
+//! - index matching (match_restriction_clauses_to_index), parameterized
+//!   index scans for nested loops;
+//! - upper planning: aggregation (plain, hashed or sorted), window
+//!   functions, DISTINCT, ORDER BY with sorted index paths and LIMIT
+//!   fractions, set operations, LockRows;
+//! - explain.c's text: node names, refnames made unique
+//!   (select_rtable_names_for_explain), Index Cond / Recheck Cond / Filter /
+//!   Join Filter / Hash Cond / Merge Cond / Sort Key / Group Key lines with
+//!   ruleutils' expression text, SubPlan / InitPlan numbering.
+//!
+//! EXPLAIN only: no executor path reads any of this, so ordinary queries
+//! pay nothing. Everything is fixed capacity; a statement beyond it keeps
+//! the engine's syntactic plan (the caller falls back).
+const std = @import("std");
+const types = @import("types.sig");
+const ast = @import("ast.sig");
+const storage = @import("storage.sig");
+const binder_module = @import("binder.sig");
+const lexer = @import("lexer.sig");
+const activity = @import("activity.sig");
+const planner = @import("planner.sig");
+const none = ast.none;
+
+pub fn Explain(comptime config: types.Config) type {
+    const V = types.Values(config);
+    const S = storage.Storage(config);
+    const A = ast.Ast(config);
+    const B = binder_module.Binder(config);
+    const group_relation = ast.groupRelation(config);
+    const max_plans = 64;
+    const max_items = @min(config.relations, 32);
+    return struct {
+        const Self = @This();
+        pub const Error = types.Error;
+
+        pub const max_out = 192;
+        pub const max_refs = 640;
+        pub const max_names = 80;
+        pub const max_stats = 48;
+        pub const max_props = 5;
+        pub const max_restrict = 48;
+
+        pub const Kind = enum(u8) {
+            seq_scan,
+            index_scan,
+            index_only_scan,
+            bitmap_heap_scan,
+            bitmap_index_scan,
+            sample_scan,
+            subquery_scan,
+            function_scan,
+            values_scan,
+            cte_scan,
+            worktable_scan,
+            result,
+            nest_loop,
+            hash_join,
+            merge_join,
+            hash,
+            material,
+            memoize,
+            sort,
+            incremental_sort,
+            aggregate,
+            hash_aggregate,
+            group_aggregate,
+            mixed_aggregate,
+            group,
+            unique,
+            limit,
+            lock_rows,
+            window_agg,
+            append,
+            merge_append,
+            hash_setop,
+            setop,
+            recursive_union,
+            project_set,
+            gather,
+        };
+
+        pub fn kindName(kind: Kind) []const u8 {
+            return switch (kind) {
+                .seq_scan => "Seq Scan",
+                .index_scan => "Index Scan",
+                .index_only_scan => "Index Only Scan",
+                .bitmap_heap_scan => "Bitmap Heap Scan",
+                .bitmap_index_scan => "Bitmap Index Scan",
+                .sample_scan => "Sample Scan",
+                .subquery_scan => "Subquery Scan",
+                .function_scan => "Function Scan",
+                .values_scan => "Values Scan",
+                .cte_scan => "CTE Scan",
+                .worktable_scan => "WorkTable Scan",
+                .result => "Result",
+                .nest_loop => "Nested Loop",
+                .hash_join => "Hash",
+                .merge_join => "Merge",
+                .hash => "Hash",
+                .material => "Materialize",
+                .memoize => "Memoize",
+                .sort => "Sort",
+                .incremental_sort => "Incremental Sort",
+                .aggregate => "Aggregate",
+                .hash_aggregate => "HashAggregate",
+                .group_aggregate => "GroupAggregate",
+                .mixed_aggregate => "MixedAggregate",
+                .group => "Group",
+                .unique => "Unique",
+                .limit => "Limit",
+                .lock_rows => "LockRows",
+                .window_agg => "WindowAgg",
+                .append => "Append",
+                .merge_append => "Merge Append",
+                .hash_setop => "HashSetOp",
+                .setop => "SetOp",
+                .recursive_union => "Recursive Union",
+                .project_set => "ProjectSet",
+                .gather => "Gather",
+            };
+        }
+
+        pub const Ref = struct { node: u16, plan: u16 };
+
+        pub const Label = enum(u8) {
+            index_cond,
+            recheck_cond,
+            filter,
+            join_filter,
+            hash_cond,
+            merge_cond,
+            sort_key,
+            group_key,
+            presorted_key,
+            cache_key,
+            one_time_filter,
+            subplans_removed,
+            run_condition,
+
+            fn text(self: Label) []const u8 {
+                return switch (self) {
+                    .index_cond => "Index Cond: ",
+                    .recheck_cond => "Recheck Cond: ",
+                    .filter => "Filter: ",
+                    .join_filter => "Join Filter: ",
+                    .hash_cond => "Hash Cond: ",
+                    .merge_cond => "Merge Cond: ",
+                    .sort_key => "Sort Key: ",
+                    .group_key => "Group Key: ",
+                    .presorted_key => "Presorted Key: ",
+                    .cache_key => "Cache Key: ",
+                    .one_time_filter => "One-Time Filter: ",
+                    .subplans_removed => "Subplans Removed: ",
+                    .run_condition => "Run Condition: ",
+                };
+            }
+        };
+
+        /// A property line: a list of expressions (AND-ed quals, or comma
+        /// separated keys with DESC / NULLS flags per position).
+        pub const Prop = struct {
+            label: Label,
+            start: u16 = 0,
+            len: u16 = 0,
+            desc: u32 = 0,
+            nulls_first: u32 = 0,
+            count: u32 = 0,
+            /// Qualify every column (join and upper nodes).
+            prefix: bool = false,
+        };
+
+        pub const Out = struct {
+            kind: Kind = .result,
+            join: planner.JoinType = .inner,
+            first: u16 = none,
+            next: u16 = none,
+            /// Scans: the table, index slot (pkey_index: the primary key)
+            /// and refname.
+            table: ?usize = null,
+            index: u16 = none,
+            backward: bool = false,
+            name: u8 = 0xff,
+            /// Scans: the FROM item scanned (quals print its columns bare).
+            item_plan: u16 = none,
+            item: u8 = 0xff,
+            /// Set operation: 1 intersect, 2 except, +4 ALL.
+            setop: u8 = 0,
+            props: [max_props]Prop = undefined,
+            prop_count: u8 = 0,
+            /// The line printed before this child: "SubPlan n", "InitPlan n",
+            /// "CTE name" (property indentation, then the child's arrow).
+            caption: u8 = 0,
+            caption_number: u16 = 0,
+            caption_name: u8 = 0xff,
+            rows: f64 = 1,
+            width: f64 = 0,
+            cost: planner.Cost = .{},
+        };
+
+        pub const pkey_index: u16 = 0xfffe;
+
+        const Stat = struct {
+            table: usize,
+            column: u16,
+            nd: f64 = planner.default_num_distinct,
+            nd_default: bool = true,
+            null_frac: f64 = 0,
+            mcv: f64 = 0,
+            correlation: f64 = 0,
+            width: f64 = 0,
+            analyzed: bool = false,
+        };
+
+        const TableInfo = struct {
+            tuples: f64 = 0,
+            pages: f64 = 0,
+            live: f64 = 0,
+            allvisfrac: f64 = 0,
+            analyzed: bool = false,
+            data_width: f64 = 0,
+        };
+
+        /// What a FROM item of a plan became in the current planner.
+        const Mapping = struct {
+            rel: u8 = planner.no_rel,
+            flattened: bool = false,
+        };
+
+        // ---- inputs ----
+        tables: []const S.Table,
+        stats: []const activity.TableStats,
+        pool: *const A.Pool,
+        plans: *const B.Plans,
+        source: []const u8,
+        snap: storage.Snapshot,
+        params: planner.Params = .{},
+        verbose: bool = false,
+
+        // ---- output tree ----
+        outs: [max_out]Out = undefined,
+        out_count: u16 = 0,
+        refs: [max_refs]Ref = undefined,
+        ref_count: u16 = 0,
+        names: [max_names]V.Name = undefined,
+        name_count: u8 = 0,
+        /// refname of FROM item `s` of plan `p` (names index).
+        refname: [max_plans][max_items]u8 = @splat(@splat(0xff)),
+        parent: [max_plans]u16 = @splat(none),
+        map: [max_plans][max_items]Mapping = @splat(@splat(.{})),
+        /// Results of planned blocks (child plans planned before parents).
+        planned: [max_plans]u16 = @splat(none),
+        subplan_number: [max_plans]u16 = @splat(0),
+        next_subplan: u16 = 1,
+        stat_cache: [max_stats]Stat = undefined,
+        stat_count: u8 = 0,
+        info_cache: [16]struct { table: usize, info: TableInfo } = undefined,
+        info_count: u8 = 0,
+        rtable_size: u16 = 0,
+        failed: bool = false,
+        semi_inner: [planner.max_clauses]Ref = @splat(.{ .node = none, .plan = none }),
+        pulled_up: [max_plans]bool = @splat(false),
+        /// While printing a scan's quals: its FROM item.
+        local_plan: u16 = none,
+        local_item: u8 = 0xff,
+
+        fn plan(self: *const Self, id: u16) *const B.Plan {
+            return &self.plans.items[id];
+        }
+
+        fn nd(self: *const Self, id: u16) *const ast.Node {
+            return &self.pool.nodes[id];
+        }
+
+        fn newOut(self: *Self, out: Out) Error!u16 {
+            if (self.out_count == max_out) return error.StatementTooComplex;
+            self.outs[self.out_count] = out;
+            self.out_count += 1;
+            return self.out_count - 1;
+        }
+
+        fn addChild(self: *Self, parent_id: u16, child: u16) void {
+            const p = &self.outs[parent_id];
+            if (p.first == none) {
+                p.first = child;
+                return;
+            }
+            var at = p.first;
+            while (self.outs[at].next != none) at = self.outs[at].next;
+            self.outs[at].next = child;
+        }
+
+        fn wrap(self: *Self, kind: Kind, child: u16, rows: f64, width: f64, cost: planner.Cost) Error!u16 {
+            const id = try self.newOut(.{ .kind = kind, .rows = rows, .width = width, .cost = cost });
+            self.outs[id].first = child;
+            return id;
+        }
+
+        fn addProp(self: *Self, out: u16, prop: Prop) void {
+            const o = &self.outs[out];
+            if (o.prop_count == max_props) return;
+            o.props[o.prop_count] = prop;
+            o.prop_count += 1;
+        }
+
+        fn pushRef(self: *Self, ref: Ref) Error!void {
+            if (self.ref_count == max_refs) return error.StatementTooComplex;
+            self.refs[self.ref_count] = ref;
+            self.ref_count += 1;
+        }
+
+        /// A property over `list` (refs pushed by the caller from `start`).
+        fn propFrom(self: *Self, out: u16, label: Label, start: u16, prefix: bool) void {
+            if (self.ref_count == start) return;
+            self.addProp(out, .{ .label = label, .start = start, .len = self.ref_count - start, .prefix = prefix });
+        }
+
+        fn internName(self: *Self, text: []const u8) u8 {
+            if (self.name_count == max_names) return 0xff;
+            var name: V.Name = .{};
+            const length = @min(text.len, name.bytes.len);
+            @memcpy(name.bytes[0..length], text[0..length]);
+            name.len = length;
+            self.names[self.name_count] = name;
+            self.name_count += 1;
+            return self.name_count - 1;
+        }
+
+        fn nameUsed(self: *const Self, text: []const u8) bool {
+            for (self.names[0..self.name_count]) |*name| if (std.mem.eql(u8, name.slice(), text)) return true;
+            return false;
+        }
+
+        /// A unique refname: `base`, else base_1, base_2 ...
+        fn uniqueName(self: *Self, base: []const u8) u8 {
+            if (!self.nameUsed(base)) return self.internName(base);
+            var n: usize = 1;
+            while (n < 1000) : (n += 1) {
+                var buffer: [96]u8 = undefined;
+                const text = std.fmt.bufPrint(&buffer, "{s}_{d}", .{ base[0..@min(base.len, 80)], n }) catch return 0xff;
+                if (!self.nameUsed(text)) return self.internName(text);
+            }
+            return 0xff;
+        }
+
+        fn decodeIdent(self: *const Self, id: ast.Ident, out: *V.Name) void {
+            out.* = .{};
+            const length = @min(id.len, out.bytes.len);
+            if (id.quoted) {
+                var buffer: [512]u8 = undefined;
+                if (id.len > buffer.len) return;
+                lexer.decodeQuotedIdentifier(self.source, .{ .start = id.span.start, .end = id.span.start + id.span.len, .len = id.len }, &buffer);
+                @memcpy(out.bytes[0..length], buffer[0..length]);
+            } else for (id.span.slice(self.source)[0..length], 0..) |c, index| out.bytes[index] = types.lower(c);
+            out.len = length;
+        }
+
+        /// The FROM item's syntactic alias, when the block is known.
+        fn itemAlias(self: *const Self, plan_id: u16, item: usize, out: *V.Name) bool {
+            const p = self.plan(plan_id);
+            if (p.block == none or p.block >= self.pool.queries.len) return false;
+            const q = &self.pool.queries[p.block];
+            if (q.item_count != p.source_count or item >= q.item_count) return false;
+            const it = &q.items[item];
+            if (it.alias) |alias| {
+                self.decodeIdent(alias, out);
+                return true;
+            }
+            if (it.query == none and it.name.len != 0) {
+                self.decodeIdent(it.name, out);
+                return out.len != 0;
+            }
+            return false;
+        }
+
+        fn itemHasAlias(self: *const Self, plan_id: u16, item: usize) bool {
+            const p = self.plan(plan_id);
+            if (p.block == none or p.block >= self.pool.queries.len) return false;
+            const q = &self.pool.queries[p.block];
+            if (q.item_count != p.source_count or item >= q.item_count) return false;
+            return q.items[item].alias != null;
+        }
+
+        /// select_rtable_names_for_explain: every FROM item of every block,
+        /// breadth first from the root, gets a name unique in the statement.
+        fn assignNames(self: *Self, root: u16) void {
+            var queue: [max_plans]u16 = undefined;
+            var head: usize = 0;
+            var tail: usize = 0;
+            queue[tail] = root;
+            tail += 1;
+            var seen: [max_plans]bool = @splat(false);
+            if (root < max_plans) seen[root] = true;
+            while (head < tail) {
+                const id = queue[head];
+                head += 1;
+                const p = self.plan(id);
+                if (p.set_op != .none) {
+                    for ([_]u16{ p.left, p.right }) |child| if (child != none and child < max_plans and !seen[child]) {
+                        seen[child] = true;
+                        self.parent[child] = id;
+                        if (tail < max_plans) {
+                            queue[tail] = child;
+                            tail += 1;
+                        }
+                    };
+                    continue;
+                }
+                for (p.sources[0..@min(p.source_count, max_items)], 0..) |*s, item| {
+                    var name: V.Name = .{};
+                    var base: []const u8 = "";
+                    if (s.table) |t| {
+                        base = self.tables[t].name.slice();
+                        if (self.itemAlias(id, item, &name)) base = name.slice();
+                    } else if (s.cte != B.no_cte) {
+                        base = self.plans.ctes[s.cte].name.slice();
+                        if (self.itemAlias(id, item, &name)) base = name.slice();
+                    } else if (s.plan != none) {
+                        const child = self.plan(s.plan);
+                        if (self.itemHasAlias(id, item) and self.itemAlias(id, item, &name)) {
+                            base = name.slice();
+                        } else if (child.values != none) {
+                            base = "*VALUES*";
+                        } else if (child.function != none) {
+                            base = self.functionName(child.function);
+                            if (self.itemAlias(id, item, &name)) base = name.slice();
+                        } else if (self.itemAlias(id, item, &name)) {
+                            base = name.slice();
+                        } else base = "unnamed_subquery";
+                    } else if (s.view) |view| {
+                        base = @tagName(view);
+                    } else base = "?";
+                    if (id < max_plans and item < max_items) self.refname[id][item] = self.uniqueName(base);
+                    self.rtable_size += 1;
+                    if (s.plan != none and s.plan < max_plans and !seen[s.plan]) {
+                        seen[s.plan] = true;
+                        self.parent[s.plan] = id;
+                        if (tail < max_plans) {
+                            queue[tail] = s.plan;
+                            tail += 1;
+                        }
+                    }
+                }
+                // Sublink blocks: their parent for correlation levels.
+                self.sublinkParents(id, &seen, &queue, &tail);
+            }
+        }
+
+        fn sublinkParents(self: *Self, id: u16, seen: *[max_plans]bool, queue: *[max_plans]u16, tail: *usize) void {
+            const p = self.plan(id);
+            var roots: [8]u16 = .{ p.where, p.having, none, none, none, none, none, none };
+            var count: usize = 2;
+            for (p.sources[0..p.source_count]) |*s| if (s.on != none and count < roots.len) {
+                roots[count] = s.on;
+                count += 1;
+            };
+            for (roots[0..count]) |r| self.collectSublinks(r, id, seen, queue, tail);
+            for (p.targets[0..@min(p.targets.len, p.width)]) |t| self.collectSublinks(t, id, seen, queue, tail);
+        }
+
+        fn collectSublinks(self: *Self, root: u16, id: u16, seen: *[max_plans]bool, queue: *[max_plans]u16, tail: *usize) void {
+            if (root == none or root >= self.pool.nodes.len) return;
+            const n = self.nd(root);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
+                    if (child < self.plans.len and child < max_plans and !seen[child]) {
+                        seen[child] = true;
+                        self.parent[child] = id;
+                        if (tail.* < max_plans) {
+                            queue[tail.*] = child;
+                            tail.* += 1;
+                        }
+                    }
+                },
+                else => {},
+            }
+            if (n.kind != .column) {
+                self.collectSublinks(n.a, id, seen, queue, tail);
+                self.collectSublinks(n.b, id, seen, queue, tail);
+                self.collectSublinks(n.c, id, seen, queue, tail);
+            }
+            self.collectSublinks(n.next, id, seen, queue, tail);
+        }
+
+        fn functionName(self: *const Self, call: u16) []const u8 {
+            if (call == none) return "function";
+            const n = self.nd(call);
+            if (n.name.len != 0 and !n.name.quoted) {
+                const text = n.name.span.slice(self.source);
+                if (text.len != 0) return text;
+            }
+            return @tagName(n.func);
+        }
+
+        // ---- table statistics --------------------------------------------------
+
+        fn tableStat(self: *const Self, t: usize) ?*const activity.TableStats {
+            if (t >= self.stats.len) return null;
+            const s = &self.stats[t];
+            if (s.oid != self.tables[t].oid) return null;
+            return s;
+        }
+
+        fn typeWidth(column: *const V.Column) f64 {
+            const type_info = types.typeInfo(column.data_type);
+            if (type_info.len > 0) return @floatFromInt(type_info.len);
+            // get_typavgwidth: bounded varchar / char use their typmod.
+            if (column.typmod > 4 and (column.data_type == .varchar or column.data_type == .bpchar)) {
+                const max: f64 = @floatFromInt(column.typmod - 4);
+                if (max <= 32) return max + 1;
+                return 32 + (max - 32) / 2 + 1;
+            }
+            return 32;
+        }
+
+        fn cellWidth(cell: *const V.Cell, column: *const V.Column) f64 {
+            const type_info = types.typeInfo(column.data_type);
+            if (type_info.len > 0) return @floatFromInt(type_info.len);
+            const bytes: usize = switch (cell.*) {
+                .null_value => return 0,
+                .text, .bpchar, .jsonb, .bytea, .xml, .array, .range => |t| t.slice().len,
+                else => 12,
+            };
+            return @as(f64, @floatFromInt(bytes)) + @as(f64, if (bytes < 127) 1 else 4);
+        }
+
+        fn tableInfo(self: *Self, t: usize) TableInfo {
+            for (self.info_cache[0..self.info_count]) |*entry| if (entry.table == t) return entry.info;
+            const table = &self.tables[t];
+            var result: TableInfo = .{};
+            var rows: f64 = 0;
+            var bytes: f64 = 0;
+            var scratch: S.VersionRowScratch = undefined;
+            var row: usize = 0;
+            const count = table.column_count;
+            while (row < table.row_high) : (row += 1) {
+                const version = S.visibleAt(table, row, self.snap) orelse continue;
+                const values = S.versionValues(table, version, &scratch);
+                rows += 1;
+                var tuple: f64 = 0;
+                var nulls = false;
+                for (0..@min(count, values.len)) |c| {
+                    if (values[c] == .null_value) nulls = true;
+                    tuple += cellWidth(&values[c], &table.columns[c]);
+                }
+                const header: f64 = if (nulls) planner.maxAlign(23 + @as(f64, @floatFromInt((count + 7) / 8))) else planner.heap_tuple_header;
+                bytes += planner.maxAlign(header + tuple);
+            }
+            var data_width: f64 = 0;
+            for (table.columns[0..count]) |*column| data_width += typeWidth(column);
+            const avg = if (rows > 0) bytes / rows else 0;
+            const real_pages = planner.heapPages(rows, avg);
+            const st = self.tableStat(t);
+            const vacuumed = if (st) |s| s.vacuum_count > 0 else false;
+            const analyzed = if (st) |s| s.analyze_count > 0 else false;
+            var has_stats = vacuumed or analyzed;
+            if (!has_stats) {
+                // CREATE INDEX on a filled table sets reltuples too.
+                for (table.indexes[0..table.index_count]) |*index| if (!index.unique and rows > 0) {
+                    has_stats = true;
+                };
+            }
+            const est = planner.estimateRelSize(real_pages, if (has_stats) rows else -1, if (has_stats) real_pages else 0, data_width, false);
+            result.tuples = est.tuples;
+            result.pages = est.pages;
+            result.live = rows;
+            result.analyzed = analyzed;
+            result.data_width = data_width;
+            if (vacuumed) {
+                const modified = if (st) |s| s.ins_since_vacuum != 0 else false;
+                result.allvisfrac = if (modified) 0 else 1;
+            }
+            if (self.info_count < self.info_cache.len) {
+                self.info_cache[self.info_count] = .{ .table = t, .info = result };
+                self.info_count += 1;
+            }
+            return result;
+        }
+
+        /// Column statistics (pg_statistic) of an analyzed table, or the
+        /// defaults get_variable_numdistinct uses.
+        fn columnStat(self: *Self, t: usize, column: u16) Stat {
+            for (self.stat_cache[0..self.stat_count]) |*entry| if (entry.table == t and entry.column == column) return entry.*;
+            const table = &self.tables[t];
+            const ti = self.tableInfo(t);
+            var stat: Stat = .{ .table = t, .column = column };
+            if (column < table.column_count) stat.width = typeWidth(&table.columns[column]);
+            const unique = self.columnUnique(t, column);
+            if (column < table.column_count and table.columns[column].data_type == .boolean) {
+                stat.nd = 2;
+                stat.nd_default = false;
+            }
+            if (ti.analyzed and column < table.column_count) {
+                self.analyzeColumn(t, column, &stat);
+            } else if (unique) {
+                stat.nd = planner.clampRows(ti.tuples);
+                stat.nd_default = false;
+            } else if (stat.nd_default and ti.tuples < planner.default_num_distinct) {
+                stat.nd = planner.clampRows(ti.tuples);
+                stat.nd_default = false;
+            }
+            if (unique) {
+                stat.nd = planner.clampRows(ti.tuples * (1 - stat.null_frac));
+                stat.nd_default = false;
+                stat.mcv = 0;
+            }
+            if (self.stat_count < max_stats) {
+                self.stat_cache[self.stat_count] = stat;
+                self.stat_count += 1;
+            }
+            return stat;
+        }
+
+        noinline fn analyzeColumn(self: *Self, t: usize, column: u16, stat: *Stat) void {
+            const table = &self.tables[t];
+            var bits: [1 << 13]u64 = @splat(0);
+            const m: f64 = @floatFromInt(bits.len * 64);
+            var scratch: S.VersionRowScratch = undefined;
+            var rows: f64 = 0;
+            var nulls: f64 = 0;
+            var width: f64 = 0;
+            var sx: f64 = 0;
+            var sy: f64 = 0;
+            var sxx: f64 = 0;
+            var syy: f64 = 0;
+            var sxy: f64 = 0;
+            var numeric = true;
+            var row: usize = 0;
+            var previous: ?V.Cell = null;
+            var runs: f64 = 0;
+            defer _ = &runs;
+            var longest: f64 = 0;
+            var run: f64 = 0;
+            while (row < table.row_high) : (row += 1) {
+                const version = S.visibleAt(table, row, self.snap) orelse continue;
+                const values = S.versionValues(table, version, &scratch);
+                if (column >= values.len) continue;
+                const cell = values[column];
+                rows += 1;
+                if (cell == .null_value) {
+                    nulls += 1;
+                    continue;
+                }
+                width += cellWidth(&cell, &table.columns[column]);
+                const h = V.hash(&cell);
+                const slot = h % (bits.len * 64);
+                bits[slot / 64] |= @as(u64, 1) << @intCast(slot % 64);
+                const y: f64 = switch (cell) {
+                    .integer => |v| @floatFromInt(v),
+                    .float8 => |v| v,
+                    .float4 => |v| v,
+                    .date => |v| @floatFromInt(v),
+                    .timestamp, .timestamptz => |v| @floatFromInt(v),
+                    else => blk: {
+                        numeric = false;
+                        break :blk 0;
+                    },
+                };
+                const x = rows;
+                sx += x;
+                sy += y;
+                sxx += x * x;
+                syy += y * y;
+                sxy += x * y;
+                if (previous) |prev| {
+                    if (V.compare(&prev, &cell) == 0) run += 1 else {
+                        runs += 1;
+                        run = 1;
+                    }
+                } else run = 1;
+                if (run > longest) longest = run;
+                previous = cell;
+            }
+            var set: f64 = 0;
+            for (bits) |word| set += @floatFromInt(@popCount(word));
+            const nonnull = rows - nulls;
+            if (nonnull > 0) {
+                const zero = m - set;
+                var distinct = if (zero > 0) -m * @log(zero / m) else nonnull;
+                if (distinct > nonnull) distinct = nonnull;
+                if (set == nonnull) distinct = nonnull;
+                stat.nd = planner.clampRows(@round(distinct));
+                stat.nd_default = false;
+                stat.width = width / nonnull;
+                // The most common value's frequency, uniform unless runs
+                // show a heavier value.
+                stat.mcv = if (stat.nd < nonnull) 1.0 / stat.nd else 0;
+            }
+            if (rows > 0) stat.null_frac = nulls / rows;
+            stat.analyzed = true;
+            if (numeric and nonnull > 1) {
+                const n = nonnull;
+                const cov = sxy - sx * sy / n;
+                const vx = sxx - sx * sx / n;
+                const vy = syy - sy * sy / n;
+                if (vx > 0 and vy > 0) stat.correlation = cov / @sqrt(vx * vy);
+            }
+        }
+
+        fn columnUnique(self: *const Self, t: usize, column: u16) bool {
+            const table = &self.tables[t];
+            if (table.primary_column) |pk| if (pk == column) return true;
+            for (table.indexes[0..table.index_count]) |*index| {
+                if (index.unique and index.key_count == 1 and index.keys[0] == column and index.expressions.len == 0 and index.predicate.len == 0) return true;
+            }
+            return false;
+        }
+
+        // ---- expressions -------------------------------------------------------
+
+        /// The plan `levels` blocks above `plan_id`.
+        fn up(self: *const Self, plan_id: u16, levels: u8) u16 {
+            var at = plan_id;
+            var left = levels;
+            while (left > 0) : (left -= 1) {
+                if (at >= max_plans) return none;
+                at = self.parent[at];
+                if (at == none) return none;
+            }
+            return at;
+        }
+
+        /// The planner relations an expression references (resolving
+        /// pulled-up subqueries); `outer` collects references to enclosing
+        /// blocks (params).
+        fn relsOf(self: *const Self, plan_id: u16, root: u16, depth: u8) planner.Set {
+            if (root == none or root >= self.pool.nodes.len or plan_id == none) return 0;
+            const n = self.nd(root);
+            switch (n.kind) {
+                .column => {
+                    if (n.level < depth) return 0;
+                    const scope = self.up(plan_id, n.level - depth);
+                    if (scope == none or scope >= max_plans) return 0;
+                    return self.columnRels(scope, n.relation, n.column);
+                },
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    var set: planner.Set = 0;
+                    if (n.kind == .in_subquery) set |= self.relsOf(plan_id, n.a, depth);
+                    const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
+                    if (child < self.plans.len) set |= self.outerRefsOf(child, depth + 1);
+                    return set;
+                },
+                else => {},
+            }
+            var set = self.relsOf(plan_id, n.a, depth) | self.relsOf(plan_id, n.b, depth) | self.relsOf(plan_id, n.c, depth);
+            if (n.kind == .in_list or n.kind == .function or n.kind == .coalesce or n.kind == .row_constructor) {
+                var item = if (n.kind == .in_list) n.b else n.a;
+                if (item != none) item = self.nd(item).next;
+                while (item != none) : (item = self.nd(item).next) set |= self.relsOf(plan_id, item, depth);
+            }
+            return set;
+        }
+
+        /// References a child block makes to blocks above `depth` levels.
+        fn outerRefsOf(self: *const Self, child: u16, depth: u8) planner.Set {
+            const p = self.plan(child);
+            var set: planner.Set = 0;
+            if (p.set_op != .none) {
+                if (p.left != none) set |= self.outerRefsOf(p.left, depth);
+                if (p.right != none) set |= self.outerRefsOf(p.right, depth);
+                return set;
+            }
+            set |= self.relsOf(child, p.where, depth);
+            set |= self.relsOf(child, p.having, depth);
+            for (p.sources[0..p.source_count]) |*s| {
+                set |= self.relsOf(child, s.on, depth);
+                if (s.plan != none and s.plan < self.plans.len) set |= self.outerRefsOf(s.plan, depth + 1);
+            }
+            for (p.targets[0..@min(p.targets.len, p.width)]) |t| set |= self.relsOf(child, t, depth);
+            return set;
+        }
+
+        fn columnRels(self: *const Self, scope: u16, relation: u8, column: u16) planner.Set {
+            const p = self.plan(scope);
+            if (relation == group_relation) {
+                if (column < p.key_count) return self.relsOf(scope, p.keys[column], 0);
+                return 0;
+            }
+            if (relation >= p.source_count or relation >= max_items) return 0;
+            const m = self.map[scope][relation];
+            if (m.flattened) {
+                const s = &p.sources[relation];
+                const child = self.plan(s.plan);
+                if (column < child.targets.len) return self.relsOf(s.plan, child.targets[column], 0);
+                return 0;
+            }
+            if (m.rel == planner.no_rel) return 0;
+            return planner.bit(m.rel);
+        }
+
+        /// The base column a plain column reference resolves to.
+        const BaseColumn = struct { rel: u8, table: ?usize, column: u16 };
+
+        fn baseColumn(self: *const Self, plan_id: u16, root: u16) ?BaseColumn {
+            if (root == none) return null;
+            const n = self.nd(root);
+            if (n.kind == .cast and n.distinct) return self.baseColumn(plan_id, n.a);
+            if (n.kind != .column) return null;
+            const scope = self.up(plan_id, n.level);
+            if (scope == none or scope >= max_plans) return null;
+            const p = self.plan(scope);
+            if (n.relation >= p.source_count or n.relation >= max_items) return null;
+            const m = self.map[scope][n.relation];
+            const s = &p.sources[n.relation];
+            if (m.flattened) {
+                const child = self.plan(s.plan);
+                if (n.column >= child.targets.len) return null;
+                return self.baseColumn(s.plan, child.targets[n.column]);
+            }
+            if (m.rel == planner.no_rel) return null;
+            return .{ .rel = m.rel, .table = s.table, .column = n.column };
+        }
+
+        // ---- selectivity ---------------------------------------------------------
+
+        fn isConst(self: *const Self, root: u16) bool {
+            if (root == none) return false;
+            const n = self.nd(root);
+            return switch (n.kind) {
+                .int_literal, .text_literal, .decimal_literal, .bool_literal, .null_literal, .param => true,
+                .cast, .unary => self.isConst(n.a),
+                else => n.constant,
+            };
+        }
+
+        /// clause_selectivity for a restriction or join clause.
+        fn clauseSel(self: *Self, plan_id: u16, root: u16) f64 {
+            if (root == none) return 1;
+            const n = self.nd(root);
+            switch (n.kind) {
+                .and_op => return self.clauseSel(plan_id, n.a) * self.clauseSel(plan_id, n.b),
+                .or_op => {
+                    const a = self.clauseSel(plan_id, n.a);
+                    const b = self.clauseSel(plan_id, n.b);
+                    return a + b - a * b;
+                },
+                .not_op => return 1.0 - self.clauseSel(plan_id, n.a),
+                .bool_literal => return if (n.boolean) 1.0 else 0.0,
+                .test_op => {
+                    const col = self.baseColumn(plan_id, n.a);
+                    var null_frac: f64 = planner.default_unk_sel;
+                    var known = false;
+                    if (col) |c| if (c.table) |t| {
+                        const st = self.columnStat(t, c.column);
+                        if (st.analyzed) {
+                            null_frac = st.null_frac;
+                            known = true;
+                        }
+                    };
+                    return switch (n.test_kind) {
+                        .is_null => if (known) null_frac else planner.default_unk_sel,
+                        .is_not_null => if (known) 1.0 - null_frac else planner.default_not_unk_sel,
+                        .is_true, .is_not_false => 0.5,
+                        else => 0.5,
+                    };
+                },
+                .binary => return self.opSel(plan_id, n),
+                .like => return if (n.negated) 1.0 - planner.default_match_sel else planner.default_match_sel,
+                .in_list => {
+                    var sel: f64 = 0;
+                    var item = n.b;
+                    while (item != none) : (item = self.nd(item).next) sel += self.eqSel(plan_id, n.a, item);
+                    sel = planner.clampSel(sel);
+                    return if (n.negated) 1.0 - sel else sel;
+                },
+                .column => return planner.default_bool_sel,
+                .between => {
+                    return planner.default_range_ineq_sel;
+                },
+                .exists_subquery, .in_subquery => return 0.5,
+                else => return planner.default_bool_sel,
+            }
+        }
+
+        fn opSel(self: *Self, plan_id: u16, n: *const ast.Node) f64 {
+            return switch (n.op) {
+                .eq => if (self.isConst(n.b) or self.isConst(n.a)) self.eqSel(plan_id, n.a, n.b) else self.joinEqSel(plan_id, n.a, n.b),
+                .ne => 1.0 - (if (self.isConst(n.b) or self.isConst(n.a)) self.eqSel(plan_id, n.a, n.b) else self.joinEqSel(plan_id, n.a, n.b)),
+                .lt, .le, .gt, .ge => self.ineqSel(plan_id, n),
+                .is_distinct => 1.0 - self.eqSel(plan_id, n.a, n.b),
+                .is_not_distinct => self.eqSel(plan_id, n.a, n.b),
+                .regex_match => if (n.negated) 1.0 - planner.default_match_sel else planner.default_match_sel,
+                else => planner.default_ineq_sel,
+            };
+        }
+
+        /// A literal as a cell comparable with a column of `ty`.
+        fn literalCell(self: *const Self, root: u16, column: *const V.Column, buffer: []u8) ?V.Cell {
+            var id = root;
+            var n = self.nd(id);
+            if (n.kind == .cast) {
+                id = n.a;
+                n = self.nd(id);
+            }
+            switch (n.kind) {
+                .int_literal => return switch (column.data_type) {
+                    .integer, .integer32, .smallint => V.Cell{ .integer = n.integer },
+                    .double => V.Cell{ .float8 = @floatFromInt(n.integer) },
+                    .real => V.Cell{ .float4 = @floatFromInt(n.integer) },
+                    else => null,
+                },
+                .unary => {
+                    if (n.op == .neg) {
+                        const inner = self.nd(n.a);
+                        if (inner.kind == .int_literal) return switch (column.data_type) {
+                            .integer, .integer32, .smallint => V.Cell{ .integer = -inner.integer },
+                            else => null,
+                        };
+                    }
+                    return null;
+                },
+                .text_literal => {
+                    if (n.text.len > buffer.len) return null;
+                    lexer.decodeQuoted(self.source, n.text, buffer);
+                    if (n.text.len > config.text_bytes) return null;
+                    const text = V.Text.fromValueBytes(buffer[0..n.text.len]);
+                    return switch (column.data_type) {
+                        .text, .varchar, .name => V.Cell{ .text = text },
+                        .bpchar => V.Cell{ .bpchar = text },
+                        else => null,
+                    };
+                },
+                else => return null,
+            }
+        }
+
+        /// The fraction of the table's rows where `column op value` holds.
+        noinline fn countFraction(self: *Self, t: usize, column: u16, op: ast.Op, value: *const V.Cell) f64 {
+            const table = &self.tables[t];
+            var scratch: S.VersionRowScratch = undefined;
+            var rows: f64 = 0;
+            var hits: f64 = 0;
+            var row: usize = 0;
+            while (row < table.row_high) : (row += 1) {
+                const version = S.visibleAt(table, row, self.snap) orelse continue;
+                const values = S.versionValues(table, version, &scratch);
+                if (column >= values.len) continue;
+                rows += 1;
+                const cell = values[column];
+                if (cell == .null_value) continue;
+                const c = V.compare(&cell, value);
+                const ok = switch (op) {
+                    .eq => c == 0,
+                    .ne => c != 0,
+                    .lt => c < 0,
+                    .le => c <= 0,
+                    .gt => c > 0,
+                    .ge => c >= 0,
+                    else => false,
+                };
+                if (ok) hits += 1;
+            }
+            if (rows == 0) return 0;
+            return hits / rows;
+        }
+
+        fn eqSel(self: *Self, plan_id: u16, a: u16, b: u16) f64 {
+            var col = self.baseColumn(plan_id, a);
+            var other = b;
+            if (col == null) {
+                col = self.baseColumn(plan_id, b);
+                other = a;
+            }
+            const c = col orelse return planner.default_eq_sel;
+            const t = c.table orelse return planner.default_eq_sel;
+            const st = self.columnStat(t, c.column);
+            const ti = self.tableInfo(t);
+            if (self.columnUnique(t, c.column) and !st.analyzed) return 1.0 / @max(ti.tuples, 1);
+            if (st.analyzed and self.isConst(other)) {
+                var buffer: [256]u8 = undefined;
+                const table = &self.tables[t];
+                if (c.column < table.column_count) if (self.literalCell(other, &table.columns[c.column], &buffer)) |value| {
+                    const f = self.countFraction(t, c.column, .eq, &value);
+                    if (f > 0) return f;
+                    // Not a stored value: the non-MCV share.
+                    return planner.clampSel((1.0 - st.null_frac) / @max(st.nd, 1) * 0.5);
+                };
+            }
+            return planner.clampSel((1.0 - st.null_frac) / @max(st.nd, 1));
+        }
+
+        fn ineqSel(self: *Self, plan_id: u16, n: *const ast.Node) f64 {
+            var col = self.baseColumn(plan_id, n.a);
+            var other = n.b;
+            var op = n.op;
+            if (col == null) {
+                col = self.baseColumn(plan_id, n.b);
+                other = n.a;
+                op = switch (op) {
+                    .lt => .gt,
+                    .le => .ge,
+                    .gt => .lt,
+                    .ge => .le,
+                    else => op,
+                };
+            }
+            const c = col orelse return planner.default_ineq_sel;
+            const t = c.table orelse return planner.default_ineq_sel;
+            if (!self.isConst(other)) return planner.default_ineq_sel;
+            const st = self.columnStat(t, c.column);
+            if (!st.analyzed) return planner.default_ineq_sel;
+            var buffer: [256]u8 = undefined;
+            const table = &self.tables[t];
+            if (c.column >= table.column_count) return planner.default_ineq_sel;
+            const value = self.literalCell(other, &table.columns[c.column], &buffer) orelse return planner.default_ineq_sel;
+            const f = self.countFraction(t, c.column, op, &value);
+            return @max(f, 0.0001);
+        }
+
+        /// eqjoinsel without MCV matching.
+        fn joinEqSel(self: *Self, plan_id: u16, a: u16, b: u16) f64 {
+            const s1 = self.exprStat(plan_id, a);
+            const s2 = self.exprStat(plan_id, b);
+            const n1 = s1.nd;
+            const n2 = s2.nd;
+            return planner.clampSel((1.0 - s1.null_frac) * (1.0 - s2.null_frac) / @max(@max(n1, n2), 1));
+        }
+
+        fn exprStat(self: *Self, plan_id: u16, root: u16) Stat {
+            const c = self.baseColumn(plan_id, root) orelse return .{ .table = 0, .column = 0 };
+            const t = c.table orelse return .{ .table = 0, .column = 0 };
+            return self.columnStat(t, c.column);
+        }
+
+        // ---- strictness (reduce_outer_joins) --------------------------------------
+
+        /// Relations for which `root` yields NULL / false when their
+        /// columns are NULL (find_nonnullable_rels).
+        fn strictRels(self: *const Self, plan_id: u16, root: u16) planner.Set {
+            if (root == none) return 0;
+            const n = self.nd(root);
+            switch (n.kind) {
+                .column => return self.relsOf(plan_id, root, 0),
+                .and_op => return self.strictRels(plan_id, n.a) | self.strictRels(plan_id, n.b),
+                .or_op => return self.strictRels(plan_id, n.a) & self.strictRels(plan_id, n.b),
+                .binary => {
+                    if (n.op == .is_distinct or n.op == .is_not_distinct or n.op == .concat) return 0;
+                    return self.strictRels(plan_id, n.a) | self.strictRels(plan_id, n.b);
+                },
+                .test_op => return if (n.test_kind == .is_not_null) self.strictRels(plan_id, n.a) else 0,
+                .cast, .unary, .like => return self.strictRels(plan_id, n.a) | (if (n.kind == .like) self.strictRels(plan_id, n.b) else 0),
+                .in_list => return self.strictRels(plan_id, n.a),
+                .between => return self.strictRels(plan_id, n.a),
+                .not_op => return self.strictRels(plan_id, n.a) & 0,
+                else => return 0,
+            }
+        }
+
+        // ---- block planning ------------------------------------------------------------
+
+        pub const Planned = struct { out: u16, rows: f64, width: f64, cost: planner.Cost };
+
+        /// Plans block `plan_id` with everything above its join tree.
+        pub fn planBlock(self: *Self, plan_id: u16) Error!Planned {
+            const p = self.plan(plan_id);
+            var result: Planned = undefined;
+            if (p.set_op != .none) {
+                result = try self.planSetOp(plan_id);
+            } else if (p.values != none) {
+                var rows: f64 = 0;
+                var item = p.values;
+                while (item != none) : (item = self.nd(item).next) rows += 1;
+                const id = try self.newOut(.{ .kind = .values_scan, .name = self.internName("*VALUES*"), .rows = rows, .width = 4 * @as(f64, @floatFromInt(p.count)) });
+                result = .{ .out = id, .rows = rows, .width = self.outs[id].width, .cost = .{ .total = self.params.cpu_tuple_cost * rows } };
+            } else {
+                // Subqueries first: their costs feed this block's planner.
+                try self.prepareChildren(plan_id);
+                result = try self.planJoin(plan_id);
+            }
+            return self.planUpper(plan_id, result);
+        }
+
+        fn prepareChildren(self: *Self, plan_id: u16) Error!void {
+            const p = self.plan(plan_id);
+            for (p.sources[0..@min(p.source_count, max_items)]) |*s| {
+                if (s.plan == none or s.plan >= max_plans) continue;
+                if (self.flattenable(s)) {
+                    try self.prepareChildren(s.plan);
+                    continue;
+                }
+                if (self.planned[s.plan] == none) {
+                    const child = try self.planBlock(s.plan);
+                    self.planned[s.plan] = child.out;
+                    self.outs[child.out].rows = child.rows;
+                    self.outs[child.out].cost = child.cost;
+                    self.outs[child.out].width = child.width;
+                }
+            }
+        }
+
+        /// is_simple_subquery: no grouping, aggregation, windows, DISTINCT,
+        /// LIMIT, set operations, VALUES, functions, locking or LATERAL.
+        fn flattenable(self: *const Self, s: *const B.Source) bool {
+            if (s.plan == none or s.plan >= max_plans or s.lateral or s.cte != B.no_cte) return false;
+            const c = self.plan(s.plan);
+            if (c.set_op != .none or c.values != none or c.function != ast.none) return false;
+            if (c.grouped or c.agg_count != 0 or c.window_count != 0 or c.distinct != .none) return false;
+            if (c.limit != 0xffffffffffffffff or c.offset != 0 or c.limit_expr != none or c.offset_expr != none) return false;
+            if (c.locking or c.source_count == 0 or c.set_call_count != 0 or c.general_join) return false;
+            if (c.dml != B.no_dml) return false;
+            for (c.sources[0..c.source_count]) |*cs| if (cs.view != null or cs.sequence != null or cs.sample_method != 0) return false;
+            if (c.source_count > 8) return false;
+            return true;
+        }
+
+        const Restrict = struct { ref: Ref, rel: u8, sel: f64 };
+
+        const JoinState = struct {
+            planner: planner.Planner = .{},
+            restrict: [max_restrict]Restrict = undefined,
+            restrict_count: u8 = 0,
+            /// Clause refs (planner clause index -> expression).
+            clause_refs: [planner.max_clauses]Ref = undefined,
+            /// Constant WHERE quals (One-Time Filter).
+            constants: [8]Ref = undefined,
+            constant_count: u8 = 0,
+            /// Columns each relation must return (index-only scans, width).
+            used: [planner.max_rels]u64 = @splat(0),
+            /// FROM item (plan, source) of each relation.
+            rel_plan: [planner.max_rels]u16 = undefined,
+            rel_item: [planner.max_rels]u8 = undefined,
+            /// Anti-join candidates: WHERE `col IS NULL` refs removed.
+            removed: [8]u16 = undefined,
+            removed_count: u8 = 0,
+        };
+
+        noinline fn planJoin(self: *Self, plan_id: u16) Error!Planned {
+            var js: JoinState = .{};
+            js.planner.params = self.params;
+            const p = self.plan(plan_id);
+            if (p.source_count == 0) {
+                const id = try self.newOut(.{ .kind = .result, .rows = 1, .width = 4 * @as(f64, @floatFromInt(p.count)) });
+                if (p.where != none) {
+                    const start = self.ref_count;
+                    try self.pushConjuncts(plan_id, p.where);
+                    self.propFrom(id, .one_time_filter, start, false);
+                }
+                return .{ .out = id, .rows = 1, .width = self.outs[id].width, .cost = .{ .total = 0.01 } };
+            }
+            // Relations and the syntactic join tree.
+            const all = try self.addItems(&js, plan_id, 0, p.source_count - 1);
+            // WHERE.
+            try self.addWhere(&js, plan_id, p.where, all);
+            // Sublinks of WHERE pulled up into semi / anti joins.
+            self.reduceOuterJoins(&js, plan_id);
+            try self.finishRels(&js, plan_id);
+            const root = js.planner.search() orelse return error.StatementTooComplex;
+            const out = try self.emitPath(&js, root);
+            const n = js.planner.pathNode(root);
+            var result: Planned = .{ .out = out, .rows = n.rows, .width = n.width, .cost = n.cost };
+            if (js.constant_count != 0) {
+                const id = try self.newOut(.{ .kind = .result, .rows = n.rows, .width = n.width, .cost = n.cost });
+                const start = self.ref_count;
+                for (js.constants[0..js.constant_count]) |ref| try self.pushRef(ref);
+                self.propFrom(id, .one_time_filter, start, false);
+                self.outs[id].first = out;
+                result.out = id;
+            }
+            return result;
+        }
+
+        /// Adds FROM items lo..hi of `plan_id` (a join operand) and their
+        /// ON clauses; returns the operand's relations.
+        fn addItems(self: *Self, js: *JoinState, plan_id: u16, lo: usize, hi: usize) Error!planner.Set {
+            const p = self.plan(plan_id);
+            var set = try self.addItem(js, plan_id, lo, if (p.sources[lo].group_end != none and lo != 0 and false) p.sources[lo].group_end else lo);
+            var i = lo + 1;
+            while (i <= hi) {
+                const s = &p.sources[i];
+                const end: usize = if (s.group_end != none and s.group_end > i and s.group_end <= hi) s.group_end else i;
+                const rhs = if (end == i) try self.addItem(js, plan_id, i, i) else try self.addItems(js, plan_id, i, end);
+                try self.addJoin(js, plan_id, s.join, s.on, set, rhs);
+                set |= rhs;
+                i = end + 1;
+            }
+            return set;
+        }
+
+        fn addItem(self: *Self, js: *JoinState, plan_id: u16, item: usize, end: usize) Error!planner.Set {
+            _ = end;
+            const p = self.plan(plan_id);
+            const s = &p.sources[item];
+            if (item >= max_items or plan_id >= max_plans) return error.StatementTooComplex;
+            if (self.flattenable(s)) {
+                self.map[plan_id][item] = .{ .flattened = true };
+                const c = self.plan(s.plan);
+                const set = try self.addItems(js, s.plan, 0, c.source_count - 1);
+                try self.addWhere(js, s.plan, c.where, set);
+                return set;
+            }
+            var rel: planner.Rel = .{ .item = @intCast(item) };
+            if (s.table) |t| {
+                const ti = self.tableInfo(t);
+                rel.kind = .table;
+                rel.tuples = ti.tuples;
+                rel.pages = ti.pages;
+                rel.allvisfrac = ti.allvisfrac;
+                if (s.sample_method != 0) {
+                    rel.sample = self.samplePercent(plan_id, s.sample_percent) / 100.0;
+                    rel.sample_system = s.sample_method == 2;
+                }
+            } else if (s.plan != none and s.plan < max_plans and self.planned[s.plan] != none) {
+                const child = &self.outs[self.planned[s.plan]];
+                const cp = self.plan(s.plan);
+                rel.kind = if (cp.function != none) .function else if (cp.values != none) .values else .subquery;
+                rel.tuples = child.rows;
+                rel.sub = child.cost;
+                rel.width = child.width;
+                if (cp.function != none) {
+                    rel.tuples = if (cp.series != .none) 1000 else 1000;
+                    rel.sub = .{ .total = self.params.cpu_operator_cost * 100 };
+                }
+            } else if (s.cte != B.no_cte) {
+                rel.kind = .cte;
+                rel.tuples = 1000;
+            } else {
+                rel.kind = .function;
+                rel.tuples = 1000;
+            }
+            const r = js.planner.addRel(rel) orelse return error.StatementTooComplex;
+            js.rel_plan[r] = plan_id;
+            js.rel_item[r] = @intCast(item);
+            self.map[plan_id][item] = .{ .rel = r };
+            return planner.bit(r);
+        }
+
+        fn samplePercent(self: *const Self, plan_id: u16, node: u16) f64 {
+            _ = plan_id;
+            if (node == none) return 100;
+            var n = self.nd(node);
+            if (n.kind == .cast) n = self.nd(n.a);
+            return switch (n.kind) {
+                .int_literal => @floatFromInt(n.integer),
+                .decimal_literal => std.fmt.parseFloat(f64, self.source[n.text.start..n.text.end]) catch 100,
+                else => 100,
+            };
+        }
+
+        /// A join of `lhs` and `rhs` by `kind` ON `on`.
+        fn addJoin(self: *Self, js: *JoinState, plan_id: u16, kind: ast.JoinKind, on: u16, lhs: planner.Set, rhs: planner.Set) Error!void {
+            switch (kind) {
+                .first, .cross, .inner => return self.addWhere(js, plan_id, on, lhs | rhs),
+                .left, .right, .full => {
+                    const left = if (kind == .right) rhs else lhs;
+                    const right = if (kind == .right) lhs else rhs;
+                    const clause_rels = self.relsOf(plan_id, on, 0);
+                    const strict = self.strictRels(plan_id, on);
+                    var sj: planner.Special = .{ .kind = if (kind == .full) .full else .left, .syn_lhs = left, .syn_rhs = right, .clause_rels = clause_rels, .strict = strict };
+                    // make_outerjoininfo.
+                    var min_lhs = clause_rels & left;
+                    var min_rhs = clause_rels & right;
+                    for (js.planner.specials[0..js.planner.special_count]) |*other| {
+                        if (planner.overlap(left, other.syn_rhs)) {
+                            if (planner.overlap(clause_rels, other.syn_rhs) and (!planner.overlap(strict, other.min_rhs)) or other.kind == .full)
+                                min_lhs |= other.syn_lhs | other.syn_rhs;
+                        }
+                        if (planner.overlap(right, other.syn_rhs)) {
+                            if (planner.overlap(clause_rels, other.syn_rhs) or !planner.overlap(clause_rels, other.min_lhs) or other.kind == .full or other.kind == .semi or other.kind == .anti or kind == .full)
+                                min_rhs |= other.syn_lhs | other.syn_rhs;
+                        }
+                    }
+                    if (min_lhs == 0) min_lhs = left;
+                    if (min_rhs == 0) min_rhs = right;
+                    if (kind == .full) {
+                        min_lhs = left;
+                        min_rhs = right;
+                    }
+                    sj.min_lhs = min_lhs;
+                    sj.min_rhs = min_rhs;
+                    const index = js.planner.addSpecial(sj) orelse return error.StatementTooComplex;
+                    try self.addOnClauses(js, plan_id, on, index);
+                },
+            }
+        }
+
+        fn addOnClauses(self: *Self, js: *JoinState, plan_id: u16, root: u16, special: u8) Error!void {
+            if (root == none) return;
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                try self.addOnClauses(js, plan_id, n.a, special);
+                return self.addOnClauses(js, plan_id, n.b, special);
+            }
+            const sj = js.planner.specials[special];
+            const rels = self.relsOf(plan_id, root, 0);
+            if (rels != 0 and planner.subset(rels, sj.syn_rhs) and sj.kind != .full) {
+                // Pushed down into the nullable side.
+                return self.addQual(js, plan_id, root, rels, planner.no_rel, 0);
+            }
+            return self.addQual(js, plan_id, root, rels, special, sj.min_lhs | sj.min_rhs);
+        }
+
+        fn addWhere(self: *Self, js: *JoinState, plan_id: u16, root: u16, scope: planner.Set) Error!void {
+            _ = scope;
+            if (root == none) return;
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                try self.addWhere(js, plan_id, n.a, 0);
+                return self.addWhere(js, plan_id, n.b, 0);
+            }
+            // EXISTS / NOT EXISTS / IN (subquery): pull up into semi / anti joins.
+            if (try self.pullUpSublink(js, plan_id, root)) return;
+            const rels = self.relsOf(plan_id, root, 0);
+            if (rels == 0 and !self.hasSublink(root)) {
+                if (js.constant_count < js.constants.len) {
+                    js.constants[js.constant_count] = .{ .node = root, .plan = plan_id };
+                    js.constant_count += 1;
+                }
+                return;
+            }
+            return self.addQual(js, plan_id, root, rels, planner.no_rel, 0);
+        }
+
+        fn hasSublink(self: *const Self, root: u16) bool {
+            if (root == none) return false;
+            const n = self.nd(root);
+            return switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => true,
+                .column => false,
+                else => self.hasSublink(n.a) or self.hasSublink(n.b) or self.hasSublink(n.c),
+            };
+        }
+
+        fn pullUpSublink(self: *Self, js: *JoinState, plan_id: u16, root: u16) Error!bool {
+            var n = self.nd(root);
+            var negated = false;
+            if (n.kind == .not_op) {
+                negated = true;
+                n = self.nd(n.a);
+            }
+            if (n.kind != .exists_subquery and !(n.kind == .in_subquery and n.op == .eq and !n.negated and !negated)) return false;
+            if (n.kind == .exists_subquery and n.negated) negated = !negated;
+            const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
+            if (child >= self.plans.len or child >= max_plans) return false;
+            const c = self.plan(child);
+            if (c.set_op != .none or c.values != none or c.function != none or c.grouped or c.agg_count != 0 or c.window_count != 0 or c.limit != 0xffffffffffffffff or c.offset != 0 or c.limit_expr != none or c.source_count == 0 or c.set_call_count != 0 or c.general_join) return false;
+            for (c.sources[0..c.source_count]) |*cs| if (cs.view != null or cs.sample_method != 0 or cs.lateral) return false;
+            if (n.kind == .in_subquery and c.count != 1) return false;
+            // Correlation only to this block.
+            if (self.outerRefsOf(child, 2) != 0) return false;
+            const lhs_all = self.allRels(js);
+            self.parent[child] = plan_id;
+            self.pulled_up[child] = true;
+            const rhs = try self.addItems(js, child, 0, c.source_count - 1);
+            // Child WHERE: inner restrictions and the correlation quals.
+            const corr = self.relsOf(child, c.where, 0) & ~rhs;
+            var link_rels = corr;
+            if (n.kind == .in_subquery) link_rels |= self.relsOf(plan_id, n.a, 0);
+            var sj: planner.Special = .{ .kind = if (negated) .anti else .semi, .syn_lhs = lhs_all, .syn_rhs = rhs, .min_rhs = rhs, .min_lhs = link_rels & lhs_all };
+            if (sj.min_lhs == 0) sj.min_lhs = lhs_all;
+            const index = js.planner.addSpecial(sj) orelse return error.StatementTooComplex;
+            try self.addSemiQuals(js, child, c.where, index, rhs);
+            if (n.kind == .in_subquery and c.targets.len > 0) {
+                // outer = inner target: a join clause of the semi join.
+                try self.addSemiPair(js, plan_id, n.a, child, c.targets[0], index);
+            }
+            return true;
+        }
+
+        fn allRels(self: *const Self, js: *const JoinState) planner.Set {
+            _ = self;
+            if (js.planner.rel_count == 0) return 0;
+            return planner.bit(js.planner.rel_count) - 1;
+        }
+
+        fn addSemiQuals(self: *Self, js: *JoinState, child: u16, root: u16, special: u8, rhs: planner.Set) Error!void {
+            if (root == none) return;
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                try self.addSemiQuals(js, child, n.a, special, rhs);
+                return self.addSemiQuals(js, child, n.b, special, rhs);
+            }
+            const rels = self.relsOf(child, root, 0);
+            if (planner.subset(rels, rhs)) return self.addWhere(js, child, root, rhs);
+            const sj = js.planner.specials[special];
+            return self.addQual(js, child, root, rels, special, sj.min_lhs | sj.min_rhs);
+        }
+
+        fn addSemiPair(self: *Self, js: *JoinState, plan_id: u16, outer_expr: u16, child: u16, inner_expr: u16, special: u8) Error!void {
+            const left = self.relsOf(plan_id, outer_expr, 0);
+            const right = self.relsOf(child, inner_expr, 0);
+            const sj = js.planner.specials[special];
+            var clause: planner.Clause = .{ .required = left | right, .left = left, .right = right, .special = special, .delay = sj.min_lhs | sj.min_rhs };
+            clause.hashable = left != 0 and right != 0;
+            clause.mergeable = clause.hashable;
+            const ls = self.exprStat(plan_id, outer_expr);
+            const rs = self.exprStat(child, inner_expr);
+            clause.sel = planner.clampSel(1.0 / @max(@max(ls.nd, rs.nd), 1));
+            self.fillSides(&clause, plan_id, outer_expr, child, inner_expr);
+            const index = js.planner.addClause(clause) orelse return error.StatementTooComplex;
+            // The pair is printed as `outer = inner`: remember both halves.
+            js.clause_refs[index] = .{ .node = outer_expr, .plan = plan_id };
+            self.semi_inner[index] = .{ .node = inner_expr, .plan = child };
+        }
+
+        fn fillSides(self: *Self, clause: *planner.Clause, lplan: u16, a: u16, rplan: u16, b: u16) void {
+            if (self.baseColumn(lplan, a)) |c| {
+                clause.left_rel = c.rel;
+                clause.left_col = c.column;
+                if (c.table) |t| {
+                    const st = self.columnStat(t, c.column);
+                    clause.left_nd = st.nd;
+                    clause.left_nd_default = st.nd_default;
+                    clause.left_mcv = st.mcv;
+                    clause.left_unique = self.columnUnique(t, c.column);
+                }
+            }
+            if (self.baseColumn(rplan, b)) |c| {
+                clause.right_rel = c.rel;
+                clause.right_col = c.column;
+                if (c.table) |t| {
+                    const st = self.columnStat(t, c.column);
+                    clause.right_nd = st.nd;
+                    clause.right_nd_default = st.nd_default;
+                    clause.right_mcv = st.mcv;
+                    clause.right_unique = self.columnUnique(t, c.column);
+                }
+            }
+            // Semi-join selectivities (eqjoinsel_semi): the fraction of one
+            // side's rows that find a match on the other.
+            const ln = clause.left_nd;
+            const rn = clause.right_nd;
+            clause.semi_left = if (rn >= ln) 1.0 else rn / ln;
+            clause.semi_right = if (ln >= rn) 1.0 else ln / rn;
+        }
+
+        /// One qual: a restriction of one relation or a join clause.
+        fn addQual(self: *Self, js: *JoinState, plan_id: u16, root: u16, rels: planner.Set, special: u8, delay: planner.Set) Error!void {
+            const sel = self.clauseSel(plan_id, root);
+            if (planner.single(rels) and special == planner.no_rel and delay == 0) {
+                const r = planner.lowest(rels);
+                if (js.restrict_count == max_restrict) return error.StatementTooComplex;
+                js.restrict[js.restrict_count] = .{ .ref = .{ .node = root, .plan = plan_id }, .rel = r, .sel = sel };
+                js.restrict_count += 1;
+                return;
+            }
+            var clause: planner.Clause = .{ .required = rels, .sel = sel, .special = special, .delay = delay & ~rels };
+            const n = self.nd(root);
+            if (n.kind == .binary and n.op == .eq) {
+                const left = self.relsOf(plan_id, n.a, 0);
+                const right = self.relsOf(plan_id, n.b, 0);
+                if (left != 0 and right != 0 and !planner.overlap(left, right) and !self.hasSublink(root)) {
+                    clause.left = left;
+                    clause.right = right;
+                    clause.hashable = true;
+                    clause.mergeable = true;
+                    self.fillSides(&clause, plan_id, n.a, plan_id, n.b);
+                }
+            }
+            const index = js.planner.addClause(clause) orelse return error.StatementTooComplex;
+            js.clause_refs[index] = .{ .node = root, .plan = plan_id };
+        }
+
+        /// reduce_outer_joins: a WHERE qual strict for the nullable side
+        /// makes a left join inner; `rhs.col IS NULL` over a column the join
+        /// clause forces non-NULL makes it an anti join.
+        fn reduceOuterJoins(self: *Self, js: *JoinState, plan_id: u16) void {
+            _ = plan_id;
+            const pl = &js.planner;
+            for (pl.specials[0..pl.special_count], 0..) |*sj, index| {
+                if (sj.kind != .left) continue;
+                var nonnull: planner.Set = 0;
+                // WHERE quals (no special) that are strict over the rhs.
+                for (js.restrict[0..js.restrict_count]) |*rs| {
+                    if (planner.overlap(planner.bit(rs.rel), sj.syn_rhs) and self.isPushedWhere(rs.ref)) nonnull |= self.strictRels(rs.ref.plan, rs.ref.node);
+                }
+                for (pl.clauses[0..pl.clause_count], 0..) |*c, ci| {
+                    if (c.special != planner.no_rel) continue;
+                    const ref = js.clause_refs[ci];
+                    if (!self.isPushedWhere(ref)) continue;
+                    nonnull |= self.strictRels(ref.plan, ref.node);
+                }
+                if (planner.overlap(nonnull, sj.syn_rhs)) {
+                    sj.kind = .inner;
+                    // Its ON clauses become ordinary join clauses.
+                    for (pl.clauses[0..pl.clause_count]) |*c| if (c.special == index) {
+                        c.special = planner.no_rel;
+                        c.delay = 0;
+                    };
+                    continue;
+                }
+                // Anti join: WHERE rhs_col IS NULL with the ON clause strict for it.
+                var r: u8 = 0;
+                while (r < js.restrict_count) : (r += 1) {
+                    const rs = js.restrict[r];
+                    if (!planner.overlap(planner.bit(rs.rel), sj.syn_rhs)) continue;
+                    const node = self.nd(rs.ref.node);
+                    if (node.kind != .test_op or node.test_kind != .is_null) continue;
+                    if (!planner.overlap(sj.strict, planner.bit(rs.rel))) continue;
+                    if (!self.columnInOn(js, index, rs.ref)) continue;
+                    sj.kind = .anti;
+                    js.restrict[r].sel = 1.0;
+                    js.restrict[r].rel = planner.no_rel;
+                    break;
+                }
+            }
+            // Delay WHERE quals that read the nullable side of a remaining
+            // outer join until that join is formed.
+            for (pl.specials[0..pl.special_count]) |*sj| {
+                if (sj.kind != .left and sj.kind != .full) continue;
+                for (pl.clauses[0..pl.clause_count]) |*c| {
+                    if (c.special != planner.no_rel) continue;
+                    if (planner.overlap(c.required, sj.syn_rhs) or (sj.kind == .full and planner.overlap(c.required, sj.syn_lhs))) c.delay |= sj.min_lhs | sj.min_rhs;
+                }
+                var i: u8 = 0;
+                while (i < js.restrict_count) : (i += 1) {
+                    const rs = js.restrict[i];
+                    if (rs.rel == planner.no_rel) continue;
+                    if (!planner.overlap(planner.bit(rs.rel), sj.syn_rhs) and !(sj.kind == .full and planner.overlap(planner.bit(rs.rel), sj.syn_lhs))) continue;
+                    if (!self.isPushedWhere(rs.ref)) continue;
+                    // Becomes a clause evaluated at the outer join.
+                    var clause: planner.Clause = .{ .required = planner.bit(rs.rel), .sel = rs.sel, .delay = (sj.min_lhs | sj.min_rhs) & ~planner.bit(rs.rel) };
+                    clause.ops = 1;
+                    if (pl.addClause(clause)) |ci| {
+                        js.clause_refs[ci] = rs.ref;
+                        js.restrict[i].rel = planner.no_rel;
+                    }
+                }
+            }
+        }
+
+        /// WHERE quals were recorded with their plan; ON quals are not
+        /// pushed WHERE quals. A restriction whose node is a conjunct of its
+        /// plan's WHERE is a WHERE qual.
+        fn isPushedWhere(self: *const Self, ref: Ref) bool {
+            const p = self.plan(ref.plan);
+            return self.conjunctOf(p.where, ref.node);
+        }
+
+        fn conjunctOf(self: *const Self, root: u16, target: u16) bool {
+            if (root == none) return false;
+            if (root == target) return true;
+            const n = self.nd(root);
+            if (n.kind != .and_op) return false;
+            return self.conjunctOf(n.a, target) or self.conjunctOf(n.b, target);
+        }
+
+        fn columnInOn(self: *const Self, js: *const JoinState, special: usize, ref: Ref) bool {
+            const node = self.nd(ref.node);
+            const target = self.baseColumn(ref.plan, node.a) orelse return false;
+            for (js.planner.clauses[0..js.planner.clause_count]) |*c| {
+                if (c.special != special) continue;
+                if (c.left_rel == target.rel and c.left_col == target.column) return true;
+                if (c.right_rel == target.rel and c.right_col == target.column) return true;
+            }
+            return false;
+        }
+
+        /// Relation sizes after restrictions, widths and index matches.
+        fn finishRels(self: *Self, js: *JoinState, plan_id: u16) Error!void {
+            _ = plan_id;
+            const pl = &js.planner;
+            // Columns used: every column reference anywhere in the statement
+            // that resolves to a relation of this planner.
+            for (self.plans.items[0..@min(self.plans.len, max_plans)], 0..) |*p, id| {
+                if (p.set_op != .none) continue;
+                const pid: u16 = @intCast(id);
+                for (p.targets[0..@min(p.targets.len, p.width)]) |t| self.markUsed(js, pid, t);
+                self.markUsed(js, pid, p.where);
+                self.markUsed(js, pid, p.having);
+                for (p.keys[0..p.key_count]) |k| self.markUsed(js, pid, k);
+                for (p.aggs[0..p.agg_count]) |*agg| {
+                    self.markUsed(js, pid, agg.arg);
+                    self.markUsed(js, pid, agg.filter);
+                }
+                for (p.sources[0..p.source_count]) |*s| self.markUsed(js, pid, s.on);
+            }
+            for (pl.rels[0..pl.rel_count], 0..) |*rel, r| {
+                var sel: f64 = 1;
+                var quals: u8 = 0;
+                for (js.restrict[0..js.restrict_count]) |*rs| if (rs.rel == r) {
+                    sel *= rs.sel;
+                    quals += 1;
+                };
+                sel = self.rangePairs(js, @intCast(r), sel);
+                rel.sel = sel;
+                rel.quals = quals;
+                if (rel.kind == .table) {
+                    const t = self.plan(js.rel_plan[r]).sources[js.rel_item[r]].table.?;
+                    const table = &self.tables[t];
+                    var width: f64 = 0;
+                    for (0..table.column_count) |c| if (js.used[r] & (@as(u64, 1) << @intCast(@min(c, 63))) != 0) {
+                        width += self.columnStat(t, @intCast(c)).width;
+                    };
+                    rel.width = width;
+                    try self.matchIndexes(js, @intCast(r), t);
+                }
+            }
+        }
+
+        /// clauselist_selectivity's range pairs: `x > a AND x < b` on one
+        /// column with default estimates uses DEFAULT_RANGE_INEQ_SEL.
+        fn rangePairs(self: *Self, js: *const JoinState, r: u8, sel: f64) f64 {
+            var low: ?usize = null;
+            var high: ?usize = null;
+            for (js.restrict[0..js.restrict_count], 0..) |*rs, i| {
+                if (rs.rel != r) continue;
+                const n = self.nd(rs.ref.node);
+                if (n.kind != .binary) continue;
+                if (rs.sel != planner.default_ineq_sel) continue;
+                switch (n.op) {
+                    .gt, .ge => low = i,
+                    .lt, .le => high = i,
+                    else => {},
+                }
+            }
+            if (low != null and high != null) {
+                const a = self.baseColumn(js.restrict[low.?].ref.plan, self.nd(js.restrict[low.?].ref.node).a);
+                const b = self.baseColumn(js.restrict[high.?].ref.plan, self.nd(js.restrict[high.?].ref.node).a);
+                if (a != null and b != null and a.?.column == b.?.column) {
+                    return sel / (planner.default_ineq_sel * planner.default_ineq_sel) * planner.default_range_ineq_sel;
+                }
+            }
+            return sel;
+        }
+
+        fn markUsed(self: *const Self, js: *JoinState, plan_id: u16, root: u16) void {
+            if (root == none or root >= self.pool.nodes.len) return;
+            const n = self.nd(root);
+            if (n.kind == .column) {
+                if (n.star) {
+                    // Whole-row reference: every column.
+                    if (self.baseColumn(plan_id, root)) |c| js.used[c.rel] = ~@as(u64, 0);
+                }
+                if (self.baseColumn(plan_id, root)) |c| {
+                    if (self.plan(js.rel_plan[c.rel]).sources[js.rel_item[c.rel]].table != null) {
+                        js.used[c.rel] |= @as(u64, 1) << @intCast(@min(c.column, 63));
+                    }
+                }
+                self.markUsed(js, plan_id, n.next);
+                return;
+            }
+            self.markUsed(js, plan_id, n.a);
+            self.markUsed(js, plan_id, n.b);
+            self.markUsed(js, plan_id, n.c);
+            self.markUsed(js, plan_id, n.next);
+        }
+
+        /// match_restriction_clauses_to_index for every index of `t`.
+        fn matchIndexes(self: *Self, js: *JoinState, r: u8, t: usize) Error!void {
+            const table = &self.tables[t];
+            const rel = &js.planner.rels[r];
+            const ti = self.tableInfo(t);
+            var count: u8 = 0;
+            // The primary key first when the table has a single-column one.
+            var slot: usize = 0;
+            while (slot < table.index_count + 1 and count < planner.max_indexes) : (slot += 1) {
+                var keys: [4]u16 = @splat(0xffff);
+                var key_count: u8 = 0;
+                var unique = false;
+                var hash = false;
+                var handle: u16 = 0;
+                var includes: u64 = 0;
+                if (slot == table.index_count) {
+                    const pk = table.primary_column orelse continue;
+                    keys[0] = @intCast(pk);
+                    key_count = 1;
+                    unique = true;
+                    handle = pkey_index;
+                } else {
+                    const index = &table.indexes[slot];
+                    if (index.catalogOnly() or index.expressions.len != 0 or index.predicate.len != 0) continue;
+                    key_count = @intCast(@min(index.key_count, 4));
+                    for (0..key_count) |k| keys[k] = @intCast(index.keys[k]);
+                    for (index.includes[0..index.include_count]) |c| includes |= @as(u64, 1) << @intCast(@min(c, 63));
+                    unique = index.unique;
+                    hash = index.hash;
+                    handle = @intCast(slot);
+                }
+                var entry: planner.Index = .{ .handle = handle, .unique = unique, .hash = hash, .keys = keys, .key_count = key_count, .ordered = !hash };
+                entry.tuples = ti.tuples;
+                const pages = planner.btreePages(ti.tuples, 8.0 * @as(f64, @floatFromInt(key_count)));
+                entry.pages = pages.pages;
+                entry.height = pages.height;
+                // Quals on key columns.
+                var eq_prefix: u8 = 0;
+                var bound: f64 = 1;
+                var all_eq = true;
+                for (keys[0..key_count], 0..) |key, k| {
+                    var has_eq = false;
+                    for (js.restrict[0..js.restrict_count], 0..) |*rs, i| {
+                        if (rs.rel != r) continue;
+                        const op = self.indexOp(rs.ref, r, key) orelse continue;
+                        if (hash and op != .eq) continue;
+                        entry.quals += 1;
+                        entry.qual_mask |= @as(u64, 1) << @intCast(@min(i, 63));
+                        entry.sel *= rs.sel;
+                        if (op == .eq) has_eq = true;
+                        if (k == eq_prefix) bound *= rs.sel;
+                        if (op == .in_list) {
+                            entry.sa_scans *= @max(1.0, self.listLength(rs.ref.node));
+                        }
+                    }
+                    if (has_eq and k == eq_prefix) eq_prefix += 1 else all_eq = false;
+                    if (hash) break;
+                }
+                entry.bound_sel = bound;
+                entry.eq_unique = unique and all_eq and eq_prefix == key_count;
+                if (key_count > 0) {
+                    const st = self.columnStat(t, keys[0]);
+                    entry.correlation = st.correlation;
+                }
+                // Covering: every used column is a key or INCLUDE column.
+                var covered: u64 = includes;
+                for (keys[0..key_count]) |k| covered |= @as(u64, 1) << @intCast(@min(k, 63));
+                entry.covering = js.used[r] & ~covered == 0 and !hash;
+                rel.indexes[count] = entry;
+                count += 1;
+            }
+            rel.index_count = count;
+        }
+
+        const IndexOp = enum { eq, range, null_test, in_list };
+
+        /// Whether qual `ref` is an indexable condition on column `key` of
+        /// relation `r` (`key op const`, `const op key`, IS NULL, IN).
+        fn indexOp(self: *const Self, ref: Ref, r: u8, key: u16) ?IndexOp {
+            const n = self.nd(ref.node);
+            switch (n.kind) {
+                .binary => {
+                    const op: IndexOp = switch (n.op) {
+                        .eq => .eq,
+                        .lt, .le, .gt, .ge => .range,
+                        else => return null,
+                    };
+                    if (self.baseColumn(ref.plan, n.a)) |c| if (c.rel == r and c.column == key and self.relsOf(ref.plan, n.b, 0) & planner.bit(r) == 0) return op;
+                    if (self.baseColumn(ref.plan, n.b)) |c| if (c.rel == r and c.column == key and self.relsOf(ref.plan, n.a, 0) & planner.bit(r) == 0) return op;
+                    return null;
+                },
+                .test_op => {
+                    if (n.test_kind != .is_null and n.test_kind != .is_not_null) return null;
+                    const c = self.baseColumn(ref.plan, n.a) orelse return null;
+                    return if (c.rel == r and c.column == key) .null_test else null;
+                },
+                .in_list => {
+                    if (n.negated) return null;
+                    const c = self.baseColumn(ref.plan, n.a) orelse return null;
+                    return if (c.rel == r and c.column == key) .in_list else null;
+                },
+                .between => {
+                    const c = self.baseColumn(ref.plan, n.a) orelse return null;
+                    return if (c.rel == r and c.column == key and !n.negated) .range else null;
+                },
+                else => return null,
+            }
+        }
+
+        fn listLength(self: *const Self, root: u16) f64 {
+            var count: f64 = 0;
+            var item = self.nd(root).b;
+            while (item != none) : (item = self.nd(item).next) count += 1;
+            return count;
+        }
+
+        // ---- path -> output tree ----------------------------------------------------
+
+        fn emitPath(self: *Self, js: *JoinState, id: u16) Error!u16 {
+            const n = js.planner.pathNode(id).*;
+            switch (n.kind) {
+                .seq_scan, .index_scan, .index_only_scan, .bitmap_heap_scan, .sample_scan, .subquery_scan, .function_scan, .values_scan, .cte_scan, .result => return self.emitScan(js, n),
+                .material => {
+                    const child = try self.emitPath(js, n.outer);
+                    return self.wrap(.material, child, n.rows, n.width, n.cost);
+                },
+                .memoize => {
+                    const child = try self.emitPath(js, n.outer);
+                    const out = try self.wrap(.memoize, child, n.rows, n.width, n.cost);
+                    const start = self.ref_count;
+                    for (js.planner.clauses[0..js.planner.clause_count], 0..) |*c, ci| {
+                        if (n.cond & (@as(u64, 1) << @intCast(ci)) == 0) continue;
+                        const ref = js.clause_refs[ci];
+                        const node = self.nd(ref.node);
+                        // The outer side of the equality.
+                        const outer_left = !planner.subset(c.left, n.set);
+                        try self.pushRef(.{ .node = if (outer_left) node.a else node.b, .plan = ref.plan });
+                    }
+                    if (self.ref_count != start) self.addProp(out, .{ .label = .cache_key, .start = start, .len = self.ref_count - start, .prefix = true, .count = 0xffff });
+                    return out;
+                },
+                .nest_loop, .hash_join, .merge_join => {
+                    const kind: Kind = switch (n.kind) {
+                        .nest_loop => .nest_loop,
+                        .hash_join => .hash_join,
+                        else => .merge_join,
+                    };
+                    const out = try self.newOut(.{ .kind = kind, .join = n.join, .rows = n.rows, .width = n.width, .cost = n.cost });
+                    // Conditions.
+                    if (n.kind != .nest_loop) {
+                        const start = self.ref_count;
+                        try self.pushClauses(js, n.cond, js.planner.pathNode(n.outer).set);
+                        self.propFrom(out, if (n.kind == .hash_join) .hash_cond else .merge_cond, start, true);
+                    }
+                    var start = self.ref_count;
+                    try self.pushClauses(js, n.filter, 0);
+                    self.propFrom(out, .join_filter, start, true);
+                    start = self.ref_count;
+                    try self.pushClauses(js, n.other, 0);
+                    self.propFrom(out, .filter, start, true);
+                    var outer = try self.emitPath(js, n.outer);
+                    var inner = try self.emitPath(js, n.inner);
+                    const on = js.planner.pathNode(n.outer);
+                    const in = js.planner.pathNode(n.inner);
+                    if (n.kind == .hash_join) {
+                        inner = try self.wrap(.hash, inner, in.rows, in.width, in.cost);
+                    } else if (n.kind == .merge_join) {
+                        if (n.sort_outer) {
+                            outer = try self.wrap(.sort, outer, on.rows, on.width, on.cost);
+                            try self.sortKeysFor(js, outer, n.cond, on.set);
+                        }
+                        if (n.sort_inner) {
+                            inner = try self.wrap(.sort, inner, in.rows, in.width, in.cost);
+                            try self.sortKeysFor(js, inner, n.cond, in.set);
+                        }
+                        if (n.material_inner) inner = try self.wrap(.material, inner, in.rows, in.width, in.cost);
+                    }
+                    self.outs[out].first = outer;
+                    self.outs[outer].next = inner;
+                    return out;
+                },
+                .sort => return self.emitPath(js, n.outer),
+            }
+        }
+
+        /// Clauses of `mask`, each equality printed outer side first.
+        fn pushClauses(self: *Self, js: *JoinState, mask: u64, outer: planner.Set) Error!void {
+            for (js.planner.clauses[0..js.planner.clause_count], 0..) |*c, ci| {
+                if (mask & (@as(u64, 1) << @intCast(ci)) == 0) continue;
+                // Hash / merge conditions read outer = inner.
+                const switched = outer != 0 and c.hashable and c.left != 0 and !planner.subset(c.left, outer) and self.semi_inner[ci].node == none;
+                const ref = js.clause_refs[ci];
+                try self.pushRef(.{ .node = ref.node, .plan = ref.plan | @as(u16, if (switched) 0x4000 else 0) });
+                if (self.semi_inner[ci].node != none) {
+                    // A semi-join pair: printed as `outer = inner` (a
+                    // synthesized equality: two refs flagged by count).
+                    try self.pushRef(self.semi_inner[ci]);
+                    self.refs[self.ref_count - 2].plan |= 0x8000;
+                }
+            }
+        }
+
+        fn sortKeysFor(self: *Self, js: *JoinState, out: u16, mask: u64, side: planner.Set) Error!void {
+            const start = self.ref_count;
+            for (js.planner.clauses[0..js.planner.clause_count], 0..) |*c, ci| {
+                if (mask & (@as(u64, 1) << @intCast(ci)) == 0) continue;
+                const ref = js.clause_refs[ci];
+                if (self.semi_inner[ci].node != none) {
+                    try self.pushRef(if (planner.subset(c.left, side)) ref else self.semi_inner[ci]);
+                    continue;
+                }
+                const node = self.nd(ref.node);
+                try self.pushRef(.{ .node = if (planner.subset(c.left, side)) node.a else node.b, .plan = ref.plan });
+            }
+            if (self.ref_count != start) self.addProp(out, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .prefix = true, .count = 0xffff });
+        }
+
+        fn emitScan(self: *Self, js: *JoinState, n: planner.Node) Error!u16 {
+            const r = n.rel;
+            const plan_id = js.rel_plan[r];
+            const item = js.rel_item[r];
+            const s = &self.plan(plan_id).sources[item];
+            const name = if (plan_id < max_plans and item < max_items) self.refname[plan_id][item] else 0xff;
+            const rel = &js.planner.rels[r];
+            switch (n.kind) {
+                .subquery_scan, .function_scan, .values_scan, .cte_scan => {
+                    const kind: Kind = switch (n.kind) {
+                        .subquery_scan => .subquery_scan,
+                        .function_scan => .function_scan,
+                        .values_scan => .values_scan,
+                        else => .cte_scan,
+                    };
+                    const out = try self.newOut(.{ .kind = kind, .name = name, .rows = n.rows, .width = n.width, .cost = n.cost, .table = null, .item_plan = plan_id, .item = item });
+                    try self.restrictProps(js, out, r, 0, .filter);
+                    if (kind == .subquery_scan and s.plan != none and s.plan < max_plans and self.planned[s.plan] != none) {
+                        self.outs[out].first = self.planned[s.plan];
+                    }
+                    if (kind == .values_scan or kind == .function_scan) {
+                        // Pulled-up VALUES / function: the child is the scan itself.
+                        if (s.plan != none and s.plan < max_plans and self.planned[s.plan] != none) {
+                            const child = &self.outs[self.planned[s.plan]];
+                            if (child.kind == kind and child.first == none) {
+                                self.outs[out].first = none;
+                            }
+                        }
+                    }
+                    return out;
+                },
+                else => {},
+            }
+            const t = s.table;
+            var kind: Kind = switch (n.kind) {
+                .index_scan => .index_scan,
+                .index_only_scan => .index_only_scan,
+                .bitmap_heap_scan => .bitmap_heap_scan,
+                .sample_scan => .sample_scan,
+                else => .seq_scan,
+            };
+            if (kind == .seq_scan and n.kind == .result) kind = .result;
+            const out = try self.newOut(.{ .kind = kind, .name = name, .table = t, .rows = n.rows, .width = n.width, .cost = n.cost, .item_plan = plan_id, .item = item });
+            if (kind == .seq_scan or kind == .sample_scan) {
+                try self.restrictProps(js, out, r, 0, .filter);
+                return out;
+            }
+            const index = &rel.indexes[n.index];
+            self.outs[out].index = index.handle;
+            const mask = index.qual_mask;
+            if (kind == .bitmap_heap_scan) {
+                const start = self.ref_count;
+                try self.pushIndexConds(js, r, index, n.cond);
+                self.propFrom(out, .recheck_cond, start, false);
+                try self.restrictProps(js, out, r, mask, .filter);
+                const child = try self.newOut(.{ .kind = .bitmap_index_scan, .table = t, .index = index.handle, .rows = n.rows, .width = 0, .item_plan = plan_id, .item = item });
+                const s2 = self.ref_count;
+                try self.pushIndexConds(js, r, index, n.cond);
+                self.propFrom(child, .index_cond, s2, false);
+                self.outs[out].first = child;
+                return out;
+            }
+            const start = self.ref_count;
+            try self.pushIndexConds(js, r, index, n.cond);
+            self.propFrom(out, .index_cond, start, false);
+            try self.restrictProps(js, out, r, mask, .filter);
+            self.outs[out].backward = n.backward;
+            return out;
+        }
+
+        /// Index quals in index column order, then the parameterized ones.
+        fn pushIndexConds(self: *Self, js: *JoinState, r: u8, index: *const planner.Index, cond: u64) Error!void {
+            for (index.keys[0..index.key_count]) |key| {
+                for (js.restrict[0..js.restrict_count], 0..) |*rs, i| {
+                    if (index.qual_mask & (@as(u64, 1) << @intCast(@min(i, 63))) == 0) continue;
+                    if (self.indexOp(rs.ref, r, key) == null) continue;
+                    try self.pushRef(rs.ref);
+                }
+                for (js.planner.clauses[0..js.planner.clause_count], 0..) |*c, ci| {
+                    if (cond & (@as(u64, 1) << @intCast(ci)) == 0) continue;
+                    const col = if (c.left_rel == r) c.left_col else c.right_col;
+                    if (col != key) continue;
+                    // Printed with the indexed column on the left.
+                    const ref = js.clause_refs[ci];
+                    if (self.semi_inner[ci].node != none) {
+                        try self.pushRef(self.semi_inner[ci]);
+                        try self.pushRef(ref);
+                        self.refs[self.ref_count - 2].plan |= 0x8000;
+                        continue;
+                    }
+                    if (c.right_rel == r and c.right_col == key) {
+                        try self.pushRef(.{ .node = ref.node, .plan = ref.plan | 0x4000 });
+                    } else try self.pushRef(ref);
+                }
+            }
+        }
+
+        fn restrictProps(self: *Self, js: *JoinState, out: u16, r: u8, skip: u64, label: Label) Error!void {
+            const start = self.ref_count;
+            for (js.restrict[0..js.restrict_count], 0..) |*rs, i| {
+                if (rs.rel != r) continue;
+                if (skip & (@as(u64, 1) << @intCast(@min(i, 63))) != 0) continue;
+                try self.pushRef(rs.ref);
+            }
+            self.propFrom(out, label, start, false);
+        }
+
+        fn pushConjuncts(self: *Self, plan_id: u16, root: u16) Error!void {
+            if (root == none) return;
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                try self.pushConjuncts(plan_id, n.a);
+                return self.pushConjuncts(plan_id, n.b);
+            }
+            try self.pushRef(.{ .node = root, .plan = plan_id });
+        }
+
+        // ---- upper planning ----------------------------------------------------------
+
+        fn planUpper(self: *Self, plan_id: u16, input: Planned) Error!Planned {
+            const p = self.plan(plan_id);
+            var cur = input;
+            var dummy: planner.Planner = undefined;
+            dummy.params = self.params;
+            const pl = &dummy;
+            var sorted_by_group = false;
+            // Aggregation.
+            if (p.grouped or p.agg_count != 0) {
+                const aggs: f64 = @floatFromInt(p.agg_count);
+                if (p.key_count == 0) {
+                    const cost = pl.costAgg(.plain, aggs, 0, 1, cur.cost, cur.rows, cur.width);
+                    const id = try self.wrap(.aggregate, cur.out, 1, cur.width, cost);
+                    cur = .{ .out = id, .rows = 1, .width = cur.width, .cost = cost };
+                } else {
+                    const groups = self.estimateGroups(plan_id, p.keys[0..p.key_count], cur.rows);
+                    const cols: f64 = @floatFromInt(p.key_count);
+                    const hashed = pl.costAgg(.hashed, aggs, cols, groups, cur.cost, cur.rows, cur.width);
+                    const sort = pl.costSort(cur.cost, cur.rows, cur.width, 0);
+                    const sorted = pl.costAgg(.sorted, aggs, cols, groups, sort, cur.rows, cur.width);
+                    // An ORDER BY on the group keys is free after sorting.
+                    var hashed_total = hashed;
+                    if (p.order_count != 0 and self.orderOnKeys(p)) hashed_total = pl.costSort(hashed, groups, cur.width, 0);
+                    const use_hash = self.params.enable_hashagg and !p.rollup and p.grouping_sets == none and planner.Planner.costLess(hashed_total, sorted);
+                    if (use_hash) {
+                        const id = try self.wrap(.hash_aggregate, cur.out, groups, cur.width, hashed);
+                        try self.groupKeyProp(id, plan_id);
+                        cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = hashed };
+                    } else {
+                        const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
+                        try self.keyProp(s, plan_id, p.keys[0..p.key_count], .sort_key);
+                        const id = try self.wrap(if (p.grouping_sets != none or p.rollup) .mixed_aggregate else .group_aggregate, s, groups, cur.width, sorted);
+                        if (p.grouping_sets != none or p.rollup) self.outs[id].kind = .group_aggregate;
+                        try self.groupKeyProp(id, plan_id);
+                        cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = sorted };
+                        sorted_by_group = true;
+                    }
+                }
+                if (p.having != none) {
+                    const start = self.ref_count;
+                    try self.pushConjuncts(plan_id, p.having);
+                    self.propFrom(cur.out, .filter, start, false);
+                }
+            }
+            // Window functions: a Sort for each window's keys.
+            if (p.window_count != 0) {
+                var w: usize = 0;
+                while (w < p.window_count) : (w += 1) {
+                    const win = &p.windows[w];
+                    const part = p.windowPartition(win);
+                    const order = p.windowOrder(win);
+                    if (part.len + order.len != 0) {
+                        const sort = pl.costSort(cur.cost, cur.rows, cur.width, 0);
+                        const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
+                        const start = self.ref_count;
+                        var desc: u32 = 0;
+                        for (part) |k| try self.pushRef(.{ .node = self.windowKey(p, k), .plan = plan_id });
+                        for (order, 0..) |k, i| {
+                            try self.pushRef(.{ .node = self.outputExpr(p, k.column), .plan = plan_id });
+                            if (k.descending) desc |= @as(u32, 1) << @intCast(@min(part.len + i, 31));
+                        }
+                        self.addProp(s, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .desc = desc, .prefix = self.rtable_size > 1, .count = 0xffff });
+                        cur = .{ .out = s, .rows = cur.rows, .width = cur.width, .cost = sort };
+                    }
+                    const id = try self.wrap(.window_agg, cur.out, cur.rows, cur.width, cur.cost);
+                    cur.out = id;
+                }
+            }
+            if (p.set_call_count != 0) {
+                const id = try self.wrap(.project_set, cur.out, cur.rows * 10, cur.width, cur.cost);
+                cur = .{ .out = id, .rows = cur.rows * 10, .width = cur.width, .cost = cur.cost };
+            }
+            // DISTINCT.
+            if (p.distinct != .none) {
+                const keys: f64 = @floatFromInt(if (p.distinct == .on) p.distinct_on_count else p.count);
+                const groups = if (p.distinct == .on) self.estimateGroups(plan_id, p.distinct_on[0..p.distinct_on_count], cur.rows) else self.estimateOutputGroups(plan_id, cur.rows);
+                const hashed = pl.costAgg(.hashed, 0, keys, groups, cur.cost, cur.rows, cur.width);
+                const sort = pl.costSort(cur.cost, cur.rows, cur.width, 0);
+                const unique = pl.costUnique(sort, cur.rows, keys);
+                if (p.distinct == .all and self.params.enable_hashagg and planner.Planner.costLess(hashed, unique) and p.order_count == 0) {
+                    const id = try self.wrap(.hash_aggregate, cur.out, groups, cur.width, hashed);
+                    const start = self.ref_count;
+                    for (0..p.count) |c| try self.pushRef(.{ .node = self.outputExpr(p, @intCast(c)), .plan = plan_id });
+                    self.addProp(id, .{ .label = .group_key, .start = start, .len = self.ref_count - start, .prefix = self.rtable_size > 1, .count = 0xffff });
+                    cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = hashed };
+                } else {
+                    const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
+                    try self.distinctSortKeys(s, plan_id);
+                    const id = try self.wrap(.unique, s, groups, cur.width, unique);
+                    cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = unique };
+                    sorted_by_group = true;
+                }
+            }
+            // ORDER BY.
+            const limit: f64 = if (p.limit != 0xffffffffffffffff) @floatFromInt(p.limit + p.offset) else if (p.limit_expr != none) 10 else 0;
+            if (p.order_count != 0 and !(sorted_by_group and (p.distinct != .none or self.orderOnKeys(p)))) {
+                const sort = pl.costSort(cur.cost, cur.rows, cur.width, limit);
+                const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
+                try self.orderSortKeys(s, plan_id);
+                cur = .{ .out = s, .rows = cur.rows, .width = cur.width, .cost = sort };
+            }
+            if (p.locking) {
+                const id = try self.wrap(.lock_rows, cur.out, cur.rows, cur.width, cur.cost);
+                cur.out = id;
+            }
+            if (p.limit != 0xffffffffffffffff or p.offset != 0 or p.limit_expr != none or p.offset_expr != none) {
+                var rows = cur.rows;
+                if (p.limit != 0xffffffffffffffff) rows = @min(rows, @as(f64, @floatFromInt(p.limit)));
+                const id = try self.wrap(.limit, cur.out, rows, cur.width, cur.cost);
+                cur = .{ .out = id, .rows = rows, .width = cur.width, .cost = cur.cost };
+            }
+            cur.width = 4 * @as(f64, @floatFromInt(@max(p.count, 1)));
+            return cur;
+        }
+
+        fn windowKey(self: *const Self, p: *const B.Plan, key: u16) u16 {
+            _ = self;
+            if (key < p.targets.len) return p.targets[key];
+            return none;
+        }
+
+        fn outputExpr(self: *const Self, p: *const B.Plan, column: u16) u16 {
+            _ = self;
+            if (column < p.targets.len) return p.targets[column];
+            return none;
+        }
+
+        fn orderOnKeys(self: *const Self, p: *const B.Plan) bool {
+            if (p.order_count == 0) return false;
+            for (p.order[0..p.order_count]) |key| {
+                const expr = self.outputExpr(p, key.column);
+                var found = false;
+                for (p.keys[0..p.key_count]) |k| if (self.sameExpr(expr, k)) {
+                    found = true;
+                };
+                if (!found and p.distinct == .none) return false;
+            }
+            return true;
+        }
+
+        fn sameExpr(self: *const Self, a: u16, b: u16) bool {
+            if (a == b) return true;
+            if (a == none or b == none) return false;
+            const x = self.nd(a);
+            const y = self.nd(b);
+            if (x.kind == .column and y.kind == .column) {
+                if (x.relation == group_relation) return x.column < 64 and false;
+                return x.relation == y.relation and x.column == y.column and x.level == y.level;
+            }
+            return false;
+        }
+
+        /// estimate_num_groups: the product of the keys' ndistinct, at most
+        /// the input rows.
+        fn estimateGroups(self: *Self, plan_id: u16, keys: []const u16, rows: f64) f64 {
+            var groups: f64 = 1;
+            for (keys) |k| {
+                const st = self.exprStat(plan_id, k);
+                const c = self.baseColumn(plan_id, k);
+                if (c == null) {
+                    groups *= planner.default_num_distinct;
+                    continue;
+                }
+                groups *= st.nd;
+            }
+            return planner.clampRows(@min(groups, rows));
+        }
+
+        fn estimateOutputGroups(self: *Self, plan_id: u16, rows: f64) f64 {
+            const p = self.plan(plan_id);
+            var groups: f64 = 1;
+            for (0..p.count) |c| {
+                const expr = self.outputExpr(p, @intCast(c));
+                if (self.baseColumn(plan_id, expr) == null) {
+                    groups *= planner.default_num_distinct;
+                    continue;
+                }
+                groups *= self.exprStat(plan_id, expr).nd;
+            }
+            return planner.clampRows(@min(groups, rows));
+        }
+
+        fn groupKeyProp(self: *Self, out: u16, plan_id: u16) Error!void {
+            const p = self.plan(plan_id);
+            try self.keyProp(out, plan_id, p.keys[0..p.key_count], .group_key);
+        }
+
+        fn keyProp(self: *Self, out: u16, plan_id: u16, keys: []const u16, label: Label) Error!void {
+            const start = self.ref_count;
+            for (keys) |k| try self.pushRef(.{ .node = k, .plan = plan_id });
+            self.addProp(out, .{ .label = label, .start = start, .len = self.ref_count - start, .prefix = self.rtable_size > 1, .count = 0xffff });
+        }
+
+        fn orderSortKeys(self: *Self, out: u16, plan_id: u16) Error!void {
+            const p = self.plan(plan_id);
+            const start = self.ref_count;
+            var desc: u32 = 0;
+            var nulls: u32 = 0;
+            for (p.order[0..p.order_count], 0..) |key, i| {
+                try self.pushRef(.{ .node = self.outputExpr(p, key.column), .plan = plan_id });
+                if (key.descending) desc |= @as(u32, 1) << @intCast(@min(i, 31));
+                if (key.nulls_first != key.descending) nulls |= @as(u32, 1) << @intCast(@min(i, 31));
+            }
+            self.addProp(out, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .desc = desc, .nulls_first = nulls, .prefix = self.rtable_size > 1, .count = 0xffff });
+        }
+
+        fn distinctSortKeys(self: *Self, out: u16, plan_id: u16) Error!void {
+            const p = self.plan(plan_id);
+            const start = self.ref_count;
+            var desc: u32 = 0;
+            var used: u64 = 0;
+            var position: usize = 0;
+            if (p.distinct == .on) {
+                for (p.distinct_on[0..p.distinct_on_count]) |k| {
+                    try self.pushRef(.{ .node = k, .plan = plan_id });
+                    position += 1;
+                }
+            } else {
+                // ORDER BY keys first, then the other output columns.
+                for (p.order[0..p.order_count]) |key| {
+                    try self.pushRef(.{ .node = self.outputExpr(p, key.column), .plan = plan_id });
+                    if (key.descending) desc |= @as(u32, 1) << @intCast(@min(position, 31));
+                    used |= @as(u64, 1) << @intCast(@min(key.column, 63));
+                    position += 1;
+                }
+                for (0..p.count) |c| {
+                    if (used & (@as(u64, 1) << @intCast(@min(c, 63))) != 0) continue;
+                    try self.pushRef(.{ .node = self.outputExpr(p, @intCast(c)), .plan = plan_id });
+                    position += 1;
+                }
+            }
+            if (p.distinct == .on) for (p.order[0..p.order_count]) |key| {
+                const expr = self.outputExpr(p, key.column);
+                var dup = false;
+                for (p.distinct_on[0..p.distinct_on_count]) |k| if (self.sameExpr(k, expr)) {
+                    dup = true;
+                };
+                if (dup) continue;
+                try self.pushRef(.{ .node = expr, .plan = plan_id });
+                if (key.descending) desc |= @as(u32, 1) << @intCast(@min(position, 31));
+                position += 1;
+            };
+            self.addProp(out, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .desc = desc, .prefix = self.rtable_size > 1, .count = 0xffff });
+        }
+
+        fn planSetOp(self: *Self, plan_id: u16) Error!Planned {
+            const p = self.plan(plan_id);
+            var dummy: planner.Planner = undefined;
+            dummy.params = self.params;
+            const pl = &dummy;
+            if (p.set_op == .@"union") {
+                // Flatten UNION [ALL] chains of the same kind into one Append.
+                const append = try self.newOut(.{ .kind = .append });
+                var rows: f64 = 0;
+                var cost: planner.Cost = .{};
+                try self.appendBranches(append, plan_id, p.set_all, &rows, &cost);
+                self.outs[append].rows = rows;
+                self.outs[append].cost = cost;
+                const width = 4 * @as(f64, @floatFromInt(p.count));
+                if (p.set_all) return .{ .out = append, .rows = rows, .width = width, .cost = cost };
+                const groups = planner.clampRows(rows * 0.5);
+                const cols: f64 = @floatFromInt(p.count);
+                const hashed = pl.costAgg(.hashed, 0, cols, groups, cost, rows, width);
+                const sort = pl.costSort(cost, rows, width, 0);
+                const unique = pl.costUnique(sort, rows, cols);
+                if (self.params.enable_hashagg and planner.Planner.costLess(hashed, unique)) {
+                    const id = try self.wrap(.hash_aggregate, append, groups, width, hashed);
+                    try self.setOpKeys(id, plan_id, .group_key);
+                    return .{ .out = id, .rows = groups, .width = width, .cost = hashed };
+                }
+                const s = try self.wrap(.sort, append, rows, width, sort);
+                try self.setOpKeys(s, plan_id, .sort_key);
+                const id = try self.wrap(.unique, s, groups, width, unique);
+                return .{ .out = id, .rows = groups, .width = width, .cost = unique };
+            }
+            const left = try self.planBlock(p.left);
+            const right = try self.planBlock(p.right);
+            const width = 4 * @as(f64, @floatFromInt(p.count));
+            const rows = @max(left.rows, 1);
+            const cost: planner.Cost = .{ .startup = left.cost.total + right.cost.total, .total = left.cost.total + right.cost.total + self.params.cpu_operator_cost * (left.rows + right.rows) };
+            const id = try self.newOut(.{ .kind = if (self.params.enable_hashagg) .hash_setop else .setop, .setop = (if (p.set_op == .intersect) @as(u8, 1) else 2) + @as(u8, if (p.set_all) 4 else 0), .rows = rows, .width = width, .cost = cost });
+            var l = left.out;
+            var r = right.out;
+            if (!self.params.enable_hashagg) {
+                l = try self.wrap(.sort, l, left.rows, width, left.cost);
+                try self.setOpKeys(l, p.left, .sort_key);
+                r = try self.wrap(.sort, r, right.rows, width, right.cost);
+                try self.setOpKeys(r, p.right, .sort_key);
+            }
+            self.outs[id].first = l;
+            self.outs[l].next = r;
+            return .{ .out = id, .rows = rows, .width = width, .cost = cost };
+        }
+
+        fn setOpKeys(self: *Self, out: u16, plan_id: u16, label: Label) Error!void {
+            // The first branch's output columns.
+            var leaf = plan_id;
+            while (self.plan(leaf).set_op != .none) leaf = self.plan(leaf).left;
+            const p = self.plan(leaf);
+            const start = self.ref_count;
+            for (0..p.count) |c| try self.pushRef(.{ .node = self.outputExpr(p, @intCast(c)), .plan = leaf });
+            self.addProp(out, .{ .label = label, .start = start, .len = self.ref_count - start, .prefix = true, .count = 0xffff });
+        }
+
+        fn appendBranches(self: *Self, append: u16, plan_id: u16, all: bool, rows: *f64, cost: *planner.Cost) Error!void {
+            const p = self.plan(plan_id);
+            for ([_]u16{ p.left, p.right }) |child| {
+                const c = self.plan(child);
+                if (c.set_op == .@"union" and c.set_all == all and c.order_count == 0 and c.limit == 0xffffffffffffffff) {
+                    try self.appendBranches(append, child, all, rows, cost);
+                    continue;
+                }
+                const planned = try self.planBlock(child);
+                // A branch that is itself an Append (UNION ALL view) flattens.
+                if (self.outs[planned.out].kind == .append and all) {
+                    var at = self.outs[planned.out].first;
+                    while (at != none) {
+                        const next = self.outs[at].next;
+                        self.outs[at].next = none;
+                        self.addChild(append, at);
+                        at = next;
+                    }
+                } else self.addChild(append, planned.out);
+                rows.* += planned.rows;
+                cost.total += planned.cost.total;
+                if (cost.startup == 0) cost.startup = planned.cost.startup;
+            }
+        }
+
+        // ---- text --------------------------------------------------------------
+
+        pub const Writer = struct {
+            buffer: []u8,
+            len: usize = 0,
+            overflow: bool = false,
+            pub fn add(self: *Writer, text: []const u8) void {
+                if (self.len + text.len > self.buffer.len) {
+                    self.overflow = true;
+                    const room = self.buffer.len - self.len;
+                    @memcpy(self.buffer[self.len..][0..room], text[0..room]);
+                    self.len = self.buffer.len;
+                    return;
+                }
+                @memcpy(self.buffer[self.len..][0..text.len], text);
+                self.len += text.len;
+            }
+            pub fn slice(self: *const Writer) []const u8 {
+                return self.buffer[0..self.len];
+            }
+        };
+
+        /// The line sink: one call per output line.
+        pub const Sink = struct {
+            ptr: *anyopaque,
+            line: *const fn (ptr: *anyopaque, text: []const u8) Error!void,
+        };
+
+        pub fn render(self: *Self, root: u16, costs: bool, sink: Sink) Error!void {
+            try self.renderNode(root, 0, false, costs, sink);
+        }
+
+        fn renderNode(self: *Self, id: u16, depth: usize, arrow: bool, costs: bool, sink: Sink) Error!void {
+            const o = &self.outs[id];
+            var buffer: [1024]u8 = undefined;
+            var w: Writer = .{ .buffer = &buffer };
+            const indent = if (depth == 0) 0 else 6 * (depth - 1) + 2;
+            for (0..indent) |_| w.add(" ");
+            if (arrow) w.add("->  ");
+            self.nodeTitle(o, &w);
+            if (costs) {
+                var digits: [128]u8 = undefined;
+                w.add(std.fmt.bufPrint(&digits, "  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ o.cost.startup, o.cost.total, @as(u64, @intFromFloat(@max(o.rows, 0))), @as(u64, @intFromFloat(@max(o.width, 0))) }) catch "");
+            }
+            try sink.line(sink.ptr, w.slice());
+            // Properties at the child indentation.
+            const prop_indent = if (depth == 0) 2 else 6 * (depth - 1) + 2 + 6;
+            for (o.props[0..o.prop_count]) |*prop| {
+                var pb: [2048]u8 = undefined;
+                var pw: Writer = .{ .buffer = &pb };
+                for (0..prop_indent) |_| pw.add(" ");
+                pw.add(prop.label.text());
+                self.propText(o, prop, &pw);
+                try sink.line(sink.ptr, pw.slice());
+            }
+            var child = o.first;
+            while (child != none) : (child = self.outs[child].next) {
+                const c = &self.outs[child];
+                if (c.caption != 0) {
+                    var cb: [128]u8 = undefined;
+                    var cw: Writer = .{ .buffer = &cb };
+                    for (0..prop_indent) |_| cw.add(" ");
+                    var digits: [32]u8 = undefined;
+                    switch (c.caption) {
+                        1 => cw.add(std.fmt.bufPrint(&digits, "SubPlan {d}", .{c.caption_number}) catch ""),
+                        2 => cw.add(std.fmt.bufPrint(&digits, "InitPlan {d}", .{c.caption_number}) catch ""),
+                        else => {
+                            cw.add("CTE ");
+                            if (c.caption_name != 0xff) cw.add(self.names[c.caption_name].slice());
+                        },
+                    }
+                    try sink.line(sink.ptr, cw.slice());
+                    try self.renderNode(child, depth + 1 + 1, true, costs, sink);
+                    continue;
+                }
+                try self.renderNode(child, depth + 1, true, costs, sink);
+            }
+        }
+
+        fn nodeTitle(self: *const Self, o: *const Out, w: *Writer) void {
+            switch (o.kind) {
+                .nest_loop => {
+                    w.add("Nested Loop");
+                    w.add(o.join.label());
+                },
+                .hash_join => {
+                    w.add("Hash");
+                    w.add(if (o.join == .inner) " Join" else o.join.label());
+                },
+                .merge_join => {
+                    w.add("Merge");
+                    w.add(if (o.join == .inner) " Join" else o.join.label());
+                },
+                .hash_setop, .setop => {
+                    w.add(kindName(o.kind));
+                    w.add(if (o.setop & 3 == 1) " Intersect" else " Except");
+                    if (o.setop & 4 != 0) w.add(" All");
+                },
+                else => w.add(kindName(o.kind)),
+            }
+            switch (o.kind) {
+                .index_scan, .index_only_scan => {
+                    if (o.backward) w.add(" Backward");
+                    w.add(" using ");
+                    self.indexName(o, w);
+                    w.add(" on ");
+                    self.relationTitle(o, w);
+                },
+                .bitmap_index_scan => {
+                    w.add(" on ");
+                    self.indexName(o, w);
+                },
+                .seq_scan, .bitmap_heap_scan, .sample_scan => {
+                    w.add(" on ");
+                    self.relationTitle(o, w);
+                },
+                .subquery_scan, .cte_scan, .function_scan, .values_scan => {
+                    if (o.name != 0xff) {
+                        w.add(" on ");
+                        const name = self.names[o.name].slice();
+                        if (o.kind == .values_scan) {
+                            w.add("\"");
+                            w.add(name);
+                            w.add("\"");
+                        } else w.add(name);
+                    }
+                },
+                else => {},
+            }
+        }
+
+        fn indexName(self: *const Self, o: *const Out, w: *Writer) void {
+            const t = o.table orelse return;
+            const table = &self.tables[t];
+            if (o.index == pkey_index) {
+                w.add(table.name.slice());
+                w.add("_pkey");
+                return;
+            }
+            if (o.index < table.index_count) w.add(table.indexes[o.index].name.slice());
+        }
+
+        fn relationTitle(self: *const Self, o: *const Out, w: *Writer) void {
+            const t = o.table orelse return;
+            const relname = self.tables[t].name.slice();
+            w.add(relname);
+            if (o.name != 0xff) {
+                const alias = self.names[o.name].slice();
+                if (!std.mem.eql(u8, alias, relname)) {
+                    w.add(" ");
+                    w.add(alias);
+                }
+            }
+        }
+
+        fn propText(self: *Self, o: *const Out, prop: *const Prop, w: *Writer) void {
+            self.local_plan = o.item_plan;
+            self.local_item = o.item;
+            defer {
+                self.local_plan = none;
+                self.local_item = 0xff;
+            }
+            const list = self.refs[prop.start..][0..prop.len];
+            if (prop.label == .subplans_removed) {
+                var digits: [24]u8 = undefined;
+                w.add(std.fmt.bufPrint(&digits, "{d}", .{prop.count}) catch "");
+                return;
+            }
+            const keys = prop.count == 0xffff;
+            if (keys) {
+                for (list, 0..) |ref, i| {
+                    if (i != 0) w.add(", ");
+                    self.deparse(ref.node, ref.plan & 0x3fff, prop.prefix, true, w);
+                    if (i < 32 and prop.desc & (@as(u32, 1) << @intCast(i)) != 0) w.add(" DESC");
+                    if (i < 32 and prop.nulls_first & (@as(u32, 1) << @intCast(i)) != 0) w.add(if (prop.desc & (@as(u32, 1) << @intCast(i)) != 0) " NULLS LAST" else " NULLS FIRST");
+                }
+                return;
+            }
+            // Count the quals (a semi pair counts once).
+            var count: usize = 0;
+            var i: usize = 0;
+            while (i < list.len) : (i += 1) {
+                count += 1;
+                if (list[i].plan & 0x8000 != 0) i += 1;
+            }
+            if (count > 1) w.add("(");
+            i = 0;
+            var first = true;
+            while (i < list.len) : (i += 1) {
+                if (!first) w.add(" AND ");
+                first = false;
+                const ref = list[i];
+                if (ref.plan & 0x8000 != 0 and i + 1 < list.len) {
+                    w.add("(");
+                    self.deparse(ref.node, ref.plan & 0x3fff, true, false, w);
+                    w.add(" = ");
+                    self.deparse(list[i + 1].node, list[i + 1].plan & 0x3fff, true, false, w);
+                    w.add(")");
+                    i += 1;
+                    continue;
+                }
+                if (ref.plan & 0x4000 != 0) {
+                    // Commuted equality: indexed column first.
+                    const n = self.nd(ref.node);
+                    w.add("(");
+                    self.deparse(n.b, ref.plan & 0x3fff, prop.prefix, false, w);
+                    w.add(" = ");
+                    self.deparse(n.a, ref.plan & 0x3fff, prop.prefix or prop.label == .index_cond, false, w);
+                    w.add(")");
+                    continue;
+                }
+                self.deparseQual(ref.node, ref.plan & 0x3fff, prop.prefix, w);
+            }
+            if (count > 1) w.add(")");
+        }
+
+        /// A qual at the top of a qual list: always parenthesized as an
+        /// expression node.
+        fn deparseQual(self: *Self, root: u16, plan_id: u16, prefix: bool, w: *Writer) void {
+            self.deparse(root, plan_id, prefix, false, w);
+        }
+
+        fn opText(op: ast.Op, n: *const ast.Node) []const u8 {
+            return switch (op) {
+                .add => "+",
+                .sub => "-",
+                .mul => "*",
+                .div => "/",
+                .mod => "%",
+                .concat => "||",
+                .eq => "=",
+                .ne => "<>",
+                .lt => "<",
+                .le => "<=",
+                .gt => ">",
+                .ge => ">=",
+                .arrow => "->",
+                .arrow_text => "->>",
+                .path => "#>",
+                .path_text => "#>>",
+                .contains => "@>",
+                .contained => "<@",
+                .exists => "?",
+                .bit_and => "&",
+                .bit_or => "|",
+                .bit_xor => "#",
+                .shift_left => "<<",
+                .shift_right => ">>",
+                .overlap => "&&",
+                .over_left => "&<",
+                .over_right => "&>",
+                .adjacent => "-|-",
+                .within_eq => "<<=",
+                .contains_eq => ">>=",
+                .distance => "<->",
+                .same => "~=",
+                .regex_match => if (n.negated) (if (n.insensitive) "!~*" else "!~") else (if (n.insensitive) "~*" else "~"),
+                .text_match => "@@",
+                else => "?",
+            };
+        }
+
+        /// ruleutils' expression text for EXPLAIN (operator expressions
+        /// parenthesized, constants labeled as get_const_expr does).
+        fn deparse(self: *Self, root: u16, plan_id: u16, prefix: bool, top_key: bool, w: *Writer) void {
+            if (root == none or root >= self.pool.nodes.len) {
+                w.add("?");
+                return;
+            }
+            const n = self.nd(root);
+            switch (n.kind) {
+                .column => self.deparseColumn(n, plan_id, prefix, top_key, w),
+                .int_literal => {
+                    var digits: [32]u8 = undefined;
+                    if (n.integer < 0) {
+                        w.add("'");
+                        w.add(std.fmt.bufPrint(&digits, "{d}", .{n.integer}) catch "");
+                        w.add("'::integer");
+                    } else w.add(std.fmt.bufPrint(&digits, "{d}", .{n.integer}) catch "");
+                    if (n.ty == .int8 and n.integer > 2147483647) w.add("::bigint");
+                },
+                .decimal_literal => w.add(self.source[n.text.start..n.text.end]),
+                .bool_literal => w.add(if (n.boolean) "true" else "false"),
+                .null_literal => w.add("NULL"),
+                .text_literal => {
+                    var buffer: [512]u8 = undefined;
+                    if (n.text.len <= buffer.len) {
+                        lexer.decodeQuoted(self.source, n.text, &buffer);
+                        w.add("'");
+                        for (buffer[0..n.text.len]) |c| {
+                            if (c == '\'') w.add("''") else w.add(&[_]u8{c});
+                        }
+                        w.add("'::");
+                        w.add(typeName(n.ty));
+                    } else w.add("'...'");
+                },
+                .param => {
+                    var digits: [16]u8 = undefined;
+                    w.add(std.fmt.bufPrint(&digits, "${d}", .{n.integer}) catch "$?");
+                },
+                .binary => {
+                    w.add("(");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(" ");
+                    if (n.op == .is_distinct) w.add("IS DISTINCT FROM") else if (n.op == .is_not_distinct) w.add("IS NOT DISTINCT FROM") else w.add(opText(n.op, n));
+                    w.add(" ");
+                    self.deparse(n.b, plan_id, prefix, false, w);
+                    w.add(")");
+                },
+                .unary => {
+                    if (n.op == .neg) {
+                        const inner = self.nd(n.a);
+                        if (inner.kind == .int_literal) {
+                            var digits: [32]u8 = undefined;
+                            w.add("'-");
+                            w.add(std.fmt.bufPrint(&digits, "{d}", .{inner.integer}) catch "");
+                            w.add("'::integer");
+                            return;
+                        }
+                        w.add("(- ");
+                    } else w.add("(+ ");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(")");
+                },
+                .and_op, .or_op => {
+                    w.add("(");
+                    self.deparseBool(root, n.kind, plan_id, prefix, w);
+                    w.add(")");
+                },
+                .not_op => {
+                    w.add("(NOT ");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(")");
+                },
+                .test_op => {
+                    w.add("(");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(switch (n.test_kind) {
+                        .is_null => " IS NULL",
+                        .is_not_null => " IS NOT NULL",
+                        .is_true => " IS TRUE",
+                        .is_not_true => " IS NOT TRUE",
+                        .is_false => " IS FALSE",
+                        .is_not_false => " IS NOT FALSE",
+                        .is_unknown => " IS UNKNOWN",
+                        .is_not_unknown => " IS NOT UNKNOWN",
+                    });
+                    w.add(")");
+                },
+                .in_list => {
+                    w.add("(");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(if (n.negated) " <> ALL ('{" else " = ANY ('{");
+                    var item = n.b;
+                    var first = true;
+                    while (item != none) : (item = self.nd(item).next) {
+                        if (!first) w.add(",");
+                        first = false;
+                        self.arrayElement(item, w);
+                    }
+                    w.add("}'::");
+                    w.add(typeName(self.nd(n.a).ty));
+                    w.add("[]))");
+                },
+                .like => {
+                    w.add("(");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(if (n.negated) (if (n.insensitive) " !~~* " else " !~~ ") else (if (n.insensitive) " ~~* " else " ~~ "));
+                    self.deparse(n.b, plan_id, prefix, false, w);
+                    w.add(")");
+                },
+                .between => {
+                    w.add("((");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(if (n.negated) " < " else " >= ");
+                    self.deparse(n.b, plan_id, prefix, false, w);
+                    w.add(if (n.negated) ") OR (" else ") AND (");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(if (n.negated) " > " else " <= ");
+                    self.deparse(n.c, plan_id, prefix, false, w);
+                    w.add("))");
+                },
+                .cast => {
+                    if (n.distinct) {
+                        // Implicit casts show as (expr)::type in arguments.
+                        w.add("(");
+                        self.deparse(n.a, plan_id, prefix, false, w);
+                        w.add(")::");
+                        w.add(typeName(n.ty));
+                        return;
+                    }
+                    const inner = self.nd(n.a);
+                    if (inner.kind == .text_literal or inner.kind == .int_literal) {
+                        self.deparse(n.a, plan_id, prefix, false, w);
+                        return;
+                    }
+                    w.add("(");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(")::");
+                    w.add(typeName(n.ty));
+                },
+                .function => {
+                    w.add(self.functionName(root));
+                    w.add("(");
+                    var item = n.a;
+                    var first = true;
+                    while (item != none) : (item = self.nd(item).next) {
+                        if (!first) w.add(", ");
+                        first = false;
+                        self.deparse(item, plan_id, prefix, false, w);
+                    }
+                    w.add(")");
+                },
+                .coalesce => {
+                    w.add("COALESCE(");
+                    var item = n.a;
+                    var first = true;
+                    while (item != none) : (item = self.nd(item).next) {
+                        if (!first) w.add(", ");
+                        first = false;
+                        self.deparse(item, plan_id, prefix, false, w);
+                    }
+                    w.add(")");
+                },
+                .scalar_subquery => {
+                    const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
+                    var digits: [32]u8 = undefined;
+                    const number = if (child < max_plans) self.subplan_number[child] else 0;
+                    w.add(std.fmt.bufPrint(&digits, "(SubPlan {d})", .{number}) catch "");
+                },
+                .exists_subquery => {
+                    const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
+                    var digits: [32]u8 = undefined;
+                    const number = if (child < max_plans) self.subplan_number[child] else 0;
+                    w.add(std.fmt.bufPrint(&digits, "EXISTS(SubPlan {d})", .{number}) catch "");
+                },
+                .in_subquery => {
+                    const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
+                    var digits: [48]u8 = undefined;
+                    const number = if (child < max_plans) self.subplan_number[child] else 0;
+                    if (n.negated) w.add("(NOT ");
+                    w.add("(ANY (");
+                    self.deparse(n.a, plan_id, prefix, false, w);
+                    w.add(" ");
+                    w.add(opText(n.op, n));
+                    w.add(std.fmt.bufPrint(&digits, " (hashed SubPlan {d}).col1))", .{number}) catch "");
+                    if (n.negated) w.add(")");
+                },
+                .case_expr => w.add("CASE ... END"),
+                else => w.add(@tagName(n.kind)),
+            }
+        }
+
+        fn arrayElement(self: *const Self, id: u16, w: *Writer) void {
+            const n = self.nd(id);
+            switch (n.kind) {
+                .int_literal => {
+                    var digits: [32]u8 = undefined;
+                    w.add(std.fmt.bufPrint(&digits, "{d}", .{n.integer}) catch "");
+                },
+                .text_literal => {
+                    var buffer: [256]u8 = undefined;
+                    if (n.text.len <= buffer.len) {
+                        lexer.decodeQuoted(self.source, n.text, &buffer);
+                        w.add(buffer[0..n.text.len]);
+                    }
+                },
+                .unary => {
+                    const inner = self.nd(n.a);
+                    var digits: [32]u8 = undefined;
+                    if (n.op == .neg and inner.kind == .int_literal) w.add(std.fmt.bufPrint(&digits, "-{d}", .{inner.integer}) catch "");
+                },
+                .cast => self.arrayElement(n.a, w),
+                .decimal_literal => w.add(self.source[n.text.start..n.text.end]),
+                else => w.add("?"),
+            }
+        }
+
+        fn deparseBool(self: *Self, root: u16, kind: ast.NodeKind, plan_id: u16, prefix: bool, w: *Writer) void {
+            const n = self.nd(root);
+            if (n.kind == kind) {
+                self.deparseBool(n.a, kind, plan_id, prefix, w);
+                w.add(if (kind == .and_op) " AND " else " OR ");
+                self.deparseBool(n.b, kind, plan_id, prefix, w);
+                return;
+            }
+            self.deparse(root, plan_id, prefix, false, w);
+        }
+
+        fn typeName(ty: ast.Type) []const u8 {
+            return switch (ty) {
+                .text => "text",
+                .int4 => "integer",
+                .int8 => "bigint",
+                .int2 => "smallint",
+                .float8 => "double precision",
+                .float4 => "real",
+                .numeric => "numeric",
+                .boolean => "boolean",
+                .varchar => "character varying",
+                .bpchar => "bpchar",
+                .name => "name",
+                .date => "date",
+                .timestamp => "timestamp without time zone",
+                .timestamptz => "timestamp with time zone",
+                else => @tagName(ty),
+            };
+        }
+
+        fn deparseColumn(self: *Self, n: *const ast.Node, plan_id: u16, prefix: bool, top_key: bool, w: *Writer) void {
+            const scope = self.up(plan_id, n.level);
+            if (scope == none or scope >= max_plans) {
+                w.add("?column?");
+                return;
+            }
+            const p = self.plan(scope);
+            const force = prefix or n.level != 0 or (self.local_plan != none and !(scope == self.local_plan and n.relation == self.local_item) and !self.map[scope][@min(n.relation, max_items - 1)].flattened and n.relation != group_relation);
+            if (n.relation == group_relation) {
+                if (n.column < p.key_count) return self.deparse(p.keys[n.column], scope, prefix, top_key, w);
+                const a = n.column - p.key_count;
+                if (a < p.agg_count) return self.deparseAgg(&p.aggs[a], scope, prefix, w);
+                w.add("?column?");
+                return;
+            }
+            if (n.relation >= p.source_count or n.relation >= max_items) {
+                w.add("?column?");
+                return;
+            }
+            const s = &p.sources[n.relation];
+            if (self.map[scope][n.relation].flattened) {
+                const child = self.plan(s.plan);
+                if (n.column < child.targets.len) return self.deparse(child.targets[n.column], s.plan, force, top_key, w);
+            }
+            if (force) {
+                const name = self.refname[scope][n.relation];
+                if (name != 0xff) {
+                    w.add(self.names[name].slice());
+                    w.add(".");
+                }
+            }
+            if (s.table) |t| {
+                const table = &self.tables[t];
+                if (n.column < table.column_count) {
+                    identText(table.columns[n.column].name.slice(), w);
+                    return;
+                }
+            } else if (s.plan != none) {
+                const child = self.plan(s.plan);
+                if (n.column < child.count) {
+                    identText(child.names[n.column].slice(), w);
+                    return;
+                }
+            }
+            w.add("?column?");
+        }
+
+        fn identText(name: []const u8, w: *Writer) void {
+            var plain = name.len != 0 and (name[0] == '_' or (name[0] >= 'a' and name[0] <= 'z'));
+            for (name) |c| if (!(c == '_' or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9'))) {
+                plain = false;
+            };
+            if (plain) {
+                w.add(name);
+                return;
+            }
+            w.add("\"");
+            for (name) |c| if (c == '"') w.add("\"\"") else w.add(&[_]u8{c});
+            w.add("\"");
+        }
+
+        fn deparseAgg(self: *Self, agg: *const B.Agg, plan_id: u16, prefix: bool, w: *Writer) void {
+            const name: []const u8 = switch (agg.kind) {
+                .count, .count_star => "count",
+                else => @tagName(agg.kind),
+            };
+            w.add(name);
+            w.add("(");
+            if (agg.kind == .count_star) w.add("*") else {
+                if (agg.distinct) w.add("DISTINCT ");
+                self.deparse(agg.arg, plan_id, prefix, false, w);
+            }
+            w.add(")");
+        }
+
+        // ---- sublink plans -------------------------------------------------------------
+
+        /// Numbers the subqueries evaluated in expressions (SubPlan / InitPlan)
+        /// and plans them as children of `out`.
+        pub fn attachSubplans(self: *Self, plan_id: u16, out: u16) Error!void {
+            const p = self.plan(plan_id);
+            for (p.targets[0..@min(p.targets.len, p.width)]) |t| try self.subplansIn(t, out);
+            try self.subplansIn(p.where, out);
+            try self.subplansIn(p.having, out);
+        }
+
+        fn subplansIn(self: *Self, root: u16, out: u16) Error!void {
+            if (root == none or root >= self.pool.nodes.len) return;
+            const n = self.nd(root);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
+                    if (child < self.plans.len and child < max_plans and self.subplan_number[child] == 0 and !self.pulled(child)) {
+                        self.subplan_number[child] = self.next_subplan;
+                        self.next_subplan += 1;
+                        const planned = try self.planBlock(child);
+                        const correlated = self.outerRefsOf(child, 1) != 0;
+                        self.outs[planned.out].caption = if (correlated or n.kind != .scalar_subquery) 1 else 2;
+                        self.outs[planned.out].caption_number = self.subplan_number[child];
+                        self.addChild(out, planned.out);
+                        try self.attachSubplans(child, planned.out);
+                    }
+                    if (n.kind == .in_subquery) try self.subplansIn(n.a, out);
+                    return self.subplansIn(n.next, out);
+                },
+                .column => return self.subplansIn(n.next, out),
+                else => {},
+            }
+            try self.subplansIn(n.a, out);
+            try self.subplansIn(n.b, out);
+            try self.subplansIn(n.c, out);
+            try self.subplansIn(n.next, out);
+        }
+
+        fn pulled(self: *const Self, child: u16) bool {
+            return child < max_plans and self.pulled_up[child];
+        }
+
+        /// Plans the whole statement: the root block, its subplans.
+        pub fn planStatement(self: *Self, root: u16) Error!u16 {
+            self.assignNames(root);
+            const planned = try self.planBlock(root);
+            try self.attachSubplans(root, planned.out);
+            return planned.out;
+        }
+    };
+}

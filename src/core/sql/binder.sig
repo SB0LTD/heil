@@ -884,6 +884,9 @@ pub fn Binder(comptime config: types.Config) type {
             chain_whole: bool = false,
             constant_dependencies:?*[config.ctes]bool=null,
             describe_only:bool=false,
+            /// EXPLAIN without ANALYZE (planner lane, round 2): a simple
+            /// SELECT binds as a general plan, which EXPLAIN's planner reads.
+            explain_plan:bool=false,
             // A definition without data may refer to an unpopulated relation.
             require_populated: bool = true,
             /// Binding a data-modifying WITH entry (B11): plans of the
@@ -1501,6 +1504,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// reads, evaluates a subquery (selfContained): its operators
             /// may be replayed whatever the rest of the statement holds.
             self_contained: bool = false,
+            /// The parsed query block this plan binds (EXPLAIN's FROM item
+            /// aliases; round 2 planner lane), or none.
+            block: u16 = none,
         };
 
         /// Statement constants one root block may hold.
@@ -13287,13 +13293,19 @@ pub fn Binder(comptime config: types.Config) type {
                 for (q.ctes[0..q.cte_count]) |*cte| try bindCte(context, q, cte, parent, &local);
                 visible = &local;
             }
-            if (q.values != none) return bindValuesBlock(context, q, parent, visible);
-            if (q.set_op != .none) {
-                const id = try bindSetOp(context, q, parent, visible);
-                if (!branch) try resolveUnknown(context, id);
-                return id;
-            }
-            return bindCore(context, q, parent, visible, branch, sublink);
+            const id = blk: {
+                if (q.values != none) break :blk try bindValuesBlock(context, q, parent, visible);
+                if (q.set_op != .none) {
+                    const set_id = try bindSetOp(context, q, parent, visible);
+                    if (!branch) try resolveUnknown(context, set_id);
+                    break :blk set_id;
+                }
+                break :blk try bindCore(context, q, parent, visible, branch, sublink);
+            };
+            if (context.plans) |plans| if (id < plans.len) {
+                plans.items[id].block = query_index;
+            };
+            return id;
         }
 
         /// `columnN`, PostgreSQL's VALUES output column name.
@@ -17672,6 +17684,13 @@ pub fn Binder(comptime config: types.Config) type {
                         try resolveUnknown(context, root);
                         return setBound(bound, .query, root);
                     };
+                    if (context.explain_plan and context.plans != null) {
+                        const plans = context.plans.?;
+                        plans.reset();
+                        const root = try bindPlan(context, index, null, null, false);
+                        try resolveUnknown(context, root);
+                        return setBound(bound, .query, root);
+                    }
                     const selected = bindSelect(context, q) catch |err| {
                         // Wider than a stored row (`*` and more, up to
                         // projection_columns): the general engine's plans

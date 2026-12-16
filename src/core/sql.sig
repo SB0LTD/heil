@@ -107,6 +107,8 @@ const mvcc_module = @import("sql/mvcc.sig");
 pub const reader_exclusion = @import("sql/exclusive.sig");
 const locks_module = @import("sql/locks.sig");
 const activity = @import("sql/activity.sig");
+const explain_plan_module = @import("sql/explain_plan.sig");
+const planner_module = @import("sql/planner.sig");
 const network = @import("sql/network.sig");
 const catalog_module = @import("sql/catalog.sig");
 const information_schema = @import("sql/information_schema.sig");
@@ -5967,6 +5969,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.privilegedRole(snap)) context.column_reads = &self.workspace.column_reads;
             context.view_qualifiers = self.workspace.view_qualifiers[0..self.workspace.view_qualifier_count];
             if (explain) |options| context.describe_only = !options.analyze;
+            if (explain) |options| context.explain_plan = !options.analyze and !options.json;
             // Domains resolve in any query (S071, B11 wave 5); enum and
             // composite values only as a simple SELECT's projected roots.
             if ((parsed.* == .select or statement_copy == .query) and self.routine_frame == null and self.active_params == null) context.user_type_catalog = &self.catalog_objects;
@@ -6983,7 +6986,17 @@ pub fn Database(comptime config: Config) type {
             var lines: ExplainLines = .{ .result = result, .costs = options.costs };
             switch (bound.*) {
                 .select => |*select| try self.explainSelect(select, &lines),
-                .query => |root| try self.explainPlan(root, 0, false, &lines),
+                .query => |root| {
+                    // PostgreSQL's plan choice (explain_plan.sig); a statement
+                    // beyond its capacity keeps the syntactic plan.
+                    self.explainPlanned(slot, source, root, snap, &lines, options) catch |err| switch (err) {
+                        error.RowCapacity => return err,
+                        else => {
+                            result.row_count = 0;
+                            try self.explainPlan(root, 0, false, &lines);
+                        },
+                    };
+                },
                 else => unreachable,
             }
             if (options.analyze and result.row_count != 0) {
@@ -7008,6 +7021,91 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             self.outcome = .{ .command = .explain, .noop = true };
+        }
+
+        const EP = explain_plan_module.Explain(config);
+
+        /// Planner GUCs of the session (enable_*, costs, work_mem).
+        fn plannerParams(self: *Self, slot: u16) planner_module.Params {
+            var params: planner_module.Params = .{};
+            const flags = .{
+                .{ "enable_seqscan", "enable_seqscan" },               .{ "enable_indexscan", "enable_indexscan" },
+                .{ "enable_indexonlyscan", "enable_indexonlyscan" },   .{ "enable_bitmapscan", "enable_bitmapscan" },
+                .{ "enable_nestloop", "enable_nestloop" },             .{ "enable_hashjoin", "enable_hashjoin" },
+                .{ "enable_mergejoin", "enable_mergejoin" },           .{ "enable_material", "enable_material" },
+                .{ "enable_memoize", "enable_memoize" },               .{ "enable_sort", "enable_sort" },
+                .{ "enable_hashagg", "enable_hashagg" },               .{ "enable_incremental_sort", "enable_incremental_sort" },
+                .{ "enable_partitionwise_join", "enable_partitionwise_join" }, .{ "enable_partitionwise_aggregate", "enable_partitionwise_aggregate" },
+                .{ "enable_presorted_aggregate", "enable_presorted_aggregate" },
+            };
+            inline for (flags) |flag| {
+                var buffer: [32]u8 = undefined;
+                if (self.settingText(slot, flag[0], &buffer)) |length| {
+                    @field(params, flag[1]) = std.mem.eql(u8, buffer[0..length], "on") or std.mem.eql(u8, buffer[0..length], "true");
+                } else |_| {}
+            }
+            const reals = .{
+                .{ "seq_page_cost", "seq_page_cost" }, .{ "random_page_cost", "random_page_cost" }, .{ "cpu_tuple_cost", "cpu_tuple_cost" },
+                .{ "cpu_index_tuple_cost", "cpu_index_tuple_cost" }, .{ "cpu_operator_cost", "cpu_operator_cost" }, .{ "hash_mem_multiplier", "hash_mem_multiplier" },
+            };
+            inline for (reals) |real| {
+                var buffer: [32]u8 = undefined;
+                if (self.settingText(slot, real[0], &buffer)) |length| {
+                    if (std.fmt.parseFloat(f64, buffer[0..length])) |value| {
+                        @field(params, real[1]) = value;
+                    } else |_| {}
+                } else |_| {}
+            }
+            var buffer: [32]u8 = undefined;
+            if (self.settingText(slot, "work_mem", &buffer)) |length| {
+                if (memoryKilobytes(buffer[0..length])) |kb| params.work_mem_kb = kb;
+            } else |_| {}
+            if (self.settingText(slot, "effective_cache_size", &buffer)) |length| {
+                if (memoryKilobytes(buffer[0..length])) |kb| params.effective_cache_size = kb / 8;
+            } else |_| {}
+            return params;
+        }
+
+        /// "4MB" / "64kB" / "1GB" / "4096" (kB) in kilobytes.
+        fn memoryKilobytes(text: []const u8) ?f64 {
+            var end: usize = 0;
+            while (end < text.len and (std.ascii.isDigit(text[end]) or text[end] == '.')) end += 1;
+            const value = std.fmt.parseFloat(f64, text[0..end]) catch return null;
+            const unit = std.mem.trim(u8, text[end..], " ");
+            if (unit.len == 0 or std.mem.eql(u8, unit, "kB")) return value;
+            if (std.mem.eql(u8, unit, "MB")) return value * 1024;
+            if (std.mem.eql(u8, unit, "GB")) return value * 1024 * 1024;
+            if (std.mem.eql(u8, unit, "TB")) return value * 1024 * 1024 * 1024;
+            return null;
+        }
+
+        const ExplainSink = struct {
+            lines: *ExplainLines,
+            fn line(ptr: *anyopaque, text: []const u8) Error!void {
+                const self: *ExplainSink = @ptrCast(@alignCast(ptr));
+                const result = self.lines.result;
+                if (result.row_count == result.rowCapacity()) return error.RowCapacity;
+                result.rowMut(result.row_count)[0] = nameCell(text);
+                result.row_count += 1;
+            }
+        };
+
+        /// EXPLAIN of a general plan as PostgreSQL plans it.
+        noinline fn explainPlanned(self: *Self, slot: u16, source: []const u8, root: u16, snap: Snapshot, lines: *ExplainLines, options: P.Explain) Error!void {
+            var ep: EP = .{
+                .tables = self.tables[0..],
+                .stats = self.table_stats[0..],
+                .pool = self.workspace.pool(),
+                .plans = &self.workspace.plans,
+                .source = source,
+                .snap = snap,
+                .params = self.plannerParams(slot),
+                .verbose = options.verbose,
+            };
+            if (self.workspace.plans.dml_len != 0) return error.UnsupportedStatement;
+            const top = try ep.planStatement(root);
+            var sink: ExplainSink = .{ .lines = lines };
+            try ep.render(top, options.costs, .{ .ptr = &sink, .line = ExplainSink.line });
         }
 
         /// The single-table path's plan.
