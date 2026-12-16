@@ -3070,6 +3070,15 @@ pub fn Parser(comptime config: types.Config) type {
         fn catalogTypeAhead(self: *Self) Error!bool {
             if (self.mode != .standard or self.tokens.dialect != .postgres) return false;
             if (try self.catalogQualifierAhead()) return true;
+            // An unquoted pg_type array name (`_int4`, `_text`): the array
+            // type, as PostgreSQL's catalog lookup finds it.
+            if (self.current.kind == .word) {
+                const raw = self.current.raw(self.source);
+                if (raw.len < 2 or raw[0] != '_' or raw.len > 63) return false;
+                var lowered: [63]u8 = undefined;
+                for (raw, 0..) |byte, index| lowered[index] = types.lower(byte);
+                return types.typeByCatalogName(lowered[0..raw.len]) != null;
+            }
             if (self.current.kind != .quoted_word) return false;
             const name = self.current.raw(self.source);
             return catalogRegTypmod(name) != null or types.typeByCatalogName(name) != null;

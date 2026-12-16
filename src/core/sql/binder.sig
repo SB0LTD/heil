@@ -3701,6 +3701,11 @@ pub fn Binder(comptime config: types.Config) type {
                     finishBuiltin(context, n, args[0..count], .json, true);
                 },
                 .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
+                .pg_column_size => {
+                    if (count != 1) return error.UndefinedFunction;
+                    if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
+                    finishBuiltin(context, n, args[0..1], .int4, true);
+                },
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
@@ -4723,6 +4728,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (try selectSetBuiltin(context, scope, n)) return;
             const unqualified = n.qualifier.len == 0 and n.func != .routine;
             typeFunctionCall(context, scope, n) catch |err| {
+                // `typename('literal')` (func_get_detail's FUNCDETAIL_COERCION):
+                // one untyped literal argument of a function named like a
+                // built-in type is that type's input.
+                if (err == error.UndefinedFunction and try functionStyleCast(context, scope, n)) return;
                 // No built-in takes these arguments: a user function of the
                 // name may (PostgreSQL's candidates span every schema).
                 const builtin = unqualified and n.func != .none and n.func != .routine;
@@ -4739,6 +4748,33 @@ pub fn Binder(comptime config: types.Config) type {
             };
             try catalogPlacement(context, n);
             try setReturningCall(context, scope, n);
+        }
+
+        /// `tsquery('a & b')`: a call of a type's name with one untyped
+        /// literal is a coercion of the literal (PostgreSQL's
+        /// func_get_detail). Only when no function of the name matched.
+        fn functionStyleCast(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.kind != .function or n.window != none or n.within_group or n.order != none or n.distinct or n.star or n.c != none) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            if (n.b == none or context.node(n.b).next != none) return false;
+            const arg = context.node(n.b);
+            if (arg.kind != .text_literal) return false;
+            const name = toName(context, n.name);
+            const data_type = types.typeByCatalogName(name.slice()) orelse return false;
+            const target = types.typeOfData(data_type);
+            if (target == .unknown or target == .record) return false;
+            if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+            const literal = n.b;
+            arg.ty = .unknown;
+            n.kind = .cast;
+            n.func = .none;
+            n.cast_type = target;
+            n.typmod = -1;
+            n.a = literal;
+            n.b = none;
+            const id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
+            try typeExpr(context, scope, id);
+            return true;
         }
 
         /// A user set-returning call outside FROM: only one select-list

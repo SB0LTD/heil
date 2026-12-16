@@ -69,6 +69,8 @@ pub const Fn = enum(u8) {
     getdatabaseencoding,
     // json_strip_nulls(json [, boolean]) (json lane).
     json_strip_nulls,
+    // pg_column_size("any") -> int4 (jsontext lane): the datum's bytes.
+    pg_column_size,
     _,
 };
 
@@ -108,6 +110,7 @@ const entries = [_]Entry{
     .{ .name = "json_object", .f = .json_object },         .{ .name = "jsonb_object", .f = .jsonb_object },
     .{ .name = "getdatabaseencoding", .f = .getdatabaseencoding },
     .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
+    .{ .name = "pg_column_size", .f = .pg_column_size },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -130,7 +133,7 @@ pub fn volatility(f: Fn) u8 {
         .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
-        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
+        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size => 's',
         else => 'i',
     };
 }
@@ -686,6 +689,33 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .count = count, .any_null = any_null };
         }
 
+        /// pg_column_size: a fixed-length type's typlen; a varlena's
+        /// payload plus its header (1 byte below 127 bytes of payload,
+        /// the short form PostgreSQL stores, else 4). Our binary encodings
+        /// of json, jsonb, arrays and records stand in for PostgreSQL's.
+        fn columnSize(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const arg = node(ctx, n.b);
+            const cell = try E.eval(ctx, n.b);
+            if (cell == .null_value) return .null_value;
+            const info = types.typeInfo(types.dataTypeOf(arg.ty));
+            if (info.len > 0) return .{ .integer = info.len };
+            var payload: usize = 0;
+            switch (cell) {
+                .text => |*v| payload = v.slice().len,
+                .bpchar => |*v| payload = v.slice().len,
+                .bytea => |*v| payload = v.slice().len,
+                .jsonb => |*v| payload = v.slice().len,
+                .array => |*v| payload = v.slice().len,
+                .record => |*v| payload = v.slice().len,
+                else => {
+                    var buffer: [Io.format_bytes]u8 = undefined;
+                    payload = (try Io.format(&cell, false, ctx.session, &buffer)).len;
+                },
+            }
+            if (info.len == -2) payload += 1;
+            return .{ .integer = @intCast(payload + @as(usize, if (payload + 1 <= 127) 1 else 4)) };
+        }
+
         pub noinline fn call(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             // A strict call with a syntactic NULL argument (binder).
             if (n.planned_null) return .null_value;
@@ -703,6 +733,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
                 .getdatabaseencoding => return E.textCell("UTF8"),
                 .json_strip_nulls => return stripNulls(ctx, n),
+                .pg_column_size => return columnSize(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
