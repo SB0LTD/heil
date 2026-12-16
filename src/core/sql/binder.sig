@@ -3702,6 +3702,14 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
                 .ts_headline => return typeHeadline(context, n, args[0..count]),
+                // ts_rewrite(tsquery, tsquery, tsquery) | (tsquery, text):
+                // the query form runs SQL (VOLATILE).
+                .ts_rewrite => {
+                    if (count == 3) return builtinSignature(context, n, args[0..3], &[_]T{ .tsquery, .tsquery, .tsquery }, .tsquery);
+                    if (count != 2) return error.UndefinedFunction;
+                    n.func = .builtin_volatile;
+                    return builtinSignature(context, n, args[0..2], &[_]T{ .tsquery, .text }, .tsquery);
+                },
                 .pg_column_size => {
                     if (count != 1) return error.UndefinedFunction;
                     if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);

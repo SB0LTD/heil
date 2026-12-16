@@ -36,6 +36,8 @@ const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
 const text_search = @import("text_search.sig");
 const text_search_headline = @import("text_search_headline.sig");
+const text_search_rewrite = @import("text_search_rewrite.sig");
+const messages = @import("messages.sig");
 const sequence_data = @import("sequence_data.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -75,6 +77,9 @@ pub const Fn = enum(u8) {
     // ts_headline([regconfig,] text | json | jsonb, tsquery [, text])
     // (jsontext lane; text_search_headline.sig).
     ts_headline,
+    // ts_rewrite(tsquery, tsquery, tsquery) and ts_rewrite(tsquery, text)
+    // (jsontext lane; text_search_rewrite.sig).
+    ts_rewrite,
     _,
 };
 
@@ -119,6 +124,7 @@ const entries = [_]Entry{
     .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
     .{ .name = "pg_column_size", .f = .pg_column_size },
     .{ .name = "ts_headline", .f = .ts_headline },
+    .{ .name = "ts_rewrite", .f = .ts_rewrite },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -142,6 +148,7 @@ pub fn volatility(f: Fn) u8 {
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size => 's',
+        .ts_rewrite => 'v',
         else => 'i',
     };
 }
@@ -743,6 +750,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .pg_column_size => return columnSize(ctx, n),
                 .ts_headline => return headlineCall(ctx, n),
+                .ts_rewrite => return rewriteCall(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
@@ -1781,6 +1789,75 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             result.init(ctx.session);
             H.headline(&prs, textOf(&cells[first]), &query, ts_config, options, &result.out, control) catch |err| return result.failure(err);
             return .{ .text = try result.finish(ctx.session) };
+        }
+
+        /// ts_rewrite (tsquery_rewrite.c): the 3-argument form substitutes
+        /// one target; the query form runs its text as a nested read-only
+        /// statement and substitutes every row's (target, substitute)
+        /// pair in turn, re-preparing the tree after each.
+        noinline fn rewriteCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            const RW = text_search_rewrite.Rewrite(TS);
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            var query: TS.Query = .{};
+            try TS.readQuery(cells[0].tsquery.slice(), &query, .as_is);
+            if (query.root == null) return cells[0];
+            var t: RW.Tree = .{ .control = ctx.session.control };
+            var root: ?u16 = (try RW.fromQuery(&t, &query)).?;
+            try RW.prepare(&t, root.?);
+            if (evaluated.count == 3) {
+                var target: TS.Query = .{};
+                try TS.readQuery(cells[1].tsquery.slice(), &target, .as_is);
+                if (target.root == null) return cells[0];
+                const ex = (try RW.fromQuery(&t, &target)).?;
+                try RW.prepare(&t, ex);
+                var replacement: TS.Query = .{};
+                try TS.readQuery(cells[2].tsquery.slice(), &replacement, .as_is);
+                const subs = try RW.fromQuery(&t, &replacement);
+                root = try RW.substitute(&t, root.?, ex, subs, false);
+            } else {
+                const sequences = ctx.session.sequences orelse return error.UnsupportedStatement;
+                const hook = sequences.xml_query orelse return error.UnsupportedStatement;
+                const Sink = struct {
+                    tree: *RW.Tree,
+                    root: ?u16,
+                    report: ?*messages.Report,
+
+                    fn columns(raw: *anyopaque, count: usize, _: *const anyopaque, tys: [*]const types.Type, _: [*]const i32) Error!void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        if (count != 2 or tys[0] != .tsquery or tys[1] != .tsquery) {
+                            if (self.report) |r| _ = r.begin(error.InvalidParameterValue).message("ts_rewrite query must return two tsquery columns", .{});
+                            return error.InvalidParameterValue;
+                        }
+                    }
+
+                    fn row(raw: *anyopaque, cells_raw: *const anyopaque) Error!void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        const current = self.root orelse return;
+                        const row_cells: [*]const V.Cell = @ptrCast(@alignCast(cells_raw));
+                        if (row_cells[0] == .null_value or row_cells[1] == .null_value) return;
+                        var target: TS.Query = .{};
+                        try TS.readQuery(row_cells[0].tsquery.slice(), &target, .as_is);
+                        if (target.root == null) return;
+                        const ex = (try RW.fromQuery(self.tree, &target)).?;
+                        try RW.prepare(self.tree, ex);
+                        var replacement: TS.Query = .{};
+                        try TS.readQuery(row_cells[1].tsquery.slice(), &replacement, .as_is);
+                        const subs = try RW.fromQuery(self.tree, &replacement);
+                        self.root = try RW.substitute(self.tree, current, ex, subs, true);
+                    }
+                };
+                var sink: Sink = .{ .tree = &t, .root = root, .report = ctx.session.report };
+                try hook(sequences.ptr, cells[1].text.slice(), &.{ .context = &sink, .columns = &Sink.columns, .row = &Sink.row });
+                root = sink.root;
+            }
+            var result: TS.Query = .{};
+            try RW.toQuery(&t, root, &result);
+            var out: TS.Out = .{};
+            try TS.writeQuery(&result, &out);
+            return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
         }
 
         noinline fn webSearchCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {

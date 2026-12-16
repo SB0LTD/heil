@@ -645,6 +645,17 @@ fn ftsHeadline() void {
     rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'Foo=1')",error.InvalidParameterValue,"unrecognized headline parameter: \"Foo\"");
     rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MaxWords x')",error.Syntax,"invalid parameter list format: \"MaxWords x\"");
     row("SELECT ts_headline('a', NULL::tsquery), ts_headline(NULL::text, 'a'::tsquery)",&.{null,null});
+    // ts_rewrite: one target, and a query of (target, substitute) rows.
+    value("SELECT ts_rewrite('foo & bar & qq & new & york', 'new & york'::tsquery, 'big & apple | nyc | new & york & city')",3615,"'foo' & 'bar' & 'qq' & ( 'city' & 'new' & 'york' | 'nyc' | 'big' & 'apple' )");
+    value("SELECT ts_rewrite(ts_rewrite('new & !york ', 'york', '!jersey'), 'jersey', 'mexico')",3615,"'new' & !!'mexico'");
+    value("SELECT ts_rewrite('5 & (6 | 5)'::tsquery, '5'::tsquery, ''::tsquery)",3615,"'6'");
+    value("SELECT ts_rewrite('!5'::tsquery, '5'::tsquery, ''::tsquery)",3615,"");
+    value("SELECT ts_rewrite(tsquery_phrase('foo', 'foo'), 'foo', 'bar | baz')",3615,"( 'bar' | 'baz' ) <-> ( 'bar' | 'baz' )");
+    setup(&.{"CREATE TABLE rw(keyword tsquery, sample tsquery)","INSERT INTO rw VALUES ('new & york', 'big & apple | nyc | new & york'), ('moscow', 'moskva | moscow'), ('1 & (2 <-> 3)', '2 <-> 4')"});
+    value("SELECT ts_rewrite('moscow & hotel', 'SELECT keyword, sample FROM rw'::text)",3615,"'hotel' & ( 'moskva' | 'moscow' )");
+    value("SELECT ts_rewrite('1 & (2 <-> 3)', 'SELECT keyword, sample FROM rw')",3615,"'2' <-> '4'");
+    rejects("SELECT ts_rewrite('a', 'SELECT keyword FROM rw')",error.InvalidParameterValue,"ts_rewrite query must return two tsquery columns");
+    setup(&.{"DROP TABLE rw"});
     report("fts-headline",before);
 }
 
