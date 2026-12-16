@@ -672,6 +672,10 @@ fn polymorphism() !void {
     // A PL/pgSQL expression may carry FROM and WHERE (it is SELECT expr).
     try run("CREATE FUNCTION fromexpr(n int) RETURNS boolean AS $$ BEGIN IF count(*) = n FROM pg_namespace WHERE nspname = 'public' THEN RETURN true; END IF; RETURN false; END $$ LANGUAGE plpgsql");
     try expect("SELECT fromexpr(1), fromexpr(2)", "t|f");
+    // Select-list set-returning calls refused in PostgreSQL's words.
+    try failsWith("SELECT CASE WHEN true THEN generate_series(1, 3) ELSE 0 END", error.UnsupportedStatement, "set-returning functions are not allowed in CASE");
+    try failsWith("SELECT coalesce(generate_series(1, 3), 0)", error.UnsupportedStatement, "set-returning functions are not allowed in COALESCE");
+    try failsWith("SELECT min(generate_series(1, 3))", error.UnsupportedStatement, "aggregate function calls cannot contain set-returning function calls");
     // Signature errors in PostgreSQL's words (round 2).
     try failsWith("CREATE FUNCTION sigf(a int = 1, b int) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "input parameters after one with a default value must also have defaults");
     try failsWith("CREATE FUNCTION sigf(OUT int = 20) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "only input parameters can have default values");

@@ -2980,13 +2980,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// (PostgreSQL's ProjectSet): not inside CASE / COALESCE or an
         /// aggregate (0A000), and not nested in another one's arguments
         /// (0A000 here; PostgreSQL stacks ProjectSet nodes).
-        fn collectSetCalls(context: *const Context, id: u16, p: *Plan, conditional: bool) Error!void {
+        fn collectSetCalls(context: *const Context, id: u16, p: *Plan, conditional: SetCallGuard) Error!void {
             if (id == none) return;
             const n = context.node(id);
             switch (n.kind) {
                 .function => {
                     if (ast.selectSetCall(n)) {
-                        if (conditional) return error.UnsupportedStatement;
+                        // PostgreSQL's words (round 2, routines lane).
+                        if (conditional != .none) return failAt(context, error.UnsupportedStatement, identStart(n.name)).message("set-returning functions are not allowed in {s}", .{@tagName(conditional)}).hint("You might be able to move the set-returning function into a LATERAL FROM item.", .{}).raise();
                         var item = n.b;
                         while (item != none) : (item = context.node(item).next) {
                             if (setCallIn(context, item) != none) return error.UnsupportedStatement;
@@ -3001,20 +3002,23 @@ pub fn Binder(comptime config: types.Config) type {
                     try collectSetCalls(context, n.a, p, conditional);
                 },
                 .case_expr => {
-                    try collectSetCalls(context, n.a, p, true);
+                    const guard: SetCallGuard = if (conditional != .none) conditional else .CASE;
+                    try collectSetCalls(context, n.a, p, guard);
                     var arm = n.b;
                     while (arm != none) : (arm = context.node(arm).next) {
-                        try collectSetCalls(context, context.node(arm).a, p, true);
-                        try collectSetCalls(context, context.node(arm).b, p, true);
+                        try collectSetCalls(context, context.node(arm).a, p, guard);
+                        try collectSetCalls(context, context.node(arm).b, p, guard);
                     }
-                    try collectSetCalls(context, n.c, p, true);
+                    try collectSetCalls(context, n.c, p, guard);
                 },
                 .coalesce, .in_list, .row_constructor, .row_compare, .row_in => {
-                    try collectSetCalls(context, n.a, p, conditional or n.kind == .coalesce);
+                    const guard: SetCallGuard = if (conditional == .none and n.kind == .coalesce) .COALESCE else conditional;
+                    try collectSetCalls(context, n.a, p, guard);
                     var item = n.b;
-                    while (item != none) : (item = context.node(item).next) try collectSetCalls(context, item, p, conditional or n.kind == .coalesce);
+                    while (item != none) : (item = context.node(item).next) try collectSetCalls(context, item, p, guard);
                 },
-                .aggregate => if (setCallIn(context, n.a) != none or setCallIn(context, n.c) != none) return error.UnsupportedStatement,
+                .aggregate => if (setCallIn(context, n.a) != none or setCallIn(context, n.c) != none)
+                    return failAt(context, error.UnsupportedStatement, identStart(context.node(if (setCallIn(context, n.a) != none) setCallIn(context, n.a) else setCallIn(context, n.c)).name)).message("{s} function calls cannot contain set-returning function calls", .{if (n.window != none) "window" else "aggregate"}).hint("You might be able to move the set-returning function into a LATERAL FROM item.", .{}).raise(),
                 .scalar_subquery, .exists_subquery => {},
                 .in_subquery => try collectSetCalls(context, n.a, p, conditional),
                 else => {
@@ -3024,6 +3028,10 @@ pub fn Binder(comptime config: types.Config) type {
                 },
             }
         }
+
+        /// Where a select-list set-returning call is refused (its clause
+        /// name in PostgreSQL's message).
+        const SetCallGuard = enum { none, CASE, COALESCE };
 
         /// generate_series / unnest / generate_subscripts called in an
         /// expression: set-returning built-ins of a select list (ProjectSet;
@@ -16374,7 +16382,7 @@ pub fn Binder(comptime config: types.Config) type {
                     scope.set_calls = null;
                     if (star_calls != 0) {
                         if (q.lock.strength != .none) return lockingRefused(context, q.lock.strength, "is not allowed with set-returning functions in the target list");
-                        try collectSetCalls(context, context.node(target.expr).a, p, false);
+                        try collectSetCalls(context, context.node(target.expr).a, p, .none);
                         if (p.unnest_column == none) p.unnest_column = @intCast(p.count);
                     }
                     for (0..width) |index| try addTarget(context, p, try recordStarField(context, &scope, target.expr, index), try recordStarName(context, &scope, target.expr, index));
@@ -16387,7 +16395,7 @@ pub fn Binder(comptime config: types.Config) type {
                 scope.set_calls = null;
                 if (set_calls != 0) {
                     if (q.lock.strength != .none) return lockingRefused(context, q.lock.strength, "is not allowed with set-returning functions in the target list");
-                    try collectSetCalls(context, target.expr, p, false);
+                    try collectSetCalls(context, target.expr, p, .none);
                     if (p.unnest_column == none) p.unnest_column = @intCast(p.count);
                 }
                 const name = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
