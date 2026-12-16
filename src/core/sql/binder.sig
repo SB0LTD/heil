@@ -8987,8 +8987,15 @@ pub fn Binder(comptime config: types.Config) type {
                         // An untyped literal is read as the enum's label.
                         if (types.enumType(target)) context.node(n.a).typmod = n.typmod;
                         try coerce(context, n.a, target);
-                    } else if (!value.castable(from, target, .explicit)) return error.CannotCoerce;
+                    } else if (!value.castable(from, target, .explicit)) {
+                        // find_coercion_pathway found none (42846).
+                        if (from == .record or types.enumType(from) or target == .record or types.enumType(target)) return error.CannotCoerce;
+                        var from_buffer: [64]u8 = undefined;
+                        var to_buffer: [64]u8 = undefined;
+                        return fail(context, error.CannotCoerce).message("cannot cast type {s} to {s}", .{ typeNameText(from, &from_buffer), typeNameText(target, &to_buffer) }).raise();
+                    }
                     // Typmods are validated at bind time (eval applies them).
+
                     if (n.typmod >= 0 and context.node(n.a).kind == .text_literal and !E.longLiteral(context.node(n.a).text)) {
                         const text = E.literalText(context.source, context.node(n.a).text);
                         _ = try Io.parseCast(target, n.typmod, text.slice(), context.session);

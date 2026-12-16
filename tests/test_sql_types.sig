@@ -614,7 +614,23 @@ fn typesLaneFollowUp() !void {
     try exec("CREATE TYPE r2_mood AS ENUM ('sad', 'ok')");
     try row("SELECT hashenum('ok'::r2_mood) = hashoid((SELECT oid FROM pg_enum WHERE enumlabel = 'ok'))", "t");
     try row("SELECT string_agg(v::text, ',') FROM (VALUES ('sad'), ('ok'::r2_mood)) x(v)", "sad,ok");
+    // Temporal ranges (timestamp.c, date.c) and casts without a pathway.
+    try says("SELECT -('-2147483648 months'::interval)", "interval out of range", null, null);
+    try says("SELECT '3000000 months'::interval * 1000", "interval out of range", null, null);
+    try says("SELECT timestamp '294276-12-31 23:59:59' - timestamp '1999-12-23 19:59:04.224192'", "interval out of range", null, null);
+    try says("SELECT timestamp '2000-01-01' - interval '2483590 days'", "timestamp out of range", null, null);
+    try says("SELECT '2202020-10-05'::date::timestamp", "date out of range for timestamp", null, null);
+    try says("SELECT date_bin('infinity', timestamp '2001-02-16 20:38:40', timestamp '2001-02-16 20:05:00')", "timestamps cannot be binned into infinite intervals", null, null);
+    try says("SELECT date_bin('5 months'::interval, timestamp '2020-02-01 01:01:01', timestamp '2001-01-01')", "timestamps cannot be binned into intervals containing months or years", null, null);
+    try says("SELECT date_bin('0 days'::interval, timestamp '1970-01-01 01:00:00', timestamp '1970-01-01 00:00:00')", "stride must be greater than zero", null, null);
+    try says("SELECT date_bin('15 minutes'::interval, timestamp '294276-12-30', timestamp '4000-12-20 BC')", "interval out of range", null, null);
+    try says("SELECT timezone('infinity'::interval, '1995-08-06 12:12:12'::timestamp)", "interval time zone \"infinity\" must be finite", null, null);
+    try says("SELECT timezone('1 day'::interval, '1995-08-06 12:12:12'::timestamp)", "interval time zone \"1 day\" must not include months or days", null, null);
+    try says("SELECT '-infinity'::interval::time", "cannot convert infinite interval to time", null, null);
+    try says("SELECT CAST(interval '02:03' AS time with time zone)", "cannot cast type interval to time with time zone", null, null);
+    try says("SELECT 1::int4::point", "cannot cast type integer to point", null, null);
 }
+
 
 pub fn main(init: std.process.Init) !void {
     try rounding();

@@ -443,7 +443,9 @@ fn bytea() !void {
     try rows("SELECT label::bytea = k FROM blobs WHERE k = '\\x01'", "t");
     try rejects("UPDATE blobs SET k = label", error.TypeMismatch);
     try rejects("SELECT k = label FROM blobs", error.UndefinedFunction);
-    try rejects("SELECT 1::bytea", error.CannotCoerce);
+    // PostgreSQL 18 casts integers to bytea (int4_bytea: big-endian).
+    try rows("SELECT 1::bytea", "\\x00000001");
+
     try rows("SELECT NULL::bytea, NULL::bytea || '\\x01', format_type(17, NULL), 'bytea'::regtype::text", "NULL|NULL|bytea|bytea");
     try exec("DROP TABLE blobs");
 

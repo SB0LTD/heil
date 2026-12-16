@@ -221,7 +221,8 @@ fn runTime() !void {
     try fails("SELECT power(a - 4, -1) FROM t", error.InvalidArgumentForPowerFunction, "zero raised to a negative power is undefined");
     // Data errors it leaves to the protocol's fixed text.
     try fails("SELECT a / b FROM t", error.DivisionByZero, "");
-    try fails("SELECT a * 2147483647 * 2147483647 * 2147483647 FROM t", error.IntegerOverflow, "");
+    try fails("SELECT a * 2147483647 * 2147483647 * 2147483647 FROM t", error.IntegerOverflow, "integer out of range");
+
     try fails("SELECT s::int FROM t", error.InvalidTextRepresentation, "");
     try fails("SELECT s::boolean FROM t", error.InvalidTextRepresentation, "");
     // Date input describes its own failures (zpm#435), on every path alike.

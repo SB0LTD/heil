@@ -2484,11 +2484,28 @@ pub fn Eval(comptime config: types.Config) type {
                 .bool_literal => .{ .boolean = n.boolean },
                 .int_literal => .{ .integer = n.integer },
                 .column => columnRef(ctx, n).*,
-                .binary => evalBinary(ctx, n, id),
-                .function => evalCallable(ctx, n),
-                else => evalCompound(ctx, n, id),
+                .binary => if (temporalResult(n.ty)) evalBinary(ctx, n, id) catch |err| temporalRange(ctx, n, err) else evalBinary(ctx, n, id),
+                .function => if (temporalResult(n.ty)) evalCallable(ctx, n) catch |err| temporalRange(ctx, n, err) else evalCallable(ctx, n),
+                else => if (temporalResult(n.ty)) evalCompound(ctx, n, id) catch |err| temporalRange(ctx, n, err) else evalCompound(ctx, n, id),
             };
         }
+
+        fn temporalResult(ty: ast.Type) bool {
+            return ty == .interval or ty == .timestamp or ty == .timestamptz;
+        }
+
+        /// A temporal result past its type's range when nothing described
+        /// it (22008): timestamp.c's "interval out of range" / "timestamp
+        /// out of range", date2timestamp's "date out of range for timestamp".
+        noinline fn temporalRange(ctx: *const Context, n: *const ast.Node, err: Error) Error {
+            if (err != error.DatetimeFieldOverflow) return err;
+            const report = ctx.session.report orelse return err;
+            if (report.describes(err)) return err;
+            const from_date = n.kind == .cast and n.a != none and node(ctx, n.a).ty == .date;
+            _ = report.begin(err).message("{s}", .{if (n.ty == .interval) "interval out of range" else if (from_date) "date out of range for timestamp" else "timestamp out of range"});
+            return err;
+        }
+
 
         /// A long chain of binary operators (ast.Func.chain): its runs in
         /// order, each starting from the value of the one before. A loop,

@@ -384,7 +384,10 @@ pub fn dateBin(stride: temporal.Interval, input: i64, origin: i64) Error!i64 {
     const days = @mulWithOverflow(@as(i64, stride.days), temporal.usecs_per_day);
     if (days[1] != 0) return error.DatetimeFieldOverflow;
     const width = @addWithOverflow(days[0], stride.us);
-    if (width[1] != 0 or width[0] <= 0) return error.DatetimeFieldOverflow;
+    if (width[1] != 0) return error.DatetimeFieldOverflow;
+    // "stride must be greater than zero" (22023).
+    if (width[0] <= 0) return error.InvalidParameterValue;
+
     const delta = @subWithOverflow(input, origin);
     if (delta[1] != 0) return error.DatetimeFieldOverflow;
     const bucket = @subWithOverflow(input, @mod(delta[0], width[0]));

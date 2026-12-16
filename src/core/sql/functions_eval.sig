@@ -35,7 +35,27 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             return err;
         }
 
+        /// timestamp_bin / timestamptz_bin's messages.
+        noinline fn dateBinFailure(ctx: *const E.Context, err: Error, stride: *const temporal.Interval, input: i64, origin: i64) Error {
+            return switch (err) {
+                error.InvalidParameterValue => if (!temporal.finiteInterval(stride.*))
+                    stringFailure(ctx, err, "timestamps cannot be binned into infinite intervals", .{})
+                else
+                    stringFailure(ctx, err, "stride must be greater than zero", .{}),
+                error.UnsupportedStatement => stringFailure(ctx, err, "timestamps cannot be binned into intervals containing months or years", .{}),
+                error.DatetimeFieldOverflow => if (!temporal.finiteTimestamp(origin))
+                    stringFailure(ctx, err, "origin out of range", .{})
+                else if (@subWithOverflow(input, origin)[1] != 0 or (stride.days != 0 and @mulWithOverflow(@as(i64, stride.days), temporal.usecs_per_day)[1] != 0))
+
+                    stringFailure(ctx, err, "interval out of range", .{})
+                else
+                    stringFailure(ctx, err, "timestamp out of range", .{}),
+                else => err,
+            };
+        }
+
         fn node(ctx: *const E.Context, id: u16) *const ast.Node {
+
 
             return &ctx.pool.nodes[id];
         }
@@ -785,10 +805,11 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     }
                 },
                 .date_bin => return switch (cells[1]) {
-                    .timestamp => |stamp| .{ .timestamp = try times.dateBin(cells[0].interval, stamp, cells[2].timestamp) },
-                    .timestamptz => |stamp| .{ .timestamptz = try times.dateBin(cells[0].interval, stamp, cells[2].timestamptz) },
+                    .timestamp => |stamp| .{ .timestamp = times.dateBin(cells[0].interval, stamp, cells[2].timestamp) catch |err| return dateBinFailure(ctx, err, &cells[0].interval, stamp, cells[2].timestamp) },
+                    .timestamptz => |stamp| .{ .timestamptz = times.dateBin(cells[0].interval, stamp, cells[2].timestamptz) catch |err| return dateBinFailure(ctx, err, &cells[0].interval, stamp, cells[2].timestamptz) },
                     else => unreachable,
                 },
+
                 .age, .age_tz => {
                     const zoned = n.func == .age_tz and (cells[0] == .timestamptz);
                     var first: i64 = undefined;

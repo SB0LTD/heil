@@ -2387,7 +2387,10 @@ pub fn Io(comptime config: types.Config) type {
                     .timestamp => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(value) } else @as(V.Cell, .null_value),
                     .timestamptz => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(temporal.toLocal(&session.zone, value)) } else @as(V.Cell, .null_value),
                     // interval_time: "cannot convert infinite interval to time".
-                    .interval => |value| if (temporal.finiteInterval(value)) V.Cell{ .time = time_of_day.fromInterval(value) } else return error.DatetimeFieldOverflow,
+                    .interval => |value| if (temporal.finiteInterval(value)) V.Cell{ .time = time_of_day.fromInterval(value) } else {
+                        if (session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("cannot convert infinite interval to time", .{});
+                        return error.DatetimeFieldOverflow;
+                    },
                     .text => |*value| try parse(.time, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
@@ -2812,7 +2815,17 @@ pub fn Io(comptime config: types.Config) type {
         /// `x AT TIME ZONE INTERVAL ...` (timestamp_izone, timetz_izone):
         /// the interval is the offset east of UTC; months or days are 22023.
         pub fn atZoneInterval(cell: *const V.Cell, span: temporal.Interval, session: *const Session) Error!V.Cell {
-            if (span.months != 0 or span.days != 0) return error.InvalidParameterValue;
+            if (span.months != 0 or span.days != 0) {
+                // timestamp_izone & co.: 22023 naming the interval.
+                if (session.report) |report| {
+                    var buffer: [128]u8 = undefined;
+                    const text = temporal.formatIntervalStyle(span, session.interval_style, &buffer);
+
+                    _ = report.begin(error.InvalidParameterValue).message("interval time zone \"{s}\" must {s}", .{ text, if (temporal.finiteInterval(span)) "not include months or days" else "be finite" });
+                }
+                return error.InvalidParameterValue;
+            }
+
             const east = @divTrunc(span.us, temporal.usecs_per_second);
             const shift = east * temporal.usecs_per_second;
             return switch (cell.*) {
