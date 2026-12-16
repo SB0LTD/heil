@@ -844,6 +844,19 @@ fn withoutOverlaps() !void {
     try run("ALTER TABLE tr2 ADD CONSTRAINT tr2_uq UNIQUE (id, v WITHOUT OVERLAPS)");
     try expect("SELECT contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tr2_uq'", "u|UNIQUE (id, v WITHOUT OVERLAPS)");
     try sameState(&.{"SELECT contype, conperiod FROM pg_constraint WHERE conname = 'tr2_uq'"});
+    // Temporal foreign keys: the referenced rows together cover the period.
+    try run("CREATE TABLE tf(id int4range, v int4range, pid int4range, CONSTRAINT tf_fk FOREIGN KEY (pid, PERIOD v) REFERENCES tr (id, PERIOD v))");
+    try expect("SELECT contype, conperiod, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tf_fk'", "f|t|FOREIGN KEY (pid, PERIOD v) REFERENCES tr(id, PERIOD v)");
+    const count_tf = "SELECT count(*) FROM tf";
+    try run("INSERT INTO tf VALUES ('[1,2)', '[2,8)', '[1,2)')");
+    try rejects("INSERT INTO tf VALUES ('[2,3)', '[2,10)', '[1,2)')", error.ForeignKeyViolation, count_tf, "1");
+    try rejects("INSERT INTO tf VALUES ('[2,3)', '[2,4)', '[9,10)')", error.ForeignKeyViolation, count_tf, "1");
+    // NO ACTION: removing a covering row is refused, an uncovered one not.
+    try rejects("DELETE FROM tr WHERE id = '[1,2)' AND v = '[5,9)'", error.ForeignKeyViolation, rows_probe, "3");
+    try run("DELETE FROM tr WHERE id = '[2,3)'");
+    try sameState(&.{ "SELECT * FROM tf", "SELECT contype, conperiod FROM pg_constraint WHERE conname = 'tf_fk'" });
+    try rejects("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr (id, v))", error.InvalidForeignKey, probe, "4");
+    try rejects("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr ON DELETE CASCADE)", error.UnsupportedStatement, probe, "4");
 }
 
 pub fn main() !void {

@@ -932,7 +932,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .foreign => {
                         try writer.int(u32, constraint.ref_oid);
                         for (constraint.refColumns()) |column| try writer.number(wide, column);
-                        try writer.int(u8, @intFromEnum(constraint.on_delete));
+                        // Bit 7: a temporal (PERIOD) key (tableddl lane).
+                        try writer.int(u8, @intFromEnum(constraint.on_delete) | @as(u8, if (constraint.period == 'f') 0x80 else 0));
                         try writer.int(u8, @intFromEnum(constraint.on_update));
                     },
                     .exclusion => for (constraint.operators[0..constraint.column_count], 0..) |operator, position| {
@@ -2545,8 +2546,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (column >= config.columns) return error.InvalidChangeRecord;
                             referenced.* = @intCast(column);
                         }
-                        const on_delete = try reader.int(u8);
+                        var on_delete = try reader.int(u8);
                         const on_update = try reader.int(u8);
+                        if (on_delete & 0x80 != 0) {
+                            if (constraint.column_count < 2) return error.InvalidChangeRecord;
+                            constraint.period = 'f';
+                            on_delete &= 0x7f;
+                        }
                         if (on_delete > 4 or on_update > 4) return error.InvalidChangeRecord;
                         constraint.on_delete = @enumFromInt(on_delete);
                         constraint.on_update = @enumFromInt(on_update);

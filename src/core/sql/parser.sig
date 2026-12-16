@@ -3695,6 +3695,13 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
                     if (out.ref_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    // REFERENCES t (..., PERIOD column) (PostgreSQL 18).
+                    if (out.ref_columns.len != 0 and self.rawWord("period")) {
+                        try self.advance();
+                        out.ref_period = true;
+                        try self.pool.pushName(&out.ref_columns, try self.identifier(), 0);
+                        break;
+                    }
                     try self.pool.pushName(&out.ref_columns, try self.identifier(), 0);
                     if (!try self.takeSymbol(.comma)) break;
                 }

@@ -20307,7 +20307,11 @@ pub fn Binder(comptime config: types.Config) type {
                 } };
                 for (context.pool.namesOf(definition.columns)) |ident| {
                     const wanted = toName(context, ident);
-                    const column = definitionColumn(columns, wanted.slice()) orelse return error.ColumnNotFound;
+                    const column = definitionColumn(columns, wanted.slice()) orelse switch (definition.kind) {
+                        .foreign => return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise(),
+                        .unique, .primary => return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise(),
+                        else => return error.ColumnNotFound,
+                    };
                     for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
                     if (out.columns[column].data_type == .json) return error.UndefinedFunction;
                     if (entry.column_count == S.key_capacity) return error.ColumnCapacity;
@@ -20440,9 +20444,24 @@ pub fn Binder(comptime config: types.Config) type {
         /// the column types must match (42804). A reference to the table
         /// being created keeps ref_oid 0 until CREATE assigns its OID.
         fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
-            // Temporal foreign keys are not enforced by this engine yet.
-            if (definition.period) return fail(context, error.UnsupportedStatement).message("foreign keys using PERIOD are not supported", .{}).raise();
             const columns = out.columns;
+            // Temporal foreign keys (PostgreSQL 18; tableddl lane): the last
+            // column pair is the period, covered by the referenced rows.
+            if (definition.period or definition.ref_period) {
+                if (definition.ref_columns.len != 0 and definition.period != definition.ref_period) {
+                    if (definition.period) return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referencing table but not the referenced table", .{}).raise();
+                    return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referenced table but not the referencing table", .{}).raise();
+                }
+                if (!definition.period) return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referenced table but not the referencing table", .{}).raise();
+                for ([_]struct { action: Ast.ForeignAction, label: []const u8 }{ .{ .action = definition.on_delete, .label = "DELETE" }, .{ .action = definition.on_update, .label = "UPDATE" } }) |item| switch (item.action) {
+                    .no_action, .restrict => {},
+                    else => return fail(context, error.UnsupportedStatement).message("unsupported {s} action for foreign key constraint using PERIOD", .{item.label}).raise(),
+                };
+                const period_column = entry.columns[entry.column_count - 1];
+                const ty = types.typeOfData(columns[period_column].data_type);
+                if (!types.isRange(ty) and IC.defaultClass(.gist, false, ty) != 10082) return fail(context, error.TypeMismatch).message("column \"{s}\" in PERIOD is not a range or multirange type", .{columns[period_column].name.slice()}).raise();
+                entry.period = 'f';
+            }
             for (entry.keyColumns(), 0..) |column, position| {
                 if (position != 0) {
                     name2[name2_len.*] = '_';
@@ -20481,19 +20500,29 @@ pub fn Binder(comptime config: types.Config) type {
                     if (entry.column_count != 1) return error.InvalidForeignKey;
                 };
                 if (!found) {
-                    const keys: []const S.ColumnNumber = if (parent) |table| (if (S.primaryConstraint(table)) |index| table.constraints[index].keyColumns() else &.{}) else &.{};
-                    if (keys.len == 0 or keys.len != entry.column_count) return error.InvalidForeignKey;
+                    var keys: []const S.ColumnNumber = if (parent) |table| (if (S.primaryConstraint(table)) |index| table.constraints[index].keyColumns() else &.{}) else &.{};
+                    // A WITHOUT OVERLAPS primary key (tableddl lane).
+                    const candidates: []const S.Constraint = if (parent) |table| table.constraints[0..table.constraint_count] else out.constraints[0..out.constraint_count.*];
+                    if (keys.len == 0) for (candidates) |*constraint| if (constraint.kind == .exclusion and constraint.period == 'p') {
+                        keys = constraint.keyColumns();
+                    };
+                    if (keys.len == 0) return fail(context, error.InvalidForeignKey).message("there is no primary key for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
+                    if (keys.len != entry.column_count) return fail(context, error.InvalidForeignKey).message("number of referencing and referenced columns for foreign key disagree", .{}).raise();
                     for (keys, 0..) |key, position| {
                         entry.ref_columns[position] = key;
                         used[key] = true;
                     }
                 }
             } else {
-                if (definition.ref_columns.len != entry.column_count) return error.InvalidForeignKey;
+                for (context.pool.namesOf(definition.ref_columns)) |ident| {
+                    const wanted = toName(context, ident);
+                    if (definitionColumn(parent_columns, wanted.slice()) == null) return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise();
+                }
+                if (definition.ref_columns.len != entry.column_count) return fail(context, error.InvalidForeignKey).message("number of referencing and referenced columns for foreign key disagree", .{}).raise();
                 for (context.pool.namesOf(definition.ref_columns), 0..) |ident, position| {
                     const wanted = toName(context, ident);
                     const column = definitionColumn(parent_columns, wanted.slice()) orelse return error.ColumnNotFound;
-                    if (used[column]) return error.InvalidForeignKey;
+                    if (used[column]) return fail(context, error.InvalidForeignKey).message("foreign key referenced-columns list must not contain duplicates", .{}).raise();
                     used[column] = true;
                     entry.ref_columns[position] = column;
                 }
@@ -20508,6 +20537,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
                     if (S.scannedUnique(table, constraint) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
+                    // A temporal key matches a PERIOD reference (tableddl lane).
+                    if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
                 for (table.indexes[0..table.index_count]) |*index| {
                     if (index.unique and sameColumnSet(index.keyColumns(), &used)) unique = true;
@@ -20522,6 +20553,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 for (out.constraints[0..out.constraint_count.*]) |*constraint| {
                     if ((constraint.kind == .unique or constraint.kind == .primary) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
+                    if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
             }
             if (!unique) return fail(context, error.InvalidForeignKey).message("there is no unique constraint matching given keys for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
@@ -20531,7 +20563,13 @@ pub fn Binder(comptime config: types.Config) type {
                 const integral = (a == .int2 or a == .int4 or a == .int8) and (b == .int2 or b == .int4 or b == .int8);
                 // text and varchar share text equality (T201, ddl-dml).
                 const textual = (a == .text or a == .varchar) and (b == .text or b == .varchar);
-                if (a != b and !integral and !textual) return error.TypeMismatch;
+                if (a != b and !integral and !textual) {
+                    var a_buffer: [64]u8 = undefined;
+                    var b_buffer: [64]u8 = undefined;
+                    const constraint_name = if (definition.name) |ident| toName(context, ident) else objectName(out.name.slice(), name2[0..name2_len.*], "fkey");
+                    return fail(context, error.TypeMismatch).message("foreign key constraint \"{s}\" cannot be implemented", .{constraint_name.slice()})
+                        .detail("Key columns \"{s}\" of the referencing table and \"{s}\" of the referenced table are of incompatible types: {s} and {s}.", .{ columns[child].name.slice(), parent_columns[key].name.slice(), typeNameText(a, &a_buffer), typeNameText(b, &b_buffer) }).raise();
+                }
             }
         }
 

@@ -21138,7 +21138,7 @@ pub fn Database(comptime config: Config) type {
         /// noinline: its operator-vector texts stay out of the catalog
         /// fill frames (the 4 MiB stack gate's fillSchemaViewRows chain).
         noinline fn constraintRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, oid: u32, name: []const u8, constraint: ?*const S.Constraint, kind: S.ConstraintKind, snapshot: Snapshot, pool: *A.Pool) Error!void {
-            const period: u8 = if (constraint) |item| (if (kind == .exclusion) item.period else 0) else 0;
+            const period: u8 = if (constraint) |item| (if (kind == .exclusion or kind == .foreign) item.period else 0) else 0;
             const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => if (period != 0) period else 'x' };
             const deferrable = if (constraint) |item| item.deferrable else false;
             const deferred = if (constraint) |item| item.initially_deferred else false;
@@ -21268,6 +21268,18 @@ pub fn Database(comptime config: Config) type {
                 if (sameIndexKeys(constraint.refColumns(), entry.keys)) return entry.oid;
             }
             return 0;
+        }
+
+        /// A temporal foreign key's columns: `(a, PERIOD b)`.
+        fn writePeriodColumns(table: *const S.Table, columns: []const S.ColumnNumber, period: bool, text: *CatalogTextWriter) void {
+            if (!period) return writeConstraintColumns(table, columns, text);
+            text.add("(");
+            for (columns, 0..) |column, position| {
+                if (position != 0) text.add(", ");
+                if (position + 1 == columns.len) text.add("PERIOD ");
+                text.ident(table.columns[column].name.slice());
+            }
+            text.add(")");
         }
 
         fn writeConstraintColumns(table: *const S.Table, columns: []const S.ColumnNumber, text: *CatalogTextWriter) void {
@@ -21995,14 +22007,14 @@ pub fn Database(comptime config: Config) type {
                     const slot = self.visibleTableSlot(item.ref_oid, self.seq_snap) orelse return error.TableNotFound;
                     const parent = &self.tables[slot];
                     text.add("FOREIGN KEY ");
-                    writeConstraintColumns(table, item.keyColumns(), &text);
+                    writePeriodColumns(table, item.keyColumns(), item.period == 'f', &text);
                     text.add(" REFERENCES ");
                     if (!self.inRelationSearchPath(parent.namespace, parent.name.slice())) {
                         text.ident(self.namespaceName(parent.namespace));
                         text.add(".");
                     }
                     text.ident(parent.name.slice());
-                    writeConstraintColumns(parent, item.refColumns(), &text);
+                    writePeriodColumns(parent, item.refColumns(), item.period == 'f', &text);
                     if (item.match_full) text.add(" MATCH FULL");
                     if (item.on_update != .no_action) {
                         text.add(" ON UPDATE ");
@@ -24191,6 +24203,133 @@ pub fn Database(comptime config: Config) type {
             return if (waiting) |slot| .{ .wait = slot } else .missing;
         }
 
+        /// A temporal (PERIOD) foreign key's lookup (tableddl lane): the
+        /// live rows of `table` whose leading `columns` equal the key's
+        /// together cover the key's period (the last column), under
+        /// liveKey's rules for each row.
+        fn liveCover(table: *const S.Table, columns: []const S.ColumnNumber, key: *const E.Row, key_columns: []const S.ColumnNumber, snap: Snapshot) Error!KeyLookup {
+            const MR = V.Multiranges;
+            const RR = V.Ranges;
+            const period = columns.len - 1;
+            const wanted = &key[key_columns[period]];
+            if (wanted.* == .null_value) return .missing;
+            var waiting: ?u16 = null;
+            var set: V.Text = .{};
+            var scratch: V.Text = .{};
+            var started = false;
+            var first: u32 = 0;
+            for (table.versions[0..table.version_high], 0..) |*version, index| {
+                if (version.rowLink() == 0) continue;
+                var equal = true;
+                for (columns[0..period], key_columns[0..period]) |column, source| {
+                    var temporary: V.Cell = undefined;
+                    const stored = S.borrowVersionCell(table, index, column, &temporary);
+                    if (stored.* == .null_value or V.compare(stored, &key[source]) != 0) equal = false;
+                }
+                if (!equal) continue;
+                var live = false;
+                if (version.pendingCreation()) |creation| {
+                    live = snap.own(creation.tx) and !version.deletionOwnedBy(snap);
+                } else if (!version.hasDeletion()) {
+                    live = true;
+                } else if (version.pendingDeletion()) |deletion| {
+                    if (!snap.own(deletion.tx)) {
+                        if (keysKept(table, @intCast(index))) live = true else if (waiting == null) waiting = deletion.tx.slot;
+                    }
+                }
+                if (!live) continue;
+                var temporary: V.Cell = undefined;
+                const stored = S.borrowVersionCell(table, index, columns[period], &temporary);
+                switch (stored.*) {
+                    .range => |text| {
+                        const range = RR.decode(text.slice());
+                        if (!started) {
+                            MR.empty(table.columns[columns[period]].data_type, &set);
+                            MR.empty(table.columns[columns[period]].data_type, &scratch);
+                            started = true;
+                            first = @intCast(index);
+                        }
+                        try MR.add(&set, &range, &scratch);
+                    },
+                    .multirange => |text| {
+                        var it = MR.iterate(text.slice());
+                        while (it.next()) |range| {
+                            if (!started) {
+                                set = text;
+                                started = true;
+                                first = @intCast(index);
+                                break;
+                            }
+                            try MR.add(&set, &range, &scratch);
+                        }
+                    },
+                    else => {},
+                }
+            }
+            if (started) {
+                const covered = switch (wanted.*) {
+                    .range => |text| blk: {
+                        const range = RR.decode(text.slice());
+                        break :blk range.empty or MR.containsRange(set.slice(), &range);
+                    },
+                    .multirange => |text| MR.containsMultirange(set.slice(), text.slice()),
+                    else => false,
+                };
+                if (covered) return .{ .found = first };
+            }
+            return if (waiting) |slot| .{ .wait = slot } else .missing;
+        }
+
+        /// liveKey, or liveCover for a temporal foreign key.
+        fn liveReference(table: *const S.Table, constraint: *const S.Constraint, columns: []const S.ColumnNumber, key: *const E.Row, key_columns: []const S.ColumnNumber, snap: Snapshot) Error!KeyLookup {
+            if (constraint.period == 'f') return liveCover(table, columns, key, key_columns, snap);
+            return liveKey(table, columns, key, key_columns, snap);
+        }
+
+        /// A live row of `child` that the removed parent row `old` leaves
+        /// uncovered (temporal foreign keys; `restrict`: any child row
+        /// whose period overlaps old's).
+        fn temporalOrphan(child: *const S.Table, parent: *const S.Table, constraint: *const S.Constraint, old: *const E.Row, restrict: bool, snap: Snapshot) Error!bool {
+            const RR = V.Ranges;
+            const MR = V.Multiranges;
+            const keys = constraint.keyColumns();
+            const refs = constraint.refColumns();
+            const period = keys.len - 1;
+            var row_scratch: S.VersionRowScratch = undefined;
+            for (child.versions[0..child.version_high], 0..) |*version, index| {
+                if (version.rowLink() == 0) continue;
+                if (version.pendingCreation()) |creation| {
+                    if (!snap.own(creation.tx) or version.deletionOwnedBy(snap)) continue;
+                } else if (version.hasDeletion() and (version.deletionCsn() != 0 or version.deletionOwnedBy(snap))) continue;
+                const cells = S.borrowVersionRow(child, @intCast(index), &row_scratch);
+                var equal = true;
+                for (keys[0..period], refs[0..period]) |column, key| {
+                    if (cells[column] == .null_value or V.compare(&cells[column], &old[key]) != 0) equal = false;
+                }
+                if (!equal) continue;
+                const mine = &cells[keys[period]];
+                const theirs = &old[refs[period]];
+                if (mine.* == .null_value or theirs.* == .null_value) continue;
+                const overlaps = switch (mine.*) {
+                    .range => |a| switch (theirs.*) {
+                        .range => |b| RR.overlaps(&RR.decode(a.slice()), &RR.decode(b.slice())),
+                        .multirange => |b| MR.overlapsRange(b.slice(), &RR.decode(a.slice())),
+                        else => false,
+                    },
+                    .multirange => |a| switch (theirs.*) {
+                        .range => |b| MR.overlapsRange(a.slice(), &RR.decode(b.slice())),
+                        .multirange => |b| MR.overlapsMultirange(a.slice(), b.slice()),
+                        else => false,
+                    },
+                    else => false,
+                };
+                if (!overlaps) continue;
+                if (restrict) return true;
+                if (try liveCover(parent, refs, cells, keys, snap) == .missing) return true;
+            }
+            return false;
+        }
+
         /// FOREIGN KEY checks of a new or updated referencing row (MATCH
         /// SIMPLE: a NULL member skips the check; MATCH FULL: only an
         /// all-NULL key does, a mix is 23503): the referenced row must be
@@ -24235,7 +24374,7 @@ pub fn Database(comptime config: Config) type {
             const parent_index = if (constraint.ref_oid == table.oid) table_index else (self.visibleTableSlot(constraint.ref_oid, snap) orelse return error.ForeignKeyViolation);
             if (parent_index != table_index) try self.lockTable(slot, parent_index, .access_share);
             const parent = &self.tables[parent_index];
-            switch (liveKey(parent, constraint.refColumns(), cells, constraint.keyColumns(), snap)) {
+            switch (try liveReference(parent, constraint, constraint.refColumns(), cells, constraint.keyColumns(), snap)) {
                 .missing => return error.ForeignKeyViolation,
                 .wait => |owner| {
                     var waits: L.Set = .{};
@@ -24285,6 +24424,12 @@ pub fn Database(comptime config: Config) type {
                     const action = if (new == null) constraint.on_delete else constraint.on_update;
                     if (action == .no_action and constraint.deferrable) {
                         self.txs[slot].deferred_checks = true;
+                        continue;
+                    }
+                    // Temporal keys (NO ACTION / RESTRICT only) are checked
+                    // when the statement ends, against the rows left then.
+                    if (constraint.period == 'f') {
+                        self.txs[slot].statement_checks = true;
                         continue;
                     }
                     // NO ACTION and RESTRICT are checked when the statement
@@ -24547,7 +24692,7 @@ pub fn Database(comptime config: Config) type {
                     .foreign => {
                         if (try S.foreignKeySkipped(constraint, cells)) continue;
                         const parent_index = self.visibleTableSlot(constraint.ref_oid, snap) orelse return self.foreignKeyViolation(table, constraint, cells, snap);
-                        if (liveKey(&self.tables[parent_index], constraint.refColumns(), cells, constraint.keyColumns(), snap) == .missing) return self.foreignKeyViolation(table, constraint, cells, snap);
+                        if (try liveReference(&self.tables[parent_index], constraint, constraint.refColumns(), cells, constraint.keyColumns(), snap) == .missing) return self.foreignKeyViolation(table, constraint, cells, snap);
                     },
                     else => {},
                 }
@@ -24586,7 +24731,11 @@ pub fn Database(comptime config: Config) type {
                             }
                             if (!changed) continue;
                         }
-                    } else if (liveKey(table, constraint.refColumns(), old, constraint.refColumns(), snap) != .missing) continue;
+                    } else if (constraint.period != 'f' and liveKey(table, constraint.refColumns(), old, constraint.refColumns(), snap) != .missing) continue;
+                    if (constraint.period == 'f') {
+                        if (try temporalOrphan(child, table, constraint, old, action == .restrict, snap)) return self.referencedViolation(table, child, constraint, old, action == .restrict);
+                        continue;
+                    }
                     if (liveKey(child, constraint.keyColumns(), old, constraint.refColumns(), snap) != .missing)
                         return self.referencedViolation(table, child, constraint, old, action == .restrict);
                 }
