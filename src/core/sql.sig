@@ -26687,17 +26687,18 @@ pub fn Database(comptime config: Config) type {
             const state = self.sessionState();
             for (&state.prepared) |*entry| {
                 if (!entry.used) continue;
+                const info = state.preparedInfo(entry);
                 var parameters: [config.statement_parameters]u32 = undefined;
                 for (0..entry.count) |index| parameters[index] = state.preparedParameter(entry, index);
-                const results: Cell = if (entry.results) |count| blk: {
+                const results: Cell = if (info.results) |count| blk: {
                     var oids: [config.columns]u32 = undefined;
                     const n = @min(@as(usize, count), oids.len);
                     for (0..n) |index| oids[index] = state.preparedResult(entry, index);
                     break :blk try regtypeArrayCell(oids[0..n]);
                 } else .null_value;
                 try sink.add(&.{ try objectTextCell(entry.name.slice()), try definitionCell(state.preparedStatementText(entry), sink),
-                    if (entry.prepared_us) |us| Cell{ .timestamptz = us } else .null_value, try regtypeArrayCell(parameters[0..entry.count]),
-                    results, boolCell(entry.from_sql), .{ .integer = 0 }, .{ .integer = 0 } });
+                    if (info.prepared_us) |us| Cell{ .timestamptz = us } else .null_value, try regtypeArrayCell(parameters[0..entry.count]),
+                    results, boolCell(info.from_sql), .{ .integer = 0 }, .{ .integer = 0 } });
             }
         }
 
@@ -29158,10 +29159,11 @@ pub fn Database(comptime config: Config) type {
             const results = self.boundResultOids(&bound, &oid_bytes);
             const result_count: usize = results orelse 0;
             for (0..prepare.count) |position| std.mem.writeInt(u32, oid_bytes[(result_count + position) * 4 ..][0..4], types.typeOid(types.dataTypeOf(prepare.types[position])), .little);
-            const stored = state.appendPreparedWith(submitted, oid_bytes[0 .. (result_count + prepare.count) * 4]) catch |err| return self.raiseWith(err).message("prepared statement memory exhausted ({d} bytes)", .{config.prepared_text_bytes}).raise();
-            const entry = &state.prepared[index];
-            entry.* = .{ .used = true, .count = prepare.count, .text = stored, .body = @intCast(prepare.body), .body_len = @intCast(text.len), .source_len = @intCast(submitted.len),
+            const info: Sess.PreparedInfo = .{ .body = @intCast(prepare.body), .body_len = @intCast(text.len), .source_len = @intCast(submitted.len),
                 .results = if (results) |n| @intCast(n) else null, .from_sql = true, .prepared_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null };
+            const stored = state.appendPreparedWith(&info.encode(), submitted, oid_bytes[0 .. (result_count + prepare.count) * 4]) catch |err| return self.raiseWith(err).message("prepared statement memory exhausted ({d} bytes)", .{config.prepared_text_bytes}).raise();
+            const entry = &state.prepared[index];
+            entry.* = .{ .used = true, .count = prepare.count, .text = stored };
             @memcpy(entry.name.bytes[0..name.len], name.slice());
             entry.name.len = name.len;
             for (0..prepare.count) |position| {
