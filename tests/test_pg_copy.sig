@@ -1156,6 +1156,27 @@ fn pipelineBlocks() !void {
     try quiet(store);
 }
 
+/// COPY FROM ... ENCODING: LATIN1 bytes become UTF-8; invalid EUC_JP is
+/// 22021 with the line's CONTEXT.
+fn copyEncodings() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    _ = try a.query("CREATE TABLE enc (t TEXT)");
+    var bytes = try copyIn(a, "COPY enc FROM STDIN (ENCODING 'LATIN1')", "caf\xe9\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    _ = try a.query("SELECT t FROM enc");
+    try check(equal(a.session.result.row(0)[0].text.slice(), "caf\xc3\xa9"));
+    bytes = try copyIn(a, "COPY enc FROM STDIN (FORMAT csv, ENCODING 'EUC_JP')", "\xe3\x81\x82\n");
+    try expectError(bytes, "22021", "invalid byte sequence for encoding \"EUC_JP\": 0xe3 0x81", "COPY enc, line 1");
+    bytes = try copyIn(a, "COPY enc FROM STDIN (ENCODING 'EUC_JP')", "abc\n");
+    try check(equal(tagOf(bytes) orelse "", "COPY 1"));
+    try check(try a.count("enc") == 2);
+    try quiet(store);
+}
+
 /// pg_prepared_statements lists PREPAREd and named protocol statements
 /// (one namespace); Close and DEALLOCATE remove them.
 fn preparedStatements() !void {
@@ -1311,6 +1332,7 @@ pub fn main(init: std.process.Init) !void {
     try preparedStatements();
     try pipelineAfterFailedBind();
     try pipelineBlocks();
+    try copyEncodings();
     var report: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"pg-copy\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);

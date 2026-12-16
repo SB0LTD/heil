@@ -3540,17 +3540,33 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     return false;
                 }
                 const count = pg_copy.tupleFields(row, &fields);
+                // CopyFromErrorCallback counts binary tuples as lines.
+                self.copy.line_no += 1;
                 var used: usize = 0;
                 for (fields[0..count], 0..) |*field, index| if (field.*) |bytes| {
                     const out = self.scratchBytes()[used..];
-                    const text = T.receiveText(bytes, info.types[index], out) catch |err| return if (err == error.BufferTooSmall) error.TextCapacity else error.InvalidBinaryRepresentation;
+                    const text = T.receiveText(bytes, info.types[index], out) catch |err| {
+                        if (err == error.BufferTooSmall) return error.TextCapacity;
+                        return self.copyBinaryError(db, index);
+                    };
                     if (text.len != 0 and @intFromPtr(text.ptr) == @intFromPtr(out.ptr)) used += text.len;
                     field.* = text;
                 };
+                if (comptime @hasDecl(DB, "copyRowAt") and DB.CopyAt != void and @hasField(DB.CopyAt, "binary")) {
+                    db.copyRowAt(self.copy.sql[self.copy.sql_start..][0..self.copy.sql_len], fields[0..count], .{ .line = self.copy.line_no, .binary = true }) catch |err| {
+                        if (err == error.WouldBlock) return true;
+                        return err;
+                    };
+                    return false;
+                }
                 return self.copyInsert(db, fields[0..count]);
             }
-            try self.validText(row);
+            // The file's ENCODING: LATIN1 is converted, EUC_JP verified
+            // (pg_verify_mbstr), UTF8 and others checked as UTF-8.
+            const encoding: u8 = if (comptime @hasField(@TypeOf(info.options), "encoding")) info.options.encoding else utf8_encoding;
+            if (encoding != latin1_encoding and encoding != euc_jp_encoding) try self.validText(row);
             self.copy.line_no += 1;
+            if (encoding == euc_jp_encoding) try self.copyVerifyEucJp(db, row);
             const csv = options.format == .csv;
             const previous_eol = self.copy.eol;
             const line = pg_copy.stripLine(row, &self.copy.eol, terminated) catch {
@@ -3581,6 +3597,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 return err;
             };
             const count = split.count;
+            if (encoding == latin1_encoding) try self.copyLatin1Fields(fields[0..count]);
             if (header) {
                 self.copy.header_pending = false;
                 if (count != info.count) return self.copyHeaderError(db, line, "wrong number of fields in header line: got {d}, expected {d}", .{ count, info.count });
@@ -3613,6 +3630,91 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (hint) |value| _ = builder.hint("{s}", .{value});
             }
             return error.BadCopyFormat;
+        }
+
+        const utf8_encoding: u8 = 6;
+        const euc_jp_encoding: u8 = 1;
+        const latin1_encoding: u8 = 8;
+
+        /// A binary field its type's receive function refuses (22P03),
+        /// with CopyFromErrorCallback's binary CONTEXT line.
+        fn copyBinaryError(self: *Self, db: *DB, index: usize) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table") and @hasField(CopyInfo, "names")) {
+                var context: [512]u8 = undefined;
+                const text = std.fmt.bufPrint(&context, "COPY {s}, line {d}, column {s}", .{ self.copy.info.table.slice(), self.copy.line_no, self.copy.info.names[index].slice() }) catch "";
+                _ = db.copyRaise(error.InvalidBinaryRepresentation).message("incorrect binary data format", .{}).field(.context, text);
+            }
+            return error.InvalidBinaryRepresentation;
+        }
+
+        /// pg_verify_mbstr for EUC_JP (pg_eucjp_verifychar); this server
+        /// has no EUC_JP to UTF8 table, so valid non-ASCII text is 0A000.
+        fn copyVerifyEucJp(self: *Self, db: *DB, row: []const u8) !void {
+            var at: usize = 0;
+            var multibyte = false;
+            while (at < row.len) {
+                const lead = row[at];
+                if (lead < 0x80) {
+                    at += 1;
+                    continue;
+                }
+                multibyte = true;
+                const length: usize = if (lead == 0x8f) 3 else 2;
+                const valid = at + length <= row.len and switch (lead) {
+                    0x8e => row[at + 1] >= 0xa1 and row[at + 1] <= 0xdf,
+                    0x8f => row[at + 1] >= 0xa1 and row[at + 1] <= 0xfe and row[at + 2] >= 0xa1 and row[at + 2] <= 0xfe,
+                    else => lead >= 0xa1 and lead <= 0xfe and row[at + 1] >= 0xa1 and row[at + 1] <= 0xfe,
+                };
+                if (!valid) {
+                    // report_invalid_encoding: the character's bytes, cut
+                    // at the end of the data.
+                    if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                        var bytes: [32]u8 = undefined;
+                        var used: usize = 0;
+                        for (row[at..@min(row.len, at + length)], 0..) |byte, index| {
+                            const piece = std.fmt.bufPrint(bytes[used..], "{s}0x{x:0>2}", .{ if (index == 0) "" else " ", byte }) catch break;
+                            used += piece.len;
+                        }
+                        var context: [512]u8 = undefined;
+                        const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
+                        _ = db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"EUC_JP\": {s}", .{bytes[0..used]}).field(.context, text);
+                    }
+                    return error.CharacterNotInRepertoire;
+                }
+                at += length;
+            }
+            if (multibyte) {
+                if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.UnsupportedStatement).message("conversion from EUC_JP to UTF8 is not supported", .{});
+                return error.UnsupportedStatement;
+            }
+        }
+
+        /// LATIN1 fields become UTF-8 (each byte is its code point), in
+        /// the upper half of the scratch (split fields use at most the
+        /// line's length from its start).
+        fn copyLatin1Fields(self: *Self, fields: []?[]const u8) !void {
+            const scratch = self.scratchBytes();
+            const out = scratch[scratch.len / 2 ..];
+            var used: usize = 0;
+            for (fields) |*field| {
+                const bytes = field.* orelse continue;
+                var high = false;
+                for (bytes) |byte| high = high or byte >= 0x80;
+                if (!high) continue;
+                const start = used;
+                for (bytes) |byte| {
+                    if (used + 2 > out.len) return error.CopyLineCapacity;
+                    if (byte < 0x80) {
+                        out[used] = byte;
+                        used += 1;
+                    } else {
+                        out[used] = 0xc0 | (byte >> 6);
+                        out[used + 1] = 0x80 | (byte & 0x3f);
+                        used += 2;
+                    }
+                }
+                field.* = out[start..used];
+            }
         }
 
         fn copyHeaderError(self: *Self, db: *DB, line: []const u8, comptime format: []const u8, args: anytype) anyerror {
