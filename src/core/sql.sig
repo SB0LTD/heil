@@ -23401,13 +23401,18 @@ pub fn Database(comptime config: Config) type {
             // ALTER COLUMN TYPE rewrites the table (ddl-alter, wave 5).
             var rewritten: [config.columns]bool = @splat(false);
             var rewriting = false;
+            var identity_fill: IdentityFill = .{};
             for (alter.rewrites[0..alter.count], 0..) |id, column| if (id != ast.none) {
                 rewritten[column] = true;
                 rewriting = true;
             };
+            if (alter.identity_fill) |column| {
+                rewritten[column] = true;
+                rewriting = true;
+            }
             if (rewriting) {
                 S.copyRelayoutPending(copy, source, alter.sources[0..alter.count], fills[0..alter.count]);
-                try self.rewriteRows(slot, copy, source, alter, snap);
+                identity_fill = try self.rewriteRows(slot, copy, source, alter, snap);
                 // Every ordered index entry of the rewritten rows within
                 // index_key_bytes (54000) before the trees are rebuilt.
                 for (copy.indexes[0..copy.index_count]) |*ordered| try self.keysAdmit(copy, ordered);
@@ -23496,6 +23501,15 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             if (alter.identity) |identity| try self.createSequence(slot, copy.namespace, identity.name, identity.spec, copy.oid, identity.column, false, snap);
+            // ADD COLUMN ... AS IDENTITY: the sequence continues after the
+            // values the rows took.
+            if (alter.identity_fill) |column| if (identity_fill.count != 0) {
+                const position = self.ownedSequence(copy.oid, @intCast(column), snap) orelse return error.UndefinedObject;
+                const seq = &self.seqs[position];
+                try Q.set(seq, identity_fill.last, true);
+                self.txs[slot].seq_dirty.add(position);
+                self.seq_carried.add(position);
+            };
             // DROP IDENTITY / RESTART: the column's own sequence (ddl-dml).
             if (alter.restart_identity) |column| {
                 const position = self.ownedSequence(copy.oid, column, snap) orelse return error.UndefinedObject;
@@ -23581,12 +23595,19 @@ pub fn Database(comptime config: Config) type {
         /// this transaction's own writes) is converted in the copy and every
         /// other version is dropped. A transaction snapshot that sees a row
         /// differently cannot keep reading it consistently (40001).
-        noinline fn rewriteRows(self: *Self, slot: u16, copy: *S.Table, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+        /// The values ADD COLUMN ... AS IDENTITY gave the rows.
+        const IdentityFill = struct { count: usize = 0, last: i64 = 0 };
+
+        noinline fn rewriteRows(self: *Self, slot: u16, copy: *S.Table, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!IdentityFill {
             var latest = snap;
             latest.csn = self.csn;
             const isolation_snapshot = transactionSnapshot(self.txs[slot].isolation);
             const ctx = self.evalContext(alter.rewrite_source);
             var row_scratch: S.VersionRowScratch = undefined;
+            // ADD COLUMN ... AS IDENTITY: each row takes the next value.
+            var fill: IdentityFill = .{};
+            var identity_next: i64 = 0;
+            if (alter.identity) |identity| identity_next = identity.spec.start;
             for (0..copy.row_high) |row| {
                 if (copy.rows[row].newest == 0) continue;
                 try self.session.checkpoint();
@@ -23594,6 +23615,16 @@ pub fn Database(comptime config: Config) type {
                 if (isolation_snapshot and S.visibleAt(source, row, snap) != kept) return error.SerializationFailure;
                 if (kept) |version| {
                     const old_cells = S.borrowVersionRow(source, version, &row_scratch);
+                    if (alter.identity_fill) |column| {
+                        const spec = alter.identity.?.spec;
+                        if (identity_next > spec.max or identity_next < spec.min)
+                            return self.raiseWith(error.SequenceLimit).message("nextval: reached {s} value of sequence \"{s}\" ({d})", .{ if (spec.increment > 0) "maximum" else "minimum", alter.identity.?.name.slice(), if (spec.increment > 0) spec.max else spec.min }).raise();
+                        const cell = try D.storeValue(&copy.columns[column], .{ .integer = identity_next }, &self.session);
+                        S.setVersionCell(copy, version, column, try VS.ownedCell(self, cell));
+                        fill.last = identity_next;
+                        fill.count += 1;
+                        identity_next +%= spec.increment;
+                    }
                     for (alter.rewrites[0..alter.count], 0..) |id, column| {
                         if (id == ast.none) continue;
                         var sub = ctx;
@@ -23606,6 +23637,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 S.pruneRow(copy, @intCast(row), kept);
             }
+            return fill;
         }
 
         /// Views reading `alter.table` that use a column this ALTER drops

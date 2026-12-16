@@ -142,7 +142,7 @@
 //!   INCLUDE columns, the dependency count and the partition key column are
 //!   u16. After a version-10 definition, op 12 / op 105 sources are u16 too
 //!   (0xffff: added, then its fill value; 0xfffe: rewritten, then the old
-//!   column u16). Written only when a number does not fit a byte: more than
+//!   column u16, or 0xffff for an added column the rewrite computes). Written only when a number does not fit a byte: more than
 //!   255 columns, constraints, indexes or dependencies, a referenced column
 //!   past 255, or an ALTER source at or past the byte sentinels (255 for op
 //!   12, 254 for op 105); every other definition keeps versions 1-9 byte for
@@ -1157,8 +1157,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try encodeDefinitionWith(writer, table, wide, {});
             for (sources, 0..) |origin, column| {
                 if (rewritten[column]) {
+                    // An added column the rewrite computes (ADD COLUMN ...
+                    // AS IDENTITY / GENERATED): 0xfe then 0xff, no fill.
                     try writer.number(wide, if (wide) 0xfffe else 0xfe);
-                    try writer.number(wide, origin);
+                    try writer.number(wide, sourceCode(wide, origin));
                     continue;
                 }
                 try writer.number(wide, sourceCode(wide, origin));
@@ -3308,6 +3310,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             var origin = try reader.number(wide);
                             if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
                                 origin = try reader.number(wide);
+                                if (origin == @as(u16, if (wide) 0xffff else 0xff)) {
+                                    sources[position] = S.added_column;
+                                    rewritten[position] = true;
+                                    continue;
+                                }
                                 if (origin >= vt.column_count or used[origin]) return error.ChangeRecordConflict;
                                 used[origin] = true;
                                 sources[position] = @intCast(origin);
@@ -3878,7 +3885,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (0..definition.count) |position| {
                 const origin = try reader.number(wide);
                 if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
-                    sources[position] = @intCast(try reader.number(wide));
+                    const old = try reader.number(wide);
+                    sources[position] = if (old == @as(u16, if (wide) 0xffff else 0xff)) S.added_column else @intCast(old);
                     layout[position] = S.added_column;
                     continue;
                 }

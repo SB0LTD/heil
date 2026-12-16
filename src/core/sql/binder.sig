@@ -754,6 +754,9 @@ pub fn Binder(comptime config: types.Config) type {
             sources: [config.columns]S.ColumnNumber,
             fills: [config.columns]u16 = @splat(none),
             identity: ?OwnedSequence = null,
+            /// ADD COLUMN ... GENERATED AS IDENTITY: the new column takes
+            /// the sequence's values row by row (tableddl lane).
+            identity_fill: ?u16 = null,
             check_not_null: [config.columns]bool = @splat(false),
             check_constraint: [config.table_constraints]bool = @splat(false),
             /// Kind, secondary indexes, view and partition definition after
@@ -18850,9 +18853,11 @@ pub fn Binder(comptime config: types.Config) type {
                     try columnAttributes(context, out.name, definition, &column);
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
                     switch (definition.default_kind) {
-                        // Identity and stored generation need per-row values
-                        // (a table rewrite); a new primary key needs an index.
-                        .identity_always, .identity_by_default, .generated, .mysql_auto_increment => return error.UnsupportedStatement,
+                        // Identity and generation take per-row values (a
+                        // table rewrite) on a table outside a family.
+                        .identity_always, .identity_by_default, .generated => if (context.dialect != .postgres or
+                            entry.parent != 0 or hasChildren(context, entry.oid) or context.family_target != null) return error.UnsupportedStatement,
+                        .mysql_auto_increment => return error.UnsupportedStatement,
                         else => {},
                     }
                     if (definition.primary_key) return error.UnsupportedStatement;
@@ -18860,6 +18865,40 @@ pub fn Binder(comptime config: types.Config) type {
                     if (text.len > config.text_bytes) return error.TextCapacity;
                     column.expression.len = text.len;
                     @memcpy(column.expression.bytes[0..text.len], text);
+                    switch (column.default_kind) {
+                        .identity_always, .identity_by_default => {
+                            // One identity column per statement (its sequence).
+                            if (out.identity != null) return error.UnsupportedStatement;
+                            if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
+                            const sequence_name = try chooseIdentityName(context, entry.namespace, entry.name, column.name);
+                            var options = definition.sequence;
+                            if (options.type_oid == 0) options.type_oid = types.typeOid(column.data_type);
+                            out.identity = .{ .column = @intCast(out.count), .name = sequence_name, .spec = try sequence.resolveDescribed(options, context.report, true) };
+                            column.not_null = true;
+                            out.identity_fill = @intCast(out.count);
+                        },
+                        .generated => {
+                            // The expression over the old row computes the
+                            // new column for every row (virtual ones keep
+                            // their values in the row too).
+                            _ = bindExpressionText(context, &column, index, -1) catch |err| {
+                                // A column this statement adds is not in the
+                                // old row (outside the subset).
+                                if (err == error.ColumnNotFound) for (out.sources[0..out.count]) |origin| {
+                                    if (origin == S.added_column) return error.UnsupportedStatement;
+                                };
+                                return err;
+                            };
+                            var sub = context.*;
+                            sub.source = text;
+                            const parsed = try P.parseExpression(sub.source, context.pool);
+                            const scope = tableScope(&sub, index);
+                            try typeExpr(&sub, &scope, parsed);
+                            out.rewrites[out.count] = try assignment(&sub, parsed, &column);
+                            out.rewrite_spans[out.count] = definition.expression;
+                        },
+                        else => {},
+                    }
                     if (column.default_kind == .default) {
                         const id = try bindExpressionText(context, &column, null, -1);
                         if (volatileDefault(context, id)) return error.UnsupportedStatement;
@@ -19283,7 +19322,7 @@ pub fn Binder(comptime config: types.Config) type {
                     _ = try bindExpressionText(context, &target, index, -1);
                     // The column is computed again for every row (virtual
                     // columns keep their values in the row too).
-                    if (out.rewrites[position] != none or out.sources[position] == S.added_column) return error.UnsupportedStatement;
+                    if (out.rewrites[position] != none and out.sources[position] != S.added_column) return error.UnsupportedStatement;
                     var sub = context.*;
                     sub.source = text;
                     const parsed = try P.parseExpression(sub.source, context.pool);
