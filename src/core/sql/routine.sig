@@ -299,7 +299,12 @@ pub fn Routines(comptime config: types.Config) type {
         };
 
         /// ALTER RULE name ON table RENAME TO new_name.
-        pub const AlterRule = struct { name: Name = .{}, table: TableName = .{}, new_name: Name = .{} };
+        pub const AlterRule = struct { name: Name = .{}, table: TableName = .{}, new_name: Name = .{},
+            /// ALTER TABLE ... ENABLE / DISABLE TRIGGER (as .alter_trigger;
+            /// round 2): the new tgenabled ('O', 'D', 'R', 'A'), 0 for a
+            /// rename; an empty `name` is ALL / USER.
+            enable: u8 = 0,
+            if_exists: bool = false };
 
         pub const Statement = union(Kind) {
             create_function: CreateRoutine,
@@ -429,6 +434,27 @@ pub fn Routines(comptime config: types.Config) type {
             }
         };
 
+        /// `ALTER TABLE [IF EXISTS] [ONLY] name {ENABLE [REPLICA | ALWAYS]
+        /// | DISABLE} TRIGGER` (the cursor at TABLE).
+        fn enableTriggerStatement(start: Cursor) Error!bool {
+            var cursor = start;
+            try cursor.advance();
+            if (cursor.is("if")) {
+                try cursor.advance();
+                if (!cursor.is("exists")) return false;
+                try cursor.advance();
+            }
+            if (cursor.is("only")) try cursor.advance();
+            _ = try tableName(&cursor);
+            if (cursor.is("disable")) {
+                try cursor.advance();
+            } else if (cursor.is("enable")) {
+                try cursor.advance();
+                if (cursor.is("replica") or cursor.is("always")) try cursor.advance();
+            } else return false;
+            return cursor.is("trigger");
+        }
+
         /// The statement kind of `source` from its leading words; null for
         /// every other statement.
         pub fn classify(source: []const u8) ?Kind {
@@ -438,6 +464,10 @@ pub fn Routines(comptime config: types.Config) type {
                 cursor.advance() catch return null;
                 if (cursor.is("rule")) return .alter_rule;
                 if (cursor.is("trigger")) return .alter_trigger;
+                // ALTER TABLE [IF EXISTS] [ONLY] t ENABLE / DISABLE ... TRIGGER.
+                if (cursor.is("table")) {
+                    if (enableTriggerStatement(cursor) catch false) return .alter_trigger;
+                }
                 if (cursor.is("function")) return .alter_function;
                 if (cursor.is("procedure")) return .alter_procedure;
                 return null;
@@ -1662,6 +1692,25 @@ pub fn Routines(comptime config: types.Config) type {
                 .alter_trigger => {
                     out.* = .{ .alter_trigger = .{} };
                     try cursor.expect("alter");
+                    if (try cursor.take("table")) {
+                        const target = &out.alter_trigger;
+                        if (try cursor.take("if")) {
+                            try cursor.expect("exists");
+                            target.if_exists = true;
+                        }
+                        _ = try cursor.take("only");
+                        target.table = try tableName(&cursor);
+                        if (try cursor.take("disable")) {
+                            target.enable = 'D';
+                        } else {
+                            try cursor.expect("enable");
+                            target.enable = if (try cursor.take("replica")) 'R' else if (try cursor.take("always")) 'A' else 'O';
+                        }
+                        try cursor.expect("trigger");
+                        if (!(try cursor.take("all")) and !(try cursor.take("user"))) target.name = try cursor.identifier();
+                        try finish(&cursor);
+                        return;
+                    }
                     try cursor.expect("trigger");
                     out.alter_trigger.name = try cursor.identifier();
                     try cursor.expect("on");

@@ -836,6 +836,15 @@ fn roundTwoTriggers() !void {
     try expect("SELECT b FROM trg_rows", "same");
     try run("UPDATE trg_rows SET a = 2");
     try expect("SELECT b FROM trg_rows", "same!");
+    try run("ALTER TABLE trg_rows DISABLE TRIGGER trg_same_t");
+    try expect("SELECT tgenabled FROM pg_trigger", "D");
+    try run("UPDATE trg_rows SET b = 'off'");
+    try expect("SELECT b FROM trg_rows", "off");
+    try run("ALTER TABLE trg_rows ENABLE ALWAYS TRIGGER ALL");
+    try expect("SELECT tgenabled FROM pg_trigger", "A");
+    try run("ALTER TABLE trg_rows ENABLE TRIGGER trg_same_t");
+    try expect("SELECT tgenabled FROM pg_trigger", "O");
+    try run("UPDATE trg_rows SET b = 'same!'");
     try run("ALTER TRIGGER trg_same_t ON trg_rows RENAME TO trg_renamed");
     try expect("SELECT tgname FROM pg_trigger", "trg_renamed");
     try failsWith("ALTER TRIGGER trg_same_t ON trg_rows RENAME TO x", error.UndefinedObject, "trigger \"trg_same_t\" for table \"trg_rows\" does not exist");

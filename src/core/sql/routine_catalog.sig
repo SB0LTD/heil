@@ -84,6 +84,16 @@ pub const trigger_new_table: u8 = 2;
 pub const trigger_constraint: u8 = 4;
 pub const trigger_deferrable: u8 = 8;
 pub const trigger_initially_deferred: u8 = 16;
+/// Op 120 tgenabled bits (round 2): 0 'O', 32 'D', 64 'R', 96 'A'.
+pub const trigger_enabled_mask: u8 = 96;
+pub fn enabledFlags(enabled: u8) u8 {
+    return switch (enabled) {
+        'D' => 32,
+        'R' => 64,
+        'A' => 96,
+        else => 0,
+    };
+}
 /// Logged tgtype bit 128: UPDATE OF column count and numbers are u16.
 pub const trigger_wide_columns: u8 = 128;
 
@@ -512,10 +522,26 @@ pub fn Catalog(comptime config: types.Config) type {
             initially_deferred: bool = false,
             constraint_oid: u32 = 0,
             constraint_relid: u32 = 0,
+            /// pg_trigger.tgenabled (round 2, routines lane): 'O' origin,
+            /// 'D' disabled, 'R' replica, 'A' always (ALTER TABLE ENABLE /
+            /// DISABLE TRIGGER). Op 120 carries other values than 'O' in
+            /// flag bits 32 / 64.
+            enabled: u8 = 'O',
 
             /// Whether the trigger needs the extended record (op 120).
             pub fn extended(self: *const Trigger) bool {
-                return self.old_table.len != 0 or self.new_table.len != 0 or self.constraint;
+                return self.old_table.len != 0 or self.new_table.len != 0 or self.constraint or self.enabled != 'O';
+            }
+
+            /// Whether the trigger fires under session_replication_role
+            /// `replica` (false: origin / local).
+            pub fn fires(self: *const Trigger, replica: bool) bool {
+                return switch (self.enabled) {
+                    'D' => false,
+                    'R' => replica,
+                    'A' => true,
+                    else => !replica,
+                };
             }
 
             pub fn transitions(self: *const Trigger) bool {
@@ -1175,6 +1201,7 @@ pub fn Catalog(comptime config: types.Config) type {
             if (item.constraint) flags |= trigger_constraint;
             if (item.deferrable) flags |= trigger_deferrable;
             if (item.initially_deferred) flags |= trigger_initially_deferred;
+            flags |= enabledFlags(item.enabled);
             try out.int(u8, flags);
             if (item.old_table.len != 0) try out.name(item.old_table.slice());
             if (item.new_table.len != 0) try out.name(item.new_table.slice());
@@ -1451,7 +1478,7 @@ pub fn Catalog(comptime config: types.Config) type {
         pub fn decodeTriggerExtended(payload: []const u8, out: *Trigger) Error!void {
             var reader = Reader{ .bytes = payload };
             const flags = try reader.int(u8);
-            if (flags == 0 or flags & ~@as(u8, 31) != 0) return error.InvalidChangeRecord;
+            if (flags == 0 or flags & ~@as(u8, 127) != 0) return error.InvalidChangeRecord;
             var old_table: Name = .{};
             var new_table: Name = .{};
             if (flags & trigger_old_table != 0) try readName(&reader, &old_table);
@@ -1474,6 +1501,13 @@ pub fn Catalog(comptime config: types.Config) type {
             out.initially_deferred = flags & trigger_initially_deferred != 0;
             out.constraint_oid = constraint_oid;
             out.constraint_relid = constraint_relid;
+            out.enabled = switch (flags & trigger_enabled_mask) {
+                0 => 'O',
+                32 => 'D',
+                64 => 'R',
+                else => 'A',
+            };
+            if (!out.extended()) return error.InvalidChangeRecord;
             const kind = out.tgtype;
             const events = kind & (tg_insert | tg_delete | tg_update | tg_truncate);
             if (out.transitions()) {

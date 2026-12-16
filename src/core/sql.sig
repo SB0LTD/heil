@@ -29747,11 +29747,12 @@ pub fn Database(comptime config: Config) type {
                 .create_rule => |*definition| try self.createRule(slot, source, definition, snap),
                 .drop_rule => |*drop| try self.dropRule(slot, drop, snap),
                 .alter_rule => |*alter| try self.renameRule(slot, alter, snap),
-                .alter_trigger => |*alter| try self.renameTrigger(slot, alter, snap),
+                .alter_trigger => |*alter| if (alter.enable != 0) try self.enableTriggers(slot, alter, snap) else try self.renameTrigger(slot, alter, snap),
                 .create_cast => |*definition| try self.createCast(slot, definition, snap),
                 .drop_cast => |*drop| try self.dropCast(slot, drop, snap),
             }
             self.outcome = .{ .affected = 0, .command = R.command(kind), .noop = kind == .call or kind == .do_block };
+            if (statement_value == .alter_trigger and statement_value.alter_trigger.enable != 0) self.outcome.command = .alter_table;
             // A top-level CALL's output row (B11 wave 4).
             if (kind == .call and self.call_returned.count != 0 and self.routine_frame == null) {
                 self.outcome.returning = self.call_returned;
@@ -31982,6 +31983,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn triggerMatches(trigger: *const RC.Trigger, timing: u8, row: bool, event: u8) bool {
+            // ALTER TABLE ... DISABLE TRIGGER (sessions run as origin).
+            if (!trigger.fires(false)) return false;
             const kind = trigger.tgtype;
             if ((kind & tg.tg_row != 0) != row) return false;
             if (kind & event == 0) return false;
@@ -32779,6 +32782,41 @@ pub fn Database(comptime config: Config) type {
             item.where = copy.where;
             item.action = copy.action;
             self.createdObject(slot, .rule, index, snap);
+        }
+
+        /// ALTER TABLE t ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER name |
+        /// ALL | USER (EnableDisableTrigger): each trigger gets a new
+        /// version with its tgenabled (round 2, routines lane).
+        fn enableTriggers(self: *Self, slot: u16, alter: *const R.AlterRule, snap: Snapshot) Error!void {
+            const table_index = self.namedTable(&alter.table, snap) catch |err| {
+                if (err == error.TableNotFound and alter.if_exists) return;
+                return err;
+            };
+            try self.lockTable(slot, table_index, .share_row_exclusive);
+            const table = &self.tables[table_index];
+            if (!self.privilegedRole(snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of table {s}", .{table.name.slice()}).raise();
+            const every = alter.name.len == 0;
+            var list: [config.triggers]u8 = undefined;
+            const count = self.objects.tableTriggers(table.oid, snap, &list);
+            var found = false;
+            for (list[0..count]) |position| {
+                const trigger = &self.objects.triggers[position];
+                if (!every and !types.same(trigger.name.slice(), alter.name.slice())) continue;
+                found = true;
+                if (trigger.enabled == alter.enable) continue;
+                if (self.objects.triggerWriter(table.oid, trigger.name.slice(), snap)) |other| return self.waitObject(slot, other);
+                try self.reserveWrites(slot, 2);
+                const index = try self.objectSlot(.trigger);
+                const copy = self.objects.triggers[position];
+                try self.dropObject(slot, .trigger, position, snap);
+                const item = &self.objects.triggers[index];
+                item.* = copy;
+                item.enabled = alter.enable;
+                self.createdObject(slot, .trigger, index, snap);
+            }
+            if (!every and !found)
+                return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ alter.name.slice(), table.name.slice() }).raise();
         }
 
         /// ALTER TRIGGER ... ON table RENAME TO (renametrig): the trigger
@@ -36039,7 +36077,7 @@ pub fn Database(comptime config: Config) type {
             _ = view;
             for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
                 if (!trigger.live or !trigger.stamp.visible(snapshot)) continue;
-                try sink.add(&.{ intCell(trigger.oid), intCell(trigger.table_oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = 'O' }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(0),
+                try sink.add(&.{ intCell(trigger.oid), intCell(trigger.table_oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = trigger.enabled }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(0),
                     intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                     if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
             }
