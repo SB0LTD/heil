@@ -656,6 +656,12 @@ fn ftsHeadline() void {
     value("SELECT ts_rewrite('1 & (2 <-> 3)', 'SELECT keyword, sample FROM rw')",3615,"'2' <-> '4'");
     rejects("SELECT ts_rewrite('a', 'SELECT keyword FROM rw')",error.InvalidParameterValue,"ts_rewrite query must return two tsquery columns");
     setup(&.{"DROP TABLE rw"});
+    // ts_stat: documents and positions per lexeme, optionally by weight.
+    setup(&.{"CREATE TABLE st(a tsvector)","INSERT INTO st VALUES ('DFG:1A,2B,6C,10 FGH'), ('DFG:3 abc:1A'), (NULL), ('abc')"});
+    rows("SELECT word || ':' || ndoc || ':' || nentry FROM ts_stat('SELECT a FROM st')",&.{"DFG:2:5","FGH:1:1","abc:2:2"});
+    rows("SELECT word || ':' || ndoc || ':' || nentry FROM ts_stat('SELECT a FROM st', 'ab')",&.{"DFG:1:2","abc:1:1"});
+    rejects("SELECT * FROM ts_stat('SELECT 1')",error.InvalidParameterValue,"ts_stat query must return one tsvector column");
+    setup(&.{"DROP TABLE st"});
     report("fts-headline",before);
 }
 

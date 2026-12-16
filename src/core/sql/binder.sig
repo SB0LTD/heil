@@ -15292,20 +15292,20 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted: usize = switch (which) {
                 .token_type => 1,
                 .parse => 2,
-                .debug => if (count == 1) 1 else 2,
+                .debug, .stat => if (count == 1) 1 else 2,
             };
             if (count != wanted) return error.UndefinedFunction;
             for (args[0..count], 0..) |id, index| {
                 const ty = context.node(id).ty;
                 // The parser may be named or given by OID.
-                const target: ast.Type = if (index == 0 and which != .debug and (ty == .oid or ty == .int4 or ty == .int8)) .oid else .text;
+                const target: ast.Type = if (index == 0 and which != .debug and which != .stat and (ty == .oid or ty == .int4 or ty == .int8)) .oid else .text;
                 if (ty != .unknown and !value.castable(ty, target, .implicit)) return error.UndefinedFunction;
                 args[index] = try convert(context, id, target, -1, .implicit);
             }
             call.b = args[0];
             for (args[0..count], 0..) |id, index| context.node(id).next = if (index + 1 < count) args[index + 1] else none;
             call.integer = @intFromEnum(which);
-            call.ty = if (which == .debug) .text else .int4;
+            call.ty = if (which == .debug or which == .stat) .text else .int4;
             return call.ty;
         }
 
@@ -15473,11 +15473,13 @@ pub fn Binder(comptime config: types.Config) type {
                     .token_type => &.{ "tokid", "alias", "description" },
                     .parse => &.{ "tokid", "token" },
                     .debug => &.{ "alias", "description", "token", "dictionaries", "dictionary", "lexemes" },
+                    .stat => &.{ "word", "ndoc", "nentry" },
                 };
                 const column_types: []const ast.Type = switch (which) {
                     .token_type => &.{ .int4, .text, .text },
                     .parse => &.{ .int4, .text },
                     .debug => &.{ .text, .text, .text, text_array, .text, text_array },
+                    .stat => &.{ .text, .int4, .int4 },
                 };
                 try roomColumns(context, p, names.len);
                 for (0..names.len) |column| {

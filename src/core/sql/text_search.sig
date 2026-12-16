@@ -1061,12 +1061,15 @@ pub fn defaultParserName(input: []const u8) bool {
 /// The text-search set-returning functions in FROM (wparser.c and
 /// ts_debug): ts_token_type(parser), ts_parse(parser, text) and
 /// ts_debug([config,] text).
-pub const SetFunction = enum(u8) { token_type = 1, parse = 2, debug = 3 };
+pub const SetFunction = enum(u8) { token_type = 1, parse = 2, debug = 3,
+    // ts_stat(sqlquery [, weights]) (jsontext lane).
+    stat = 4 };
 
 pub fn setFunctionByName(name: []const u8) ?SetFunction {
     if (types.same(name, "ts_token_type")) return .token_type;
     if (types.same(name, "ts_parse")) return .parse;
     if (types.same(name, "ts_debug")) return .debug;
+    if (types.same(name, "ts_stat")) return .stat;
     return null;
 }
 
@@ -1393,7 +1396,7 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
             positions: [max_positions]u16 = undefined,
             pos_len: usize = 0,
 
-            fn lexeme(self: *const Vector, entry: Entry) []const u8 {
+            pub fn lexeme(self: *const Vector, entry: Entry) []const u8 {
                 return self.bytes[entry.start..][0..entry.len];
             }
 
@@ -1414,7 +1417,7 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
                 entry.pos_count += 1;
             }
 
-            fn positionsOf(self: *const Vector, entry: Entry) []const u16 {
+            pub fn positionsOf(self: *const Vector, entry: Entry) []const u16 {
                 return self.positions[entry.pos_start..][0..entry.pos_count];
             }
         };

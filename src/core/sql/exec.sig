@@ -1231,6 +1231,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (args[count] == .null_value) return self.finish(p, rows);
                     count += 1;
                 }
+                if (which == .stat) return self.textSearchStat(p, ctx, &args, count);
                 var ts_config: TSM.Config = if (ctx.session.text_search_config == 0) .simple else .english;
                 if (which == .debug) {
                     if (count == 2) ts_config = try TSM.configByNameImpl(args[0].text.slice());
@@ -1294,6 +1295,109 @@ pub fn Exec(comptime config: types.Config) type {
                             row_cells[5] = .{ .array = lexemes };
                         }
                     }
+                    if (p.ordinality) row_cells[ordinal] = .{ .integer = @as(i64, rows.count) + 1 };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            /// ts_stat (tsvector_op.c ts_stat_sql): the query runs nested
+            /// and read-only; every lexeme of its tsvector column counts
+            /// the documents holding it and its positions (with weights,
+            /// only positions of those weights; a lexeme without
+            /// positions counts once, or not at all with weights). Rows
+            /// come in lexeme order.
+            noinline fn textSearchStat(self: *Query, p: *const B.Plan, ctx: *const E.Context, args: []const V.Cell, count: usize) Error!List {
+                const std = @import("std");
+                const messages = @import("messages.sig");
+                const TS = Io.TextSearch;
+                const max_words = 4096;
+                const Word = struct { start: u32, len: u32, ndoc: i64, nentry: i64 };
+                const Stat = struct {
+                    words: [max_words]Word = undefined,
+                    count: usize = 0,
+                    bytes: [max_words * 16]u8 = undefined,
+                    bytes_len: usize = 0,
+                    weight: u8 = 0,
+                    report: ?*messages.Report,
+
+                    fn lexeme(stat: *const @This(), w: Word) []const u8 {
+                        return stat.bytes[w.start..][0..w.len];
+                    }
+
+                    fn order(a: []const u8, b: []const u8) std.math.Order {
+                        const common = @min(a.len, b.len);
+                        const first = std.mem.order(u8, a[0..common], b[0..common]);
+                        if (first != .eq) return first;
+                        return std.math.order(a.len, b.len);
+                    }
+
+                    fn columns(raw: *anyopaque, n: usize, _: *const anyopaque, tys: [*]const types.Type, _: [*]const i32) Error!void {
+                        const stat: *@This() = @ptrCast(@alignCast(raw));
+                        if (n != 1 or tys[0] != .tsvector) {
+                            if (stat.report) |r| _ = r.begin(error.InvalidParameterValue).message("ts_stat query must return one tsvector column", .{});
+                            return error.InvalidParameterValue;
+                        }
+                    }
+
+                    fn row(raw: *anyopaque, cells_raw: *const anyopaque) Error!void {
+                        const stat: *@This() = @ptrCast(@alignCast(raw));
+                        const row_cells: [*]const V.Cell = @ptrCast(@alignCast(cells_raw));
+                        if (row_cells[0] == .null_value) return;
+                        var vector: TS.Vector = undefined;
+                        try TS.readVector(row_cells[0].tsvector.slice(), &vector);
+                        for (vector.entries[0..vector.count]) |entry| {
+                            const positions = vector.positionsOf(entry);
+                            var n: i64 = 0;
+                            if (stat.weight == 0) {
+                                n = if (positions.len == 0) 1 else @intCast(positions.len);
+                            } else for (positions) |position| {
+                                if (stat.weight & (@as(u8, 1) << @intCast(position >> 14)) != 0) n += 1;
+                            }
+                            if (n == 0) continue;
+                            const text = vector.lexeme(entry);
+                            var low: usize = 0;
+                            var high: usize = stat.count;
+                            while (low < high) {
+                                const mid = (low + high) / 2;
+                                if (order(stat.lexeme(stat.words[mid]), text) == .lt) low = mid + 1 else high = mid;
+                            }
+                            if (low < stat.count and order(stat.lexeme(stat.words[low]), text) == .eq) {
+                                stat.words[low].ndoc += 1;
+                                stat.words[low].nentry += n;
+                                continue;
+                            }
+                            if (stat.count == max_words or text.len > stat.bytes.len - stat.bytes_len) return error.ProgramLimitExceeded;
+                            @memcpy(stat.bytes[stat.bytes_len..][0..text.len], text);
+                            std.mem.copyBackwards(Word, stat.words[low + 1 .. stat.count + 1], stat.words[low..stat.count]);
+                            stat.words[low] = .{ .start = @intCast(stat.bytes_len), .len = @intCast(text.len), .ndoc = 1, .nentry = n };
+                            stat.bytes_len += text.len;
+                            stat.count += 1;
+                        }
+                    }
+                };
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                var stat: Stat = .{ .report = ctx.session.report };
+                if (count == 2) {
+                    for (args[1].text.slice()) |c| stat.weight |= switch (c) {
+                        'A', 'a' => 8,
+                        'B', 'b' => 4,
+                        'C', 'c' => 2,
+                        'D', 'd' => 1,
+                        else => 0,
+                    };
+                }
+                const sequences = ctx.session.sequences orelse return error.UnsupportedStatement;
+                const hook = sequences.xml_query orelse return error.UnsupportedStatement;
+                try hook(sequences.ptr, args[0].text.slice(), &.{ .context = &stat, .columns = &Stat.columns, .row = &Stat.row });
+                const ordinal = p.width - 1;
+                for (stat.words[0..stat.count]) |w| {
+                    try self.session.checkpoint();
+                    const at = try self.cells(p.width);
+                    const row_cells = self.work.cells[at..][0..p.width];
+                    row_cells[0] = .{ .text = try Io.textIn(stat.lexeme(w), ctx.session) };
+                    row_cells[1] = .{ .integer = w.ndoc };
+                    row_cells[2] = .{ .integer = w.nentry };
                     if (p.ordinality) row_cells[ordinal] = .{ .integer = @as(i64, rows.count) + 1 };
                     try self.push(&rows, at);
                 }
