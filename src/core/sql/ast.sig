@@ -277,6 +277,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // input and output (Node.reg names the type), to_regoper,
     // to_regoperator, to_regcollation and to_regtypemod (security lane).
     to_regoper, to_regoperator, to_regcollation, to_regtypemod, regx_in, regx_out,
+    // The large-object descriptor functions and lo_put in any expression
+    // (security lane; large_object_command.sig holds the requests).
+    lo_open, lo_close, loread, lowrite, lo_lseek, lo_lseek64, lo_tell, lo_tell64, lo_put,
     // aclexplode(aclitem[]) in a select list -> setof (grantor,
     // grantee, privilege_type, is_grantable).
     srf_aclexplode,
@@ -455,6 +458,7 @@ pub fn strictFunction(func: Func) bool {
         .to_regprocedure, .regprocedure_in, .regprocedure_out => true,
         .to_regrole, .regrole_in, .regrole_out => true,
         .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out => true,
+        .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => true,
         .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
         .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
         .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,

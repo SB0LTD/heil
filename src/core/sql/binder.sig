@@ -85,6 +85,15 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "lo_get", .func = .lo_get },
         .{ .name = "lo_truncate", .func = .lo_truncate },
         .{ .name = "lo_truncate64", .func = .lo_truncate64 },
+        .{ .name = "lo_open", .func = .lo_open },
+        .{ .name = "lo_close", .func = .lo_close },
+        .{ .name = "loread", .func = .loread },
+        .{ .name = "lowrite", .func = .lowrite },
+        .{ .name = "lo_lseek", .func = .lo_lseek },
+        .{ .name = "lo_lseek64", .func = .lo_lseek64 },
+        .{ .name = "lo_tell", .func = .lo_tell },
+        .{ .name = "lo_tell64", .func = .lo_tell64 },
+        .{ .name = "lo_put", .func = .lo_put },
         .{ .name = "current_database", .func = .current_database },
         .{ .name = "version", .func = .version },
         .{ .name = "current_schemas", .func = .current_schemas },
@@ -5186,6 +5195,27 @@ pub fn Binder(comptime config: types.Config) type {
                 .lo_create, .lo_creat, .lo_unlink => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{if (n.func == .lo_creat) .int4 else .oid}, if (n.func == .lo_unlink) .int4 else .oid, false);
+                    n.constant = false;
+                },
+                // be_lo_* descriptor functions (large_object_command.sig).
+                .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    const parameters: []const ast.Type = switch (n.func) {
+                        .lo_open => &.{ .oid, .int4 },
+                        .lo_close, .lo_tell, .lo_tell64 => &.{.int4},
+                        .loread => &.{ .int4, .int4 },
+                        .lowrite => &.{ .int4, .bytea },
+                        .lo_lseek => &.{ .int4, .int4, .int4 },
+                        .lo_lseek64 => &.{ .int4, .int8, .int4 },
+                        else => &.{ .oid, .int8, .bytea },
+                    };
+                    const result: ast.Type = switch (n.func) {
+                        .loread => .bytea,
+                        .lo_lseek64, .lo_tell64 => .int8,
+                        .lo_put => .void,
+                        else => .int4,
+                    };
+                    try bindSignature(context, n, parameters, result, false);
                     n.constant = false;
                 },
                 .lo_truncate, .lo_truncate64 => {
@@ -18121,7 +18151,7 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.kind) {
                 .scalar_subquery, .exists_subquery, .in_subquery => return true,
                 .function => switch (n.func) {
-                    .nextval, .setval, .currval, .lastval, .identity_next, .clock_timestamp, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export => return true,
+                    .nextval, .setval, .currval, .lastval, .identity_next, .clock_timestamp, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export, .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => return true,
                     else => {},
                 },
                 else => {},

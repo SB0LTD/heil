@@ -2613,6 +2613,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     switch(node.func) {
                         .nextval,.currval,.setval,.lastval,.identity_next,.lo_create,.lo_creat,.lo_unlink,.lo_from_bytea,.lo_get,.lo_truncate,.lo_truncate64,.lo_import,.lo_export=>return error.UnsupportedStatement,
+                        .lo_open,.lo_close,.loread,.lowrite,.lo_lseek,.lo_lseek64,.lo_tell,.lo_tell64,.lo_put=>return error.UnsupportedStatement,
                         // These catalog lookups use the serialized database hook.
                         .to_regclass,.regclass_in,.regclass_out,.pg_get_serial_sequence,.pg_table_is_visible,.pg_function_is_visible,.pg_type_is_visible,.pg_get_indexdef,.pg_get_constraintdef,.pg_get_triggerdef,.pg_get_viewdef,.pg_partition_ancestors,
                         .pg_get_function_arguments,.pg_get_function_identity_arguments,.pg_get_function_result,.pg_get_function_sqlbody,.pg_get_functiondef,
@@ -8637,7 +8638,17 @@ pub fn Database(comptime config: Config) type {
             if (self.dialect != .postgres) return error.UnsupportedStatement;
             const tx = &self.txs[slot];
             if (tx.prepared or tx.pin != null or tx.copy_table != null) return error.ObjectNotInPrerequisiteState;
-            if (request.writes() and (tx.read_only or !writes_allowed)) return error.ReadOnlyTransaction;
+            if (request.writes() and (tx.read_only or !writes_allowed)) {
+                if (!tx.read_only) return error.ReadOnlyTransaction;
+                // PreventCommandIfReadOnly names the function (the request
+                // does not tell lo_creat from lo_create, or the 64-bit
+                // lo_truncate from the 32-bit one).
+                const name: []const u8 = switch (request) {
+                    .create => "lo_create()", .unlink => "lo_unlink()", .write => "lowrite()", .truncate => "lo_truncate()",
+                    .from_bytes => "lo_from_bytea()", .put => "lo_put()", else => "statement",
+                };
+                return self.raiseWith(error.ReadOnlyTransaction).message("cannot execute {s} in a read-only transaction", .{name}).raise();
+            }
             if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
             tx.cid = std.math.add(u32, tx.cid, 1) catch return error.ProgramLimitExceeded;
             var snap: Snapshot = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
@@ -8690,7 +8701,7 @@ pub fn Database(comptime config: Config) type {
                 .open => |args| {
                     const write = args.mode & large_object_command.inv_write != 0;
                     if (args.mode & (large_object_command.inv_read | large_object_command.inv_write) == 0) return error.InvalidParameterValue;
-                    if (write and tx.read_only) return error.ReadOnlyTransaction;
+                    if (write and tx.read_only) return self.raiseWith(error.ReadOnlyTransaction).message("cannot execute lo_open(INV_WRITE) in a read-only transaction", .{}).raise();
                     const snap = if (write) current else visible;
                     const object = try self.largeObjectAt(args.oid, snap);
                     const wanted = CO.priv_select | if (write) CO.priv_update else 0;
@@ -8834,6 +8845,37 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// The large-object descriptor functions and lo_put in a SQL
+        /// expression (be-fsstubs.c): the request runs in the statement's
+        /// transaction like the fast-path call does.
+        fn largeObjectFunctionCall(ptr: *anyopaque, function: u32, numbers: [3]i64, bytes: []const u8, output: []u8) Error!i64 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const slot = self.seq_slot;
+            const op = large_object_command.Function.fromOid(function) orelse return error.UnsupportedStatement;
+            const writes = switch (op) {
+                .lowrite, .lo_put => true,
+                .lo_open => numbers[1] & @as(i64, large_object_command.inv_write) != 0,
+                else => false,
+            };
+            if (writes and self.txs[slot].read_only) return error.ReadOnlyTransaction;
+            var args: [3]large_object_command.Argument = undefined;
+            const types_wanted = op.argumentTypes();
+            for (types_wanted, 0..) |oid, index| {
+                args[index] = if (oid == 17) .{ .bytes = .{ .raw = bytes } } else .{ .number = numbers[index] };
+            }
+            // The 32-bit forms take int4 descriptors, offsets and counts.
+            if (op == .lo_open and (numbers[0] < 0 or numbers[0] > 0xffff_ffff)) return error.NumericValueOutOfRange;
+            if (op == .lo_put and (numbers[0] < 0 or numbers[0] > 0xffff_ffff)) return error.NumericValueOutOfRange;
+            const response = try self.largeObjectRequest(slot, op.request(args[0..types_wanted.len]), output, self.seq_snap);
+            return switch (response) {
+                .oid => |oid| oid,
+                .int4 => |value| value,
+                .int8 => |value| value,
+                .bytes => |count| @intCast(count),
+                .empty => 0,
+            };
+        }
+
         fn largeObjectDataCall(ptr: *anyopaque, operation: value_module.LargeObjectData, oid: u32, offset: i64, input: []const u8, output: []u8, requested: ?usize) Error!usize {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const slot = self.seq_slot;
@@ -8852,6 +8894,8 @@ pub fn Database(comptime config: Config) type {
             const at: u64 = @intCast(offset);
             const length = object.largeObjectLength();
             const count = if (requested) |limit| @min(length -| at, limit) else length -| at;
+            // be_lo_get: more than MaxAllocSize - VARHDRSZ bytes (54000).
+            if (count > 0x3fff_fffb) return self.raiseWith(error.ProgramLimitExceeded).message("large object read request is too large", .{}).raise();
             if (count > output.len) return error.TextCapacity;
             if (count == 0) return 0;
             const pages = if (self.large_pages) |*value| value else return error.UnsupportedStatement;
@@ -25708,7 +25752,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_function = &largeObjectFunctionCall, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();
@@ -29343,6 +29387,8 @@ pub fn Database(comptime config: Config) type {
                     if (kind == .advisory_unlock) {
                         const released = self.locks.releaseAdvisorySession(key, state.id, exclusive);
                         if (released) self.wake_epoch +%= 1;
+                        // LockRelease's warning for a lock the session lacks.
+                        if (!released) self.notice(.warning).message("you don't own a lock of type {s}", .{if (exclusive) "ExclusiveLock" else "ShareLock"}).send();
                         return .{ .integer = if (released) 1 else 0 };
                     }
                     const xact = flags & 2 != 0;

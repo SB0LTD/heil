@@ -2122,6 +2122,47 @@ pub fn Eval(comptime config: types.Config) type {
                 try transfer.call(hooks.ptr, .export_file, oid, second.text.slice()) };
         }
 
+        /// PreventCommandIfReadOnly's message naming the large-object
+        /// function (`lo_open(INV_WRITE)` for a write open).
+        noinline fn readOnlyCall(ctx: *const Context, err: Error, n: *const ast.Node) Error {
+            if (err != error.ReadOnlyTransaction) return err;
+            const report = ctx.session.report orelse return err;
+            if (report.active and report.err == err) return err;
+            const name: []const u8 = if (n.func == .lo_open) "lo_open(INV_WRITE)" else @tagName(n.func);
+            _ = report.begin(err).message("cannot execute {s}{s} in a read-only transaction", .{ name, if (n.func == .lo_open) "" else "()" });
+            return err;
+        }
+
+        /// lo_open ... lo_put through the database's descriptor hook.
+        fn evalLargeObjectDescriptor(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            var numbers: [3]i64 = .{ 0, 0, 0 };
+            var bytes: []const u8 = &.{};
+            var count: usize = 0;
+            var item = n.b;
+            while (item != ast.none) : (item = node(ctx, item).next) {
+                const value = try eval(ctx, item);
+                if (value == .null_value) return .null_value;
+                if (value == .bytea) {
+                    bytes = value.bytea.slice();
+                } else if (count < numbers.len) numbers[count] = value.integer;
+                count += 1;
+            }
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const call = hook.large_object_function orelse return error.UnsupportedStatement;
+            const function: u32 = switch (n.func) {
+                .lo_open => 952, .lo_close => 953, .loread => 954, .lowrite => 955, .lo_lseek => 956,
+                .lo_tell => 958, .lo_lseek64 => 3170, .lo_tell64 => 3171, else => 3460,
+            };
+            if (n.func == .loread) {
+                var result: V.Cell = .{ .bytea = .{} };
+                result.bytea.len = @intCast(try call(hook.ptr, function, numbers, bytes, &result.bytea.bytes));
+                return result;
+            }
+            const value = try call(hook.ptr, function, numbers, bytes, &.{});
+            if (n.func == .lo_put) return .null_value;
+            return .{ .integer = value };
+        }
+
         fn evalLargeObject(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .lo_truncate, .lo_truncate64 => {
@@ -2242,6 +2283,7 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .nextval, .currval, .setval, .lastval, .identity_next => return sequenceValue(ctx, n),
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
+                .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
                 .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out,
@@ -2547,8 +2589,9 @@ pub fn Eval(comptime config: types.Config) type {
                     // A select-list set-returning call reads the row's value.
                     .routine => return if (n.boolean) error.UnsupportedStatement else routineCall(ctx, n),
                     .routine_param => return routineValue(ctx, n),
-                    .lo_import, .lo_export => return evalLargeObjectFile(ctx, n),
-                    .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n),
+                    .lo_import, .lo_export => return evalLargeObjectFile(ctx, n) catch |err| readOnlyCall(ctx, err, n),
+                    .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => return evalLargeObjectDescriptor(ctx, n) catch |err| readOnlyCall(ctx, err, n),
+                    .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n) catch |err| readOnlyCall(ctx, err, n),
                     else => {},
             }
             // Functions evaluated outside evalFunction (other modules and the

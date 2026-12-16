@@ -213,6 +213,10 @@ pub const LargeObjectFileHook = struct {
 pub const SequenceHook = struct {
     large_object_file: ?LargeObjectFileHook = null,
     large_object_truncate: ?*const fn (ptr: *anyopaque, fd: i32, length: i64) Error!i32 = null,
+    /// lo_open, lo_close, loread, lowrite, lo_lseek[64], lo_tell[64] and
+    /// lo_put by pg_proc OID: the numeric arguments in order, the bytea
+    /// one in `bytes`; loread's bytes go to `output` (the count returns).
+    large_object_function: ?*const fn (ptr: *anyopaque, function: u32, numbers: [3]i64, bytes: []const u8, output: []u8) Error!i64 = null,
     large_object: ?*const fn (ptr: *anyopaque, create: bool, oid: u32) Error!u32 = null,
     large_object_data: ?*const fn (ptr: *anyopaque, operation: LargeObjectData, oid: u32, offset: i64, input: []const u8, output: []u8, requested: ?usize) Error!usize = null,
     ptr: *anyopaque,
