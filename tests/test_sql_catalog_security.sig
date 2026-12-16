@@ -1277,6 +1277,36 @@ fn rowSecurity() !void {
     try failsMessage("SELECT id FROM tdd_own", error.InsufficientPrivilege, "query would be affected by row-level security policy for table \"tdd_own\"");
     try run("RESET row_security");
     try as("ramsql");
+    // Relations in policy expressions are read with the querying role's
+    // privileges and row security; a table reached again through its own
+    // policies is infinite recursion (42P17).
+    try run("CREATE TABLE tdd_rec1 (x INTEGER, y INTEGER)");
+    try run("CREATE TABLE tdd_rec2 (a INTEGER, b INTEGER)");
+    try run("INSERT INTO tdd_rec1 VALUES (1, 1), (2, 2)");
+    try run("INSERT INTO tdd_rec2 VALUES (1, 1), (5, 2)");
+    try run("GRANT SELECT ON tdd_rec1 TO alice");
+    try run("ALTER TABLE tdd_rec1 ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY r1 ON tdd_rec1 USING (x = (SELECT a FROM tdd_rec2 WHERE b = y))");
+    try as("alice");
+    try failsMessage("SELECT * FROM tdd_rec1", error.InsufficientPrivilege, "permission denied for table tdd_rec2");
+    try as("ramsql");
+    try run("GRANT SELECT ON tdd_rec2 TO alice");
+    try as("alice");
+    try expect("SELECT * FROM tdd_rec1", "1|1");
+    try as("ramsql");
+    try run("ALTER TABLE tdd_rec2 ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY r2 ON tdd_rec2 USING (a = (SELECT x FROM tdd_rec1 WHERE y = b))");
+    try as("alice");
+    try failsMessage("SELECT * FROM tdd_rec1", error.InvalidObjectDefinition, "infinite recursion detected in policy for relation \"tdd_rec1\"");
+    try failsMessage("SELECT * FROM tdd_rec2", error.InvalidObjectDefinition, "infinite recursion detected in policy for relation \"tdd_rec2\"");
+    try as("ramsql");
+    try run("DROP POLICY r2 ON tdd_rec2");
+    try run("ALTER POLICY r1 ON tdd_rec1 USING (x = (SELECT max(x) FROM tdd_rec1))");
+    try as("alice");
+    try failsMessage("SELECT * FROM tdd_rec1", error.InvalidObjectDefinition, "infinite recursion detected in policy for relation \"tdd_rec1\"");
+    try as("ramsql");
+    try expect("SELECT count(*) FROM tdd_rec1", "2");
+    try run("DROP TABLE tdd_rec1, tdd_rec2");
     try run("DROP TABLE tdd_own");
     try sameState();
     // Rejected statements change nothing.

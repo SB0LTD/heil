@@ -1810,6 +1810,14 @@ pub fn Database(comptime config: Config) type {
             var view_origins: [types.queryBlocks(config)]u32 = undefined;
             var view_parents: [types.queryBlocks(config)]u16 = undefined;
             var tracked_queries: usize = 0;
+            // Blocks a row-security expansion introduced: the table whose
+            // policy text they come from and the block that read it. Their
+            // relations are read with the querying role's privileges and
+            // row security, and a table reached again through its own
+            // policies is PostgreSQL's infinite recursion (42P17).
+            var policy_origins: [types.queryBlocks(config)]u32 = undefined;
+            var policy_parents: [types.queryBlocks(config)]u16 = undefined;
+            var policy_tracked: usize = 0;
             var length: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
             if (bound_statement.* == .refresh_view) {
@@ -1831,11 +1839,17 @@ pub fn Database(comptime config: Config) type {
                 try inlineBodies(db, workspace, &length, source, snap, &scanned);
                 if (block >= pool.query_len) break;
                 const q = &pool.queries[block];
+                for (policy_tracked..pool.query_len) |untracked| {
+                    policy_origins[untracked] = 0;
+                    policy_parents[untracked] = ast.none;
+                }
+                policy_tracked = pool.query_len;
                 for (q.items[0..q.item_count]) |*item| {
                     if (item.query != ast.none) continue;
                     const text = if (length == 0) source else workspace.expansion[0..length];
                     const name = identName(text, item.name);
-                    const direct = item.name.span.start < source.len or inlineSpan(workspace, item.name.span.start);
+                    const in_policy = policy_origins[block] != 0;
+                    const direct = item.name.span.start < source.len or inlineSpan(workspace, item.name.span.start) or in_policy;
                     if (item.schema == null) {
                         var cte = false;
                         for (pool.queries[0..pool.query_len]) |*other| for (other.ctes[0..other.cte_count]) |*definition| {
@@ -1880,8 +1894,23 @@ pub fn Database(comptime config: Config) type {
                     if (executes_query) try session.restricted_relation_kinds.check(found.kind);
                     // Items the statement names (not view or expansion texts).
                     if (!privileged and direct) {
+                        const first_secured = pool.query_len;
                         const secured = try secureItem(db, workspace, &length, source, role, session.row_security, found, item.only, snap);
                         if (secured != ast.none) {
+                            const oid = tables[found.slot].oid;
+                            var ancestor: u16 = @intCast(block);
+                            while (ancestor != ast.none) : (ancestor = policy_parents[ancestor]) {
+                                if (policy_origins[ancestor] != oid) continue;
+                                if (session.report) |report| _ = report.begin(error.InvalidObjectDefinition).message("infinite recursion detected in policy for relation \"{s}\"", .{tables[found.slot].name.slice()});
+                                return error.InvalidObjectDefinition;
+                            }
+                            // The wrapper reads the table itself; the
+                            // policy expressions' queries come after it.
+                            for (first_secured..pool.query_len) |introduced| {
+                                policy_origins[introduced] = if (introduced == secured) 0 else oid;
+                                policy_parents[introduced] = @intCast(block);
+                            }
+                            policy_tracked = pool.query_len;
                             item.query = secured;
                             item.view = true;
                             item.secured_table = @intCast(found.slot);
