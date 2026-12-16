@@ -1300,7 +1300,62 @@ pub fn Storage(comptime config: types.Config) type {
             check_option: u8 = 0,
             on_commit: u8 = 0,
             view_flags: u8 = 0,
+            reloptions: RelOptions = .{},
         };
+
+        /// pg_class.reloptions of a table: "name=value" items in written
+        /// order, each ended by a zero byte.
+        pub const RelOptions = struct {
+            bytes: [reloptions_capacity]u8 = @splat(0),
+            len: u8 = 0,
+
+            pub fn slice(self: *const RelOptions) []const u8 {
+                return self.bytes[0..self.len];
+            }
+        };
+        pub const reloptions_capacity: usize = 120;
+
+        /// The storage parameters of the tables that have them, by table
+        /// OID (Database.rel_options): kept out of Table so slots without
+        /// them cost nothing.
+        pub const RelOptionPool = struct {
+            oids: [rel_option_tables]u32 = @splat(0),
+            items: [rel_option_tables]RelOptions = @splat(.{}),
+
+            pub fn find(self: *const RelOptionPool, oid: u32) []const u8 {
+                for (self.oids, 0..) |held, at| if (oid != 0 and held == oid) return self.items[at].slice();
+                return &.{};
+            }
+
+            /// Records `bytes` for `oid` (none: forgets it). Full: entries
+            /// whose table `live` no longer finds are reused first.
+            pub fn set(self: *RelOptionPool, oid: u32, bytes: []const u8, live: anytype) Error!void {
+                if (bytes.len > reloptions_capacity) return error.InvalidChangeRecord;
+                var free: ?usize = null;
+                for (self.oids, 0..) |held, at| {
+                    if (held == oid) {
+                        free = at;
+                        break;
+                    }
+                    if (held == 0 and free == null) free = at;
+                }
+                if (bytes.len == 0) {
+                    if (free) |at| if (self.oids[at] == oid) {
+                        self.oids[at] = 0;
+                    };
+                    return;
+                }
+                if (free == null) for (self.oids, 0..) |held, at| if (!live.has(held)) {
+                    free = at;
+                    break;
+                };
+                const at = free orelse return error.ProgramLimitExceeded;
+                self.oids[at] = oid;
+                @memcpy(self.items[at].bytes[0..bytes.len], bytes);
+                self.items[at].len = @intCast(bytes.len);
+            }
+        };
+        pub const rel_option_tables: usize = 64;
 
         /// Table.view_flags bits (B11 wave 6): an option is set (it shows in
         /// reloptions) and its value.

@@ -1475,7 +1475,25 @@ pub fn Ast(comptime config: types.Config) type {
             global_temp: bool = false,
             /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).
             on_commit: ?OnCommit = null,
+            /// WITH (storage_parameter [= value], ...) in written order.
+            options: [rel_options]RelOption = undefined,
+            option_count: u8 = 0,
         };
+
+        /// One storage parameter of CREATE TABLE ... WITH (...): an optional
+        /// namespace (toast.), the name and the value as written (`value`
+        /// spans the literal; `negative` a leading minus; `string` a quoted
+        /// literal whose span excludes the quotes). No value: `has_value`
+        /// false (PostgreSQL reads it as true).
+        pub const RelOption = struct {
+            space: ?Ident = null,
+            name: Ident = .{},
+            value: Span = .{},
+            has_value: bool = false,
+            negative: bool = false,
+            string: bool = false,
+        };
+        pub const rel_options = 8;
 
         /// A temporary table's ON COMMIT action (F531).
         pub const OnCommit = enum(u8) { preserve_rows = 0, delete_rows = 1, drop = 2 };
@@ -1607,6 +1625,15 @@ pub fn Ast(comptime config: types.Config) type {
             /// Pool.returningOf.
             targets: Run = .{},
             output: bool = false,
+            /// RETURNING WITH (OLD AS name, NEW AS name) (PostgreSQL 18):
+            /// the aliases and the offsets of their OLD / NEW words; a
+            /// repeated OLD or NEW (`repeated`, at `repeated_at`).
+            old_alias: ?Ident = null,
+            new_alias: ?Ident = null,
+            old_at: usize = 0,
+            new_at: usize = 0,
+            repeated: enum { none, old, new } = .none,
+            repeated_at: usize = 0,
         };
 
         pub const InsertSource = enum { values, query, default_values };
@@ -1647,6 +1674,12 @@ pub fn Ast(comptime config: types.Config) type {
             /// `WITH ... INSERT` (B12 wave 7): the query block holding the
             /// WITH list, or none. An INSERT ... SELECT's query takes them.
             with: u16 = none,
+            /// Target columns with subscripts or fields (`f[1]`, `f.x[2]`):
+            /// a list (linked by `next`) of carrier nodes, each with the
+            /// target position in `integer` and in `a` its read tree
+            /// (array_subscript / field_select nodes) over a null_literal
+            /// leaf; none when every target is a plain column.
+            indirection: u16 = none,
         };
 
         pub const OrderKey = struct {
@@ -1830,6 +1863,11 @@ pub fn Ast(comptime config: types.Config) type {
         pub const Assignment = struct {
             column: Ident = .{},
             value: u16 = none,
+            /// `SET column.field... = v` (composite field steps, mixed with
+            /// subscripts): the target as a read tree (field_select /
+            /// array_subscript nodes) over a column node leaf; the binder
+            /// folds it (transformAssignmentIndirection). none: plain.
+            indirection: u16 = none,
         };
 
         pub const Update = struct {

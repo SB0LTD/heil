@@ -100,6 +100,11 @@
 //!                     byte for byte. An op-12 redefinition of a view may
 //!                     change its namespace (ALTER VIEW SET SCHEMA) to a live
 //!                     schema where its name is free; 126 stays reserved.
+//!    157 table_options (regression dml lane): oid u32, len u8 (1-120) and
+//!                     the table's storage parameters ("name=value" items,
+//!                     each ended by a zero byte), written after the
+//!                     definition of a table created WITH (...). Tables
+//!                     without them keep their records byte for byte.
 //!    85 create_rule_action (B11 wave 4): a rule with INSERT / UPDATE /
 //!                     DELETE actions, payload_len u32 + payload: the op 64
 //!                     payload, flags u8 (1: parenthesized actions) and the
@@ -293,7 +298,9 @@ pub const Op = enum(u8) { create_table = 1, drop_table = 2, insert = 3, update =
     // B11 wave 5 (composite lane): user casts.
     create_cast = 121, drop_cast = 122,
     // B11 wave 6 (routines lane): view options beyond WITH CHECK OPTION.
-    view_options = 125 };
+    view_options = 125,
+    // Regression dml lane: a table's storage parameters (reloptions).
+    table_options = 157 };
 
 fn Unsigned(comptime T: type) type {
     return switch (T) {
@@ -791,34 +798,35 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
         }
 
-        pub fn encodeCreate(writer: *Writer, table: *const S.Table) Error!void {
+        /// `reloptions`: the table's storage parameters (Database.rel_options).
+        pub fn encodeCreate(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             try writer.op(.create_table);
             try writer.int(u32, table.oid);
             try encodeDefinition(writer, table);
-            try encodeViewOptions(writer, table);
+            try encodeViewOptions(writer, table, reloptions);
         }
 
         /// Op 1 with only the constraints `filter.keep(constraint)` holds
         /// (RSBASE11: a foreign key of a reference cycle follows as op 12,
         /// encodeConstraintsAdded). The definition keeps the format version
         /// of the whole table; its constraint list and OIDs shrink alike.
-        pub fn encodeCreateKeeping(writer: *Writer, table: *const S.Table, filter: anytype) Error!void {
+        pub fn encodeCreateKeeping(writer: *Writer, table: *const S.Table, filter: anytype, reloptions: []const u8) Error!void {
             try writer.op(.create_table);
             try writer.int(u32, table.oid);
             try encodeDefinitionWith(writer, table, false, filter);
-            try encodeViewOptions(writer, table);
+            try encodeViewOptions(writer, table, reloptions);
         }
 
         /// Op 12 as ALTER TABLE ... ADD CONSTRAINT logs it: the whole
         /// definition, every column its own source.
-        pub fn encodeConstraintsAdded(writer: *Writer, table: *const S.Table) Error!void {
+        pub fn encodeConstraintsAdded(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             var sources: [config.columns]Column = undefined;
             for (sources[0..table.column_count], 0..) |*source, column| source.* = @intCast(column);
-            try encodeAlter(writer, table, sources[0..table.column_count], &.{});
+            try encodeAlter(writer, table, sources[0..table.column_count], &.{}, reloptions);
         }
 
         /// Op 115 after a view definition with a check option.
-        fn encodeViewOptions(writer: *Writer, table: *const S.Table) Error!void {
+        fn encodeViewOptions(writer: *Writer, table: *const S.Table, reloptions: []const u8) Error!void {
             // security_barrier / security_invoker (B11 wave 6): op 125 carries
             // every option; views without them keep op 115 byte for byte.
             if (table.relkind == 'v' and table.view_flags != 0) {
@@ -826,6 +834,13 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.int(u32, table.oid);
                 try writer.int(u8, table.check_option);
                 try writer.int(u8, table.view_flags);
+                return;
+            }
+            if (table.relkind != 'v' and reloptions.len != 0) {
+                try writer.op(.table_options);
+                try writer.int(u32, table.oid);
+                try writer.int(u8, @intCast(reloptions.len));
+                for (reloptions) |byte| try writer.int(u8, byte);
                 return;
             }
             if (table.relkind != 'v' or table.check_option == 0) return;
@@ -1100,7 +1115,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         /// ALTER TABLE: the definition after the statement and how each new
         /// column is obtained from the previous one.
-        pub fn encodeAlter(writer: *Writer, table: *const S.Table, sources: []const Column, fills: []const V.Cell) Error!void {
+        pub fn encodeAlter(writer: *Writer, table: *const S.Table, sources: []const Column, fills: []const V.Cell, reloptions: []const u8) Error!void {
             try writer.op(.alter_table);
             try writer.int(u32, table.oid);
             const wide = wideSources(table, sources, 0xff);
@@ -1109,7 +1124,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 try writer.number(wide, sourceCode(wide, origin));
                 if (origin == S.added_column) try encodeValue(writer, &fills[column]);
             }
-            try encodeViewOptions(writer, table);
+            try encodeViewOptions(writer, table, reloptions);
         }
 
         /// Format 10 for an ALTER: the definition needs it, or a source
@@ -3180,7 +3195,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     const owned_schema = image.full and required == .create_schema and tag == @intFromEnum(Op.create_owned_schema);
                     if (image.full and image.op == .create_table and part == 1) {
                         // Only the definition's own view options follow it.
-                        if (tag != @intFromEnum(Op.view_check_option) and tag != @intFromEnum(Op.view_options)) return error.InvalidChangeRecord;
+                        if (tag != @intFromEnum(Op.view_check_option) and tag != @intFromEnum(Op.view_options) and tag != @intFromEnum(Op.table_options)) return error.InvalidChangeRecord;
                     } else if (tag != @intFromEnum(required) and !cached_definition and !scoped_sequence and !private_schema and !owned_schema) return error.InvalidChangeRecord;
                 }
                 switch (tag) {
@@ -3352,6 +3367,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         if (scratch.tables[index].relkind != 'v') return error.InvalidChangeRecord;
                         const option = try reader.int(u8);
                         if (option == 0 or option > 2) return error.InvalidChangeRecord;
+                    },
+                    // Storage parameters: len u8, then "name=value" items each
+                    // ended by a zero byte.
+                    @intFromEnum(Op.table_options) => {
+                        const index = try findVTable(scratch, try reader.int(u32));
+                        if (scratch.tables[index].relkind == 'v') return error.InvalidChangeRecord;
+                        const len = try reader.int(u8);
+                        if (len == 0 or len > S.reloptions_capacity) return error.InvalidChangeRecord;
+                        var last: u8 = 0;
+                        for (0..len) |_| last = try reader.int(u8);
+                        if (last != 0) return error.InvalidChangeRecord;
                     },
                     // B11 wave 6: check_option u8 (0-2) and the view flags u8.
                     @intFromEnum(Op.view_options) => {
@@ -3924,6 +3950,15 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         const table = try tableByOid(db, try reader.int(u32));
                         table.check_option = try reader.int(u8);
                         table.view_flags = try reader.int(u8);
+                    },
+                    @intFromEnum(Op.table_options) => {
+                        const table = try tableByOid(db, try reader.int(u32));
+                        const len = try reader.int(u8);
+                        var bytes: [S.reloptions_capacity]u8 = undefined;
+                        if (len > bytes.len) return error.InvalidChangeRecord;
+                        for (bytes[0..len]) |*byte| byte.* = try reader.int(u8);
+                        if (len != 0 and bytes[len - 1] != 0) return error.InvalidChangeRecord;
+                        try db.rel_options.set(table.oid, bytes[0..len], db.liveTables());
                     },
                     @intFromEnum(Op.truncate) => {
                         const table = try tableByOid(db, try reader.int(u32));
