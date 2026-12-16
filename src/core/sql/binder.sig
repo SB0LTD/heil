@@ -3423,6 +3423,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (count != 2) return error.UndefinedFunction;
                     const base = context.node(n.b);
                     if (base.ty == .unknown) return fail(context, error.TypeMismatch).message("could not determine polymorphic type because input has type unknown", .{}).raise();
+                    if (base.ty == .record and base.typmod <= 0) return fail(context, error.UnsupportedStatement).message("could not determine row type for result of {s}", .{JS.nameOf(f)}).hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list.", .{}).raise();
                     if (base.ty != .record or base.typmod <= 0) return fail(context, error.TypeMismatch).message("first argument of {s} must be a row type", .{JS.nameOf(f)}).raise();
                     const second = context.node(n.b).next;
                     const second_ty = context.node(second).ty;
@@ -4970,7 +4971,9 @@ pub fn Binder(comptime config: types.Config) type {
                     // A select-list set-returning call (ProjectSet); the
                     // record-returning forms belong in FROM.
                     try typeJsonSetCall(context, scope, n, f);
-                    if (!JS.returnsSet(f) or JS.shape(f) == .coldef or JS.shape(f) == .composite) return error.UnsupportedStatement;
+                    // json[b]_populate_record: one value of the base's type.
+                    if (!JS.returnsSet(f) and JS.shape(f) == .composite) return;
+                    if (!JS.returnsSet(f) or JS.shape(f) == .coldef) return error.UnsupportedStatement;
                     const seen = scope.set_calls orelse return error.UnsupportedStatement;
                     seen.* +|= 1;
                     return;

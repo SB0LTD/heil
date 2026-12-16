@@ -301,6 +301,14 @@ fn regressionLane() !void {
     try fails("SELECT * FROM jsonb_to_record('{\"ia\": 5}') AS x(ia int[])", error.InvalidTextRepresentation, "expected JSON array", null, "See the value of key \"ia\".");
     try row("SELECT ia::text AS value FROM jsonb_to_record('{\"ia\": [[], []]}') AS x(ia int[])", "{}", .text);
     try row("SELECT ia::text AS value FROM json_to_record('{\"ia\": [[1, 2], [null, 4]]}') AS x(ia int[])", "{{1,2},{NULL,4}}", .text);
+    // json[b]_populate_record[set] in a select list: composite values.
+    try db.execute("CREATE TYPE jpair AS (x int, y text)", &result);
+    try row("SELECT jsonb_populate_record(null::jpair, '{\"x\": 0, \"y\": 1}')::text AS value", "(0,1)", .text);
+    try row("SELECT json_populate_record(row(5,'a')::jpair, '{\"x\": 2}')::text AS value", "(2,a)", .text);
+    try row("SELECT (jsonb_populate_record(null::jpair, '{\"x\": 7}')).x::text AS value", "7", .text);
+    try row("SELECT count(*)::text AS value FROM (SELECT jsonb_populate_recordset(null::jpair, '[{\"x\": 0}, {\"y\": \"q\"}]')) s", "2", .text);
+    try fails("SELECT jsonb_populate_record(null::record, '{\"x\": 0}')", error.UnsupportedStatement, "could not determine row type for result of jsonb_populate_record", null, "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.");
+    try db.execute("DROP TYPE jpair", &result);
     try fails("SELECT jsonb_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "field name must not be null", null, null);
     try fails("SELECT json_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "null value not allowed for object key", null, null);
     // #> / #>> over any text[] expression; the operators' own functions.

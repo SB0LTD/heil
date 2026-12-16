@@ -219,11 +219,71 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 }
             };
             switch (shape(f)) {
-                .coldef, .composite => return error.UnsupportedStatement,
+                .coldef => return error.UnsupportedStatement,
+                .composite => return compositeValues(ctx, call, f, sink),
                 else => {},
             }
             var single: Single = .{ .sink = sink, .pairs = shape(f) == .key_value, .value_type = valueType(f) };
             return iterate(ctx, call, f, &single, Single.row);
+        }
+
+        /// json[b]_populate_record as an expression: its one value (sets
+        /// are expanded by exec's ProjectSet).
+        pub fn compositeValue(ctx: *const E.Context, call: *const ast.Node) Error!V.Cell {
+            const f = of(call);
+            if (returnsSet(f) or shape(f) != .composite) return error.UnsupportedStatement;
+            const Capture = struct {
+                context: *anyopaque,
+                row: *const fn (*anyopaque, *const V.Cell) Error!bool,
+                fn keep(raw: *anyopaque, cell: *const V.Cell) Error!bool {
+                    const slot: *V.Cell = @ptrCast(@alignCast(raw));
+                    slot.* = cell.*;
+                    return false;
+                }
+            };
+            var result: V.Cell = .null_value;
+            try compositeValues(ctx, call, f, Capture{ .context = &result, .row = Capture.keep });
+            return result;
+        }
+
+        /// json[b]_populate_record[set] in a select list: each row as a
+        /// value of the base's composite type (populate_record's result).
+        fn compositeValues(ctx: *const E.Context, call: *const ast.Node, f: SetFn, sink: anytype) Error!void {
+            const oid: u32 = @intCast(@max(call.typmod, 0));
+            const layout = value_module.compositeLayout(ctx.session, oid) orelse return error.UndefinedObject;
+            var tys: [config.columns]ast.Type = undefined;
+            var typmods: [config.columns]i32 = undefined;
+            var field_names: [config.columns]V.Name = undefined;
+            var data_types: [config.columns]types.DataType = undefined;
+            var width: usize = 0;
+            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+            while (fields.next()) |field| : (width += 1) {
+                if (width == tys.len) return error.ColumnCapacity;
+                const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                tys[width] = typed.ty;
+                typmods[width] = typed.typmod;
+                field_names[width] = .{};
+                data_types[width] = types.dataTypeOf(typed.ty);
+            }
+            const Composite = struct {
+                sink: @TypeOf(sink),
+                ctx: *const E.Context,
+                oid: u32,
+                data_types: []const types.DataType,
+                typmods: []const i32,
+                fn row(raw: *anyopaque, cells: []const V.Cell) Error!bool {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    var out: V.Text = .{};
+                    var builder = try Io.recordBuilder(&out, self.oid, self.ctx.session);
+                    errdefer builder.discard();
+                    for (cells, 0..) |*cell, index| try builder.append(self.data_types[index], self.typmods[index], cell);
+                    try Io.finishRecord(&builder, self.ctx.session);
+                    const record: V.Cell = .{ .record = out };
+                    return self.sink.row(self.sink.context, &record);
+                }
+            };
+            var composite: Composite = .{ .sink = sink, .ctx = ctx, .oid = oid, .data_types = data_types[0..width], .typmods = typmods[0..width] };
+            return recordRows(ctx, call, f, .{ .tys = tys[0..width], .typmods = typmods[0..width], .names = field_names[0..width] }, .{ .context = &composite, .row = Composite.row });
         }
 
         /// The value / key-value / name rows of every non-record SetFn.
