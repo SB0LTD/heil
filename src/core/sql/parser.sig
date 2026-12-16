@@ -6422,7 +6422,18 @@ pub fn Parser(comptime config: types.Config) type {
             }
             try self.jsonTableColumns(&list);
             var flags: i64 = 0;
-            if (self.rawWord("error") or self.rawWord("empty")) {
+            var bad_behavior: i32 = -1;
+            // NULL / TRUE / FALSE / UNKNOWN / DEFAULT expr ON ERROR: the
+            // binder reports PostgreSQL's "invalid ON ERROR behavior" at it.
+            if (self.isWord("NULL") or self.isWord("TRUE") or self.isWord("FALSE") or self.rawWord("unknown") or self.isWord("DEFAULT")) {
+                bad_behavior = @intCast(self.current.start);
+                if (try self.takeWord("DEFAULT")) {
+                    _ = try self.expression();
+                } else try self.advance();
+                try self.expectWord("ON");
+                if (!try self.takeRaw("error")) return error.Syntax;
+                flags |= 4;
+            } else if (self.rawWord("error") or self.rawWord("empty")) {
                 if (try self.takeRaw("error")) {
                     flags = 1;
                 } else {
@@ -6433,7 +6444,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeRaw("error")) return error.Syntax;
             }
             try self.expectSymbol(.rparen);
-            const node = try self.pool.add(.{ .kind = .function, .func = .json_table, .name = name, .a = context_item, .c = path, .b = list.head, .integer = flags });
+            const node = try self.pool.add(.{ .kind = .function, .func = .json_table, .name = name, .a = context_item, .c = path, .b = list.head, .integer = flags, .typmod = bad_behavior });
             var item = list.head;
             while (item != none) : (item = self.pool.nodes[item].next) try self.pool.raise(node, item);
             return node;
@@ -6901,6 +6912,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 var behavior: ast.JsonTableColumn.Behavior = .unspecified;
                 var expression_node: u16 = none;
+                const behavior_at: u32 = @intCast(@min(self.current.start, 0xffff_ffff));
                 if (try self.takeRaw("error")) {
                     behavior = .error_value;
                 } else if (try self.takeWord("NULL")) {
@@ -6924,10 +6936,12 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("empty")) {
                     if (spec.on_empty != .unspecified or spec.on_error != .unspecified) return error.Syntax;
                     spec.on_empty = behavior;
+                    spec.on_empty_at = behavior_at;
                     column.b = expression_node;
                 } else if (try self.takeRaw("error")) {
                     if (spec.on_error != .unspecified) return error.Syntax;
                     spec.on_error = behavior;
+                    spec.on_error_at = behavior_at;
                     column.c = expression_node;
                 } else return error.Syntax;
             }

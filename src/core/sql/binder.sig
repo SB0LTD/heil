@@ -14895,6 +14895,7 @@ pub fn Binder(comptime config: types.Config) type {
             const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const table = context.node(item.function);
+            if (table.integer & 4 != 0) return fail(context, error.Syntax).message("invalid ON ERROR behavior", .{}).detail("Only EMPTY [ ARRAY ] or ERROR is allowed in the top-level ON ERROR clause.", .{}).position(@intCast(@max(table.typmod, 0))).raise();
             try typeExpr(context, &inner, table.a);
             switch (context.node(table.a).ty) {
                 .jsonb => {},
@@ -14919,6 +14920,35 @@ pub fn Binder(comptime config: types.Config) type {
         /// The members of one JSON_TABLE level: PASSING values, path names,
         /// columns (flattened depth first into the plan's output) and NESTED
         /// levels. Column and path names share one namespace (42712).
+        const JsonBehaviorTarget = enum { scalar, formatted, exists };
+
+        /// transformJsonBehavior's 42601 "invalid ON EMPTY / ON ERROR
+        /// behavior" (for a JSON_TABLE column: "... for column"), at the
+        /// behavior, with the behaviors the target allows.
+        noinline fn invalidJsonBehavior(context: *const Context, on_error: bool, column: ?ast.Ident, target: JsonBehaviorTarget, function_name: []const u8, at: u32) Error {
+            const clause = if (on_error) "ON ERROR" else "ON EMPTY";
+            const allowed = switch (target) {
+                .scalar => "ERROR, NULL, or DEFAULT expression",
+                .formatted => "ERROR, NULL, EMPTY ARRAY, EMPTY OBJECT, or DEFAULT expression",
+                .exists => "ERROR, TRUE, FALSE, or UNKNOWN",
+            };
+            const builder = if (column) |name|
+                fail(context, error.Syntax).message("invalid {s} behavior for column \"{s}\"", .{ clause, toName(context, name).slice() })
+                    .detail("Only {s} is allowed in {s} for {s}.", .{ allowed, clause, switch (target) {
+                    .scalar => "scalar columns",
+                    .formatted => "formatted columns",
+                    .exists => "EXISTS columns",
+                } })
+            else
+                fail(context, error.Syntax).message("invalid {s} behavior", .{clause}).detail("Only {s} is allowed in {s} for {s}.", .{ allowed, clause, function_name });
+            return builder.position(at).raise();
+        }
+
+        /// CheckDuplicateColumnOrPathNames' 42710 at the later name.
+        noinline fn duplicateJsonTableName(context: *const Context, ident: ast.Ident) Error {
+            return fail(context, error.DuplicateAlias).message("duplicate JSON_TABLE column or path name: {s}", .{toName(context, ident).slice()}).position(identStart(ident)).raise();
+        }
+
         fn bindJsonTableMembers(context: *const Context, inner: *Scope, p: *Plan, first: u16, count: *usize, path_names: []V.Name, path_name_count: *usize, depth: usize) Error!void {
             var entry = first;
             while (entry != none) : (entry = context.node(entry).next) {
@@ -14932,8 +14962,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (n.func == .json_table_path_name or n.func == .json_table_nested) {
                     if (n.name.len != 0) {
                         const path_name = toName(context, n.name);
-                        for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
-                        for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
+                        for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return duplicateJsonTableName(context, n.name);
+                        for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return duplicateJsonTableName(context, n.name);
                         if (path_name_count.* == path_names.len) return overList(context, "named paths in one JSON_TABLE", path_names.len, error.StatementTooComplex);
                         path_names[path_name_count.*] = path_name;
                         path_name_count.* += 1;
@@ -14947,8 +14977,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (count.* == config.columns) return over(context, .columns, error.ColumnCapacity);
                 const name = toName(context, n.name);
-                for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
-                for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
+                for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), name.slice())) return duplicateJsonTableName(context, n.name);
+                for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), name.slice())) return duplicateJsonTableName(context, n.name);
                 const spec = ast.JsonTableColumn.decode(n.integer);
                 const B = ast.JsonTableColumn.Behavior;
                 // A domain-typed column (its value type, the domain checked).
@@ -14959,15 +14989,15 @@ pub fn Binder(comptime config: types.Config) type {
                         if (spec.on_empty != .unspecified) return error.Syntax;
                         switch (spec.on_error) {
                             .unspecified, .error_value, .true_value, .false_value, .unknown => {},
-                            else => return error.Syntax,
+                            else => return invalidJsonBehavior(context, true, n.name, .exists, "", spec.on_error_at),
                         }
                     },
                     .regular => {
                         const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or n.cast_type == .json or n.cast_type == .jsonb;
-                        for ([_]B{ spec.on_empty, spec.on_error }) |behavior| switch (behavior) {
+                        for ([_]B{ spec.on_empty, spec.on_error }, 0..) |behavior, at| switch (behavior) {
                             .unspecified, .null_value, .error_value, .default_value => {},
-                            .empty_array, .empty_object => if (!formatted) return error.Syntax,
-                            else => return error.Syntax,
+                            .empty_array, .empty_object => if (!formatted) return invalidJsonBehavior(context, at == 1, n.name, .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
+                            else => return invalidJsonBehavior(context, at == 1, n.name, if (formatted) .formatted else .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
                         };
                         if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return error.Syntax;
                     },
@@ -15194,17 +15224,22 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.node(column.a).ty != .jsonpath and !value.stringType(context.node(column.a).ty)) return error.UndefinedFunction;
             const spec = ast.JsonTableColumn.decode(column.integer);
             const B = ast.JsonTableColumn.Behavior;
+            const function_name: []const u8 = switch (n.integer) {
+                0 => "JSON_EXISTS()",
+                1 => "JSON_VALUE()",
+                else => "JSON_QUERY()",
+            };
             if (spec.kind == .exists) {
                 if (spec.on_empty != .unspecified) return error.Syntax;
                 switch (spec.on_error) {
                     .unspecified, .error_value, .true_value, .false_value, .unknown => {},
-                    else => return error.Syntax,
+                    else => return invalidJsonBehavior(context, true, null, .exists, function_name, spec.on_error_at),
                 }
             } else {
-                for ([_]B{ spec.on_empty, spec.on_error }) |behavior| switch (behavior) {
+                for ([_]B{ spec.on_empty, spec.on_error }, 0..) |behavior, at| switch (behavior) {
                     .unspecified, .null_value, .error_value, .default_value => {},
-                    .empty_array, .empty_object => if (n.integer != 2) return error.Syntax,
-                    else => return error.Syntax,
+                    .empty_array, .empty_object => if (n.integer != 2) return invalidJsonBehavior(context, at == 1, null, .scalar, function_name, if (at == 1) spec.on_error_at else spec.on_empty_at),
+                    else => return invalidJsonBehavior(context, at == 1, null, if (n.integer == 2) .formatted else .scalar, function_name, if (at == 1) spec.on_error_at else spec.on_empty_at),
                 };
                 if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return error.Syntax;
             }

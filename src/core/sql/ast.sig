@@ -351,10 +351,18 @@ pub const JsonTableColumn = struct {
     quotes: Quotes = .unspecified,
     on_empty: Behavior = .unspecified,
     on_error: Behavior = .unspecified,
+    /// Source offsets of the ON EMPTY / ON ERROR behaviors (for errors
+    /// pointing at them; offsets past 2^23 read as 0).
+    on_empty_at: u32 = 0,
+    on_error_at: u32 = 0,
+
+    const position_mask: u64 = (1 << 23) - 1;
 
     pub fn encode(self: JsonTableColumn) i64 {
+        const positions: u64 = (@as(u64, self.on_empty_at & position_mask) << 16) | (@as(u64, self.on_error_at & position_mask) << 39);
         return @as(i64, @intFromEnum(self.kind)) | (@as(i64, @intFromBool(self.format_json)) << 2) | (@as(i64, @intFromEnum(self.wrapper)) << 3) |
-            (@as(i64, @intFromEnum(self.quotes)) << 5) | (@as(i64, @intFromEnum(self.on_empty)) << 8) | (@as(i64, @intFromEnum(self.on_error)) << 12);
+            (@as(i64, @intFromEnum(self.quotes)) << 5) | (@as(i64, @intFromEnum(self.on_empty)) << 8) | (@as(i64, @intFromEnum(self.on_error)) << 12) |
+            @as(i64, @bitCast(positions));
     }
 
     pub fn decode(raw: i64) JsonTableColumn {
@@ -366,6 +374,8 @@ pub const JsonTableColumn = struct {
             .quotes = @enumFromInt(@as(u2, @truncate((word >> 5) & 3))),
             .on_empty = behavior(word >> 8),
             .on_error = behavior(word >> 12),
+            .on_empty_at = @intCast((word >> 16) & position_mask),
+            .on_error_at = @intCast((word >> 39) & position_mask),
         };
     }
 

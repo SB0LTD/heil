@@ -341,6 +341,16 @@ fn regressionLane() !void {
     try row("SELECT a::text AS value FROM JSON_TABLE(jsonb '{\"a\":0}', '$' COLUMNS (a jqd0 PATH '$.a'))", null, .text);
     try row("SELECT a::text AS value FROM JSON_TABLE(jsonb '{\"a\":0}', '$' COLUMNS (a jqnn PATH '$.a'))", "0", .text);
     try fails("SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (a int PATH '$.a' DEFAULT (0::jqd0 + 0) ON EMPTY))", error.TypeMismatch, "could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type", "value for domain jqd0 violates check constraint \"jqd0_check\"", null);
+    // Behavior validity and JSON_TABLE name errors.
+    try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int) NULL ON ERROR)", error.Syntax, "invalid ON ERROR behavior", "Only EMPTY [ ARRAY ] or ERROR is allowed in the top-level ON ERROR clause.", null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int true on empty))", error.Syntax, "invalid ON EMPTY behavior for column \"a\"", "Only ERROR, NULL, or DEFAULT expression is allowed in ON EMPTY for scalar columns.", null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int exists empty object on error))", error.Syntax, "invalid ON ERROR behavior for column \"a\"", "Only ERROR, TRUE, FALSE, or UNKNOWN is allowed in ON ERROR for EXISTS columns.", null);
+    try fails("SELECT JSON_QUERY(jsonb '1', '$' TRUE ON ERROR)", error.Syntax, "invalid ON ERROR behavior", "Only ERROR, NULL, EMPTY ARRAY, EMPTY OBJECT, or DEFAULT expression is allowed in ON ERROR for JSON_QUERY().", null);
+    try fails("SELECT JSON_EXISTS(jsonb '1', '$' DEFAULT 1 ON ERROR)", error.Syntax, "invalid ON ERROR behavior", "Only ERROR, TRUE, FALSE, or UNKNOWN is allowed in ON ERROR for JSON_EXISTS().", null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '\"1.23\"', '$.a' as js2 COLUMNS (js2 int path '$'))", error.DuplicateAlias, "duplicate JSON_TABLE column or path name: js2", null, null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int PATH '$.a' ERROR ON EMPTY)) jt", error.NoSqlJsonItem, "no SQL/JSON item found for specified path of column \"a\"", null, null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '\"a\"', '$' COLUMNS (a float4 EXISTS PATH '$.a'))", error.TypeMismatch, "could not coerce ON ERROR expression (FALSE) to the RETURNING type", "invalid input syntax for type real: \"false\"", null);
+    try fails("SELECT * FROM JSON_TABLE(jsonb '\"err\"', '$' COLUMNS (a int PATH '$' ERROR ON ERROR))", error.InvalidTextRepresentation, "invalid input syntax for type integer: \"err\"", null, null);
     try db.execute("DROP DOMAIN jqd0", &result);
     try db.execute("DROP DOMAIN jqnn", &result);
     try db.execute("DROP DOMAIN jqc2", &result);

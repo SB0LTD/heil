@@ -1035,7 +1035,14 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             // Empty: ON EMPTY (NULL by default); ERROR ON EMPTY raises
             // whatever ON ERROR says (PostgreSQL 18).
             const on_empty = if (spec.on_empty == .unspecified) ast.JsonTableColumn.Behavior.null_value else spec.on_empty;
-            if (on_empty == .error_value) return error.NoSqlJsonItem;
+            if (on_empty == .error_value) {
+                if (state.ctx.session.report) |report| {
+                    if (state.table.func == .json_query_function) {
+                        _ = report.begin(error.NoSqlJsonItem).message("no SQL/JSON item found for specified path", .{});
+                    } else _ = report.begin(error.NoSqlJsonItem).message("no SQL/JSON item found for specified path of column \"{s}\"", .{name});
+                }
+                return error.NoSqlJsonItem;
+            }
             return coercedBehavior(state, n.b, on_empty, false, on_error == .error_value, target);
         }
 
@@ -1104,7 +1111,15 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
 
         /// A JSON text or scalar text through the column type's input.
         fn convertText(text: []const u8, ty: types.Type, typmod: i32, session: *const value.Session) Error!V.Cell {
-            return Io.parse(ty, typmod, text, session);
+            return Io.parse(ty, typmod, text, session) catch |err| {
+                // The input function's own message ("invalid input syntax
+                // for type integer: ...", char(n) lengths).
+                if (session.report) |report| if (!report.describes(err)) {
+                    messages.describeTypmod(report, err, ty, typmod, text.len);
+                    if (!report.describes(err)) messages.describeInput(report, err, ty, text);
+                };
+                return err;
+            };
         }
 
         const ItemCollect = struct { out: *J.Buffer, count: usize = 0 };
