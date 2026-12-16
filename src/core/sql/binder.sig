@@ -20331,7 +20331,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (!self_reference) {
                 const slot = try resolveQualified(context, definition.ref_table.schema, definition.ref_table.name);
                 const table = &context.tables[slot];
-                if (table.relkind != 'r') return error.WrongObjectType;
+                // A partitioned table is referenced through its partitions.
+                if (table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
                 parent = table;
                 parent_columns = table.columns[0..table.column_count];
                 entry.ref_oid = table.oid;
@@ -21621,7 +21622,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var references = false;
                     for (other.constraints[0..other.constraint_count]) |*constraint| {
                         if (constraint.kind != .foreign) continue;
-                        for (out.tables[0..out.count]) |listed| references = references or context.tables[listed].oid == constraint.ref_oid;
+                        for (out.tables[0..out.count]) |listed| references = references or foreignKeyReaches(context, listed, constraint.ref_oid);
                     }
                     if (!references) continue;
                     var at = found;
@@ -21635,10 +21636,13 @@ pub fn Binder(comptime config: types.Config) type {
                     if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
                     out.tables[out.count] = @intCast(slot);
                     out.count += 1;
+                    // A partitioned table's partitions carry its foreign
+                    // key (cloned): the same round finds them; any without
+                    // follow it.
                     if (context.tables[slot].relkind != 'p') continue;
                     var members: [config.tables]usize = undefined;
                     for (try familyOf(context, slot, slots[0..count], &members)) |partition_slot| {
-                        if (truncateListed(&out, partition_slot)) continue;
+                        if (truncateListed(&out, partition_slot) or std.mem.indexOfScalar(usize, round[0..found], partition_slot) != null) continue;
                         if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
                         out.tables[out.count] = @intCast(partition_slot);
                         out.count += 1;
@@ -21646,6 +21650,20 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             };
             return out;
+        }
+
+        /// A foreign key to `ref_oid` reaches listed table slot `listed`
+        /// when it names it or a partitioned ancestor of it (CloneFkReferenced
+        /// gives every partition the constraint).
+        fn foreignKeyReaches(context: *const Context, listed: usize, ref_oid: u32) bool {
+            var current = listed;
+            for (0..config.tables) |_| {
+                const table = &context.tables[current];
+                if (table.oid == ref_oid) return true;
+                if (table.parent == 0 or table.partition.bound == .none) return false;
+                current = visibleOid(context, table.parent) orelse return false;
+            }
+            return false;
         }
 
         fn truncateListed(out: *const Truncate, slot: usize) bool {

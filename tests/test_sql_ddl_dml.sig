@@ -1004,6 +1004,7 @@ pub fn main() !void {
     try regressDml();
     try partitionShapes();
     try satisfiesHashPartition();
+    try referencedPartitions();
     try partitionTrees();
     try partitionIndexes();
     try truncateForeignKeys();
@@ -1504,4 +1505,32 @@ fn satisfiesHashPartition() !void {
     try expect("SELECT COUNT(*) FROM sh0 WHERE NOT satisfies_hash_partition('sh'::regclass, 2, 0, a, b) OR satisfies_hash_partition('sh'::regclass, 2, 1, a, b)", "0");
     try expect("SELECT COUNT(*) FROM sh1 WHERE NOT satisfies_hash_partition('sh'::regclass, 2, 1, a, b)", "0");
     try expect("SELECT satisfies_hash_partition('si'::regclass, 4, 0, VARIADIC ARRAY[0, 0]) = satisfies_hash_partition('si'::regclass, 4, 0, 0, 0)", "t");
+}
+
+/// Foreign keys to a partitioned table (CloneFkReferenced): a key is found
+/// in whichever leaf holds it, deleting it there runs the action, and
+/// TRUNCATE of a partition reaches the referencing tables.
+fn referencedPartitions() !void {
+    reset();
+    try run("CREATE TABLE rp (a INT PRIMARY KEY) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE rp1 PARTITION OF rp FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE rp2 PARTITION OF rp FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE rp21 PARTITION OF rp2 FOR VALUES FROM (10) TO (15)");
+    try run("CREATE TABLE rp3 PARTITION OF rp FOR VALUES FROM (20) TO (30)");
+    try run("INSERT INTO rp VALUES (0), (5), (10), (20), (25)");
+    try run("CREATE TABLE rc (b INT PRIMARY KEY, a INT REFERENCES rp (a) ON DELETE CASCADE)");
+    try run("INSERT INTO rc VALUES (1, 0), (2, 20), (3, 10), (4, 25)");
+    const probe = "SELECT b, a FROM rc ORDER BY b";
+    try rejectsSaying("INSERT INTO rc VALUES (5, 7)", error.ForeignKeyViolation, "insert or update on table \"rc\" violates foreign key constraint \"rc_a_fkey\"", "Key (a)=(7) is not present in table \"rp\".", probe, "1|0;2|20;3|10;4|25");
+    try run("DELETE FROM rp WHERE a = 20");
+    try expect(probe, "1|0;3|10;4|25");
+    try run("DELETE FROM rp1 WHERE a = 0");
+    try expect(probe, "3|10;4|25");
+    try run("CREATE TABLE rn (a INT REFERENCES rp)");
+    try run("INSERT INTO rn VALUES (5)");
+    try rejectsSaying("DELETE FROM rp WHERE a = 5", error.ForeignKeyViolation, "update or delete on table \"rp\" violates foreign key constraint \"rn_a_fkey\" on table \"rn\"", "Key (a)=(5) is still referenced from table \"rn\".", "SELECT a FROM rp ORDER BY a", "5;10;25");
+    try rejectsHinting("TRUNCATE TABLE rp21", error.UnsupportedStatement, "cannot truncate a table referenced in a foreign key constraint", "Table \"rc\" references \"rp21\".", "Truncate table \"rc\" at the same time, or use TRUNCATE ... CASCADE.");
+    try run("TRUNCATE TABLE rp21 CASCADE");
+    try expect(probe, "");
+    try expect("SELECT a FROM rp ORDER BY a", "5;25");
 }

@@ -23338,7 +23338,7 @@ pub fn Database(comptime config: Config) type {
                 for (truncate.tables[0..truncate.count]) |index| listed = listed or index == found.slot;
                 if (listed) continue;
                 for (truncate.tables[0..truncate.count]) |index| {
-                    if (truncateReferences(other, self.tables[index].oid)) {
+                    if (self.truncateReferences(other, index, relations)) {
                         culprit = found.slot;
                         break;
                     }
@@ -23347,16 +23347,27 @@ pub fn Database(comptime config: Config) type {
             const referencing = culprit orelse return;
             const other = &self.tables[referencing];
             for (truncate.tables[0..truncate.count]) |index| {
-                if (!truncateReferences(other, self.tables[index].oid)) continue;
+                if (!self.truncateReferences(other, index, relations)) continue;
                 return self.raiseWith(error.UnsupportedStatement).message("cannot truncate a table referenced in a foreign key constraint", .{})
                     .detail("Table \"{s}\" references \"{s}\".", .{ other.name.slice(), self.tables[index].name.slice() })
                     .hint("Truncate table \"{s}\" at the same time, or use TRUNCATE ... CASCADE.", .{other.name.slice()}).raise();
             }
         }
 
-        fn truncateReferences(table: *const S.Table, oid: u32) bool {
+        /// A foreign key of `table` to listed slot `index` or to a
+        /// partitioned ancestor of it (every partition is referenced).
+        fn truncateReferences(self: *const Self, table: *const S.Table, index: usize, relations: []const K.Found) bool {
             for (table.constraints[0..table.constraint_count]) |*constraint| {
-                if (constraint.kind == .foreign and constraint.ref_oid == oid) return true;
+                if (constraint.kind != .foreign) continue;
+                var current = index;
+                for (0..config.tables) |_| {
+                    const listed = &self.tables[current];
+                    if (listed.oid == constraint.ref_oid) return true;
+                    if (listed.parent == 0 or listed.partition.bound == .none) break;
+                    current = for (relations) |found| {
+                        if (found.kind != 'S' and self.tables[found.slot].oid == listed.parent) break found.slot;
+                    } else break;
+                }
             }
             return false;
         }
@@ -24598,6 +24609,70 @@ pub fn Database(comptime config: Config) type {
         /// a committed live row or one this transaction wrote; another
         /// transaction's uncommitted insert is invisible, a row it is
         /// deleting or updating means waiting for it.
+        /// Whether table slot `index` is a partition (at any depth) of the
+        /// table with OID `ancestor`: a foreign key to a partitioned table
+        /// references every partition of it (PostgreSQL clones it onto
+        /// each, CloneFkReferenced).
+        fn partitionOf(self: *const Self, index: usize, ancestor: u32, snap: Snapshot) bool {
+            var current = index;
+            for (0..config.tables) |_| {
+                const table = &self.tables[current];
+                if (table.parent == 0 or table.partition.bound == .none) return false;
+                if (table.parent == ancestor) return true;
+                current = self.visibleTableSlot(table.parent, snap) orelse return false;
+            }
+            return false;
+        }
+
+        /// `row` of table `from` in the column numbering of table `to` (a
+        /// partition and its ancestor: the same columns by name).
+        fn remapRow(from: *const S.Table, to: *const S.Table, row: *const E.Row, out: *E.Row) void {
+            for (to.columns[0..to.column_count], 0..) |*column, position| {
+                out[position] = .null_value;
+                for (from.columns[0..from.column_count], 0..) |*source, at| {
+                    if (types.same(source.name.slice(), column.name.slice())) {
+                        out[position] = row[at];
+                        break;
+                    }
+                }
+            }
+        }
+
+        const PartitionKey = struct { lookup: KeyLookup, table: usize };
+
+        /// liveKey over a referenced table; a partitioned one is searched in
+        /// its leaf partitions, its key columns matched by name.
+        fn referencedKey(self: *const Self, parent_index: usize, columns: []const S.ColumnNumber, key: *const E.Row, key_columns: []const S.ColumnNumber, snap: Snapshot) PartitionKey {
+            const parent = &self.tables[parent_index];
+            if (parent.relkind != 'p') return .{ .lookup = liveKey(parent, columns, key, key_columns, snap), .table = parent_index };
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            var outcome: PartitionKey = .{ .lookup = .missing, .table = parent_index };
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const leaf = &self.tables[found.slot];
+                if (leaf.relkind == 'p' or !self.partitionOf(found.slot, parent.oid, snap)) continue;
+                var mapped: [S.key_capacity]S.ColumnNumber = undefined;
+                var complete = true;
+                for (columns, 0..) |column, position| {
+                    const name = parent.columns[column].name.slice();
+                    mapped[position] = for (leaf.columns[0..leaf.column_count], 0..) |*candidate, at| {
+                        if (types.same(candidate.name.slice(), name)) break @intCast(at);
+                    } else blk: {
+                        complete = false;
+                        break :blk 0;
+                    };
+                }
+                if (!complete) continue;
+                switch (liveKey(leaf, mapped[0..columns.len], key, key_columns, snap)) {
+                    .found => |version| return .{ .lookup = .{ .found = version }, .table = found.slot },
+                    .wait => |owner| outcome = .{ .lookup = .{ .wait = owner }, .table = found.slot },
+                    .missing => {},
+                }
+            }
+            return outcome;
+        }
+
         fn liveKey(table: *const S.Table, columns: []const S.ColumnNumber, key: *const E.Row, key_columns: []const S.ColumnNumber, snap: Snapshot) KeyLookup {
             var waiting: ?u16 = null;
             for (table.versions[0..table.version_high], 0..) |*version, index| {
@@ -24667,8 +24742,11 @@ pub fn Database(comptime config: Config) type {
             }
             const parent_index = if (constraint.ref_oid == table.oid) table_index else (self.visibleTableSlot(constraint.ref_oid, snap) orelse return error.ForeignKeyViolation);
             if (parent_index != table_index) try self.lockTable(slot, parent_index, .access_share);
-            const parent = &self.tables[parent_index];
-            switch (liveKey(parent, constraint.refColumns(), cells, constraint.keyColumns(), snap)) {
+            const located = self.referencedKey(parent_index, constraint.refColumns(), cells, constraint.keyColumns(), snap);
+            const row_table = located.table;
+            if (row_table != parent_index and row_table != table_index) try self.lockTable(slot, row_table, .access_share);
+            const parent = &self.tables[row_table];
+            switch (located.lookup) {
                 .missing => return error.ForeignKeyViolation,
                 .wait => |owner| {
                     var waits: L.Set = .{};
@@ -24680,10 +24758,10 @@ pub fn Database(comptime config: Config) type {
                     const rowid = parent.rows[parent.versions[version].rowSlot()].rowid;
                     var waits: L.Set = .{};
                     // FOR KEY SHARE, as PostgreSQL's RI check (ddl-dml).
-                    self.locks.rowHolders(parent_index, rowid, slot, .key_share, &waits);
+                    self.locks.rowHolders(row_table, rowid, slot, .key_share, &waits);
                     if (waits.any()) return self.park(slot, waits);
-                    try self.rowLockRoom(slot, parent_index, rowid);
-                    if (try self.locks.grantRow(parent_index, rowid, slot, .key_share)) |granted| try M.recordLock(self, slot, granted);
+                    try self.rowLockRoom(slot, row_table, rowid);
+                    if (try self.locks.grantRow(row_table, rowid, slot, .key_share)) |granted| try M.recordLock(self, slot, granted);
                 },
             }
         }
@@ -24704,35 +24782,55 @@ pub fn Database(comptime config: Config) type {
                 const child_index = found.slot;
                 const child = &self.tables[child_index];
                 for (child.constraints[0..child.constraint_count]) |*constraint| {
-                    if (constraint.kind != .foreign or constraint.ref_oid != parent.oid or constraint.not_enforced) continue;
-                    var has_null = false;
-                    for (constraint.refColumns()) |column| has_null = has_null or old[column] == .null_value;
-                    if (has_null) continue;
-                    if (new) |cells| {
-                        var changed = false;
-                        for (constraint.refColumns()) |column| {
-                            if (@as(V.CellTag, old[column]) != @as(V.CellTag, cells[column]) or V.compare(&old[column], &cells[column]) != 0) changed = true;
+                    if (constraint.kind != .foreign or constraint.not_enforced) continue;
+                    // A key of a partition is a key of the partitioned
+                    // table a foreign key references (in its numbering).
+                    var old_mapped: E.Row = undefined;
+                    var new_mapped: E.Row = undefined;
+                    var old_row = old;
+                    var new_row = new;
+                    if (constraint.ref_oid != parent.oid) {
+                        if (!self.partitionOf(table_index, constraint.ref_oid, snap)) continue;
+                        const ancestor = &self.tables[self.visibleTableSlot(constraint.ref_oid, snap) orelse continue];
+                        remapRow(parent, ancestor, old, &old_mapped);
+                        old_row = &old_mapped;
+                        if (new) |cells| {
+                            remapRow(parent, ancestor, cells, &new_mapped);
+                            new_row = &new_mapped;
                         }
-                        if (!changed) continue;
                     }
-                    const action = if (new == null) constraint.on_delete else constraint.on_update;
-                    if (action == .no_action and constraint.deferrable) {
-                        self.txs[slot].deferred_checks = true;
-                        continue;
-                    }
-                    // NO ACTION and RESTRICT are checked when the statement
-                    // ends: the references may be gone (and for NO ACTION
-                    // the key live again) by then.
-                    if (action == .no_action or action == .restrict) {
-                        self.referencingRows(slot, child_index, constraint, action, old, new, snap) catch |err| {
-                            if (err != error.ForeignKeyViolation) return err;
-                            self.txs[slot].statement_checks = true;
-                        };
-                        continue;
-                    }
-                    try self.referencingRows(slot, child_index, constraint, action, old, new, snap);
+                    try self.referencedConstraintChange(slot, child_index, constraint, old_row, new_row, snap);
                 }
             }
+        }
+
+        fn referencedConstraintChange(self: *Self, slot: u16, child_index: usize, constraint: *const S.Constraint, old: *const E.Row, new: ?*const E.Row, snap: Snapshot) Error!void {
+            var has_null = false;
+            for (constraint.refColumns()) |column| has_null = has_null or old[column] == .null_value;
+            if (has_null) return;
+            if (new) |cells| {
+                var changed = false;
+                for (constraint.refColumns()) |column| {
+                    if (@as(V.CellTag, old[column]) != @as(V.CellTag, cells[column]) or V.compare(&old[column], &cells[column]) != 0) changed = true;
+                }
+                if (!changed) return;
+            }
+            const action = if (new == null) constraint.on_delete else constraint.on_update;
+            if (action == .no_action and constraint.deferrable) {
+                self.txs[slot].deferred_checks = true;
+                return;
+            }
+            // NO ACTION and RESTRICT are checked when the statement
+            // ends: the references may be gone (and for NO ACTION
+            // the key live again) by then.
+            if (action == .no_action or action == .restrict) {
+                self.referencingRows(slot, child_index, constraint, action, old, new, snap) catch |err| {
+                    if (err != error.ForeignKeyViolation) return err;
+                    self.txs[slot].statement_checks = true;
+                };
+                return;
+            }
+            try self.referencingRows(slot, child_index, constraint, action, old, new, snap);
         }
 
         fn referencingRows(self: *Self, slot: u16, child_index: usize, constraint: *const S.Constraint, action: S.ForeignAction, old: *const E.Row, new: ?*const E.Row, snap: Snapshot) Error!void {
@@ -24980,7 +25078,7 @@ pub fn Database(comptime config: Config) type {
                     .foreign => {
                         if (try S.foreignKeySkipped(constraint, cells)) continue;
                         const parent_index = self.visibleTableSlot(constraint.ref_oid, snap) orelse return self.foreignKeyViolation(table, constraint, cells, snap);
-                        if (liveKey(&self.tables[parent_index], constraint.refColumns(), cells, constraint.keyColumns(), snap) == .missing) return self.foreignKeyViolation(table, constraint, cells, snap);
+                        if (self.referencedKey(parent_index, constraint.refColumns(), cells, constraint.keyColumns(), snap).lookup == .missing) return self.foreignKeyViolation(table, constraint, cells, snap);
                     },
                     else => {},
                 }
@@ -24999,31 +25097,54 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S') continue;
                 const child = &self.tables[found.slot];
                 for (child.constraints[0..child.constraint_count], 0..) |*constraint, position| {
-                    if (constraint.kind != .foreign or constraint.ref_oid != table.oid or constraint.not_enforced) continue;
-                    const action = if (new == null) constraint.on_delete else constraint.on_update;
-                    switch (action) {
-                        .cascade, .set_null, .set_default => continue,
-                        .no_action, .restrict => {},
-                    }
-                    if (constraint.deferrable and action == .no_action) {
-                        if (immediate_only and self.deferredNow(slot, child, position)) continue;
-                    } else if (!statement_end) continue;
-                    var has_null = false;
-                    for (constraint.refColumns()) |column| has_null = has_null or old[column] == .null_value;
-                    if (has_null) continue;
-                    if (action == .restrict) {
+                    if (constraint.kind != .foreign or constraint.not_enforced) continue;
+                    // A partition's key is its partitioned ancestor's.
+                    var referenced = table;
+                    var old_mapped: E.Row = undefined;
+                    var new_mapped: E.Row = undefined;
+                    var old_row = old;
+                    var new_row = new;
+                    if (constraint.ref_oid != table.oid) {
+                        const own_slot = self.tableSlotOf(table);
+                        if (!self.partitionOf(own_slot, constraint.ref_oid, snap)) continue;
+                        referenced = &self.tables[self.visibleTableSlot(constraint.ref_oid, snap) orelse continue];
+                        remapRow(table, referenced, old, &old_mapped);
+                        old_row = &old_mapped;
                         if (new) |cells| {
-                            var changed = false;
-                            for (constraint.refColumns()) |column| {
-                                if (@as(V.CellTag, old[column]) != @as(V.CellTag, cells[column]) or V.compare(&old[column], &cells[column]) != 0) changed = true;
-                            }
-                            if (!changed) continue;
+                            remapRow(table, referenced, cells, &new_mapped);
+                            new_row = &new_mapped;
                         }
-                    } else if (liveKey(table, constraint.refColumns(), old, constraint.refColumns(), snap) != .missing) continue;
-                    if (liveKey(child, constraint.keyColumns(), old, constraint.refColumns(), snap) != .missing)
-                        return self.referencedViolation(table, child, constraint, old, action == .restrict);
+                    }
+                    try self.deferredParentConstraint(slot, table, referenced, child, constraint, position, old_row, new_row, immediate_only, statement_end, snap);
                 }
             }
+        }
+
+        fn deferredParentConstraint(self: *Self, slot: u16, table: *const S.Table, referenced: *const S.Table, child: *const S.Table, constraint: *const S.Constraint, position: usize, old: *const E.Row, new: ?*const E.Row, immediate_only: bool, statement_end: bool, snap: Snapshot) Error!void {
+            const action = if (new == null) constraint.on_delete else constraint.on_update;
+            switch (action) {
+                .cascade, .set_null, .set_default => return,
+                .no_action, .restrict => {},
+            }
+            if (constraint.deferrable and action == .no_action) {
+                if (immediate_only and self.deferredNow(slot, child, position)) return;
+            } else if (!statement_end) return;
+            var has_null = false;
+            for (constraint.refColumns()) |column| has_null = has_null or old[column] == .null_value;
+            if (has_null) return;
+            if (action == .restrict) {
+                if (new) |cells| {
+                    var changed = false;
+                    for (constraint.refColumns()) |column| {
+                        if (@as(V.CellTag, old[column]) != @as(V.CellTag, cells[column]) or V.compare(&old[column], &cells[column]) != 0) changed = true;
+                    }
+                    if (!changed) return;
+                }
+            } else if (referenced == table) {
+                if (liveKey(table, constraint.refColumns(), old, constraint.refColumns(), snap) != .missing) return;
+            } else if (self.referencedKey(self.tableSlotOf(referenced), constraint.refColumns(), old, constraint.refColumns(), snap).lookup != .missing) return;
+            if (liveKey(child, constraint.keyColumns(), old, constraint.refColumns(), snap) != .missing)
+                return self.referencedViolation(referenced, child, constraint, old, action == .restrict);
         }
 
         /// Whether constraint `position` of `table` is deferred now in the
