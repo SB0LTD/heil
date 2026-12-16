@@ -1522,8 +1522,8 @@ pub fn Routines(comptime config: types.Config) type {
                 }
                 const known = types.keyword(word, "insert") or types.keyword(word, "update") or types.keyword(word, "delete");
                 if (!known) return if (types.keyword(word, "select") or types.keyword(word, "with") or types.keyword(word, "values")) error.UnsupportedStatement else error.Syntax;
-                // "RETURNING lists are not supported in non-INSTEAD rules".
-                if (!out.instead and try topLevelWord(text, "returning")) return error.UnsupportedStatement;
+                // RETURNING in non-INSTEAD or conditional rules: worded by
+                // Database.ruleReturningList.
                 count += 1;
             }
             if (count == 0) return error.Syntax;

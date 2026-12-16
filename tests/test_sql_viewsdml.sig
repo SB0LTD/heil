@@ -353,7 +353,41 @@ fn updateForms() !void {
     try run("DROP TABLE uf CASCADE");
 }
 
+fn ruleReturning() !void {
+    try run("CREATE TABLE rr_foo (f1 int, f2 text, f3 int DEFAULT 42, f4 int DEFAULT 99)");
+    try run("INSERT INTO rr_foo VALUES (2, 'more')");
+    try run("CREATE TEMP VIEW rr_voo AS SELECT f1, f2 FROM rr_foo");
+    try run("CREATE RULE rr_voo_i AS ON INSERT TO rr_voo DO INSTEAD INSERT INTO rr_foo VALUES (new.*, 57)");
+    try run("INSERT INTO rr_voo VALUES (11, 'zit')");
+    try fails("INSERT INTO rr_voo VALUES (12, 'zoo') RETURNING *, f1*2", "cannot perform INSERT RETURNING on relation \"rr_voo\"", null,
+        "You need an unconditional ON INSERT DO INSTEAD rule with a RETURNING clause.");
+    try fails("CREATE OR REPLACE RULE rr_voo_i AS ON INSERT TO rr_voo DO INSTEAD INSERT INTO rr_foo VALUES (new.*, 57) RETURNING *",
+        "RETURNING list has too many entries", null, null);
+    try fails("CREATE OR REPLACE RULE rr_voo_i AS ON INSERT TO rr_voo DO INSTEAD INSERT INTO rr_foo VALUES (new.*, 57) RETURNING f1",
+        "RETURNING list has too few entries", null, null);
+    try fails("CREATE RULE rr_voo_a AS ON INSERT TO rr_voo DO ALSO INSERT INTO rr_foo VALUES (new.*, 57) RETURNING f1, f2",
+        "RETURNING lists are not supported in non-INSTEAD rules", null, null);
+    try run("CREATE OR REPLACE RULE rr_voo_i AS ON INSERT TO rr_voo DO INSTEAD INSERT INTO rr_foo VALUES (new.*, 57) RETURNING f1, f2");
+    try run("INSERT INTO rr_voo VALUES (13, 'zit2')");
+    try expect("INSERT INTO rr_voo VALUES (14, 'zoo2') RETURNING *", "14|zoo2");
+    try run("CREATE RULE rr_voo_u AS ON UPDATE TO rr_voo DO INSTEAD UPDATE rr_foo SET f1 = new.f1, f2 = new.f2 WHERE f1 = old.f1 RETURNING f1, f2");
+    try run("UPDATE rr_voo SET f1 = f1 + 1 WHERE f2 = 'zoo2'");
+    try expect("UPDATE rr_voo SET f1 = f1 + 1 WHERE f2 = 'zoo2' RETURNING *, f1*2", "16|zoo2|32");
+    try run("CREATE RULE rr_voo_d AS ON DELETE TO rr_voo DO INSTEAD DELETE FROM rr_foo WHERE f1 = old.f1 RETURNING f1, f2");
+    try expect("DELETE FROM rr_voo WHERE f2 = 'zit2' RETURNING f2, f1", "zit2|13");
+    try expect("SELECT f1, f2, f3, f4 FROM rr_foo ORDER BY f1", "2|more|42|99;11|zit|57|99;16|zoo2|57|99");
+    // A table whose INSTEAD rule writes elsewhere.
+    try run("CREATE TABLE rr_hats (hat_name text, hat_color text)");
+    try run("CREATE TABLE rr_data (hat_name text, hat_color text)");
+    try run("CREATE RULE rr_hat_i AS ON INSERT TO rr_hats DO INSTEAD INSERT INTO rr_data VALUES (new.hat_name, upper(new.hat_color)) RETURNING *");
+    try expect("INSERT INTO rr_hats VALUES ('h7', 'black') RETURNING *", "h7|BLACK");
+    try expect("SELECT count(*) FROM rr_hats", "0");
+    try run("DROP TABLE rr_foo CASCADE");
+    try run("DROP TABLE rr_hats, rr_data");
+}
+
 pub fn main() !void {
+    try ruleReturning();
     try updateForms();
     try viewOwner();
     try mergeReturning();

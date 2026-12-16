@@ -6037,6 +6037,9 @@ pub fn Database(comptime config: Config) type {
                 self.ri_len = self.ri_base;
                 self.ri_base = saved_ri_base;
             }
+            // RETURNING rows an INSTEAD rule's action produced (RuleReturn).
+            var rule_staged: ViewStaging = .{};
+            var rule_returned = false;
             const affected: usize = switch (bound.*) {
                 .noop => 0,
                 .create_table => |create| blk: {
@@ -6086,7 +6089,9 @@ pub fn Database(comptime config: Config) type {
                     const actions = try self.ruleEnter(insert.table, '3', snap);
                     defer if (actions) self.ruleLeave();
                     if (try self.insteadNothing(insert.table, '3', insert.returning.count != 0, snap)) {
-                        break :blk if (actions) try self.insertRuleActions(source, insert, snap) else 0;
+                        const returning: ?RuleReturn = if (insert.returning.count != 0) .{ .source = source, .list = &insert.returning, .staged = &rule_staged, .capacity = result.cells.len } else null;
+                        rule_returned = returning != null;
+                        break :blk if (actions) try self.insertRuleActions(source, insert, snap, returning) else 0;
                     }
                     const events: []const u8 = if (upsert) &.{ routine_catalog.tg_insert, routine_catalog.tg_update } else &.{routine_catalog.tg_insert};
                     try self.statementTriggers(insert.table, routine_catalog.tg_before, events, snap);
@@ -6094,7 +6099,7 @@ pub fn Database(comptime config: Config) type {
                     try self.afterTriggers(slot, self.statement_start, if (upsert) &insert.conflict.update.values else null, snap);
                     try self.statementTriggers(insert.table, 0, events, snap);
                     try self.cascadedStatements(snap, null);
-                    if (actions) _ = try self.insertRuleActions(source, insert, snap);
+                    if (actions) _ = try self.insertRuleActions(source, insert, snap, null);
                     break :blk affected;
                 },
                 .update => |*update| blk: {
@@ -6107,8 +6112,13 @@ pub fn Database(comptime config: Config) type {
                     // Rule actions run before the original (B11 wave 4).
                     const actions = try self.ruleEnter(update.table, '2', snap);
                     defer if (actions) self.ruleLeave();
-                    const instead_affected = if (actions) try self.changeRuleActions(source, update.table, '2', update.where, update.from, &update.offsets, &update.values, update, snap) else 0;
-                    if (try self.insteadNothing(update.table, '2', update.returning.count != 0, snap)) break :blk instead_affected;
+                    const update_returns = update.returning.count != 0 and self.ruleKind(update.table, '2', snap) == .everything and self.ruleReturns(update.table, '2', snap);
+                    const update_returning: ?RuleReturn = if (update_returns) .{ .source = source, .list = &update.returning, .staged = &rule_staged, .capacity = result.cells.len } else null;
+                    const instead_affected = if (actions) try self.changeRuleActions(source, update.table, '2', update.where, update.from, &update.offsets, &update.values, update, snap, update_returning) else 0;
+                    if (try self.insteadNothing(update.table, '2', update.returning.count != 0, snap)) {
+                        rule_returned = update_returns;
+                        break :blk instead_affected;
+                    }
                     try self.statementTriggers(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, snap);
                     const affected = try self.updateRows(slot, source, update, snap);
                     try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, snap);
@@ -6121,8 +6131,13 @@ pub fn Database(comptime config: Config) type {
                     try self.lockSources(slot);
                     const actions = try self.ruleEnter(delete.table, '4', snap);
                     defer if (actions) self.ruleLeave();
-                    const instead_affected = if (actions) try self.changeRuleActions(source, delete.table, '4', delete.where, delete.using, &delete.offsets, null, null, snap) else 0;
-                    if (try self.insteadNothing(delete.table, '4', delete.returning.count != 0, snap)) break :blk instead_affected;
+                    const delete_returns = delete.returning.count != 0 and self.ruleKind(delete.table, '4', snap) == .everything and self.ruleReturns(delete.table, '4', snap);
+                    const delete_returning: ?RuleReturn = if (delete_returns) .{ .source = source, .list = &delete.returning, .staged = &rule_staged, .capacity = result.cells.len } else null;
+                    const instead_affected = if (actions) try self.changeRuleActions(source, delete.table, '4', delete.where, delete.using, &delete.offsets, null, null, snap, delete_returning) else 0;
+                    if (try self.insteadNothing(delete.table, '4', delete.returning.count != 0, snap)) {
+                        rule_returned = delete_returns;
+                        break :blk instead_affected;
+                    }
                     try self.statementTriggers(delete.table, routine_catalog.tg_before, &.{routine_catalog.tg_delete}, snap);
                     const affected = try self.deleteRows(slot, source, delete, snap);
                     try self.afterEvents(slot, delete.table, null, &.{routine_catalog.tg_delete}, snap);
@@ -6232,6 +6247,20 @@ pub fn Database(comptime config: Config) type {
                 const tx = &self.txs[slot];
                 self.outcome.mysql_generated_id = tx.mysql_first_generated;
                 self.outcome.mysql_insert_id = if (tx.mysql_first_generated != 0) tx.mysql_first_generated else tx.mysql_explicit_insert_id;
+            }
+            if (rule_returned) {
+                const list: *const B.Returning = switch (bound.*) {
+                    .insert => |*insert| &insert.returning,
+                    .update => |*update| &update.returning,
+                    .delete => |*delete| &delete.returning,
+                    else => unreachable,
+                };
+                var returned: Returned = .{ .count = list.count, .rows = rule_staged.rows, .base = rule_staged.base, .non_null_columns = list.non_null_columns };
+                @memcpy(returned.names[0..list.count], list.names[0..list.count]);
+                @memcpy(returned.types[0..list.count], list.types[0..list.count]);
+                @memcpy(returned.typmods[0..list.count], list.typmods[0..list.count]);
+                self.outcome.returning = returned;
+                return;
             }
             switch (bound.*) {
                 .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap),
@@ -32708,9 +32737,9 @@ pub fn Database(comptime config: Config) type {
             const kind = self.ruleKind(table_index, event, snap);
             if (kind == .none) return false;
             // INSTEAD rules need their own RETURNING (0A000 in PostgreSQL);
-            // a rule action's RETURNING is outside the subset.
+            // the caller stages the rule action's rows (RuleReturn).
             if (returning) {
-                if (self.ruleReturns(table_index, event, snap)) return error.UnsupportedStatement;
+                if (self.ruleReturns(table_index, event, snap)) return kind == .everything;
                 const name = self.tables[table_index].name.slice();
                 return switch (event) {
                     '3' => self.raiseWith(error.UnsupportedStatement).message("cannot perform INSERT RETURNING on relation \"{s}\"", .{name})
@@ -32722,6 +32751,21 @@ pub fn Database(comptime config: Config) type {
                 };
             }
             return kind == .everything;
+        }
+
+        /// Whether one action statement has a RETURNING list.
+        fn ruleTextReturns(text: []const u8) bool {
+            return returningStart(text) != null;
+        }
+
+        /// The offset of a statement's RETURNING keyword.
+        fn returningStart(text: []const u8) ?usize {
+            var cursor = R.Cursor.init(text, 0) catch return null;
+            while (!cursor.atEnd()) {
+                if (cursor.is("returning")) return cursor.current.start;
+                cursor.advance() catch return null;
+            }
+            return null;
         }
 
         /// Whether an INSTEAD rule action of the event has a RETURNING list.
@@ -32769,6 +32813,7 @@ pub fn Database(comptime config: Config) type {
             if (action.len > config.routine_bytes) return error.TextCapacity;
             if (action.len != 0) try self.validateRuleAction(action, definition.event);
             if (action.len != 0) try self.ruleActionColumns(table_index, action, definition.action.start);
+            if (action.len != 0) try self.ruleReturningList(table_index, action, definition.instead, where.len != 0, snap);
             if (self.objects.ruleWriter(table.oid, definition.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const existing = self.objects.findRule(table.oid, definition.name.slice(), snap);
             if (existing != null and !definition.replace) return error.DuplicateObject;
@@ -32917,8 +32962,11 @@ pub fn Database(comptime config: Config) type {
                 const parsed_action = P.parse(text, self.workspace.pool(), .standard) catch continue;
                 if (parsed_action != .insert or parsed_action.insert.source != .values) continue;
                 const pool = self.workspace.pool();
+                // The RETURNING list reads the action's target.
+                const values_end = returningStart(text) orelse text.len;
                 for (pool.nodes[0..pool.len]) |*n| {
                     if (n.kind != .column or n.qualifier.len != 0 or n.star or n.name.len == 0) continue;
+                    if (n.name.span.start >= values_end) continue;
                     const name = identName(text, n.name);
                     const start = base + span.start + (if (n.name.quoted and n.name.span.start != 0) n.name.span.start - 1 else n.name.span.start);
                     const table = &self.tables[table_index];
@@ -32930,6 +32978,46 @@ pub fn Database(comptime config: Config) type {
                     return builder.detail("There are columns named \"{s}\", but they are in tables that cannot be referenced from this part of the query.", .{name.slice()})
                         .hint("Try using a table-qualified name.", .{}).raise();
                 }
+            }
+        }
+
+        /// transformRuleStmt / checkRuleResultList: a rule action's
+        /// RETURNING list belongs to an unconditional INSTEAD rule, one
+        /// action has it, and it has the rule relation's width.
+        fn ruleReturningList(self: *Self, table_index: usize, action: []const u8, instead: bool, conditional: bool, snap: Snapshot) Error!void {
+            var statements: R.Statements = .{ .source = action };
+            var lists: usize = 0;
+            while (try statements.next()) |span| {
+                const text = action[span.start..span.end];
+                const pool = self.workspace.pool();
+                const mark = poolMark(pool);
+                defer poolRestore(pool, mark);
+                const parsed = P.parse(text, pool, .standard) catch continue;
+                const schema: ?ast.Ident, const name: ast.Ident, const list: A.Returning = switch (parsed) {
+                    .insert => |*insert| .{ insert.schema, insert.table, insert.returning },
+                    .update => |*update| .{ update.schema, update.table, update.returning },
+                    .delete => |*delete| .{ delete.schema, delete.table, delete.returning },
+                    else => continue,
+                };
+                if (list.targets.len == 0) continue;
+                if (conditional) return self.raiseWith(error.UnsupportedStatement).message("RETURNING lists are not supported in conditional rules", .{}).raise();
+                if (!instead) return self.raiseWith(error.UnsupportedStatement).message("RETURNING lists are not supported in non-INSTEAD rules", .{}).raise();
+                lists += 1;
+                if (lists > 1) return self.raiseWith(error.UnsupportedStatement).message("cannot have multiple RETURNING lists in a rule", .{}).raise();
+                // `*` stands for the action target's columns.
+                const schema_name = if (schema) |qualifier| identName(text, qualifier) else Name{};
+                const target_name = identName(text, name);
+                const target_width: usize = blk: {
+                    const namespace = (self.relationNamespace(self.session.role, if (schema != null) schema_name.slice() else null, target_name.slice(), snap) catch break :blk 0) orelse break :blk 0;
+                    const found = self.catalog.findIn(namespace, target_name.slice(), snap) orelse break :blk 0;
+                    if (found.kind == 'S') break :blk 0;
+                    break :blk self.tables[found.slot].column_count;
+                };
+                var width: usize = 0;
+                for (pool.returningOf(list.targets)) |item| width += if (item.star) target_width else 1;
+                const wanted = self.tables[table_index].column_count;
+                if (width > wanted) return self.raiseWith(error.InvalidObjectDefinition).message("RETURNING list has too many entries", .{}).raise();
+                if (width < wanted) return self.raiseWith(error.InvalidObjectDefinition).message("RETURNING list has too few entries", .{}).raise();
             }
         }
 
@@ -32969,7 +33057,7 @@ pub fn Database(comptime config: Config) type {
 
         /// One action statement with NEW / OLD of a row of `table_index`,
         /// run as a nested statement under a volatile snapshot.
-        fn ruleStatement(self: *Self, table_index: usize, new: ?*E.Row, old: ?*E.Row, text: []const u8) Error!usize {
+        fn ruleStatement(self: *Self, table_index: usize, new: ?*E.Row, old: ?*E.Row, text: []const u8, capture: ?*R.Capture) Error!usize {
             try self.enterRoutine();
             defer self.routine_depth -= 1;
             self.routine_nested += 1;
@@ -32981,13 +33069,19 @@ pub fn Database(comptime config: Config) type {
             frame.variables.record_table = &self.tables[table_index];
             frame.new = new;
             frame.old = old;
-            return self.routineStatement(&frame, text, null);
+            return self.routineStatement(&frame, text, capture);
         }
+
+        /// Where a statement's RETURNING rows go when an unconditional
+        /// INSTEAD rule with RETURNING replaces it: the rule action's row,
+        /// read as a row of the rule's relation, feeds the statement's own
+        /// RETURNING list (rewriteHandler's RETURNING substitution).
+        const RuleReturn = struct { source: []const u8, list: *const B.Returning, staged: *ViewStaging, capacity: usize };
 
         /// The rule actions of one row: each rule whose qualification holds
         /// runs its statements in order. `count` collects the rows of the
         /// last INSTEAD action of `kind` ('3' INSERT, '2' UPDATE, '4' DELETE).
-        fn applyRuleActions(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*E.Row, kind: u8, count: *RuleCount, snap: Snapshot) Error!void {
+        fn applyRuleActions(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*E.Row, kind: u8, count: *RuleCount, snap: Snapshot, returning: ?RuleReturn) Error!void {
             var list: [config.rules]u8 = undefined;
             const rules = self.ruleActionList(table_index, event, snap, &list);
             for (list[0..rules]) |position| {
@@ -33013,14 +33107,25 @@ pub fn Database(comptime config: Config) type {
                     const text = action[span.start..span.end];
                     // NOTIFY runs once per statement (notifyRuleActions).
                     if (types.keyword(R.firstWordOf(text), "notify")) continue;
-                    const rows = try self.ruleStatement(table_index, new, old, text);
-                    if (!rule.instead) continue;
                     const word = R.firstWordOf(text);
                     const same_kind = switch (kind) {
                         '3' => types.keyword(word, "insert"),
                         '2' => types.keyword(word, "update"),
                         else => types.keyword(word, "delete"),
                     };
+                    // The INSTEAD action with RETURNING answers the
+                    // statement's RETURNING (one row per action run).
+                    var capture: R.Capture = .{};
+                    const returns = returning != null and rule.instead and rule.where.len == 0 and ruleTextReturns(text);
+                    const rows = try self.ruleStatement(table_index, new, old, text, if (returns) &capture else null);
+                    if (returns and capture.rows != 0 and capture.count != 0) {
+                        const out = returning.?;
+                        var row: E.Row = @splat(.null_value);
+                        const width = @min(capture.count, self.tables[table_index].column_count);
+                        for (0..width) |column| row[column] = capture.cells[column];
+                        try self.stageReturning(out.source, out.list, &row, out.staged, out.capacity);
+                    }
+                    if (!rule.instead) continue;
                     if (!same_kind) continue;
                     // A later rule or statement replaces the counted one.
                     if (count.last == null or position != count.kind_rule or index != count.kind_statement) {
@@ -33037,7 +33142,7 @@ pub fn Database(comptime config: Config) type {
         /// INSERT rule actions: the statement's rows are computed again
         /// (PostgreSQL copies the INSERT's expressions into each action),
         /// NEW with the column defaults.
-        fn insertRuleActions(self: *Self, source: []const u8, insert: *const B.Insert, snap: Snapshot) Error!usize {
+        fn insertRuleActions(self: *Self, source: []const u8, insert: *const B.Insert, snap: Snapshot, returning: ?RuleReturn) Error!usize {
             const table = &self.tables[insert.table];
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &insert.defaults, .generated = &insert.generated, .checks = &insert.checks };
@@ -33050,12 +33155,12 @@ pub fn Database(comptime config: Config) type {
                     ctx.tuple[1] = X.rowAt(work, rows, index);
                     var cells: E.Row = undefined;
                     try D.insertedRowDeferred(&ctx, table, &insert.values, derived, &cells);
-                    try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
+                    try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap, returning);
                 }
             } else if (insert.rows == ast.none) {
                 var cells: E.Row = undefined;
                 try D.insertedRowDeferred(&ctx, table, &insert.values, derived, &cells);
-                try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
+                try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap, returning);
             } else {
                 const nodes = &self.workspace.pool().nodes;
                 var row = insert.rows;
@@ -33070,7 +33175,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     var cells: E.Row = undefined;
                     try D.insertedRowDeferred(&ctx, table, &values, derived, &cells);
-                    try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap);
+                    try self.applyRuleActions(insert.table, '3', &cells, null, '3', &count, snap, returning);
                 }
             }
             try self.notifyRuleActions(insert.table, '3', snap);
@@ -33079,7 +33184,7 @@ pub fn Database(comptime config: Config) type {
 
         /// UPDATE / DELETE rule actions, before the original statement:
         /// every row of the table its WHERE keeps (with NEW for UPDATE).
-        fn changeRuleActions(self: *Self, source: []const u8, table_index: usize, event: u8, where: u16, from: u16, offsets: *const [config.relations]u16, values: ?*const [config.columns]u16, update: ?*const B.Update, snap: Snapshot) Error!usize {
+        fn changeRuleActions(self: *Self, source: []const u8, table_index: usize, event: u8, where: u16, from: u16, offsets: *const [config.relations]u16, values: ?*const [config.columns]u16, update: ?*const B.Update, snap: Snapshot, returning: ?RuleReturn) Error!usize {
             const table = &self.tables[table_index];
             var ctx = self.evalContext(source);
             const joined = try self.joinedRows(source, from, offsets, snap);
@@ -33097,8 +33202,8 @@ pub fn Database(comptime config: Config) type {
                     const derived: D.Derived = .{ .defaults = &bound.defaults, .generated = &bound.generated, .checks = &bound.checks };
                     var new: E.Row = undefined;
                     try D.updatedRowDeferred(&ctx, table, assigned, derived, &old, &new);
-                    try self.applyRuleActions(table_index, event, &new, &old, event, &count, snap);
-                } else try self.applyRuleActions(table_index, event, null, &old, event, &count, snap);
+                    try self.applyRuleActions(table_index, event, &new, &old, event, &count, snap, returning);
+                } else try self.applyRuleActions(table_index, event, null, &old, event, &count, snap, returning);
             }
             try self.notifyRuleActions(table_index, event, snap);
             return count.total;
@@ -33118,7 +33223,7 @@ pub fn Database(comptime config: Config) type {
                     const text = action[span.start..span.end];
                     if (!types.keyword(R.firstWordOf(text), "notify")) continue;
                     try self.session.checkpoint();
-                    _ = try self.ruleStatement(table_index, null, null, text);
+                    _ = try self.ruleStatement(table_index, null, null, text, null);
                 }
             }
         }
@@ -33159,10 +33264,11 @@ pub fn Database(comptime config: Config) type {
                 .merge => |*merge| .{ merge.table.schema, merge.table.name },
                 else => return null,
             };
-            if (schema == null and !self.session.public_schema_on_path) return null;
             const schema_name = if (schema) |qualifier| identName(original, qualifier) else Name{};
-            const namespace = (self.namespaceForUsage(self.session.role, if (schema != null) schema_name.slice() else null, snap) catch return null) orelse return null;
-            const found = self.catalog.findIn(namespace, identName(original, name).slice(), snap) orelse return null;
+            const relation_name = identName(original, name);
+            // An unqualified name searches pg_temp first, then the path.
+            const namespace = (self.relationNamespace(self.session.role, if (schema != null) schema_name.slice() else null, relation_name.slice(), snap) catch return null) orelse return null;
+            const found = self.catalog.findIn(namespace, relation_name.slice(), snap) orelse return null;
             return if (found.kind == 'v') found.slot else null;
         }
 
@@ -33358,6 +33464,13 @@ pub fn Database(comptime config: Config) type {
             staged.rows += 1;
         }
 
+        /// The view statement's RETURNING when an unconditional INSTEAD rule
+        /// answers it (its INSTEAD OF triggers stage their own rows).
+        fn ruleReturn(source: []const u8, list: *const B.Returning, staged: *ViewStaging, capacity: usize, plan: ViewPlan) ?RuleReturn {
+            if (list.count == 0 or plan.rules != .everything) return null;
+            return .{ .source = source, .list = list, .staged = staged, .capacity = capacity };
+        }
+
         /// How a view statement runs: INSTEAD OF triggers, rules, or both.
         const ViewPlan = struct { triggers: bool, rules: RuleKind, rule_event: u8 };
 
@@ -33375,14 +33488,14 @@ pub fn Database(comptime config: Config) type {
         /// INSERT, before it for UPDATE / DELETE, as PostgreSQL orders the
         /// action queries) and the INSTEAD OF triggers unless a rule
         /// replaces the row. True when a trigger processed the row.
-        fn viewRow(self: *Self, view: usize, event: u8, new: ?*E.Row, old: ?*E.Row, plan: ViewPlan, count: *RuleCount, snap: Snapshot) Error!bool {
-            if (event != tg.tg_insert) try self.applyRuleActions(view, plan.rule_event, new, old, plan.rule_event, count, snap);
+        fn viewRow(self: *Self, view: usize, event: u8, new: ?*E.Row, old: ?*E.Row, plan: ViewPlan, count: *RuleCount, snap: Snapshot, returning: ?RuleReturn) Error!bool {
+            if (event != tg.tg_insert) try self.applyRuleActions(view, plan.rule_event, new, old, plan.rule_event, count, snap, returning);
             var processed = false;
             if (plan.triggers and plan.rules != .everything) {
                 const replaced = plan.rules == .conditional and try self.ruleSkips(view, plan.rule_event, new, old, snap);
                 if (!replaced) processed = try self.insteadRow(view, event, new, old, snap);
             }
-            if (event == tg.tg_insert) try self.applyRuleActions(view, plan.rule_event, new, old, plan.rule_event, count, snap);
+            if (event == tg.tg_insert) try self.applyRuleActions(view, plan.rule_event, new, old, plan.rule_event, count, snap, returning);
             return processed;
         }
 
@@ -33422,14 +33535,14 @@ pub fn Database(comptime config: Config) type {
                     ctx.tuple[1] = X.rowAt(work, rows, index);
                     var cells: E.Row = undefined;
                     try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
-                    if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) continue;
+                    if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
             } else if (insert.rows == ast.none) {
                 var cells: E.Row = undefined;
                 try D.insertedRow(&ctx, table, &insert.values, derived, &cells);
-                if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) {
+                if (try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) {
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
@@ -33447,7 +33560,7 @@ pub fn Database(comptime config: Config) type {
                     }
                     var cells: E.Row = undefined;
                     try D.insertedRow(&ctx, table, &values, derived, &cells);
-                    if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap)) continue;
+                    if (!try self.viewRow(view, tg.tg_insert, &cells, null, plan, count, snap, ruleReturn(source, &insert.returning, staged, capacity, plan))) continue;
                     affected += 1;
                     try self.stageReturning(source, &insert.returning, &cells, staged, capacity);
                 }
@@ -33470,7 +33583,7 @@ pub fn Database(comptime config: Config) type {
                 if (!try self.keepJoined(&ctx, update.where, joined, &old)) continue;
                 var new: E.Row = undefined;
                 try D.updatedRow(&ctx, table, &update.values, derived, &old, &new);
-                if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap)) continue;
+                if (!try self.viewRow(view, tg.tg_update, &new, &old, plan, count, snap, ruleReturn(source, &update.returning, staged, capacity, plan))) continue;
                 affected += 1;
                 try self.stageReturning(source, &update.returning, &new, staged, capacity);
             }
@@ -33490,7 +33603,7 @@ pub fn Database(comptime config: Config) type {
                 for (0..table.column_count) |column| old[column] = row[column];
                 if (!try self.keepJoined(&ctx, delete.where, joined, &old)) continue;
                 var kept = old;
-                if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap)) continue;
+                if (!try self.viewRow(view, tg.tg_delete, null, &kept, plan, count, snap, ruleReturn(source, &delete.returning, staged, capacity, plan))) continue;
                 affected += 1;
                 try self.stageReturning(source, &delete.returning, &old, staged, capacity);
             }
