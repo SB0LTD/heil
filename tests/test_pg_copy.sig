@@ -1096,6 +1096,37 @@ fn preparedStatements() !void {
     _ = try a.query("SELECT count(*) FROM pg_prepared_statements");
     try check(a.session.result.row(0)[0].integer == 0);
     try quiet(store);
+    try sequenceDescribe(a);
+}
+
+/// The three catalog queries psql 18 sends for \d of a sequence (the
+/// table-info one split for this contract's 4-column projection limit).
+fn sequenceDescribe(a: *Client) !void {
+    _ = try a.query("create table psql_serial_tab (id serial)");
+    _ = try a.query("CREATE SEQUENCE sequence_test4");
+    const qs = [_][]const u8{
+        "SELECT c.oid, n.nspname, c.relname FROM pg_catalog.pg_class c\n     LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace\nWHERE c.relname OPERATOR(pg_catalog.~) '^(psql_serial_tab_id_seq)$' COLLATE pg_catalog.default\n  AND pg_catalog.pg_table_is_visible(c.oid)\nORDER BY 2, 3;",
+        "SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules FROM pg_catalog.pg_class c\n LEFT JOIN pg_catalog.pg_class tc ON (c.reltoastrelid = tc.oid)\nLEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid)\nWHERE c.oid = 'psql_serial_tab_id_seq'::regclass;",
+        "SELECT c.relhastriggers, c.relrowsecurity, c.relforcerowsecurity, false AS relhasoids FROM pg_catalog.pg_class c WHERE c.oid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT c.relispartition, '', c.reltablespace, CASE WHEN c.reloftype = 0 THEN '' ELSE c.reloftype::pg_catalog.regtype::pg_catalog.text END FROM pg_catalog.pg_class c WHERE c.oid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT c.relpersistence, c.relreplident, am.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am am ON (c.relam = am.oid) WHERE c.oid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT pg_catalog.format_type(seqtypid, NULL) AS \"Type\", seqstart AS \"Start\", seqmin AS \"Minimum\", seqmax AS \"Maximum\" FROM pg_catalog.pg_sequence WHERE seqrelid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT seqincrement AS \"Increment\", CASE WHEN seqcycle THEN 'yes' ELSE 'no' END AS \"Cycles?\", seqcache AS \"Cache\" FROM pg_catalog.pg_sequence WHERE seqrelid = 'psql_serial_tab_id_seq'::regclass",
+        "SELECT pg_catalog.quote_ident(nspname) || '.' ||\n   pg_catalog.quote_ident(relname) || '.' ||\n   pg_catalog.quote_ident(attname),\n   d.deptype\nFROM pg_catalog.pg_class c\nINNER JOIN pg_catalog.pg_depend d ON c.oid=d.refobjid\nINNER JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace\nINNER JOIN pg_catalog.pg_attribute a ON (\n a.attrelid=c.oid AND\n a.attnum=d.refobjsubid)\nWHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass\n AND d.refclassid='pg_catalog.pg_class'::pg_catalog.regclass\n AND d.objid='psql_serial_tab_id_seq'::regclass\n AND d.deptype IN ('a', 'i')",
+        "SELECT pg_catalog.format_type(seqtypid, NULL) FROM pg_catalog.pg_sequence WHERE seqrelid = 'sequence_test4'::regclass",
+    };
+    _ = try a.query("SELECT 'psql_serial_tab_id_seq'::regclass::oid");
+    const oid = a.session.result.row(0)[0].integer;
+    var qb: [512]u8 = undefined;
+    // psql's quoted-literal OIDs.
+    var bytes = try a.query(try std.fmt.bufPrint(&qb, "SELECT pg_catalog.format_type(seqtypid, NULL) FROM pg_catalog.pg_sequence WHERE seqrelid = '{d}';", .{oid}));
+    try check(sqlstate(bytes) == null and a.session.result.row_count == 1 and equal(a.session.result.row(0)[0].text.slice(), "integer"));
+    bytes = try a.query(try std.fmt.bufPrint(&qb, "SELECT d.deptype FROM pg_catalog.pg_depend d WHERE d.classid='pg_catalog.pg_class'::pg_catalog.regclass AND d.objid='{d}' AND d.deptype IN ('a', 'i')", .{oid}));
+    try check(sqlstate(bytes) == null and a.session.result.row_count == 1);
+    for (qs) |q| {
+        bytes = try a.query(q);
+        try check(sqlstate(bytes) == null and a.session.result.row_count == 1);
+    }
 }
 
 /// COPY FROM into a table slot past 255 (temporary tables take the last
