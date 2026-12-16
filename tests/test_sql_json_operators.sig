@@ -333,6 +333,15 @@ fn regressionLane() !void {
     try row("SELECT JSON_VALUE(jsonb '12', '$' RETURNING jqc2)::text AS value", null, .text);
     try fails("SELECT JSON_VALUE(jsonb '123', '$' RETURNING jqc2 ERROR ON ERROR)", error.StringDataRightTruncation, "value too long for type character(2)", null, null);
     try fails("SELECT JSON_VALUE(jsonb '[\"1\"]', '$[*]' RETURNING record)", error.UnsupportedStatement, "returning pseudo-types is not supported in SQL/JSON functions", null, null);
+    // JSON_TABLE domain-typed columns.
+    try db.execute("CREATE DOMAIN jqd0 AS int CHECK (VALUE <> 0)", &result);
+    try fails("SELECT a FROM JSON_TABLE(jsonb '{\"a\":1}', '$' COLUMNS (a jqd0 EXISTS PATH '$.b'))", error.TypeMismatch, "could not coerce ON ERROR expression (FALSE) to the RETURNING type", "value for domain jqd0 violates check constraint \"jqd0_check\"", null);
+    try fails("SELECT a FROM JSON_TABLE(jsonb '{\"a\":1}', '$' COLUMNS (a jqd0 EXISTS PATH '$.b' ERROR ON ERROR))", error.CheckViolation, "value for domain jqd0 violates check constraint \"jqd0_check\"", null, null);
+    try row("SELECT a::text AS value FROM JSON_TABLE(jsonb '{\"a\":1}', '$' COLUMNS (a jqd0 EXISTS PATH '$.b' TRUE ON ERROR))", "1", .text);
+    try row("SELECT a::text AS value FROM JSON_TABLE(jsonb '{\"a\":0}', '$' COLUMNS (a jqd0 PATH '$.a'))", null, .text);
+    try row("SELECT a::text AS value FROM JSON_TABLE(jsonb '{\"a\":0}', '$' COLUMNS (a jqnn PATH '$.a'))", "0", .text);
+    try fails("SELECT * FROM JSON_TABLE('{}', '$' COLUMNS (a int PATH '$.a' DEFAULT (0::jqd0 + 0) ON EMPTY))", error.TypeMismatch, "could not coerce ON EMPTY expression (DEFAULT) to the RETURNING type", "value for domain jqd0 violates check constraint \"jqd0_check\"", null);
+    try db.execute("DROP DOMAIN jqd0", &result);
     try db.execute("DROP DOMAIN jqnn", &result);
     try db.execute("DROP DOMAIN jqc2", &result);
     // jsonb_populate_record_valid: field errors caught softly.

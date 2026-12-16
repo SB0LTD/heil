@@ -14951,6 +14951,8 @@ pub fn Binder(comptime config: types.Config) type {
                 for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
                 const spec = ast.JsonTableColumn.decode(n.integer);
                 const B = ast.JsonTableColumn.Behavior;
+                // A domain-typed column (its value type, the domain checked).
+                if (n.star and spec.kind != .ordinality) try bindJsonReturningUserType(context, n);
                 switch (spec.kind) {
                     .ordinality => {},
                     .exists => {

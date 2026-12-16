@@ -6580,9 +6580,19 @@ pub fn Parser(comptime config: types.Config) type {
                 column.integer = spec.encode();
                 return self.pool.add(column);
             }
-            const type_spec = try self.typeName();
-            column.cast_type = type_spec.ty;
-            column.typmod = type_spec.typmod;
+            if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                const type_spec = try self.typeName();
+                column.cast_type = type_spec.ty;
+                column.typmod = type_spec.typmod;
+            } else {
+                // A user type (a domain): `qualifier` names it, `star`
+                // marks it; the binder resolves it.
+                const named = try self.qualifiedName();
+                if (named.schema != null or self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                column.qualifier = named.name;
+                column.star = true;
+                column.cast_type = .unknown;
+            }
             if (try self.takeRaw("exists")) spec.kind = .exists;
             if (spec.kind == .regular and try self.takeRaw("format")) {
                 if (!try self.takeRaw("json")) return error.Syntax;
