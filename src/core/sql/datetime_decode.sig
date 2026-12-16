@@ -1460,7 +1460,8 @@ pub fn decodeTimeOnly(fields: *Fields, ctx: *const Context, want_tz: bool) Outco
         if (fmask & m(DTZMOD) != 0) return .{ .failed = .bad_format };
         var probe: Tm = undefined;
         if ((fmask & date_m) == 0) {
-            probe = currentTm(ctx) orelse return .{ .failed = .clock_unavailable };
+            // A session zone with one offset needs no date (and no clock).
+            probe = currentTm(ctx) orelse if (temporal.fixedOffset(ctx.zone)) Tm{ .year = 2000, .mon = 1, .mday = 1 } else return .{ .failed = .clock_unavailable };
         } else {
             if ((fmask & date_m) != date_m) return .{ .failed = .bad_format };
             probe = .{ .year = tm.year, .mon = tm.mon, .mday = tm.mday };
@@ -1571,11 +1572,12 @@ pub fn timestampIn(text: []const u8, with_zone: bool, ctx: *const Context) Times
 pub fn timeIn(text: []const u8, with_zone: bool, ctx: *const Context) TimeResult {
     var fields: Fields = .{};
     if (!parseFields(text, date_work, &fields)) return .{ .failed = .syntax };
-    const decoded = switch (decodeTimeOnly(&fields, ctx, true)) {
+    // time_in ignores the zone DecodeTimeOnly resolves, and resolving a
+    // zone with no date reads the clock: only timetz asks for it.
+    const decoded = switch (decodeTimeOnly(&fields, ctx, with_zone)) {
         .ok => |d| d,
         .failed => |f| return .{ .failed = inputFailure(f) },
     };
-    _ = with_zone;
     const tm = decoded.tm;
     const us = (((tm.hour * 60) + tm.min) * 60 + tm.sec) * temporal.usecs_per_second + tm.fsec;
     return .{ .ok = .{ .us = us, .zone = decoded.tz } };

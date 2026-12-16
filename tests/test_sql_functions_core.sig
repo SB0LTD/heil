@@ -806,7 +806,7 @@ fn formatting() void {
     rejects("SELECT to_date('2025-13-01','YYYY-MM-DD')",error.DatetimeFieldOverflow);
     rejects("SELECT to_date('abcd-01-01','YYYY-MM-DD')",error.InvalidDatetimeFormat);
     rejects("SELECT to_date('Foo 2025','Mon YYYY')",error.InvalidDatetimeFormat);
-    rejects("SELECT to_date('2025-03-15','IYYY-MM-DD')",error.UnsupportedStatement);
+    rejects("SELECT to_date('2025-03-15','IYYY-MM-DD')",error.InvalidDatetimeFormat);
     rejects("SELECT to_timestamp('13 PM','HH12 PM')",error.InvalidDatetimeFormat);
     rejects("SELECT to_timestamp('2000    JUN','FXYYYY MON')",error.InvalidDatetimeFormat);
     rejects("SELECT to_timestamp('12:61','HH24:MI')",error.DatetimeFieldOverflow);
