@@ -213,6 +213,9 @@ pub fn Explain(comptime config: types.Config) type {
             width: f64 = 0,
             cost: planner.Cost = .{},
             binary_cache: bool = false,
+            /// Family members whose columns this subtree's quals print by
+            /// the member's refname (FamilyMember index, 0xff none).
+            aliases: [4]u8 = @splat(0xff),
         };
 
         pub const pkey_index: u16 = 0xfffe;
@@ -239,6 +242,15 @@ pub fn Explain(comptime config: types.Config) type {
         };
 
         /// What a FROM item of a plan became in the current planner.
+        const max_family = 128;
+        const FamilyMember = struct {
+            plan: u16,
+            item: u8,
+            slot: usize,
+            root: usize,
+            name: u8 = 0xff,
+        };
+
         const Mapping = struct {
             rel: u8 = planner.no_rel,
             flattened: bool = false,
@@ -287,6 +299,14 @@ pub fn Explain(comptime config: types.Config) type {
         /// While printing a scan's quals: its FROM item.
         local_plan: u16 = none,
         local_item: u8 = 0xff,
+        /// Members of partitioned / inheritance families (appendrels), in
+        /// PostgreSQL's order, each with its child refname.
+        fam: [max_family]FamilyMember = undefined,
+        fam_count: u16 = 0,
+        /// While printing: the members a node's quals name (partitionwise
+        /// joins print t1_1.a for the family t1).
+        alias_stack: [16]u8 = undefined,
+        alias_depth: u8 = 0,
 
         fn plan(self: *const Self, id: u16) *const B.Plan {
             return &self.plans.items[id];
@@ -481,6 +501,262 @@ pub fn Explain(comptime config: types.Config) type {
                 }
                 // Sublink blocks: their parent for correlation levels.
                 self.sublinkParents(id, &seen, &queue, &tail);
+            }
+            // Child relations come last in the range table.
+            for (0..@min(self.plans.len, max_plans)) |id| {
+                const p = self.plan(@intCast(id));
+                if (p.set_op != .none) continue;
+                for (p.sources[0..@min(p.source_count, max_items)], 0..) |*s, item| {
+                    if (!s.family or s.plan == none) continue;
+                    self.nameFamily(@intCast(id), @intCast(item), s.plan);
+                }
+            }
+        }
+
+        // ---- families (appendrels) ----------------------------------------------
+
+        fn familyLeaves(self: *const Self, plan_id: u16, out: []usize, count: *usize) void {
+            if (plan_id == none or plan_id >= self.plans.len) return;
+            const p = self.plan(plan_id);
+            if (p.set_op != .none) {
+                self.familyLeaves(p.left, out, count);
+                self.familyLeaves(p.right, out, count);
+                return;
+            }
+            if (p.source_count != 1) return;
+            const t = p.sources[0].table orelse return;
+            if (count.* == out.len) return;
+            out[count.*] = t;
+            count.* += 1;
+        }
+
+        fn slotOfOid(self: *const Self, oid: u32) ?usize {
+            if (oid == 0) return null;
+            for (self.tables, 0..) |*table, slot| if (table.live and table.oid == oid) return slot;
+            return null;
+        }
+
+        fn descends(self: *const Self, slot: usize, ancestor: usize) bool {
+            var at = slot;
+            var depth: usize = 0;
+            while (depth < 32) : (depth += 1) {
+                if (at == ancestor) return true;
+                at = self.slotOfOid(self.tables[at].parent) orelse return false;
+            }
+            return false;
+        }
+
+        /// The member of `root`'s family directly under it on `slot`'s path.
+        fn topMember(self: *const Self, slot: usize, root: usize) usize {
+            var at = slot;
+            var depth: usize = 0;
+            while (depth < 32) : (depth += 1) {
+                const above = self.slotOfOid(self.tables[at].parent) orelse return at;
+                if (above == root) return at;
+                at = above;
+            }
+            return at;
+        }
+
+        fn cellInt(cell: *const V.Cell) ?i64 {
+            return switch (cell.*) {
+                .integer => |v| v,
+                .date => |v| v,
+                else => null,
+            };
+        }
+
+        /// A partition's sort position: its range's lower bound, its list's
+        /// least value; the default partition last.
+        fn boundKey(self: *const Self, slot: usize) i64 {
+            const part = &self.tables[slot].partition;
+            switch (part.bound) {
+                .range => {
+                    if (part.unbounded & 1 != 0) return std.math.minInt(i64);
+                    return cellInt(&part.values[0]) orelse 0;
+                },
+                .list => {
+                    var least: i64 = std.math.maxInt(i64) - 1;
+                    for (part.values[0..@min(part.count, part.values.len)]) |*v| {
+                        if (cellInt(v)) |x| least = @min(least, x);
+                    }
+                    return least;
+                },
+                .default => return std.math.maxInt(i64),
+                .none => return 0,
+            }
+        }
+
+        const LeafOrder = struct {
+            explain: *const Self,
+            root: usize,
+            fn less(context: LeafOrder, a: usize, b: usize) bool {
+                const e = context.explain;
+                const ta = e.topMember(a, context.root);
+                const tb = e.topMember(b, context.root);
+                const ka = e.boundKey(ta);
+                const kb = e.boundKey(tb);
+                if (ka != kb) return ka < kb;
+                if (ta != tb) return e.tables[ta].oid < e.tables[tb].oid;
+                const la = e.boundKey(a);
+                const lb = e.boundKey(b);
+                if (la != lb) return la < lb;
+                return e.tables[a].oid < e.tables[b].oid;
+            }
+        };
+
+        fn nameFamily(self: *Self, plan_id: u16, item: u8, union_plan: u16) void {
+            var leaves: [64]usize = undefined;
+            var count: usize = 0;
+            self.familyLeaves(union_plan, &leaves, &count);
+            if (count == 0) return;
+            // The root: the lowest ancestor of the first leaf every leaf
+            // descends from (the leaf's parent for a lone partition).
+            var root = leaves[0];
+            var depth: usize = 0;
+            while (depth < 32) : (depth += 1) {
+                var all = count > 1 or self.tables[root].relkind == 'p';
+                if (count > 1) for (leaves[0..count]) |leaf| {
+                    if (!self.descends(leaf, root)) all = false;
+                };
+                if (all and (count > 1 or root != leaves[0])) break;
+                root = self.slotOfOid(self.tables[root].parent) orelse break;
+            }
+            if (self.tables[root].relkind == 'p') {
+                std.mem.sort(usize, leaves[0..count], LeafOrder{ .explain = self, .root = root }, LeafOrder.less);
+            }
+            const parent_name = self.refname[plan_id][item];
+            var base: V.Name = .{};
+            if (parent_name != 0xff) {
+                const text = self.names[parent_name].slice();
+                @memcpy(base.bytes[0..text.len], text);
+                base.len = text.len;
+            }
+            for (leaves[0..count]) |leaf| {
+                if (self.fam_count == max_family) return;
+                self.fam[self.fam_count] = .{ .plan = plan_id, .item = item, .slot = leaf, .root = root, .name = self.uniqueName(base.slice()) };
+                self.fam_count += 1;
+            }
+        }
+
+        /// Whether a restriction `column op constant` on the partition key
+        /// excludes partition `slot` (plan-time pruning).
+        fn pruned(self: *const Self, js: *const JoinState, r: u8, slot: usize, root: usize) bool {
+            const parent = &self.tables[root];
+            if (parent.relkind != 'p' or parent.partition.strategy == .none) return false;
+            const key: u16 = @intCast(parent.partition.key);
+            const part = &self.tables[self.topMember(slot, root)].partition;
+            for (js.restrict[0..js.restrict_count]) |*rs| {
+                if (rs.rel != r) continue;
+                const n = self.nd(rs.ref.node);
+                if (n.kind != .binary) continue;
+                var op = n.op;
+                var column = n.a;
+                var value = n.b;
+                if (self.baseColumn(rs.ref.plan, column) == null) {
+                    column = n.b;
+                    value = n.a;
+                    op = switch (op) {
+                        .lt => .gt,
+                        .le => .ge,
+                        .gt => .lt,
+                        .ge => .le,
+                        else => op,
+                    };
+                }
+                const c = self.baseColumn(rs.ref.plan, column) orelse continue;
+                if (c.rel != r or c.column != key) continue;
+                const v = self.constInt(value) orelse continue;
+                switch (part.bound) {
+                    .range => {
+                        const lo: ?i64 = if (part.unbounded & 1 != 0) null else cellInt(&part.values[0]);
+                        const hi: ?i64 = if (part.unbounded & 2 != 0) null else cellInt(&part.values[1]);
+                        switch (op) {
+                            .eq => {
+                                if (lo != null and v < lo.?) return true;
+                                if (hi != null and v >= hi.?) return true;
+                            },
+                            .lt => if (lo != null and lo.? >= v) return true,
+                            .le => if (lo != null and lo.? > v) return true,
+                            .gt => if (hi != null and hi.? <= v +| 1) return true,
+                            .ge => if (hi != null and hi.? <= v) return true,
+                            else => {},
+                        }
+                    },
+                    .list => if (op == .eq) {
+                        var found = false;
+                        for (part.values[0..@min(part.count, part.values.len)]) |*cell| {
+                            if (cellInt(cell)) |x| {
+                                if (x == v) found = true;
+                            } else found = true;
+                        }
+                        if (!found) return true;
+                    },
+                    else => {},
+                }
+            }
+            return false;
+        }
+
+        fn constInt(self: *const Self, root: u16) ?i64 {
+            if (root == none) return null;
+            const n = self.nd(root);
+            return switch (n.kind) {
+                .int_literal => n.integer,
+                .cast => self.constInt(n.a),
+                else => null,
+            };
+        }
+
+        /// The appendrel's members: pruned, sized, their indexes matched.
+        fn finishFamily(self: *Self, js: *JoinState, r: u8) Error!void {
+            const rel = &js.planner.rels[r];
+            const plan_id = js.rel_plan[r];
+            const item = js.rel_item[r];
+            rel.first_member = js.planner.member_total;
+            rel.member_count = 0;
+            var tuples: f64 = 0;
+            var scheme: u32 = 0;
+            var single_level = true;
+            var root: usize = 0;
+            var any = false;
+            for (self.fam[0..self.fam_count], 0..) |*fm, fi| {
+                if (fm.plan != plan_id or fm.item != item) continue;
+                root = fm.root;
+                any = true;
+                const top = self.topMember(fm.slot, fm.root);
+                if (top != fm.slot) single_level = false;
+                const part = &self.tables[fm.slot].partition;
+                scheme = scheme *% 31 +% @as(u32, @intFromEnum(part.bound)) *% 7 +% @as(u32, @truncate(@as(u64, @bitCast(self.boundKey(fm.slot)))));
+                if (self.pruned(js, r, fm.slot, fm.root)) continue;
+                const ti = self.tableInfo(fm.slot);
+                const table = &self.tables[fm.slot];
+                var width: f64 = 0;
+                for (0..table.column_count) |c| if (js.used[r] & (@as(u64, 1) << @intCast(@min(c, 63))) != 0) {
+                    width += self.columnStat(fm.slot, @intCast(c)).width;
+                };
+                const saved = rel.*;
+                rel.kind = .table;
+                rel.tuples = ti.tuples;
+                rel.pages = ti.pages;
+                rel.allvisfrac = ti.allvisfrac;
+                rel.width = width;
+                rel.index_count = 0;
+                try self.matchIndexes(js, r, fm.slot);
+                var member = rel.*;
+                rel.* = saved;
+                member.member_id = @intCast(fi);
+                member.member_count = 0;
+                tuples += member.tuples * member.sel;
+                if (rel.member_count == 0) rel.width = member.width;
+                _ = js.planner.addMember(member) orelse return error.StatementTooComplex;
+                rel.member_count += 1;
+            }
+            rel.tuples = tuples;
+            rel.sel = 1;
+            if (any and single_level and self.tables[root].relkind == 'p' and self.tables[root].partition.strategy != .none) {
+                rel.scheme = scheme | 1;
+                rel.part_col = @intCast(self.tables[root].partition.key);
             }
         }
 
@@ -1114,7 +1390,7 @@ pub fn Explain(comptime config: types.Config) type {
         fn prepareChildren(self: *Self, plan_id: u16) Error!void {
             const p = self.plan(plan_id);
             for (p.sources[0..@min(p.source_count, max_items)]) |*s| {
-                if (s.plan == none or s.plan >= max_plans) continue;
+                if (s.plan == none or s.plan >= max_plans or s.family) continue;
                 if (self.flattenable(s)) {
                     try self.prepareChildren(s.plan);
                     continue;
@@ -1132,7 +1408,7 @@ pub fn Explain(comptime config: types.Config) type {
         /// is_simple_subquery: no grouping, aggregation, windows, DISTINCT,
         /// LIMIT, set operations, VALUES, functions, locking or LATERAL.
         fn flattenable(self: *const Self, s: *const B.Source) bool {
-            if (s.plan == none or s.plan >= max_plans or s.lateral or s.cte != B.no_cte) return false;
+            if (s.plan == none or s.plan >= max_plans or s.lateral or s.cte != B.no_cte or s.family) return false;
             const c = self.plan(s.plan);
             if (c.set_op != .none or c.values != none or c.function != ast.none) return false;
             if (c.grouped or c.agg_count != 0 or c.window_count != 0 or c.distinct != .none) return false;
@@ -1230,7 +1506,9 @@ pub fn Explain(comptime config: types.Config) type {
                 return set;
             }
             var rel: planner.Rel = .{ .item = @intCast(item) };
-            if (s.table) |t| {
+            if (s.family and s.plan != none) {
+                rel.kind = .append;
+            } else if (s.table) |t| {
                 const ti = self.tableInfo(t);
                 rel.kind = .table;
                 rel.tuples = ti.tuples;
@@ -1625,6 +1903,7 @@ pub fn Explain(comptime config: types.Config) type {
                     rel.width = width;
                     try self.matchIndexes(js, @intCast(r), t);
                 }
+                if (rel.kind == .append) try self.finishFamily(js, @intCast(r));
             }
         }
 
@@ -1663,7 +1942,8 @@ pub fn Explain(comptime config: types.Config) type {
                     if (self.baseColumn(plan_id, root)) |c| js.used[c.rel] = ~@as(u64, 0);
                 }
                 if (self.baseColumn(plan_id, root)) |c| {
-                    if (self.plan(js.rel_plan[c.rel]).sources[js.rel_item[c.rel]].table != null) {
+                    const source = &self.plan(js.rel_plan[c.rel]).sources[js.rel_item[c.rel]];
+                    if (source.table != null or source.family) {
                         js.used[c.rel] |= @as(u64, 1) << @intCast(@min(c.column, 63));
                     }
                 }
@@ -1824,6 +2104,7 @@ pub fn Explain(comptime config: types.Config) type {
                         else => .merge_join,
                     };
                     const out = try self.newOut(.{ .kind = kind, .join = n.join, .rows = n.rows, .width = n.width, .cost = n.cost });
+                    self.memberAliases(js, id, out);
                     // Conditions.
                     if (n.kind != .nest_loop) {
                         const start = self.ref_count;
@@ -1858,6 +2139,49 @@ pub fn Explain(comptime config: types.Config) type {
                     return out;
                 },
                 .sort => return self.emitPath(js, n.outer),
+                .append => {
+                    const list = js.planner.append_list[n.outer..][0..n.inner];
+                    // A lone child replaces the Append.
+                    if (list.len == 1) return self.emitPath(js, list[0]);
+                    const out = try self.newOut(.{ .kind = .append, .rows = n.rows, .width = n.width, .cost = n.cost });
+                    var last: u16 = none;
+                    for (list) |child| {
+                        const c = try self.emitPath(js, child);
+                        if (last == none) self.outs[out].first = c else self.outs[last].next = c;
+                        last = c;
+                    }
+                    return out;
+                },
+                .dummy => {
+                    const out = try self.newOut(.{ .kind = .result, .rows = 0, .width = n.width });
+                    self.addProp(out, .{ .label = .one_time_filter, .start = self.ref_count, .len = 0 });
+                    return out;
+                },
+            }
+        }
+
+        /// The family members a join's sides scan (their refnames print
+        /// the join's quals).
+        fn memberAliases(self: *Self, js: *const JoinState, id: u16, out: u16) void {
+            const n = js.planner.nodes[id];
+            if (n.member != planner.no_rel and js.planner.rels[n.rel].member_count > 1) {
+                const fi: u8 = @intCast(js.planner.members[n.member].member_id);
+                for (&self.outs[out].aliases) |*slot| {
+                    if (slot.* == fi) return;
+                    if (slot.* == 0xff) {
+                        slot.* = fi;
+                        return;
+                    }
+                }
+                return;
+            }
+            switch (n.kind) {
+                .nest_loop, .hash_join, .merge_join => {
+                    self.memberAliases(js, n.outer, out);
+                    self.memberAliases(js, n.inner, out);
+                },
+                .material, .memoize, .sort => self.memberAliases(js, n.outer, out),
+                else => {},
             }
         }
 
@@ -1898,8 +2222,13 @@ pub fn Explain(comptime config: types.Config) type {
             const plan_id = js.rel_plan[r];
             const item = js.rel_item[r];
             const s = &self.plan(plan_id).sources[item];
-            const name = if (plan_id < max_plans and item < max_items) self.refname[plan_id][item] else 0xff;
-            const rel = &js.planner.rels[r];
+            const member = n.member != planner.no_rel;
+            const fm: ?*const FamilyMember = if (member) &self.fam[js.planner.members[n.member].member_id] else null;
+            // A lone surviving member takes the parent's name (the parent
+            // is not in the plan).
+            const lone = member and js.planner.rels[r].member_count == 1;
+            const name = if (fm != null and !lone) fm.?.name else if (plan_id < max_plans and item < max_items) self.refname[plan_id][item] else 0xff;
+            const rel = if (member) &js.planner.members[n.member] else &js.planner.rels[r];
             switch (n.kind) {
                 .subquery_scan, .function_scan, .values_scan, .cte_scan => {
                     const kind: Kind = switch (n.kind) {
@@ -1926,7 +2255,7 @@ pub fn Explain(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            const t = s.table;
+            const t = if (fm) |f| f.slot else s.table;
             var kind: Kind = switch (n.kind) {
                 .index_scan => .index_scan,
                 .index_only_scan => .index_only_scan,
@@ -2107,7 +2436,7 @@ pub fn Explain(comptime config: types.Config) type {
             }
             // ORDER BY.
             const limit: f64 = if (p.limit != 0xffffffffffffffff) @floatFromInt(p.limit + p.offset) else if (p.limit_expr != none) 10 else 0;
-            if (p.order_count != 0 and !(sorted_by_group and (p.distinct != .none or self.orderOnKeys(p)))) {
+            if (p.order_count != 0 and !(sorted_by_group and (p.distinct != .none or self.orderOnKeys(p))) and !self.orderAllRedundant(plan_id)) {
                 const sort = pl.costSort(cur.cost, cur.rows, cur.width, limit);
                 const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
                 try self.orderSortKeys(s, plan_id);
@@ -2210,12 +2539,74 @@ pub fn Explain(comptime config: types.Config) type {
             const start = self.ref_count;
             var desc: u32 = 0;
             var nulls: u32 = 0;
-            for (p.order[0..p.order_count], 0..) |key, i| {
+            var i: usize = 0;
+            for (p.order[0..p.order_count], 0..) |key, k| {
+                if (self.orderKeyRedundant(plan_id, k)) continue;
                 try self.pushRef(.{ .node = self.outputExpr(p, key.column), .plan = plan_id });
                 if (key.descending) desc |= @as(u32, 1) << @intCast(@min(i, 31));
                 if (key.nulls_first != key.descending) nulls |= @as(u32, 1) << @intCast(@min(i, 31));
+                i += 1;
             }
             self.addProp(out, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .desc = desc, .nulls_first = nulls, .prefix = self.rtable_size > 1, .count = 0xffff });
+        }
+
+        /// Equivalence classes of a block's WHERE: `a = b` conjuncts (not
+        /// under OR) put both sides in one class; `a = constant` pins it.
+        /// A pathkey whose class is pinned, or holds an earlier key, is
+        /// redundant (pathkey_is_redundant).
+        fn orderKeyRedundant(self: *const Self, plan_id: u16, k: usize) bool {
+            const p = self.plan(plan_id);
+            if (p.grouped or p.agg_count != 0 or p.set_op != .none) return false;
+            const expr = self.outputExpr(p, p.order[k].column);
+            if (expr == none or self.nd(expr).kind != .column) return false;
+            var class: [16]u16 = undefined;
+            var count: usize = 1;
+            class[0] = expr;
+            var pinned = false;
+            var grew = true;
+            while (grew) {
+                grew = false;
+                self.classWalk(whereOf(p), &class, &count, &pinned, &grew);
+            }
+            if (pinned) return true;
+            for (p.order[0..k]) |earlier| {
+                const e = self.outputExpr(p, earlier.column);
+                for (class[0..count]) |member| if (self.sameExpr(member, e)) return true;
+            }
+            return false;
+        }
+
+        fn classWalk(self: *const Self, root: u16, class: *[16]u16, count: *usize, pinned: *bool, grew: *bool) void {
+            if (root == none) return;
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                self.classWalk(n.a, class, count, pinned, grew);
+                self.classWalk(n.b, class, count, pinned, grew);
+                return;
+            }
+            if (n.kind != .binary or n.op != .eq) return;
+            var in_a = false;
+            var in_b = false;
+            for (class[0..count.*]) |member| {
+                if (self.sameExpr(member, n.a)) in_a = true;
+                if (self.sameExpr(member, n.b)) in_b = true;
+            }
+            if (in_a == in_b) return;
+            const other = if (in_a) n.b else n.a;
+            if (self.isConst(other)) {
+                pinned.* = true;
+                return;
+            }
+            if (self.nd(other).kind != .column or count.* == class.len) return;
+            class[count.*] = other;
+            count.* += 1;
+            grew.* = true;
+        }
+
+        fn orderAllRedundant(self: *const Self, plan_id: u16) bool {
+            const p = self.plan(plan_id);
+            for (0..p.order_count) |k| if (!self.orderKeyRedundant(plan_id, k)) return false;
+            return true;
         }
 
         fn distinctSortKeys(self: *Self, out: u16, plan_id: u16) Error!void {
@@ -2385,6 +2776,12 @@ pub fn Explain(comptime config: types.Config) type {
         /// InitPlans, its children, then its SubPlans.
         fn renderNode(self: *Self, id: u16, indent: usize, arrow: bool, costs: bool, sink: Sink) Error!void {
             const o = &self.outs[id];
+            const depth = self.alias_depth;
+            defer self.alias_depth = depth;
+            for (o.aliases) |a| if (a != 0xff and self.alias_depth < self.alias_stack.len) {
+                self.alias_stack[self.alias_depth] = a;
+                self.alias_depth += 1;
+            };
             var buffer: [1024]u8 = undefined;
             var w: Writer = .{ .buffer = &buffer };
             for (0..indent) |_| w.add(" ");
@@ -2554,6 +2951,10 @@ pub fn Explain(comptime config: types.Config) type {
                 self.local_item = 0xff;
             }
             const list = self.refs[prop.start..][0..prop.len];
+            if (prop.label == .one_time_filter and prop.len == 0) {
+                w.add("false");
+                return;
+            }
             if (prop.label == .subplans_removed) {
                 var digits: [24]u8 = undefined;
                 w.add(std.fmt.bufPrint(&digits, "{d}", .{prop.count}) catch "");
@@ -2925,7 +3326,16 @@ pub fn Explain(comptime config: types.Config) type {
                 if (n.column < child.targets.len) return self.deparse(child.targets[n.column], s.plan, force, top_key, w);
             }
             if (force) {
-                const name = self.refname[scope][n.relation];
+                var name = self.refname[scope][n.relation];
+                var k = self.alias_depth;
+                while (k > 0) {
+                    k -= 1;
+                    const f = &self.fam[self.alias_stack[k]];
+                    if (f.plan == scope and f.item == n.relation) {
+                        name = f.name;
+                        break;
+                    }
+                }
                 if (name != 0xff) {
                     w.add(self.names[name].slice());
                     w.add(".");

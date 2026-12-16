@@ -1308,6 +1308,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// row-security expansion: the engine's own derived table, which
             /// a locking clause reaches through (B12 wave 7).
             expansion: bool = false,
+            /// A partitioned or inheritance family (FromItem.family): EXPLAIN
+            /// plans it as an appendrel of its member tables.
+            family: bool = false,
         };
 
         pub const Window=struct {
@@ -16159,6 +16162,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (item.secured_table != none) rel.read_table = item.secured_table;
                     source.expansion = item.view and item.view_table == none;
                     rel.family_tableoid = item.family;
+                    source.family = item.family;
                     if (item.view_table != none) {
                         const view = &context.tables[item.view_table];
                         if (row_types.hasRowType(view.relkind)) rel.row_type = row_types.rowTypeOf(view.oid);

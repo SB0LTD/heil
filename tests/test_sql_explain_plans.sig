@@ -7,7 +7,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 12, .columns = 16, .rows_per_table = 10000, .versions_per_table = 10400, .name_bytes = 64, .text_bytes = 160, .nulls_first_ascending = false, .transactions = 4, .expr_nodes = 4096, .relations = 12, .subqueries = 32, .result_rows = 64, .tx_writes = 10400, .table_indexes = 6, .work_rows = 20000 });
+const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 10000, .versions_per_table = 10400, .name_bytes = 64, .text_bytes = 160, .nulls_first_ascending = false, .transactions = 4, .expr_nodes = 4096, .relations = 16, .subqueries = 32, .result_rows = 64, .tx_writes = 10400, .table_indexes = 6, .work_rows = 20000 });
 
 var assertions: usize = 0;
 var failures: usize = 0;
@@ -108,11 +108,39 @@ fn subplans() !void {
     try plan("SELECT * FROM int4_tbl WHERE f1 NOT IN (SELECT ten FROM tenk1)", "Seq Scan on int4_tbl\n  Filter: (NOT (ANY (f1 = (hashed SubPlan 1).col1)))\n  SubPlan 1\n    ->  Seq Scan on tenk1");
 }
 
+fn partitions() !void {
+    try exec("SET enable_partitionwise_join to true");
+    try exec("CREATE TABLE prt1 (a int, b int, c varchar) PARTITION BY RANGE(a)");
+    try exec("CREATE TABLE prt1_p1 PARTITION OF prt1 FOR VALUES FROM (0) TO (250)");
+    try exec("CREATE TABLE prt1_p3 PARTITION OF prt1 FOR VALUES FROM (500) TO (600)");
+    try exec("CREATE TABLE prt1_p2 PARTITION OF prt1 FOR VALUES FROM (250) TO (500)");
+    try exec("INSERT INTO prt1 SELECT i, i % 25, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 2 = 0");
+    try exec("CREATE INDEX iprt1_p1_a on prt1_p1(a)");
+    try exec("CREATE INDEX iprt1_p2_a on prt1_p2(a)");
+    try exec("CREATE INDEX iprt1_p3_a on prt1_p3(a)");
+    try exec("ANALYZE prt1");
+    try exec("CREATE TABLE prt2 (a int, b int, c varchar) PARTITION BY RANGE(b)");
+    try exec("CREATE TABLE prt2_p1 PARTITION OF prt2 FOR VALUES FROM (0) TO (250)");
+    try exec("CREATE TABLE prt2_p2 PARTITION OF prt2 FOR VALUES FROM (250) TO (500)");
+    try exec("CREATE TABLE prt2_p3 PARTITION OF prt2 FOR VALUES FROM (500) TO (600)");
+    try exec("INSERT INTO prt2 SELECT i % 25, i, to_char(i, 'FM0000') FROM generate_series(0, 599) i WHERE i % 3 = 0");
+    try exec("CREATE INDEX iprt2_p1_b on prt2_p1(b)");
+    try exec("CREATE INDEX iprt2_p2_b on prt2_p2(b)");
+    try exec("CREATE INDEX iprt2_p3_b on prt2_p3(b)");
+    try exec("ANALYZE prt2");
+    try plan("SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b", "Sort\n  Sort Key: t1.a\n  ->  Append\n        ->  Hash Join\n              Hash Cond: (t2_1.b = t1_1.a)\n              ->  Seq Scan on prt2_p1 t2_1\n              ->  Hash\n                    ->  Seq Scan on prt1_p1 t1_1\n                          Filter: (b = 0)\n        ->  Hash Join\n              Hash Cond: (t2_2.b = t1_2.a)\n              ->  Seq Scan on prt2_p2 t2_2\n              ->  Hash\n                    ->  Seq Scan on prt1_p2 t1_2\n                          Filter: (b = 0)\n        ->  Hash Join\n              Hash Cond: (t2_3.b = t1_3.a)\n              ->  Seq Scan on prt2_p3 t2_3\n              ->  Hash\n                    ->  Seq Scan on prt1_p3 t1_3\n                          Filter: (b = 0)");
+    try plan("SELECT * FROM prt1 WHERE b = 0", "Append\n  ->  Seq Scan on prt1_p1 prt1_1\n        Filter: (b = 0)\n  ->  Seq Scan on prt1_p2 prt1_2\n        Filter: (b = 0)\n  ->  Seq Scan on prt1_p3 prt1_3\n        Filter: (b = 0)");
+    // Pruned to one partition: the scan takes the parent's name.
+    try plan("SELECT * FROM prt1 WHERE a = 300 AND b = 0", "Seq Scan on prt1_p2 prt1\n  Filter: ((a = 300) AND (b = 0))");
+    try plan("SELECT * FROM prt1 WHERE a > 600", "Result\n  One-Time Filter: false");
+}
+
 pub fn main() !void {
     try setup();
     try scans();
     try joins();
     try subplans();
+    try partitions();
     std.debug.print("explain-plans: {d} assertions, {d} differ\n", .{ assertions, failures });
     if (failures != 0) return error.ExplainPlansContractFailed;
 }

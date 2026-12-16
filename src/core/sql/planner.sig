@@ -20,10 +20,12 @@
 const std = @import("std");
 
 pub const max_rels = 16;
-pub const max_indexes = 8;
+pub const max_indexes = 6;
 pub const max_clauses = 64;
 pub const max_specials = 12;
-pub const max_nodes = 640;
+pub const max_nodes = 512;
+pub const max_members = 32;
+pub const max_append = 256;
 pub const max_joinrels = 300;
 pub const paths_per_rel = 3;
 pub const none: u16 = 0xffff;
@@ -145,7 +147,7 @@ pub const Cost = struct {
 
 // ---- input ---------------------------------------------------------------
 
-pub const RelKind = enum(u8) { table, subquery, function, values, cte, result, worktable };
+pub const RelKind = enum(u8) { table, subquery, function, values, cte, result, worktable, append };
 
 /// One index of a base relation, as it matches the relation's restriction
 /// clauses (match_restriction_clauses_to_index) and the query's ordering.
@@ -205,6 +207,16 @@ pub const Rel = struct {
     sub_rows: f64 = 1,
     /// TABLESAMPLE: fraction of pages read (SYSTEM) or rows kept.
     sample: f64 = 0,
+    /// An appendrel (partitioned / inheritance family): its members in
+    /// Planner.members, and the partition scheme (0: none) partitionwise
+    /// joins match on, with the partition key column of the parent.
+    first_member: u8 = 0,
+    member_count: u8 = 0,
+    scheme: u32 = 0,
+    part_col: u16 = 0xffff,
+    /// A member: its cheapest scan (set by baseRel), and the caller's id.
+    path: u16 = 0xffff,
+    member_id: u16 = 0,
     sample_system: bool = false,
 };
 
@@ -301,6 +313,8 @@ pub const Kind = enum(u8) {
     material,
     memoize,
     sort,
+    append,
+    dummy,
 };
 
 pub const Node = struct {
@@ -331,6 +345,8 @@ pub const Node = struct {
     rescan: Cost = .{},
     /// Memoize cache keys: the parameterized clauses.
     loops: f64 = 1,
+    /// A member scan of an appendrel: Planner.members index.
+    member: u8 = no_rel,
 };
 
 const JoinRel = struct {
@@ -358,6 +374,11 @@ pub const Planner = struct {
     level_start: [max_rels + 2]u16 = @splat(0),
     total_pages: f64 = 0,
     overflow: bool = false,
+    members: [max_members]Rel = undefined,
+    member_total: u8 = 0,
+    /// Append children: Node.outer = first entry, Node.inner = count.
+    append_list: [max_append]u16 = undefined,
+    append_len: u16 = 0,
 
     pub fn addRel(self: *Planner, rel: Rel) ?u8 {
         if (self.rel_count == max_rels) {
@@ -387,6 +408,61 @@ pub const Planner = struct {
         self.specials[self.special_count] = special;
         self.special_count += 1;
         return self.special_count - 1;
+    }
+
+    pub fn addMember(self: *Planner, member: Rel) ?u8 {
+        if (self.member_total == max_members) {
+            self.overflow = true;
+            return null;
+        }
+        self.members[self.member_total] = member;
+        self.member_total += 1;
+        return self.member_total - 1;
+    }
+
+    /// The cheapest unparameterized scan of a plain table (no joinrel).
+    fn cheapestScan(self: *Planner, rel: *Rel, r: u8, member: u8) ?u16 {
+        rel.rows = clampRows(rel.tuples * rel.sel);
+        var best = self.newNode(.{ .kind = .seq_scan, .rel = r, .member = member, .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = self.costSeqScan(rel) }) orelse return null;
+        for (rel.indexes[0..rel.index_count], 0..) |*index, position| {
+            if (!index.usable or index.quals == 0) continue;
+            const residual: u8 = rel.quals -| index.quals;
+            const only = index.covering and !index.hash;
+            const scan = self.costIndex(rel, index, only, 1, 0, 1, residual);
+            if (costLess(scan, self.nodes[best].cost)) {
+                best = self.newNode(.{ .kind = if (only) .index_only_scan else .index_scan, .rel = r, .member = member, .index = @intCast(position), .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = scan }) orelse return null;
+            }
+            if (index.ordered) {
+                const bm = self.costBitmap(rel, index, 1, 0, 1);
+                if (costLess(bm, self.nodes[best].cost)) {
+                    best = self.newNode(.{ .kind = .bitmap_heap_scan, .rel = r, .member = member, .index = @intCast(position), .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = bm }) orelse return null;
+                }
+            }
+        }
+        return best;
+    }
+
+    /// An Append over `children` (create_append_path / cost_append).
+    fn appendNode(self: *Planner, set: Set, children: []const u16, width: f64) ?u16 {
+        if (self.append_len + children.len > max_append) {
+            self.overflow = true;
+            return null;
+        }
+        const start = self.append_len;
+        @memcpy(self.append_list[start..][0..children.len], children);
+        self.append_len += @intCast(children.len);
+        var rows: f64 = 0;
+        var cost: Cost = .{};
+        for (children, 0..) |child, i| {
+            const n = &self.nodes[child];
+            rows += n.rows;
+            if (i == 0) cost.startup = n.cost.startup;
+            cost.total += n.cost.total;
+            cost.disabled += n.cost.disabled;
+        }
+        cost.total += self.params.cpu_tuple_cost * 0.5 * rows;
+        if (children.len == 0) return self.newNode(.{ .kind = .dummy, .set = set, .rows = 0, .width = width });
+        return self.newNode(.{ .kind = .append, .set = set, .outer = start, .inner = @intCast(children.len), .rows = clampRows(rows), .width = width, .cost = cost });
     }
 
     fn newNode(self: *Planner, path: Node) ?u16 {
@@ -647,6 +723,23 @@ pub const Planner = struct {
         rel.rows = clampRows(rel.tuples * rel.sel);
         const jr = self.newJoinRel(bit(r), rel.rows, rel.width) orelse return null;
         switch (rel.kind) {
+            .append => {
+                var children: [max_members]u16 = undefined;
+                var count: usize = 0;
+                var rows: f64 = 0;
+                for (0..rel.member_count) |m| {
+                    const mi: u8 = @intCast(rel.first_member + m);
+                    const member = &self.members[mi];
+                    member.path = self.cheapestScan(member, r, mi) orelse return null;
+                    children[count] = member.path;
+                    count += 1;
+                    rows += member.rows;
+                }
+                rel.rows = clampRows(rows);
+                self.joinrels[jr].rows = rel.rows;
+                const id = self.appendNode(bit(r), children[0..count], rel.width) orelse return null;
+                self.addPath(jr, id);
+            },
             .table => {
                 if (rel.sample > 0) {
                     const id = self.newNode(.{ .kind = .sample_scan, .rel = r, .set = bit(r), .rows = rel.rows, .width = rel.width, .cost = self.costSampleScan(rel) }) orelse return null;
@@ -717,7 +810,7 @@ pub const Planner = struct {
     }
 
     fn findJoinRel(self: *const Planner, set: Set) ?u16 {
-        for (self.joinrels[0..self.joinrel_count], 0..) |*jr, index| if (jr.set == set) return @intCast(index);
+        for (self.joinrels[0..self.joinrel_count], 0..) |*jr, index| if (jr.set == set and set != 0) return @intCast(index);
         return null;
     }
 
@@ -962,34 +1055,97 @@ pub const Planner = struct {
             break :blk self.newJoinRel(joined, rows, self.joinrels[a_id].width + self.joinrels[b_id].width) orelse return null;
         };
         if (self.joinrels[a_id].cheapest == none or self.joinrels[b_id].cheapest == none) return;
+        self.bothOrders(jr, a_id, b_id, legal) orelse return null;
+        if (self.params.enable_partitionwise_join) self.partitionwise(jr, a_id, b_id, legal) orelse return null;
+    }
+
+    /// add_paths_to_joinrel(rel1, rel2) then (rel2, rel1).
+    fn bothOrders(self: *Planner, jr: u16, a_id: u16, b_id: u16, legal: Legal) ?void {
         var kind: JoinType = .inner;
         if (legal.special != no_rel) kind = self.specials[legal.special].kind;
-        // add_paths_to_joinrel(rel1, rel2) then (rel2, rel1).
+        const l = if (legal.reversed) b_id else a_id;
+        const r = if (legal.reversed) a_id else b_id;
         switch (kind) {
             .inner => {
                 self.addJoinPaths(jr, a_id, b_id, .inner, legal.special) orelse return null;
                 self.addJoinPaths(jr, b_id, a_id, .inner, legal.special) orelse return null;
             },
             .left => {
-                const l = if (legal.reversed) b_id else a_id;
-                const r = if (legal.reversed) a_id else b_id;
                 self.addJoinPaths(jr, l, r, .left, legal.special) orelse return null;
                 self.addJoinPaths(jr, r, l, .right, legal.special) orelse return null;
             },
             .full => {
-                const l = if (legal.reversed) b_id else a_id;
-                const r = if (legal.reversed) a_id else b_id;
                 self.addJoinPaths(jr, l, r, .full, legal.special) orelse return null;
                 self.addJoinPaths(jr, r, l, .full, legal.special) orelse return null;
             },
             .semi, .anti => {
-                const l = if (legal.reversed) b_id else a_id;
-                const r = if (legal.reversed) a_id else b_id;
                 self.addJoinPaths(jr, l, r, kind, legal.special) orelse return null;
                 self.addJoinPaths(jr, r, l, if (kind == .semi) .right_semi else .right_anti, legal.special) orelse return null;
             },
             else => {},
         }
+    }
+
+    /// A temporary joinrel (set 0 keeps it out of the search).
+    fn tempJoinRel(self: *Planner, rows: f64, width: f64, path: u16) ?u16 {
+        const id = self.newJoinRel(0, rows, width) orelse return null;
+        if (path != none) {
+            self.joinrels[id].paths[0] = path;
+            self.joinrels[id].path_count = 1;
+            self.joinrels[id].cheapest = path;
+        }
+        return id;
+    }
+
+    /// try_partitionwise_join: two appendrels with the same partition
+    /// scheme joined on their partition keys join member by member.
+    fn partitionwise(self: *Planner, jr: u16, a_id: u16, b_id: u16, legal: Legal) ?void {
+        const a = self.joinrels[a_id].set;
+        const b = self.joinrels[b_id].set;
+        if (!single(a) or !single(b)) return;
+        const ra = &self.rels[lowest(a)];
+        const rb = &self.rels[lowest(b)];
+        if (ra.kind != .append or rb.kind != .append or ra.scheme == 0 or ra.scheme != rb.scheme or ra.member_count != rb.member_count or ra.member_count == 0) return;
+        // An equality between the partition keys.
+        const mask = self.joinClauses(a, b);
+        var keyed = false;
+        for (self.clauses[0..self.clause_count], 0..) |*c, ci| {
+            if (mask & (@as(Mask, 1) << @intCast(ci)) == 0 or !c.hashable) continue;
+            if (c.left_rel == lowest(a) and c.left_col == ra.part_col and c.right_rel == lowest(b) and c.right_col == rb.part_col) keyed = true;
+            if (c.left_rel == lowest(b) and c.left_col == rb.part_col and c.right_rel == lowest(a) and c.right_col == ra.part_col) keyed = true;
+        }
+        if (!keyed) return;
+        const saved_count = self.joinrel_count;
+        defer self.joinrel_count = saved_count;
+        var children: [max_members]u16 = undefined;
+        for (0..ra.member_count) |m| {
+            const ma = &self.members[ra.first_member + m];
+            const mb = &self.members[rb.first_member + m];
+            const ta = self.tempJoinRel(ma.rows, ma.width, ma.path) orelse return null;
+            const tb = self.tempJoinRel(mb.rows, mb.width, mb.path) orelse return null;
+            // The member join's own size estimate.
+            self.joinrels[ta].set = a;
+            self.joinrels[tb].set = b;
+            const rows = self.joinRows(ma.rows, mb.rows, a, b, legal.special, legal.reversed);
+            self.joinrels[ta].set = 0;
+            self.joinrels[tb].set = 0;
+            const pair = self.tempJoinRel(rows, ma.width + mb.width, none) orelse return null;
+            // addJoinPaths reads the sides' sets: give them while it runs.
+            self.joinrels[ta].set = a;
+            self.joinrels[tb].set = b;
+            self.joinrels[pair].set = a | b;
+            const result = self.bothOrders(pair, ta, tb, legal);
+            self.joinrels[ta].set = 0;
+            self.joinrels[tb].set = 0;
+            self.joinrels[pair].set = 0;
+            result orelse return null;
+            if (self.joinrels[pair].cheapest == none) return;
+            children[m] = self.joinrels[pair].cheapest;
+        }
+        const width = self.joinrels[jr].width;
+        const id = self.appendNode(a | b, children[0..ra.member_count], width) orelse return null;
+        self.nodes[id].rows = self.joinrels[jr].rows;
+        self.addPath(jr, id);
     }
 
     const SemiFactors = struct { match_frac: f64 = 1, match_count: f64 = 1 };
