@@ -29747,6 +29747,7 @@ pub fn Database(comptime config: Config) type {
                 .create_rule => |*definition| try self.createRule(slot, source, definition, snap),
                 .drop_rule => |*drop| try self.dropRule(slot, drop, snap),
                 .alter_rule => |*alter| try self.renameRule(slot, alter, snap),
+                .alter_trigger => |*alter| try self.renameTrigger(slot, alter, snap),
                 .create_cast => |*definition| try self.createCast(slot, definition, snap),
                 .drop_cast => |*drop| try self.dropCast(slot, drop, snap),
             }
@@ -32778,6 +32779,33 @@ pub fn Database(comptime config: Config) type {
             item.where = copy.where;
             item.action = copy.action;
             self.createdObject(slot, .rule, index, snap);
+        }
+
+        /// ALTER TRIGGER ... ON table RENAME TO (renametrig): the trigger
+        /// keeps its OID, function and definition under the new name (round
+        /// 2, routines lane).
+        fn renameTrigger(self: *Self, slot: u16, alter: *const R.AlterRule, snap: Snapshot) Error!void {
+            const table_index = try self.namedTable(&alter.table, snap);
+            try self.lockTable(slot, table_index, .access_exclusive);
+            const table = &self.tables[table_index];
+            const name = alter.name.slice();
+            const new_name = alter.new_name.slice();
+            if (self.objects.triggerWriter(table.oid, name, snap)) |other| return self.waitObject(slot, other);
+            if (self.objects.triggerWriter(table.oid, new_name, snap)) |other| return self.waitObject(slot, other);
+            if (!self.privilegedRole(snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of {s} {s}", .{ if (table.relkind == 'v') "view" else "table", table.name.slice() }).raise();
+            if (self.objects.findTrigger(table.oid, new_name, snap) != null)
+                return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ new_name, table.name.slice() }).raise();
+            const old = self.objects.findTrigger(table.oid, name, snap) orelse
+                return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ name, table.name.slice() }).raise();
+            try self.reserveWrites(slot, 2);
+            const index = try self.objectSlot(.trigger);
+            const copy = self.objects.triggers[old];
+            try self.dropObject(slot, .trigger, old, snap);
+            const item = &self.objects.triggers[index];
+            item.* = copy;
+            item.name = alter.new_name;
+            self.createdObject(slot, .trigger, index, snap);
         }
 
         // ---- rule actions (B11 wave 4) ---------------------------------------

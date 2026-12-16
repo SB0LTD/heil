@@ -10866,6 +10866,23 @@ pub fn Binder(comptime config: types.Config) type {
                     const current = context.node(link.*);
                     if (current.kind == .column and current.star and current.qualifier.len != 0) {
                         const next = current.next;
+                        // `row(new.*)` / `row(v.*)`: a routine variable's
+                        // fields (round 2, routines lane).
+                        if (try variableStar(context, scope, current)) |star| {
+                            if (star.count == 0) {
+                                link.* = next;
+                                continue;
+                            }
+                            var last: u16 = none;
+                            for (0..star.count) |index| {
+                                const field_id = try variableStarItem(context, star, index);
+                                if (last == none) link.* = field_id else context.node(last).next = field_id;
+                                last = field_id;
+                            }
+                            context.node(last).next = next;
+                            link = &context.node(last).next;
+                            continue;
+                        }
                         try bindStarRow(context, scope, current);
                         const first = current.b;
                         if (first == none) {
@@ -12999,6 +13016,21 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!types.same(rel.name.slice(), wanted.slice())) continue;
                     return bindWholeRow(context, scope, n, s, level, index);
                 }
+            }
+            // `new.*` / `v.*` of a routine variable in an expression: a row
+            // of its fields (round 2, routines lane).
+            if (try variableStar(context, scope, n)) |star| {
+                var head: u16 = none;
+                var last: u16 = none;
+                for (0..star.count) |index| {
+                    const field_id = try variableStarItem(context, star, index);
+                    if (last == none) head = field_id else context.node(last).next = field_id;
+                    last = field_id;
+                }
+                const next = n.next;
+                const name = n.name;
+                n.* = .{ .kind = .row_constructor, .b = head, .next = next, .name = name };
+                return bindRecordValue(context, scope, nodeIndex(context, n));
             }
             return error.TableNotFound;
         }

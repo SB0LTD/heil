@@ -809,6 +809,43 @@ fn setReturning() !void {
     try idle();
 }
 
+/// The statement fails with `wanted` and PostgreSQL's message text.
+fn failsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.message), message);
+    }
+}
+
+/// Round 2 (routines lane): whole-row NEW / OLD in expressions, ALTER
+/// TRIGGER RENAME and COMMENT ON TRIGGER, replayed.
+fn roundTwoTriggers() !void {
+    // Triggers: row(old.*) / new.* in expressions, ALTER TRIGGER RENAME,
+    // COMMENT ON TRIGGER (round 2).
+    try run("CREATE TABLE trg_rows (a int, b text)");
+    try run("INSERT INTO trg_rows VALUES (1, 'x')");
+    try run("CREATE FUNCTION trg_same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF row(old.*) IS NOT DISTINCT FROM row(new.*) THEN new.b := 'same'; ELSIF old.* IS DISTINCT FROM new.* THEN new.b := new.b || '!'; END IF; RETURN new; END $$");
+    try run("CREATE TRIGGER trg_same_t BEFORE UPDATE ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
+    try run("UPDATE trg_rows SET a = 1");
+    try expect("SELECT b FROM trg_rows", "same");
+    try run("UPDATE trg_rows SET a = 2");
+    try expect("SELECT b FROM trg_rows", "same!");
+    try run("ALTER TRIGGER trg_same_t ON trg_rows RENAME TO trg_renamed");
+    try expect("SELECT tgname FROM pg_trigger", "trg_renamed");
+    try failsWith("ALTER TRIGGER trg_same_t ON trg_rows RENAME TO x", error.UndefinedObject, "trigger \"trg_same_t\" for table \"trg_rows\" does not exist");
+    try run("COMMENT ON TRIGGER trg_renamed ON trg_rows IS 'right'");
+    try failsWith("COMMENT ON TRIGGER nope ON trg_rows IS 'wrong'", error.UndefinedObject, "trigger \"nope\" for table \"trg_rows\" does not exist");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 2620", "1");
+    try run("DROP TABLE trg_rows");
+    try run("DROP FUNCTION trg_same()");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -821,5 +858,6 @@ pub fn main() !void {
     try referentialTriggers();
     try copyTriggers();
     try setReturning();
+    try roundTwoTriggers();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

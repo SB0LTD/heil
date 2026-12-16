@@ -60,7 +60,9 @@ pub fn Routines(comptime config: types.Config) type {
 
         pub const Kind = enum { create_function, create_procedure, drop_function, drop_procedure, call, do_block, create_trigger, drop_trigger, create_rule, drop_rule, alter_rule, grant_execute, revoke_execute, alter_function, alter_procedure,
             // B11 wave 5 (composite lane).
-            create_cast, drop_cast };
+            create_cast, drop_cast,
+            // Round 2 (routines lane): ALTER TRIGGER ... RENAME TO.
+            alter_trigger };
 
         /// A byte range of the statement source.
         pub const Span = struct { start: usize = 0, end: usize = 0 };
@@ -317,6 +319,7 @@ pub fn Routines(comptime config: types.Config) type {
             alter_procedure: AlterOwner,
             create_cast: CreateCast,
             drop_cast: DropCast,
+            alter_trigger: AlterRule,
         };
 
         // ---- tokens -------------------------------------------------------
@@ -434,6 +437,7 @@ pub fn Routines(comptime config: types.Config) type {
             if (cursor.is("alter")) {
                 cursor.advance() catch return null;
                 if (cursor.is("rule")) return .alter_rule;
+                if (cursor.is("trigger")) return .alter_trigger;
                 if (cursor.is("function")) return .alter_function;
                 if (cursor.is("procedure")) return .alter_procedure;
                 return null;
@@ -1655,6 +1659,21 @@ pub fn Routines(comptime config: types.Config) type {
                     out.* = .{ .drop_rule = .{} };
                     try dropObject(&cursor, "rule", &out.drop_rule);
                 },
+                .alter_trigger => {
+                    out.* = .{ .alter_trigger = .{} };
+                    try cursor.expect("alter");
+                    try cursor.expect("trigger");
+                    out.alter_trigger.name = try cursor.identifier();
+                    try cursor.expect("on");
+                    out.alter_trigger.table = try tableName(&cursor);
+                    // ALTER TRIGGER ... [NO] DEPENDS ON EXTENSION: no
+                    // extensions own triggers here.
+                    if (cursor.is("depends") or cursor.is("no")) return error.UnsupportedStatement;
+                    try cursor.expect("rename");
+                    try cursor.expect("to");
+                    out.alter_trigger.new_name = try cursor.identifier();
+                    try finish(&cursor);
+                },
                 .alter_rule => {
                     out.* = .{ .alter_rule = .{} };
                     try cursor.expect("alter");
@@ -1701,6 +1720,7 @@ pub fn Routines(comptime config: types.Config) type {
                 .create_rule => .create_rule,
                 .drop_rule => .drop_rule,
                 .alter_rule => .alter_rule,
+                .alter_trigger => .alter_trigger,
                 .grant_execute => .grant,
                 .revoke_execute => .revoke,
                 .create_cast => .create_cast,

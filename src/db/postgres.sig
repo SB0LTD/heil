@@ -4356,6 +4356,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_conversion => "DROP CONVERSION",
                 .create_language => "CREATE LANGUAGE",
                 .alter_language => "ALTER LANGUAGE",
+                .alter_trigger => "ALTER TRIGGER",
                 .drop_language => "DROP LANGUAGE",
                 else => null,
             };
