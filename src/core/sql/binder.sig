@@ -5764,6 +5764,18 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// The source offset of a literal or column reference (0: not
+        /// known), for errors pointing at an expression.
+        fn literalOffset(context: *const Context, id: u16) usize {
+            if (id == none) return 0;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .int_literal, .decimal_literal, .text_literal => if (n.text.end > n.text.start) n.text.start - @intFromBool(n.kind == .text_literal and n.text.start != 0 and context.source[n.text.start - 1] == '\'') else 0,
+                .column => if (n.qualifier.len != 0) identStart(n.qualifier) else identStart(n.name),
+                else => 0,
+            };
+        }
+
         /// SQL/XML publishing: XMLCONCAT arguments are xml (untyped ones
         /// read as xml; others 42804), XMLCOMMENT text, XMLPI content text,
         /// XMLROOT (xml, text); attribute names of one element are unique
@@ -5775,7 +5787,12 @@ pub fn Binder(comptime config: types.Config) type {
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown) try coerce(context, item, .xml);
-                        if (context.node(item).ty != .xml) return error.TypeMismatch;
+                        const ty = context.node(item).ty;
+                        if (ty != .xml) {
+                            const builder = fail(context, error.TypeMismatch).message("argument of XMLCONCAT must be type xml, not type {s}", .{types.sqlTypeName(types.dataTypeOf(ty))});
+                            const at = literalOffset(context, item);
+                            return (if (at != 0) builder.position(at) else builder).raise();
+                        }
                     }
                 },
                 .xmlcomment => try bindSignature(context, n, &[_]ast.Type{.text}, .xml, true),
@@ -5797,13 +5814,31 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
                 .xmlelement, .xmlforest => {
+                    // Unnamed values must be column references.
+                    var named = if (n.func == .xmlelement) context.node(n.b).next else n.b;
+                    const named_count: usize = if (n.func == .xmlelement) @intCast(n.integer) else std.math.maxInt(usize);
+                    var seen: usize = 0;
+                    while (named != none and seen < named_count) : (seen += 1) {
+                        const attribute = context.node(named);
+                        if (attribute.kind == .function and attribute.func == .xml_attribute and attribute.name.len == 0) {
+                            const builder = fail(context, error.Syntax).message("unnamed XML {s} value must be a column reference", .{if (n.func == .xmlelement) "attribute" else "element"});
+                            const at = literalOffset(context, attribute.b);
+                            return (if (at != 0) builder.position(at) else builder).raise();
+                        }
+                        named = attribute.next;
+                    }
                     // Unique attribute names (XMLELEMENT only).
                     const attributes: usize = if (n.func == .xmlelement) @intCast(n.integer) else 0;
                     var outer = if (n.func == .xmlelement) context.node(n.b).next else none;
                     for (0..attributes) |index| {
                         var inner = context.node(outer).next;
                         for (index + 1..attributes) |_| {
-                            if (types.same(toName(context, context.node(outer).name).slice(), toName(context, context.node(inner).name).slice())) return error.Syntax;
+                            const name = toName(context, context.node(outer).name);
+                            if (types.same(name.slice(), toName(context, context.node(inner).name).slice())) {
+                                const builder = fail(context, error.Syntax).message("XML attribute name \"{s}\" appears more than once", .{name.slice()});
+                                const at = literalOffset(context, context.node(inner).b);
+                                return (if (at != 0) builder.position(at) else builder).raise();
+                            }
                             inner = context.node(inner).next;
                         }
                         outer = context.node(outer).next;
@@ -15756,6 +15791,12 @@ pub fn Binder(comptime config: types.Config) type {
             var given: usize = 0;
             var alias = item.column_aliases;
             while (alias != none) : (alias = context.node(alias).next) given += 1;
+            // A JSON_TABLE / XMLTABLE call: the function's own wording.
+            if (item.function != none) {
+                const call = context.node(item.function);
+                if (call.kind == .function and (call.func == .json_table or call.func == .xmltable))
+                    return fail(context, error.InvalidColumnReference).message("{s} function has {d} columns available but {d} columns specified", .{ if (call.func == .json_table) "JSON_TABLE" else "XMLTABLE", available, given }).raise();
+            }
             const name = toName(context, item.alias orelse item.name);
             return fail(context, error.InvalidColumnReference).message("table \"{s}\" has {d} columns available but {d} columns specified", .{ name.slice(), available, given }).raise();
         }

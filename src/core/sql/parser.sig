@@ -5402,9 +5402,10 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("AS")) {
                 attribute_name = if (self.current.kind == .quoted_word) try self.identifier() else try self.label();
             } else {
+                // An unnamed value that is not a column reference keeps an
+                // empty name: the binder reports it (42601).
                 const n = self.pool.nodes[value_node];
-                if (n.kind != .column) return error.Syntax;
-                attribute_name = n.name;
+                if (n.kind == .column) attribute_name = n.name;
             }
             const node = try self.pool.add(.{ .kind = .function, .func = .xml_attribute, .name = attribute_name, .b = value_node });
             try self.pool.raise(node, value_node);

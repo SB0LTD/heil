@@ -5,6 +5,7 @@
 //! `integer` is the ast.Op and whose arguments are the operands (one for
 //! a prefix operator); they are named ?column? like PostgreSQL's.
 //! `TypesExt(config, E)` is instantiated by expr.sig's `Eval` (`E`).
+const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value = @import("value.sig");
@@ -13,6 +14,7 @@ const geometry = @import("geometry.sig");
 const geo_ops = @import("geo_ops.sig");
 const multirange = @import("multirange.sig");
 const xml_publish = @import("xml_publish.sig");
+const temporal = @import("temporal.sig");
 const lexer = @import("lexer.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -127,6 +129,13 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
         /// timestamps in XML Schema form, bytea in base64, arrays as
         /// <element> sequences, everything else its output text (escaped
         /// when `escape`).
+        /// map_sql_value_to_xml_value's 22008 for an infinite date or
+        /// timestamp.
+        noinline fn xmlInfinite(session: *const value.Session, what: []const u8) Error {
+            if (session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("{s} out of range", .{what}).detail("XML does not support infinite {s} values.", .{what});
+            return error.DatetimeFieldOverflow;
+        }
+
         fn xmlValue(cell: *const V.Cell, escape: bool, session: *const value.Session, out: *P.Out) Error!void {
             switch (cell.*) {
                 .null_value => {},
@@ -174,20 +183,23 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                 .text => |*value_text| if (escape) try P.text(value_text.slice(), out) else try out.add(value_text.slice()),
                 else => {
                     var buffer: [Io.format_bytes]u8 = undefined;
-                    var shown = try Io.format(cell, false, session, &buffer);
-                    if (cell.* == .timestamp or cell.* == .timestamptz) {
-                        // XML Schema dateTime: 'T' between date and time,
-                        // and a +hh offset as +hh:mm.
-                        for (buffer[0..shown.len]) |*c| if (c.* == ' ') {
-                            c.* = 'T';
-                        };
-                        if (cell.* == .timestamptz and shown.len >= 3 and (shown[shown.len - 3] == '+' or shown[shown.len - 3] == '-')) {
-                            buffer[shown.len] = ':';
-                            buffer[shown.len + 1] = '0';
-                            buffer[shown.len + 2] = '0';
-                            shown = buffer[0 .. shown.len + 3];
-                        }
-                    }
+                    // Dates and timestamps in XML Schema form whatever the
+                    // DateStyle; infinite ones are 22008.
+                    const shown = switch (cell.*) {
+                        .date => |days| blk: {
+                            if (days == std.math.minInt(i32) or days == std.math.maxInt(i32)) return xmlInfinite(session, "date");
+                            break :blk temporal.formatXsdDate(days, &buffer);
+                        },
+                        .timestamp => |us| blk: {
+                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return xmlInfinite(session, "timestamp");
+                            break :blk temporal.formatXsdTimestamp(us, null, &buffer);
+                        },
+                        .timestamptz => |us| blk: {
+                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return xmlInfinite(session, "timestamp");
+                            break :blk temporal.formatXsdTimestamp(us, &session.zone, &buffer);
+                        },
+                        else => try Io.format(cell, false, session, &buffer),
+                    };
                     if (escape) try P.text(shown, out) else try out.add(shown);
                 },
             }
