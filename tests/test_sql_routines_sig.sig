@@ -623,6 +623,15 @@ fn failsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
     }
 }
 
+fn failsWithHint(source: []const u8, wanted: anyerror, message: []const u8, hint: []const u8) !void {
+    try failsWith(source, wanted, message);
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| return error.InvalidStatementAccepted else |err| {
+        const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.hint), hint);
+    }
+}
+
 /// Polymorphic signatures (round 2, routines lane): family-1 agreement,
 /// family-2 common types, unknown inputs, resolution errors, CREATE
 /// checks, SQL and PL/pgSQL bodies bound per call, sets in FROM and replay.
@@ -863,6 +872,19 @@ pub fn main() !void {
     try polymorphism();
     try aggregates();
     try operators();
+    // ROWS FROM with one function is that function in FROM (round 2).
+    try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
+    try fails("SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(1, 3))", error.UnsupportedStatement);
+    // STRICT INTO: P0003 with exec_stmt_execsql's HINT; P0002 without.
+    try run("CREATE FUNCTION stricttest(n int) RETURNS int AS $$DECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, n) a; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithHint("SELECT stricttest(2)", error.TooManyRows, "query returned more than one row", "Make sure the query returns a single row, or use LIMIT 1.");
+    try failsWith("SELECT stricttest(0)", error.NoDataFound, "query returned no rows");
+    try expect("SELECT stricttest(1)", "1");
+    try run("DROP FUNCTION stricttest(int)");
+    // infinite_recurse: the stack depth guard's 54001.
+    try run("CREATE FUNCTION infinite_recurse() RETURNS int AS 'SELECT infinite_recurse()' LANGUAGE sql");
+    try failsWith("SELECT infinite_recurse()", error.StackDepthExceeded, "stack depth limit exceeded");
+    try run("DROP FUNCTION infinite_recurse()");
     // timeofday(): PostgreSQL's "%a %b %d %H:%M:%S.%06d %Y %Z" text of
     // the wall clock (a fixed clock here: 2026-12-16 11:27:00.123456 UTC).
     db.session.clock = &fixedClock;

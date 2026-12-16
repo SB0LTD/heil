@@ -31308,7 +31308,6 @@ pub fn Database(comptime config: Config) type {
             if (built.return_oid == tg.trigger_oid and (built.language == 0 or built.arg_count != 0 or built.out_count != 0)) return error.InvalidFunctionDefinition;
             try self.validateDefaults(&built);
             try self.validateSettings(&built);
-            if (self.sessionState().values.check_function_bodies) try self.validateRoutine(&built, snap);
             const acl: RC.ExecuteAcl = if (existing) |old| self.objects.routines[old].acl else try self.newRoutineAcl(slot, owner, namespace, snap);
             try self.reserveWrites(slot, 2);
             const index = try self.objectSlot(.routine);
@@ -31321,6 +31320,14 @@ pub fn Database(comptime config: Config) type {
             item.owner = owner;
             item.acl = acl;
             self.createdObject(slot, .routine, index, snap);
+            // ProcedureCreate validates after the row is in (CCI): a body
+            // may call the routine itself (round 2, routines lane). A
+            // failure undoes the statement.
+            if (self.sessionState().values.check_function_bodies) {
+                var after = snap;
+                after.cid += 1;
+                try self.validateRoutine(&self.objects.routines[index], after);
+            }
         }
 
         /// The catalog version of a parsed CREATE FUNCTION / PROCEDURE:

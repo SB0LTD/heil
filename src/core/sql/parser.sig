@@ -5135,6 +5135,28 @@ pub fn Parser(comptime config: types.Config) type {
                 item.query = try self.query();
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
+            } else if (self.mode == .standard and self.isWord("ROWS") and wordIs(self.source, try self.peek(), "from")) {
+                // ROWS FROM (f(...)) [WITH ORDINALITY] (round 2, routines
+                // lane): one function is that function in FROM. Several
+                // zip their rows (nodeFunctionscan), which is not run here.
+                try self.advance();
+                try self.advance();
+                try self.expectSymbol(.lparen);
+                item.name = try self.identifier();
+                if (try self.takeSymbol(.dot)) {
+                    item.schema = item.name;
+                    item.name = try self.identifier();
+                }
+                if (!self.isSymbol(.lparen)) return error.Syntax;
+                item.function = try self.functionCall(item.name);
+                if (self.isSymbol(.comma)) return error.UnsupportedStatement;
+                try self.expectSymbol(.rparen);
+                self.pool.complex = true;
+                if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "ordinality")) {
+                    try self.advance();
+                    try self.advance();
+                    item.ordinality = true;
+                }
             } else {
                 if (self.mode == .standard and try self.takeWord("ONLY")) item.only = true;
                 // ONLY (name): the parenthesized form (S111, ddl-dml).

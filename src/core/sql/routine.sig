@@ -4966,6 +4966,16 @@ pub fn Routines(comptime config: types.Config) type {
                     return self.assertFailed(message);
                 }
 
+                /// STRICT INTO with no row (P0002) or several (P0003): the
+                /// statement form adds exec_stmt_execsql's HINT, EXECUTE none.
+                noinline fn strictFailure(self: *Self, err: Error, hint: bool) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = err, .state = if (err == error.NoDataFound) "P0002".* else "P0003".* };
+                    setText(&diag.message, if (err == error.NoDataFound) "query returned no rows" else "query returned more than one row");
+                    if (hint) setText(&diag.hint, "Make sure the query returns a single row, or use LIMIT 1.");
+                    self.host.routineRaise(&diag);
+                    return err;
+                }
+
                 noinline fn assertFailed(self: *Self, message: ?Span) Error {
                     var diag: Diagnostics = .{ .active = true, .err = error.AssertFailure, .state = "P0004".* };
                     setText(&diag.message, "assertion failed");
@@ -5116,8 +5126,8 @@ pub fn Routines(comptime config: types.Config) type {
                     const rows = try self.spiStatement(self.frame, text, &capture);
                     self.frame.row_count = rows;
                     self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
-                    if (strict and capture.rows == 0) return error.NoDataFound;
-                    if (strict and capture.rows > 1) return error.TooManyRows;
+                    if (strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false);
+                    if (strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, true);
                     const lone = targets[0];
                     // A composite variable takes the columns as its fields
                     // even from one record column (records lane: PostgreSQL
@@ -5241,8 +5251,8 @@ pub fn Routines(comptime config: types.Config) type {
                     self.frame.row_count = rows;
                     if (parts.into) {
                         if (capture.count == 0) return error.Syntax;
-                        if (parts.strict and capture.rows == 0) return error.NoDataFound;
-                        if (parts.strict and capture.rows > 1) return error.TooManyRows;
+                        if (parts.strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false);
+                        if (parts.strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, false);
                         for (parts.targets[0..parts.target_count], 0..) |place, index| {
                             const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
                             try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);
