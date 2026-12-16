@@ -212,6 +212,7 @@ pub fn Explain(comptime config: types.Config) type {
             rows: f64 = 1,
             width: f64 = 0,
             cost: planner.Cost = .{},
+            binary_cache: bool = false,
         };
 
         pub const pkey_index: u16 = 0xfffe;
@@ -276,12 +277,33 @@ pub fn Explain(comptime config: types.Config) type {
         failed: bool = false,
         semi_inner: [planner.max_clauses]Ref = @splat(.{ .node = none, .plan = none }),
         pulled_up: [max_plans]bool = @splat(false),
+        sub_out: [max_plans]u16 = @splat(none),
+        sub_init: [max_plans]bool = @splat(false),
+        sub_seen: [max_plans]bool = @splat(false),
+        sub_shown: [max_plans]bool = @splat(false),
+        sub_block: [max_plans]u16 = @splat(none),
+        sub_parent: [max_plans]u16 = @splat(none),
+        block_top: [max_plans]u16 = @splat(none),
         /// While printing a scan's quals: its FROM item.
         local_plan: u16 = none,
         local_item: u8 = 0xff,
 
         fn plan(self: *const Self, id: u16) *const B.Plan {
             return &self.plans.items[id];
+        }
+
+        /// The block's WHERE as written: a decorrelated block keeps it in
+        /// decor.where (the bound WHERE lost its correlation conjuncts).
+        fn whereOf(p: *const B.Plan) u16 {
+            if (p.decor.count != 0 and p.decor.where != none) return p.decor.where;
+            return p.where;
+        }
+
+        /// GROUP BY keys as written (without a decorrelated block's keys).
+        fn keysOf(p: *const B.Plan) []const u16 {
+            var count = p.key_count;
+            if (p.decor.count != 0 and count >= p.decor.count) count -= p.decor.count;
+            return p.keys[0..count];
         }
 
         fn nd(self: *const Self, id: u16) *const ast.Node {
@@ -464,7 +486,7 @@ pub fn Explain(comptime config: types.Config) type {
 
         fn sublinkParents(self: *Self, id: u16, seen: *[max_plans]bool, queue: *[max_plans]u16, tail: *usize) void {
             const p = self.plan(id);
-            var roots: [8]u16 = .{ p.where, p.having, none, none, none, none, none, none };
+            var roots: [8]u16 = .{ whereOf(p), p.having, none, none, none, none, none, none };
             var count: usize = 2;
             for (p.sources[0..p.source_count]) |*s| if (s.on != none and count < roots.len) {
                 roots[count] = s.on;
@@ -777,7 +799,7 @@ pub fn Explain(comptime config: types.Config) type {
                 if (p.right != none) set |= self.outerRefsOf(p.right, depth);
                 return set;
             }
-            set |= self.relsOf(child, p.where, depth);
+            set |= self.relsOf(child, whereOf(p), depth);
             set |= self.relsOf(child, p.having, depth);
             for (p.sources[0..p.source_count]) |*s| {
                 set |= self.relsOf(child, s.on, depth);
@@ -1084,7 +1106,9 @@ pub fn Explain(comptime config: types.Config) type {
                 try self.prepareChildren(plan_id);
                 result = try self.planJoin(plan_id);
             }
-            return self.planUpper(plan_id, result);
+            const upper = try self.planUpper(plan_id, result);
+            if (plan_id < max_plans) self.block_top[plan_id] = upper.out;
+            return upper;
         }
 
         fn prepareChildren(self: *Self, plan_id: u16) Error!void {
@@ -1147,9 +1171,9 @@ pub fn Explain(comptime config: types.Config) type {
             const p = self.plan(plan_id);
             if (p.source_count == 0) {
                 const id = try self.newOut(.{ .kind = .result, .rows = 1, .width = 4 * @as(f64, @floatFromInt(p.count)) });
-                if (p.where != none) {
+                if (whereOf(p) != none) {
                     const start = self.ref_count;
-                    try self.pushConjuncts(plan_id, p.where);
+                    try self.pushConjuncts(plan_id, whereOf(p));
                     self.propFrom(id, .one_time_filter, start, false);
                 }
                 return .{ .out = id, .rows = 1, .width = self.outs[id].width, .cost = .{ .total = 0.01 } };
@@ -1157,7 +1181,7 @@ pub fn Explain(comptime config: types.Config) type {
             // Relations and the syntactic join tree.
             const all = try self.addItems(&js, plan_id, 0, p.source_count - 1);
             // WHERE.
-            try self.addWhere(&js, plan_id, p.where, all);
+            try self.addWhere(&js, plan_id, whereOf(p), all);
             // Sublinks of WHERE pulled up into semi / anti joins.
             self.reduceOuterJoins(&js, plan_id);
             try self.finishRels(&js, plan_id);
@@ -1202,7 +1226,7 @@ pub fn Explain(comptime config: types.Config) type {
                 self.map[plan_id][item] = .{ .flattened = true };
                 const c = self.plan(s.plan);
                 const set = try self.addItems(js, s.plan, 0, c.source_count - 1);
-                try self.addWhere(js, s.plan, c.where, set);
+                try self.addWhere(js, s.plan, whereOf(c), set);
                 return set;
             }
             var rel: planner.Rel = .{ .item = @intCast(item) };
@@ -1359,13 +1383,13 @@ pub fn Explain(comptime config: types.Config) type {
             self.pulled_up[child] = true;
             const rhs = try self.addItems(js, child, 0, c.source_count - 1);
             // Child WHERE: inner restrictions and the correlation quals.
-            const corr = self.relsOf(child, c.where, 0) & ~rhs;
+            const corr = self.relsOf(child, whereOf(c), 0) & ~rhs;
             var link_rels = corr;
             if (n.kind == .in_subquery) link_rels |= self.relsOf(plan_id, n.a, 0);
             var sj: planner.Special = .{ .kind = if (negated) .anti else .semi, .syn_lhs = lhs_all, .syn_rhs = rhs, .min_rhs = rhs, .min_lhs = link_rels & lhs_all };
             if (sj.min_lhs == 0) sj.min_lhs = lhs_all;
             const index = js.planner.addSpecial(sj) orelse return error.StatementTooComplex;
-            try self.addSemiQuals(js, child, c.where, index, rhs);
+            try self.addSemiQuals(js, child, whereOf(c), index, rhs);
             if (n.kind == .in_subquery and c.targets.len > 0) {
                 // outer = inner target: a join clause of the semi join.
                 try self.addSemiPair(js, plan_id, n.a, child, c.targets[0], index);
@@ -1540,7 +1564,7 @@ pub fn Explain(comptime config: types.Config) type {
         /// plan's WHERE is a WHERE qual.
         fn isPushedWhere(self: *const Self, ref: Ref) bool {
             const p = self.plan(ref.plan);
-            return self.conjunctOf(p.where, ref.node);
+            return self.conjunctOf(whereOf(p), ref.node);
         }
 
         fn conjunctOf(self: *const Self, root: u16, target: u16) bool {
@@ -1572,7 +1596,7 @@ pub fn Explain(comptime config: types.Config) type {
                 if (p.set_op != .none) continue;
                 const pid: u16 = @intCast(id);
                 for (p.targets[0..@min(p.targets.len, p.width)]) |t| self.markUsed(js, pid, t);
-                self.markUsed(js, pid, p.where);
+                self.markUsed(js, pid, whereOf(p));
                 self.markUsed(js, pid, p.having);
                 for (p.keys[0..p.key_count]) |k| self.markUsed(js, pid, k);
                 for (p.aggs[0..p.agg_count]) |*agg| {
@@ -1998,13 +2022,13 @@ pub fn Explain(comptime config: types.Config) type {
             // Aggregation.
             if (p.grouped or p.agg_count != 0) {
                 const aggs: f64 = @floatFromInt(p.agg_count);
-                if (p.key_count == 0) {
+                if (keysOf(p).len == 0) {
                     const cost = pl.costAgg(.plain, aggs, 0, 1, cur.cost, cur.rows, cur.width);
                     const id = try self.wrap(.aggregate, cur.out, 1, cur.width, cost);
                     cur = .{ .out = id, .rows = 1, .width = cur.width, .cost = cost };
                 } else {
-                    const groups = self.estimateGroups(plan_id, p.keys[0..p.key_count], cur.rows);
-                    const cols: f64 = @floatFromInt(p.key_count);
+                    const groups = self.estimateGroups(plan_id, keysOf(p), cur.rows);
+                    const cols: f64 = @floatFromInt(keysOf(p).len);
                     const hashed = pl.costAgg(.hashed, aggs, cols, groups, cur.cost, cur.rows, cur.width);
                     const sort = pl.costSort(cur.cost, cur.rows, cur.width, 0);
                     const sorted = pl.costAgg(.sorted, aggs, cols, groups, sort, cur.rows, cur.width);
@@ -2018,7 +2042,7 @@ pub fn Explain(comptime config: types.Config) type {
                         cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = hashed };
                     } else {
                         const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
-                        try self.keyProp(s, plan_id, p.keys[0..p.key_count], .sort_key);
+                        try self.keyProp(s, plan_id, keysOf(p), .sort_key);
                         const id = try self.wrap(if (p.grouping_sets != none or p.rollup) .mixed_aggregate else .group_aggregate, s, groups, cur.width, sorted);
                         if (p.grouping_sets != none or p.rollup) self.outs[id].kind = .group_aggregate;
                         try self.groupKeyProp(id, plan_id);
@@ -2120,7 +2144,7 @@ pub fn Explain(comptime config: types.Config) type {
             for (p.order[0..p.order_count]) |key| {
                 const expr = self.outputExpr(p, key.column);
                 var found = false;
-                for (p.keys[0..p.key_count]) |k| if (self.sameExpr(expr, k)) {
+                for (keysOf(p)) |k| if (self.sameExpr(expr, k)) {
                     found = true;
                 };
                 if (!found and p.distinct == .none) return false;
@@ -2172,7 +2196,7 @@ pub fn Explain(comptime config: types.Config) type {
 
         fn groupKeyProp(self: *Self, out: u16, plan_id: u16) Error!void {
             const p = self.plan(plan_id);
-            try self.keyProp(out, plan_id, p.keys[0..p.key_count], .group_key);
+            try self.keyProp(out, plan_id, keysOf(p), .group_key);
         }
 
         fn keyProp(self: *Self, out: u16, plan_id: u16, keys: []const u16, label: Label) Error!void {
@@ -2349,11 +2373,20 @@ pub fn Explain(comptime config: types.Config) type {
             try self.renderNode(root, 0, false, costs, sink);
         }
 
-        fn renderNode(self: *Self, id: u16, depth: usize, arrow: bool, costs: bool, sink: Sink) Error!void {
+        fn line(sink: Sink, indent: usize, text: []const u8) Error!void {
+            var buffer: [2048]u8 = undefined;
+            var w: Writer = .{ .buffer = &buffer };
+            for (0..indent) |_| w.add(" ");
+            w.add(text);
+            try sink.line(sink.ptr, w.slice());
+        }
+
+        /// explain.c's ExplainNode: the node line, its properties, its
+        /// InitPlans, its children, then its SubPlans.
+        fn renderNode(self: *Self, id: u16, indent: usize, arrow: bool, costs: bool, sink: Sink) Error!void {
             const o = &self.outs[id];
             var buffer: [1024]u8 = undefined;
             var w: Writer = .{ .buffer = &buffer };
-            const indent = if (depth == 0) 0 else 6 * (depth - 1) + 2;
             for (0..indent) |_| w.add(" ");
             if (arrow) w.add("->  ");
             self.nodeTitle(o, &w);
@@ -2362,8 +2395,9 @@ pub fn Explain(comptime config: types.Config) type {
                 w.add(std.fmt.bufPrint(&digits, "  (cost={d:.2}..{d:.2} rows={d} width={d})", .{ o.cost.startup, o.cost.total, @as(u64, @intFromFloat(@max(o.rows, 0))), @as(u64, @intFromFloat(@max(o.width, 0))) }) catch "");
             }
             try sink.line(sink.ptr, w.slice());
-            // Properties at the child indentation.
-            const prop_indent = if (depth == 0) 2 else 6 * (depth - 1) + 2 + 6;
+            const prop_indent = indent + @as(usize, if (arrow) 6 else 2);
+            var subplans: [16]u16 = undefined;
+            var subplan_count: usize = 0;
             for (o.props[0..o.prop_count]) |*prop| {
                 var pb: [2048]u8 = undefined;
                 var pw: Writer = .{ .buffer = &pb };
@@ -2371,29 +2405,69 @@ pub fn Explain(comptime config: types.Config) type {
                 pw.add(prop.label.text());
                 self.propText(o, prop, &pw);
                 try sink.line(sink.ptr, pw.slice());
+                if (prop.label == .cache_key) {
+                    try line(sink, prop_indent, if (o.binary_cache) "Cache Mode: binary" else "Cache Mode: logical");
+                }
+                for (self.refs[prop.start..][0..prop.len]) |ref| self.collectSubplanRefs(ref.node, &subplans, &subplan_count);
+            }
+            // InitPlans attached here.
+            for (0..@min(self.plans.len, max_plans)) |child| {
+                if (self.sub_parent[child] != id or self.sub_out[child] == none or !self.sub_init[child]) continue;
+                var digits: [32]u8 = undefined;
+                try line(sink, prop_indent, std.fmt.bufPrint(&digits, "InitPlan {d}", .{self.subplan_number[child]}) catch "");
+                try self.renderNode(self.sub_out[child], prop_indent + 2, true, costs, sink);
             }
             var child = o.first;
             while (child != none) : (child = self.outs[child].next) {
-                const c = &self.outs[child];
-                if (c.caption != 0) {
-                    var cb: [128]u8 = undefined;
-                    var cw: Writer = .{ .buffer = &cb };
-                    for (0..prop_indent) |_| cw.add(" ");
-                    var digits: [32]u8 = undefined;
-                    switch (c.caption) {
-                        1 => cw.add(std.fmt.bufPrint(&digits, "SubPlan {d}", .{c.caption_number}) catch ""),
-                        2 => cw.add(std.fmt.bufPrint(&digits, "InitPlan {d}", .{c.caption_number}) catch ""),
-                        else => {
-                            cw.add("CTE ");
-                            if (c.caption_name != 0xff) cw.add(self.names[c.caption_name].slice());
-                        },
-                    }
-                    try sink.line(sink.ptr, cw.slice());
-                    try self.renderNode(child, depth + 1 + 1, true, costs, sink);
-                    continue;
-                }
-                try self.renderNode(child, depth + 1, true, costs, sink);
+                try self.renderNode(child, prop_indent, true, costs, sink);
             }
+            // SubPlans its expressions evaluate, then those parked here.
+            for (0..@min(self.plans.len, max_plans)) |c| {
+                if (self.sub_parent[c] == id and !self.sub_init[c] and self.sub_out[c] != none and !self.sub_shown[c]) {
+                    if (subplan_count < subplans.len) {
+                        subplans[subplan_count] = @intCast(c);
+                        subplan_count += 1;
+                    }
+                }
+            }
+            std.mem.sort(u16, subplans[0..subplan_count], self, subplanLess);
+            for (subplans[0..subplan_count]) |c| {
+                if (self.sub_shown[c] or self.sub_out[c] == none or self.sub_init[c]) continue;
+                self.sub_shown[c] = true;
+                var digits: [32]u8 = undefined;
+                try line(sink, prop_indent, std.fmt.bufPrint(&digits, "SubPlan {d}", .{self.subplan_number[c]}) catch "");
+                try self.renderNode(self.sub_out[c], prop_indent + 2, true, costs, sink);
+            }
+        }
+
+        fn subplanLess(self: *Self, a: u16, b: u16) bool {
+            return self.subplan_number[a] < self.subplan_number[b];
+        }
+
+        fn collectSubplanRefs(self: *const Self, root: u16, list: *[16]u16, count: *usize) void {
+            if (root == none or root >= self.pool.nodes.len) return;
+            const n = self.nd(root);
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
+                    if (child < max_plans and self.sub_out[child] != none and !self.sub_init[child] and count.* < list.len) {
+                        for (list[0..count.*]) |seen| if (seen == child) return;
+                        list[count.*] = child;
+                        count.* += 1;
+                    }
+                    if (n.kind == .in_subquery) self.collectSubplanRefs(n.a, list, count);
+                    return;
+                },
+                .column => {
+                    // A pulled-up subquery's column: its expression.
+                    return;
+                },
+                else => {},
+            }
+            self.collectSubplanRefs(n.a, list, count);
+            self.collectSubplanRefs(n.b, list, count);
+            self.collectSubplanRefs(n.c, list, count);
+            self.collectSubplanRefs(n.next, list, count);
         }
 
         fn nodeTitle(self: *const Self, o: *const Out, w: *Writer) void {
@@ -2741,28 +2815,28 @@ pub fn Explain(comptime config: types.Config) type {
                     }
                     w.add(")");
                 },
-                .scalar_subquery => {
+                .scalar_subquery, .exists_subquery => {
                     const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
-                    var digits: [32]u8 = undefined;
+                    var digits: [48]u8 = undefined;
                     const number = if (child < max_plans) self.subplan_number[child] else 0;
-                    w.add(std.fmt.bufPrint(&digits, "(SubPlan {d})", .{number}) catch "");
-                },
-                .exists_subquery => {
-                    const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
-                    var digits: [32]u8 = undefined;
-                    const number = if (child < max_plans) self.subplan_number[child] else 0;
-                    w.add(std.fmt.bufPrint(&digits, "EXISTS(SubPlan {d})", .{number}) catch "");
+                    const init = child < max_plans and self.sub_init[child];
+                    if (init) {
+                        w.add(std.fmt.bufPrint(&digits, "(InitPlan {d}).col1", .{number}) catch "");
+                    } else if (n.kind == .exists_subquery) {
+                        w.add(std.fmt.bufPrint(&digits, "EXISTS(SubPlan {d})", .{number}) catch "");
+                    } else w.add(std.fmt.bufPrint(&digits, "(SubPlan {d})", .{number}) catch "");
                 },
                 .in_subquery => {
                     const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
                     var digits: [48]u8 = undefined;
                     const number = if (child < max_plans) self.subplan_number[child] else 0;
+                    const correlated = child < self.plans.len and self.outerRefsOf(child, 1) != 0;
                     if (n.negated) w.add("(NOT ");
                     w.add("(ANY (");
                     self.deparse(n.a, plan_id, prefix, false, w);
                     w.add(" ");
                     w.add(opText(n.op, n));
-                    w.add(std.fmt.bufPrint(&digits, " (hashed SubPlan {d}).col1))", .{number}) catch "");
+                    w.add(std.fmt.bufPrint(&digits, " ({s}SubPlan {d}).col1))", .{ if (correlated) "" else "hashed ", number }) catch "");
                     if (n.negated) w.add(")");
                 },
                 .case_expr => w.add("CASE ... END"),
@@ -2903,41 +2977,57 @@ pub fn Explain(comptime config: types.Config) type {
 
         // ---- sublink plans -------------------------------------------------------------
 
-        /// Numbers the subqueries evaluated in expressions (SubPlan / InitPlan)
-        /// and plans them as children of `out`.
-        pub fn attachSubplans(self: *Self, plan_id: u16, out: u16) Error!void {
+        /// Plans every sublink of block `plan_id` that was not pulled up
+        /// (SubPlan / InitPlan), numbering them as PostgreSQL does: target
+        /// list, then quals, then HAVING; a sublink's own sublinks first.
+        fn planSublinks(self: *Self, plan_id: u16) Error!void {
             const p = self.plan(plan_id);
-            for (p.targets[0..@min(p.targets.len, p.width)]) |t| try self.subplansIn(t, out);
-            try self.subplansIn(p.where, out);
-            try self.subplansIn(p.having, out);
+            if (p.set_op != .none) {
+                if (p.left != none) try self.planSublinks(p.left);
+                if (p.right != none) try self.planSublinks(p.right);
+                return;
+            }
+            for (p.targets[0..@min(p.targets.len, p.width)]) |t| try self.sublinksIn(t, plan_id);
+            for (p.sources[0..p.source_count]) |*s| {
+                if (s.plan != none and s.plan < max_plans and !self.sub_seen[s.plan]) {
+                    self.sub_seen[s.plan] = true;
+                    try self.planSublinks(s.plan);
+                }
+            }
+            try self.sublinksIn(whereOf(p), plan_id);
+            for (p.sources[0..p.source_count]) |*s| try self.sublinksIn(s.on, plan_id);
+            try self.sublinksIn(p.having, plan_id);
         }
 
-        fn subplansIn(self: *Self, root: u16, out: u16) Error!void {
+        fn sublinksIn(self: *Self, root: u16, plan_id: u16) Error!void {
             if (root == none or root >= self.pool.nodes.len) return;
             const n = self.nd(root);
             switch (n.kind) {
                 .scalar_subquery, .exists_subquery, .in_subquery => {
+                    if (n.kind == .in_subquery) try self.sublinksIn(n.a, plan_id);
                     const child: u16 = @intCast(@max(n.integer, 0) & 0xffff);
-                    if (child < self.plans.len and child < max_plans and self.subplan_number[child] == 0 and !self.pulled(child)) {
+                    if (child < self.plans.len and child < max_plans and self.sub_out[child] == none and !self.pulled(child) and !self.sub_seen[child]) {
+                        self.sub_seen[child] = true;
+                        if (self.parent[child] == none) self.parent[child] = plan_id;
+                        // Its own sublinks are numbered first.
+                        try self.planSublinks(child);
+                        const planned = try self.planBlock(child);
+                        self.sub_out[child] = planned.out;
                         self.subplan_number[child] = self.next_subplan;
                         self.next_subplan += 1;
-                        const planned = try self.planBlock(child);
                         const correlated = self.outerRefsOf(child, 1) != 0;
-                        self.outs[planned.out].caption = if (correlated or n.kind != .scalar_subquery) 1 else 2;
-                        self.outs[planned.out].caption_number = self.subplan_number[child];
-                        self.addChild(out, planned.out);
-                        try self.attachSubplans(child, planned.out);
+                        self.sub_init[child] = !correlated and n.kind != .in_subquery;
+                        self.sub_block[child] = plan_id;
                     }
-                    if (n.kind == .in_subquery) try self.subplansIn(n.a, out);
-                    return self.subplansIn(n.next, out);
+                    return self.sublinksIn(n.next, plan_id);
                 },
-                .column => return self.subplansIn(n.next, out),
+                .column => return self.sublinksIn(n.next, plan_id),
                 else => {},
             }
-            try self.subplansIn(n.a, out);
-            try self.subplansIn(n.b, out);
-            try self.subplansIn(n.c, out);
-            try self.subplansIn(n.next, out);
+            try self.sublinksIn(n.a, plan_id);
+            try self.sublinksIn(n.b, plan_id);
+            try self.sublinksIn(n.c, plan_id);
+            try self.sublinksIn(n.next, plan_id);
         }
 
         fn pulled(self: *const Self, child: u16) bool {
@@ -2948,7 +3038,16 @@ pub fn Explain(comptime config: types.Config) type {
         pub fn planStatement(self: *Self, root: u16) Error!u16 {
             self.assignNames(root);
             const planned = try self.planBlock(root);
-            try self.attachSubplans(root, planned.out);
+            if (root < max_plans) self.block_top[root] = planned.out;
+            try self.planSublinks(root);
+            // Each sublink's plan hangs under the top node of the block
+            // whose expression evaluates it (SubPlans move to the node
+            // that prints the expression when one does).
+            for (0..@min(self.plans.len, max_plans)) |child| {
+                if (self.sub_out[child] == none) continue;
+                const block = self.sub_block[child];
+                if (block < max_plans and self.block_top[block] != none) self.sub_parent[child] = self.block_top[block];
+            }
             return planned.out;
         }
     };

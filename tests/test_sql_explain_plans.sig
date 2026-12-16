@@ -102,10 +102,17 @@ fn joins() !void {
     try plan("SELECT * FROM int4_tbl a WHERE EXISTS (SELECT 1 FROM tenk1 b WHERE b.unique2 = a.f1)", "Nested Loop Semi Join\n  ->  Seq Scan on int4_tbl a\n  ->  Index Only Scan using tenk1_unique2 on tenk1 b\n        Index Cond: (unique2 = a.f1)");
 }
 
+fn subplans() !void {
+    try plan("SELECT * FROM int4_tbl WHERE f1 = (SELECT max(f1) FROM int4_tbl)", "Seq Scan on int4_tbl\n  Filter: (f1 = (InitPlan 1).col1)\n  InitPlan 1\n    ->  Aggregate\n          ->  Seq Scan on int4_tbl int4_tbl_1");
+    try plan("SELECT f1, (SELECT count(*) FROM tenk1 t WHERE t.ten = i.f1) FROM int4_tbl i", "Seq Scan on int4_tbl i\n  SubPlan 1\n    ->  Aggregate\n          ->  Seq Scan on tenk1 t\n                Filter: (ten = i.f1)");
+    try plan("SELECT * FROM int4_tbl WHERE f1 NOT IN (SELECT ten FROM tenk1)", "Seq Scan on int4_tbl\n  Filter: (NOT (ANY (f1 = (hashed SubPlan 1).col1)))\n  SubPlan 1\n    ->  Seq Scan on tenk1");
+}
+
 pub fn main() !void {
     try setup();
     try scans();
     try joins();
+    try subplans();
     std.debug.print("explain-plans: {d} assertions, {d} differ\n", .{ assertions, failures });
     if (failures != 0) return error.ExplainPlansContractFailed;
 }
