@@ -304,6 +304,13 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     },
                     else => {},
                 },
+                // width_bucket's argument checks, in their order.
+                error.InvalidArgumentForWidthBucket => if (n.func == .width_bucket and count == 4) {
+                    const numeric_args = cells[0] == .numeric;
+                    const not_number = if (numeric_args) cells[0].numeric.special == .nan or cells[1].numeric.special == .nan or cells[2].numeric.special == .nan else cells[0].float8 != cells[0].float8 or cells[1].float8 != cells[1].float8 or cells[2].float8 != cells[2].float8;
+                    const infinite = if (numeric_args) cells[1].numeric.special != .finite or cells[2].numeric.special != .finite else float_text.isInf(cells[1].float8) or float_text.isInf(cells[2].float8);
+                    _ = report.begin(err).message("{s}", .{if (cells[3].integer <= 0) "count must be greater than zero" else if (not_number) "operand, lower bound, and upper bound cannot be NaN" else if (infinite) "lower and upper bounds must be finite" else "lower bound cannot equal upper bound"});
+                },
                 else => {},
             }
             return err;
