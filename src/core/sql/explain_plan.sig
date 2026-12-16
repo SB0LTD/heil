@@ -1045,7 +1045,13 @@ pub fn Explain(comptime config: types.Config) type {
         /// pulled-up subqueries); `outer` collects references to enclosing
         /// blocks (params).
         fn relsOf(self: *const Self, plan_id: u16, root: u16, depth: u8) planner.Set {
-            if (root == none or root >= self.pool.nodes.len or plan_id == none) return 0;
+            return self.relsOfAt(plan_id, root, depth, 0);
+        }
+
+        /// relsOf; `hops` counts flattened subquery columns followed (a
+        /// lateral reference cycle stops there).
+        fn relsOfAt(self: *const Self, plan_id: u16, root: u16, depth: u8, hops: u8) planner.Set {
+            if (root == none or root >= self.pool.nodes.len or plan_id == none or hops > 32) return 0;
             const n = self.nd(root);
             switch (n.kind) {
                 .column => {
@@ -1054,7 +1060,7 @@ pub fn Explain(comptime config: types.Config) type {
                     if (n.level < depth) return 0;
                     const scope = self.up(plan_id, n.level);
                     if (scope == none or scope >= max_plans) return 0;
-                    return self.columnRels(scope, n.relation, n.column);
+                    return self.columnRelsAt(scope, n.relation, n.column, hops);
                 },
                 .scalar_subquery, .exists_subquery, .in_subquery => {
                     var set: planner.Set = 0;
@@ -1065,11 +1071,11 @@ pub fn Explain(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            var set = self.relsOf(plan_id, n.a, depth) | self.relsOf(plan_id, n.b, depth) | self.relsOf(plan_id, n.c, depth);
+            var set = self.relsOfAt(plan_id, n.a, depth, hops) | self.relsOfAt(plan_id, n.b, depth, hops) | self.relsOfAt(plan_id, n.c, depth, hops);
             if (n.kind == .in_list or n.kind == .function or n.kind == .coalesce or n.kind == .row_constructor) {
                 var item = if (n.kind == .in_list) n.b else n.a;
                 if (item != none) item = self.nd(item).next;
-                while (item != none) : (item = self.nd(item).next) set |= self.relsOf(plan_id, item, depth);
+                while (item != none) : (item = self.nd(item).next) set |= self.relsOfAt(plan_id, item, depth, hops);
             }
             return set;
         }
@@ -1094,9 +1100,13 @@ pub fn Explain(comptime config: types.Config) type {
         }
 
         fn columnRels(self: *const Self, scope: u16, relation: u8, column: u16) planner.Set {
+            return self.columnRelsAt(scope, relation, column, 0);
+        }
+
+        fn columnRelsAt(self: *const Self, scope: u16, relation: u8, column: u16, hops: u8) planner.Set {
             const p = self.plan(scope);
             if (relation == group_relation) {
-                if (column < p.key_count) return self.relsOf(scope, p.keys[column], 0);
+                if (column < p.key_count) return self.relsOfAt(scope, p.keys[column], 0, hops + 1);
                 return 0;
             }
             if (relation >= p.source_count or relation >= max_items) return 0;
@@ -1104,7 +1114,7 @@ pub fn Explain(comptime config: types.Config) type {
             if (m.flattened) {
                 const s = &p.sources[relation];
                 const child = self.plan(s.plan);
-                if (column < child.targets.len) return self.relsOf(s.plan, child.targets[column], 0);
+                if (column < child.targets.len) return self.relsOfAt(s.plan, child.targets[column], 0, hops + 1);
                 return 0;
             }
             if (m.rel == planner.no_rel) return 0;
@@ -1115,9 +1125,13 @@ pub fn Explain(comptime config: types.Config) type {
         const BaseColumn = struct { rel: u8, table: ?usize, column: u16, plan: u16 = none, item: u8 = 0xff };
 
         fn baseColumn(self: *const Self, plan_id: u16, root: u16) ?BaseColumn {
-            if (root == none) return null;
+            return self.baseColumnAt(plan_id, root, 0);
+        }
+
+        fn baseColumnAt(self: *const Self, plan_id: u16, root: u16, hops: u8) ?BaseColumn {
+            if (root == none or hops > 32) return null;
             const n = self.nd(root);
-            if (n.kind == .cast and n.distinct) return self.baseColumn(plan_id, n.a);
+            if (n.kind == .cast and n.distinct) return self.baseColumnAt(plan_id, n.a, hops + 1);
             if (n.kind != .column) return null;
             const scope = self.up(plan_id, n.level);
             if (scope == none or scope >= max_plans) return null;
@@ -1128,7 +1142,7 @@ pub fn Explain(comptime config: types.Config) type {
             if (m.flattened) {
                 const child = self.plan(s.plan);
                 if (n.column >= child.targets.len) return null;
-                return self.baseColumn(s.plan, child.targets[n.column]);
+                return self.baseColumnAt(s.plan, child.targets[n.column], hops + 1);
             }
             if (m.rel == planner.no_rel) return null;
             return .{ .rel = m.rel, .table = s.table, .column = n.column, .plan = scope, .item = n.relation };
@@ -2980,6 +2994,22 @@ pub fn Explain(comptime config: types.Config) type {
                 cur = .{ .out = id, .rows = 1, .width = cur.width, .cost = cur.cost, .ordered = true };
             } else if (p.grouped or p.agg_count != 0) {
                 const aggs: f64 = @floatFromInt(p.agg_count);
+                var presort: AggSort = .{};
+                const ordered_aggs = self.aggregateOrder(plan_id, &presort);
+                if (presort.count != 0 and self.params.enable_presorted_aggregate) {
+                    // Presorted aggregates (make_pathkeys_for_groupagg): the
+                    // input sorted for the ORDER BY most aggregates share.
+                    const sort = pl.costSort(cur.cost, cur.rows, cur.width, 0);
+                    const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
+                    const start = self.ref_count;
+                    var desc: u32 = 0;
+                    for (presort.keys[0..presort.count], 0..) |k, i| {
+                        try self.pushRef(.{ .node = k, .plan = plan_id });
+                        if (presort.desc[i]) desc |= @as(u32, 1) << @intCast(i);
+                    }
+                    self.addProp(s, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .desc = desc, .prefix = self.rtable_size > 1, .count = 0xffff });
+                    cur = .{ .out = s, .rows = cur.rows, .width = cur.width, .cost = sort };
+                }
                 if (keysOf(p).len == 0) {
                     const cost = pl.costAgg(.plain, aggs, 0, 1, cur.cost, cur.rows, cur.width);
                     const id = try self.wrap(.aggregate, cur.out, 1, cur.width, cost);
@@ -2993,11 +3023,18 @@ pub fn Explain(comptime config: types.Config) type {
                     // An ORDER BY on the group keys is free after sorting.
                     var hashed_total = hashed;
                     if (p.order_count != 0 and self.orderOnKeys(p)) hashed_total = pl.costSort(hashed, groups, cur.width, 0);
-                    const use_hash = self.params.enable_hashagg and !p.rollup and p.grouping_sets == none and planner.Planner.costLess(hashed_total, sorted);
+                    // An ordered aggregate (ORDER BY / DISTINCT inside) cannot hash.
+                    const use_hash = !ordered_aggs and self.params.enable_hashagg and !p.rollup and p.grouping_sets == none and planner.Planner.costLess(hashed_total, sorted);
                     if (use_hash) {
                         const id = try self.wrap(.hash_aggregate, cur.out, groups, cur.width, hashed);
                         try self.groupKeyProp(id, plan_id);
                         cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = hashed };
+                    } else if (presort.count != 0 and self.params.enable_presorted_aggregate) {
+                        // Sorted above for the group keys and the aggregates' ORDER BY.
+                        const id = try self.wrap(.group_aggregate, cur.out, groups, cur.width, sorted);
+                        try self.groupKeyProp(id, plan_id);
+                        cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = sorted };
+                        sorted_by_group = true;
                     } else {
                         const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
                         try self.keyProp(s, plan_id, keysOf(p), .sort_key);
@@ -3103,6 +3140,111 @@ pub fn Explain(comptime config: types.Config) type {
             }
             cur.width = 4 * @as(f64, @floatFromInt(@max(p.count, 1)));
             return cur;
+        }
+
+        /// The sort order presorted aggregation gives its input: the group
+        /// keys, then the ORDER BY that the most aggregates share.
+        const AggSort = struct { keys: [16]u16 = undefined, desc: [16]bool = undefined, count: u8 = 0 };
+
+        /// make_pathkeys_for_groupagg (PostgreSQL 16+): passes over the
+        /// ordered aggregates; each pass takes the first unprocessed one's
+        /// pathkeys and every aggregate whose pathkeys are a prefix of them
+        /// (or extend them); the pass covering the most aggregates wins,
+        /// ties to the earlier. Returns whether any aggregate is ordered
+        /// (ORDER BY or DISTINCT: no hashed aggregation then).
+        fn aggregateOrder(self: *const Self, plan_id: u16, best: *AggSort) bool {
+            const p = self.plan(plan_id);
+            var ordered = false;
+            var list: [32]u8 = undefined;
+            var count: usize = 0;
+            for (p.aggs[0..p.agg_count], 0..) |*agg, i| {
+                if (agg.distinct) ordered = true;
+                if (self.aggInput(agg) == null) continue;
+                ordered = true;
+                if (count < list.len) {
+                    list[count] = @intCast(i);
+                    count += 1;
+                }
+            }
+            if (count == 0) return ordered;
+            var done: u32 = 0;
+            var best_members: usize = 0;
+            while (true) {
+                var current: AggSort = .{};
+                var members: usize = 0;
+                var taken: u32 = 0;
+                for (list[0..count], 0..) |a, i| {
+                    if (done & (@as(u32, 1) << @intCast(i)) != 0) continue;
+                    var keys: AggSort = .{};
+                    self.aggPathkeys(p, &p.aggs[a], &keys);
+                    if (current.count == 0 and members == 0) {
+                        current = keys;
+                    } else if (self.sortPrefix(&keys, &current)) {
+                        // contained in the current pathkeys
+                    } else if (self.sortPrefix(&current, &keys)) {
+                        current = keys;
+                    } else continue;
+                    taken |= @as(u32, 1) << @intCast(i);
+                    members += 1;
+                }
+                if (taken == 0) break;
+                done |= taken;
+                if (members > best_members) {
+                    best_members = members;
+                    best.* = current;
+                }
+            }
+            return ordered;
+        }
+
+        /// An ordered aggregate's aggregate_input node (values then ORDER BY
+        /// keys), or null.
+        fn aggInput(self: *const Self, agg: *const B.Agg) ?*const ast.Node {
+            if (agg.arg == none or agg.arg >= self.pool.nodes.len) return null;
+            const n = self.nd(agg.arg);
+            if (n.kind != .function or n.func != .aggregate_input) return null;
+            const layout: u64 = @bitCast(n.integer);
+            if ((layout >> 5) & 0xff == 0) return null;
+            return n;
+        }
+
+        fn sortPrefix(self: *const Self, a: *const AggSort, b: *const AggSort) bool {
+            if (a.count > b.count) return false;
+            for (0..a.count) |i| {
+                if (a.desc[i] != b.desc[i] or !self.sameExpr(a.keys[i], b.keys[i])) return false;
+            }
+            return true;
+        }
+
+        /// An ordered aggregate's pathkeys after the block's group keys.
+        fn aggPathkeys(self: *const Self, p: *const B.Plan, agg: *const B.Agg, out: *AggSort) void {
+            for (keysOf(p)) |k| {
+                if (out.count == out.keys.len) return;
+                out.keys[out.count] = k;
+                out.desc[out.count] = false;
+                out.count += 1;
+            }
+            const input = self.aggInput(agg) orelse return;
+            const layout: u64 = @bitCast(input.integer);
+            const values: usize = @intCast(layout & 31);
+            const keys: usize = @intCast((layout >> 5) & 0xff);
+            var item = input.b;
+            for (0..values) |_| {
+                if (item == none) return;
+                item = self.nd(item).next;
+            }
+            for (0..keys) |index| {
+                if (item == none) return;
+                const expr = item;
+                item = self.nd(item).next;
+                var dup = false;
+                for (out.keys[0..out.count]) |k| dup = dup or self.sameExpr(k, expr);
+                if (dup or self.isConst(expr)) continue;
+                if (out.count == out.keys.len) return;
+                out.keys[out.count] = expr;
+                out.desc[out.count] = index < 24 and (layout >> @intCast(13 + 2 * index)) & 1 != 0;
+                out.count += 1;
+            }
         }
 
         fn windowKey(self: *const Self, p: *const B.Plan, key: u16) u16 {
