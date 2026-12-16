@@ -1617,7 +1617,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// every text position of the simulation is a checkpoint.
         fn regexMatch(ctx: *const Context, subject: []const u8, pattern: []const u8, flags: regex.Flags) Error!bool {
             var program: regex.Matcher(config.regex_states, config.text_bytes) = .{};
-            try program.compile(pattern, flags, config.expr_depth);
+            try program.compileReported(pattern, flags, config.expr_depth, ctx.session.report);
             return program.search(subject, ctx.session.control);
         }
 
@@ -2255,8 +2255,8 @@ pub fn Eval(comptime config: types.Config) type {
                     const options = if (options_id != none) try eval(ctx, options_id) else V.Cell{ .text = .{} };
                     if (subject == .null_value or pattern == .null_value or options == .null_value) return .null_value;
                     if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
-                    const parsed = try regex.parseOptions(options.text.slice(), .{ .ascii = n.input_ctype == .c });
-                    if (parsed.global) return error.InvalidParameterValue;
+                    const parsed = try regex.parseOptionsReported(options.text.slice(), .{ .ascii = n.input_ctype == .c }, "regexp_like()", ctx.session.report);
+
                     return .{ .boolean = try regexMatch(ctx, subject.text.slice(), pattern.text.slice(), parsed.flags) };
                 },
                 .similar_to_escape => {

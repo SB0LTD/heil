@@ -74,7 +74,40 @@ pub const Flags = struct {
 /// `g` is reported for the caller; any other unknown letter is 22023. `b`
 /// selects BREs, and so does `e`: parse_re_flags sets REG_EXTENDED and then
 /// clears REG_ADVANCED, which includes it. `q` makes the pattern literal.
+/// The first option character parseOptions refuses (one UTF-8 character),
+/// for "invalid regular expression option".
+pub fn badOption(options: []const u8) []const u8 {
+    var at: usize = 0;
+    while (at < options.len) {
+        const len = decode(options, at).len;
+        const one = options[at .. at + len];
+        if (len != 1) return one;
+        if (parseOptions(one, .{})) |_| {} else |_| return one;
+        at += len;
+    }
+    return options[0..0];
+}
+
+/// parse_re_flags' refusals: an unknown option, or `g` for a function
+/// that takes none (`function` names it, e.g. "regexp_match()").
+pub fn parseOptionsReported(options: []const u8, base: Flags, function: ?[]const u8, report: anytype) Error!struct { flags: Flags, global: bool } {
+    const parsed = parseOptions(options, base) catch |err| {
+        if (report) |r| _ = r.begin(err).message("invalid regular expression option: \"{s}\"", .{badOption(options)});
+        return err;
+    };
+    if (function) |name| if (parsed.global) {
+        if (report) |r| {
+            const b = r.begin(error.InvalidParameterValue).message("{s} does not support the \"global\" option", .{name});
+            if (types.same(name, "regexp_match()")) _ = b.hint("Use the regexp_matches function instead.", .{});
+        }
+
+        return error.InvalidParameterValue;
+    };
+    return .{ .flags = parsed.flags, .global = parsed.global };
+}
+
 pub fn parseOptions(options: []const u8, base: Flags) Error!struct { flags: Flags, global: bool } {
+
     var flags = base;
     var global = false;
     for (options) |option| switch (option) {
@@ -415,6 +448,29 @@ pub fn similarToRegex(pattern: []const u8, escape: ?[]const u8, out: []u8) Error
     return out[0..r];
 }
 
+/// regerror's reasons: "invalid regular expression: <text>".
+pub const Reason = enum {
+    badpat, eescape, esubreg, ebrack, eparen, ebrace, badbr, erange, ectype, ecollate, badrpt, badopt, invarg,
+
+    pub fn text(self: Reason) []const u8 {
+        return switch (self) {
+            .badpat => "invalid regular expression",
+            .eescape => "invalid escape \\ sequence",
+            .esubreg => "invalid backreference number",
+            .ebrack => "brackets [] not balanced",
+            .eparen => "parentheses () not balanced",
+            .ebrace => "braces {} not balanced",
+            .badbr => "invalid repetition count(s)",
+            .erange => "invalid character range",
+            .ectype => "invalid character class",
+            .ecollate => "invalid collating element",
+            .badrpt => "quantifier operand invalid",
+            .badopt => "invalid embedded option",
+            .invarg => "invalid argument to regex function",
+        };
+    }
+};
+
 pub fn Regex(comptime states: usize) type {
     if (states < 8 or states > 30000) @compileError("Config.regex_states must be 8..30000");
     const set_capacity = states / 4 + 4;
@@ -437,6 +493,8 @@ pub fn Regex(comptime states: usize) type {
         /// Capturing groups (re_nsub).
         groups: usize = 0,
         has_backref: bool = false,
+        /// Why the last compile refused the pattern (2201B).
+        reason: Reason = .badpat,
 
         // ---- compilation ----------------------------------------------
 
@@ -463,6 +521,12 @@ pub fn Regex(comptime states: usize) type {
             depth_limit: usize,
 
             fn fail() Error {
+                return error.InvalidRegularExpression;
+            }
+
+            /// A malformed pattern with regerror's reason (Regex.reason).
+            fn failBecause(self: *Compiler, reason: Reason) Error {
+                self.re.reason = reason;
                 return error.InvalidRegularExpression;
             }
 
@@ -675,14 +739,14 @@ pub fn Regex(comptime states: usize) type {
                     self.at += 1;
                     count += 1;
                 }
-                if (count < min) return fail();
+                if (count < min) return self.failBecause(.eescape);
                 return value;
             }
 
             /// lexescape: the backslash is consumed; `bracket` limits the
             /// result to characters and classes (REG_EESCAPE otherwise).
             fn escape(self: *Compiler, in_bracket: bool) Error!Escape {
-                if (!self.more()) return fail();
+                if (!self.more()) return self.failBecause(.eescape);
                 const lead = decode(self.src, self.at);
                 const c = lead.cp;
                 self.at += lead.len;
@@ -694,7 +758,7 @@ pub fn Regex(comptime states: usize) type {
                     'b' => .{ .kind = .char, .value = 8 },
                     'B' => .{ .kind = .char, .value = '\\' },
                     'c' => blk: {
-                        if (!self.more()) return fail();
+                        if (!self.more()) return self.failBecause(.eescape);
                         const next = decode(self.src, self.at);
                         self.at += next.len;
                         break :blk .{ .kind = .char, .value = next.cp & 0o37 };
@@ -713,7 +777,7 @@ pub fn Regex(comptime states: usize) type {
                     'u' => .{ .kind = .char, .value = @intCast(try self.digits(16, 4, 4)) },
                     'U' => blk: {
                         const value = try self.digits(16, 8, 8);
-                        if (value > chr_max) return fail();
+                        if (value > chr_max) return self.failBecause(.eescape);
                         break :blk .{ .kind = .char, .value = @intCast(value) };
                     },
                     'v' => .{ .kind = .char, .value = 11 },
@@ -721,7 +785,7 @@ pub fn Regex(comptime states: usize) type {
                     'W' => .{ .kind = .complement, .class = .word },
                     'x' => blk: {
                         const value = try self.digits(16, 1, 255);
-                        if (value > chr_max) return fail();
+                        if (value > chr_max) return self.failBecause(.eescape);
                         break :blk .{ .kind = .char, .value = @intCast(value) };
                     },
                     'y' => .{ .kind = .assert, .assertion = .boundary },
@@ -737,9 +801,9 @@ pub fn Regex(comptime states: usize) type {
                         break :blk try self.octal();
                     },
                     '0' => try self.octal(),
-                    else => return fail(),
+                    else => return self.failBecause(.eescape),
                 };
-                if (in_bracket and out.kind != .char and out.kind != .class and out.kind != .complement) return fail();
+                if (in_bracket and out.kind != .char and out.kind != .class and out.kind != .complement) return self.failBecause(.eescape);
                 return out;
             }
 
@@ -759,7 +823,7 @@ pub fn Regex(comptime states: usize) type {
             fn bracketName(self: *Compiler, close: u8) Error![]const u8 {
                 const start = self.at;
                 while (true) {
-                    if (!self.more()) return fail();
+                    if (!self.more()) return self.failBecause(.ebrack);
                     if (self.src[self.at] == close and self.peek(1) == ']') break;
                     self.at += decode(self.src, self.at).len;
                 }
@@ -769,12 +833,12 @@ pub fn Regex(comptime states: usize) type {
             }
 
             /// element(): one character, or a POSIX collating-element name.
-            fn element(name: []const u8) Error!u32 {
-                if (name.len == 0) return fail();
+            fn element(self: *Compiler, name: []const u8) Error!u32 {
+                if (name.len == 0) return self.failBecause(.ecollate);
                 const first = decode(name, 0);
                 if (first.len == name.len) return first.cp;
                 for (collating_names, collating_codes) |candidate, code| if (types.same(candidate, name)) return code;
-                return fail();
+                return self.failBecause(.ecollate);
             }
 
             /// bracket(): after `[`.
@@ -787,13 +851,13 @@ pub fn Regex(comptime states: usize) type {
                 }
                 var first = true;
                 while (true) {
-                    if (!self.more()) return fail();
+                    if (!self.more()) return self.failBecause(.ebrack);
                     const byte = self.src[self.at];
                     if (byte == ']' and !first) {
                         self.at += 1;
                         break;
                     }
-                    if (byte == '-' and !first and self.peek(1) != ']') return fail(); // a-b-c
+                    if (byte == '-' and !first and self.peek(1) != ']') return self.failBecause(.erange); // a-b-c
                     first = false;
                     var start: u32 = 0;
                     var rangeable = true;
@@ -806,21 +870,21 @@ pub fn Regex(comptime states: usize) type {
                         const name = try self.bracketName(kind);
                         switch (kind) {
                             '.' => {
-                                start = try element(name);
+                                start = try self.element(name);
                                 plain = false;
                             },
                             '=' => {
                                 // eclass: the character itself, or
                                 // allcases() when insensitive.
-                                const c = try element(name);
+                                const c = try self.element(name);
                                 if (self.flags.icase) try self.addCases(set, c) else try self.addRange(set, c, c);
                                 continue;
                             },
                             else => {
-                                if (name.len == 0) return fail();
+                                if (name.len == 0) return self.failBecause(.ectype);
                                 const class = for (class_names, 0..) |candidate, index| {
                                     if (types.same(candidate, name)) break @as(Class, @enumFromInt(index));
-                                } else return fail();
+                                } else return self.failBecause(.ectype);
                                 try self.addClass(set, class, false);
                                 rangeable = false;
                             },
@@ -834,7 +898,7 @@ pub fn Regex(comptime states: usize) type {
                                 try self.addClass(set, result.class, result.kind == .complement);
                                 rangeable = false;
                             },
-                            else => return fail(),
+                            else => return self.failBecause(.eescape),
                         }
                     } else {
                         const lead = decode(self.src, self.at);
@@ -844,7 +908,7 @@ pub fn Regex(comptime states: usize) type {
                     // A range: `-` not followed by the closing bracket.
                     const is_range = self.more() and self.src[self.at] == '-' and self.peek(1) != null and self.peek(1) != ']';
                     if (!rangeable) {
-                        if (is_range) return fail();
+                        if (is_range) return self.failBecause(.erange);
                         continue;
                     }
                     var end = start;
@@ -853,20 +917,20 @@ pub fn Regex(comptime states: usize) type {
                         const next = self.src[self.at];
                         if (next == '[' and self.peek(1) == '.') {
                             self.at += 2;
-                            end = try element(try self.bracketName('.'));
+                            end = try self.element(try self.bracketName('.'));
                         } else if (next == '[' and (self.peek(1) == '=' or self.peek(1) == ':')) {
-                            return fail();
+                            return self.failBecause(.erange);
                         } else if (next == '\\' and !self.flags.ere) {
                             self.at += 1;
                             const result = try self.escape(true);
-                            if (result.kind != .char) return fail();
+                            if (result.kind != .char) return self.failBecause(.erange);
                             end = result.value;
                         } else {
                             const lead = decode(self.src, self.at);
                             self.at += lead.len;
                             end = lead.cp;
                         }
-                        if (end < start) return fail();
+                        if (end < start) return self.failBecause(.erange);
                     }
                     if (plain and !is_range and self.flags.icase) {
                         try self.addCases(set, start);
@@ -895,19 +959,19 @@ pub fn Regex(comptime states: usize) type {
                         self.at += 1;
                         if (!self.flags.ere and self.more() and self.src[self.at] == '?') {
                             self.at += 1;
-                            const kind = self.peek(0) orelse return fail();
+                            const kind = self.peek(0) orelse return self.failBecause(.badrpt);
                             self.at += 1;
                             switch (kind) {
                                 ':' => return .{ .kind = .plain, .node = try self.group(depth) },
                                 '=', '!' => return self.lookaround(if (kind == '=') .ahead else .ahead_not, depth),
                                 '<' => {
-                                    const which = self.peek(0) orelse return fail();
+                                    const which = self.peek(0) orelse return self.failBecause(.badrpt);
                                     self.at += 1;
                                     if (which == '=') return self.lookaround(.behind, depth);
                                     if (which == '!') return self.lookaround(.behind_not, depth);
-                                    return fail();
+                                    return self.failBecause(.badrpt);
                                 },
-                                else => return fail(),
+                                else => return self.failBecause(.badrpt),
                             }
                         }
                         return self.capturing(depth);
@@ -939,14 +1003,14 @@ pub fn Regex(comptime states: usize) type {
                         _ = try self.emit(.{ .op = .assert, .arg = @intFromEnum(if (byte == '^') Assertion.bol else Assertion.eol) });
                         return .{ .kind = .constraint };
                     },
-                    '*', '+', '?' => return fail(),
+                    '*', '+', '?' => return self.failBecause(.badrpt),
                     '{' => {
                         // A bound without an operand; `{` before a non-digit is literal.
                         var probe = self.at + 1;
                         if (self.flags.expanded) {
                             while (probe < self.src.len and spaceAt(self.src, probe) != 0) probe += spaceAt(self.src, probe);
                         }
-                        if (probe < self.src.len and isDigit(self.src[probe])) return fail();
+                        if (probe < self.src.len and isDigit(self.src[probe])) return self.failBecause(.badrpt);
                         self.at += 1;
                         try self.literal('{');
                         return .{ .kind = .plain };
@@ -995,7 +1059,7 @@ pub fn Regex(comptime states: usize) type {
                 switch (byte) {
                     '*' => {
                         // Literal at the start, after `\(` or after `^`.
-                        if (last == .other) return fail();
+                        if (last == .other) return self.failBecause(.badrpt);
                         self.at += 1;
                         try self.literal('*');
                         return .{ .kind = .plain };
@@ -1037,12 +1101,12 @@ pub fn Regex(comptime states: usize) type {
                     },
                     '\\' => {
                         self.at += 1;
-                        if (!self.more()) return fail();
+                        if (!self.more()) return self.failBecause(.eescape);
                         const lead = decode(self.src, self.at);
                         self.at += lead.len;
                         switch (lead.cp) {
                             // A bound without an operand.
-                            '{' => return fail(),
+                            '{' => return self.failBecause(.badrpt),
                             '(' => {
                                 self.bre_last = .open;
                                 const result = try self.capturing(depth);
@@ -1116,9 +1180,9 @@ pub fn Regex(comptime states: usize) type {
             /// copy of the group's program without its constraints
             /// (dupnfa + removeconstraints), verified by dissection.
             fn backref(self: *Compiler, number: u32) Error!Atom {
-                if (self.look_depth != 0 or number == 0 or number > self.groups) return fail();
+                if (self.look_depth != 0 or number == 0 or number > self.groups) return self.failBecause(.esubreg);
                 const target = self.group_nodes[number];
-                if (target == no_sub) return fail();
+                if (target == no_sub) return self.failBecause(.esubreg);
                 const re = self.re;
                 re.has_backref = true;
                 const start = re.len;
@@ -1143,10 +1207,10 @@ pub fn Regex(comptime states: usize) type {
                 var count: usize = 0;
                 while (self.more() and isDigit(self.src[self.at])) : (count += 1) {
                     value = value * 10 + (self.src[self.at] - '0');
-                    if (value > dup_max) return fail();
+                    if (value > dup_max) return self.failBecause(.badbr);
                     self.at += 1;
                 }
-                if (count == 0) return fail();
+                if (count == 0) return self.failBecause(.badbr);
                 return value;
             }
 
@@ -1167,7 +1231,7 @@ pub fn Regex(comptime states: usize) type {
                     if (self.src[self.at] != '\\' or self.peek(1) != '{') return .{};
                     self.at += 2;
                     const range = try self.bounds();
-                    if (!self.more() or self.src[self.at] != '\\' or self.peek(1) != '}') return fail();
+                    if (!self.more() or self.src[self.at] != '\\' or self.peek(1) != '}') return self.failBecause(.ebrace);
                     self.at += 2;
                     return .{ .m = range.m, .n = range.n, .prefer = if (range.range) longer else 0 };
                 }
@@ -1190,7 +1254,7 @@ pub fn Regex(comptime states: usize) type {
                         if (probe >= self.src.len or !isDigit(self.src[probe])) return .{};
                         self.at += 1;
                         const range = try self.bounds();
-                        if (!self.more() or self.src[self.at] != '}') return fail();
+                        if (!self.more() or self.src[self.at] != '}') return self.failBecause(.ebrace);
                         self.at += 1;
                         var prefer: u8 = if (range.range) longer else 0;
                         if (advanced and self.more() and self.src[self.at] == '?') {
@@ -1216,7 +1280,7 @@ pub fn Regex(comptime states: usize) type {
                     self.skipBoundSpace();
                     high = if (self.more() and isDigit(self.src[self.at])) try self.boundNumber() else infinite;
                     self.skipBoundSpace();
-                    if (low > high) return fail();
+                    if (low > high) return self.failBecause(.badbr);
                     range = true;
                 }
                 return .{ .m = low, .n = high, .range = range };
@@ -1472,13 +1536,13 @@ pub fn Regex(comptime states: usize) type {
                 }
                 if (in_group) {
                     if (self.flags.bre) {
-                        if (!self.more() or self.src[self.at] != '\\' or self.peek(1) != ')') return fail();
+                        if (!self.more() or self.src[self.at] != '\\' or self.peek(1) != ')') return self.failBecause(.eparen);
                         self.at += 2;
                     } else {
-                        if (!self.more() or self.src[self.at] != ')') return fail();
+                        if (!self.more() or self.src[self.at] != ')') return self.failBecause(.eparen);
                         self.at += 1;
                     }
-                } else if (self.more()) return fail();
+                } else if (self.more()) return self.failBecause(.eparen);
                 if (!tree) return no_sub;
                 if (count == 1) return first;
                 if (!isMessy(flags)) {
@@ -1549,9 +1613,9 @@ pub fn Regex(comptime states: usize) type {
                             self.flags.nlanch = true;
                         },
                         'x' => self.flags.expanded = true,
-                        else => return fail(),
+                        else => return self.failBecause(.badopt),
                     };
-                    if (!self.more() or self.src[self.at] != ')') return fail();
+                    if (!self.more() or self.src[self.at] != ')') return self.failBecause(.badopt);
                     self.at += 1;
                     if (self.flags.quote) {
                         self.flags.expanded = false;
@@ -1572,9 +1636,14 @@ pub fn Regex(comptime states: usize) type {
             self.root = no_sub;
             self.groups = 0;
             self.has_backref = false;
+            self.reason = .badpat;
             // pg_regcomp: REG_QUOTE with REG_EXPANDED or REG_NEWLINE bits
             // is REG_INVARG.
-            if (flags.quote and (flags.expanded or flags.nlstop or flags.nlanch)) return error.InvalidRegularExpression;
+            if (flags.quote and (flags.expanded or flags.nlstop or flags.nlanch)) {
+                self.reason = .invarg;
+                return error.InvalidRegularExpression;
+            }
+
             var compiler: Compiler = .{ .re = self, .src = pattern, .flags = flags, .depth_limit = depth_limit };
             try compiler.prefixes();
             self.flags = compiler.flags;
@@ -2180,6 +2249,17 @@ pub fn Matcher(comptime states: usize, comptime text_bytes: usize) type {
 
         pub fn compile(self: *Self, pattern: []const u8, flags: Flags, depth_limit: usize) Error!void {
             return self.re.compile(pattern, flags, depth_limit);
+        }
+
+        /// Compiles, reporting a malformed pattern as RE_compile_and_cache
+        /// does: "invalid regular expression: <regerror text>".
+        pub fn compileReported(self: *Self, pattern: []const u8, flags: Flags, depth_limit: usize, report: anytype) Error!void {
+            self.re.compile(pattern, flags, depth_limit) catch |err| {
+                if (err == error.InvalidRegularExpression) if (report) |r| {
+                    _ = r.begin(err).message("invalid regular expression: {s}", .{self.re.reason.text()});
+                };
+                return err;
+            };
         }
 
         /// Capturing groups of the compiled expression.

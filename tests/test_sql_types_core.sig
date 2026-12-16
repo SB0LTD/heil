@@ -809,8 +809,11 @@ fn timeZones() !void {
     try rows("SELECT '12:00 Test/Plus2'::timetz, '12:00 Test/Plus2'::time, '2026-07-01 12:00 Test/Plus2'::timetz", "12:00:00+02|12:00:00|12:00:00+02");
     try rejects("SELECT '12:00 Nowhere/Zone'::time", error.InvalidParameterValue);
     try rejects("SELECT '12:00 Nowhere/Zone'::timetz", error.InvalidParameterValue);
-    // A date far beyond the timestamp range has no offset: 22008, no overflow.
-    try rejects("SELECT '999999999-01-01 12:00 Test/Plus2'::timetz", error.DatetimeFieldOverflow);
+    // A zone of one fixed offset needs no date (DecodeTimeOnly's
+    // pg_get_timezone_offset branch): a date far beyond the timestamp
+    // range is not checked, as with an explicit +02.
+    try rows("SELECT '999999999-01-01 12:00 Test/Plus2'::timetz", "12:00:00+02");
+
     // Without a zone in the input, TIMETZ takes the session zone's offset.
     db.session.zone = .{ .kind = .fixed, .offset = 5 * 3600 + 1800 };
     defer db.session.zone = .{};
