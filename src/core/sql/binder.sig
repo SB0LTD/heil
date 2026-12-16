@@ -20440,6 +20440,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// the column types must match (42804). A reference to the table
         /// being created keeps ref_oid 0 until CREATE assigns its OID.
         fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
+            // Temporal foreign keys are not enforced by this engine yet.
+            if (definition.period) return fail(context, error.UnsupportedStatement).message("foreign keys using PERIOD are not supported", .{}).raise();
             const columns = out.columns;
             for (entry.keyColumns(), 0..) |column, position| {
                 if (position != 0) {
