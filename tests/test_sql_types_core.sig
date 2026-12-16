@@ -541,7 +541,9 @@ fn time() !void {
     try rows("SELECT DATE '2026-01-02' + TIME '03:04:05', TIME '03:04:05' + DATE '2026-01-02', DATE 'infinity' + TIME '01:00'", "2026-01-02 03:04:05|2026-01-02 03:04:05|infinity");
     try meta(0, 1114, -1);
     try rejects("SELECT TIME '10:00' + '1 hour'", error.AmbiguousFunction);
-    try rejects("SELECT TIME '10:00' + TIME '01:00'", error.UndefinedFunction);
+    // time + interval, date + time and interval + time all take it: 42725.
+    try rejects("SELECT TIME '10:00' + TIME '01:00'", error.AmbiguousFunction);
+
     try rejects("SELECT TIME '10:00' * 2", error.UndefinedFunction);
     // Casts.
     try rows("SELECT TIME '12:34:56'::text, TIMESTAMP '2026-01-02 03:04:05.5'::time, 'infinity'::timestamp::time, TIME '01:02:03'::interval, INTERVAL '1 day 02:00'::time, INTERVAL '-1 hour'::time",
