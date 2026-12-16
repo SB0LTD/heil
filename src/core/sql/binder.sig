@@ -5029,6 +5029,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .routine, .routine_param => {},
                 .none => return bindRoutineCall(context, n, count) catch |err| {
                     if (err == error.UndefinedFunction and try functionStyleCast(context, n, count)) return;
+                    if (err == error.UndefinedFunction and try rangeOperatorFunction(context, n, count)) return;
                     return err;
                 },
                 .aggregate_input => return,
@@ -6838,6 +6839,12 @@ pub fn Binder(comptime config: types.Config) type {
                 .parse_ident => return builtinSignature(context, n, args, if (args.len == 1) &[_]T{.text} else &[_]T{ .text, .boolean }, types.arrayType(.text).?),
                 .to_bin, .to_oct => return builtinSignature(context, n, args, &[_]T{if (first == .int8) .int8 else .int4}, .text),
                 .crc32, .crc32c => return builtinSignature(context, n, args, &[_]T{.bytea}, .int8),
+                // pg_lsn(numeric); pg_lsn('0/1') stays the type's cast.
+                .pg_lsn_numeric => {
+                    if (args.len == 1 and (first == .numeric or value.integral(first))) return builtinSignature(context, n, args, &[_]T{.numeric}, .pg_lsn);
+                    if (args.len == 1 and try functionStyleCast(context, n, 1)) return;
+                    return error.UndefinedFunction;
+                },
                 .type_hash => {
                     const spec = FT.hashLookup(toName(context, n.name).slice()) orelse return error.UndefinedFunction;
                     n.integer |= FT.hashBits(spec);
@@ -6897,7 +6904,45 @@ pub fn Binder(comptime config: types.Config) type {
         /// FUNCDETAIL_COERCION, an explicit cast to the type named by its
         /// pg_type name (float8(int8), int4(numeric), text(x)). The call
         /// keeps its name, so its column is still named after it.
+        /// The functions behind the range operators, called by name
+        /// (range_contains(r, r) is r @> r, range_minus is r - r, ...):
+        /// the operator, under the call's name.
+        noinline fn rangeOperatorFunction(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            if (count != 2 or n.qualifier.len != 0 or n.distinct or n.star or n.window != none) return false;
+            const name = toName(context, n.name);
+            const Alias = struct { name: []const u8, op: ast.Op };
+            const aliases = [_]Alias{
+                .{ .name = "range_contains", .op = .contains },      .{ .name = "range_contains_elem", .op = .contains },
+                .{ .name = "range_contained_by", .op = .contained }, .{ .name = "elem_contained_by_range", .op = .contained },
+                .{ .name = "range_adjacent", .op = .adjacent },      .{ .name = "range_overlaps", .op = .overlap },
+                .{ .name = "range_before", .op = .shift_left },      .{ .name = "range_after", .op = .shift_right },
+                .{ .name = "range_overleft", .op = .over_left },     .{ .name = "range_overright", .op = .over_right },
+                .{ .name = "range_union", .op = .add },              .{ .name = "range_minus", .op = .sub },
+                .{ .name = "range_intersect", .op = .mul },
+            };
+            const op = for (aliases) |alias| {
+                if (types.same(name.slice(), alias.name)) break alias.op;
+            } else return false;
+            const first = n.b;
+            const second = context.node(first).next;
+            if (!types.isRange(context.node(first).ty) and !types.isRange(context.node(second).ty)) return false;
+            if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+            context.node(first).next = none;
+            const binary = try context.pool.add(.{ .kind = .binary, .op = op, .a = first, .b = second });
+            try rangeOperator(context, context.node(binary));
+            const bound = context.node(binary);
+            bound.constant = isConstant(context, bound.a) and isConstant(context, bound.b);
+            try context.pool.raise(binary, bound.a);
+            try context.pool.raise(binary, bound.b);
+            n.integer = @intFromEnum(FB.Fn.type_cast);
+            n.func = .builtin_immutable;
+            finishBuiltin(context, n, &.{binary}, bound.ty, true);
+            n.typmod = -1;
+            return true;
+        }
+
         noinline fn functionStyleCast(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+
             if (count != 1 or n.distinct or n.star or n.c != none or n.window != none) return false;
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const arg = n.b;

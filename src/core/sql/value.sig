@@ -2525,8 +2525,15 @@ pub fn Io(comptime config: types.Config) type {
             if (try timeArithmetic(op, left, right, session)) |cell| return cell;
             if (moneyArithmetic(op, left, right) catch |err| return moneyFailure(session, err)) |cell| return cell;
             if (try lsnArithmetic(op, left, right)) |cell| return cell;
-            if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right);
+            if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right) catch |err| {
+                // range_union / range_minus: 22000 for a gap.
+                if (err == error.DataException and (op == .add or op == .sub)) if (session.report) |report| {
+                    _ = report.begin(err).message("result of range {s} would not be contiguous", .{if (op == .add) "union" else "difference"});
+                };
+                return err;
+            };
             switch (left.*) {
+
                 .integer => |a| switch (right.*) {
                     .integer => |b| {
                         const value = expr.arithmetic(op, .int8, a, b) catch |err| return integerRangeFailure(session, err, if (integral(result)) result else .int8);

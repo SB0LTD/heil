@@ -78,7 +78,7 @@ pub const Fn = enum(u8) {
     get_bit, set_bit, bit_count, get_byte, set_byte, varbit_and, varbit_or, varbit_xor, varbit_not, varbit_shift_left, varbit_shift_right, varbit_concat,
     float4send, float8send, erf, erfc, gamma, lgamma,
     booleq, boolne, boollt, boolgt, boolle, boolge, cashlarger, cashsmaller, parse_ident,
-    type_cast, cash_words, unistr, unicode_assigned, unicode_version, bytea_reverse, bytea_position, bytea_substring, bytea_overlay, bytea_btrim, bytea_ltrim, bytea_rtrim, to_bin, to_oct, crc32, crc32c,
+    type_cast, cash_words, unistr, unicode_assigned, unicode_version, bytea_reverse, bytea_position, bytea_substring, bytea_overlay, bytea_btrim, bytea_ltrim, bytea_rtrim, to_bin, to_oct, crc32, crc32c, pg_lsn_numeric,
     type_hash,
     _,
 };

@@ -17,6 +17,7 @@ const builtin = @import("functions_builtin.sig");
 const bit_string = @import("bit_string.sig");
 const float_special = @import("float_special.sig");
 const hash = @import("hash_func.sig");
+const numeric = @import("numeric.sig");
 const unicode = @import("unicode");
 const Error = types.Error;
 const Fn = builtin.Fn;
@@ -39,6 +40,7 @@ const entries = [_]Entry{
     .{ .name = "crc32", .f = .crc32 },               .{ .name = "crc32c", .f = .crc32c },
     .{ .name = "cash_words", .f = .cash_words },     .{ .name = "unistr", .f = .unistr },
     .{ .name = "unicode_assigned", .f = .unicode_assigned }, .{ .name = "unicode_version", .f = .unicode_version },
+    .{ .name = "pg_lsn", .f = .pg_lsn_numeric },
 };
 
 pub fn lookup(name: []const u8) ?Fn {
@@ -511,6 +513,20 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     return .{ .integer = ~crc };
                 },
                 .type_hash => return hashCall(ctx, n, &cells[0], if (count == 2) @bitCast(cells[1].integer) else 0),
+                .pg_lsn_numeric => {
+                    // numeric_pg_lsn: rounded to an integer, 0 .. 2^64-1.
+                    const x = &cells[0].numeric;
+                    switch (x.special) {
+                        .finite => {},
+                        .nan => return describe(ctx, error.UnsupportedStatement, "cannot convert NaN to pg_lsn", .{}),
+                        else => return describe(ctx, error.UnsupportedStatement, "cannot convert infinity to pg_lsn", .{}),
+                    }
+                    const rounded = numeric.Ops(config.numeric_digits).round(x, 0) catch return describe(ctx, error.NumericValueOutOfRange, "pg_lsn out of range", .{});
+                    if (rounded.long) return describe(ctx, error.NumericValueOutOfRange, "pg_lsn out of range", .{});
+                    const raw = rounded.coef();
+                    if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return describe(ctx, error.NumericValueOutOfRange, "pg_lsn out of range", .{});
+                    return .{ .pg_lsn = @intCast(raw) };
+                },
                 else => return error.UnsupportedStatement,
             }
         }
