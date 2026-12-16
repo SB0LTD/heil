@@ -1232,6 +1232,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// First visible FROM item: a parenthesized join operand's ON
             /// and LATERAL items see only the items of their own group.
             rel_first: usize = 0,
+            /// rels[rel_count..hidden_end] exist but this part of the query
+            /// cannot see them (MERGE's NOT MATCHED BY SOURCE and sources).
+            hidden_end: usize = 0,
             /// A plain ORDER BY column may name a SEARCH sequence column.
             search_order: bool = false,
             using: [config.columns]Using = undefined,
@@ -12906,6 +12909,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// errorMissingRTE: a qualifier naming no FROM item. When an
         /// aliased item hides a table of that name, PostgreSQL says so.
         fn missingRelationEntry(context: *const Context, scope: *const Scope, name: []const u8, offset: usize) Error {
+            // errorMissingRTE: an entry this part of the query cannot see
+            // (before the first visible item).
+            const hidden = scope.rels[scope.rel_count..@max(scope.rel_count, scope.hidden_end)];
+            for ([_][]const Relation{ scope.rels[0..scope.rel_first], hidden }) |entries| for (entries) |*rel| {
+                if (!types.same(rel.name.slice(), name)) continue;
+                return failAt(context, error.TableNotFound, offset).message("invalid reference to FROM-clause entry for table \"{s}\"", .{name})
+                    .detail("There is an entry for table \"{s}\", but it cannot be referenced from this part of the query.", .{name}).raise();
+            };
             var current: ?*const Scope = scope;
             while (current) |s| : (current = s.parent) {
                 for (s.rels[0..s.rel_count]) |*rel| {
@@ -20715,12 +20726,20 @@ pub fn Binder(comptime config: types.Config) type {
                 if (unconditional[kind]) return fail(context, error.Syntax).message("unreachable WHEN clause specified after unconditional WHEN clause", .{}).raise();
                 if (when.condition == none) unconditional[kind] = true;
             }
+            // WHEN NOT MATCHED [BY TARGET] sees the sources only.
+            var unmatched_scope = scope;
+            unmatched_scope.rel_first = 1;
+            // WHEN NOT MATCHED BY SOURCE sees the target only.
+            var by_source_scope = scope;
+            by_source_scope.hidden_end = scope.rel_count;
+            by_source_scope.rel_count = 1;
             for (merge.whens[0..merge.when_count]) |*when| {
                 var bound: MergeWhen = .{ .matched = when.matched, .by_source = when.by_source, .action = when.action };
-                if (when.condition != none) bound.condition = try bindWhere(context, &scope, when.condition);
+                const when_scope = if (!when.matched) &unmatched_scope else if (when.by_source) &by_source_scope else &scope;
+                if (when.condition != none) bound.condition = try bindWhere(context, when_scope, when.condition);
                 switch (when.action) {
                     .update => {
-                        try bindAssignments(context, &scope, entry, context.pool.assignmentsOf(when.assignments), &bound.values);
+                        try bindAssignments(context, when_scope, entry, context.pool.assignmentsOf(when.assignments), &bound.values);
                         const needed = assignedDefaults(context, &bound.values);
                         try bindDefaults(context, index, entry, &needed, &bound.defaults, &bound.generated);
                     },
@@ -20753,7 +20772,7 @@ pub fn Binder(comptime config: types.Config) type {
                                     if (!try explicitValue(&entry.columns[column], .none)) {
                                         bound.values[column] = none;
                                     } else {
-                                        try typeExpr(context, &scope, item);
+                                        try typeExpr(context, when_scope, item);
                                         bound.values[column] = try assignment(context, item, &entry.columns[column]);
                                     }
                                 }
