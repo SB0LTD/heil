@@ -1792,6 +1792,12 @@ pub fn Parser(comptime config: types.Config) type {
                     if (inherit) |value| try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = value } });
                 } else if (self.mode == .standard and try self.takeRaw("inherit")) {
                     try self.pushAction(&out, .{ .inherit = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeRaw("of")) {
+                    try self.pushAction(&out, .{ .of_type = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.tokens.dialect == .postgres and self.isWord("NOT") and wordIs(self.source, try self.peek(), "of")) {
+                    try self.advance();
+                    try self.advance();
+                    try self.pushAction(&out, .{ .not_of = {} });
                 } else if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
                     try self.advance();
                     try self.advance();

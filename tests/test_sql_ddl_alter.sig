@@ -959,6 +959,38 @@ fn typedTables() !void {
     try run("CREATE TYPE tt_enum_type AS ENUM ('a')");
     try rejectsSaying("CREATE TABLE persons6 OF tt_enum_type", error.WrongObjectType, "type tt_enum_type is not a composite type", null, tables, "persons;persons2;persons3");
     try sameState(&.{ tables, "SELECT id, name FROM persons", "SELECT relname, reloftype <> 0 FROM pg_class WHERE relname LIKE 'person%' AND relkind = 'r' ORDER BY 1" });
+    // Column changes are refused on a typed table.
+    try rejectsSaying("ALTER TABLE persons ADD COLUMN comment text", error.WrongObjectType, "cannot add column to typed table", null, tables, "persons;persons2;persons3");
+    try rejectsSaying("ALTER TABLE persons DROP COLUMN name", error.WrongObjectType, "cannot drop column from typed table", null, tables, "persons;persons2;persons3");
+    try rejectsSaying("ALTER TABLE persons RENAME COLUMN id TO num", error.WrongObjectType, "cannot rename column of typed table", null, tables, "persons;persons2;persons3");
+    try rejectsSaying("ALTER TABLE persons ALTER COLUMN name TYPE varchar", error.WrongObjectType, "cannot alter column type of typed table", null, tables, "persons;persons2;persons3");
+    try rejectsSaying("ALTER TABLE persons INHERIT stuff", error.WrongObjectType, "cannot change inheritance of typed table", null, tables, "persons;persons2;persons3");
+    // DROP TYPE: the typed tables depend on it.
+    try rejectsSaying("DROP TYPE person_type RESTRICT", error.DependentObjects, "cannot drop type person_type because other objects depend on it",
+        "table persons depends on type person_type\ntable persons2 depends on type person_type\ntable persons3 depends on type person_type", tables, "persons;persons2;persons3");
+    try run("DROP TYPE person_type CASCADE");
+    try expect(tables, "");
+    // ALTER TABLE ... OF / NOT OF (ATExecAddOf / ATExecDropOf).
+    try run("CREATE TYPE tt_t0 AS (x int, y numeric(8,2))");
+    try run("CREATE TABLE tt0 (x int NOT NULL, y numeric(8,2))");
+    try run("CREATE TABLE tt1 (x int, y bigint)");
+    try run("CREATE TABLE tt2 (x int, y numeric(9,2))");
+    try run("CREATE TABLE tt3 (y numeric(8,2), x int)");
+    try run("CREATE TABLE tt4 (x int)");
+    try run("CREATE TABLE tt5 (x int, y numeric(8,2), z int)");
+    try run("CREATE TABLE tt6 () INHERITS (tt0)");
+    const typed = "SELECT relname FROM pg_class WHERE reloftype <> 0 ORDER BY 1";
+    try run("ALTER TABLE tt0 OF tt_t0");
+    try rejectsSaying("ALTER TABLE tt1 OF tt_t0", error.TypeMismatch, "table \"tt1\" has different type for column \"y\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt2 OF tt_t0", error.TypeMismatch, "table \"tt2\" has different type for column \"y\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt3 OF tt_t0", error.TypeMismatch, "table has column \"y\" where type requires \"x\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt4 OF tt_t0", error.TypeMismatch, "table is missing column \"y\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt5 OF tt_t0", error.TypeMismatch, "table has extra column \"z\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt6 OF tt_t0", error.WrongObjectType, "typed tables cannot inherit", null, typed, "tt0");
+    try run("ALTER TABLE tt0 NOT OF");
+    try expect(typed, "");
+    try run("ALTER TABLE tt0 OF tt_t0");
+    try sameState(&.{ typed, tables });
 }
 
 fn tableddlMessages() !void {

@@ -2046,6 +2046,9 @@ pub fn Ast(comptime config: types.Config) type {
             // SET WITHOUT OIDS, and a column's SET / RESET (attribute
             // options).
             set_persistence: bool,
+            /// OF type / NOT OF (typed tables; tableddl lane).
+            of_type: TableRef,
+            not_of: void,
             table_options: struct { reset: bool, first: u8, count: u8 },
             cluster_on: Ident,
             without_cluster,

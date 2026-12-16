@@ -11153,12 +11153,16 @@ pub fn Database(comptime config: Config) type {
             if (routines != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
             const columns = self.typedColumns(&doomed);
             if (columns != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            // Typed tables of a doomed composite type (tableddl lane).
+            const typed_tables = self.typedTablesOf(&doomed, snap);
+            if (typed_tables != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
             if (drop.cascade) self.noteTypeCascade(&named, snap);
             if (routines != 0) try self.dropTypedRoutines(slot, &doomed, snap);
+            if (typed_tables != 0) try self.dropTypedTables(slot, &doomed);
             if (columns != 0) {
                 try self.dropTypedColumns(slot, &doomed, snap);
             }
-            const after = if (columns != 0) self.routineSnapshot(slot, true) else snap;
+            const after = if (columns != 0 or typed_tables != 0) self.routineSnapshot(slot, true) else snap;
             try self.reserveWrites(slot, doomed.count());
             iterator = doomed.iterator(.{});
             while (iterator.next()) |index| self.objectDelete(slot, index, after);
@@ -11204,7 +11208,7 @@ pub fn Database(comptime config: Config) type {
             var last: u32 = 0;
             while (true) {
                 var key: u32 = std.math.maxInt(u32);
-                var kind: enum { none, array_type, domain, table, routine } = .none;
+                var kind: enum { none, array_type, domain, table, typed_table, routine } = .none;
                 var at: usize = 0;
                 if (!array and oid +% 1 > last and oid +% 1 < key) {
                     key = oid +% 1;
@@ -11222,6 +11226,12 @@ pub fn Database(comptime config: Config) type {
                     // snapshot sees it (dead_csn): when that is depends on
                     // other sessions, so such a table is no dependent.
                     if (!table.live or table.pending_drop or table.dead_csn != 0 or table.oid <= last or table.oid >= key) continue;
+                    if (!array and self.typedTableType(table.oid) == oid) {
+                        key = table.oid;
+                        kind = .typed_table;
+                        at = index;
+                        continue;
+                    }
                     for (table.columns[0..table.column_count]) |*column| if (columnTypeOid(column) == oid) {
                         key = table.oid;
                         kind = .table;
@@ -11265,6 +11275,17 @@ pub fn Database(comptime config: Config) type {
                             .restrict => {
                                 if (lines.* != 0) self.messages.append(.detail, "\n");
                                 self.messages.appendPrint(.detail, "function {s} depends on type {s}", .{ signature[0..writer.len], type_name });
+                            },
+                        }
+                        lines.* += 1;
+                    },
+                    .typed_table => {
+                        const table = &self.tables[at];
+                        switch (mode) {
+                            .cascade => self.noteCascade("{f}", .{self.relationLabel(table)}),
+                            .restrict => {
+                                if (lines.* != 0) self.messages.append(.detail, "\n");
+                                self.messages.appendPrint(.detail, "{f} depends on type {s}", .{ self.relationLabel(table), type_name });
                             },
                         }
                         lines.* += 1;
@@ -11389,6 +11410,56 @@ pub fn Database(comptime config: Config) type {
         /// type is dropped as `ALTER TABLE ... DROP COLUMN ... CASCADE`, a
         /// command of the running statement (PostgreSQL drops dependent
         /// columns the same way).
+        /// Live tables typed OF a doomed composite type.
+        fn typedTablesOf(self: *const Self, doomed: *const std.StaticBitSet(O.capacity), snap: Snapshot) usize {
+            _ = snap;
+            var count: usize = 0;
+            for (self.tables[0..]) |*table| {
+                if (!table.live or table.pending_drop or table.dead_csn != 0) continue;
+                const of_type = self.typedTableType(table.oid);
+                if (of_type == 0) continue;
+                var iterator = doomed.iterator(.{});
+                while (iterator.next()) |index| {
+                    if (self.catalog_objects.items[index].oid == of_type) count += 1;
+                }
+            }
+            return count;
+        }
+
+        /// DROP TYPE ... CASCADE drops its typed tables (each as DROP TABLE
+        /// ... CASCADE of this statement).
+        noinline fn dropTypedTables(self: *Self, slot: u16, doomed: *const std.StaticBitSet(O.capacity)) Error!void {
+            const result = self.routine_result orelse return error.UnsupportedStatement;
+            while (true) {
+                const current = self.routineSnapshot(slot, false);
+                var victim: ?usize = null;
+                search: for (self.tables[0..], 0..) |*table, table_index| {
+                    if (!table.live) continue;
+                    const found = self.catalog.findIn(table.namespace, table.name.slice(), current) orelse continue;
+                    if (found.kind == 'S' or found.slot != table_index) continue;
+                    const of_type = self.typedTableType(table.oid);
+                    if (of_type == 0) continue;
+                    var iterator = doomed.iterator(.{});
+                    while (iterator.next()) |index| if (self.catalog_objects.items[index].oid == of_type) {
+                        victim = table_index;
+                        break :search;
+                    };
+                }
+                const table = &self.tables[victim orelse return];
+                var text: [2 * 2 * (config.name_bytes + 1) + 64]u8 = undefined;
+                var len: usize = 0;
+                var writer: CO.Appender = .{ .out = &text, .len = &len };
+                try writer.add("DROP TABLE ");
+                try writer.quoted(self.namespaceName(table.namespace));
+                try writer.add(".");
+                try writer.quoted(table.name.slice());
+                try writer.add(" CASCADE");
+                const statement_snap = self.routineSnapshot(slot, true);
+                var parsed = try P.parse(text[0..len], self.workspace.pool(), .standard);
+                try self.body(slot, text[0..len], &parsed, statement_snap, result, .{ .mode = .standard });
+            }
+        }
+
         noinline fn dropTypedColumns(self: *Self, slot: u16, doomed: *const std.StaticBitSet(O.capacity), snap: Snapshot) Error!void {
             const result = self.routine_result orelse return error.UnsupportedStatement;
             _ = snap;

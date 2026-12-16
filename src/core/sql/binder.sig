@@ -18643,6 +18643,21 @@ pub fn Binder(comptime config: types.Config) type {
             // A descendant of an ALTER COLUMN TYPE recursion (wave 6).
             const index = context.family_target orelse found.slot;
             const kind = if (context.family_target) |target| context.tables[target].relkind else found.kind;
+            // Typed tables keep their type's columns (ATSimplePermissions /
+            // ATPrepAddColumn ...: 42809).
+            if (kind == 'r') if (context.rel_options) |pool| if (RS.find(pool.find(context.tables[index].oid), RS.of_type_key) != null) {
+                for (context.pool.actionsOf(alter.actions)) |*action| {
+                    const refused: ?[]const u8 = switch (action.*) {
+                        .add_column => "cannot add column to typed table",
+                        .drop_column => "cannot drop column from typed table",
+                        .rename_column => "cannot rename column of typed table",
+                        .alter_type => "cannot alter column type of typed table",
+                        .inherit, .no_inherit => "cannot change inheritance of typed table",
+                        else => null,
+                    };
+                    if (refused) |text| return fail(context, error.WrongObjectType).message("{s}", .{text}).raise();
+                }
+            };
             if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
                 .attach_partition => |*attach| return bindAttach(context, index, attach.table, &attach.bound, bound),
                 .detach_partition => |*detach| return bindDetach(context, index, detach.table, bound),
@@ -19019,7 +19034,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .legacy_attribute_options => {},
                 // Relation settings: bindSettings after the column changes.
-                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .without_oids, .column_settings => {},
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .without_oids, .column_settings, .of_type, .not_of => {},
                 .add_constraint => |constraint_index| {
                     const definition = &alter.constraints[constraint_index];
                     // A family member gets an inheritable CHECK added to the
@@ -19424,6 +19439,34 @@ pub fn Binder(comptime config: types.Config) type {
             return;
         }
 
+        /// ALTER TABLE ... OF type (ATExecAddOf): the composite type, and
+        /// the table's columns must be its attributes in order with the
+        /// same types; a table with parents cannot be typed.
+        fn typedTableCheck(context: *const Context, entry: *const S.Table, out: *const AlterTable, reference: Ast.TableRef) Error!u32 {
+            const name = toName(context, reference.name);
+            const oid = (try compositeNamed(context, reference.name, reference.schema orelse .{})) orelse
+                return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).raise();
+            if (row_types.relationOfRowType(oid) != null)
+                return fail(context, error.WrongObjectType).message("type {s} is the row type of another table", .{name.slice()})
+                    .detail("A typed table must use a stand-alone composite type created with CREATE TYPE.", .{}).raise();
+            if (entry.parent != 0) return fail(context, error.WrongObjectType).message("typed tables cannot inherit", .{}).raise();
+            var fields: catalog_objects.CompositeFields = .{ .bytes = compositeLayout(context, oid) orelse return error.UndefinedObject };
+            var position: usize = 0;
+            while (fields.next()) |field| : (position += 1) {
+                if (position >= out.count) return fail(context, error.TypeMismatch).message("table is missing column \"{s}\"", .{field.name}).raise();
+                const column = &out.columns[position];
+                if (!types.same(column.name.slice(), field.name))
+                    return fail(context, error.TypeMismatch).message("table has column \"{s}\" where type requires \"{s}\"", .{ column.name.slice(), field.name }).raise();
+                const user = column.data_type == .enum_value or column.data_type == .record or column.domain != 0;
+                const column_oid: u32 = if (column.domain != 0) column.domain else if (user) @intCast(@max(column.typmod, 0)) else types.typeOid(column.data_type);
+                const same_typmod = user or column.typmod == field.typmod or (column.typmod < 0 and field.typmod < 0);
+                if (column_oid != field.oid or !same_typmod)
+                    return fail(context, error.TypeMismatch).message("table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+            }
+            if (position < out.count) return fail(context, error.TypeMismatch).message("table has extra column \"{s}\"", .{out.columns[position].name.slice()}).raise();
+            return oid;
+        }
+
         /// The relkind checks of the settings actions (tableddl lane):
         /// partitioned tables have no storage of their own.
         fn settingsRelkind(context: *const Context, alter: *const Ast.AlterTable, index: usize) Error!void {
@@ -19471,7 +19514,7 @@ pub fn Binder(comptime config: types.Config) type {
             const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
             var any = current.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
-                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .column_settings => any = true,
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .column_settings, .of_type, .not_of => any = true,
                 else => {},
             };
             if (!any) return;
@@ -19547,6 +19590,18 @@ pub fn Binder(comptime config: types.Config) type {
                     list = next;
                     next = Step.swap(&lists, &which, &list);
                     try RS.put(list.slice(), RS.replica_index_key, index_name, &next);
+                    list = next;
+                },
+                .not_of => {
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.of_type_key, null, &next);
+                    list = next;
+                },
+                .of_type => |reference| {
+                    var digits: [16]u8 = undefined;
+                    const oid = try typedTableCheck(context, entry, out, reference);
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.of_type_key, std.fmt.bufPrint(&digits, "{d}", .{oid}) catch unreachable, &next);
                     list = next;
                 },
                 .column_settings => |*settings| {
