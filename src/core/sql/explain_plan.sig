@@ -1363,7 +1363,9 @@ pub fn Explain(comptime config: types.Config) type {
 
         // ---- block planning ------------------------------------------------------------
 
-        pub const Planned = struct { out: u16, rows: f64, width: f64, cost: planner.Cost };
+        /// `ordered`: the join tree already returns the rows in the order
+        /// the upper plan wants (an ordered index scan; query_pathkeys).
+        pub const Planned = struct { out: u16, rows: f64, width: f64, cost: planner.Cost, ordered: bool = false };
 
         /// Plans block `plan_id` with everything above its join tree.
         pub fn planBlock(self: *Self, plan_id: u16) Error!Planned {
@@ -1462,9 +1464,16 @@ pub fn Explain(comptime config: types.Config) type {
             self.reduceOuterJoins(&js, plan_id);
             try self.finishRels(&js, plan_id);
             const root = js.planner.search() orelse return error.StatementTooComplex;
-            const out = try self.emitPath(&js, root);
-            const n = js.planner.pathNode(root);
-            var result: Planned = .{ .out = out, .rows = n.rows, .width = n.width, .cost = n.cost };
+            var n = js.planner.pathNode(root).*;
+            var ordered = false;
+            if (js.planner.rel_count == 1 and js.planner.rels[0].kind == .table and js.constant_count == 0) {
+                if (self.orderedScan(&js, plan_id, n)) |choice| {
+                    n = choice.node;
+                    ordered = choice.ordered;
+                }
+            }
+            const out = if (ordered or n.kind != js.planner.pathNode(root).kind or n.index != js.planner.pathNode(root).index) try self.emitScan(&js, n) else try self.emitPath(&js, root);
+            var result: Planned = .{ .out = out, .rows = n.rows, .width = n.width, .cost = n.cost, .ordered = ordered };
             if (js.constant_count != 0) {
                 const id = try self.newOut(.{ .kind = .result, .rows = n.rows, .width = n.width, .cost = n.cost });
                 const start = self.ref_count;
@@ -2339,6 +2348,180 @@ pub fn Explain(comptime config: types.Config) type {
             try self.pushRef(.{ .node = root, .plan = plan_id });
         }
 
+        // ---- ordered scans (query_pathkeys) ---------------------------------------------
+
+        /// The ordering the upper plan wants from a block's single relation
+        /// (root->query_pathkeys): ORDER BY's keys, or DISTINCT ON's needed
+        /// keys (the binder puts them first in the plan's order), without
+        /// the redundant ones (pinned to a constant by WHERE, or equal to an
+        /// earlier key).
+        const Want = struct {
+            col: [8]u16 = undefined,
+            desc: [8]bool = undefined,
+            nulls_first: [8]bool = undefined,
+            count: u8 = 0,
+            /// DISTINCT ON without ORDER BY: the keys may come in any order.
+            any_order: bool = false,
+            /// DISTINCT ON whose keys are all redundant: one row (Limit 1).
+            limit_one: bool = false,
+        };
+
+        fn wantedOrder(self: *const Self, plan_id: u16, r: u8, want: *Want) bool {
+            const p = self.plan(plan_id);
+            if (p.grouped or p.agg_count != 0 or p.window_count != 0 or p.set_call_count != 0 or p.set_op != .none) return false;
+            if (p.distinct == .all or p.order_count == 0) return false;
+            var kept: [8]u16 = undefined;
+            var distinct_kept: usize = 0;
+            for (p.order[0..p.order_count], 0..) |key, k| {
+                const expr = self.outputExpr(p, key.column);
+                if (self.exprRedundant(plan_id, expr, kept[0..want.count])) continue;
+                if (want.count == want.col.len) return false;
+                const c = self.baseColumn(plan_id, expr) orelse return false;
+                if (c.rel != r) return false;
+                kept[want.count] = expr;
+                want.col[want.count] = c.column;
+                want.desc[want.count] = key.descending;
+                want.nulls_first[want.count] = key.nulls_first;
+                want.count += 1;
+                if (p.distinct == .on and k < p.distinct_on_count) distinct_kept += 1;
+            }
+            if (p.distinct == .on) {
+                want.limit_one = distinct_kept == 0;
+                want.any_order = !self.userOrdered(plan_id);
+            }
+            return true;
+        }
+
+        /// The statement's own ORDER BY (the binder appends DISTINCT ON's
+        /// keys to the plan's order).
+        fn userOrdered(self: *const Self, plan_id: u16) bool {
+            const p = self.plan(plan_id);
+            if (p.block == none or p.block >= self.pool.queries.len) return true;
+            return self.pool.queries[p.block].order_count != 0;
+        }
+
+        /// pathkey_is_redundant for an expression: pinned to a constant by
+        /// a WHERE equality, or in an earlier key's equivalence class.
+        fn exprRedundant(self: *const Self, plan_id: u16, expr: u16, earlier: []const u16) bool {
+            const p = self.plan(plan_id);
+            if (expr == none or self.nd(expr).kind != .column) return false;
+            var class: [16]u16 = undefined;
+            var count: usize = 1;
+            class[0] = expr;
+            var pinned = false;
+            var grew = true;
+            while (grew) {
+                grew = false;
+                self.classWalk(whereOf(p), &class, &count, &pinned, &grew);
+            }
+            if (pinned) return true;
+            for (earlier) |e| {
+                for (class[0..count]) |member| if (self.sameExpr(member, e)) return true;
+            }
+            return false;
+        }
+
+        /// Whether a column of relation `r` is pinned to a constant by an
+        /// equality restriction (its index pathkey is redundant).
+        fn columnPinned(self: *const Self, js: *const JoinState, r: u8, column: u16) bool {
+            for (js.restrict[0..js.restrict_count]) |*rs| {
+                if (rs.rel != r) continue;
+                const n = self.nd(rs.ref.node);
+                if (n.kind != .binary or n.op != .eq) continue;
+                if (self.indexOp(rs.ref, r, column) == .eq) return true;
+            }
+            return false;
+        }
+
+        /// The direction index `position` of relation `r` provides `want`
+        /// in (build_index_pathkeys + pathkeys_contained_in): 1 forward,
+        /// -1 backward, 0 not at all.
+        fn indexDirection(self: *const Self, js: *const JoinState, r: u8, position: usize, want: *const Want) i8 {
+            const index = &js.planner.rels[r].indexes[position];
+            if (!index.ordered or !index.usable) return 0;
+            const t = self.plan(js.rel_plan[r]).sources[js.rel_item[r]].table orelse return 0;
+            const table = &self.tables[t];
+            // The index's useful pathkeys: key columns not pinned by WHERE.
+            var cols: [4]u16 = undefined;
+            var options: [4]u8 = undefined;
+            var n: usize = 0;
+            for (index.keys[0..index.key_count], 0..) |key, k| {
+                if (self.columnPinned(js, r, key)) continue;
+                cols[n] = key;
+                options[n] = if (index.handle == pkey_index or index.handle >= table.index_count) 0 else table.indexes[index.handle].options[k];
+                n += 1;
+            }
+            if (want.count > n) return 0;
+            var forward = true;
+            var backward = true;
+            for (0..want.count) |i| {
+                const column = if (want.any_order) blk: {
+                    // Any order of the keys: the index's i-th column must be one of them.
+                    var found = false;
+                    for (want.col[0..want.count]) |c| found = found or c == cols[i];
+                    if (!found) return 0;
+                    break :blk cols[i];
+                } else want.col[i];
+                if (column != cols[i]) return 0;
+                const desc = if (want.any_order) false else want.desc[i];
+                const nulls_first = if (want.any_order) false else want.nulls_first[i];
+                const index_desc = options[i] & 1 != 0;
+                const index_nulls_first = options[i] & 2 != 0;
+                if (desc != index_desc or nulls_first != index_nulls_first) forward = false;
+                if (desc == index_desc or nulls_first == index_nulls_first) backward = false;
+            }
+            if (want.any_order) return if (forward) 1 else if (backward) -1 else 0;
+            return if (forward) 1 else if (backward) -1 else 0;
+        }
+
+        const OrderedChoice = struct { node: planner.Node, ordered: bool };
+
+        /// For a block over one plain table: the cheapest of its cheapest
+        /// path plus the Sort the upper plan needs, and its ordered index
+        /// scans (forward or backward) that need none, compared at the
+        /// LIMIT's fraction (get_cheapest_fractional_path).
+        fn orderedScan(self: *Self, js: *JoinState, plan_id: u16, cheapest: planner.Node) ?OrderedChoice {
+            var want: Want = .{};
+            if (!self.wantedOrder(plan_id, 0, &want)) return null;
+            const p = self.plan(plan_id);
+            const pl = &js.planner;
+            const rel = &pl.rels[0];
+            if (want.count == 0) return .{ .node = cheapest, .ordered = true };
+            // The cheapest path may already be ordered.
+            if (cheapest.kind == .index_scan or cheapest.kind == .index_only_scan) {
+                const direction = self.indexDirection(js, 0, cheapest.index, &want);
+                if (direction != 0) {
+                    var node = cheapest;
+                    node.backward = direction < 0;
+                    return .{ .node = node, .ordered = true };
+                }
+            }
+            const rows = cheapest.rows;
+            var limit: f64 = 0;
+            if (want.limit_one) limit = 1 else if (p.limit != 0xffffffffffffffff) limit = @floatFromInt(p.limit +| p.offset);
+            const fraction: f64 = if (limit > 0 and rows > 0) @min(1.0, limit / rows) else 1.0;
+            const sort_limit: f64 = if (want.limit_one) 0 else limit;
+            const sorted = pl.costSort(cheapest.cost, rows, cheapest.width, sort_limit);
+            var best_cost = planner.Planner.fractional(sorted, fraction);
+            var best_disabled = sorted.disabled;
+            var best: ?planner.Node = null;
+            for (rel.indexes[0..rel.index_count], 0..) |*index, position| {
+                const direction = self.indexDirection(js, 0, position, &want);
+                if (direction == 0) continue;
+                const only = index.covering and !index.hash and pl.params.enable_indexonlyscan;
+                const residual: u8 = rel.quals -| index.quals;
+                const cost = pl.costIndex(rel, index, only, 1, 0, 1, residual);
+                const at = planner.Planner.fractional(cost, fraction);
+                if (cost.disabled < best_disabled or (cost.disabled == best_disabled and at < best_cost)) {
+                    best_cost = at;
+                    best_disabled = cost.disabled;
+                    best = .{ .kind = if (only) .index_only_scan else .index_scan, .rel = 0, .index = @intCast(position), .backward = direction < 0, .set = planner.bit(0), .rows = rel.rows, .width = rel.width, .cost = cost };
+                }
+            }
+            if (best) |node| return .{ .node = node, .ordered = true };
+            return null;
+        }
+
         // ---- upper planning ----------------------------------------------------------
 
         fn planUpper(self: *Self, plan_id: u16, input: Planned) Error!Planned {
@@ -2413,10 +2596,30 @@ pub fn Explain(comptime config: types.Config) type {
                 const id = try self.wrap(.project_set, cur.out, cur.rows * 10, cur.width, cur.cost);
                 cur = .{ .out = id, .rows = cur.rows * 10, .width = cur.width, .cost = cur.cost };
             }
-            // DISTINCT.
-            if (p.distinct != .none) {
+            var distinct_buffer: [64]u16 = undefined;
+            // DISTINCT ON whose keys WHERE pins to constants: every row is
+            // one group, so the first row in the wanted order (create_final_
+            // distinct_paths' Limit 1).
+            if (p.distinct == .on and self.distinctOnRedundant(plan_id)) {
+                if (!cur.ordered and !self.orderAllRedundant(plan_id)) {
+                    const sort = pl.costSort(cur.cost, cur.rows, cur.width, 0);
+                    const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
+                    try self.orderSortKeys(s, plan_id);
+                    cur = .{ .out = s, .rows = cur.rows, .width = cur.width, .cost = sort };
+                }
+                const id = try self.wrap(.limit, cur.out, 1, cur.width, cur.cost);
+                cur = .{ .out = id, .rows = 1, .width = cur.width, .cost = cur.cost, .ordered = true };
+                sorted_by_group = true;
+            } else if (p.distinct == .on and cur.ordered) {
+                const keys: f64 = @floatFromInt(p.distinct_on_count);
+                const groups = self.estimateGroups(plan_id, self.distinctExprs(plan_id, &distinct_buffer), cur.rows);
+                const unique = pl.costUnique(cur.cost, cur.rows, keys);
+                const id = try self.wrap(.unique, cur.out, groups, cur.width, unique);
+                cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = unique, .ordered = true };
+                sorted_by_group = true;
+            } else if (p.distinct != .none) {
                 const keys: f64 = @floatFromInt(if (p.distinct == .on) p.distinct_on_count else p.count);
-                const groups = if (p.distinct == .on) self.estimateGroups(plan_id, p.distinct_on[0..p.distinct_on_count], cur.rows) else self.estimateOutputGroups(plan_id, cur.rows);
+                const groups = if (p.distinct == .on) self.estimateGroups(plan_id, self.distinctExprs(plan_id, &distinct_buffer), cur.rows) else self.estimateOutputGroups(plan_id, cur.rows);
                 const hashed = pl.costAgg(.hashed, 0, keys, groups, cur.cost, cur.rows, cur.width);
                 const sort = pl.costSort(cur.cost, cur.rows, cur.width, 0);
                 const unique = pl.costUnique(sort, cur.rows, keys);
@@ -2436,7 +2639,7 @@ pub fn Explain(comptime config: types.Config) type {
             }
             // ORDER BY.
             const limit: f64 = if (p.limit != 0xffffffffffffffff) @floatFromInt(p.limit + p.offset) else if (p.limit_expr != none) 10 else 0;
-            if (p.order_count != 0 and !(sorted_by_group and (p.distinct != .none or self.orderOnKeys(p))) and !self.orderAllRedundant(plan_id)) {
+            if (p.order_count != 0 and !cur.ordered and !(sorted_by_group and (p.distinct != .none or self.orderOnKeys(p))) and !self.orderAllRedundant(plan_id)) {
                 const sort = pl.costSort(cur.cost, cur.rows, cur.width, limit);
                 const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
                 try self.orderSortKeys(s, plan_id);
@@ -2609,6 +2812,22 @@ pub fn Explain(comptime config: types.Config) type {
             return true;
         }
 
+        /// DISTINCT ON's keys (the plan's leading order keys) all redundant.
+        fn distinctOnRedundant(self: *const Self, plan_id: u16) bool {
+            const p = self.plan(plan_id);
+            if (p.grouped or p.agg_count != 0 or p.set_op != .none) return false;
+            for (0..@min(p.distinct_on_count, p.order_count)) |k| if (!self.orderKeyRedundant(plan_id, k)) return false;
+            return true;
+        }
+
+        /// DISTINCT ON's key expressions (the plan holds output columns).
+        fn distinctExprs(self: *const Self, plan_id: u16, buffer: *[64]u16) []const u16 {
+            const p = self.plan(plan_id);
+            const n = @min(p.distinct_on_count, buffer.len);
+            for (p.distinct_on[0..n], 0..) |c, i| buffer[i] = self.outputExpr(p, c);
+            return buffer[0..n];
+        }
+
         fn distinctSortKeys(self: *Self, out: u16, plan_id: u16) Error!void {
             const p = self.plan(plan_id);
             const start = self.ref_count;
@@ -2617,7 +2836,7 @@ pub fn Explain(comptime config: types.Config) type {
             var position: usize = 0;
             if (p.distinct == .on) {
                 for (p.distinct_on[0..p.distinct_on_count]) |k| {
-                    try self.pushRef(.{ .node = k, .plan = plan_id });
+                    try self.pushRef(.{ .node = self.outputExpr(p, k), .plan = plan_id });
                     position += 1;
                 }
             } else {
@@ -2637,7 +2856,7 @@ pub fn Explain(comptime config: types.Config) type {
             if (p.distinct == .on) for (p.order[0..p.order_count]) |key| {
                 const expr = self.outputExpr(p, key.column);
                 var dup = false;
-                for (p.distinct_on[0..p.distinct_on_count]) |k| if (self.sameExpr(k, expr)) {
+                for (p.distinct_on[0..p.distinct_on_count]) |k| if (self.sameExpr(self.outputExpr(p, k), expr)) {
                     dup = true;
                 };
                 if (dup) continue;

@@ -135,12 +135,35 @@ fn partitions() !void {
     try plan("SELECT * FROM prt1 WHERE a > 600", "Result\n  One-Time Filter: false");
 }
 
+/// `query`'s first column, one row per line, must be `wanted`.
+fn rows(query: []const u8, wanted: []const u8) !void {
+    db.execute(query, &result) catch |err| {
+        std.debug.print("{s}: {s}\n", .{ query, @errorName(err) });
+        try check(false);
+        return;
+    };
+    const got = try render(&result);
+    const ok = std.mem.eql(u8, got, wanted);
+    if (!ok) std.debug.print("--- {s}\n{s}\n+++ got\n{s}\n\n", .{ query, wanted, got });
+    try check(ok);
+}
+
+fn distinctOn() !void {
+    // ORDER BY ... USING < / > (sortby's USING operator).
+    try rows("SELECT unique1 FROM onek WHERE unique1 < 4 ORDER BY unique1 USING >", "3\n2\n1\n0");
+    try rows("SELECT unique1 FROM onek WHERE unique1 < 4 ORDER BY two USING <, unique1 USING >", "2\n0\n3\n1");
+    try plan("SELECT DISTINCT ON (four) four,two FROM tenk1 WHERE four = 0 ORDER BY 1", "Limit\n  ->  Seq Scan on tenk1\n        Filter: (four = 0)");
+    try plan("SELECT DISTINCT ON (four) four,two FROM tenk1 WHERE four = 0 ORDER BY 1,2", "Limit\n  ->  Sort\n        Sort Key: two\n        ->  Seq Scan on tenk1\n              Filter: (four = 0)");
+    try plan("SELECT DISTINCT ON (four) four,hundred FROM tenk1 WHERE four = 0 ORDER BY 1,2", "Limit\n  ->  Index Scan using tenk1_hundred on tenk1\n        Filter: (four = 0)");
+}
+
 pub fn main() !void {
     try setup();
     try scans();
     try joins();
     try subplans();
     try partitions();
+    try distinctOn();
     std.debug.print("explain-plans: {d} assertions, {d} differ\n", .{ assertions, failures });
     if (failures != 0) return error.ExplainPlansContractFailed;
 }
