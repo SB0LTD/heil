@@ -1572,6 +1572,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// WHERE of the auto-updatable view a MERGE names (rewritten
             /// onto its base relation), over the target only.
             target_where: u16 = none,
+            /// RETURNING (PostgreSQL 17/18): the target's, the sources',
+            /// OLD / NEW and merge_action().
+            returning: Returning = .{},
         };
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the

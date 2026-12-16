@@ -3663,6 +3663,11 @@ pub fn Database(comptime config: Config) type {
         /// across partitions logs a delete and an insert).
         family_root: ?usize = null,
         family_returning: CommandTag = .none,
+        /// MERGE ... RETURNING: the running statement's rows (mergeReturn)
+        /// and, once done, where they are in the query workspace.
+        merge_returned: ?*MergeReturned = null,
+        merge_rows: usize = 0,
+        merge_base: usize = 0,
         /// ON CONFLICT DO UPDATE of a routed partition row is running.
         conflict_routed: bool = false,
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
@@ -6191,9 +6196,22 @@ pub fn Database(comptime config: Config) type {
                     try self.lockSources(slot);
                     // MERGE is not supported for relations with rules (0A000).
                     if (self.anyRule(merge.table, snap)) return self.mergeRules(merge.table);
+                    var returned: MergeReturned = .{};
+                    if (merge.returning.count != 0) {
+                        // Subqueries in a MERGE RETURNING list would reset
+                        // the workspace holding the source rows (0A000).
+                        if (self.returningQueries(&merge.returning)) return error.UnsupportedStatement;
+                        const work = &self.workspace.query;
+                        work.pinned_cells = 0;
+                        returned = .{ .on = true, .top = work.cell_high };
+                    }
+                    self.merge_returned = &returned;
+                    defer self.merge_returned = null;
+                    self.merge_rows = 0;
                     const affected = try self.mergeRows(slot, source, merge, snap);
                     try self.afterTriggers(slot, self.statement_start, null, snap);
                     try self.cascadedStatements(snap, null);
+                    if (returned.on) try self.mergeReturnedRows(merge, &returned, result.cells.len);
                     break :blk affected;
                 },
                 .select, .query, .control => unreachable,
@@ -6219,6 +6237,13 @@ pub fn Database(comptime config: Config) type {
                 .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap),
                 .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap),
                 .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap),
+                .merge => |*merge| if (merge.returning.count != 0) {
+                    var returned: Returned = .{ .count = merge.returning.count, .rows = self.merge_rows, .base = self.merge_base };
+                    @memcpy(returned.names[0..returned.count], merge.returning.names[0..returned.count]);
+                    @memcpy(returned.types[0..returned.count], merge.returning.types[0..returned.count]);
+                    @memcpy(returned.typmods[0..returned.count], merge.returning.typmods[0..returned.count]);
+                    self.outcome.returning = returned;
+                },
                 else => {},
             }
         }
@@ -25478,10 +25503,12 @@ pub fn Database(comptime config: Config) type {
                 break;
             }
             const when = chosen orelse return;
+            const written = tx.write_len;
             switch (when.action) {
                 .update => {
                     const update: B.Update = .{ .table = merge.table, .values = when.values, .where = ast.none, .key = ast.none, .defaults = when.defaults, .generated = when.generated, .checks = merge.checks };
                     if (!try self.updateOne(slot, ctx, &update, row, goal, cells, snap)) return;
+                    try self.mergeReturn(slot, ctx, merge, "UPDATE", goal, written);
                 },
                 .delete => {
                     if (self.rowHooks(merge.table, routine_catalog.tg_delete, '4', snap) and !try self.beforeRow(merge.table, routine_catalog.tg_delete, null, cells, null, snap)) return;
@@ -25491,6 +25518,7 @@ pub fn Database(comptime config: Config) type {
                         table.versions[goal].markDeletion(tx.ref(slot), snap.cid);
                         tx.push(.{ .kind = .delete, .table = @intCast(merge.table), .old = goal }) catch unreachable;
                     }
+                    try self.mergeReturn(slot, ctx, merge, "DELETE", goal, written);
                 },
                 .nothing, .insert => return,
             }
@@ -25505,10 +25533,79 @@ pub fn Database(comptime config: Config) type {
                 if (when.action != .insert) return;
                 const insert: B.Insert = .{ .table = merge.table, .defaults = when.defaults, .generated = when.generated, .checks = merge.checks };
                 const derived: D.Derived = .{ .defaults = &when.defaults, .generated = &when.generated, .checks = &merge.checks };
+                const written = self.txs[slot].write_len;
                 const affected = try self.insertOne(slot, ctx, &insert, &when.values, derived, snap);
                 self.txs[slot].progress_affected += affected;
+                if (affected != 0) try self.mergeReturn(slot, ctx, merge, "INSERT", null, written);
                 return;
             }
+        }
+
+        /// MERGE ... RETURNING rows, evaluated as each action runs (the
+        /// source row is bound then) into the top of the query workspace,
+        /// pinned row by row: the newest row lowest.
+        const MergeReturned = struct { on: bool = false, top: usize = 0, rows: usize = 0 };
+
+        /// One RETURNING row of a MERGE action: relation 0 the target's new
+        /// image (old for DELETE), the sources as bound, OLD / NEW and the
+        /// action name. `old` is the target version the action read;
+        /// writes from `written` on hold the new image.
+        fn mergeReturn(self: *Self, slot: u16, ctx: *E.Context, merge: *const B.Merge, action: []const u8, old: ?u32, written: usize) Error!void {
+            const state = self.merge_returned orelse return;
+            if (!state.on) return;
+            const tx = &self.txs[slot];
+            const table = &self.tables[merge.table];
+            var scratch: [2]S.VersionRowScratch = undefined;
+            var new_row: ?[*]const Cell = null;
+            if (old == null or !std.mem.eql(u8, action, "DELETE")) {
+                for (tx.writes[written..tx.write_len]) |entry| {
+                    if ((entry.kind != .insert and entry.kind != .update) or (entry.table != merge.table and !self.descends(entry.table, merge.table))) continue;
+                    new_row = S.borrowVersionRow(&self.tables[entry.table], entry.new, &scratch[1]);
+                    break;
+                }
+                if (new_row == null) return;
+            }
+            const old_row: ?[*]const Cell = if (old) |version| S.borrowVersionRow(table, version, &scratch[0]) else null;
+            const action_row = [1]Cell{try E.textCell(action)};
+            const images: usize = merge.images;
+            const saved_row = ctx.row;
+            const saved = .{ ctx.tuple[images], ctx.tuple[images + 1], ctx.tuple[images + 2] };
+            defer {
+                ctx.row = saved_row;
+                ctx.tuple[images], ctx.tuple[images + 1], ctx.tuple[images + 2] = saved;
+            }
+            ctx.row = new_row orelse old_row;
+            ctx.tuple[images] = old_row;
+            ctx.tuple[images + 1] = new_row;
+            ctx.tuple[images + 2] = &action_row;
+            const work = &self.workspace.query;
+            const width = merge.returning.count;
+            if (work.cell_high - work.cell_low < width) return work.short(.work_cells);
+            const at = work.cell_high - width;
+            for (merge.returning.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(ctx, id);
+            work.cell_high = at;
+            work.pinned_cells = work.cells.len - work.top_cells - work.cell_high;
+            state.rows += 1;
+        }
+
+        /// The MERGE RETURNING rows in action order at the bottom of the
+        /// query workspace, for writeOutcome.
+        fn mergeReturnedRows(self: *Self, merge: *const B.Merge, state: *const MergeReturned, result_cells: usize) Error!void {
+            const work = &self.workspace.query;
+            const width = merge.returning.count;
+            const rows = state.rows;
+            if (rows > result_cells / @max(width, 1)) return self.resultFull();
+            const low = work.cell_low;
+            if (low + rows * width > state.top - rows * width) return work.short(.work_cells);
+            for (0..rows) |row| {
+                const from = state.top - (row + 1) * width;
+                std.mem.copyForwards(Cell, work.cells[low + row * width ..][0..width], work.cells[from..][0..width]);
+            }
+            work.cell_low = low + rows * width;
+            work.pinned_cells = 0;
+            work.cell_high = work.cells.len - work.top_cells;
+            self.merge_rows = rows;
+            self.merge_base = low;
         }
 
         /// UPDATE FROM / DELETE USING source rows, materialized once per
@@ -34360,6 +34457,8 @@ pub fn Database(comptime config: Config) type {
         /// base column), and a view with INSTEAD OF triggers for only some
         /// actions is refused.
         fn rewriteMergeTarget(self: *Self, current: []const u8, view: usize, shape: *const ViewShape, names: []const ast.Ident, merge: *A.Merge, snap: Snapshot) Error!void {
+            // RETURNING would name the base relation's columns (0A000).
+            if (merge.returning.targets.len != 0) return error.UnsupportedStatement;
             const pool = self.workspace.pool();
             // The source is in scope too: substituted columns name the target.
             self.view_qualifier = shape.item.alias orelse shape.item.name;

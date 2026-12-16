@@ -729,6 +729,12 @@ pub fn Binder(comptime config: types.Config) type {
             /// Target rows outside it are neither matched nor unmatched by
             /// source (a view's WHERE, Ast.Merge.target_where).
             target_where: u16 = none,
+            /// RETURNING: relation 0 the action's image of the target
+            /// (new, or old for DELETE), 1.. the sources, then OLD
+            /// (`images`), NEW (`images + 1`) and merge_action()'s one-cell
+            /// row (`images + 2`).
+            returning: Returning = .{},
+            images: u8 = 0,
         };
 
         /// DROP SCHEMA target: its slot and OID.
@@ -7896,6 +7902,8 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.kind) {
                 .function => {
                     if (n.name.len == 0) return err;
+                    if (isMergeAction(context, n)) return failAt(context, error.Syntax, identStart(if (n.qualifier.len != 0) n.qualifier else n.name))
+                        .message("MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", .{}).raise();
                     const builder = failAt(context, err, identStart(if (n.qualifier.len != 0) n.qualifier else n.name));
                     if (n.qualifier.len != 0) {
                         _ = builder.message("function {s}.", .{toName(context, n.qualifier).slice()});
@@ -20761,7 +20769,100 @@ pub fn Binder(comptime config: types.Config) type {
                 out.whens[out.when_count] = bound;
                 out.when_count += 1;
             }
+            if (merge.returning.targets.len != 0) try bindMergeReturning(context, index, merge, &scope, out);
             return;
+        }
+
+        /// MERGE ... RETURNING (transformReturningList over the MERGE range
+        /// table): `*` is every relation's columns, OLD / NEW (or their
+        /// WITH aliases) the row before and after the action, and
+        /// merge_action() the action's name.
+        fn bindMergeReturning(context: *const Context, index: usize, merge: *const Ast.Merge, sources: *const Scope, out: *Merge) Error!void {
+            const list = &merge.returning;
+            if (list.output) return error.UnsupportedStatement;
+            var scope = sources.*;
+            const images = scope.rel_count;
+            // OLD, NEW and the action row (tuple slot images + 2).
+            if (images + 2 > config.relations) return over(context, .relations, error.StatementTooComplex);
+            switch (list.repeated) {
+                .none => {},
+                .old => return failAt(context, error.Syntax, list.repeated_at).message("OLD cannot be specified multiple times", .{}).raise(),
+                .new => return failAt(context, error.Syntax, list.repeated_at).message("NEW cannot be specified multiple times", .{}).raise(),
+            }
+            const table = &context.tables[index];
+            const old_name = if (list.old_alias) |alias| toName(context, alias) else literalName("old");
+            const new_name = if (list.new_alias) |alias| toName(context, alias) else literalName("new");
+            for ([_]V.Name{ old_name, new_name }, [_]?ast.Ident{ list.old_alias, list.new_alias }, [_]usize{ list.old_at, list.new_at }, 0..) |name, alias, at, slot| {
+                var clash = false;
+                for (scope.rels[0..images]) |*rel| clash = clash or types.same(rel.name.slice(), name.slice());
+                if (clash and alias != null) return failAt(context, error.DuplicateAlias, at).message("table name \"{s}\" specified more than once", .{name.slice()}).raise();
+                // A relation already named old / new keeps the name.
+                scope.rels[images + slot] = .{ .table = index, .name = if (clash) .{} else name, .namespace = table.namespace, .catalog_oid = table.oid, .qualified_only = true };
+            }
+            if (list.old_alias != null and list.new_alias != null and types.same(old_name.slice(), new_name.slice()))
+                return failAt(context, error.DuplicateAlias, @max(list.old_at, list.new_at)).message("table name \"{s}\" specified more than once", .{new_name.slice()}).raise();
+            scope.rel_count = images + 2;
+            const result = &out.returning;
+            out.images = @intCast(images);
+            for (context.pool.returningOf(list.targets)) |*target| {
+                if (target.star) {
+                    var first: usize = 0;
+                    var last: usize = images;
+                    if (target.expr != none) {
+                        const qualifier_ident = context.node(target.expr).qualifier;
+                        const qualifier = toName(context, qualifier_ident);
+                        first = for (scope.rels[0..scope.rel_count], 0..) |*rel, at| {
+                            if (rel.name.len != 0 and types.same(qualifier.slice(), rel.name.slice())) break at;
+                        } else return missingRelationEntry(context, &scope, qualifier.slice(), identStart(qualifier_ident));
+                        last = first + 1;
+                    }
+                    for (scope.rels[first..last], first..) |*rel, relation| {
+                        for (0..relationWidth(context, rel)) |column| {
+                            if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                            const ty = relationColumnType(context, rel, column);
+                            const typmod = relationColumnTypmod(context, rel, column);
+                            result.targets[result.count] = try context.pool.add(.{ .kind = .column, .relation = @intCast(relation), .column = @intCast(column), .ty = ty, .typmod = typmod });
+                            result.names[result.count] = literalName(relationColumnName(context, rel, column));
+                            result.types[result.count] = types.dataTypeOf(ty);
+                            result.typmods[result.count] = typmod;
+                            result.count += 1;
+                        }
+                    }
+                    continue;
+                }
+                if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                mergeActionCalls(context, target.expr, @intCast(images + 2));
+                try valueExpr(context, &scope, target.expr);
+                result.targets[result.count] = target.expr;
+                result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
+                result.types[result.count] = types.dataTypeOf(context.node(target.expr).ty);
+                result.typmods[result.count] = outputTypmod(context, target.expr);
+                result.count += 1;
+            }
+        }
+
+        /// merge_action() (MergeSupportFunc) in a MERGE RETURNING list:
+        /// column 0 of the action row, already bound (typeExprKind keeps a
+        /// nameless typed column). Subqueries keep their own calls (they
+        /// are not the RETURNING list).
+        fn mergeActionCalls(context: *const Context, id: u16, relation: u8) void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (isMergeAction(context, n)) {
+                n.* = .{ .kind = .column, .relation = relation, .column = 0, .ty = .text, .typmod = -1, .text = n.text };
+                return;
+            }
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return;
+            mergeActionCalls(context, n.a, relation);
+            mergeActionCalls(context, n.c, relation);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) mergeActionCalls(context, item, relation);
+        }
+
+        fn isMergeAction(context: *const Context, n: *const ast.Node) bool {
+            if (n.kind != .function or n.b != none or n.name.len == 0 or n.star) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            return types.keyword(toName(context, n.name).slice(), "merge_action");
         }
 
         /// SET CONSTRAINTS names: every visible constraint with the name

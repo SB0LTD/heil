@@ -1508,7 +1508,7 @@ pub fn Parser(comptime config: types.Config) type {
                 out.when_count += 1;
             }
             if (out.when_count == 0) return error.Syntax;
-            if (self.isWord("RETURNING")) return error.UnsupportedStatement;
+            try self.returningClause(&out.returning);
             try self.finish();
             return out;
         }

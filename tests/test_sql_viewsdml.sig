@@ -282,7 +282,26 @@ fn viewChecks() !void {
     try expect("SELECT reloptions FROM pg_class WHERE relname = 'vq'", "{security_barrier=true,security_invoker=true}");
 }
 
+fn mergeReturning() !void {
+    try run("CREATE TABLE mt (tid int, balance int)");
+    try run("CREATE TABLE ms (sid int, delta int)");
+    try run("INSERT INTO mt VALUES (1, 10), (2, 20), (3, 30)");
+    try run("INSERT INTO ms VALUES (2, 5), (3, 7), (4, 40)");
+    try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid " ++
+        "WHEN MATCHED AND t.tid = 2 THEN UPDATE SET balance = t.balance + s.delta " ++
+        "WHEN MATCHED THEN DELETE " ++
+        "WHEN NOT MATCHED THEN INSERT VALUES (s.sid, s.delta) " ++
+        "RETURNING merge_action(), old.balance, new.balance, s.sid, t.*", "UPDATE|20|25|2|2|25;DELETE|30|NULL|3|3|30;INSERT|NULL|40|4|4|40");
+    try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN NOT MATCHED BY SOURCE THEN UPDATE SET balance = 0 " ++
+        "RETURNING WITH (OLD AS o, NEW AS n) merge_action() AS act, o.balance, n.balance, s.delta", "UPDATE|10|0|NULL");
+    try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED THEN DO NOTHING RETURNING *", "");
+    try fails("SELECT merge_action() FROM mt", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
+    try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED AND merge_action() = 'UPDATE' THEN DELETE",
+        "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
+}
+
 pub fn main() !void {
+    try mergeReturning();
     try viewChecks();
     try transactionModes();
     try cursors();
