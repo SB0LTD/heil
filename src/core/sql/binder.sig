@@ -18250,10 +18250,25 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// A column SET / RESET naming only the reserved row-format version
+        /// key (older dumps' attoptions): PostgreSQL ignores it on restore,
+        /// so it stores and logs nothing.
+        fn attverOnly(alter: *const Ast.AlterTable, context: *const Context, settings: anytype) bool {
+            if (settings.count == 0) return false;
+            for (alter.options[settings.first..][0..settings.count]) |*option| {
+                if (option.space != null) return false;
+                if (!types.same(toName(context, option.name).slice(), "pg_attver")) return false;
+            }
+            return true;
+        }
+
         fn checkLegacyAttributeColumns(context: *const Context, alter: *const Ast.AlterTable, columns: []const V.Column) Error!void {
             actions: for (context.pool.actionsOf(alter.actions)) |*action| {
-                if (action.* != .legacy_attribute_options) continue;
-                const name = toName(context, action.legacy_attribute_options);
+                const name = switch (action.*) {
+                    .legacy_attribute_options => |ident| toName(context, ident),
+                    .column_settings => |*settings| toName(context, settings.column),
+                    else => continue,
+                };
                 for (columns) |*column| if (types.same(column.name.slice(), name.slice())) continue :actions;
                 for ([_][]const u8{ "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid" }) |system| {
                     if (types.same(name.slice(), system)) return error.UnsupportedStatement;
@@ -18632,7 +18647,8 @@ pub fn Binder(comptime config: types.Config) type {
             var has_legacy_options = false;
             for (context.pool.actionsOf(alter.actions)) |*action| {
                 // SET STATISTICS / STORAGE / COMPRESSION store nothing either.
-                const legacy = action.* == .legacy_attribute_options or action.* == .column_option;
+                const legacy = action.* == .legacy_attribute_options or action.* == .column_option or
+                    (action.* == .column_settings and attverOnly(alter, context, &action.column_settings));
                 has_legacy_options = has_legacy_options or legacy;
                 only_legacy_options = only_legacy_options and legacy;
                 sets_defaults = sets_defaults and (legacy or action.* == .set_default);
