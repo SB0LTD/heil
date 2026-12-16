@@ -1384,7 +1384,9 @@ pub fn Ast(comptime config: types.Config) type {
             owned_by: ?SequenceOwner = null,
         };
 
-        pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null };
+        pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null,
+            /// OWNED BY one name other than NONE (42601 when bound).
+            invalid: bool = false };
 
         pub const ConstraintKind = enum { check, unique, primary, foreign, exclusion };
 
@@ -1609,6 +1611,8 @@ pub fn Ast(comptime config: types.Config) type {
             options: sequence.Options = .{},
             /// CREATE TEMP SEQUENCE (F531).
             temporary: bool = false,
+            /// OWNED BY table.column | NONE (tableddl lane).
+            owned_by: ?SequenceOwner = null,
         };
 
         pub const Drop = struct { name: Ident, if_exists: bool = false, schema: ?Ident = null, cascade: bool = false, concurrently: bool = false };

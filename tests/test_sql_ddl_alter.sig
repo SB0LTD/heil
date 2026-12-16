@@ -127,6 +127,25 @@ fn rejects(source: []const u8, wanted: anyerror, probe: []const u8, unchanged: [
     try check(db.usage().transactions == 0 and db.usage().pending_versions == 0 and db.usage().table_locks == 0);
 }
 
+/// As `rejects`, and the error's message (and detail / hint when given)
+/// reads as PostgreSQL 18.7's.
+fn rejectsSaying(source: []const u8, wanted: anyerror, message: []const u8, extra: ?[]const u8, probe: []const u8, unchanged: []const u8) !void {
+    var result: DB.Result = .{};
+    var used: usize = 0;
+    if (db.executeChanges(source, &result, &record, &used, null, null)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.DdlAlterContractFailed;
+        try same(report.text(.message), message);
+        if (extra) |text| try same(if (report.text(.detail).len != 0) report.text(.detail) else report.text(.hint), text);
+    }
+    try check(used == 0);
+    try same(try query(&db, probe), unchanged);
+}
+
 fn statement(slot: u16, source: []const u8) !void {
     var result: DB.Result = .{};
     db.statement(slot, source, &result, .{}) catch |err| {
@@ -901,7 +920,54 @@ fn identityOptionLists() !void {
     try sameState(&.{generated});
 }
 
+// ---- Messages: system columns, schemas, casts, FDWs, sequences (tableddl lane)
+
+fn tableddlMessages() !void {
+    reset();
+    const tables = "SELECT count(*) FROM pg_class WHERE relname LIKE 'm%'";
+    try rejectsSaying("CREATE TABLE mx(xmin INT)", error.DuplicateColumn, "column name \"xmin\" conflicts with a system column name", null, tables, "0");
+    try run("CREATE TABLE mt(a INT, b INT)");
+    try rejectsSaying("ALTER TABLE mt ADD COLUMN ctid INT", error.DuplicateColumn, "column name \"ctid\" conflicts with a system column name", null, tables, "1");
+    try rejectsSaying("ALTER TABLE mt RENAME COLUMN a TO tableoid", error.DuplicateColumn, "column name \"tableoid\" conflicts with a system column name", null, tables, "1");
+    try rejectsSaying("ALTER TABLE mt RENAME COLUMN a TO b", error.DuplicateColumn, "column \"b\" of relation \"mt\" already exists", null, tables, "1");
+    try rejectsSaying("DROP TRIGGER tg ON nosuch.mt", error.UndefinedSchema, "schema \"nosuch\" does not exist", null, tables, "1");
+    try run("DROP TRIGGER IF EXISTS tg ON nosuch.mt");
+    try run("DROP RULE IF EXISTS r ON missing_table");
+    try rejectsSaying("DROP CAST (text AS text)", error.UndefinedObject, "cast from type text to type text does not exist", null, tables, "1");
+    try run("DROP CAST IF EXISTS (text AS text)");
+    try rejectsSaying("DROP SERVER nosrv", error.UndefinedObject, "server \"nosrv\" does not exist", null, tables, "1");
+    try rejectsSaying("DROP FOREIGN DATA WRAPPER nofdw", error.UndefinedObject, "foreign-data wrapper \"nofdw\" does not exist", null, tables, "1");
+    try run("DROP SERVER IF EXISTS nosrv");
+    // CREATE SEQUENCE ... OWNED BY (process_owned_by).
+    const owned = "SELECT d.refobjid = 'mt'::regclass, d.refobjsubid, d.deptype FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE c.relname = 'ms' AND d.refclassid = 'pg_class'::regclass";
+    try rejectsSaying("CREATE SEQUENCE ms OWNED BY nobody", error.Syntax, "invalid OWNED BY option", "Specify OWNED BY table.column or OWNED BY NONE.", tables, "1");
+    try rejectsSaying("CREATE SEQUENCE ms OWNED BY mt.zz", error.ColumnNotFound, "column \"zz\" of relation \"mt\" does not exist", null, tables, "1");
+    try run("CREATE INDEX mt_idx ON mt(a)");
+    try rejectsSaying("CREATE SEQUENCE ms OWNED BY mt_idx.a", error.WrongObjectType, "sequence cannot be owned by relation \"mt_idx\"", "This operation is not supported for indexes.", tables, "2");
+    try run("CREATE SEQUENCE ms OWNED BY mt.b");
+    try expect(owned, "t|2|a");
+    try sameState(&.{ owned, tables });
+    // Dropping the table drops its owned sequence.
+    try run("DROP TABLE mt");
+    try expect("SELECT count(*) FROM pg_class WHERE relname IN ('ms', 'mt')", "0");
+    try run("CREATE SEQUENCE ms OWNED BY NONE");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 'ms'", "1");
+    // CREATE SCHEMA elements must not name another schema; IF NOT EXISTS
+    // takes none; AUTHORIZATION CURRENT_ROLE names the schema.
+    const schemas = "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'ns%'";
+    try rejectsSaying("CREATE SCHEMA nsa CREATE TABLE other.t (id INT)", error.InvalidSchemaDefinition, "CREATE specifies a schema (other) different from the one being created (nsa)", null, schemas, "0");
+    try rejectsSaying("CREATE SCHEMA nsa CREATE TABLE t (id INT) CREATE INDEX ON other.t (id)", error.InvalidSchemaDefinition, "CREATE specifies a schema (other) different from the one being created (nsa)", null, schemas, "0");
+    try rejectsSaying("CREATE SCHEMA IF NOT EXISTS nsa CREATE TABLE t (id INT)", error.UnsupportedStatement, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements", null, schemas, "0");
+    try run("CREATE ROLE nsr SUPERUSER");
+    try run("SET ROLE nsr");
+    try run("CREATE SCHEMA AUTHORIZATION CURRENT_ROLE CREATE TABLE nsr.t (id INT)");
+    try run("RESET ROLE");
+    try expect("SELECT n.nspname, pg_get_userbyid(n.nspowner) FROM pg_namespace n WHERE n.nspname = 'nsr'", "nsr|nsr");
+    try expect("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'nsr'", "1");
+}
+
 pub fn main() !void {
+    try tableddlMessages();
     try identityOptionLists();
     try relationSettings();
     try withoutOverlaps();

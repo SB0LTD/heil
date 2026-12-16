@@ -1619,6 +1619,12 @@ pub fn Database(comptime config: Config) type {
             return namespace;
         }
 
+        /// `schema "x" does not exist` (3F000), as LookupExplicitNamespace.
+        fn missingSchema(self: *const Self, name: []const u8) Error {
+            const mutable: *Self = @constCast(self);
+            return mutable.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name}).raise();
+        }
+
         fn checkNamespaceUsage(self: *const Self, role: u32, namespace: u32, snap: Snapshot) Error!void {
             if (namespace < change_log.first_oid or role == CO.bootstrap_role) return;
             for (&self.schemas) |*schema| {
@@ -6052,7 +6058,17 @@ pub fn Database(comptime config: Config) type {
                 },
                 .drop_table => |index| try self.dropTable(slot, index, false, snap),
                 .create_sequence => |*create| blk: {
-                    try self.createSequence(slot, create.namespace, create.name, create.spec, 0, 0, false, snap);
+                    // OWNED BY: the sequence follows its table's owner
+                    // (process_owned_by's same-owner rule, 22023).
+                    if (create.ownership.table != 0) {
+                        var latest = snap;
+                        latest.csn = self.csn;
+                        const destination = self.visibleTableSlot(create.ownership.table, snap) orelse return error.TableNotFound;
+                        try self.lockTable(slot, destination, .access_share);
+                        if (self.dialect == .postgres and self.catalog_objects.owner(create.ownership.table, latest) != self.session.role)
+                            return self.raiseWith(error.InvalidParameterValue).message("sequence must have same owner as table it is linked to", .{}).raise();
+                    }
+                    try self.createSequence(slot, create.namespace, create.name, create.spec, create.ownership.table, @intCast(create.ownership.column), false, snap);
                     break :blk 0;
                 },
                 .drop_sequence => |index| blk: {
@@ -7865,6 +7881,14 @@ pub fn Database(comptime config: Config) type {
                 after_create = create;
             }
             if (after_create or after_or) return error.Syntax;
+            // transformCreateSchemaStmtElements: every element naming
+            // another schema fails (42P15) before any element runs.
+            for (0..count) |index| {
+                const end = if (index + 1 < count) starts[index + 1] else text.len;
+                const element = std.mem.trim(u8, text[starts[index]..end], " \t\r\n");
+                if (try self.schemaElementQualifier(element)) |named| if (!types.same(named.slice(), schema.slice()))
+                    return self.raiseWith(error.InvalidSchemaDefinition).message("CREATE specifies a schema ({s}) different from the one being created ({s})", .{ named.slice(), schema.slice() }).raise();
+            }
             const state = self.sessionState();
             const saved = state.values.search_path;
             defer state.values.search_path = saved;
@@ -7882,6 +7906,38 @@ pub fn Database(comptime config: Config) type {
                 const end = if (index + 1 < count) starts[index + 1] else text.len;
                 try self.schemaElement(slot, schema, std.mem.trim(u8, text[starts[index]..end], " \t\r\n"), result);
             };
+        }
+
+        /// The schema an element's object (a trigger: its table) is
+        /// qualified with, if any.
+        noinline fn schemaElementQualifier(self: *Self, element: []const u8) Error!?Name {
+            if (R.classify(element) != null) {
+                // CREATE [CONSTRAINT] TRIGGER name ... ON [schema.]table.
+                var tokens: lexer.Tokenizer = .{ .source = element, .text_limit = config.text_bytes, .dialect = .postgres };
+                while (true) {
+                    const token = try tokens.next();
+                    if (token.kind == .end) return null;
+                    if (token.kind != .word or !types.keyword(token.raw(element), "on")) continue;
+                    const name = try tokens.next();
+                    const after = try tokens.next();
+                    if (after.kind != .symbol or after.symbol != .dot) return null;
+                    var out: Name = .{};
+                    const raw = name.raw(element);
+                    const length = @min(raw.len, config.name_bytes);
+                    for (raw[0..length], 0..) |byte, at| out.bytes[at] = if (name.kind == .word) std.ascii.toLower(byte) else byte;
+                    out.len = length;
+                    return out;
+                }
+            }
+            var parsed = P.parse(element, self.workspace.pool(), .standard) catch return null;
+            const qualifier: ?ast.Ident = switch (parsed) {
+                .create_table => |*create| create.schema,
+                .create_sequence => |*create| create.name.schema,
+                .create_view => |*create| create.name.schema,
+                .create_index => |*create| create.table.schema,
+                else => null,
+            };
+            return if (qualifier) |ident| identName(element, ident) else null;
         }
 
         /// One schema element as its own command of the transaction.
@@ -7913,7 +7969,7 @@ pub fn Database(comptime config: Config) type {
             // including catalog rows newer than the user's data snapshot.
             var current = snap;
             current.csn = self.csn;
-            const namespace = self.catalog.findSchema(schema.name.slice(), current) orelse return error.UndefinedSchema;
+            const namespace = self.catalog.findSchema(schema.name.slice(), current) orelse return self.missingSchema(schema.name.slice());
             if (namespace.oid != drop.oid or namespace.slot != drop.slot) return error.SerializationFailure;
             if (!self.ownsNamespace(drop.oid, current)) return error.InsufficientPrivilege;
             var waits: L.Set = .{};
@@ -9040,7 +9096,7 @@ pub fn Database(comptime config: Config) type {
             }
             for (change.schemas[0..change.schema_count]) |ident| {
                 const name = objectName(source, ident);
-                const oid = namespaceFor(&self.catalog, name.slice(), snap) orelse return error.UndefinedSchema;
+                const oid = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.missingSchema(name.slice());
                 for (&self.schemas) |*schema| {
                     if (schema.live and schema.oid == oid and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
                 }
@@ -9245,7 +9301,7 @@ pub fn Database(comptime config: Config) type {
                 var done_count: usize = 0;
                 for (change.schemas[0..change.schema_count]) |ident| {
                     const name = objectName(source, ident);
-                    const oid = namespaceFor(&self.catalog, name.slice(), snap) orelse return error.UndefinedSchema;
+                    const oid = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.missingSchema(name.slice());
                     for (&self.schemas) |*schema| {
                         if (schema.live and schema.oid == oid and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
                     }
@@ -10249,7 +10305,7 @@ pub fn Database(comptime config: Config) type {
             const wanted = objectName(source, name.name);
             if (name.has_schema) {
                 const schema = objectName(source, name.schema);
-                const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 if (namespace == catalog_module.catalog_namespace) if (collation.builtinByName(wanted.slice())) |oid| return oid;
                 if (self.catalog_objects.byName(.collation, namespace, wanted.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
             } else {
@@ -10378,7 +10434,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .schema => {
                     const schema_name = objectName(source, change.new_name);
-                    const destination = (try self.namespaceForUsage(self.session.role, schema_name.slice(), latest)) orelse return error.UndefinedSchema;
+                    const destination = (try self.namespaceForUsage(self.session.role, schema_name.slice(), latest)) orelse return self.missingSchema(schema_name.slice());
                     if (destination == namespace) return;
                     if (destination != catalog_module.public_namespace and destination < change_log.first_oid) return error.InsufficientPrivilege;
                     try bindNamespaceCreate(self, self.session.role, destination, latest, true);
@@ -10527,6 +10583,29 @@ pub fn Database(comptime config: Config) type {
 
         /// The type OID a cast names: a built-in type or a composite type
         /// (42704 when none; domains and enums are 0A000 here).
+        /// A DROP CAST type that does not exist: `type "x" does not exist`
+        /// (42704), or its NOTICE with IF EXISTS (a missing schema names
+        /// the schema).
+        fn castTypeMissing(self: *Self, arg: *const R.Arg, if_exists: bool, err: Error) Error!void {
+            if (err != error.UndefinedObject and err != error.UndefinedSchema) return err;
+            const user = &arg.user_type;
+            if (err == error.UndefinedSchema and user.has_schema) {
+                if (if_exists) return self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{user.schema.slice()}).send();
+                return self.missingSchema(user.schema.slice());
+            }
+            if (if_exists) return self.notice(.notice).message("type \"{s}\" does not exist, skipping", .{user.name.slice()}).send();
+            return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{user.name.slice()}).raise();
+        }
+
+        /// format_type_be of a cast's type: a user type's name, else the
+        /// built-in type's.
+        fn castTypeText(self: *Self, oid: u32, out: []u8) usize {
+            if (postgresTypeName(@ptrCast(self), oid, out) catch null) |used| return used;
+            var text: ruleutils_module.Out = .{ .buf = out };
+            ruleutils_module.formatType(oid, -1, &text) catch return 0;
+            return text.slice().len;
+        }
+
         fn castTypeOid(self: *const Self, arg: *const R.Arg, snap: Snapshot) Error!u32 {
             if (!arg.user_type.named()) return arg.oid;
             return (try self.dependedCompositeOid(&arg.user_type, snap)) orelse error.UndefinedObject;
@@ -10644,18 +10723,21 @@ pub fn Database(comptime config: Config) type {
 
         /// DROP CAST: 42704 when there is no such cast (IF EXISTS: a no-op).
         fn dropCast(self: *Self, slot: u16, drop: *const R.DropCast, snap: Snapshot) Error!void {
-            const source = self.castTypeOid(&drop.source, snap) catch |err| {
-                if (drop.if_exists and (err == error.UndefinedObject or err == error.UndefinedSchema)) return;
-                return err;
-            };
-            const destination = self.castTypeOid(&drop.target, snap) catch |err| {
-                if (drop.if_exists and (err == error.UndefinedObject or err == error.UndefinedSchema)) return;
-                return err;
-            };
+            const source = self.castTypeOid(&drop.source, snap) catch |err| return self.castTypeMissing(&drop.source, drop.if_exists, err);
+            const destination = self.castTypeOid(&drop.target, snap) catch |err| return self.castTypeMissing(&drop.target, drop.if_exists, err);
             if (self.objects.castWriter(source, destination, snap)) |other| return self.waitObject(slot, other);
             const index = self.objects.findCast(source, destination, snap) orelse {
-                if (drop.if_exists) return;
-                return error.UndefinedObject;
+                // "cast from type %s to type %s does not exist" (42704),
+                // format_type_be names; IF EXISTS: the NOTICE.
+                var from: [128]u8 = undefined;
+                var to: [128]u8 = undefined;
+                const from_len = self.castTypeText(source, &from);
+                const to_len = self.castTypeText(destination, &to);
+                if (drop.if_exists) {
+                    self.notice(.notice).message("cast from type {s} to type {s} does not exist, skipping", .{ from[0..from_len], to[0..to_len] }).send();
+                    return;
+                }
+                return self.raiseWith(error.UndefinedObject).message("cast from type {s} to type {s} does not exist", .{ from[0..from_len], to[0..to_len] }).raise();
             };
             if (!self.privilegedRole(snap) and !self.ownsType(source, snap) and !self.ownsType(destination, snap)) return error.InsufficientPrivilege;
             try self.dropObject(slot, .cast, index, snap);
@@ -11223,7 +11305,7 @@ pub fn Database(comptime config: Config) type {
             const name = identName(source, name_ident);
             if (schema_ident.len != 0) {
                 const schema = identName(source, schema_ident);
-                const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 return self.userTypeIn(namespace, name.slice(), snap);
             }
             var path: [routine_path_capacity]u32 = undefined;
@@ -11882,7 +11964,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .set_schema => |ident| {
                     const schema = objectName(source, ident);
-                    const destination = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                    const destination = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                     if (destination == object.target) return;
                     if (destination != catalog_module.public_namespace and destination < change_log.first_oid) return error.InsufficientPrivilege;
                     try bindNamespaceCreate(self, self.session.role, destination, snap, true);
@@ -12202,7 +12284,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .schema => {
                     const schema = objectName(source, change.new_name);
-                    const destination = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                    const destination = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                     if (destination == object.target) return;
                     if (destination != catalog_module.public_namespace and destination < change_log.first_oid) return error.InsufficientPrivilege;
                     try bindNamespaceCreate(self, self.session.role, destination, snap, true);
@@ -12351,7 +12433,7 @@ pub fn Database(comptime config: Config) type {
             var count: usize = 0;
             if (name.has_schema) {
                 const schema = objectName(source, name.schema);
-                path[0] = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                path[0] = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 count = 1;
             } else count = self.routinePath(snap, &path);
             if (!name.has_schema or path[0] == catalog_module.catalog_namespace) {
@@ -12609,7 +12691,7 @@ pub fn Database(comptime config: Config) type {
             var path: [routine_path_capacity]u32 = undefined;
             const namespace = if (create.name.has_schema) blk: {
                 const schema = objectName(source, create.name.schema);
-                break :blk (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                break :blk (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
             } else blk: {
                 const count = self.routinePath(snap, &path);
                 if (count == 0) return error.UndefinedSchema;
@@ -12761,7 +12843,7 @@ pub fn Database(comptime config: Config) type {
             for (drop.names[0..drop.count]) |name| {
                 const named = self.findCollation(source, name, snap) catch |err| {
                     if (err == error.UndefinedSchema and drop.if_exists) {
-                        self.collationNotice("00000", "schema does not exist, skipping", .{});
+                        self.collationNotice("00000", "schema \"{s}\" does not exist, skipping", .{objectName(source, name.schema).slice()});
                         continue;
                     }
                     return err;
@@ -12897,7 +12979,7 @@ pub fn Database(comptime config: Config) type {
             if (kind == .language) return self.ddlObjectIn(kind, 0, wanted.slice(), 0, snap);
             if (name.has_schema) {
                 const schema = objectName(source, name.schema);
-                const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                const namespace = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 return self.ddlObjectIn(kind, namespace, wanted.slice(), method, snap);
             }
             var path: [routine_path_capacity]u32 = undefined;
@@ -12938,7 +13020,7 @@ pub fn Database(comptime config: Config) type {
             var path: [routine_path_capacity]u32 = undefined;
             const namespace = if (name.has_schema) blk: {
                 const schema = objectName(source, name.schema);
-                break :blk (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                break :blk (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
             } else blk: {
                 const count = self.routinePath(snap, &path);
                 if (count == 0) return self.raiseWith(error.UndefinedSchema).message("no schema has been selected to create in", .{}).raise();
@@ -15344,7 +15426,7 @@ pub fn Database(comptime config: Config) type {
                 if (oid == CO.public_namespace) return .public_schema;
                 if (oid < change_log.first_oid) return error.UnsupportedStatement;
             }
-            const visible = self.catalog.findSchema(name.slice(), snap) orelse return error.UndefinedSchema;
+            const visible = self.catalog.findSchema(name.slice(), snap) orelse return self.missingSchema(name.slice());
             const schema = &self.schemas[visible.slot];
             if (!schema.private_usage) return error.UnsupportedStatement;
             if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
@@ -15686,7 +15768,7 @@ pub fn Database(comptime config: Config) type {
 
         fn alterSchemaOwner(self: *Self, slot: u16, source: []const u8, ident: CO.Ident, grantee: CO.Grantee, snap: Snapshot) Error!void {
             const name = objectName(source, ident);
-            const visible = self.catalog.findSchema(name.slice(), snap) orelse return error.UndefinedSchema;
+            const visible = self.catalog.findSchema(name.slice(), snap) orelse return self.missingSchema(name.slice());
             const schema = &self.schemas[visible.slot];
             if (!schema.private_usage) return error.UnsupportedStatement;
             if (schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
@@ -16192,7 +16274,7 @@ pub fn Database(comptime config: Config) type {
                 switch (member) {
                     .schema => |ident| {
                         const name = objectName(source, ident);
-                        const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return error.UndefinedSchema;
+                        const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.missingSchema(name.slice());
                         if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.InvalidParameterValue;
                         for (&self.schemas) |*schema| {
                             if (schema.live and schema.oid == namespace and schema.pending_drop and schema.creator != slot) return self.objectPark(slot, schema.creator);
@@ -16336,8 +16418,18 @@ pub fn Database(comptime config: Config) type {
             var writes: usize = 0;
             for (drop.names[0..drop.count]) |ident| {
                 const index = self.catalog_objects.byName(kind, 0, objectName(source, ident).slice(), snap) orelse {
-                    if (drop.if_exists) continue;
-                    return error.UndefinedObject;
+                    // does_not_exist_skipping / get_object_address wording.
+                    const noun = switch (kind) {
+                        .fdw => "foreign-data wrapper",
+                        .server => "server",
+                        .publication => "publication",
+                        else => "object",
+                    };
+                    if (drop.if_exists) {
+                        self.notice(.notice).message("{s} \"{s}\" does not exist, skipping", .{ noun, objectName(source, ident).slice() }).send();
+                        continue;
+                    }
+                    return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ noun, objectName(source, ident).slice() }).raise();
                 };
                 const o = &self.catalog_objects.items[index];
                 if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, o.owner, true, snap)) return error.InsufficientPrivilege;
@@ -18481,9 +18573,10 @@ pub fn Database(comptime config: Config) type {
                     const destination = self.visibleTableSlot(dependency.table, snap) orelse return error.TableNotFound;
                     try self.lockTable(slot, destination, .access_share);
                     if (self.visibleTableSlot(dependency.table, latest) != destination) return error.SerializationFailure;
-                    if (self.tables[destination].namespace != seq.namespace or
-                        self.catalog_objects.owner(dependency.table, latest) != role)
-                        return error.InvalidParameterValue;
+                    if (self.catalog_objects.owner(dependency.table, latest) != role)
+                        return self.raiseWith(error.InvalidParameterValue).message("sequence must have same owner as table it is linked to", .{}).raise();
+                    if (self.tables[destination].namespace != seq.namespace)
+                        return self.raiseWith(error.InvalidParameterValue).message("sequence must be in same schema as table it is linked to", .{}).raise();
                     switch (self.tables[destination].columns[dependency.column].default_kind) {
                         .identity_always, .identity_by_default, .mysql_auto_increment => return error.UnsupportedStatement,
                         else => {},
@@ -18937,7 +19030,7 @@ pub fn Database(comptime config: Config) type {
             var count: usize = 0;
             if (dot) |at| {
                 const schema = try namespaceIdentifier(raw[0..at]);
-                path[0] = (try self.tempQualifier(schema.slice())) orelse namespaceFor(&self.catalog, schema.slice(), snap) orelse return error.UndefinedSchema;
+                path[0] = (try self.tempQualifier(schema.slice())) orelse namespaceFor(&self.catalog, schema.slice(), snap) orelse return self.missingSchema(schema.slice());
                 count = 1;
             } else count = self.relationPath(snap, &path);
             const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
@@ -29453,7 +29546,7 @@ pub fn Database(comptime config: Config) type {
         /// A relation name: the named schema's (3F000 when missing, 42501
         /// without USAGE), else the search path's first holder (null).
         fn relationNamespace(self: *const Self, role: u32, schema: ?[]const u8, name: []const u8, snap: Snapshot) Error!?u32 {
-            if (schema) |named| return (try self.namespaceForUsage(role, named, snap)) orelse error.UndefinedSchema;
+            if (schema) |named| return (try self.namespaceForUsage(role, named, snap)) orelse self.missingSchema(named);
             return self.pathRelation(role, name, snap);
         }
 
@@ -29479,7 +29572,7 @@ pub fn Database(comptime config: Config) type {
         /// when missing, 42501 without USAGE), else the search path.
         fn routineSearch(self: *const Self, has_schema: bool, schema: V.Name, snap: Snapshot, out: *[routine_path_capacity]u32) Error!usize {
             if (has_schema) {
-                out[0] = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return error.UndefinedSchema;
+                out[0] = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
                 return 1;
             }
             return self.routinePath(snap, out);
@@ -31080,7 +31173,7 @@ pub fn Database(comptime config: Config) type {
             // routine of the kind in each schema (3F000 first).
             var namespaces: [CO.list_capacity]u32 = undefined;
             for (grant.schemas[0..grant.schema_count], 0..) |schema_name, position| {
-                namespaces[position] = namespaceFor(&self.catalog, schema_name.slice(), snap) orelse return error.UndefinedSchema;
+                namespaces[position] = namespaceFor(&self.catalog, schema_name.slice(), snap) orelse return self.missingSchema(schema_name.slice());
                 if (namespaces[position] == catalog_module.catalog_namespace) return error.UnsupportedStatement;
             }
             var targets: [CO.list_capacity]ExecuteTarget = undefined;
@@ -32686,7 +32779,7 @@ pub fn Database(comptime config: Config) type {
 
         fn dropTrigger(self: *Self, slot: u16, drop: *const R.DropObject, snap: Snapshot) Error!void {
             const table_index = self.namedTable(&drop.table, snap) catch |err| {
-                if (drop.if_exists and err == error.TableNotFound) return;
+                if (drop.if_exists and (err == error.TableNotFound or err == error.UndefinedSchema)) return self.missingRelationNotice(&drop.table, err);
                 return err;
             };
             try self.lockTable(slot, table_index, .access_exclusive);
@@ -32839,7 +32932,7 @@ pub fn Database(comptime config: Config) type {
 
         fn dropRule(self: *Self, slot: u16, drop: *const R.DropObject, snap: Snapshot) Error!void {
             const table_index = self.namedTable(&drop.table, snap) catch |err| {
-                if (drop.if_exists and err == error.TableNotFound) return;
+                if (drop.if_exists and (err == error.TableNotFound or err == error.UndefinedSchema)) return self.missingRelationNotice(&drop.table, err);
                 return err;
             };
             try self.lockTable(slot, table_index, .access_exclusive);
@@ -33809,6 +33902,16 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// `relation "[schema.]name" does not exist` (42P01).
+        /// DROP TRIGGER / RULE IF EXISTS on a missing relation or schema
+        /// (does_not_exist_skipping): a NOTICE naming what is missing.
+        fn missingRelationNotice(self: *Self, name: *const R.TableName, err: Error) void {
+            if (err == error.UndefinedSchema) {
+                self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{name.schema.slice()}).send();
+            } else if (name.schema.len != 0) {
+                self.notice(.notice).message("relation \"{s}.{s}\" does not exist, skipping", .{ name.schema.slice(), name.name.slice() }).send();
+            } else self.notice(.notice).message("relation \"{s}\" does not exist, skipping", .{name.name.slice()}).send();
+        }
+
         fn relationMissing(self: *Self, name: *const R.TableName) Error {
             if (name.schema.len != 0) return self.raiseWith(error.TableNotFound).message("relation \"{s}.{s}\" does not exist", .{ name.schema.slice(), name.name.slice() }).raise();
             return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{name.name.slice()}).raise();

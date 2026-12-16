@@ -989,15 +989,17 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (try self.takeRaw("session_user")) {
                             out.owner_special = 2;
                         } else out.owner = try self.identifier();
-                        // Without a name the schema is named after a named role.
-                        if (!out.named) out.name = out.owner orelse return error.UnsupportedStatement;
+                        // Without a name the schema is named after the role
+                        // (CURRENT_ROLE / SESSION_USER: resolved when bound).
+                        if (!out.named) if (out.owner) |owner| {
+                            out.name = owner;
+                        };
                     } else if (!out.named) return error.Syntax;
                     // Schema elements (ddl-alter, wave 5): CREATE TABLE /
                     // VIEW / INDEX / SEQUENCE / TRIGGER and GRANT, split and
                     // run by the engine. IF NOT EXISTS cannot have them (0A000).
                     if (self.current.kind != .end and !self.isSymbol(.semicolon)) {
                         if (!self.isWord("CREATE") and !self.rawWord("grant")) return error.Syntax;
-                        if (out.if_not_exists) return error.UnsupportedStatement;
                         const start = self.tokenStart();
                         var end = start;
                         while (self.current.kind != .end and !self.isSymbol(.semicolon)) {
@@ -3479,6 +3481,9 @@ pub fn Parser(comptime config: types.Config) type {
         fn sequenceOwner(self: *Self) Error!Ast.SequenceOwner {
             if (try self.takeRaw("none")) return .{};
             const first = try self.identifier();
+            // A single name other than NONE: "invalid OWNED BY option"
+            // (process_owned_by), raised when the statement binds.
+            if (!self.isSymbol(.dot)) return .{ .table = .{ .name = first }, .invalid = true };
             try self.expectSymbol(.dot);
             const second = try self.identifier();
             return if (try self.takeSymbol(.dot))
@@ -3496,7 +3501,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn createSequence(self: *Self) Error!Ast.CreateSequence {
             const conditional = try self.ifNotExists();
             var out: Ast.CreateSequence = .{ .name = try self.qualifiedName(), .if_not_exists = conditional };
-            try self.sequenceOptions(&out.options, null);
+            try self.sequenceOptions(&out.options, &out.owned_by);
             try self.finish();
             return out;
         }

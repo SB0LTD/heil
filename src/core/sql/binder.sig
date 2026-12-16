@@ -392,7 +392,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// sequence's current state when it runs).
         pub const AlterSequence = struct { slot: usize, options: sequence.Options, ownership: ?sequence.Ownership = null };
 
-        pub const CreateSequence = struct { name: V.Name, namespace: u32, spec: sequence.Spec };
+        pub const CreateSequence = struct { name: V.Name, namespace: u32, spec: sequence.Spec, ownership: sequence.Ownership = .{} };
 
         /// RETURNING output columns, evaluated over one table row (relation 0).
         pub const Returning = struct {
@@ -17477,6 +17477,7 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     for (context.pool.columnDefsOf(create.columns), 0..) |*definition, index| {
                         var column: V.Column = .{ .name = toName(context, definition.name), .not_null = definition.not_null, .primary_key = definition.primary_key, .typmod = definition.typmod, .default_kind = definition.default_kind, .virtual = definition.virtual, .not_null_no_inherit = definition.not_null_no_inherit };
+                        if (context.dialect == .postgres) try systemColumnConflict(context, column.name.slice());
                         // PRIMARY KEY with NOT NULL NO INHERIT (heap.c, 42601).
                         if (definition.primary_key and definition.not_null_no_inherit)
                             return fail(context, error.Syntax).message("conflicting NO INHERIT declaration for not-null constraint on column \"{s}\"", .{column.name.slice()}).raise();
@@ -17615,7 +17616,9 @@ pub fn Binder(comptime config: types.Config) type {
                         if (create.if_not_exists) return setBound(bound, .noop, .create_sequence);
                         return described;
                     }
-                    return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = try sequence.resolveDescribed(create.options, context.report, false) });
+                    const spec = try sequence.resolveDescribed(create.options, context.report, false);
+                    const ownership: sequence.Ownership = if (create.owned_by) |*owned_by| try sequenceOwnership(context, owned_by, namespace) else .{};
+                    return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = spec, .ownership = ownership });
                 },
                 .drop_sequence => {
                     const drop = statement.drop_sequence;
@@ -17838,7 +17841,24 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .create_schema => {
                     const create = &statement.create_schema;
-                    const name = toName(context, create.name);
+                    // gram.y: "CREATE SCHEMA IF NOT EXISTS cannot include
+                    // schema elements" (0A000) at the first element.
+                    if (create.if_not_exists and create.elements.len != 0)
+                        return fail(context, error.UnsupportedStatement).message("CREATE SCHEMA IF NOT EXISTS cannot include schema elements", .{}).position(create.elements.start).raise();
+                    // AUTHORIZATION CURRENT_ROLE / SESSION_USER without a
+                    // name: the schema is named after that role.
+                    const name = if (create.named or create.owner != null) toName(context, create.name) else blk: {
+                        const role = if (create.owner_special == 2) context.session.session_role else context.session.role;
+                        const hook = context.session.sequences orelse return error.UnsupportedStatement;
+                        const get_name = hook.catalog_text orelse return error.UnsupportedStatement;
+                        var buffer: [64]u8 = undefined;
+                        const used = (try get_name(hook.ptr, .role_name, role, 0, 0, &buffer)) orelse return error.UndefinedObject;
+                        var out: V.Name = .{};
+                        const length = @min(used, config.name_bytes);
+                        @memcpy(out.bytes[0..length], buffer[0..length]);
+                        out.len = length;
+                        break :blk out;
+                    };
                     // "unacceptable schema name": pg_ is reserved for system
                     // schemas, temporary ones included (42939, before IF NOT
                     // EXISTS, as PostgreSQL's IsReservedName check).
@@ -17906,19 +17926,46 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     if (found.kind != 'S') return error.WrongObjectType;
                     var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options };
-                    if (alter.owned_by) |owned_by| {
-                        sequence_binding.ownership = .{};
-                        if (owned_by.column) |column| {
-                            const target = try resolveRelation(context, owned_by.table.schema, owned_by.table.name);
-                            if (target.kind != 'r' and target.kind != 'p') return error.WrongObjectType;
-                            const table = &context.tables[target.slot];
-                            const index = definitionColumn(table.columns[0..table.column_count], toName(context, column).slice()) orelse return error.ColumnNotFound;
-                            sequence_binding.ownership = .{ .table = table.oid, .column = index };
-                        }
-                    }
+                    if (alter.owned_by) |*owned_by| sequence_binding.ownership = try sequenceOwnership(context, owned_by, null);
                     return setBound(bound, .alter_sequence, sequence_binding);
                 },
             }
+        }
+
+        /// OWNED BY table.column | NONE, as PostgreSQL's process_owned_by:
+        /// the option's form (42601), the relation and its kind (42809),
+        /// the sequence's schema (22023) and the column (42703).
+        fn sequenceOwnership(context: *const Context, owned_by: *const Ast.SequenceOwner, namespace: ?u32) Error!sequence.Ownership {
+            if (owned_by.invalid) return fail(context, error.Syntax).message("invalid OWNED BY option", .{}).hint("Specify OWNED BY table.column or OWNED BY NONE.", .{}).raise();
+            const column = owned_by.column orelse return .{};
+            const target = resolveRelation(context, owned_by.table.schema, owned_by.table.name) catch |err| {
+                // An index is a relation of the wrong kind (42809).
+                if (err == error.TableNotFound) {
+                    const index_name = toName(context, owned_by.table.name);
+                    const home = if (owned_by.table.schema != null) (specifiedNamespace(context, owned_by.table.schema) catch return err) else (namespace orelse catalog.public_namespace);
+                    if (indexNameTaken(context, home, index_name.slice())) return fail(context, error.WrongObjectType).message("sequence cannot be owned by relation \"{s}\"", .{index_name.slice()}).detail("This operation is not supported for indexes.", .{}).raise();
+                }
+                return err;
+            };
+            const table = &context.tables[target.slot];
+            switch (target.kind) {
+                'r', 'p', 'v', 'f' => {},
+                else => {
+                    const noun = switch (target.kind) {
+                        'i', 'I' => "indexes",
+                        'S' => "sequences",
+                        'm' => "materialized views",
+                        'c' => "composite types",
+                        else => "this kind of relation",
+                    };
+                    return fail(context, error.WrongObjectType).message("sequence cannot be owned by relation \"{s}\"", .{table.name.slice()}).detail("This operation is not supported for {s}.", .{noun}).raise();
+                },
+            }
+            if (namespace != null and table.namespace != namespace.?) return fail(context, error.InvalidParameterValue).message("sequence must be in same schema as table it is linked to", .{}).raise();
+            const name = toName(context, column);
+            const index = definitionColumn(table.columns[0..table.column_count], name.slice()) orelse
+                return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), table.name.slice() }).raise();
+            return .{ .table = table.oid, .column = index };
         }
 
         /// A SERIAL column's sequence `<table>_<column>_seq` (ChooseRelationName
@@ -18167,6 +18214,14 @@ pub fn Binder(comptime config: types.Config) type {
                 for (constraint.keyColumns()) |key| if (key == column) return true;
             }
             return false;
+        }
+
+        /// A user column named like a system column (CheckAttributeNamesTypes,
+        /// check_for_column_name_collision): 42701.
+        fn systemColumnConflict(context: *const Context, name: []const u8) Error!void {
+            for ([_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" }) |system| {
+                if (types.same(name, system)) return fail(context, error.DuplicateColumn).message("column name \"{s}\" conflicts with a system column name", .{name}).raise();
+            }
         }
 
         fn checkLegacyAttributeColumns(context: *const Context, alter: *const Ast.AlterTable, columns: []const V.Column) Error!void {
@@ -18693,6 +18748,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         continue;
                     };
+                    if (context.dialect == .postgres) try systemColumnConflict(context, name.slice());
                     if (alterColumn(out, name.slice()) != null) {
                         if (add.if_not_exists) {
                             skipNotice(context, "42701", "column \"{s}\" of relation \"{s}\" already exists, skipping", .{ name.slice(), out.name.slice() });
@@ -18764,7 +18820,8 @@ pub fn Binder(comptime config: types.Config) type {
                     const from = toName(context, rename.from);
                     const to = toName(context, rename.to);
                     const position = alterColumn(out, from.slice()) orelse return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{from.slice()}).raise();
-                    if (alterColumn(out, to.slice()) != null) return error.DuplicateColumn;
+                    if (context.dialect == .postgres) try systemColumnConflict(context, to.slice());
+                    if (alterColumn(out, to.slice()) != null) return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ to.slice(), out.name.slice() }).raise();
                     // A member inheriting the column also from outside the
                     // renamed family keeps it (renameatt_internal, 42P16).
                     if (context.family_target != null) {
