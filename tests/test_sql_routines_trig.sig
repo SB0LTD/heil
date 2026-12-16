@@ -861,6 +861,18 @@ fn roundTwoTriggers() !void {
     try expect("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'trg_of_d'", "CREATE TRIGGER trg_of_d AFTER UPDATE OF d ON public.trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()");
     try run("ALTER TABLE trg_rows DROP COLUMN d CASCADE");
     try expect("SELECT count(*) FROM pg_trigger", "1");
+    // CREATE TRIGGER errors in PostgreSQL's words.
+    try failsWith("CREATE TRIGGER e1 BEFORE INSERT OR INSERT ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()", error.Syntax, "duplicate trigger events specified at or near \"ON\"");
+    try failsWith("CREATE TRIGGER e2 BEFORE UPDATE OF a, a ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()", error.DuplicateColumn, "column \"a\" specified more than once");
+    try failsWith("CREATE TRIGGER e3 BEFORE INSERT ON trg_rows FOR EACH ROW WHEN (old.a = 1) EXECUTE FUNCTION trg_same()", error.InvalidObjectDefinition, "INSERT trigger's WHEN condition cannot reference OLD values");
+    try failsWith("CREATE TRIGGER e4 BEFORE DELETE ON trg_rows FOR EACH ROW WHEN (new.a = 1) EXECUTE FUNCTION trg_same()", error.InvalidObjectDefinition, "DELETE trigger's WHEN condition cannot reference NEW values");
+    try failsWith("CREATE TRIGGER e5 BEFORE UPDATE ON trg_rows WHEN (old.* IS DISTINCT FROM new.*) EXECUTE FUNCTION trg_same()", error.InvalidObjectDefinition, "statement trigger's WHEN condition cannot reference column values");
+    try failsWith("CREATE TRIGGER e6 INSTEAD OF UPDATE ON trg_rows FOR EACH ROW EXECUTE FUNCTION trg_same()", error.WrongObjectType, "\"trg_rows\" is a table");
+    try failsWith("CREATE TRIGGER trg_renamed AFTER UPDATE ON trg_rows EXECUTE FUNCTION trg_same()", error.DuplicateObject, "trigger \"trg_renamed\" for relation \"trg_rows\" already exists");
+    try run("CREATE VIEW trg_view AS SELECT a FROM trg_rows");
+    try failsWith("CREATE TRIGGER e7 BEFORE UPDATE ON trg_view FOR EACH ROW EXECUTE FUNCTION trg_same()", error.WrongObjectType, "\"trg_view\" is a view");
+    try failsWith("CREATE TRIGGER e8 INSTEAD OF UPDATE ON trg_view EXECUTE FUNCTION trg_same()", error.UnsupportedStatement, "INSTEAD OF triggers must be FOR EACH ROW");
+    try run("DROP VIEW trg_view");
     try run("DROP TABLE trg_rows");
     try run("DROP FUNCTION trg_same()");
 }

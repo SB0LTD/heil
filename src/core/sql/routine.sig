@@ -276,6 +276,10 @@ pub fn Routines(comptime config: types.Config) type {
             new_table: Name = .{},
             row_variable: bool = false,
             repeated: u8 = 0,
+            /// Round 2: an event listed twice; the offset of the ON that
+            /// ends the list (PostgreSQL's "duplicate trigger events
+            /// specified at or near"), 0 when none.
+            duplicate_events: usize = 0,
             constraint: bool = false,
             deferrable: bool = false,
             initially_deferred: bool = false,
@@ -1427,6 +1431,7 @@ pub fn Routines(comptime config: types.Config) type {
                 try cursor.expect("of");
                 out.tgtype |= routine_catalog.tg_instead;
             } else try cursor.expect("after");
+            var duplicate = false;
             while (true) {
                 const bit: u8 = if (try cursor.take("insert")) routine_catalog.tg_insert else if (try cursor.take("delete")) routine_catalog.tg_delete else if (try cursor.take("truncate")) routine_catalog.tg_truncate else blk: {
                     try cursor.expect("update");
@@ -1438,10 +1443,15 @@ pub fn Routines(comptime config: types.Config) type {
                     };
                     break :blk routine_catalog.tg_update;
                 };
-                // An event listed twice is a syntax error in PostgreSQL.
-                if (out.tgtype & bit != 0) return error.Syntax;
+                // An event listed twice is a syntax error in PostgreSQL,
+                // reported at the ON after the list.
+                if (out.tgtype & bit != 0) duplicate = true;
                 out.tgtype |= bit;
                 if (!try cursor.take("or")) break;
+            }
+            if (duplicate) {
+                if (!cursor.is("on")) return error.Syntax;
+                out.duplicate_events = cursor.start() + 1;
             }
             try cursor.expect("on");
             out.table = try tableName(cursor);

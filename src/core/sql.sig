@@ -32520,28 +32520,69 @@ pub fn Database(comptime config: Config) type {
         /// CREATE [OR REPLACE] TRIGGER (AccessExclusive on the table; the
         /// function must exist, take no arguments and return trigger).
         fn createTrigger(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateTrigger, snap: Snapshot) Error!void {
+            if (definition.duplicate_events != 0)
+                return self.raiseWith(error.Syntax).message("duplicate trigger events specified at or near \"{s}\"", .{source[definition.duplicate_events - 1 ..][0..2]}).position(definition.duplicate_events - 1).raise();
             const table_index = try self.namedTable(&definition.table, snap);
             try self.lockTable(slot, table_index, .access_exclusive);
             const table = &self.tables[table_index];
             const kind = definition.tgtype;
             const row = kind & tg.tg_row != 0;
-            if (table.relkind == 'm' or table.relkind == 'S') return error.WrongObjectType;
+            const transitions = definition.old_table.len != 0 or definition.new_table.len != 0;
+            // CreateTriggerFiringOn's relation-kind checks, in PostgreSQL's
+            // words (round 2, routines lane).
+            const relname = table.name.slice();
+            switch (table.relkind) {
+                'v' => {
+                    if (kind & tg.tg_instead == 0 and row)
+                        return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a view", .{relname}).detail("Views cannot have row-level BEFORE or AFTER triggers.", .{}).raise();
+                    if (kind & tg.tg_truncate != 0)
+                        return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a view", .{relname}).detail("Views cannot have TRUNCATE triggers.", .{}).raise();
+                    if (transitions)
+                        return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a view", .{relname}).detail("Triggers on views cannot have transition tables.", .{}).raise();
+                },
+                'm', 'S', 'i', 'I', 'c' => return self.raiseWith(error.WrongObjectType).message("relation \"{s}\" cannot have triggers", .{relname}).detail("This operation is not supported for {s}.", .{switch (table.relkind) {
+                    'm' => "materialized views",
+                    'S' => "sequences",
+                    'c' => "composite types",
+                    else => "indexes",
+                }}).raise(),
+                else => if (kind & tg.tg_instead != 0)
+                    return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a {s}", .{ relname, if (table.relkind == 'p') "partitioned table" else "table" }).detail("Tables cannot have INSTEAD OF triggers.", .{}).raise(),
+            }
+            if (transitions and row and table.relkind == 'p')
+                return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is a partitioned table", .{relname}).detail("ROW triggers with transition tables are not supported on partitioned tables.", .{}).raise();
+            if (kind & tg.tg_truncate != 0 and row)
+                return self.raiseWith(error.UnsupportedStatement).message("TRUNCATE FOR EACH ROW triggers are not supported", .{}).raise();
+            if (kind & tg.tg_instead != 0) {
+                if (!row) return self.raiseWith(error.UnsupportedStatement).message("INSTEAD OF triggers must be FOR EACH ROW", .{}).raise();
+                if (definition.when.end != definition.when.start) return self.raiseWith(error.UnsupportedStatement).message("INSTEAD OF triggers cannot have WHEN conditions", .{}).raise();
+                if (definition.column_count != 0) return self.raiseWith(error.UnsupportedStatement).message("INSTEAD OF triggers cannot have column lists", .{}).raise();
+            }
             // REFERENCING transition tables (T212, B11 wave 5): PostgreSQL's
             // checks in its order.
-            const transitions = definition.old_table.len != 0 or definition.new_table.len != 0;
+            if (definition.row_variable)
+                return self.raiseWith(error.UnsupportedStatement).message("ROW variable naming in the REFERENCING clause is not supported", .{}).hint("Use OLD TABLE or NEW TABLE for naming transition tables.", .{}).raise();
             if (transitions) {
-                if (table.relkind == 'v') return error.WrongObjectType;
-                if (row and table.parent != 0) return error.UnsupportedStatement;
-                if (kind & (tg.tg_before | tg.tg_instead) != 0) return error.InvalidObjectDefinition;
-                if (kind & tg.tg_truncate != 0) return error.UnsupportedStatement;
+                if (row and table.parent != 0 and table.partition.bound != .none)
+                    return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is a partition", .{relname}).detail("ROW triggers with transition tables are not supported on partitions.", .{}).raise();
+                if (row and table.parent != 0)
+                    return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is an inheritance child", .{relname}).detail("ROW triggers with transition tables are not supported on inheritance children.", .{}).raise();
+                if (kind & (tg.tg_before | tg.tg_instead) != 0)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("transition table name can only be specified for an AFTER trigger", .{}).raise();
+                if (kind & tg.tg_truncate != 0)
+                    return self.raiseWith(error.UnsupportedStatement).message("TRUNCATE triggers with transition tables are not supported", .{}).raise();
                 const events = kind & (tg.tg_insert | tg.tg_delete | tg.tg_update);
-                if (@popCount(events) > 1) return error.UnsupportedStatement;
-                if (definition.column_count != 0) return error.UnsupportedStatement;
-                if (definition.row_variable) return error.UnsupportedStatement;
-                if (definition.old_table.len != 0 and events & (tg.tg_delete | tg.tg_update) == 0) return error.InvalidObjectDefinition;
-                if (definition.new_table.len != 0 and events & (tg.tg_insert | tg.tg_update) == 0) return error.InvalidObjectDefinition;
+                if (@popCount(events) > 1)
+                    return self.raiseWith(error.UnsupportedStatement).message("transition tables cannot be specified for triggers with more than one event", .{}).raise();
+                if (definition.column_count != 0)
+                    return self.raiseWith(error.UnsupportedStatement).message("transition tables cannot be specified for triggers with column lists", .{}).raise();
+                if (definition.old_table.len != 0 and events & (tg.tg_delete | tg.tg_update) == 0)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("OLD TABLE can only be specified for a DELETE or UPDATE trigger", .{}).raise();
+                if (definition.new_table.len != 0 and events & (tg.tg_insert | tg.tg_update) == 0)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("NEW TABLE can only be specified for an INSERT or UPDATE trigger", .{}).raise();
                 if (definition.repeated != 0) return error.InvalidObjectDefinition;
-                if (definition.old_table.len != 0 and definition.new_table.len != 0 and types.same(definition.old_table.slice(), definition.new_table.slice())) return error.InvalidObjectDefinition;
+                if (definition.old_table.len != 0 and definition.new_table.len != 0 and types.same(definition.old_table.slice(), definition.new_table.slice()))
+                    return self.raiseWith(error.InvalidObjectDefinition).message("OLD TABLE name and NEW TABLE name cannot be the same", .{}).raise();
             }
             // A constraint trigger's FROM table (tgconstrrelid).
             var constraint_relid: u32 = 0;
@@ -32553,11 +32594,6 @@ pub fn Database(comptime config: Config) type {
             // INSTEAD OF triggers are row triggers of views without column
             // lists or WHEN (B11 wave 4); views have no BEFORE / AFTER row
             // triggers (42809, 0A000 as PostgreSQL).
-            if (kind & tg.tg_instead != 0) {
-                if (table.relkind != 'v') return error.WrongObjectType;
-                if (!row or definition.column_count != 0 or definition.when.end != definition.when.start) return error.UnsupportedStatement;
-            } else if (table.relkind == 'v' and row) return error.WrongObjectType;
-            if (kind & tg.tg_truncate != 0 and row) return error.UnsupportedStatement;
             // The TRIGGER privilege (owners hold it; privileges lane).
             if (!self.catalog_objects.tablePrivileges(self.session.role, table.oid, CO.priv_trigger, snap)) return error.InsufficientPrivilege;
             var columns: [config.columns]S.ColumnNumber = undefined;
@@ -32567,6 +32603,8 @@ pub fn Database(comptime config: Config) type {
                     if (types.same(column.name.slice(), column_name.slice())) found = index;
                 }
                 columns[position] = @intCast(found orelse return error.ColumnNotFound);
+                for (columns[0..position]) |earlier| if (earlier == columns[position])
+                    return self.raiseWith(error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column_name.slice()}).raise();
             }
             var function: ?usize = null;
             var path: [routine_path_capacity]u32 = undefined;
@@ -32578,14 +32616,16 @@ pub fn Database(comptime config: Config) type {
             }
             const routine_index = function orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[routine_index];
-            if (routine.return_oid != tg.trigger_oid or routine.kind != 'f') return error.InvalidObjectDefinition;
+            if (routine.return_oid != tg.trigger_oid or routine.kind != 'f')
+                return self.raiseWith(error.InvalidObjectDefinition).message("function {s} must return type trigger", .{routine.name.slice()}).raise();
             if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const when = source[definition.when.start..definition.when.end];
             if (when.len > config.routine_bytes) return error.TextCapacity;
             if (when.len != 0) try self.validateRecordCondition(table_index, when, kind, row, true);
             if (self.objects.triggerWriter(table.oid, definition.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const existing = self.objects.findTrigger(table.oid, definition.name.slice(), snap);
-            if (existing != null and !definition.replace) return error.DuplicateObject;
+            if (existing != null and !definition.replace)
+                return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ definition.name.slice(), relname }).raise();
             try self.reserveWrites(slot, 2);
             const index = try self.objectSlot(.trigger);
             const oid = try self.takeOid();
@@ -32611,6 +32651,13 @@ pub fn Database(comptime config: Config) type {
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const id = try P.parseExpressionAt(text, 0, text.len, pool);
+            // A statement trigger's WHEN names no NEW / OLD (round 2).
+            if (trigger and !row) for (pool.nodes[mark.len..pool.len]) |*n| {
+                if (n.kind != .column or n.qualifier.len == 0) continue;
+                const qualifier = identName(text, n.qualifier);
+                if (types.same(qualifier.slice(), "new") or types.same(qualifier.slice(), "old"))
+                    return self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{}).raise();
+            };
             var frame: R.Frame = .{};
             frame.variables.record_table = &self.tables[table_index];
             frame.variables.node_low = mark.len;
@@ -32630,8 +32677,13 @@ pub fn Database(comptime config: Config) type {
             if (!row and (uses_new or uses_old)) return error.InvalidObjectDefinition;
             const inserts = if (trigger) events & tg.tg_insert != 0 else events == '3';
             const deletes = if (trigger) events & tg.tg_delete != 0 else events == '4';
-            if (inserts and uses_old) return error.InvalidObjectDefinition;
-            if (deletes and uses_new) return error.InvalidObjectDefinition;
+            if (!trigger) {
+                if (inserts and uses_old) return error.InvalidObjectDefinition;
+                if (deletes and uses_new) return error.InvalidObjectDefinition;
+                return;
+            }
+            if (inserts and uses_old) return self.raiseWith(error.InvalidObjectDefinition).message("INSERT trigger's WHEN condition cannot reference OLD values", .{}).raise();
+            if (deletes and uses_new) return self.raiseWith(error.InvalidObjectDefinition).message("DELETE trigger's WHEN condition cannot reference NEW values", .{}).raise();
         }
 
         /// A table or view named by a trigger / rule statement.
