@@ -123,6 +123,20 @@ fn rejects(source: []const u8, wanted: anyerror, probe: []const u8, unchanged: [
     try check(db.usage().transactions == 0 and db.usage().pending_versions == 0 and db.usage().table_locks == 0);
 }
 
+/// The statement fails with `wanted` and PostgreSQL's message.
+fn failsMessage(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const got = if (db.errorReport(err)) |report| report.text(.message) else "";
+        try same(got, message);
+    }
+}
+
 /// The statement fails with `wanted` (no state probe).
 fn fails(source: []const u8, wanted: anyerror) !void {
     var result: DB.Result = .{};
@@ -1207,7 +1221,13 @@ fn rowSecurity() !void {
     };
     try check(!info_ok);
     db.abort(copy_tx);
-    try fails("INSERT INTO tdd_a VALUES (9, 9, 9) ON CONFLICT DO NOTHING", error.UnsupportedStatement);
+    // ON CONFLICT under row security: the INSERT checks run first, then
+    // the arbiter (a conflicting row is skipped).
+    const skipped = try replicate("INSERT INTO tdd_a VALUES (6, 6, 60) ON CONFLICT DO NOTHING");
+    try check(skipped.affected_rows == 0);
+    try failsMessage("INSERT INTO tdd_a VALUES (0, 9, 900) ON CONFLICT DO NOTHING", error.InsufficientPrivilege, "new row violates row-level security policy for table \"tdd_a\"");
+    // A restrictive policy names itself (WCO polname).
+    try failsMessage("INSERT INTO tdd_a VALUES (9, 9, NULL)", error.InsufficientPrivilege, "new row violates row-level security policy \"no_nulls\" for table \"tdd_a\"");
     // FORCE: the owner is subject to its policies; superusers never are.
     try as("ramsql");
     try run("ALTER TABLE tdd_a OWNER TO bob");
@@ -1237,7 +1257,11 @@ fn rowSecurity() !void {
     try rejects("CREATE POLICY p ON tdd_a FOR SELECT WITH CHECK (true)", error.Syntax, count, "3");
     try rejects("CREATE POLICY p ON tdd_a USING (missing > 1)", error.ColumnNotFound, count, "3");
     try rejects("CREATE POLICY p ON tdd_a USING (id)", error.TypeMismatch, count, "3");
-    try rejects("CREATE POLICY p ON tdd_a USING (id IN (SELECT id FROM tdd_b))", error.UnsupportedStatement, count, "3");
+    // Subqueries are allowed; the stored text is ruleutils' (qualified).
+    try run("CREATE POLICY sub ON tdd_a USING (id IN (SELECT id FROM tdd_b))");
+    try expect("SELECT qual FROM pg_policies WHERE policyname = 'sub'", "(id IN ( SELECT tdd_b.id\n   FROM tdd_b))");
+    try run("DROP POLICY sub ON tdd_a");
+    try failsMessage("CREATE POLICY p ON tdd_a AS UGLY USING (true)", error.Syntax, "unrecognized row security option \"ugly\"");
     try rejects("ALTER POLICY nosuch ON tdd_a USING (true)", error.UndefinedObject, count, "3");
     try rejects("DROP POLICY nosuch ON tdd_a", error.UndefinedObject, count, "3");
     try run("DROP POLICY IF EXISTS nosuch ON tdd_a");

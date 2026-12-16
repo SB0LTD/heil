@@ -836,6 +836,9 @@ pub const Policy = struct {
     check: Span = .{},
     rename: bool = false,
     new_name: Ident = .{},
+    /// `AS <word>` naming neither PERMISSIVE nor RESTRICTIVE (gram.y
+    /// raises "unrecognized row security option" at the word).
+    bogus_option: Span = .{},
 };
 
 pub const SecurityAction = enum { enable, disable, force, no_force, owner };
@@ -2300,7 +2303,11 @@ const Parser = struct {
             },
             .create => {
                 if (try self.take("as")) {
-                    if (try self.take("restrictive")) out.permissive = false else try self.expect("permissive");
+                    if (try self.take("restrictive")) out.permissive = false else if (!try self.take("permissive")) {
+                        if (self.current.kind != .word) return error.Syntax;
+                        out.bogus_option = .{ .start = self.current.start, .len = self.current.end - self.current.start };
+                        try self.advance();
+                    }
                 }
                 if (try self.take("for")) {
                     out.command_set = true;
@@ -3583,6 +3590,51 @@ pub fn Objects(comptime config: types.Config) type {
                 try text.add(expression);
                 try text.add(")");
             }
+        }
+
+        /// The permissive half of securityText: `((p1) OR (p2))`, `((false))`
+        /// when no permissive policy has an expression for the command
+        /// (add_with_check_options' default deny). Returns how many
+        /// permissive expressions were found.
+        pub fn permissiveText(self: *const Self, role: u32, table: u32, command: Command, check: bool, snap: storage.Snapshot, out: []u8, length: *usize) Error!usize {
+            var text: Appender = .{ .out = out, .len = length };
+            try text.add("((");
+            var permissive: usize = 0;
+            for (&self.items) |*o| {
+                if (o.kind != .policy or o.target != table or o.flags & policy_permissive == 0 or !visible(o, snap)) continue;
+                if (!self.policyApplies(o, role, command, snap)) continue;
+                const expression = policyExpression(o, check) orelse continue;
+                if (permissive != 0) try text.add(") OR (");
+                try text.add(expression);
+                permissive += 1;
+            }
+            if (permissive == 0) try text.add("false");
+            try text.add("))");
+            return permissive;
+        }
+
+        /// The restrictive policies of `table` applying to `role` and
+        /// `command` with an expression, sorted by name (rowsecurity.c's
+        /// sort_policies_by_name): their item indexes into `out`.
+        pub fn restrictivePolicies(self: *const Self, role: u32, table: u32, command: Command, check: bool, snap: storage.Snapshot, out: []usize) Error!usize {
+            var count: usize = 0;
+            for (&self.items, 0..) |*o, index| {
+                if (o.kind != .policy or o.target != table or o.flags & policy_permissive != 0 or !visible(o, snap)) continue;
+                if (!self.policyApplies(o, role, command, snap)) continue;
+                if (policyExpression(o, check) == null) continue;
+                if (count == out.len) return error.ProgramLimitExceeded;
+                var at = count;
+                while (at > 0 and std.mem.order(u8, self.items[out[at - 1]].name.slice(), o.name.slice()) == .gt) : (at -= 1) out[at] = out[at - 1];
+                out[at] = index;
+                count += 1;
+            }
+            return count;
+        }
+
+        /// The expression of policy item `index` (WITH CHECK when `check`
+        /// and present, else USING).
+        pub fn policyItemText(self: *const Self, index: usize, check: bool) ?[]const u8 {
+            return policyExpression(&self.items[index], check);
         }
 
         fn policyExpression(o: *const Object, check: bool) ?[]const u8 {

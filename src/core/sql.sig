@@ -1521,6 +1521,14 @@ pub fn Database(comptime config: Config) type {
         };
 
         /// Statement-scoped scratch inside caller-owned database storage.
+        /// WithCheckOption kinds of row security (WCO_RLS_*).
+        pub const SecurityKind = enum(u8) { insert, update, conflict, merge_update, merge_delete };
+        /// One row-security WithCheckOption: bound expression `id` over
+        /// expansion[start..][0..len]; `policy` is the restrictive policy's
+        /// catalog item + 1 (0: the permissive policies combined).
+        pub const SecurityPart = struct { id: u16 = ast.none, start: u32 = 0, len: u32 = 0, policy: u32 = 0, kind: SecurityKind = .insert };
+        pub const security_part_capacity = 24;
+
         pub const Workspace = struct {
             nodes: A.Pool = .{},
             plans: B.Plans = .{},
@@ -1549,6 +1557,13 @@ pub fn Database(comptime config: Config) type {
             security_start: usize = 0,
             security_len: usize = 0,
             security_table: usize = 0,
+            /// The statement's row-security checks of new / conflicting
+            /// rows, in PostgreSQL's WithCheckOption order (rowsecurity.c):
+            /// each bound over its own expansion range.
+            security_parts: [security_part_capacity]SecurityPart = undefined,
+            security_part_count: usize = 0,
+            /// The relation the checks name in their errors.
+            security_relation: usize = 0,
             /// WITH CHECK OPTION conditions of the views an INSERT / UPDATE
             /// writes through (B11 wave 5), rewritten over the base table
             /// `view_check_table` (relation named `view_check_alias`).
@@ -3664,6 +3679,9 @@ pub fn Database(comptime config: Config) type {
         family_returning: CommandTag = .none,
         /// ON CONFLICT DO UPDATE of a routed partition row is running.
         conflict_routed: bool = false,
+        /// ON CONFLICT DO UPDATE's update of the conflicting row is running
+        /// (its row-security checks are the UPDATE ones).
+        conflict_updating: bool = false,
         /// DECLARE CURSOR of a simple single-table query (B11 wave 5): where
         /// the scan leaves each output row's rowid (WHERE CURRENT OF).
         cursor_capture: ?*CursorCapture = null,
@@ -4705,6 +4723,7 @@ pub fn Database(comptime config: Config) type {
             self.family_root = null;
             self.family_returning = .none;
             self.conflict_routed = false;
+            self.conflict_updating = false;
             // Nothing is preparsed for a copy, and its statements parse
             // into its own pool.
             self.preparsed = .{ null, null };
@@ -15732,7 +15751,18 @@ pub fn Database(comptime config: Config) type {
         fn policyText(self: *Self, table_slot: usize, text: []const u8, snap: Snapshot, out: *Text) Error!void {
             const context = self.bindContext(text, .standard, snap);
             const id = try B.bindPolicyText(&context, text, table_slot);
-            try G.column(self.workspace.pool(), text, id, .boolean, out);
+            if (!B.hasSubquery(&context, id)) {
+                if (G.column(self.workspace.pool(), text, id, .boolean, out)) |_| return else |err| if (err == error.TextCapacity) return err;
+            }
+            // Subqueries (and forms outside the plain deparser): ruleutils'
+            // pg_get_expr text, as PostgreSQL stores the policy's tree.
+            const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false };
+            var buffer: [O.text_capacity]u8 = undefined;
+            const length = (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, &buffer)) orelse return error.UnsupportedStatement;
+            out.* = .{};
+            if (length > out.bytes.len) return error.TextCapacity;
+            @memcpy(out.bytes[0..length], buffer[0..length]);
+            out.len = @intCast(length);
         }
 
         /// The policy expressions a policy command allows (42601 otherwise).
@@ -15775,6 +15805,16 @@ pub fn Database(comptime config: Config) type {
         /// CREATE POLICY: the table owner (42501), a new name on the table
         /// (42710); USING / WITH CHECK bound over the table's row.
         fn createPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, snap: Snapshot) Error!void {
+            if (policy.bogus_option.len != 0) {
+                var word: Name = .{};
+                const raw = source[policy.bogus_option.start..][0..policy.bogus_option.len];
+                for (raw[0..@min(raw.len, word.bytes.len)]) |c| {
+                    word.bytes[word.len] = std.ascii.toLower(c);
+                    word.len += 1;
+                }
+                return self.raiseWith(error.Syntax).message("unrecognized row security option \"{s}\"", .{word.slice()}).position(policy.bogus_option.start)
+                    .hint("Only PERMISSIVE or RESTRICTIVE policies are supported currently.", .{}).raise();
+            }
             const table_slot = try self.objectTable(slot, source, policy.table, .access_exclusive, snap);
             const table = &self.tables[table_slot];
             if (table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
@@ -16655,12 +16695,13 @@ pub fn Database(comptime config: Config) type {
 
         fn secureNewRows(self: *Self, bound: *const B.Bound, source: []const u8, snap: Snapshot) Error!void {
             self.workspace.security_check = ast.none;
+            self.workspace.security_part_count = 0;
             const role = self.session.role;
             if (self.privilegedRole(snap)) return;
             // A new row the statement also reads (RETURNING; an UPDATE's
             // WHERE) must pass the SELECT policies too (ddl-dml, wave 4).
             const goal: struct { table: usize, command: CO.Command, reads: bool } = switch (bound.*) {
-                .insert => |*insert| .{ .table = insert.table, .command = .insert, .reads = insert.returning.count != 0 },
+                .insert => |*insert| .{ .table = insert.table, .command = .insert, .reads = insert.returning.count != 0 or insert.conflict.action == .update },
                 .update => |*update| .{ .table = update.table, .command = .update, .reads = update.where != ast.none or update.returning.count != 0 },
                 .merge => |*merge| {
                     if (try self.checkRowSecurity(role, self.tables[merge.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
@@ -16670,25 +16711,60 @@ pub fn Database(comptime config: Config) type {
                 else => return,
             };
             // A family member's new rows meet the named root's policies.
-            const oid = if (self.family_root) |root| self.tables[root].oid else self.tables[goal.table].oid;
+            const relation = self.family_root orelse goal.table;
+            const oid = self.tables[relation].oid;
             if (!try self.checkRowSecurity(role, oid, self.session.row_security, snap)) return;
-            if (bound.* == .insert and bound.insert.conflict.action != .none) return error.UnsupportedStatement;
             var length: usize = 0;
             try self.securedSource(source, source, &length);
-            const start = length;
-            try self.catalog_objects.securityText(role, oid, goal.command, true, snap, &self.workspace.expansion, &length);
-            if (goal.reads) {
-                var text: CO.Appender = .{ .out = &self.workspace.expansion, .len = &length };
-                try text.add(" AND ");
-                try self.catalog_objects.securityText(role, oid, .select, false, snap, &self.workspace.expansion, &length);
+            const kind: SecurityKind = if (goal.command == .insert) .insert else .update;
+            try self.securityParts(oid, goal.table, goal.command, kind, false, &length, snap);
+            if (goal.reads) try self.securityParts(oid, goal.table, .select, kind, true, &length, snap);
+            if (bound.* == .insert and bound.insert.conflict.action == .update) {
+                // INSERT ... ON CONFLICT DO UPDATE: the conflicting row meets
+                // the UPDATE and SELECT USING expressions, the updated row
+                // the UPDATE WITH CHECK and SELECT ones (rowsecurity.c).
+                try self.securityParts(oid, goal.table, .update, .conflict, true, &length, snap);
+                try self.securityParts(oid, goal.table, .select, .conflict, true, &length, snap);
+                try self.securityParts(oid, goal.table, .update, .update, false, &length, snap);
+                try self.securityParts(oid, goal.table, .select, .update, true, &length, snap);
             }
             self.workspace.expansion_used = @max(self.workspace.expansion_used, length);
-            const text = self.workspace.expansion[start..length];
-            const context = self.bindContext(text, .standard, snap);
-            self.workspace.security_check = try B.bindPolicyText(&context, text, goal.table);
-            self.workspace.security_start = start;
-            self.workspace.security_len = length - start;
+            self.workspace.security_relation = relation;
             self.workspace.security_table = goal.table;
+            self.workspace.security_check = self.workspace.security_parts[0].id;
+        }
+
+        /// add_with_check_options: the permissive expressions of `command`
+        /// OR-ed as one check, then each restrictive one by name (only when
+        /// a permissive one exists: else a single always-false check).
+        /// `force_using` reads USING expressions, else WITH CHECK ones
+        /// (USING where a policy has none).
+        fn securityParts(self: *Self, oid: u32, table_slot: usize, command: CO.Command, kind: SecurityKind, force_using: bool, length: *usize, snap: Snapshot) Error!void {
+            const role = self.session.role;
+            const start = length.*;
+            const permissive = try self.catalog_objects.permissiveText(role, oid, command, !force_using, snap, &self.workspace.expansion, length);
+            try self.addSecurityPart(table_slot, start, length.*, 0, kind, snap);
+            if (permissive == 0) return;
+            var restrictive: [security_part_capacity]usize = undefined;
+            const count = try self.catalog_objects.restrictivePolicies(role, oid, command, !force_using, snap, &restrictive);
+            for (restrictive[0..count]) |index| {
+                const text = self.catalog_objects.policyItemText(index, !force_using) orelse continue;
+                const at = length.*;
+                var appender: CO.Appender = .{ .out = &self.workspace.expansion, .len = length };
+                try appender.add("(");
+                try appender.add(text);
+                try appender.add(")");
+                try self.addSecurityPart(table_slot, at, length.*, @intCast(index + 1), kind, snap);
+            }
+        }
+
+        fn addSecurityPart(self: *Self, table_slot: usize, start: usize, end: usize, policy: u32, kind: SecurityKind, snap: Snapshot) Error!void {
+            if (self.workspace.security_part_count == security_part_capacity) return error.ProgramLimitExceeded;
+            const text = self.workspace.expansion[start..end];
+            const context = self.bindContext(text, .standard, snap);
+            const id = try B.bindPolicyText(&context, text, table_slot);
+            self.workspace.security_parts[self.workspace.security_part_count] = .{ .id = id, .start = @intCast(start), .len = @intCast(end - start), .policy = policy, .kind = kind };
+            self.workspace.security_part_count += 1;
         }
 
         /// Whether the running statement checks row security on new rows of
@@ -16698,15 +16774,38 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The new row of the statement's INSERT / UPDATE target passes its
-        /// row-security WITH CHECK expression.
+        /// row-security checks (ExecWithCheckOptions, WCO_RLS_*): the new
+        /// row for an INSERT or UPDATE, the conflicting row for ON CONFLICT
+        /// DO UPDATE (`.conflict`).
         fn securityCheck(self: *Self, ctx: *const E.Context, table_slot: usize, cells: *const E.Row) Error!void {
-            const id = self.workspace.security_check;
-            if (id == ast.none or table_slot != self.workspace.security_table) return;
+            return self.securityCheckKind(ctx, table_slot, cells, null);
+        }
+
+        fn securityCheckKind(self: *Self, ctx: *const E.Context, table_slot: usize, cells: *const E.Row, wanted: ?SecurityKind) Error!void {
+            if (self.workspace.security_check == ast.none or table_slot != self.workspace.security_table) return;
             var sub = ctx.*;
-            sub.source = self.workspace.expansion[self.workspace.security_start..][0..self.workspace.security_len];
             sub.row = cells;
-            const verdict = try E.eval(&sub, id);
-            if (verdict != .boolean or !verdict.boolean) return error.InsufficientPrivilege;
+            // An UPDATE's own rows and an INSERT's new rows; ON CONFLICT DO
+            // UPDATE's updated row runs the .update checks (updateOne).
+            const kind: SecurityKind = wanted orelse if (self.workspace.security_parts[0].kind == .insert and !self.conflict_updating) .insert else .update;
+            for (self.workspace.security_parts[0..self.workspace.security_part_count]) |*part| {
+                if (part.kind != kind) continue;
+                sub.source = self.workspace.expansion[part.start..][0..part.len];
+                const verdict = try E.eval(&sub, part.id);
+                if (verdict == .boolean and verdict.boolean) continue;
+                const relation = self.tables[self.workspace.security_relation].name.slice();
+                const prefix: []const u8 = switch (kind) {
+                    .merge_update, .merge_delete => "target row violates row-level security policy",
+                    else => "new row violates row-level security policy",
+                };
+                const using: []const u8 = switch (kind) {
+                    .conflict, .merge_update, .merge_delete => " (USING expression)",
+                    else => "",
+                };
+                if (part.policy != 0)
+                    return self.raiseWith(error.InsufficientPrivilege).message("{s} \"{s}\"{s} for table \"{s}\"", .{ prefix, self.catalog_objects.items[part.policy - 1].name.slice(), using, relation }).raise();
+                return self.raiseWith(error.InsufficientPrivilege).message("{s}{s} for table \"{s}\"", .{ prefix, using, relation }).raise();
+            }
         }
 
         /// Binds the collected WITH CHECK OPTION conditions over the bound
@@ -23530,12 +23629,17 @@ pub fn Database(comptime config: Config) type {
             var row_scratch: S.VersionRowScratch = undefined;
             const old = S.borrowVersionRow(table, goal, &row_scratch);
             try self.viewConflictChecks(ctx, table_index, old);
+            // Row security: the conflicting row meets the UPDATE (and
+            // SELECT) USING expressions (WCO_RLS_CONFLICT_CHECK).
+            try self.securityCheckKind(ctx, table_index, old, .conflict);
             ctx.tuple[1] = proposed;
             if (!try X.keep(ctx, update.where, old)) {
                 try self.rowLockRoom(slot, table_index, table.rows[row].rowid);
                 if (try self.locks.grantRow(table_index, table.rows[row].rowid, slot, .update)) |granted| try M.recordLock(self, slot, granted);
                 return 0;
             }
+            self.conflict_updating = true;
+            defer self.conflict_updating = false;
             return @intFromBool(try self.updateOne(slot, ctx, update, row, goal, old, snap));
         }
 

@@ -7198,8 +7198,25 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A row-security policy expression over table `table`'s row: bound
         /// like a CHECK constraint (boolean, no subqueries or aggregates).
+        /// Subqueries are allowed (PostgreSQL's policies may read other
+        /// tables); they bind against the table's row as correlated scope.
         pub fn bindPolicyText(context: *const Context, text: []const u8, table: usize) Error!u16 {
-            return bindCheckText(context, text, table);
+            var sub = context.*;
+            sub.column_reads = null;
+            sub.source = text;
+            const id = try P.parseExpression(text, context.pool);
+            const scope = tableScope(&sub, table);
+            try typeExpr(&sub, &scope, id);
+            try booleanArgument(&sub, id);
+            markStoredSources(&sub, id, -1);
+            return id;
+        }
+
+        /// Whether expression `id` holds a subquery (policy texts deparse
+        /// through ruleutils then).
+        pub fn hasSubquery(context: *const Context, id: u16) bool {
+            generatedSubqueries(context, id) catch return true;
+            return false;
         }
 
         /// Every CHECK constraint of the table, by constraint index.
@@ -8292,6 +8309,8 @@ pub fn Binder(comptime config: types.Config) type {
                     switch (n.op) {
                         .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct => {
                             try comparable(context, &n.a, &n.b);
+                            // xid has only = and <> (modular arithmetic).
+                            if ((n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge) and (context.node(n.a).ty == .xid or context.node(n.b).ty == .xid)) return error.UndefinedFunction;
                             n.ty = .boolean;
                         },
                         .add, .sub, .mul, .div, .mod => if (n.op == .sub and context.node(n.a).ty == .jsonb) try jsonOperatorCall(context, n, .jsonb_minus_op) else try arithmeticType(context, n),
