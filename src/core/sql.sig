@@ -19180,6 +19180,147 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// The *_is_visible tests of the lane catalogs (OpfamilyIsVisible,
+        /// OpclassIsVisible, ConversionIsVisible, TSConfigIsVisible ...):
+        /// built-in objects live in pg_catalog; a user object is visible
+        /// when its schema is on the path and no earlier schema holds an
+        /// object of the same kind and name (for operator classes and
+        /// families: of the same access method).
+        fn objectVisible(ptr: *anyopaque, kind: value_module.VisibleKind, oid: u32) ?bool {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const ops = @import("sql/index_operator_catalog.sig");
+            switch (kind) {
+                .opfamily => for (ops.btree_families) |family| if (family.oid == oid) return true,
+                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (class.oid == oid) return true,
+                .operator => {
+                    for (operator_catalog.operators) |op| if (op.oid == oid) return true;
+                    return null;
+                },
+                .ts_config => if (oid == catalog_module.simple_configuration.oid) return true,
+                .ts_dict => if (oid == catalog_module.simple_dictionary.oid) return true,
+                .ts_parser => if (oid == catalog_module.text_parser.oid) return true,
+                .ts_template => if (oid == catalog_module.simple_template.oid) return true,
+                .collation => for (collation.oids) |builtin| if (builtin == oid) return true,
+                .conversion, .statistics_obj => {},
+            }
+            const object_kind: CO.Kind = switch (kind) {
+                .opfamily => .opfamily,
+                .opclass => .opclass,
+                .conversion => .conversion,
+                .ts_config => .ts_config,
+                .ts_dict => .ts_dict,
+                .ts_parser => .ts_parser,
+                .ts_template => .ts_template,
+                .statistics_obj => .statistics,
+                .collation => .collation,
+                .operator => unreachable,
+            };
+            const index = self.catalog_objects.byOid(object_kind, oid, self.seq_snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(self.seq_snap, &path);
+            for (path[0..count]) |namespace| {
+                if (namespace == object.target) return true;
+                for (&self.catalog_objects.items) |*other| {
+                    if (other.kind != object_kind or other.target != namespace or !O.visible(other, self.seq_snap)) continue;
+                    if ((object_kind == .opfamily or object_kind == .opclass) and other.grantee != object.grantee) continue;
+                    if (types.same(other.name.slice(), object.name.slice())) return false;
+                }
+                // A built-in of that name in pg_catalog hides it too.
+                if (namespace == catalog_module.catalog_namespace and builtinObjectNamed(kind, object.name.slice())) return false;
+            }
+            return false;
+        }
+
+        fn builtinObjectNamed(kind: value_module.VisibleKind, name: []const u8) bool {
+            const ops = @import("sql/index_operator_catalog.sig");
+            switch (kind) {
+                .opfamily => for (ops.btree_families) |family| if (types.same(family.name, name)) return true,
+                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (types.same(class.name, name)) return true,
+                .ts_config => return types.same(catalog_module.simple_configuration.name, name),
+                .ts_dict => return types.same(catalog_module.simple_dictionary.name, name),
+                .ts_parser => return types.same(catalog_module.text_parser.name, name),
+                .ts_template => return types.same(catalog_module.simple_template.name, name),
+                .collation => for (collation.names) |builtin| if (types.same(builtin, name)) return true,
+                else => {},
+            }
+            return false;
+        }
+
+        /// PostgreSQL's block size: relation sizes are whole blocks.
+        const size_block: i64 = 8192;
+
+        fn sizeBlocks(bytes: u64) i64 {
+            const blocks = (bytes + @as(u64, size_block) - 1) / @as(u64, size_block);
+            return @as(i64, @intCast(blocks)) * size_block;
+        }
+
+        /// A stored column's bytes in a heap tuple: the type's fixed
+        /// length, 16 for variable-length values.
+        fn columnBytes(data_type: DataType) u64 {
+            return switch (data_type) {
+                .boolean, .pg_internal_char => 1,
+                .smallint => 2,
+                .integer32, .oid, .real, .date, .xid, .regproc, .regtype => 4,
+                .integer, .double, .timestamp, .timestamptz, .time, .money, .pg_lsn, .xid8, .macaddr8 => 8,
+                .timetz => 12,
+                .uuid, .interval, .point => 16,
+                else => 16,
+            };
+        }
+
+        /// pg_relation_size and friends, from RamSQL's storage in
+        /// PostgreSQL's 8192-byte blocks: a table's main fork is its
+        /// stored row versions (live and not yet vacuumed) times the
+        /// heap tuple width (24-byte header, 4-byte line pointer, the
+        /// columns' bytes); an index is its metapage plus one entry per
+        /// live row (8-byte tuple header and pointer plus 8 bytes a key
+        /// column). Views and partitioned tables have no storage (0); a
+        /// sequence is one block.
+        fn relationSize(ptr: *anyopaque, kind: value_module.SizeKind, oid: u32) ?i64 {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(self.seq_snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') {
+                    if (self.seqs[found.slot].oid == oid) return if (kind == .indexes) 0 else size_block;
+                    continue;
+                }
+                const table = &self.tables[found.slot];
+                const stored = table.relkind == 'r' or table.relkind == 'm';
+                const rows: u64 = if (stored) S.liveRows(table) else 0;
+                if (table.oid == oid) {
+                    var heap: i64 = 0;
+                    if (stored) {
+                        var width: u64 = 28;
+                        for (table.columns[0..table.column_count]) |*column| width += columnBytes(column.data_type);
+                        heap = sizeBlocks(@as(u64, table.version_used) * width);
+                    }
+                    var indexes: i64 = 0;
+                    var entries = IndexEntries.init(table);
+                    while (entries.next()) |entry| indexes += if (stored) indexSize(rows, entry.keys.len) else 0;
+                    return switch (kind) {
+                        .relation, .table => heap,
+                        .indexes => indexes,
+                        .total => heap + indexes,
+                    };
+                }
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| {
+                    if (entry.oid != oid) continue;
+                    return switch (kind) {
+                        .relation, .table, .total => if (stored) indexSize(rows, entry.keys.len) else 0,
+                        .indexes => 0,
+                    };
+                }
+            }
+            return null;
+        }
+
+        fn indexSize(rows: u64, keys: usize) i64 {
+            return size_block + sizeBlocks(rows * (16 + 8 * @as(u64, keys)));
+        }
+
         fn relationPublishable(ptr: *anyopaque, oid: u32) ?bool {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             if (self.visibleTableSlot(oid, self.seq_snap)) |index| return CO.publicationRelationKind(self.tables[index].relkind);
@@ -25262,7 +25403,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .object_visible = &objectVisible, .relation_size = &relationSize, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();

@@ -712,8 +712,34 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 // pg_char_to_encoding: -1 for a name no encoding has.
                 .pg_char_to_encoding => return .{ .integer = if (catalog.encodingId(cells[0].text.slice())) |id| id else -1 },
                 .pg_size_pretty => return sizePretty(cells[0].integer),
-                .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => return .{ .integer = 0 },
-                else => return .{ .boolean = true },
+                .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const size = hook.relation_size orelse return error.UnsupportedStatement;
+                    const kind: value_module.SizeKind = switch (f) {
+                        .pg_table_size => .table,
+                        .pg_relation_size => .relation,
+                        .pg_indexes_size => .indexes,
+                        else => .total,
+                    };
+                    return if (size(hook.ptr, kind, @intCast(cells[0].integer & 0xffff_ffff))) |bytes| .{ .integer = bytes } else .null_value;
+                },
+                else => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const visible = hook.object_visible orelse return error.UnsupportedStatement;
+                    const kind: value_module.VisibleKind = switch (f) {
+                        .pg_opfamily_is_visible => .opfamily,
+                        .pg_opclass_is_visible => .opclass,
+                        .pg_operator_is_visible => .operator,
+                        .pg_conversion_is_visible => .conversion,
+                        .pg_ts_config_is_visible => .ts_config,
+                        .pg_ts_dict_is_visible => .ts_dict,
+                        .pg_ts_parser_is_visible => .ts_parser,
+                        .pg_ts_template_is_visible => .ts_template,
+                        .pg_statistics_obj_is_visible => .statistics_obj,
+                        else => .collation,
+                    };
+                    return if (visible(hook.ptr, kind, @intCast(cells[0].integer & 0xffff_ffff))) |found| .{ .boolean = found } else .null_value;
+                },
             }
         }
 

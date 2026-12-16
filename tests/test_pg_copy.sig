@@ -1003,7 +1003,16 @@ fn postgresSemantics() !void {
     bytes = try a.query("SELECT pg_notification_queue_usage(), pg_table_size('t'::regclass), pg_size_pretty(0::bigint)");
     try check(sqlstate(bytes) == null);
     row = a.session.result.row(0);
-    try check(row[0].float8 == 0 and row[1].integer == 0 and equal(row[2].text.slice(), "0 bytes"));
+    // One stored row: one 8192-byte block; a view has no storage.
+    try check(row[0].float8 == 0 and row[1].integer == 8192 and equal(row[2].text.slice(), "0 bytes"));
+    bytes = try a.query("SELECT pg_relation_size('v'::regclass), pg_relation_size(0) IS NULL, pg_total_relation_size('c'::regclass)");
+    try check(sqlstate(bytes) == null);
+    row = a.session.result.row(0);
+    try check(row[0].integer == 0 and row[1].boolean and row[2].integer == 8192);
+    bytes = try a.query("SELECT pg_opfamily_is_visible(f.oid), pg_opfamily_is_visible(0) IS NULL, pg_collation_is_visible(100) FROM pg_opfamily f LIMIT 1");
+    try check(sqlstate(bytes) == null);
+    row = a.session.result.row(0);
+    try check(row[0].boolean and row[1].boolean and row[2].boolean);
     try quiet(store);
 }
 
