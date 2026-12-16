@@ -5823,6 +5823,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const high = try self.other();
                 return self.pool.add(.{ .kind = .between, .negated = negated, .symmetric = symmetric, .a = left, .b = low, .c = high });
             }
+            const in_at = self.current.start + 1;
             if (try self.takeWord("IN")) {
                 try self.expectSymbol(.lparen);
                 if (self.mode == .standard and self.queryWord()) {
@@ -5832,7 +5833,7 @@ pub fn Parser(comptime config: types.Config) type {
                     return self.pool.add(.{ .kind = .in_subquery, .op = .eq, .negated = negated, .a = left, .integer = inner });
                 }
                 const first = try self.expression();
-                const node = try self.pool.add(.{ .kind = .in_list, .negated = negated, .a = left, .b = first });
+                const node = try self.pool.add(.{ .kind = .in_list, .negated = negated, .a = left, .b = first, .text = .{ .start = in_at, .end = 0, .len = 0 } });
                 var last = first;
                 while (try self.takeSymbol(.comma)) {
                     const item = try self.expression();
@@ -7540,7 +7541,9 @@ pub fn Parser(comptime config: types.Config) type {
                     if (!wordIs(self.source, token, "current_date") and self.isSymbol(.lparen)) {
                         try self.advance();
                         if (self.current.kind != .integer or self.current.integer > 2147483647) return error.Syntax;
-                        precision_typmod = @intCast(@min(self.current.integer, 6));
+                        // Above 6 is reduced to 6 by the binder, with
+                        // PostgreSQL's WARNING.
+                        precision_typmod = @intCast(@min(self.current.integer, 1000));
                         try self.advance();
                         try self.expectSymbol(.rparen);
                     }

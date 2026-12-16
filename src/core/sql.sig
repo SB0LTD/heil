@@ -33462,6 +33462,11 @@ pub fn Database(comptime config: Config) type {
             const pending = &self.pending_notices;
             for (0..pending.count) |index| {
                 const detail = pending.detailText(index);
+                // SQLSTATE class 01 is a WARNING (query lane).
+                if (std.mem.eql(u8, pending.items[index].state[0..2], "01")) {
+                    self.notice(.warning).state(&pending.items[index].state).message("{s}", .{pending.text(index)}).send();
+                    continue;
+                }
                 if (detail.len != 0) {
                     self.notice(.notice).state(&pending.items[index].state).message("{s}", .{pending.text(index)}).detail("{s}", .{detail}).send();
                 } else self.notice(.notice).state(&pending.items[index].state).message("{s}", .{pending.text(index)}).send();

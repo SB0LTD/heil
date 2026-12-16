@@ -5238,6 +5238,23 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => {
                     if (count != 0) return error.UndefinedFunction;
+                    if (n.typmod > 6) {
+                        // anytime_typmod_check / anytimestamp_typmod_check.
+                        const label: []const u8 = switch (n.func) {
+                            .current_time => "TIME({d}) WITH TIME ZONE",
+                            .localtime => "TIME({d})",
+                            .localtimestamp => "TIMESTAMP({d})",
+                            else => "TIMESTAMP({d}) WITH TIME ZONE",
+                        };
+                        if (context.notices) |pending| {
+                            var buffer: [48]u8 = undefined;
+                            const shown = std.fmt.bufPrint(&buffer, "{d}", .{n.typmod}) catch "";
+                            const head = label[0..std.mem.indexOf(u8, label, "{d}").?];
+                            const tail = label[head.len + 3 ..];
+                            pending.add("01000", "{s}{s}{s} precision reduced to maximum allowed, 6", .{ head, shown, tail });
+                        }
+                        n.typmod = 6;
+                    }
                     n.ty = switch (n.func) {
                         .current_date => .date,
                         .localtime => .time,
@@ -8024,6 +8041,25 @@ pub fn Binder(comptime config: types.Config) type {
             try deriveCollation(context, id);
         }
 
+        /// transformAExprIn without a common type: PostgreSQL compares
+        /// item by item, and the first item with no `=` against the left
+        /// side is 42883 at the IN.
+        noinline fn inListOperator(context: *const Context, n: *const ast.Node, err: Error) Error {
+            if (err != error.TypeMismatch) return err;
+            const left = context.node(n.a).ty;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                const right = context.node(item).ty;
+                var pair: ast.Type = left;
+                unifyInto(&pair, right) catch {
+                    const builder = if (n.text.start != 0 and n.text.end == 0) failAt(context, error.UndefinedFunction, n.text.start - 1) else fail(context, error.UndefinedFunction);
+                    return builder.message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(left), if (n.negated) "<>" else "=", typeDisplayName(right) })
+                        .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{}).raise();
+                };
+            }
+            return err;
+        }
+
         /// func_get_detail's FUNCDETAIL_COERCION: `typename(x)` with no
         /// function of that name and one plain argument is the explicit
         /// cast `x::typename` when one exists (int4(2.5), date(now()),
@@ -8610,7 +8646,7 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     item = n.b;
                     while (item != none) : (item = context.node(item).next)
-                        try unifyInto(&result, context.node(item).ty);
+                        unifyInto(&result, context.node(item).ty) catch |err| return inListOperator(context, n, err);
                     if (result == .unknown) result = .text;
                     if (result == .json) return error.UndefinedFunction;
                     if (value.integral(result)) {
@@ -16744,6 +16780,10 @@ pub fn Binder(comptime config: types.Config) type {
                     return if (distinct_grouped and err == error.GroupingError) error.InvalidColumnReference else err;
                 };
                 for (on_refs[0..q.distinct_on_count]) |ref| if (ref == .expr) try groupify(gc, p, ref.expr);
+                // is_degenerate_grouping (planner.c): HAVING without
+                // aggregates or GROUP BY emits one row or none from the
+                // HAVING qual alone; PostgreSQL never reads FROM/WHERE.
+                if (p.having != none and p.agg_count == 0 and p.key_count == 0 and !q.rollup and p.grouping_sets == none and p.decor.count == 0 and q.window_defs == none) p.where = none;
                 for (0..p.count) |column| {
                     p.tys[column] = context.node(p.targets[column]).ty;
                     p.typmods[column] = outputTypmod(context, p.targets[column]);
