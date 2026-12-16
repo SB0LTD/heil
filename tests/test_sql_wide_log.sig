@@ -353,8 +353,9 @@ fn sameCatalog(a: *Wide, b: *Wide, values: bool) !void {
                 sameColumns(WideColumn, x.includes[0..x.include_count], y.includes[0..y.include_count]) and
                 std.mem.eql(u8, x.expressions.slice(), y.expressions.slice()) and std.mem.eql(u8, x.predicate.slice(), y.predicate.slice()));
         }
-        try check(left.parent == right.parent and left.partition.strategy == right.partition.strategy and left.partition.key == right.partition.key and
-            left.partition.bound == right.partition.bound and left.partition.count == right.partition.count);
+        try check(left.parent == right.parent and left.partition.strategy == right.partition.strategy and sameColumns(WideColumn, left.partition.keyColumns(), right.partition.keyColumns()) and
+            left.partition.bound == right.partition.bound and left.partition.count == right.partition.count and
+            std.mem.eql(u8, left.partition.data[0..left.partition.data_len], right.partition.data[0..right.partition.data_len]));
         try check(sameColumns(u32, left.depends[0..left.depend_count], right.depends[0..right.depend_count]));
     }
     var right_tables: usize = 0;

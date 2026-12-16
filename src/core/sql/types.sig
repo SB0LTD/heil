@@ -494,6 +494,11 @@ pub const Config = struct {
     /// longer than text_bytes lives out of line; without bound value memory
     /// it stays TextCapacity (54000) as before.
     max_value_bytes: usize = 1 << 30,
+    /// Declarative partitioning (round 2, partitioning lane): bytes of one
+    /// partition's encoded bound values (FOR VALUES IN / FROM ... TO, each
+    /// value a tag and its payload; partition_key.sig). A bound needing
+    /// more is ProgramLimitExceeded (54000) at CREATE / ATTACH.
+    partition_bound_bytes: usize = 256,
 };
 
 pub fn workRows(comptime config: Config) usize {

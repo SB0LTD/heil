@@ -75,6 +75,8 @@ pub fn Parser(comptime config: types.Config) type {
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
         /// it instead of applying; every nested expression() is an a_expr.
         b_expr: bool = false,
+        /// Parsing PARTITION OF column options: no type follows the name.
+        typed_column: bool = false,
 
         /// Parses exactly one statement. The pool is reset first.
         pub fn parse(source: []const u8, pool: *Ast.Pool, mode: Mode) Error!Ast.Statement {
@@ -1618,9 +1620,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.mode == .standard and try self.takeRaw("attach")) {
                 if (!try self.takeRaw("partition")) return error.Syntax;
                 const table = try self.qualifiedName();
-                var bound: Ast.PartitionBound = .{};
-                try self.partitionBound(&bound);
-                try self.pushAction(&out, .{ .attach_partition = .{ .table = table, .bound = bound } });
+                try self.partitionBound(&out.attach_bound);
+                try self.pushAction(&out, .{ .attach_partition = .{ .table = table } });
                 try self.finish();
                 return out;
             }
@@ -1629,9 +1630,9 @@ pub fn Parser(comptime config: types.Config) type {
                 const table = try self.qualifiedName();
                 const concurrently = try self.takeRaw("concurrently");
                 // FINALIZE completes an interrupted concurrent detach, which
-                // never remains pending here.
-                if (self.rawWord("finalize")) return error.UnsupportedStatement;
-                try self.pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently } });
+                // never remains pending here: it detaches like a plain one.
+                const finalize = !concurrently and try self.takeRaw("finalize");
+                try self.pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently, .finalize = finalize } });
                 try self.finish();
                 return out;
             }
@@ -3611,7 +3612,14 @@ pub fn Parser(comptime config: types.Config) type {
                 .{ .word = "bigserial", .ty = .int8, .oid = 20 },   .{ .word = "serial8", .ty = .int8, .oid = 20 },
                 .{ .word = "smallserial", .ty = .int2, .oid = 21 }, .{ .word = "serial2", .ty = .int2, .oid = 21 },
             };
-            for (serials) |serial| {
+            if (self.typed_column) {
+                // PARTITION OF column options: `name [WITH OPTIONS] ...`.
+                if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "options")) {
+                    try self.advance();
+                    try self.advance();
+                }
+                column.options_only = true;
+            } else for (serials) |serial| {
                 if (self.mode == .standard and self.current.kind == .word and types.keyword(self.current.raw(self.source), serial.word)) {
                     try self.advance();
                     column.type_name = serial.ty;
@@ -3761,8 +3769,12 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("partition")) {
                     if (!try self.takeRaw("of")) return error.Syntax;
                     out.partition_of = try self.qualifiedName();
+                    // OptTypedTableElementList: column options and table
+                    // constraints (round 2, partitioning lane).
+                    if (self.isSymbol(.lparen)) try self.typedElements(&out);
                     try self.partitionBound(&out.bound);
-                    if (self.rawWord("partition")) return error.UnsupportedStatement;
+                    if (try self.takeRaw("partition")) try self.partitionSpec(&out);
+                    if (self.tokens.dialect == .postgres) try self.tableOptions(&out);
                     out.on_commit = try self.onCommit();
                     try self.finish();
                     return out;
@@ -3857,14 +3869,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             }
-            if (self.mode == .standard and try self.takeRaw("partition")) {
-                try self.expectWord("BY");
-                if (try self.takeWord("RANGE")) out.partition_by = .range else if (try self.takeRaw("list")) out.partition_by = .list else return error.UnsupportedStatement;
-                try self.expectSymbol(.lparen);
-                out.partition_key = try self.identifier();
-                if (!self.isSymbol(.rparen)) return error.UnsupportedStatement;
-                try self.expectSymbol(.rparen);
-            }
+            if (self.mode == .standard and try self.takeRaw("partition")) try self.partitionSpec(&out);
             if (self.mode == .standard and self.tokens.dialect == .postgres) try self.tableOptions(&out);
             if (self.mode == .standard) out.on_commit = try self.onCommit();
             try self.finish();
@@ -3923,30 +3928,140 @@ pub fn Parser(comptime config: types.Config) type {
             return out;
         }
 
-        /// FOR VALUES FROM (v) TO (v) | FOR VALUES IN (v, ...) | DEFAULT.
+        /// PARTITION OF's `( column [WITH OPTIONS] constraints | table
+        /// constraint, ... )`: column options parse as column definitions
+        /// without a type (ColumnDef.options_only).
+        fn typedElements(self: *Self, out: *Ast.CreateTable) Error!void {
+            try self.expectSymbol(.lparen);
+            var has_primary = false;
+            const sink: ConstraintSink = .{ .items = out.constraints[0..], .count = &out.constraint_count };
+            while (true) {
+                if (try self.tableConstraint()) |constraint| {
+                    if (constraint.not_null_column) |column| {
+                        if (out.not_null_count == ast.not_null_elements) return error.UnsupportedStatement;
+                        out.not_nulls[out.not_null_count] = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit };
+                        out.not_null_count += 1;
+                    } else {
+                        if (constraint.kind == .primary) has_primary = true;
+                        try self.pushConstraint(sink, constraint);
+                    }
+                } else {
+                    if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    self.typed_column = true;
+                    defer self.typed_column = false;
+                    const column = try self.columnDef(false, &out.invalid_definition, &has_primary, sink);
+                    try self.pool.pushColumnDef(&out.columns, &column);
+                }
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
+        /// PARTITION BY {RANGE | LIST | HASH} (element, ...): each element
+        /// a column, `(expression)` or a function call, then an optional
+        /// COLLATE and operator class (gram.y part_params).
+        fn partitionSpec(self: *Self, out: *Ast.CreateTable) Error!void {
+            try self.expectWord("BY");
+            const spec = &out.partition;
+            spec.start = @intCast(self.tokenStart());
+            if (try self.takeWord("RANGE")) spec.strategy = .range else if (try self.takeRaw("list")) spec.strategy = .list else if (try self.takeRaw("hash")) spec.strategy = .hash else {
+                if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                // An unknown strategy word: the binder reports it.
+                spec.unknown = .{ .start = @intCast(self.tokenStart()), .len = @intCast(self.current.end - self.tokenStart()) };
+                spec.strategy = .range;
+                try self.advance();
+            }
+            out.partition_by = spec.strategy;
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (spec.count == Ast.partition_elements) return error.ProgramLimitExceeded;
+                var element: Ast.PartitionElement = .{ .start = @intCast(self.tokenStart()) };
+                if (try self.takeSymbol(.lparen)) {
+                    const start = self.tokenStart();
+                    element.node = try self.expression();
+                    element.expression = try self.storedSpan(start);
+                    try self.expectSymbol(.rparen);
+                } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
+                    const start = self.tokenStart();
+                    self.b_expr = true;
+                    defer self.b_expr = false;
+                    element.node = try self.expression();
+                    element.expression = try self.storedSpan(start);
+                } else element.column = try self.identifier();
+                if (self.rawWord("collate")) {
+                    try self.advance();
+                    element.collation = try self.collationName();
+                }
+                if (!self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
+                    var name = try self.identifier();
+                    if (try self.takeSymbol(.dot)) {
+                        element.opclass_schema = name;
+                        name = try self.identifier();
+                    }
+                    element.opclass = name;
+                }
+                spec.elements[spec.count] = element;
+                spec.count += 1;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
+        /// FOR VALUES FROM (datum, ...) TO (datum, ...) | IN (v, ...) |
+        /// WITH (MODULUS m, REMAINDER r), or DEFAULT.
         fn partitionBound(self: *Self, out: *Ast.PartitionBound) Error!void {
+            out.start = @intCast(self.tokenStart());
             if (try self.takeWord("DEFAULT")) {
                 out.kind = .default;
                 return;
             }
             try self.expectWord("FOR");
             try self.expectWord("VALUES");
+            out.start = @intCast(self.tokenStart());
             if (try self.takeWord("FROM")) {
                 out.kind = .range;
-                for (0..2) |position| {
-                    if (position == 1) try self.expectWord("TO");
+                for (0..2) |side| {
+                    if (side == 1) try self.expectWord("TO");
                     try self.expectSymbol(.lparen);
-                    if (try self.takeWord("MINVALUE")) {
-                        out.minvalue = true;
-                        out.values[position] = none;
-                    } else if (try self.takeWord("MAXVALUE")) {
-                        out.maxvalue = true;
-                        out.values[position] = none;
-                    } else out.values[position] = try self.expression();
-                    if (self.isSymbol(.comma)) return error.UnsupportedStatement;
+                    while (true) {
+                        if (out.count == out.values.len) return self.overList("values in one partition bound", out.values.len, error.ColumnCapacity);
+                        out.starts[out.count] = @intCast(self.tokenStart());
+                        if (self.rawWord("minvalue") and self.boundWordEnds()) {
+                            try self.advance();
+                            out.kinds[out.count] = 1;
+                        } else if (self.rawWord("maxvalue") and self.boundWordEnds()) {
+                            try self.advance();
+                            out.kinds[out.count] = 2;
+                        } else out.values[out.count] = try self.expression();
+                        out.count += 1;
+                        if (!try self.takeSymbol(.comma)) break;
+                    }
                     try self.expectSymbol(.rparen);
+                    if (side == 0) out.lower_count = out.count;
                 }
-                out.count = 2;
+                return;
+            }
+            if (try self.takeWord("WITH")) {
+                out.kind = .hash;
+                try self.expectSymbol(.lparen);
+                while (true) {
+                    const name_start = self.tokenStart();
+                    if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                    const span: ast.Span = .{ .start = @intCast(name_start), .len = @intCast(self.current.end - name_start) };
+                    const is_modulus = self.rawWord("modulus");
+                    const is_remainder = self.rawWord("remainder");
+                    try self.advance();
+                    const number = try self.signedInteger();
+                    if (is_modulus) {
+                        if (out.modulus != null and out.duplicate_option.len == 0) out.duplicate_option = span;
+                        out.modulus = number;
+                    } else if (is_remainder) {
+                        if (out.remainder != null and out.duplicate_option.len == 0) out.duplicate_option = span;
+                        out.remainder = number;
+                    } else if (out.bad_option.len == 0) out.bad_option = span;
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
                 return;
             }
             try self.expectWord("IN");
@@ -3954,11 +4069,19 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.lparen);
             while (true) {
                 if (out.count == out.values.len) return self.overList("values in one partition's IN list", out.values.len, error.ColumnCapacity);
+                out.starts[out.count] = @intCast(self.tokenStart());
                 out.values[out.count] = try self.expression();
                 out.count += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
+        }
+
+        /// MINVALUE / MAXVALUE stand alone as a range datum (not a column
+        /// or function named so).
+        fn boundWordEnds(self: *Self) bool {
+            const next = self.peek() catch return false;
+            return next.kind == .symbol and (next.symbol == .comma or next.symbol == .rparen);
         }
 
         fn insert(self: *Self) Error!Ast.Insert {

@@ -6476,7 +6476,6 @@ pub fn Database(comptime config: Config) type {
         /// delete and the insert, as PostgreSQL's do.
         noinline fn moveRow(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, old: u32, old_cells: *const E.Row, cells: *E.Row, snap: Snapshot) Error!bool {
             const root = self.family_root orelse return error.CheckViolation;
-            try self.partitionBound(root, cells, snap);
             const destination = try self.routeRow(slot, root, cells, snap);
             if (self.rowHooks(update.table, routine_catalog.tg_delete, '4', snap) or self.insertHooks(destination, snap)) return error.UnsupportedStatement;
             // The destination's NOT NULL and CHECK constraints.
@@ -19769,15 +19768,32 @@ pub fn Database(comptime config: Config) type {
             return .{ .array = out };
         }
 
+        fn catalogArray(data_type: DataType, values: []const i64) Error!V.Cell {
+            var out: V.Text = .{};
+            var shape: array_module.Shape = .{ .element = data_type, .ndim = 1 };
+            shape.dims[0] = @intCast(values.len);
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            for (values) |item| try writer.append(&intCell(item));
+            return .{ .array = out };
+        }
+
         fn partitionCatalogRow(self: *const Self, table: *const S.Table, relations: []const K.Found, sink: *X.RowSink) Error!void {
-            const strategy: u8 = switch (table.partition.strategy) {
+            const partition = &table.partition;
+            const strategy: u8 = switch (partition.strategy) {
                 .none => return,
                 .range => 'r',
                 .list => 'l',
+                .hash => 'h',
             };
-            const key = table.partition.key;
-            const data_type = table.columns[key].data_type;
-            const class = index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0;
+            var attrs: [S.partition_keys]i64 = undefined;
+            var classes: [S.partition_keys]i64 = undefined;
+            var collations: [S.partition_keys]i64 = undefined;
+            for (partition.keyColumns(), 0..) |column, position| {
+                const data_type = partition.key_types[position];
+                attrs[position] = if (column == S.expression_key) 0 else @as(i64, column) + 1;
+                classes[position] = if (partition.opclasses[position] != 0) partition.opclasses[position] else if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0;
+                collations[position] = if (partition.collations[position] != 0) partition.collations[position] else collation.typeCollation(types.typeOfData(data_type));
+            }
             var default_oid: u32 = 0;
             for (relations) |found| {
                 if (found.kind == 'S') continue;
@@ -19786,10 +19802,11 @@ pub fn Database(comptime config: Config) type {
                 default_oid = child.oid;
                 break;
             }
+            const n = partition.key_count;
             try sink.add(&.{
-                intCell(table.oid), .{ .pg_internal_char = strategy }, intCell(1), intCell(default_oid),
-                try singleCatalogArray(.smallint, @as(i64, key) + 1), try singleCatalogArray(.oid, class),
-                try singleCatalogArray(.oid, collation.typeCollation(types.typeOfData(data_type))), .null_value,
+                intCell(table.oid), .{ .pg_internal_char = strategy }, intCell(n), intCell(default_oid),
+                try catalogArray(.smallint, attrs[0..n]), try catalogArray(.oid, classes[0..n]),
+                try catalogArray(.oid, collations[0..n]), .null_value,
             });
         }
 
@@ -21271,17 +21288,82 @@ pub fn Database(comptime config: Config) type {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const index = self.visibleTableSlot(oid, self.seq_snap) orelse return null;
             const table = &self.tables[index];
-            const prefix = switch (table.partition.strategy) {
+            const partition = &table.partition;
+            const prefix = switch (partition.strategy) {
                 .none => return null,
                 .range => "RANGE (",
                 .list => "LIST (",
+                .hash => "HASH (",
             };
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             text.add(prefix);
-            text.ident(table.columns[table.partition.key].name.slice());
+            var parts = std.mem.splitScalar(u8, partition.expressions.slice(), 0);
+            const scope = self.writerScope();
+            for (partition.keyColumns(), 0..) |column, position| {
+                if (position != 0) text.add(", ");
+                const data_type = partition.key_types[position];
+                var own_collation: u32 = 0;
+                if (column != S.expression_key) {
+                    text.ident(table.columns[column].name.slice());
+                    own_collation = table.columns[column].collation;
+                } else {
+                    const source = parts.next() orelse "";
+                    var buffer: [512]u8 = undefined;
+                    const shown = if (self.deparseExpression(&scope, table, source, 0, -1, false, false, &buffer) catch null) |length| buffer[0..length] else source;
+                    // pg_get_partkeydef: anything but a function call is
+                    // parenthesized.
+                    const call = partitionLooksLikeFunction(shown);
+                    if (!call) text.add("(");
+                    text.add(shown);
+                    if (!call) text.add(")");
+                }
+                const key_collation = partition.collations[position];
+                if (key_collation != 0 and key_collation != own_collation and collation.collatable(types.typeOfData(data_type))) {
+                    text.add(" COLLATE ");
+                    text.ident(collation.nameOfOid(key_collation));
+                }
+                const class = partition.opclasses[position];
+                if (class != 0) {
+                    const default_class: u32 = if (partition.strategy == .hash) index_catalog.hashClass(data_type) else index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0;
+                    if (class != default_class) if (opclassNameOf(class)) |name| {
+                        text.add(" ");
+                        text.add(name);
+                    };
+                }
+            }
             text.add(")");
             if (text.shortened) return error.TextCapacity;
             return text.len;
+        }
+
+        /// ruleutils looks_like_function for a deparsed key expression: a
+        /// name followed by a parenthesized argument list spanning the text.
+        fn partitionLooksLikeFunction(text: []const u8) bool {
+            var at: usize = 0;
+            while (at < text.len and (std.ascii.isAlphanumeric(text[at]) or text[at] == '_' or text[at] == '.' or text[at] == '"')) at += 1;
+            if (at == 0 or at >= text.len or text[at] != '(' or text[text.len - 1] != ')') return false;
+            var depth: usize = 0;
+            var quoted = false;
+            for (text[at..], at..) |c, position| {
+                if (c == '\'') quoted = !quoted;
+                if (quoted) continue;
+                if (c == '(') depth += 1;
+                if (c == ')') {
+                    depth -= 1;
+                    if (depth == 0 and position != text.len - 1) return false;
+                }
+            }
+            return true;
+        }
+
+        fn opclassNameOf(oid: u32) ?[]const u8 {
+            return switch (oid) {
+                1981, 10031 => "oid_ops",
+                4217, 10056 => "text_pattern_ops",
+                4218, 10057 => "varchar_pattern_ops",
+                4219, 10058 => "bpchar_pattern_ops",
+                else => null,
+            };
         }
 
         /// pg_constraint OIDs of NOT NULL constraints (ddl-alter, wave 5).
@@ -22062,23 +22144,44 @@ pub fn Database(comptime config: Config) type {
             if (table.partition.bound == .default) return nameCell("DEFAULT");
             const parent_index = self.visibleTableSlot(table.parent, snapshot) orelse return error.TableNotFound;
             const parent = &self.tables[parent_index];
-            const family = types.typeOfData(parent.columns[parent.partition.key].data_type);
             const bound = &table.partition;
             var buffer: [config.text_bytes]u8 = undefined;
             var rendered: CatalogTextWriter = .{ .out = &buffer };
-            if (bound.bound == .range) {
-                rendered.add("FOR VALUES FROM (");
-                if (bound.unbounded & 1 != 0) rendered.add("MINVALUE") else try partitionLiteral(&rendered, &bound.values[0], family, session_values);
-                rendered.add(") TO (");
-                if (bound.unbounded & 2 != 0) rendered.add("MAXVALUE") else try partitionLiteral(&rendered, &bound.values[1], family, session_values);
-            } else {
-                rendered.add("FOR VALUES IN (");
-                for (bound.values[0..bound.count], 0..) |*cell, index| {
-                    if (index != 0) rendered.add(", ");
-                    try partitionLiteral(&rendered, cell, family, session_values);
-                }
+            switch (bound.bound) {
+                .hash => {
+                    var digits: [64]u8 = undefined;
+                    rendered.add(std.fmt.bufPrint(&digits, "FOR VALUES WITH (modulus {d}, remainder {d})", .{ bound.modulus, bound.remainder }) catch return error.TextCapacity);
+                },
+                .range => {
+                    const n = parent.partition.key_count;
+                    for (0..2) |side| {
+                        rendered.add(if (side == 0) "FOR VALUES FROM (" else ") TO (");
+                        for (0..n) |position| {
+                            if (position != 0) rendered.add(", ");
+                            const at = side * n + position;
+                            switch (bound.kinds[at]) {
+                                1 => rendered.add("MINVALUE"),
+                                2 => rendered.add("MAXVALUE"),
+                                else => {
+                                    const cell = bound.value(at);
+                                    try partitionLiteral(&rendered, &cell, types.typeOfData(parent.partition.key_types[position]), session_values);
+                                },
+                            }
+                        }
+                    }
+                    rendered.add(")");
+                },
+                else => {
+                    rendered.add("FOR VALUES IN (");
+                    const family = types.typeOfData(parent.partition.key_types[0]);
+                    for (0..bound.count) |position| {
+                        if (position != 0) rendered.add(", ");
+                        const cell = bound.value(position);
+                        try partitionLiteral(&rendered, &cell, family, session_values);
+                    }
+                    rendered.add(")");
+                },
             }
-            rendered.add(")");
             if (rendered.shortened) return error.TextCapacity;
             return objectTextCell(rendered.slice());
         }
@@ -23296,7 +23399,7 @@ pub fn Database(comptime config: Config) type {
             // ATTACH PARTITION: the DEFAULT partition gives up the new bound.
             if (alter.partition_default) |default| attach: {
                 const parent_index = alter.partition_parent orelse break :attach;
-                const key = self.tables[parent_index].partition.key;
+                const parent = &self.tables[parent_index];
                 var members: [config.tables]usize = undefined;
                 const count = self.familyMembers(default, snap, &members);
                 for (members[0..count]) |member| {
@@ -23305,8 +23408,12 @@ pub fn Database(comptime config: Config) type {
                         if (other.rows[row].newest == 0) continue;
                         const version = S.visibleAt(other, row, snap) orelse continue;
                         try self.session.checkpoint();
-                        var temporary: Cell = undefined;
-                        if (S.partitionContains(&table.partition, S.borrowVersionCell(other, version, key, &temporary))) return error.CheckViolation;
+                        const cells = S.borrowVersionRow(other, version, &row_scratch);
+                        var key: [S.partition_keys]Cell = undefined;
+                        const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                        const hash: ?u64 = if (parent.partition.strategy == .hash) S.partitionRowHash(&parent.partition, key[0..n]) else null;
+                        if (S.partitionContains(&table.partition, key[0..n], hash))
+                            return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
                     }
                 }
             }
@@ -23314,7 +23421,7 @@ pub fn Database(comptime config: Config) type {
             // table's through its partitions (23514).
             if (alter.attach) attach: {
                 const parent_index = alter.partition_parent orelse break :attach;
-                const key = self.tables[parent_index].partition.key;
+                const parent = &self.tables[parent_index];
                 var members: [config.tables]usize = undefined;
                 const count = self.familyMembers(index, snap, &members);
                 for (members[0..count]) |member| {
@@ -23323,8 +23430,13 @@ pub fn Database(comptime config: Config) type {
                         if (part.rows[row].newest == 0) continue;
                         const version = S.visibleAt(part, row, snap) orelse continue;
                         try self.session.checkpoint();
-                        var temporary: Cell = undefined;
-                        try self.partitionKeyFits(index, S.borrowVersionCell(part, version, key, &temporary), snap);
+                        const cells = S.borrowVersionRow(part, version, &row_scratch);
+                        var key: [S.partition_keys]Cell = undefined;
+                        const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                        self.partitionKeyFits(index, key[0..n], snap) catch |err| {
+                            if (err != error.CheckViolation) return err;
+                            return self.raiseWith(error.CheckViolation).message("partition constraint of relation \"{s}\" is violated by some row", .{part.name.slice()}).raise();
+                        };
                     }
                 }
             }
@@ -23649,7 +23761,7 @@ pub fn Database(comptime config: Config) type {
             if (hooked) {
                 if (!try self.beforeRow(table_index, routine_catalog.tg_insert, &cells, null, null, snap)) return 0;
                 if (!secured_row) try D.finishRow(ctx, &self.tables[insert.table], derived, &cells);
-                if (table_index != insert.table) try self.partitionBound(table_index, &cells, snap);
+                if (table_index != insert.table) try self.checkPartitionBound(table_index, &cells, snap);
             }
             // Row security checks the row the triggers produced (B11 wave 3).
             if (secured_row and auto == null) {
@@ -24467,15 +24579,20 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The partition (leaf) of a partitioned table that admits the row
-        /// (else its DEFAULT partition, else 23514), row-exclusive locked;
-        /// any partition's own bound is checked (23514).
+        /// (else its DEFAULT partition, else 23514 "no partition of
+        /// relation ... found for row"), row-exclusive locked. A target
+        /// that is itself a partition must admit the row first (23514
+        /// "violates partition constraint").
         fn routeRow(self: *Self, slot: u16, table_index: usize, cells: *const E.Row, snap: Snapshot) Error!usize {
+            try self.checkPartitionBound(table_index, cells, snap);
             var current = table_index;
             var depth: usize = 0;
             while (self.tables[current].relkind == 'p') : (depth += 1) {
                 if (depth == config.tables) return error.CheckViolation;
                 const parent = &self.tables[current];
-                const key = &cells[parent.partition.key];
+                var key: [S.partition_keys]Cell = undefined;
+                const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                const hash: ?u64 = if (parent.partition.strategy == .hash) (S.partitionRowHash(&parent.partition, key[0..n]) orelse return error.UnsupportedStatement) else null;
                 var chosen: ?usize = null;
                 var fallback: ?usize = null;
                 var relations: [K.relation_rows]K.Found = undefined;
@@ -24484,31 +24601,93 @@ pub fn Database(comptime config: Config) type {
                     if (found.kind == 'S') continue;
                     const child = &self.tables[found.slot];
                     if (child.parent != parent.oid) continue;
-                    if (child.partition.bound == .default) fallback = found.slot else if (S.partitionContains(&child.partition, key)) chosen = found.slot;
+                    if (child.partition.bound == .default) fallback = found.slot else if (S.partitionContains(&child.partition, key[0..n], hash)) chosen = found.slot;
                 }
-                current = chosen orelse fallback orelse return error.CheckViolation;
+                current = chosen orelse fallback orelse return self.noPartitionForRow(current, key[0..n]);
                 try self.lockTable(slot, current, .row_exclusive);
             }
-            try self.partitionBound(current, cells, snap);
             return current;
         }
 
-        /// A row of partition `index` must satisfy its bound (a DEFAULT
-        /// partition: no sibling's bound) - 23514.
+        /// ExecFindPartition's 23514: `no partition of relation "p" found
+        /// for row` with the key's columns (or expressions) and values.
+        noinline fn noPartitionForRow(self: *Self, index: usize, key: []const Cell) Error {
+            const table = &self.tables[index];
+            _ = self.raiseWith(error.CheckViolation).message("no partition of relation \"{s}\" found for row", .{table.name.slice()});
+            self.messages.put(.detail, "Partition key of the failing row contains (");
+            self.appendPartitionKeyNames(table);
+            self.messages.append(.detail, ") = (");
+            for (key, 0..) |*cell, position| {
+                if (position != 0) self.messages.append(.detail, ", ");
+                D.appendValue(&self.messages, &self.session, cell, 64);
+            }
+            self.messages.append(.detail, ").");
+            _ = self.amendFailure(error.CheckViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
+            return error.CheckViolation;
+        }
+
+        /// The partition key's elements: column names, expressions
+        /// deparsed (ExecBuildSlotPartitionKeyDescription).
+        fn appendPartitionKeyNames(self: *Self, table: *const S.Table) void {
+            var parts = std.mem.splitScalar(u8, table.partition.expressions.slice(), 0);
+            for (table.partition.keyColumns(), 0..) |column, position| {
+                if (position != 0) self.messages.append(.detail, ", ");
+                if (column != S.expression_key) {
+                    self.messages.append(.detail, table.columns[column].name.slice());
+                    continue;
+                }
+                const text = parts.next() orelse "";
+                var buffer: [256]u8 = undefined;
+                const scope = self.writerScope();
+                const shown = if (self.deparseExpression(&scope, table, text, 0, -1, false, false, &buffer) catch null) |length| buffer[0..length] else text;
+                self.messages.append(.detail, shown);
+            }
+        }
+
+        /// A row of partition `index` must satisfy its bound and every
+        /// ancestor's (a DEFAULT partition: no sibling's bound) - 23514
+        /// without a message (callers test it).
         fn partitionBound(self: *const Self, index: usize, cells: *const E.Row, snap: Snapshot) Error!void {
+            var current = index;
+            for (0..config.tables) |_| {
+                const table = &self.tables[current];
+                if (table.parent == 0 or table.partition.bound == .none) return;
+                const parent_slot = self.visibleTableSlot(table.parent, snap) orelse return;
+                var key: [S.partition_keys]Cell = undefined;
+                const n = try S.partitionKeyValues(&self.tables[parent_slot].partition, cells, &key);
+                try self.partitionKeyFits(current, key[0..n], snap);
+                current = parent_slot;
+            }
+        }
+
+        /// partitionBound with ExecPartitionCheckEmitError's message: `new
+        /// row for relation "p" violates partition constraint` and the
+        /// failing row.
+        fn checkPartitionBound(self: *Self, index: usize, cells: *const E.Row, snap: Snapshot) Error!void {
+            self.partitionBound(index, cells, snap) catch |err| {
+                if (err != error.CheckViolation) return err;
+                return self.partitionViolation(index, cells);
+            };
+        }
+
+        noinline fn partitionViolation(self: *Self, index: usize, cells: *const E.Row) Error {
+            const table = &self.tables[index];
+            _ = self.raiseWith(error.CheckViolation).message("new row for relation \"{s}\" violates partition constraint", .{table.name.slice()});
+            D.failingRow(&self.messages, &self.session, table, cells);
+            _ = self.amendFailure(error.CheckViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice());
+            return error.CheckViolation;
+        }
+
+        /// The key values `key` (of the parent's key) lie inside partition
+        /// `index`'s bound (23514).
+        fn partitionKeyFits(self: *const Self, index: usize, key: []const Cell, snap: Snapshot) Error!void {
             const table = &self.tables[index];
             if (table.parent == 0 or table.partition.bound == .none) return;
             const parent_slot = self.visibleTableSlot(table.parent, snap) orelse return;
-            return self.partitionKeyFits(index, &cells[self.tables[parent_slot].partition.key], snap);
-        }
-
-        /// The partition key value `key` lies inside partition `index`'s
-        /// bound (23514).
-        fn partitionKeyFits(self: *const Self, index: usize, key: *const Cell, snap: Snapshot) Error!void {
-            const table = &self.tables[index];
-            if (table.parent == 0 or table.partition.bound == .none) return;
+            const parent = &self.tables[parent_slot];
+            const hash: ?u64 = if (parent.partition.strategy == .hash) (S.partitionRowHash(&parent.partition, key) orelse return error.UnsupportedStatement) else null;
             if (table.partition.bound != .default) {
-                if (!S.partitionContains(&table.partition, key)) return error.CheckViolation;
+                if (!S.partitionContains(&table.partition, key, hash)) return error.CheckViolation;
                 return;
             }
             var relations: [K.relation_rows]K.Found = undefined;
@@ -24516,7 +24695,7 @@ pub fn Database(comptime config: Config) type {
             for (relations[0..count]) |found| {
                 if (found.kind == 'S' or found.slot == index) continue;
                 const sibling = &self.tables[found.slot];
-                if (sibling.parent == table.parent and S.partitionContains(&sibling.partition, key)) return error.CheckViolation;
+                if (sibling.parent == table.parent and S.partitionContains(&sibling.partition, key, hash)) return error.CheckViolation;
             }
         }
 
@@ -25292,7 +25471,7 @@ pub fn Database(comptime config: Config) type {
                 if (err == error.WouldBlock) tx.pin = snap;
                 return err;
             };
-            try self.partitionBound(table_index, &row.cells, snap);
+            try self.checkPartitionBound(table_index, &row.cells, snap);
             try self.appendRow(slot, table_index, &row.cells, snap);
             tx.copy_rows += 1;
         }
@@ -25661,6 +25840,7 @@ pub fn Database(comptime config: Config) type {
             self.partitionBound(update.table, &cells, snap) catch |err| {
                 // ON CONFLICT DO UPDATE never moves a row (0A000).
                 if (err == error.CheckViolation and self.conflict_routed) return error.UnsupportedStatement;
+                if (err == error.CheckViolation) return self.partitionViolation(update.table, &cells);
                 return err;
             };
             if (table.primary_column) |column| {
@@ -36282,6 +36462,29 @@ pub fn Database(comptime config: Config) type {
                     };
                     _ = S.Keys.compilePredicate(self.workspace.pool(), index.predicate.slice(), root, &index.program);
                 }
+            }
+            // A partition key's expressions (ComputePartitionAttrs): typed
+            // against the table, immutable, compiled for routing.
+            if (table.partition.strategy != .none and table.partition.expressions.len != 0) partition: {
+                const partition = &table.partition;
+                partition.program = .{};
+                var context = self.bindContext(partition.expressions.slice(), .standard, snap);
+                var sources: [S.partition_keys][]const u8 = undefined;
+                var roots: [S.partition_keys]u16 = undefined;
+                var key_types: [S.partition_keys]ast.Type = undefined;
+                const count = B.bindPartitionKeyExpressions(&context, table_index, partition, &sources, &roots, &key_types) catch |err| {
+                    if (!strictness.replay) return err;
+                    break :partition;
+                };
+                var ordinal: usize = 0;
+                for (partition.keyColumns(), 0..) |column, position| {
+                    if (column != S.expression_key) continue;
+                    partition.key_types[position] = types.dataTypeOf(key_types[ordinal]);
+                    ordinal += 1;
+                }
+                if (!S.Keys.compile(self.workspace.pool(), sources[0..count], roots[0..count], &partition.program) and !strictness.replay)
+                    return self.raiseWith(error.UnsupportedStatement).message("partition key expression is not supported", .{}).raise();
+                changed = true;
             }
             return changed;
         }

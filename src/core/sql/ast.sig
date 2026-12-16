@@ -1357,6 +1357,9 @@ pub fn Ast(comptime config: types.Config) type {
             not_null_name: ?Ident = null,
             /// NOT NULL NO INHERIT.
             not_null_no_inherit: bool = false,
+            /// PARTITION OF column options: no type was written (round 2,
+            /// partitioning lane); the column must exist in the parent.
+            options_only: bool = false,
         };
 
         /// A table-level `[CONSTRAINT name] NOT NULL column [NO INHERIT]`
@@ -1430,16 +1433,56 @@ pub fn Ast(comptime config: types.Config) type {
             generated: bool = false,
         };
 
-        pub const PartitionStrategy = enum { none, range, list };
+        pub const PartitionStrategy = enum { none, range, list, hash };
 
-        /// FOR VALUES FROM (...) TO (...) | IN (...) | DEFAULT: expression
-        /// nodes (MINVALUE / MAXVALUE are `minvalue` / `maxvalue` flags).
+        /// Key elements one PARTITION BY may name here (PostgreSQL: 32).
+        pub const partition_elements: usize = 4;
+        /// Values one FOR VALUES clause may hold.
+        pub const partition_bound_values: usize = 64;
+
+        /// One PARTITION BY key element: a column, `(expression)` or a
+        /// function call, with an optional COLLATE and operator class.
+        pub const PartitionElement = struct {
+            column: ?Ident = null,
+            expression: Span = .{},
+            node: u16 = none,
+            /// COLLATE clause (state none: not written).
+            collation: CollateClause = .{},
+            opclass: ?Ident = null,
+            opclass_schema: ?Ident = null,
+            start: u32 = 0,
+        };
+
+        /// FOR VALUES FROM (...) TO (...) | IN (...) | WITH (MODULUS m,
+        /// REMAINDER r) | DEFAULT: expression nodes. RANGE: the lower
+        /// bound's `lower_count` datums, then the upper bound's; a MINVALUE /
+        /// MAXVALUE datum has no node and its `kinds` entry 1 / 2.
         pub const PartitionBound = struct {
-            kind: enum { none, range, list, default } = .none,
-            values: [4]u16 = @splat(none),
+            kind: enum { none, range, list, default, hash } = .none,
+            values: [partition_bound_values]u16 = @splat(none),
+            starts: [partition_bound_values]u32 = @splat(0),
+            kinds: [partition_bound_values]u8 = @splat(0),
             count: usize = 0,
-            minvalue: bool = false,
-            maxvalue: bool = false,
+            lower_count: usize = 0,
+            /// Position of the clause after FOR VALUES (or DEFAULT).
+            start: u32 = 0,
+            /// WITH (MODULUS m, REMAINDER r): null when not written.
+            modulus: ?i64 = null,
+            remainder: ?i64 = null,
+            /// An option name other than MODULUS / REMAINDER (or one twice).
+            bad_option: Span = .{},
+            duplicate_option: Span = .{},
+        };
+
+        /// PARTITION BY strategy (key elements).
+        pub const PartitionSpec = struct {
+            strategy: PartitionStrategy = .none,
+            elements: [partition_elements]PartitionElement = @splat(.{}),
+            count: usize = 0,
+            /// Position of the strategy word (errors point at it).
+            start: u32 = 0,
+            /// The strategy word when it is not RANGE / LIST / HASH.
+            unknown: Span = .{},
         };
 
         pub const CreateTable = struct {
@@ -1463,7 +1506,7 @@ pub fn Ast(comptime config: types.Config) type {
             not_nulls: [not_null_elements]NotNullDef = undefined,
             not_null_count: u8 = 0,
             partition_by: PartitionStrategy = .none,
-            partition_key: Ident = .{},
+            partition: PartitionSpec = .{},
             /// PARTITION OF parent FOR VALUES ...
             partition_of: ?TableRef = null,
             bound: PartitionBound = .{},
@@ -1964,8 +2007,9 @@ pub fn Ast(comptime config: types.Config) type {
             drop_constraint: struct { name: Ident, if_exists: bool = false },
             rename_table: Ident,
             // ddl-dml (wave 4): ALTER TABLE parent ATTACH / DETACH PARTITION.
-            attach_partition: struct { table: TableRef, bound: PartitionBound },
-            detach_partition: struct { table: TableRef, concurrently: bool = false },
+            /// The bound is AlterTable.attach_bound (ATTACH stands alone).
+            attach_partition: struct { table: TableRef },
+            detach_partition: struct { table: TableRef, concurrently: bool = false, finalize: bool = false },
             rename_constraint: struct { from: Ident, to: Ident },
             validate_constraint: Ident,
             // ALTER [COLUMN] c DROP IDENTITY / DROP EXPRESSION [IF EXISTS],
@@ -2018,6 +2062,8 @@ pub fn Ast(comptime config: types.Config) type {
             constraint_count: usize = 0,
             /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
             only: bool = false,
+            /// ATTACH PARTITION's FOR VALUES / DEFAULT.
+            attach_bound: PartitionBound = .{},
         };
 
         pub const Statement = union(enum) {

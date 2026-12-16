@@ -644,7 +644,10 @@ fn attachDetach() !void {
     try rejects("ALTER TABLE al ATTACH PARTITION xc FOR VALUES IN (8)", error.WrongObjectType, attach_probes[1], "al1|al;xc|xp");
     try rejects("ALTER TABLE al ATTACH PARTITION xp FOR VALUES IN (8)", error.WrongObjectType, attach_probes[1], "al1|al;xc|xp");
     try rejects("ALTER TABLE x1 ATTACH PARTITION x2 FOR VALUES IN (7)", error.WrongObjectType, attach_probes[1], "al1|al;xc|xp");
-    try rejects("ALTER TABLE al DETACH PARTITION al1 FINALIZE", error.UnsupportedStatement, attach_probes[1], "al1|al;xc|xp");
+    // FINALIZE without a pending concurrent detach (55000), and on a
+    // table that is not partitioned (42809).
+    try rejects("ALTER TABLE al DETACH PARTITION al1 FINALIZE", error.ObjectNotInPrerequisiteState, attach_probes[1], "al1|al;xc|xp");
+    try rejects("ALTER TABLE x1 DETACH PARTITION al1 FINALIZE", error.WrongObjectType, attach_probes[1], "al1|al;xc|xp");
     // A DEFAULT partition gives up the attached bound: its rows are checked.
     try run("CREATE TABLE ald PARTITION OF al DEFAULT");
     try run("INSERT INTO al VALUES (7, 7, 'd')");
@@ -654,8 +657,10 @@ fn attachDetach() !void {
     try run("ALTER TABLE al ATTACH PARTITION x7 FOR VALUES IN (8)");
     try run("INSERT INTO al VALUES (8, 8, 'e')");
     try expect("SELECT id FROM x7", "8");
-    // CONCURRENTLY detaches like the plain form here.
-    try run("ALTER TABLE al DETACH PARTITION al1 CONCURRENTLY");
+    // CONCURRENTLY is refused while a DEFAULT partition exists (55000),
+    // else detaches like the plain form here.
+    try rejects("ALTER TABLE al DETACH PARTITION al1 CONCURRENTLY", error.ObjectNotInPrerequisiteState, attach_probes[1], "al1|al;ald|al;x7|al;xc|xp");
+    try run("ALTER TABLE al DETACH PARTITION al1");
     try expect(attach_probes[1], "ald|al;x7|al;xc|xp");
     try run("INSERT INTO al VALUES (9, 1, 'f')");
     try expect("SELECT id FROM ald ORDER BY id", "7;9");
