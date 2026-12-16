@@ -295,6 +295,10 @@ fn mergeReturning() !void {
     try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN NOT MATCHED BY SOURCE THEN UPDATE SET balance = 0 " ++
         "RETURNING WITH (OLD AS o, NEW AS n) merge_action() AS act, o.balance, n.balance, s.delta", "UPDATE|10|0|NULL");
     try expect("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED THEN DO NOTHING RETURNING *", "");
+    try run("CREATE TABLE mj (jid int, scat int)");
+    try run("INSERT INTO mj VALUES (2, 20), (5, 50)");
+    try expect("MERGE INTO mt t USING ms s INNER JOIN mj j ON s.sid = j.jid AND j.scat = 20 ON t.tid = s.sid " ++
+        "WHEN MATCHED THEN UPDATE SET balance = t.balance + j.scat RETURNING t.tid, t.balance, j.jid", "2|45|2");
     try fails("SELECT merge_action() FROM mt", "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
     try fails("MERGE INTO mt t USING ms s ON t.tid = s.sid WHEN MATCHED AND merge_action() = 'UPDATE' THEN DELETE",
         "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);

@@ -1436,8 +1436,12 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("USING");
             const block = try self.pool.newQuery();
             try self.fromItem(&self.pool.queries[block], .first);
+            // USING a joined table (the MERGE's own ON follows it).
+            var joined = false;
+            while (try self.joinClause(&self.pool.queries[block])) joined = true;
+            if (joined) self.pool.complex = true;
             const q = &self.pool.queries[block];
-            if (q.items[0].query == none) q.from = .{ .schema = q.items[0].schema, .name = q.items[0].name, .alias = q.items[0].alias };
+            if (q.items[0].query == none and !joined) q.from = .{ .schema = q.items[0].schema, .name = q.items[0].name, .alias = q.items[0].alias };
             try self.pool.pushTarget(q, .{ .star = true });
             out.source = block;
             try self.expectWord("ON");
