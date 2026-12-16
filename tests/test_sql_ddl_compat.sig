@@ -553,13 +553,13 @@ fn explainForms() !void {
     try exec("CREATE TABLE eb (id INT PRIMARY KEY, a_id INT, w TEXT)");
     try expect("EXPLAIN (COSTS OFF) SELECT 1", "Result");
     try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea", "Seq Scan on ea");
-    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea WHERE id = 1", "Index Scan using ea_pkey on ea");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea WHERE id = 1", "Index Scan using ea_pkey on ea;  Index Cond: (id = 1)");
     try expect("EXPLAIN (COSTS OFF) SELECT g, count(*) FROM ea GROUP BY g", "HashAggregate;  Group Key: g;  ->  Seq Scan on ea");
     try expect("EXPLAIN (COSTS OFF) SELECT count(*) FROM ea", "Aggregate;  ->  Seq Scan on ea");
-    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea UNION ALL SELECT * FROM ea", "Append;  ->  Seq Scan on ea;  ->  Seq Scan on ea");
-    try expect("EXPLAIN (COSTS OFF) SELECT ea.id FROM ea JOIN eb ON eb.a_id = ea.id ORDER BY 1 LIMIT 3", "Limit;  ->  Sort;        Sort Key: id;        ->  Nested Loop;              ->  Seq Scan on ea;              ->  Seq Scan on eb");
-    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea JOIN eb ON eb.a_id = ea.id FOR UPDATE", "LockRows;  ->  Nested Loop;        ->  Seq Scan on ea;        ->  Seq Scan on eb");
-    try expect("EXPLAIN SELECT * FROM ea", "Seq Scan on ea  (cost=0.00..0.00 rows=0 width=12)");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea UNION ALL SELECT * FROM ea", "Append;  ->  Seq Scan on ea;  ->  Seq Scan on ea ea_1");
+    try expect("EXPLAIN (COSTS OFF) SELECT ea.id FROM ea JOIN eb ON eb.a_id = ea.id ORDER BY 1 LIMIT 3", "Limit;  ->  Sort;        Sort Key: ea.id;        ->  Hash Join;              Hash Cond: (eb.a_id = ea.id);              ->  Seq Scan on eb;              ->  Hash;                    ->  Seq Scan on ea");
+    try expect("EXPLAIN (COSTS OFF) SELECT * FROM ea JOIN eb ON eb.a_id = ea.id FOR UPDATE", "LockRows;  ->  Hash Join;        Hash Cond: (eb.a_id = ea.id);        ->  Seq Scan on eb;        ->  Hash;              ->  Seq Scan on ea");
+    try expect("EXPLAIN SELECT * FROM ea", "Seq Scan on ea  (cost=0.00..30.40 rows=2040 width=12)");
     try exec("INSERT INTO ea VALUES (1, 1, 1), (2, 2, 1)");
     try expect("EXPLAIN ANALYZE SELECT * FROM ea", "Seq Scan on ea  (cost=0.00..0.00 rows=2 width=12) (actual time=0.000..0.000 rows=2.00 loops=1);Planning Time: 0.000 ms;Execution Time: 0.000 ms");
     try expect("EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, BUFFERS) SELECT g FROM ea WHERE v > 1", "Seq Scan on ea (actual time=0.000..0.000 rows=1.00 loops=1)");
