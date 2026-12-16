@@ -1539,7 +1539,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Statement-scoped scratch inside caller-owned database storage.
         /// WithCheckOption kinds of row security (WCO_RLS_*).
-        pub const SecurityKind = enum(u8) { insert, update, conflict, merge_update, merge_delete };
+        pub const SecurityKind = enum(u8) { insert, update, conflict, merge_update, merge_delete, merge_select };
         /// One row-security WithCheckOption: bound expression `id` over
         /// expansion[start..][0..len]; `policy` is the restrictive policy's
         /// catalog item + 1 (0: the permissive policies combined).
@@ -16928,10 +16928,7 @@ pub fn Database(comptime config: Config) type {
             const goal: struct { table: usize, command: CO.Command, reads: bool } = switch (bound.*) {
                 .insert => |*insert| .{ .table = insert.table, .command = .insert, .reads = insert.returning.count != 0 or insert.conflict.action == .update },
                 .update => |*update| .{ .table = update.table, .command = .update, .reads = update.where != ast.none or update.returning.count != 0 },
-                .merge => |*merge| {
-                    if (try self.checkRowSecurity(role, self.tables[merge.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
-                    return;
-                },
+                .merge => |*merge| return self.secureMerge(merge, source, snap),
                 .query => return self.secureQueryRows(snap),
                 else => return,
             };
@@ -16957,6 +16954,46 @@ pub fn Database(comptime config: Config) type {
             self.workspace.security_relation = relation;
             self.workspace.security_table = goal.table;
             self.workspace.security_check = self.workspace.security_parts[0].id;
+        }
+
+        /// MERGE under row security (rowsecurity.c, CMD_MERGE): the target's
+        /// SELECT policies filter the rows it reads; the action chosen for a
+        /// matched row checks the existing row against the UPDATE or DELETE
+        /// USING expressions (and SELECT's), an error rather than a skip;
+        /// new rows meet the UPDATE (and SELECT) or INSERT WITH CHECK ones.
+        /// The INSERT parts come first: they are the default kind, and an
+        /// UPDATE action runs with conflict_updating (the .update kind).
+        fn secureMerge(self: *Self, merge: *const B.Merge, source: []const u8, snap: Snapshot) Error!void {
+            const oid = self.tables[merge.table].oid;
+            if (!try self.checkRowSecurity(self.session.role, oid, self.session.row_security, snap)) return;
+            var length: usize = 0;
+            try self.securedSource(source, source, &length);
+            try self.securityParts(oid, merge.table, .insert, .insert, false, &length, snap);
+            try self.securityParts(oid, merge.table, .select, .merge_select, true, &length, snap);
+            try self.securityParts(oid, merge.table, .update, .merge_update, true, &length, snap);
+            try self.securityParts(oid, merge.table, .select, .merge_update, true, &length, snap);
+            try self.securityParts(oid, merge.table, .delete, .merge_delete, true, &length, snap);
+            try self.securityParts(oid, merge.table, .select, .merge_delete, true, &length, snap);
+            try self.securityParts(oid, merge.table, .update, .update, false, &length, snap);
+            try self.securityParts(oid, merge.table, .select, .update, true, &length, snap);
+            self.workspace.expansion_used = @max(self.workspace.expansion_used, length);
+            self.workspace.security_relation = merge.table;
+            self.workspace.security_table = merge.table;
+            self.workspace.security_check = self.workspace.security_parts[0].id;
+        }
+
+        /// A MERGE target row its SELECT policies let the statement see.
+        fn mergeVisible(self: *Self, ctx: *const E.Context, table_slot: usize, cells: *const E.Row) Error!bool {
+            if (!self.securedTarget(table_slot)) return true;
+            var sub = ctx.*;
+            sub.row = cells;
+            for (self.workspace.security_parts[0..self.workspace.security_part_count]) |*part| {
+                if (part.kind != .merge_select) continue;
+                sub.source = self.workspace.expansion[part.start..][0..part.len];
+                const verdict = try E.eval(&sub, part.id);
+                if (verdict != .boolean or !verdict.boolean) return false;
+            }
+            return true;
         }
 
         /// add_with_check_options: the permissive expressions of `command`
@@ -26055,6 +26092,7 @@ pub fn Database(comptime config: Config) type {
                     if (table.rows[target_row].newest == 0) continue;
                     const version = S.visibleAt(table, target_row, snap) orelse continue;
                     if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                    if (!try self.mergeVisible(&ctx, merge.table, S.borrowVersionRow(table, version, &row_scratch))) continue;
                     if (!try X.keep(&ctx, merge.on, S.borrowVersionRow(table, version, &row_scratch))) continue;
                     matched = true;
                     try self.mergeMatched(slot, &ctx, &row_scratch, merge, @intCast(target_row), version, false, snap);
@@ -26071,6 +26109,7 @@ pub fn Database(comptime config: Config) type {
                 if (table.rows[target_row].newest == 0) continue;
                 const version = S.visibleAt(table, target_row, snap) orelse continue;
                 if (merge.target_where != ast.none and !try X.keep(&ctx, merge.target_where, S.borrowVersionRow(table, version, &row_scratch))) continue;
+                if (!try self.mergeVisible(&ctx, merge.table, S.borrowVersionRow(table, version, &row_scratch))) continue;
                 var matched = false;
                 for (0..joined.list.count) |index| {
                     const row = X.rowAt(work, joined.list, index);
@@ -26109,10 +26148,14 @@ pub fn Database(comptime config: Config) type {
             const when = chosen orelse return;
             switch (when.action) {
                 .update => {
+                    try self.securityCheckKind(ctx, merge.table, cells, .merge_update);
                     const update: B.Update = .{ .table = merge.table, .values = when.values, .where = ast.none, .key = ast.none, .defaults = when.defaults, .generated = when.generated, .checks = merge.checks };
+                    self.conflict_updating = true;
+                    defer self.conflict_updating = false;
                     if (!try self.updateOne(slot, ctx, &update, row, goal, cells, snap)) return;
                 },
                 .delete => {
+                    try self.securityCheckKind(ctx, merge.table, cells, .merge_delete);
                     if (self.rowHooks(merge.table, routine_catalog.tg_delete, '4', snap) and !try self.beforeRow(merge.table, routine_catalog.tg_delete, null, cells, null, snap)) return;
                     try self.referencedChange(slot, merge.table, cells, null, snap);
                     if (!table.versions[goal].hasDeletion()) {

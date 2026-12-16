@@ -1307,6 +1307,31 @@ fn rowSecurity() !void {
     try as("ramsql");
     try expect("SELECT count(*) FROM tdd_rec1", "2");
     try run("DROP TABLE tdd_rec1, tdd_rec2");
+    // MERGE under row security: SELECT policies hide target rows (a
+    // hidden row is not matched), the chosen action checks the existing
+    // row against UPDATE / DELETE USING (an error, not a skip), new rows
+    // meet WITH CHECK.
+    try run("CREATE TABLE tdd_mt (id INTEGER, v INTEGER)");
+    try run("CREATE TABLE tdd_ms (id INTEGER, v INTEGER)");
+    try run("INSERT INTO tdd_mt VALUES (1, 10), (2, 20), (3, 30), (9, 90)");
+    try run("INSERT INTO tdd_ms VALUES (1, 11), (2, 21), (3, 31), (4, 41), (9, 91)");
+    try run("GRANT SELECT, INSERT, UPDATE, DELETE ON tdd_mt TO alice");
+    try run("GRANT SELECT ON tdd_ms TO alice");
+    try run("ALTER TABLE tdd_mt ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY mt_sel ON tdd_mt FOR SELECT USING (id < 9)");
+    try run("CREATE POLICY mt_upd ON tdd_mt FOR UPDATE USING (id <> 2) WITH CHECK (v < 100)");
+    try run("CREATE POLICY mt_del ON tdd_mt FOR DELETE USING (id = 3)");
+    try run("CREATE POLICY mt_ins ON tdd_mt FOR INSERT WITH CHECK (v < 50)");
+    try as("alice");
+    try run("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN MATCHED AND t.id = 1 THEN UPDATE SET v = s.v WHEN MATCHED AND t.id = 3 THEN DELETE WHEN NOT MATCHED AND s.id = 4 THEN INSERT VALUES (s.id, s.v)");
+    try expect("SELECT id, v FROM tdd_mt ORDER BY id", "1|11;2|20;4|41");
+    try failsMessage("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN MATCHED AND t.id = 2 THEN UPDATE SET v = 0", error.InsufficientPrivilege, "target row violates row-level security policy (USING expression) for table \"tdd_mt\"");
+    try failsMessage("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN MATCHED AND t.id = 1 THEN DELETE", error.InsufficientPrivilege, "target row violates row-level security policy (USING expression) for table \"tdd_mt\"");
+    try failsMessage("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN MATCHED AND t.id = 1 THEN UPDATE SET v = 500", error.InsufficientPrivilege, "new row violates row-level security policy for table \"tdd_mt\"");
+    try failsMessage("MERGE INTO tdd_mt t USING tdd_ms s ON t.id = s.id WHEN NOT MATCHED AND s.id = 9 THEN INSERT VALUES (s.id, s.v)", error.InsufficientPrivilege, "new row violates row-level security policy for table \"tdd_mt\"");
+    try as("ramsql");
+    try expect("SELECT id, v FROM tdd_mt ORDER BY id", "1|11;2|20;4|41;9|90");
+    try run("DROP TABLE tdd_mt, tdd_ms");
     try run("DROP TABLE tdd_own");
     try sameState();
     // Rejected statements change nothing.
@@ -1314,7 +1339,7 @@ fn rowSecurity() !void {
     try fails("UPDATE tdd_a SET id = id - 10", error.InsufficientPrivilege);
     try as("ramsql");
     try expect("SELECT v FROM tdd_a ORDER BY id", "10;21;NULL;61;701");
-    // COPY FROM and MERGE under row security are not provided (0A000).
+    // COPY FROM under row security is not provided (0A000).
     try as("alice");
     var info_ok = true;
     const copy_tx = try db.begin();
