@@ -1033,6 +1033,63 @@ fn extended(client: *Client, bytes: []const u8, state: *[5]u8) !bool {
     return failed;
 }
 
+/// A RowDescription body parses to exactly its length.
+fn wellFormedRowDescription(body: []const u8) !void {
+    try check(body.len >= 2);
+    const fields = @as(usize, body[0]) << 8 | body[1];
+    var at: usize = 2;
+    for (0..fields) |_| {
+        const end = std.mem.indexOfScalarPos(u8, body, at, 0) orelse return error.CopyContractFailed;
+        at = end + 1 + 18;
+    }
+    try check(at == body.len);
+}
+
+/// psql_pipeline: a Bind that fails (wrong parameter count), Sync, then
+/// the same statement bound right: one error, then a clean result.
+fn pipelineAfterFailedBind() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    var buffer: [512]u8 = undefined;
+    var used: usize = 0;
+    used += frame(buffer[used..], 'P', "\x00SELECT $1\x00\x00\x00").len;
+    used += frame(buffer[used..], 'B', "\x00\x00\x00\x00\x00\x00\x00\x00").len;
+    used += frame(buffer[used..], 'D', "P\x00").len;
+    used += frame(buffer[used..], 'E', "\x00\x00\x00\x00\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    used += frame(buffer[used..], 'P', "\x00SELECT $1\x00\x00\x00").len;
+    used += frame(buffer[used..], 'B', "\x00\x00\x00\x00\x00\x01\x00\x00\x00\x011\x00\x00").len;
+    used += frame(buffer[used..], 'D', "P\x00").len;
+    used += frame(buffer[used..], 'E', "\x00\x00\x00\x00\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    var at: usize = 0;
+    var errors: usize = 0;
+    var rows: usize = 0;
+    var descriptions: usize = 0;
+    while (at < used) {
+        const reply = try a.handle(buffer[at..used]);
+        try check(reply.consumed != 0);
+        var frames: Frames = .{ .bytes = output[0..reply.written] };
+        while (try frames.next()) |f| switch (f.tag) {
+            'E' => errors += 1,
+            'T' => {
+                try wellFormedRowDescription(f.body);
+                descriptions += 1;
+            },
+            'D' => {
+                try check(descriptions == 1);
+                rows += 1;
+            },
+            else => {},
+        };
+        at += reply.consumed;
+    }
+    try check(errors == 1 and descriptions == 1 and rows == 1);
+}
+
 /// pg_prepared_statements lists PREPAREd and named protocol statements
 /// (one namespace); Close and DEALLOCATE remove them.
 fn preparedStatements() !void {
@@ -1186,6 +1243,7 @@ pub fn main(init: std.process.Init) !void {
     try wideSlots();
     try postgresSemantics();
     try preparedStatements();
+    try pipelineAfterFailedBind();
     var report: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"pg-copy\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
