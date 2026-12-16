@@ -88,6 +88,13 @@ fn fails(source: []const u8, message: []const u8, detail: ?[]const u8, hint: ?[]
     }
 }
 
+/// The statement fails with `message` at 1-based byte `position`.
+fn failsAt(source: []const u8, message: []const u8, position: u32) !void {
+    try fails(source, message, null, null);
+    if (db.messages.position != position) std.debug.print("{s}\n  position {d}, want {d}\n", .{ source, db.messages.position, position });
+    try check(db.messages.position == position);
+}
+
 fn selectInto() !void {
     try run("CREATE TABLE si_src (a int, b text)");
     try run("INSERT INTO si_src VALUES (1, 'one'), (2, 'two'), (3, 'three')");
@@ -359,6 +366,13 @@ fn updateForms() !void {
     try fails("UPDATE uf_v20 SET b = b + 1", "cannot update view \"uf_v20\"", "Views that return set-returning functions are not automatically updatable.",
         "To enable updating the view, provide an INSTEAD OF UPDATE trigger or an unconditional ON UPDATE DO INSTEAD rule.");
     try expect("SELECT is_updatable FROM information_schema.views WHERE table_name = 'uf_v20'", "NO");
+    try failsAt("UPDATE uf SET a = v.* FROM (VALUES (100, 20)) AS v(i, j) WHERE uf.b = v.j", "column \"a\" is of type integer but expression is of type record", 19);
+    try failsAt("UPDATE uf SET (a, b) = (v.*) FROM (VALUES (21, 101)) AS v(i, j) WHERE uf.a = v.i",
+        "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression", 25);
+    try failsAt("INSERT INTO uf (a, b, a) VALUES (1, 2, 3)", "column \"a\" specified more than once", 23);
+    try run("CREATE TABLE uf_arr (f1 int, f2 int[])");
+    try failsAt("INSERT INTO uf_arr (f2[1], f2[2]) VALUES (1, DEFAULT)", "cannot set an array element to DEFAULT", 28);
+    try run("DROP TABLE uf_arr");
     try run("DROP TABLE uf CASCADE");
 }
 

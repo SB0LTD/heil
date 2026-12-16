@@ -10589,7 +10589,7 @@ pub fn Binder(comptime config: types.Config) type {
                         acc = assigned;
                         continue;
                     }
-                    if (context.node(assigned).kind == .default_value) return indirectDefault(context, template, valuesItemOffset(context, row, position));
+                    if (context.node(assigned).kind == .default_value) return indirectDefault(context, template, targetStart(context, template) orelse valuesItemOffset(context, row, position));
                     const definition = &entry.columns[column];
                     if (acc == none) acc = try nullOfColumn(context, definition);
                     acc = try indirectAssign(context, template, acc, assigned, definition);
@@ -10610,6 +10610,16 @@ pub fn Binder(comptime config: types.Config) type {
             const text = if (context.node(first).kind == .field_select) "cannot set a subfield to DEFAULT" else "cannot set an array element to DEFAULT";
             const builder = fail(context, error.UnsupportedStatement).message("{s}", .{text});
             return (if (offset != 0) builder.position(offset) else builder).raise();
+        }
+
+        /// The target column's offset in the column list (the ResTarget
+        /// location PostgreSQL's DEFAULT refusals point at).
+        fn targetStart(context: *const Context, tree: u16) ?usize {
+            var step = tree;
+            while (isIndirectStep(context.node(step))) step = indirectInner(context, step);
+            const base = context.node(step);
+            if ((base.kind != .column and base.kind != .null_literal) or base.name.len == 0 or base.name.span.start == 0) return null;
+            return identStart(base.name);
         }
 
         fn isIndirectStep(n: *const ast.Node) bool {
@@ -17799,8 +17809,16 @@ pub fn Binder(comptime config: types.Config) type {
                             .generated, .identity_always => return error.GeneratedAlways,
                             else => {},
                         }
+                        // Where the value starts, before typing rewrites it
+                        // (a `v.*` becomes its row).
+                        const start = expressionStart(context, assigned);
                         try typeExpr(context, &scope, assigned);
-                        out.values[column] = try assignment(context, assigned, &entry.columns[column]);
+                        out.values[column] = assignment(context, assigned, &entry.columns[column]) catch |err| {
+                            if (start) |offset| if (context.report) |report| {
+                                if (report.describes(err) and report.position == 0 and !(context.stored_source_start != 0 and offset >= context.stored_source_start)) report.at(offset);
+                            };
+                            return err;
+                        };
                     }
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security);
                     out.current_of = update.current_of;
