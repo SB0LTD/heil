@@ -13572,7 +13572,10 @@ pub fn Binder(comptime config: types.Config) type {
         fn applyAliases(context: *const Context, plan_id: u16, cte: *const Ast.Cte) Error!void {
             if (cte.columns.len == 0) return;
             const p = &plansOf(context).items[plan_id];
-            if (cte.columns.len > p.count) return error.InvalidColumnReference;
+            if (cte.columns.len > p.count) {
+                const name = toName(context, cte.name);
+                return failAt(context, error.InvalidColumnReference, identStart(cte.name)).message("WITH query \"{s}\" has {d} columns available but {d} columns specified", .{ name.slice(), p.count, cte.columns.len }).raise();
+            }
             for (context.pool.namesOf(cte.columns), 0..) |ident, index| p.names[index] = toName(context, ident);
         }
 
@@ -13583,7 +13586,8 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             if (plans.cte_len == config.ctes) return fail(context, over(context, .ctes, error.StatementTooComplex)).message("the statement has more than {d} WITH queries (the ctes limit)", .{config.ctes}).raise();
             const name = toName(context, cte.name);
-            for (local.ids[0..local.count]) |other| if (types.same(plans.ctes[other].name.slice(), name.slice())) return error.Syntax;
+            for (local.ids[0..local.count]) |other| if (types.same(plans.ctes[other].name.slice(), name.slice()))
+                return failAt(context, error.Syntax, identStart(cte.name)).message("WITH query name \"{s}\" specified more than once", .{name.slice()}).raise();
             const id: u8 = @intCast(plans.cte_len);
             plans.cte_len += 1;
             plans.ctes[id] = .{ .name = name };
@@ -13596,7 +13600,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const body = &context.pool.queries[cte.query];
             if (q.recursive and body.set_op == .@"union" and body.cte_count == 0) {
-                if (body.order_count != 0 or body.limit != 0xffffffffffffffff or body.offset != 0) return error.UnsupportedStatement;
+                try recursiveClauses(context, body);
                 const plan_id = try newPlan(context);
                 // The non-recursive term sees the query only to reject a
                 // reference to it (42P19).
@@ -13735,19 +13739,37 @@ pub fn Binder(comptime config: types.Config) type {
             plans.ctes[id].returning = returning.count != 0;
         }
 
-        /// The output column of `p` named by `node` (a name-only column node).
-        fn listedColumn(context: *const Context, p: *const Plan, count: usize, node: u16) Error!u16 {
-            const wanted = toName(context, context.node(node).name);
-            for (p.names[0..count], 0..) |*name, index| if (types.same(name.slice(), wanted.slice())) return @intCast(index);
-            // PostgreSQL: search/cycle column not in WITH query column list.
-            return error.Syntax;
+        /// checkWellFormedRecursion's clause checks on a recursive UNION
+        /// (0A000): ORDER BY, OFFSET, LIMIT and FOR UPDATE/SHARE.
+        fn recursiveClauses(context: *const Context, body: *const Ast.Select) Error!void {
+            const Check = struct { present: bool, what: []const u8, at: u16 };
+            const checks = [_]Check{
+                .{ .present = body.order_count != 0, .what = "ORDER BY", .at = if (body.order_count != 0) body.order[0].expr else none },
+                .{ .present = body.offset_present or body.offset != 0 or body.offset_expr != none, .what = "OFFSET", .at = body.offset_expr },
+                .{ .present = body.limit_present or body.limit != 0xffffffffffffffff or body.limit_expr != none, .what = "LIMIT", .at = body.limit_expr },
+                .{ .present = body.lock.strength != .none or body.lock.all_strength != .none, .what = "FOR UPDATE/SHARE", .at = none },
+            };
+            for (checks) |check| if (check.present) {
+                const builder = if (frameStart(context, check.at)) |start| failAt(context, error.UnsupportedStatement, start) else fail(context, error.UnsupportedStatement);
+                return builder.message("{s} in a recursive query is not implemented", .{check.what}).raise();
+            };
         }
 
-        fn searchListed(context: *const Context, p: *const Plan, count: usize, head: u16, out: *[config.columns]u16, used: *usize) Error!void {
+        /// The output column of `p` named by `node` (a name-only column node).
+        fn listedColumn(context: *const Context, p: *const Plan, count: usize, node: u16, clause: []const u8, location: u32) Error!u16 {
+            const wanted = toName(context, context.node(node).name);
+            for (p.names[0..count], 0..) |*name, index| if (types.same(name.slice(), wanted.slice())) return @intCast(index);
+            return failAt(context, error.Syntax, location).message("{s} column \"{s}\" not in WITH query column list", .{ clause, wanted.slice() }).raise();
+        }
+
+        fn searchListed(context: *const Context, p: *const Plan, count: usize, head: u16, out: *[config.columns]u16, used: *usize, clause: []const u8, location: u32) Error!void {
             var node = head;
             while (node != none) : (node = context.node(node).next) {
-                const column = try listedColumn(context, p, count, node);
-                for (out[0..used.*]) |other| if (other == column) return error.DuplicateColumn;
+                const column = try listedColumn(context, p, count, node, clause, location);
+                for (out[0..used.*]) |other| if (other == column) {
+                    const wanted = toName(context, context.node(node).name);
+                    return failAt(context, error.DuplicateColumn, location).message("{s} column \"{s}\" specified more than once", .{ clause, wanted.slice() }).raise();
+                };
                 if (used.* == config.columns) return over(context, .columns, error.ColumnCapacity);
                 out[used.*] = column;
                 used.* += 1;
@@ -13784,7 +13806,7 @@ pub fn Binder(comptime config: types.Config) type {
             var names: [3]V.Name = undefined;
             var name_count: usize = 0;
             if (cte.search.present) {
-                try searchListed(context, p, user, cte.search.columns, &def.search_columns, &def.search_count);
+                try searchListed(context, p, user, cte.search.columns, &def.search_columns, &def.search_count, "search", cte.search.location);
                 for (def.search_columns[0..def.search_count]) |column| if (!searchKeyType(p.tys[column])) return error.UnsupportedStatement;
                 names[name_count] = toName(context, cte.search.set);
                 name_count += 1;
@@ -13793,8 +13815,12 @@ pub fn Binder(comptime config: types.Config) type {
             }
             var mark_ty: ast.Type = .boolean;
             if (cte.cycle.present) {
-                try searchListed(context, p, user, cte.cycle.columns, &def.cycle_columns, &def.cycle_count);
-                for (def.cycle_columns[0..def.cycle_count]) |column| if (p.tys[column] == .json) return error.UndefinedFunction;
+                try searchListed(context, p, user, cte.cycle.columns, &def.cycle_columns, &def.cycle_count, "cycle", cte.cycle.location);
+                // The cycle columns are compared for equality (42883).
+                for (def.cycle_columns[0..def.cycle_count]) |column| switch (p.tys[column]) {
+                    .json, .point, .box, .xml => return fail(context, error.UndefinedFunction).message("could not identify an equality operator for type {s}", .{typeDisplayName(p.tys[column])}).raise(),
+                    else => {},
+                };
                 names[name_count] = toName(context, cte.cycle.mark);
                 names[name_count + 1] = toName(context, cte.cycle.path);
                 name_count += 2;
@@ -13804,9 +13830,14 @@ pub fn Binder(comptime config: types.Config) type {
                     var scope: Scope = .{};
                     var common: ast.Type = .unknown;
                     for (marks) |mark| {
+                        // Located before typing folds the literal.
+                        const at = frameStart(context, mark);
                         try typeExpr(context, &scope, mark);
-                        // PostgreSQL: CYCLE types %s and %s cannot be matched.
-                        try unifyInto(&common, context.node(mark).ty);
+                        const before = common;
+                        unifyInto(&common, context.node(mark).ty) catch |err| {
+                            const builder = if (at) |start| failAt(context, err, start) else fail(context, err);
+                            return builder.message("CYCLE types {s} and {s} cannot be matched", .{ typeDisplayName(before), typeDisplayName(context.node(mark).ty) }).raise();
+                        };
                     }
                     if (common == .unknown) common = .text;
                     for (marks) |mark| if (context.node(mark).ty == .unknown) try coerce(context, mark, common);
@@ -13821,12 +13852,37 @@ pub fn Binder(comptime config: types.Config) type {
                     def.mark_default = .{ .boolean = false };
                 }
             }
-            for (names[0..name_count], 0..) |*name, index| {
-                for (p.names[0..user]) |*column| if (types.same(column.slice(), name.slice())) return error.Syntax;
-                for (names[0..index]) |*other| if (types.same(other.slice(), name.slice())) return error.Syntax;
+            // transformWithClause's name checks (42601), in its order.
+            const Role = struct { label: []const u8, location: u32 };
+            var roles: [3]Role = undefined;
+            {
+                var at: usize = 0;
+                if (cte.search.present) {
+                    roles[at] = .{ .label = "search sequence", .location = cte.search.location };
+                    at += 1;
+                }
+                if (cte.cycle.present) {
+                    roles[at] = .{ .label = "cycle mark", .location = cte.cycle.location };
+                    roles[at + 1] = .{ .label = "cycle path", .location = cte.cycle.location };
+                }
+            }
+            if (cte.search.present) for (p.names[0..user]) |*column| if (types.same(column.slice(), names[0].slice()))
+                return failAt(context, error.Syntax, cte.search.location).message("search sequence column name \"{s}\" already used in WITH query column list", .{names[0].slice()}).raise();
+            if (cte.cycle.present) {
+                const first = name_count - 2;
+                for (names[first..name_count], roles[first..name_count]) |*name, role| for (p.names[0..user]) |*column| if (types.same(column.slice(), name.slice()))
+                    return failAt(context, error.Syntax, role.location).message("{s} column name \"{s}\" already used in WITH query column list", .{ role.label, name.slice() }).raise();
+                if (types.same(names[first].slice(), names[first + 1].slice()))
+                    return failAt(context, error.Syntax, cte.cycle.location).message("cycle mark column name and cycle path column name are the same", .{}).raise();
+                if (cte.search.present) for (names[first..name_count], roles[first..name_count]) |*name, role| if (types.same(names[0].slice(), name.slice()))
+                    return failAt(context, error.Syntax, cte.search.location).message("search sequence column name and {s} column name are the same", .{role.label}).raise();
             }
             const left = &plans.items[p.left];
             const right = &plans.items[p.right];
+            const left_query = &context.pool.queries[context.pool.queries[cte.query].left];
+            const right_query = &context.pool.queries[context.pool.queries[cte.query].right];
+            if (left_query.set_op != .none) return fail(context, error.Syntax).message("with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT", .{}).raise();
+            if (right_query.set_op != .none) return fail(context, error.Syntax).message("with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT", .{}).raise();
             if (left.set_op != .none or left.values != none or left.function != none or left.window_count != 0 or left.width != left.count) return error.UnsupportedStatement;
             if (right.set_op != .none or right.grouped or right.distinct != .none or right.order_count != 0 or right.window_count != 0 or right.width != right.count or right.general_join) return error.UnsupportedStatement;
             var reference: ?usize = null;
@@ -13834,7 +13890,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (reference != null) return error.UnsupportedStatement;
                 reference = index;
             };
-            const working = reference orelse return error.UnsupportedStatement;
+            const working = reference orelse return fail(context, error.Syntax).message("with a SEARCH or CYCLE clause, the recursive reference to WITH query \"{s}\" must be at the top level of its right-hand SELECT", .{def.name.slice()}).raise();
             // Final positions (PostgreSQL's): the user columns, [sequence]
             // [mark, path], then hidden: the sequence key, the path key, the
             // parent link and the row handle (T133, B11 wave 5 proc-tx).
@@ -16408,7 +16464,8 @@ pub fn Binder(comptime config: types.Config) type {
                     source.plan = rel.plan;
                     plans.ctes[cte].referenced = true;plans.ctes[cte].references+=1;
                     // PostgreSQL: WITH query "x" does not have a RETURNING clause.
-                    if (plans.ctes[cte].dml != no_dml and !plans.ctes[cte].returning) return error.UnsupportedStatement;
+                    if (plans.ctes[cte].dml != no_dml and !plans.ctes[cte].returning)
+                        return failAt(context, error.UnsupportedStatement, identStart(item.name)).message("WITH query \"{s}\" does not have a RETURNING clause", .{plans.ctes[cte].name.slice()}).raise();
                     inheritOuter(&plans.items[id], &plans.items[rel.plan]);
                 } else if (transitionOf(context, item)) |code| {
                     rel.plan = try bindTransition(context, code);

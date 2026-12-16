@@ -1783,6 +1783,8 @@ pub fn Ast(comptime config: types.Config) type {
 
         pub const SearchClause = struct {
             present: bool = false,
+            /// Statement offset of SEARCH (its errors' position).
+            location: u32 = 0,
             breadth: bool = false,
             /// Column nodes (names only) linked by `next`.
             columns: u16 = none,
@@ -1791,6 +1793,8 @@ pub fn Ast(comptime config: types.Config) type {
 
         pub const CycleClause = struct {
             present: bool = false,
+            /// Statement offset of CYCLE (its errors' position).
+            location: u32 = 0,
             columns: u16 = none,
             mark: Ident = .{},
             /// TO / DEFAULT values (none: boolean true / false).

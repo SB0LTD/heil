@@ -4469,6 +4469,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// after a WITH entry (B11). Columns are name-only nodes.
         fn searchCycle(self: *Self, cte: *Ast.Cte) Error!void {
             if (self.rawWord("search")) {
+                cte.search.location = @intCast(self.current.start);
                 try self.advance();
                 if (self.rawWord("breadth")) {
                     cte.search.breadth = true;
@@ -4482,6 +4483,7 @@ pub fn Parser(comptime config: types.Config) type {
                 cte.search.present = true;
             }
             if (self.isWord("CYCLE")) {
+                cte.cycle.location = @intCast(self.current.start);
                 try self.advance();
                 cte.cycle.columns = try self.nameList();
                 try self.expectWord("SET");

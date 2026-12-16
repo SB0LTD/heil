@@ -148,10 +148,33 @@ fn fixedClock() ?i64 {
     return 830000000000000;
 }
 
+fn withQueries() !void {
+    try db.execute("CREATE TABLE graph(f INTEGER, t INTEGER, label TEXT)", &result);
+    try db.execute("INSERT INTO graph VALUES (1, 2, 'a'), (2, 3, 'b'), (3, 1, 'c')", &result);
+    const head = "WITH RECURSIVE sg(f, t, label) AS (SELECT * FROM graph g UNION ALL SELECT g.* FROM graph g, sg WHERE g.f = sg.t) ";
+    try fails(head ++ "SEARCH DEPTH FIRST BY foo, t SET seq SELECT * FROM sg", "search column \"foo\" not in WITH query column list", "SEARCH", null);
+    try fails(head ++ "SEARCH DEPTH FIRST BY f, t SET label SELECT * FROM sg", "search sequence column name \"label\" already used in WITH query column list", "SEARCH", null);
+    try fails(head ++ "SEARCH DEPTH FIRST BY f, t, f SET seq SELECT * FROM sg", "search column \"f\" specified more than once", "SEARCH", null);
+    try fails(head ++ "CYCLE foo SET c USING p SELECT * FROM sg", "cycle column \"foo\" not in WITH query column list", "CYCLE", null);
+    try fails(head ++ "CYCLE f, t SET c TO true DEFAULT 55 USING p SELECT * FROM sg", "CYCLE types boolean and integer cannot be matched", "55", null);
+    try fails(head ++ "CYCLE f, t SET label USING p SELECT * FROM sg", "cycle mark column name \"label\" already used in WITH query column list", "CYCLE", null);
+    try fails(head ++ "CYCLE f, t SET c USING label SELECT * FROM sg", "cycle path column name \"label\" already used in WITH query column list", "CYCLE", null);
+    try fails(head ++ "CYCLE f, t SET foo USING foo SELECT * FROM sg", "cycle mark column name and cycle path column name are the same", "CYCLE", null);
+    try fails(head ++ "SEARCH DEPTH FIRST BY f SET foo CYCLE f SET foo USING p SELECT * FROM sg", "search sequence column name and cycle mark column name are the same", "SEARCH", null);
+    try fails("WITH RECURSIVE sg(f, t, label) AS (SELECT * FROM graph UNION ALL SELECT * FROM graph UNION ALL SELECT g.* FROM graph g, sg WHERE g.f = sg.t) SEARCH DEPTH FIRST BY f SET seq SELECT * FROM sg", "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT", null, null);
+    try fails("WITH x(n, b) AS (SELECT 1) SELECT * FROM x", "WITH query \"x\" has 1 columns available but 2 columns specified", "x(n", null);
+    try fails("WITH x AS (SELECT 1), x AS (SELECT 2) SELECT * FROM x", "WITH query name \"x\" specified more than once", "x AS (SELECT 2", null);
+    try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x ORDER BY 1) SELECT * FROM x", "ORDER BY in a recursive query is not implemented", "1) SELECT", null);
+    try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM x LIMIT 10 OFFSET 1) SELECT * FROM x", "OFFSET in a recursive query is not implemented", null, null);
+    try fails("WITH t AS (INSERT INTO graph VALUES (9, 9, 'z')) SELECT * FROM t", "WITH query \"t\" does not have a RETURNING clause", null, null);
+    try rows(head ++ "CYCLE f, t SET c USING p SELECT f, c FROM sg WHERE c ORDER BY f", &.{ "1|t", "2|t", "3|t" });
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
     try placement();
     try ranges();
+    try withQueries();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
