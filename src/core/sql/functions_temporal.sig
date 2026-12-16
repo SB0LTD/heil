@@ -353,14 +353,9 @@ pub fn intervalPart(field: Field, value: temporal.Interval, numeric: bool) Error
         .epoch => blk: {
             const months: i64 = value.months;
             const seconds = (@as(i64, 4 * 365 + 1) * @divTrunc(months, 12) + 4 * 30 * @rem(months, 12) + 4 * @as(i64, value.days)) * (86400 / 4);
-            if (numeric) {
-                const scaled = @mulWithOverflow(seconds, 1000000);
-                if (scaled[1] == 0) {
-                    const total = @addWithOverflow(scaled[0], value.us);
-                    if (total[1] == 0) break :blk .{ .decimal = .{ .value = total[0], .scale = 6 } };
-                }
-                return error.DatetimeFieldOverflow;
-            }
+            // Exact in i128: |seconds| < 2^57, so seconds * 10^6 + us fits.
+            if (numeric) break :blk .{ .decimal = .{ .value = @as(i128, seconds) * 1000000 + value.us, .scale = 6 } };
+
             var result = @as(f64, @floatFromInt(value.us)) / 1000000.0;
             result += (365.25 * 86400.0) * @as(f64, @floatFromInt(@divTrunc(months, 12)));
             result += (30.0 * 86400.0) * @as(f64, @floatFromInt(@rem(months, 12)));

@@ -774,7 +774,14 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                         .timetz => |value| times.timePart(field, value.us, value.zone, numeric_result) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "time with time zone"),
                         else => unreachable,
                     };
-                    return if (numeric_result) partCell(part) else floatPart(part);
+                    // A result wider than this build's numeric: PostgreSQL's
+                    // numeric overflow ("value out of range: overflow").
+                    return if (numeric_result) partCell(part) catch |err| {
+                        if (err != error.NumericCapacity) return err;
+                        if (ctx.session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("value out of range: overflow", .{});
+                        return error.NumericValueOutOfRange;
+                    } else floatPart(part);
+
                 },
                 .date_trunc, .date_trunc_tz => {
                     const field = times.decodeField(textOf(&cells[0]), false);
