@@ -922,6 +922,18 @@ fn identityOptionLists() !void {
 
 // ---- Messages: system columns, schemas, casts, FDWs, sequences (tableddl lane)
 
+/// Engine faults the regression replay hit: INSERT ... SELECT through
+/// subscripted targets (more targets than columns), and target lists
+/// longer than the build's columns.
+fn insertTargetBounds() !void {
+    reset();
+    try run("CREATE TABLE ia (id text, f int[])");
+    try run("INSERT INTO ia (f[1], f[2], id) SELECT '1', '2', 'x'");
+    try expect("SELECT id, f FROM ia", "x|{1,2}");
+    try rejects("INSERT INTO ia (f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]) SELECT 1, 2, 3, 4, 5, 6, 7, 8, 9", error.ColumnCapacity, "SELECT count(*) FROM ia", "1");
+    try sameState(&.{"SELECT id, f FROM ia"});
+}
+
 fn tableddlMessages() !void {
     reset();
     const tables = "SELECT count(*) FROM pg_class WHERE relname LIKE 'm%'";
@@ -1002,6 +1014,7 @@ fn tableddlMessages() !void {
 }
 
 pub fn main() !void {
+    try insertTargetBounds();
     try tableddlMessages();
     try identityOptionLists();
     try relationSettings();

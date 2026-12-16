@@ -10790,7 +10790,19 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = if (targets.indirect) targets.count else out.count;
             if (p.count != wanted) return insertCountError(context, columns, wanted, p.count, none);
             for (0..p.count) |position| if (p.tys[position] == .unknown) {
-                try castColumn(context, root, position, types.typeOfData(entry.columns[out.mapping[position]].data_type));
+                // An indirect target list counts targets, not columns: a
+                // plain target takes its column's type; a subscripted or
+                // field target's literal stays for its assignment.
+                const column = if (targets.indirect) targets.columns[position] else out.mapping[position];
+                if (column >= entry.column_count) return error.ColumnNotFound;
+                const column_type = types.typeOfData(entry.columns[column].data_type);
+                // A subscripted target takes the array's element type
+                // (transformAssignmentIndirection); a field target keeps
+                // its literal for the assignment.
+                const target_type = if (targets.indirect and targets.templates[position] != none)
+                    (if (types.isArray(column_type)) types.elementType(column_type) orelse continue else continue)
+                else column_type;
+                try castColumn(context, root, position, target_type);
             };
             try resolveUnknown(context, root);
             if (targets.indirect) {
@@ -17673,6 +17685,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (insert.source == .values) try variableValueStars(context, insert.rows);
                     if (insert.explicit_columns) {
                         var templates: [config.columns]u16 = @splat(none);
+                        // More targets than the build's columns (repeated
+                        // subscripted targets): refused, not overrun.
+                        if (context.pool.namesOf(insert.columns).len > config.columns) return over(context, .columns, error.ColumnCapacity);
                         var carrier = insert.indirection;
                         while (carrier != none) : (carrier = context.node(carrier).next) templates[@intCast(context.node(carrier).integer)] = context.node(carrier).a;
                         for (context.pool.namesOf(insert.columns), 0..) |ident, position| {
