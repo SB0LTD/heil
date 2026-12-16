@@ -4094,7 +4094,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// CREATE TABLE ... AS query [WITH [NO] DATA].
         fn createAs(self: *Self, initial: Ast.CreateTable) Error!Ast.CreateTable {
             var out = initial;
-            if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
+            if (!self.isWord("SELECT") and !self.isWord("WITH") and !self.isWord("VALUES") and !self.isWord("TABLE") and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
             out.as_query = try self.query();
             out.with_data = try self.withData();
             try self.finish();
