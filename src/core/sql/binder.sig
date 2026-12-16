@@ -7766,9 +7766,10 @@ pub fn Binder(comptime config: types.Config) type {
             var right = context.node(n.b).b;
             var l = left; var r = right;
             while (l != none and r != none) { l = context.node(l).next; r = context.node(r).next; }
-            if (l != none or r != none) return error.Syntax;
+            if (l != none or r != none) return fail(context, error.Syntax).message("unequal number of entries in row expressions", .{}).raise();
             if (left == none) {
-                if (n.op != .is_distinct and n.op != .is_not_distinct) return error.UnsupportedStatement;
+                if (n.op != .is_distinct and n.op != .is_not_distinct) return fail(context, error.UnsupportedStatement).message("cannot compare rows of zero length", .{}).raise();
+
                 n.* = .{ .kind = .bool_literal, .boolean = n.op == .is_not_distinct, .ty = .boolean, .constant = true, .next = n.next, .name = n.name };
                 return;
             }
@@ -8736,6 +8737,14 @@ pub fn Binder(comptime config: types.Config) type {
                         n.a = try convert(context, n.a, result, typmod, .implicit);
                         n.b = try convertListTyped(context, n.b, result, typmod);
                     } else {
+                        if (result == .record and context.node(n.a).ty == .record and context.node(n.a).typmod > 0) {
+                            // A composite value IN (ROW(...), ...): record_eq's
+                            // column checks against each row constructor.
+                            item = n.b;
+                            while (item != none) : (item = context.node(item).next) {
+                                if (context.node(item).kind == .row_constructor and context.node(item).typmod <= 0) try sameFieldTypes(context, item, @intCast(context.node(n.a).typmod), true);
+                            }
+                        }
                         n.a = try convert(context, n.a, result, -1, .implicit);
                         n.b = try convertList(context, n.b, result);
                     }
@@ -8743,6 +8752,7 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = isConstant(context, n.a) and listConstant(context, n.b);
                 },
                 .like => {
+
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
                     try coerce(context, n.a, .text);
@@ -10920,6 +10930,16 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!found and types.same(field.name, wanted.slice())) {
                         item = assigned;
                         found = true;
+                        // transformAssignmentIndirection's 42804 for a field.
+                        const from = context.node(assigned).ty;
+                        const target: struct { ty: ast.Type, typmod: i32 } = if (types.oidType(field.oid, field.typmod)) |typed| .{ .ty = typed.ty, .typmod = typed.typmod } else .{ .ty = .record, .typmod = @intCast(field.oid) };
+                        if (from != .unknown and from != .record and (target.ty == .record or !value.castable(from, target.ty, .assignment))) {
+                            const leaf = context.node(base);
+                            const builder = if (leaf.kind == .column and leaf.name.len != 0) failAt(context, error.TypeMismatch, identStart(leaf.name)) else fail(context, error.TypeMismatch);
+                            return builder.message("subfield \"{s}\" is of type {s} but expression is of type {s}", .{ field.name, valueTypeName(context, target.ty, target.typmod), typeDisplayName(from) }).hint("You will need to rewrite or cast the expression.", .{}).raise();
+                        }
+
+
                     } else {
                         const copy = if (!container_used) container else try cloneTree(context, container);
                         container_used = true;
@@ -11046,6 +11066,14 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn compositeCatalog(context: *const Context) ?*const catalog_objects.Objects(config) {
             return context.composite_types orelse context.user_type_catalog;
+        }
+
+        /// format_type's name of a value type: a composite type's own name.
+        fn valueTypeName(context: *const Context, ty: ast.Type, typmod: i32) []const u8 {
+            if (ty == .record and typmod > 0) if (compositeCatalog(context)) |user_types| {
+                if (user_types.byOid(.composite_type, @intCast(typmod), context.snapshot)) |index| return user_types.items[index].name.slice();
+            };
+            return typeDisplayName(ty);
         }
 
         /// The fields of composite type `oid` (catalog_objects layout).
@@ -11407,8 +11435,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (left.typmod > 0 and right.typmod > 0) return sameLayouts(context, @intCast(left.typmod), @intCast(right.typmod));
             // A row constructor beside a composite value keeps its own
             // field types: record_eq needs the same column types (42804).
-            if (left.typmod > 0 and right.kind == .row_constructor) return sameFieldTypes(context, b.*, @intCast(left.typmod));
-            if (right.typmod > 0 and left.kind == .row_constructor) return sameFieldTypes(context, a.*, @intCast(right.typmod));
+            if (left.typmod > 0 and right.kind == .row_constructor) return sameFieldTypes(context, b.*, @intCast(left.typmod), true);
+            if (right.typmod > 0 and left.kind == .row_constructor) return sameFieldTypes(context, a.*, @intCast(right.typmod), false);
             if (left.kind == .row_constructor) try anonymousFields(context, a.*);
             if (right.kind == .row_constructor) try anonymousFields(context, b.*);
         }
@@ -11499,28 +11527,50 @@ pub fn Binder(comptime config: types.Config) type {
         fn sameLayouts(context: *const Context, left: u32, right: u32) Error!void {
             var a = rowFields(context, left) orelse return error.UndefinedObject;
             var b = rowFields(context, right) orelse return error.UndefinedObject;
+            var column: usize = 0;
             while (a.next()) |x| {
-                const y = b.next() orelse return error.TypeMismatch;
-                if (x.oid != y.oid) return error.TypeMismatch;
+                column += 1;
+                const y = b.next() orelse return recordColumnCount(context);
+                if (x.oid != y.oid) return dissimilarColumns(context, fieldTypeName(x.oid, x.typmod), fieldTypeName(y.oid, y.typmod), column);
             }
-            if (b.next() != null) return error.TypeMismatch;
+            if (b.next() != null) return recordColumnCount(context);
+        }
+
+        fn fieldTypeName(oid: u32, typmod: i32) []const u8 {
+            const typed = types.oidType(oid, typmod) orelse return "record";
+            return typeDisplayName(typed.ty);
+        }
+
+        /// record_cmp / record_eq: "cannot compare dissimilar column types".
+        noinline fn dissimilarColumns(context: *const Context, left: []const u8, right: []const u8, column: usize) Error {
+            return fail(context, error.TypeMismatch).message("cannot compare dissimilar column types {s} and {s} at record column {d}", .{ left, right, column }).raise();
+        }
+
+        noinline fn recordColumnCount(context: *const Context) Error {
+            return fail(context, error.TypeMismatch).message("cannot compare record types with different numbers of columns", .{}).raise();
         }
 
         /// A row constructor compared with composite type `oid`: its fields
         /// must have the field types (record_eq's 42804 otherwise; an
         /// untyped field is `unknown`). The row then takes the type.
-        fn sameFieldTypes(context: *const Context, id: u16, oid: u32) Error!void {
+        fn sameFieldTypes(context: *const Context, id: u16, oid: u32, composite_left: bool) Error!void {
             var fields = rowFields(context, oid) orelse return error.UndefinedObject;
             const row = context.node(id);
             var item = row.b;
+            var column: usize = 0;
             while (fields.next()) |field| {
-                if (item == none) return error.TypeMismatch;
+                column += 1;
+                if (item == none) return recordColumnCount(context);
                 const field_type = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 const value_type = context.node(item).ty;
-                if (value_type != field_type.ty and !(value.integral(value_type) and value_type == field_type.ty)) return error.TypeMismatch;
+                if (value_type != field_type.ty and !(value.integral(value_type) and value_type == field_type.ty)) {
+                    const named = typeDisplayName(field_type.ty);
+                    const given = typeDisplayName(value_type);
+                    return if (composite_left) dissimilarColumns(context, named, given, column) else dissimilarColumns(context, given, named, column);
+                }
                 item = context.node(item).next;
             }
-            if (item != none) return error.TypeMismatch;
+            if (item != none) return recordColumnCount(context);
             return coerceRowTo(context, id, oid, .implicit);
         }
 

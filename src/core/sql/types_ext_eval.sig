@@ -53,7 +53,7 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             const b = &args.cells[1];
             if (n.func == .ext_op or n.func == .geo_call) if (geo_ops.decode(n.integer)) |which| return geoOps(ctx, which, &args);
             return switch (n.func) {
-                .ext_op => if (a.* == .multirange or b.* == .multirange) multirangeOperator(@enumFromInt(n.integer), a, b) else operator(@enumFromInt(n.integer), a, b, args.count, n.ty),
+                .ext_op => if (a.* == .multirange or b.* == .multirange) multirangeOperator(@enumFromInt(n.integer), a, b) else operator(@enumFromInt(n.integer), a, b, args.count, n.ty) catch |err| return networkFailure(ctx, err, @enumFromInt(n.integer), a),
                 .geo_call => geometryCall(ctx, @enumFromInt(n.integer), &args),
                 .multirange_of => value.Io(config).multirangeOf(a, n.ty),
                 .range_merge => blk: {
@@ -85,9 +85,12 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     var buffer: [64]u8 = undefined;
                     break :blk textCell(if (a.inet.cidr) network.abbrevCidr(&a.inet, &buffer) else network.format(&a.inet, false, &buffer));
                 },
-                .set_masklen => .{ .inet = try network.setMasklen(&a.inet, b.integer) },
+                .set_masklen => .{ .inet = network.setMasklen(&a.inet, b.integer) catch |err| {
+                    if (ctx.session.report) |report| _ = report.begin(err).message("invalid mask length: {d}", .{b.integer});
+                    return err;
+                } },
                 .hostmask => .{ .inet = network.hostmask(&a.inet) },
-                .inet_merge => .{ .inet = try network.merge(&a.inet, &b.inet) },
+                .inet_merge => .{ .inet = network.merge(&a.inet, &b.inet) catch |err| return described(ctx, err, error.InvalidParameterValue, "cannot merge addresses from different families") },
                 .inet_same_family => .{ .boolean = a.inet.family == b.inet.family },
                 .macaddr8_set7bit => blk: {
                     var out = a.macaddr8;
@@ -604,7 +607,25 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             }
         }
 
+        /// network.c's messages for the inet / macaddr operators.
+        noinline fn networkFailure(ctx: *const E.Context, err: Error, op: ast.Op, a: *const V.Cell) Error {
+            const report = ctx.session.report orelse return err;
+            if (report.describes(err)) return err;
+            if (a.* != .inet) return err;
+            switch (err) {
+                error.NumericValueOutOfRange => _ = report.begin(err).message("result is out of range", .{}),
+                error.InvalidParameterValue => _ = report.begin(err).message("{s}", .{switch (op) {
+                    .bit_and => "cannot AND inet values of different sizes",
+                    .bit_or => "cannot OR inet values of different sizes",
+                    else => "cannot subtract inet values of different sizes",
+                }}),
+                else => {},
+            }
+            return err;
+        }
+
         /// `err`, with PostgreSQL's message when it is `which`.
+
         fn described(ctx: *const E.Context, err: Error, which: Error, comptime message: []const u8) Error {
             if (err == which) if (ctx.session.report) |report| {
                 _ = report.begin(err).message(message, .{});

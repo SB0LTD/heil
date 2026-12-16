@@ -995,7 +995,7 @@ pub fn Io(comptime config: types.Config) type {
             try stack_guard.check();
             var at: usize = 0;
             while (at < input.len and record_module.space(input[at])) at += 1;
-            if (at >= input.len or input[at] != '(') return error.InvalidTextRepresentation;
+            if (at >= input.len or input[at] != '(') return malformedRecord(session, input, "Missing left parenthesis.");
             at += 1;
             var out: V.Text = .{};
             var builder = try V.Records.Builder.begin(&out, oid);
@@ -1004,13 +1004,14 @@ pub fn Io(comptime config: types.Config) type {
             while (fields.next()) |field| {
                 if (!first) {
                     // A missing comma: too few columns.
-                    if (at >= input.len or input[at] != ',') return error.InvalidTextRepresentation;
+                    if (at >= input.len) return malformedRecord(session, input, "Unexpected end of input.");
+                    if (input[at] != ',') return malformedRecord(session, input, "Too few columns.");
                     at += 1;
                 }
                 first = false;
                 const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 const data_type = types.dataTypeOf(typed.ty);
-                const scanned = try record_module.scanField(input, &at, scratch);
+                const scanned = record_module.scanField(input, &at, scratch) catch |err| return if (err == error.InvalidTextRepresentation) malformedRecord(session, input, "Unexpected end of input.") else err;
                 const cell: V.Cell = if (scanned.null_value) .null_value else if (typed.ty == .record) blk: {
                     // A nested composite field (records lane).
                     if (level >= V.record_depth) return error.StatementTooComplex;
@@ -1019,11 +1020,18 @@ pub fn Io(comptime config: types.Config) type {
                 } else parse(typed.ty, field.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
                 try builder.append(data_type, if (typed.ty == .record) typed.typmod else field.typmod, &cell);
             }
-            if (at >= input.len or input[at] != ')') return error.InvalidTextRepresentation;
+            if (at >= input.len) return malformedRecord(session, input, "Unexpected end of input.");
+            if (input[at] != ')') return malformedRecord(session, input, "Too many columns.");
             at += 1;
             while (at < input.len and record_module.space(input[at])) at += 1;
-            if (at != input.len) return error.InvalidTextRepresentation;
+            if (at != input.len) return malformedRecord(session, input, "Junk after right parenthesis.");
             return .{ .record = out };
+        }
+
+        /// record_in's 22P02: malformed record literal: "<input>" + DETAIL.
+        noinline fn malformedRecord(session: *const Session, input: []const u8, detail: []const u8) Error {
+            if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("malformed record literal: \"{s}\"", .{input}).detail("{s}", .{detail});
+            return error.InvalidTextRepresentation;
         }
 
         /// A record field (or range bound) its type's input function
