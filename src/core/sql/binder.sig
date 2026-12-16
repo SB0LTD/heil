@@ -7944,6 +7944,9 @@ pub fn Binder(comptime config: types.Config) type {
             const cast = P.parseCastTargetAt(context.source, start, end, context.pool, n.b) catch return false;
             const target = context.node(cast).*;
             if (target.kind != .cast) return false;
+            // A user type name stays a function call (42883 when no such
+            // function): only built-in type names read as casts here.
+            if (target.cast_type == .unknown) return false;
             const next = n.next;
             n.* = target;
             n.next = next;
@@ -17387,8 +17390,10 @@ pub fn Binder(comptime config: types.Config) type {
         fn plainTableDefinition(pool: *const Ast.Pool, create: *const Ast.CreateTable) bool {
             // A temporary table is owned like a permanent one (F531): its
             // owner record is never durable.
-            if (create.as_query != none or create.like != null or create.inherits != null or
-                create.partition_by != .none or create.partition_of != null) return false;
+            // INHERITS / PARTITION OF need the parents' ownership, which
+            // the executor checks (checkPrivileges); AS and LIKE read
+            // other relations and stay superuser-only here.
+            if (create.as_query != none or create.like != null) return false;
             // Column defaults, CHECK and FOREIGN KEY need no ownership
             // model beyond the table's (privileges lane: REFERENCES is
             // checked after binding); owned sequences (SERIAL, identity)
@@ -17498,6 +17503,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (bound.* == .create_table) {
                             bound.create_table.extras.on_commit = on_commit;
                             bound.create_table.extras.reloptions = reloptions;
+                            if (create.partition_of != null) bound.create_table.plain_definition = plain;
                         }
                         return;
                     }

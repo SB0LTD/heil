@@ -7349,6 +7349,21 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.pool.add(.{ .kind = .cast, .cast_type = .bit, .typmod = -1, .a = inner });
                     }
                 }
+                // Hexadecimal bit-string constant X'...' (scan.l xhstart):
+                // bit_in reads `x<hex digits>`, here 'x' || '<digits>'
+                // from the source's own bytes.
+                if (self.mode == .standard and self.tokens.dialect == .postgres and token.len == 1 and wordIs(self.source, token, "x")) {
+                    const after = try self.peek();
+                    if (after.kind == .string and after.start == token.end + 1) {
+                        try self.advance();
+                        const literal = self.current;
+                        try self.advance();
+                        const prefix = try self.pool.add(.{ .kind = .text_literal, .text = .{ .start = token.start, .end = token.start + 1, .len = 1 } });
+                        const digits = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        const joined = try self.pool.add(.{ .kind = .binary, .op = .concat, .a = prefix, .b = digits });
+                        return self.pool.add(.{ .kind = .cast, .cast_type = .bit, .typmod = -1, .a = joined });
+                    }
+                }
                 // INTERVAL '...' [qualifier] and INTERVAL (p) '...' (gram.y
                 // AexprConst): the qualifier follows the literal.
                 if (token.keyword == .interval) {

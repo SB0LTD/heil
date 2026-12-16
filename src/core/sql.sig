@@ -13816,18 +13816,35 @@ pub fn Database(comptime config: Config) type {
             if (CO.reservedRoleName(name.slice())) return error.ReservedName;
             const actor = self.actorFlags(snap);
             const superuser = actor & CO.role_superuser != 0;
-            if (!superuser and actor & CO.role_createrole == 0) return error.InsufficientPrivilege;
+            if (!superuser and actor & CO.role_createrole == 0)
+                return self.raiseWith(error.InsufficientPrivilege).message("permission denied to create role", .{})
+                    .detail("Only roles with the CREATEROLE attribute may create roles.", .{}).raise();
             const flags = (CO.role_inherit | spec.set) & ~spec.clear;
-            if (!superuser and (flags & CO.role_superuser != 0 or flags & ~actor & (CO.role_replication | CO.role_bypassrls | CO.role_createdb) != 0)) return error.InsufficientPrivilege;
+            if (!superuser) {
+                // CreateRole: SUPERUSER, then CREATEDB, REPLICATION and
+                // BYPASSRLS need the creator to hold them.
+                if (flags & CO.role_superuser != 0) return self.roleAttributeDenied("create role", "create roles with", "SUPERUSER");
+                if (flags & ~actor & CO.role_createdb != 0) return self.roleAttributeDenied("create role", "create roles with", "CREATEDB");
+                if (flags & ~actor & CO.role_replication != 0) return self.roleAttributeDenied("create role", "create roles with", "REPLICATION");
+                if (flags & ~actor & CO.role_bypassrls != 0) return self.roleAttributeDenied("create role", "create roles with", "BYPASSRLS");
+            }
+            if (spec.sysid) self.notice(.notice).message("SYSID can no longer be specified", .{}).send();
             var role: O.Object = .{ .kind = .role, .flags = flags, .grant_flags = @bitCast(spec.connlimit) };
             try role.setName(name.slice());
             if (self.catalog_objects.pendingConflict(&role, snap)) |other| return self.objectPark(slot, other);
             if (self.catalog_objects.roleByName(name.slice(), snap) != null) return self.raiseWith(error.DuplicateObject).message("role \"{s}\" already exists", .{name.slice()}).raise();
             var groups: [CO.list_capacity]u32 = undefined;
             for (spec.in_roles[0..spec.in_count], 0..) |group, index| {
-                groups[index] = self.catalog_objects.roleByName(objectName(source, group).slice(), snap) orelse return error.UndefinedObject;
-                if (!self.roleAdmin(self.session.role, groups[index], snap)) return error.InsufficientPrivilege;
-                if (self.catalog_objects.superuser(groups[index], snap) and !superuser) return error.InsufficientPrivilege;
+                const group_name = objectName(source, group);
+                groups[index] = self.catalog_objects.roleByName(group_name.slice(), snap) orelse
+                    return self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{group_name.slice()}).raise();
+                // check_role_membership_authorization (AddRoleMems).
+                if (self.catalog_objects.superuser(groups[index], snap) and !superuser)
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to grant role \"{s}\"", .{group_name.slice()})
+                        .detail("Only roles with the SUPERUSER attribute may grant roles with the SUPERUSER attribute.", .{}).raise();
+                if (!self.roleAdmin(self.session.role, groups[index], snap))
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to grant role \"{s}\"", .{group_name.slice()})
+                        .detail("Only roles with the ADMIN option on role \"{s}\" may grant this role.", .{group_name.slice()}).raise();
             }
             // ROLE / USER and ADMIN lists: members of the new role.
             var members: [2 * CO.list_capacity]u32 = undefined;
@@ -13874,6 +13891,13 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// user.c's `permission denied to create role` / `alter role` with
+        /// "Only roles with the X attribute may <action> X attribute."
+        fn roleAttributeDenied(self: *Self, comptime what: []const u8, comptime action: []const u8, comptime attribute: []const u8) Error {
+            return self.raiseWith(error.InsufficientPrivilege).message("permission denied to " ++ what, .{})
+                .detail("Only roles with the " ++ attribute ++ " attribute may " ++ action ++ " " ++ attribute ++ " attribute.", .{}).raise();
+        }
+
         fn roleNamedIn(self: *Self, source: []const u8, ident: CO.Ident, snap: Snapshot) Error!u32 {
             const name = objectName(source, ident);
             return self.catalog_objects.roleByName(name.slice(), snap) orelse
@@ -13907,9 +13931,14 @@ pub fn Database(comptime config: Config) type {
                 // password without CREATEROLE.
                 const named = spec.set | spec.clear;
                 const own_password = oid == self.session.role and named == 0 and !spec.connlimit_set and spec.valid_until == null and spec.password != .unchanged;
-                if (current.flags & CO.role_superuser != 0 or named & CO.role_superuser != 0)
-                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter role", .{})
-                        .detail("Only roles with the SUPERUSER attribute may alter roles with the SUPERUSER attribute.", .{}).raise();
+                const verb = if (spec.rename) "rename" else "alter";
+                if (current.flags & CO.role_superuser != 0)
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to {s} role", .{verb})
+                        .detail("Only roles with the SUPERUSER attribute may {s} roles with the SUPERUSER attribute.", .{verb}).raise();
+                if (named & CO.role_superuser != 0) return self.roleAttributeDenied("alter role", "change the", "SUPERUSER");
+                if (spec.rename and (actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap)))
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to rename role", .{})
+                        .detail("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{s}\" may rename this role.", .{current.name.slice()}).raise();
                 if (!own_password and (actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap))) {
                     if (named == 0 and !spec.connlimit_set and spec.valid_until == null and spec.password != .unchanged)
                         return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter role", .{})
@@ -13917,7 +13946,9 @@ pub fn Database(comptime config: Config) type {
                     return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter role", .{})
                         .detail("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{s}\" may alter this role.", .{current.name.slice()}).raise();
                 }
-                if (named & ~actor & (CO.role_replication | CO.role_bypassrls | CO.role_createdb) != 0) return error.InsufficientPrivilege;
+                if (named & ~actor & CO.role_createdb != 0) return self.roleAttributeDenied("alter role", "change the", "CREATEDB");
+                if (named & ~actor & CO.role_replication != 0) return self.roleAttributeDenied("alter role", "change the", "REPLICATION");
+                if (named & ~actor & CO.role_bypassrls != 0) return self.roleAttributeDenied("alter role", "change the", "BYPASSRLS");
             }
             var next = current.*;
             var password = CO.rolePassword(current);
@@ -14887,7 +14918,14 @@ pub fn Database(comptime config: Config) type {
                 grantors[index] = if (explicit) |grantor| blk: {
                     if (!revoke and grantor != CO.bootstrap_role and self.bestAdmin(grantor, group, latest) != grantor) return error.InsufficientPrivilege;
                     break :blk grantor;
-                } else if (superuser) CO.bootstrap_role else self.bestAdmin(actor, group, latest) orelse return error.InsufficientPrivilege;
+                } else if (superuser) CO.bootstrap_role else self.bestAdmin(actor, group, latest) orelse {
+                    // check_role_membership_authorization / AlterRole.
+                    const group_name = self.catalog_objects.roleName(group, latest) orelse "";
+                    if (grant.alter_group) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter role", .{})
+                        .detail("Only roles with the ADMIN option on role \"{s}\" may add or drop members.", .{group_name}).raise();
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to {s} role \"{s}\"", .{ if (revoke) "revoke" else "grant", group_name })
+                        .detail("Only roles with the ADMIN option on role \"{s}\" may {s} this role.", .{ group_name, if (revoke) "revoke" else "grant" }).raise();
+                };
                 // pg_database_owner's only member is the database owner (0A000).
                 if (!revoke and group == CO.role_pg_database_owner) return error.UnsupportedStatement;
             }
@@ -16688,6 +16726,24 @@ pub fn Database(comptime config: Config) type {
                 .refresh_view => |*refresh| try self.needTable(refresh.slot, CO.priv_maintain, snap),
                 .create_table => |create| {
                     if (self.dialect != .postgres or !create.plain_definition) return error.InsufficientPrivilege;
+                    // INHERITS / PARTITION OF: the new table's owner must own
+                    // every parent (MergeAttributes, "must be owner of table").
+                    const extras = &create.extras;
+                    var parents: [1 + S.more_parent_capacity]u32 = undefined;
+                    var parent_count: usize = 0;
+                    if (extras.parent != 0) {
+                        parents[0] = extras.parent;
+                        parent_count = 1;
+                        for (extras.more_parents[0..extras.more_parent_count]) |more| {
+                            parents[parent_count] = more;
+                            parent_count += 1;
+                        }
+                    }
+                    for (parents[0..parent_count]) |parent| {
+                        if (self.catalog_objects.ownsTable(self.session.role, parent, snap)) continue;
+                        const parent_slot = self.visibleTableSlot(parent, snap) orelse return error.InsufficientPrivilege;
+                        return self.denied("must be owner of table {s}", .{self.tables[parent_slot].name.slice()});
+                    }
                     for (create.columns[0..create.count]) |*column| try self.columnTypeUsage(column, snap);
                     for (create.constraints[0..create.constraint_count]) |*constraint| try self.foreignKeyPrivileges(constraint, 0, snap);
                 },
@@ -26695,6 +26751,14 @@ pub fn Database(comptime config: Config) type {
         /// is null outside a transaction block (SET LOCAL then has no
         /// effect, as PostgreSQL warns).
         fn setSetting(self: *Self, slot: ?u16, local: bool, name: []const u8, kind: SettingValueKind, value: []const u8) Error!void {
+            // default_with_oids (GUC_NO_SHOW_ALL, outside pg_settings): only
+            // false is accepted, and it changes nothing (check_default_with_oids).
+            if (Sess.sameInsensitive(name, "default_with_oids")) {
+                const flag = if (value.len == 0) false else guc_catalog.parseBool(value) orelse
+                    return self.raiseWith(error.InvalidSettingValue).message("parameter \"{s}\" requires a Boolean value", .{name}).raise();
+                if (flag) return self.raiseWith(error.UnsupportedStatement).message("tables declared WITH OIDS are not supported", .{}).raise();
+                return;
+            }
             self.setSettingRaw(slot, local, name, kind, value) catch |err| return self.settingFailure(err, name, value);
         }
 
@@ -26882,11 +26946,13 @@ pub fn Database(comptime config: Config) type {
             const state = self.sessionState();
             if (authorization) {
                 if (oid == state.session_role) return 0;
-                if (!self.catalog_objects.superuser(state.session_role, snap)) return error.InsufficientPrivilege;
+                if (!self.catalog_objects.superuser(state.session_role, snap))
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to set session authorization \"{s}\"", .{name}).raise();
                 return oid;
             }
             const session_role = state.sessionUser();
-            if (!self.catalog_objects.superuser(session_role, snap) and !self.catalog_objects.membershipPath(session_role, oid, .set, snap)) return error.InsufficientPrivilege;
+            if (!self.catalog_objects.superuser(session_role, snap) and !self.catalog_objects.membershipPath(session_role, oid, .set, snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("permission denied to set role \"{s}\"", .{name}).raise();
             return oid;
         }
 
@@ -28235,7 +28301,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 // LockTableAclCheck (privileges lane, wave 6): the named
                 // relation with the current user's privileges.
-                if (!self.lockAllowed(found.slot, lock.mode, self.session.role, snap)) return error.InsufficientPrivilege;
+                if (!self.lockAllowed(found.slot, lock.mode, self.session.role, snap)) return self.relationDenied(found.slot);
                 var members: [config.tables]usize = undefined;
                 members[0] = found.slot;
                 var count: usize = 1;
@@ -28250,7 +28316,7 @@ pub fn Database(comptime config: Config) type {
                         const view_owner = self.catalog_objects.owner(member.oid, snap);
                         for (member.depends[0..member.depend_count]) |oid| {
                             const base = self.visibleTableSlot(oid, snap) orelse continue;
-                            if (!self.lockAllowed(base, lock.mode, view_owner, snap)) return error.InsufficientPrivilege;
+                            if (!self.lockAllowed(base, lock.mode, view_owner, snap)) return self.relationDenied(base);
                             var known = false;
                             for (members[0..count]) |existing| known = known or existing == base;
                             if (known or count == members.len) continue;

@@ -845,7 +845,7 @@ fn roles() !void {
     try check(try roleOid("r_plain") == 16390 and try roleOid("r_user") == 16391 and try roleOid("r_admin") == 16392);
     try sameState();
     // 42710, 42939, 42601 (conflicting options), 0A000 (UNENCRYPTED
-    // PASSWORD, SYSID; passwords: test_sql_roles_auth.sig).
+    // PASSWORD; passwords: test_sql_roles_auth.sig).
     const count = "SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'";
     try rejects("CREATE ROLE r_plain", error.DuplicateObject, count, "4");
     try rejects("CREATE ROLE ramsql", error.DuplicateObject, count, "4");
@@ -853,7 +853,8 @@ fn roles() !void {
     try rejects("CREATE ROLE pg_reader", error.ReservedName, count, "4");
     try rejects("CREATE ROLE r_bad SUPERUSER NOSUPERUSER", error.Syntax, count, "4");
     try rejects("CREATE ROLE r_bad UNENCRYPTED PASSWORD 'secret'", error.UnsupportedStatement, count, "4");
-    try rejects("CREATE ROLE r_bad SYSID 5", error.UnsupportedStatement, count, "4");
+    // SYSID is accepted and ignored with a NOTICE (CreateOptRoleElem).
+    try rejects("CREATE ROLE r_bad SYSID 5 SUPERUSER NOSUPERUSER", error.Syntax, count, "4");
     try rejects("CREATE ROLE r_bad VALID UNTIL 'never'", error.InvalidDatetimeFormat, count, "4");
     try rejects("CREATE ROLE r_bad IN ROLE nosuch", error.UndefinedObject, count, "4");
     try rejects("CREATE ROLE r_bad CONNECTION LIMIT -2", error.InvalidParameterValue, count, "4");
@@ -986,6 +987,61 @@ fn roles() !void {
     try resumed(fourth, "ALTER ROLE r_race LOGIN");
     try commit(fourth);
     try expect("SELECT rolcanlogin FROM pg_roles WHERE rolname = 'r_race'", "t");
+    try sameState();
+    // ALTER GROUP ... ADD / DROP USER: membership grants (AlterGroupStmt).
+    try run("CREATE ROLE r_agroup");
+    try run("CREATE ROLE r_amember");
+    try run("ALTER GROUP r_agroup ADD USER r_amember, r_race");
+    try expect("SELECT COUNT(*) FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid WHERE g.rolname = 'r_agroup'", "2");
+    try run("ALTER GROUP r_agroup DROP USER r_race");
+    try expect("SELECT COUNT(*) FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid WHERE g.rolname = 'r_agroup'", "1");
+    try run("ALTER GROUP r_agroup RENAME TO r_agroup2");
+    try as("r_amember");
+    try failsMessage("ALTER GROUP r_agroup2 ADD USER r_race", error.InsufficientPrivilege, "permission denied to alter role");
+    try failsMessage("GRANT r_agroup2 TO r_race", error.InsufficientPrivilege, "permission denied to grant role \"r_agroup2\"");
+    try as("ramsql");
+    // INHERITS / PARTITION OF by a non-superuser: the parents' owner
+    // only (MergeAttributes); LOCK names the relation it refuses.
+    try run("CREATE ROLE r_aowner");
+    try run("GRANT CREATE ON SCHEMA public TO r_aowner, r_amember");
+    try as("r_aowner");
+    try run("CREATE TABLE r_aparent (a int)");
+    try run("CREATE TABLE r_achild (b int) INHERITS (r_aparent)");
+    try run("CREATE TABLE r_aparted (k int) PARTITION BY RANGE (k)");
+    try run("CREATE TABLE r_apart PARTITION OF r_aparted FOR VALUES FROM (1) TO (10)");
+    try expect("SELECT COUNT(*) FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE r.rolname = 'r_aowner'", "4");
+    try as("r_amember");
+    try failsMessage("CREATE TABLE r_astranger () INHERITS (r_aparent)", error.InsufficientPrivilege, "must be owner of table r_aparent");
+    const locker = try db.begin();
+    try statementFails(locker, "LOCK TABLE r_aparent", error.InsufficientPrivilege);
+    try same(if (db.errorReport(error.InsufficientPrivilege)) |report| report.text(.message) else "", "permission denied for table r_aparent");
+    db.abort(locker);
+    try as("ramsql");
+    try run("DROP TABLE r_achild, r_aparent, r_aparted");
+    try run("REVOKE CREATE ON SCHEMA public FROM r_aowner, r_amember");
+    try run("DROP ROLE r_aowner");
+    try run("DROP ROLE r_agroup2");
+    // user.c's attribute checks for a CREATEROLE role without them.
+    try run("CREATE ROLE r_acreator CREATEROLE");
+    try run("CREATE ROLE r_asuper SUPERUSER");
+    try run("CREATE ROLE r_atarget");
+    try run("GRANT r_atarget TO r_acreator WITH ADMIN OPTION");
+    try as("r_acreator");
+    try failsMessage("CREATE ROLE r_ax SUPERUSER", error.InsufficientPrivilege, "permission denied to create role");
+    try failsMessage("CREATE ROLE r_ax CREATEDB", error.InsufficientPrivilege, "permission denied to create role");
+    try failsMessage("CREATE ROLE r_ax IN ROLE r_asuper", error.InsufficientPrivilege, "permission denied to grant role \"r_asuper\"");
+    try failsMessage("ALTER ROLE r_atarget SUPERUSER", error.InsufficientPrivilege, "permission denied to alter role");
+    try failsMessage("ALTER ROLE r_atarget BYPASSRLS", error.InsufficientPrivilege, "permission denied to alter role");
+    try failsMessage("ALTER ROLE r_asuper RENAME TO r_ay", error.InsufficientPrivilege, "permission denied to rename role");
+    try run("CREATE ROLE r_asysid SYSID 42");
+    try as("ramsql");
+    try run("DROP ROLE r_asysid");
+    try run("DROP ROLE r_atarget");
+    try run("DROP ROLE r_asuper");
+    try run("DROP ROLE r_acreator");
+    try run("SET default_with_oids TO f");
+    try failsMessage("SET default_with_oids TO t", error.UnsupportedStatement, "tables declared WITH OIDS are not supported");
+    try run("DROP ROLE r_amember");
     try sameState();
 }
 

@@ -746,6 +746,8 @@ pub const RoleSpec = struct {
     connlimit_set: bool = false,
     connlimit: i32 = -1,
     rename: bool = false,
+    /// CREATE ROLE ... SYSID n: accepted and ignored with a NOTICE.
+    sysid: bool = false,
     new_name: Ident = .{},
     /// CREATE ROLE ... IN ROLE a, b: the new role becomes a member of each.
     in_roles: [list_capacity]Ident = @splat(.{}),
@@ -817,6 +819,9 @@ pub const Grant = struct {
     /// ALTER DEFAULT PRIVILEGES ... ON TABLES ('r'), SEQUENCES ('S'),
     /// TYPES ('T') or SCHEMAS ('n'): pg_default_acl.defaclobjtype.
     default_objtype: u8 = 0,
+    /// ALTER GROUP role {ADD | DROP} USER member [, ...]: a membership
+    /// GRANT / REVOKE with AlterRole's own error text.
+    alter_group: bool = false,
 };
 
 pub const RevokeOption = enum(u8) { none, inherit, set };
@@ -1221,6 +1226,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
             return .{ .alter_type = try p.alterType() };
         }
         if (p.word("domain") or p.word("type")) return error.UnsupportedStatement;
+        if (dialect == .postgres and p.word("group")) if (try p.alterGroupMembers()) |statement| return statement;
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .alter_role = try p.roleSpec(.role, false) };
         if (try p.take("policy")) return .{ .alter_policy = try p.policy(.alter) };
         if (try p.take("table")) return p.tableSecurity();
@@ -2215,8 +2221,14 @@ const Parser = struct {
                 try self.advance();
                 continue;
             }
-            // SYSID is outside the subset.
-            if (self.word("sysid")) return error.UnsupportedStatement;
+            // SYSID Iconst (CreateOptRoleElem): ignored, with a NOTICE.
+            if (create and self.word("sysid")) {
+                try self.advance();
+                if (self.current.kind != .integer) return error.Syntax;
+                try self.advance();
+                out.sysid = true;
+                continue;
+            }
             return error.Syntax;
         }
         try self.finish();
@@ -2479,6 +2491,35 @@ const Parser = struct {
         out.grant = try self.grant(out.revoke, true, true);
         if (out.schema_count != 0 and !out.grant.routine_defaults and out.grant.default_objtype == 0) return error.InvalidGrantOperation;
         return out;
+    }
+
+    /// `GROUP role {ADD | DROP} USER member [, ...]` (gram.y AlterGroupStmt);
+    /// null (nothing consumed) for any other ALTER GROUP.
+    fn alterGroupMembers(self: *Parser) Error!?Statement {
+        const saved = self.*;
+        try self.expect("group");
+        const group = self.ident() catch {
+            self.* = saved;
+            return null;
+        };
+        const add = self.word("add");
+        if (!add and !self.word("drop")) {
+            self.* = saved;
+            return null;
+        }
+        try self.advance();
+        try self.expect("user");
+        var out: Grant = .{ .membership = true, .alter_group = true };
+        out.granted[0] = group;
+        out.granted_count = 1;
+        while (true) {
+            if (out.grantee_count == list_capacity) return error.ProgramLimitExceeded;
+            out.grantees[out.grantee_count] = try self.grantee();
+            out.grantee_count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.finish();
+        return if (add) .{ .grant = out } else .{ .revoke = out };
     }
 
     fn grant(self: *Parser, revoke: bool, postgres: bool, comptime defaults: bool) Error!Grant {

@@ -371,8 +371,10 @@ fn snapshots() !void {
     try rows("SELECT pg_xact_status('1'::xid8), pg_xact_status('3'::xid8) IS NULL", "committed|t");
     try rejects("SELECT pg_xact_status('99999999'::xid8)", error.InvalidParameterValue);
     // Function-style casts: a call naming a type (ParseFuncOrColumn).
-    try rows("SELECT regtype('int4'), regnamespace('pg_catalog'), pg_catalog.regtype('text'), xid('7')", "integer|pg_catalog|text|7");
+    try rows("SELECT regtype('int4')::text, regnamespace('pg_catalog')::text, pg_catalog.regtype('text')::text, xid('7')", "integer|pg_catalog|text|7");
     try rejects("SELECT no_such_type('7')", error.UndefinedFunction);
+    // X'...' hexadecimal bit-string constants.
+    try rows("SELECT CAST(x'40000' AS integer), x'1F'::int, X'a'", "262144|31|1010");
 }
 
 fn arrays() !void {
