@@ -1174,6 +1174,12 @@ fn copyEncodings() !void {
     bytes = try copyIn(a, "COPY enc FROM STDIN (ENCODING 'EUC_JP')", "abc\n");
     try check(equal(tagOf(bytes) orelse "", "COPY 1"));
     try check(try a.count("enc") == 2);
+    // A partitioned target without a partition for the row (23514).
+    _ = try a.query("CREATE TABLE pt (a INTEGER, b TEXT) PARTITION BY LIST (a)");
+    _ = try a.query("CREATE TABLE pt1 PARTITION OF pt FOR VALUES IN (1)");
+    bytes = try copyIn(a, "COPY pt FROM STDIN", "1\tx\n2\ty\n");
+    try expectError(bytes, "23514", "no partition of relation \"pt\" found for row", "COPY pt, line 2: \"2\ty\"");
+    try check(equal(errorField(bytes, 'D') orelse "", "Partition key of the failing row contains (a) = (2)."));
     try quiet(store);
 }
 

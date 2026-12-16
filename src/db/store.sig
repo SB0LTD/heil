@@ -3593,7 +3593,7 @@ pub fn Store(comptime Raw: type) type {
                     self.terminal(self.copy_implicit);
                     return err;
                 };
-                return self.insertCopyRow(slot);
+                return self.insertCopyRowAt(slot, at);
             }
 
             /// Describe an error the COPY data stream itself has (framing,
@@ -3603,7 +3603,15 @@ pub fn Store(comptime Raw: type) type {
             }
 
             fn insertCopyRow(self: *Connection, slot: u16) !void {
-                self.db().copyInsert(slot, &self.copy_row) catch |err| {
+                return self.insertCopyRowAt(slot, null);
+            }
+
+            fn insertCopyRowAt(self: *Connection, slot: u16, at: ?CopyAt) !void {
+                const inserted = if (comptime @hasDecl(Raw, "copyInsertAt") and CopyAt != void)
+                    (if (at) |origin| self.db().copyInsertAt(slot, &self.copy_row, origin) else self.db().copyInsert(slot, &self.copy_row))
+                else
+                    self.db().copyInsert(slot, &self.copy_row);
+                inserted catch |err| {
                     if (err == error.WouldBlock) {
                         self.park("", self.copy_implicit);
                         self.pending.copy = true;

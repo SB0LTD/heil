@@ -24636,7 +24636,18 @@ pub fn Database(comptime config: Config) type {
                     if (child.parent != parent.oid) continue;
                     if (child.partition.bound == .default) fallback = found.slot else if (S.partitionContains(&child.partition, key)) chosen = found.slot;
                 }
-                current = chosen orelse fallback orelse return error.CheckViolation;
+                current = chosen orelse fallback orelse {
+                    // ExecFindPartition's 23514 with the key's values.
+                    _ = self.raiseWith(error.CheckViolation).message("no partition of relation \"{s}\" found for row", .{parent.name.slice()});
+                    const column = parent.columns[parent.partition.key].name.slice();
+                    self.messages.put(.detail, "Partition key of the failing row contains (");
+                    self.messages.append(.detail, column);
+                    self.messages.append(.detail, ") = (");
+                    D.appendValue(&self.messages, &self.session, key, 64);
+                    self.messages.append(.detail, ").");
+                    self.messages.put(.table, parent.name.slice());
+                    return error.CheckViolation;
+                };
                 try self.lockTable(slot, current, .row_exclusive);
             }
             try self.partitionBound(current, cells, snap);
@@ -25696,6 +25707,18 @@ pub fn Database(comptime config: Config) type {
                 // It fails as a lock wait that cannot be served (55P03).
                 if (err == error.WouldBlock) for (row.cells[0..]) |*cell| {
                     if (V.outOfLine(cell) != null) return error.LockNotAvailable;
+                };
+                return err;
+            };
+        }
+
+        /// copyInsert of the row copyBuildAt built from `at`: errors while
+        /// inserting (routing, constraints, triggers) carry the line's
+        /// CONTEXT too, as CopyFromErrorCallback covers the whole row.
+        pub fn copyInsertAt(self: *Self, slot: u16, row: *const Row, at: CopyAt) Error!void {
+            self.copyInsert(slot, row) catch |err| {
+                if (err != error.WouldBlock and self.active(slot)) if (self.txs[slot].copy_table) |table_index| {
+                    self.copyContext(err, table_index, at, .line, "", "");
                 };
                 return err;
             };
