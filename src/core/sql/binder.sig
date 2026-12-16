@@ -17040,6 +17040,20 @@ pub fn Binder(comptime config: types.Config) type {
             const index=try windowInput(context,input,id);input.window_origins[index]=origin;return index;
         }
 
+        /// A constant frame offset that cannot fail at run time: a
+        /// non-negative integer, float (not NaN), numeric (not NaN) or
+        /// interval whose every field is non-negative.
+        fn frameOffsetTotal(v: *const V.Cell) bool {
+            return switch (v.*) {
+                .integer => |number| number >= 0,
+                .float8 => |number| number == number and number >= 0,
+                .float4 => |number| number == number and number >= 0,
+                .numeric => |*number| number.special == .pinf or (number.special == .finite and !number.negative),
+                .interval => |span| span.months >= 0 and span.days >= 0 and span.us >= 0,
+                else => false,
+            };
+        }
+
         fn lowerWindowTree(context:*const Context,p:*Plan,input:*Plan,id:u16) Error!void {
             if(id==none) return;const n=context.node(id);
             if(n.planned_null) return;
@@ -17062,7 +17076,7 @@ pub fn Binder(comptime config: types.Config) type {
                         win.offset_total=win.offset_total and (safeWindowOperand(context,item) or generatedConstant(context,item));
                         if(generatedConstant(context,item)) {
                             const constant=try generatedValue(context,item);
-                            if(index==1 and constant!=.null_value and constant.integer<=0) win.offset_total=false;
+                            if(index==1 and constant!=.null_value and (constant!=.integer or constant.integer<=0)) win.offset_total=false;
                         } else if(index==1) win.offset_total=false;
                         const cloned=try cloneTree(context,item);try lowerWindowTree(context,p,input,cloned);
                         if(index==0) win.deferred_arg=cloned else win.offset_arg=cloned;
@@ -17071,7 +17085,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for([_]u16{spec.start.offset,spec.end.offset}) |bound| if(bound!=none) {
                         if(generatedConstant(context,bound)) {
                             const v=try generatedValue(context,bound);
-                            if(v==.null_value or v.integer<0) win.offset_total=false;
+                            if(!frameOffsetTotal(&v)) win.offset_total=false;
                         } else win.offset_total=false;
                     };
                     // Reuse the bounded frame resolver without aggregate state.
@@ -17231,7 +17245,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if(win.kind!=.lag and win.kind!=.lead and win.kind!=.ntile and win.kind!=.first_value and win.kind!=.last_value and win.kind!=.nth_value) continue;
                 win.offset_prefix=p.window_count==1 and offsetPrefixOrder(context,p,win);
                 if(p.limit==0 or (win.offset_repeatable and win.offset_total)) continue;
-                if(p.window_count!=1 or (p.limit!=0xffffffffffffffff and !win.offset_prefix)) return error.UnsupportedStatement;
+                // Without LIMIT every row is computed, so several windows may
+                // hold offsets checked at run time (query lane).
+                if(p.limit!=0xffffffffffffffff and (p.window_count!=1 or !win.offset_prefix)) return error.UnsupportedStatement;
                 for(p.window_late[0..p.width]) |late| if(late) return error.UnsupportedStatement;
             }
             p.source_count=1;p.sources[0]=.{.plan=child};p.where=none;p.grouped=false;p.rollup=false;p.key_count=0;p.agg_count=0;p.window_aggregate_count=0;p.having=none;
