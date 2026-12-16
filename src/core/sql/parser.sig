@@ -1602,22 +1602,52 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.ViewOptions = .{};
             try self.expectSymbol(.lparen);
             while (true) {
+                const name_token = self.current;
                 const which: u8 = if (try self.takeRaw("check_option")) 1 else if (try self.takeRaw("security_barrier")) 2 else if (try self.takeRaw("security_invoker")) 4 else blk: {
                     if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
                     break :blk 0;
                 };
-                if (which == 0) return error.InvalidParameterValue;
+                if (which == 0) {
+                    // "unrecognized parameter" (the binder words it).
+                    if (out.bad == 0) {
+                        out.bad = 1;
+                        out.bad_name = .{ .start = name_token.start, .len = name_token.end - name_token.start };
+                    }
+                    try self.advance();
+                    if (try self.takeSymbol(.eq)) try self.advance();
+                    if (!try self.takeSymbol(.comma)) break;
+                    continue;
+                }
+                if (which == 4 and out.set & 2 == 0) out.invoker_first = true;
                 if (reset) {
                     out.reset |= which;
                 } else {
                     out.set |= which;
                     out.reset &= ~which;
                     const given = try self.takeSymbol(.eq);
+                    const value_token = self.current;
+                    const value_span: ast.Span = .{ .start = value_token.start, .len = value_token.end - value_token.start };
                     if (which == 1) {
                         if (!given) return error.InvalidParameterValue;
-                        out.check_option = try self.checkOptionValue();
+                        out.check_option = self.checkOptionValue() catch |err| blk: {
+                            if (err != error.InvalidParameterValue) return err;
+                            if (out.bad == 0) {
+                                out.bad = 3;
+                                out.bad_option = which;
+                                out.bad_value = value_span;
+                            }
+                            break :blk 0;
+                        };
                     } else {
-                        const value = if (given) try self.booleanOptionValue() else true;
+                        const value = if (given) self.booleanOptionValue() catch |err| blk: {
+                            if (err != error.InvalidParameterValue) return err;
+                            if (out.bad == 0) {
+                                out.bad = 2;
+                                out.bad_option = which;
+                                out.bad_value = value_span;
+                            }
+                            break :blk false;
+                        } else true;
                         if (which == 2) out.barrier = value else out.invoker = value;
                     }
                 }

@@ -1365,6 +1365,9 @@ pub fn Storage(comptime config: types.Config) type {
         pub const view_barrier_on: u8 = 2;
         pub const view_invoker_set: u8 = 4;
         pub const view_invoker_on: u8 = 8;
+        /// reloptions order (PostgreSQL keeps them as written): set when
+        /// security_invoker precedes security_barrier.
+        pub const view_invoker_first: u8 = 16;
 
         /// INHERITS parents of one table beyond the first (PostgreSQL has
         /// no limit; inherit.sql and test_setup use up to three).

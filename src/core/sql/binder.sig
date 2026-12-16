@@ -9717,7 +9717,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             if (!temporary) return namespace;
             if (context.temp_namespace == 0) return error.UnsupportedStatement;
-            if (schema != null and namespace != context.temp_namespace) return error.InvalidTableDefinition;
+            if (schema != null and namespace != context.temp_namespace) return fail(context, error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
             return context.temp_namespace;
         }
 
@@ -18418,6 +18418,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.namespace = target;
                 },
                 .view_options => |options| {
+                    try viewOptionsValid(context, &options);
                     if (options.set & 1 != 0) out.extras.check_option = options.check_option;
                     if (options.reset & 1 != 0) out.extras.check_option = 0;
                     out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
@@ -18431,11 +18432,32 @@ pub fn Binder(comptime config: types.Config) type {
         /// security_invoker (B11 wave 6).
         pub fn viewFlags(current: u8, options: *const Ast.ViewOptions) u8 {
             var flags = current;
+            // reloptions keep their written order: a newly set option goes
+            // after the ones already there.
+            const barrier_new = options.set & 2 != 0 and current & S.view_barrier_set == 0;
+            const invoker_new = options.set & 4 != 0 and current & S.view_invoker_set == 0;
+            if (barrier_new and invoker_new) {
+                flags = if (options.invoker_first) flags | S.view_invoker_first else flags & ~S.view_invoker_first;
+            } else if (barrier_new) {
+                flags |= S.view_invoker_first;
+            } else if (invoker_new) flags &= ~S.view_invoker_first;
             if (options.set & 2 != 0) flags = (flags & ~S.view_barrier_on) | S.view_barrier_set | (if (options.barrier) S.view_barrier_on else 0);
             if (options.set & 4 != 0) flags = (flags & ~S.view_invoker_on) | S.view_invoker_set | (if (options.invoker) S.view_invoker_on else 0);
             if (options.reset & 2 != 0) flags &= ~(S.view_barrier_set | S.view_barrier_on);
             if (options.reset & 4 != 0) flags &= ~(S.view_invoker_set | S.view_invoker_on);
             return flags;
+        }
+
+        /// A view option the parser refused, with reloptions.c's 22023.
+        fn viewOptionsValid(context: *const Context, options: *const Ast.ViewOptions) Error!void {
+            switch (options.bad) {
+                0 => return,
+                1 => return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{options.bad_name.slice(context.source)}).raise(),
+                2 => return fail(context, error.InvalidParameterValue).message("invalid value for boolean option \"{s}\": {s}", .{
+                    if (options.bad_option == 2) "security_barrier" else "security_invoker", options.bad_value.slice(context.source) }).raise(),
+                else => return fail(context, error.InvalidParameterValue).message("invalid value for enum option \"check_option\": {s}", .{options.bad_value.slice(context.source)})
+                    .detail("Valid values are \"local\" and \"cascaded\".", .{}).raise(),
+            }
         }
 
         fn bindAlter(context: *const Context, alter: *const Ast.AlterTable, bound: *Bound) Error!void {
@@ -20315,6 +20337,8 @@ pub fn Binder(comptime config: types.Config) type {
             const old = &context.tables[slot];
             var replacement = alterOf(context, slot, .create_view);
             replacement.extras.check_option = out.extras.check_option;
+            // AT_ReplaceRelOptions: the new definition's options replace all.
+            replacement.extras.view_flags = out.extras.view_flags;
             replacement.extras.query = out.extras.query;
             replacement.extras.depends = out.extras.depends;
             replacement.extras.depend_count = out.extras.depend_count;
@@ -20380,6 +20404,7 @@ pub fn Binder(comptime config: types.Config) type {
             const text = create.text.slice(context.source);
             if (create.check_option != 0) try checkOptionUpdatable(context, create.query, plan);
             out.extras.check_option = create.check_option;
+            try viewOptionsValid(context, &create.view_options);
             out.extras.view_flags = viewFlags(0, &create.view_options);
             out.extras.relkind = if (create.materialized) 'm' else 'v';
             if (context.view_qualifiers.len != 0) {
@@ -20406,10 +20431,18 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (create.replace) if (existing_view) |found| {
                 const old = &context.tables[found.slot];
-                if (out.count < old.column_count) return error.InvalidTableDefinition;
+                // checkViewColumns (42P16).
+                if (out.count < old.column_count) return fail(context, error.InvalidTableDefinition).message("cannot drop columns from view", .{}).raise();
                 for (old.columns[0..old.column_count], out.columns[0..old.column_count]) |*before, *after| {
-                    if (!types.same(before.name.slice(), after.name.slice()) or before.data_type != after.data_type or before.typmod != after.typmod)
-                        return error.InvalidTableDefinition;
+                    if (!types.same(before.name.slice(), after.name.slice()))
+                        return fail(context, error.InvalidTableDefinition).message("cannot change name of view column \"{s}\" to \"{s}\"", .{ before.name.slice(), after.name.slice() })
+                            .hint("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.", .{}).raise();
+                    if (before.data_type != after.data_type or before.typmod != after.typmod) {
+                        var before_buffer: [64]u8 = undefined;
+                        var after_buffer: [64]u8 = undefined;
+                        return fail(context, error.InvalidTableDefinition).message("cannot change data type of view column \"{s}\" from {s} to {s}", .{ before.name.slice(),
+                            typeModText(types.typeOfData(before.data_type), before.typmod, &before_buffer), typeModText(types.typeOfData(after.data_type), after.typmod, &after_buffer) }).raise();
+                    }
                 }
                 // Stored stars are currently expanded at read time. Until
                 // their projections are frozen, an added column must not

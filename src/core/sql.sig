@@ -19553,13 +19553,17 @@ pub fn Database(comptime config: Config) type {
                 items[count] = if (table.check_option == 1) "check_option=local" else "check_option=cascaded";
                 count += 1;
             }
-            if (table.view_flags & S.view_barrier_set != 0) {
-                items[count] = if (table.view_flags & S.view_barrier_on != 0) "security_barrier=true" else "security_barrier=false";
-                count += 1;
-            }
-            if (table.view_flags & S.view_invoker_set != 0) {
-                items[count] = if (table.view_flags & S.view_invoker_on != 0) "security_invoker=true" else "security_invoker=false";
-                count += 1;
+            const invoker_first = table.view_flags & S.view_invoker_first != 0;
+            for (0..2) |turn| {
+                const invoker = (turn == 0) == invoker_first;
+                if (!invoker and table.view_flags & S.view_barrier_set != 0) {
+                    items[count] = if (table.view_flags & S.view_barrier_on != 0) "security_barrier=true" else "security_barrier=false";
+                    count += 1;
+                }
+                if (invoker and table.view_flags & S.view_invoker_set != 0) {
+                    items[count] = if (table.view_flags & S.view_invoker_on != 0) "security_invoker=true" else "security_invoker=false";
+                    count += 1;
+                }
             }
             if (count == 0) return .null_value;
             var out: V.Text = .{};

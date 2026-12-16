@@ -2004,7 +2004,17 @@ pub fn Ast(comptime config: types.Config) type {
 
         /// View options of ALTER VIEW SET / RESET: bits 1 check_option, 2
         /// security_barrier, 4 security_invoker; SET gives their values.
-        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false };
+        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false,
+            /// security_invoker came before security_barrier in the list.
+            invoker_first: bool = false,
+            /// A refused option (the binder raises PostgreSQL's 22023):
+            /// 1 unrecognized parameter (`bad_name`), 2 a boolean option's
+            /// invalid value, 3 check_option's (`bad_value`; `bad_option`
+            /// the option bit).
+            bad: u8 = 0,
+            bad_option: u8 = 0,
+            bad_name: Span = .{},
+            bad_value: Span = .{} };
 
         /// ALTER TABLE [IF EXISTS] [ONLY] name action [, ...] | RENAME ...
         pub const AlterTable = struct {

@@ -262,7 +262,28 @@ fn transactionModes() !void {
     db.abort(tx);
 }
 
+fn viewChecks() !void {
+    try run("CREATE TABLE vt (a int, b int, c numeric(10,1))");
+    try run("CREATE VIEW vv AS SELECT a, b, c FROM vt");
+    try fails("CREATE OR REPLACE VIEW vv AS SELECT a, b FROM vt", "cannot drop columns from view", null, null);
+    try fails("CREATE OR REPLACE VIEW vv AS SELECT a, b AS x, c FROM vt", "cannot change name of view column \"b\" to \"x\"", null,
+        "Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.");
+    try fails("CREATE OR REPLACE VIEW vv AS SELECT a, b::numeric, c FROM vt", "cannot change data type of view column \"b\" from integer to numeric", null, null);
+    try fails("CREATE OR REPLACE VIEW vv AS SELECT a, b, c::numeric(10,2) FROM vt", "cannot change data type of view column \"c\" from numeric(10,1) to numeric(10,2)", null, null);
+    try fails("CREATE VIEW vb WITH (security_barrier=100) AS SELECT a FROM vt", "invalid value for boolean option \"security_barrier\": 100", null, null);
+    try fails("CREATE VIEW vb WITH (invalid_option) AS SELECT a FROM vt", "unrecognized parameter \"invalid_option\"", null, null);
+    try fails("CREATE VIEW vb WITH (check_option=sideways) AS SELECT a FROM vt", "invalid value for enum option \"check_option\": sideways", "Valid values are \"local\" and \"cascaded\".", null);
+    try run("CREATE VIEW vo WITH (security_invoker=false, security_barrier=true) AS SELECT a FROM vt");
+    try expect("SELECT reloptions FROM pg_class WHERE relname = 'vo'", "{security_invoker=false,security_barrier=true}");
+    try run("CREATE OR REPLACE VIEW vo AS SELECT a FROM vt");
+    try expect("SELECT reloptions IS NULL FROM pg_class WHERE relname = 'vo'", "t");
+    try run("CREATE VIEW vq WITH (security_barrier=true) AS SELECT a FROM vt");
+    try run("ALTER VIEW vq SET (security_invoker=true)");
+    try expect("SELECT reloptions FROM pg_class WHERE relname = 'vq'", "{security_barrier=true,security_invoker=true}");
+}
+
 pub fn main() !void {
+    try viewChecks();
     try transactionModes();
     try cursors();
     try rules();
