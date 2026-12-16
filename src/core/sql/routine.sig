@@ -70,7 +70,10 @@ pub fn Routines(comptime config: types.Config) type {
         pub const Arg = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, mode: u8 = 'i', default: Span = .{},
             /// A user type name (B11 wave 5, composite lane): `oid` is 0
             /// until CREATE resolves it to a composite type.
-            user_type: UserType = .{} };
+            user_type: UserType = .{},
+            /// Where the parameter starts in the statement (round 2: the
+            /// error position of a signature error).
+            start: usize = 0 };
 
         /// A user type named in a DECLARE: its OID and where the name ends;
         /// the value type, typmod and domain of a domain or enum type
@@ -95,6 +98,9 @@ pub fn Routines(comptime config: types.Config) type {
             return mode == 'o' or mode == 'b' or mode == 't';
         }
 
+        /// Parameter-list errors of CREATE FUNCTION / PROCEDURE (42P13).
+        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch };
+
         pub const CreateRoutine = struct {
             replace: bool = false,
             procedure: bool = false,
@@ -104,6 +110,10 @@ pub fn Routines(comptime config: types.Config) type {
             /// Every declared parameter (RETURNS TABLE columns last).
             args: [config.routine_args]Arg = @splat(.{}),
             arg_count: usize = 0,
+            /// Why validateSignature refused the parameter list (42P13;
+            /// round 2: the Database words it) and the parameter at fault.
+            invalid: Invalid = .none,
+            invalid_arg: usize = 0,
             return_oid: u32 = routine_catalog.void_oid,
             return_typmod: i32 = -1,
             /// 0 SQL, 1 PL/pgSQL.
@@ -602,11 +612,14 @@ pub fn Routines(comptime config: types.Config) type {
         /// `[IN | OUT | INOUT | VARIADIC] [name] type [{DEFAULT | =} expr]`
         /// (a DEFAULT only where `defaults` allows it: CREATE).
         fn argument(cursor: *Cursor, pool: anytype, named: bool, defaults: bool) Error!Arg {
+            const arg_start = cursor.start();
             var mode: u8 = 'i';
+            var explicit_mode = false;
             if (cursor.is("in") or cursor.is("out") or cursor.is("inout") or cursor.is("variadic")) {
                 const next = try cursor.peek();
                 if (next.kind == .word or next.kind == .quoted_word) {
                     mode = if (cursor.is("in")) 'i' else if (cursor.is("out")) 'o' else if (cursor.is("inout")) 'b' else 'v';
+                    explicit_mode = true;
                     try cursor.advance();
                 }
             }
@@ -617,10 +630,20 @@ pub fn Routines(comptime config: types.Config) type {
                 const typed = typeOrUser(&probe, pool) catch null;
                 const alone = if (typed != null) (probe.symbol(.comma) or probe.symbol(.rparen) or probe.is("default") or probe.symbol(.eq)) else false;
                 if (!alone) name = try cursor.identifier();
+                // `name mode type` (PostgreSQL accepts the mode after the
+                // name too).
+                if (!alone and mode == 'i' and !explicit_mode and (cursor.is("in") or cursor.is("out") or cursor.is("inout") or cursor.is("variadic"))) {
+                    const next = try cursor.peek();
+                    if (next.kind == .word or next.kind == .quoted_word) {
+                        mode = if (cursor.is("in")) 'i' else if (cursor.is("out")) 'o' else if (cursor.is("inout")) 'b' else 'v';
+                        try cursor.advance();
+                    }
+                }
             }
             var out = try typeOrUser(cursor, pool);
             out.name = name;
             out.mode = mode;
+            out.start = arg_start;
             if (cursor.is("default") or cursor.symbol(.eq)) {
                 if (!defaults) return error.Syntax;
                 try cursor.advance();
@@ -646,30 +669,41 @@ pub fn Routines(comptime config: types.Config) type {
         /// and unique output names, one VARIADIC array as the last input,
         /// DEFAULT only on inputs and on every input after the first one,
         /// and a result type that agrees with the OUT parameters.
+        fn invalidArg(out: *CreateRoutine, why: Invalid, index: usize) Error {
+            out.invalid = why;
+            out.invalid_arg = index;
+            return error.InvalidFunctionDefinition;
+        }
+
         fn validateSignature(out: *CreateRoutine) Error!void {
             const params = out.args[0..out.arg_count];
             var seen_default = false;
             var inputs: usize = 0;
             var last_input: usize = 0;
+            var variadic_seen = false;
             for (params, 0..) |arg, index| {
+                // interpret_function_parameter_list: nothing after VARIADIC
+                // but OUT parameters of a function.
+                if (variadic_seen and (inputMode(arg.mode) or out.procedure)) return invalidArg(out, .variadic_last, index);
+                if (arg.mode == 'v') variadic_seen = true;
+                if (arg.name.len != 0) for (params[0..index]) |other| {
+                    if (!types.same(other.name.slice(), arg.name.slice())) continue;
+                    if ((inputMode(arg.mode) and inputMode(other.mode)) or (outputMode(arg.mode) and outputMode(other.mode))) return invalidArg(out, .duplicate_name, index);
+                };
                 if (inputMode(arg.mode)) {
                     inputs += 1;
                     last_input = index;
-                    if (arg.default.end != 0) seen_default = true else if (seen_default) return error.InvalidFunctionDefinition;
-                } else if (arg.default.end != 0) return error.InvalidFunctionDefinition;
-                if (arg.name.len != 0) for (params[0..index]) |other| {
-                    if (!types.same(other.name.slice(), arg.name.slice())) continue;
-                    if ((inputMode(arg.mode) and inputMode(other.mode)) or (outputMode(arg.mode) and outputMode(other.mode))) return error.InvalidFunctionDefinition;
-                };
+                    if (arg.default.end != 0) seen_default = true else if (seen_default) return invalidArg(out, .default_order, index);
+                } else if (arg.default.end != 0) return invalidArg(out, .output_default, index);
             }
             for (params, 0..) |arg, index| {
                 if (arg.mode != 'v') continue;
-                if (index != last_input) return error.InvalidFunctionDefinition;
+                if (index != last_input) return invalidArg(out, .variadic_last, index);
                 // A user array type is checked at CREATE (domain-routines lane).
                 if (arg.user_type.named()) continue;
                 if (arg.oid == polymorphic.anyarray or arg.oid == polymorphic.anycompatiblearray) continue;
-                const data = types.typeFromOid(arg.oid) orelse return error.InvalidFunctionDefinition;
-                if (types.elementData(data) == null) return error.InvalidFunctionDefinition;
+                const data = types.typeFromOid(arg.oid) orelse return invalidArg(out, .variadic_array, index);
+                if (types.elementData(data) == null) return invalidArg(out, .variadic_array, index);
             }
             const outputs = out.outputCount();
             if (out.procedure) {
@@ -696,11 +730,17 @@ pub fn Routines(comptime config: types.Config) type {
                 // A user type result and OUT parameter compare at CREATE,
                 // once resolved (B11 wave 6, domain-routines lane).
                 const deferred = out.return_user.named() and first.user_type.named();
-                if (!deferred and out.returns and !table and (out.record or out.return_oid != first.oid)) return error.InvalidFunctionDefinition;
+                if (!deferred and out.returns and !table and (out.record or out.return_oid != first.oid)) {
+                    for (params, 0..) |arg, index| if (outputMode(arg.mode)) return invalidArg(out, .result_mismatch, index);
+                }
                 out.return_oid = first.oid;
                 out.return_typmod = first.typmod;
             } else {
-                if (out.returns and !table and !out.record) return error.InvalidFunctionDefinition;
+                if (out.returns and !table and !out.record) {
+                    out.invalid = .result_mismatch;
+                    out.invalid_arg = std.math.maxInt(usize);
+                    return error.InvalidFunctionDefinition;
+                }
                 out.return_oid = routine_catalog.record_oid;
                 out.return_typmod = -1;
             }

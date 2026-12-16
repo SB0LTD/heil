@@ -29671,7 +29671,13 @@ pub fn Database(comptime config: Config) type {
             // that filled the pool and failed must not leave it full for the
             // next DO, CALL or CREATE FUNCTION (B12 wave 7, LIM-01).
             self.workspace.pool().reset();
-            try R.parse(source, self.workspace.pool(), &statement_value);
+            R.parse(source, self.workspace.pool(), &statement_value) catch |err| {
+                if (err == error.InvalidFunctionDefinition) switch (statement_value) {
+                    .create_function, .create_procedure => |*definition| if (definition.invalid != .none) return self.invalidSignature(definition),
+                    else => {},
+                };
+                return err;
+            };
             const kind: R.Kind = statement_value;
             if (self.txs[slot].read_only and kind != .call and kind != .do_block) return error.ReadOnlyTransaction;
             const saved_result = self.routine_result;
@@ -30090,17 +30096,25 @@ pub fn Database(comptime config: Config) type {
                 if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("{s} \"{s}\" already exists with same argument types", .{ if (kind == 'p') "procedure" else "function", name }).raise();
                 const old = &self.objects.routines[index];
                 if (!self.ownsRoutine(old, snap)) return error.InsufficientPrivilege;
-                if (old.kind != kind) return error.WrongObjectType;
+                if (old.kind != kind) return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
                 // PostgreSQL: the result type (OUT parameters included),
                 // input names and existing defaults stay (42P13).
-                if (old.return_oid != built.return_oid or old.return_typmod != built.return_typmod or old.retset != built.retset or old.out_count != built.out_count) return error.InvalidFunctionDefinition;
-                for (0..old.out_count) |position| {
-                    if (old.out_oids[position] != built.out_oids[position] or !types.same(old.out_names[position].slice(), built.out_names[position].slice())) return error.InvalidFunctionDefinition;
+                var drop_text: [2 * type_text_bytes]u8 = undefined;
+                const drop_kind = if (kind == 'p') "PROCEDURE" else "FUNCTION";
+                if (old.return_oid != built.return_oid or old.return_typmod != built.return_typmod or old.retset != built.retset) {
+                    return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change return type of existing function", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
                 }
+                var row_differs = old.out_count != built.out_count;
+                for (0..@min(old.out_count, built.out_count)) |position| {
+                    if (old.out_oids[position] != built.out_oids[position] or !types.same(old.out_names[position].slice(), built.out_names[position].slice())) row_differs = true;
+                }
+                if (row_differs) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change return type of existing function", .{}).detail("Row type defined by OUT parameters is different.", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
                 for (0..old.arg_count) |position| {
-                    if (!types.same(old.arg_names[position].slice(), built.arg_names[position].slice())) return error.InvalidFunctionDefinition;
+                    const old_name = old.arg_names[position].slice();
+                    if (old_name.len != 0 and !types.same(old_name, built.arg_names[position].slice()))
+                        return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change name of input parameter \"{s}\"", .{old_name}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
                 }
-                if (built.default_count < old.default_count) return error.InvalidFunctionDefinition;
+                if (built.default_count < old.default_count) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot remove parameter defaults from existing function", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
             }
             const owner = if (existing) |old| self.objects.routines[old].owner else self.session.role;
             try self.checkLargeAclRole(slot, owner, snap);
@@ -30198,6 +30212,52 @@ pub fn Database(comptime config: Config) type {
             @memcpy(item.settings[0..definition.settings_len], definition.settings[0..definition.settings_len]);
             item.settings_len = definition.settings_len;
             item.setting_count = definition.setting_count;
+        }
+
+        /// format_procedure: `name(type,type)` (no spaces), for HINTs.
+        fn procedureText(self: *const Self, routine: *const RC.Routine, out: *[2 * type_text_bytes]u8) []const u8 {
+            var at: usize = 0;
+            const name = routine.name.slice();
+            const head = @min(name.len, out.len - 2);
+            @memcpy(out[0..head], name[0..head]);
+            at = head;
+            out[at] = '(';
+            at += 1;
+            for (routine.arg_oids[0..routine.arg_count], 0..) |oid, position| {
+                var type_name: [type_text_bytes]u8 = undefined;
+                const shown = self.signatureTypeName(oid, &type_name) catch "?";
+                if (at + shown.len + 2 > out.len) break;
+                if (position != 0) {
+                    out[at] = ',';
+                    at += 1;
+                }
+                @memcpy(out[at..][0..shown.len], shown);
+                at += shown.len;
+            }
+            out[at] = ')';
+            return out[0 .. at + 1];
+        }
+
+        /// A parameter-list error of CREATE FUNCTION / PROCEDURE in
+        /// PostgreSQL's words, at the parameter (round 2, routines lane).
+        noinline fn invalidSignature(self: *Self, definition: *const R.CreateRoutine) Error {
+            const args = definition.args[0..definition.arg_count];
+            const at = if (definition.invalid_arg < args.len) args[definition.invalid_arg].start else 0;
+            const builder = self.raiseWith(error.InvalidFunctionDefinition);
+            switch (definition.invalid) {
+                .default_order => return builder.message("input parameters after one with a default value must also have defaults", .{}).position(at).raise(),
+                .output_default => return builder.message("only input parameters can have default values", .{}).position(at).raise(),
+                .duplicate_name => return builder.message("parameter name \"{s}\" used more than once", .{args[definition.invalid_arg].name.slice()}).position(at).raise(),
+                .variadic_last => return builder.message("VARIADIC parameter must be the last {s}parameter", .{if (definition.procedure) "" else "input "}).position(at).raise(),
+                .variadic_array => return builder.message("VARIADIC parameter must be an array", .{}).position(at).raise(),
+                .result_mismatch => {
+                    if (definition.invalid_arg >= args.len) return builder.message("function result type must be record because of OUT parameters", .{}).raise();
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    const shown = self.signatureTypeName(args[definition.invalid_arg].oid, &type_name) catch "record";
+                    return builder.message("function result type must be {s} because of OUT parameters", .{shown}).raise();
+                },
+                .none => return error.InvalidFunctionDefinition,
+            }
         }
 
         /// check_valid_polymorphic_signature (round 2, routines lane): a
@@ -30536,11 +30596,12 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             if (definition.kind == 'p' or definition.return_oid == tg.void_oid) return;
-            if (!final_seen) return error.InvalidFunctionDefinition;
+            const final_statement = "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.";
+            if (!final_seen) return self.returnMismatch(definition, final_statement, .{});
             if (!analyzable) return;
             // The final statement returns one column of the result type
             // (an assignment-coercible one).
-            const result = final_type orelse return error.InvalidFunctionDefinition;
+            const result = final_type orelse return self.returnMismatch(definition, final_statement, .{});
             // A composite result: one record column, or one column per
             // field, each assignment-coercible (composite lane).
             if (self.typeOfOid(definition.return_oid) == .record and !(final_count == 1 and result == .record)) {
@@ -30548,21 +30609,33 @@ pub fn Database(comptime config: Config) type {
                 var fields: CO.CompositeFields = .{ .bytes = layout };
                 var position: usize = 0;
                 while (fields.next()) |field| : (position += 1) {
-                    if (position == final_count) return error.InvalidFunctionDefinition;
+                    if (position == final_count) return self.returnMismatch(definition, "Final statement returns too few columns.", .{});
                     const field_type = self.typeOfOid(field.oid);
                     const column = final_types[position];
                     if (column != field_type and column != .unknown and !value_module.castable(column, field_type, .assignment) and !(value_module.integral(column) and value_module.integral(field_type)))
-                        return error.InvalidFunctionDefinition;
+                        return self.returnMismatch(definition, "Final statement returns {s} instead of {s} at column {d}.", .{ typeDisplayName(column), typeDisplayName(field_type), position + 1 });
                 }
-                if (position != final_count) return error.InvalidFunctionDefinition;
+                if (position != final_count) return self.returnMismatch(definition, "Final statement returns too many columns.", .{});
                 return;
             }
-            if (final_count != 1) return error.InvalidFunctionDefinition;
+            if (final_count != 1) return self.returnMismatch(definition, "Final statement must return exactly one column.", .{});
             const wanted = self.typeOfOid(definition.return_oid);
             // An enum result takes no other enum type (domain-routines lane).
             if (types.enumType(wanted) and result == wanted and final_typmod > 0 and final_typmod != self.typmodOfOid(definition.return_oid, -1)) return error.InvalidFunctionDefinition;
             if (result != wanted and result != .unknown and !value_module.castable(result, wanted, .assignment) and !(value_module.integral(result) and value_module.integral(wanted)))
-                return error.InvalidFunctionDefinition;
+                return self.returnMismatch(definition, "Actual return type is {s}.", .{typeDisplayName(result)});
+        }
+
+        fn typeDisplayName(ty: types.Type) []const u8 {
+            if (ty == .unknown) return "unknown";
+            return types.sqlTypeName(types.dataTypeOf(ty));
+        }
+
+        /// check_sql_fn_retval's 42P13 (round 2, routines lane).
+        noinline fn returnMismatch(self: *Self, definition: *const RC.Routine, comptime detail: []const u8, args: anytype) Error {
+            var type_name: [type_text_bytes]u8 = undefined;
+            const shown = self.signatureTypeName(definition.return_oid, &type_name) catch "record";
+            return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown}).detail(detail, args).raise();
         }
 
         /// DROP FUNCTION / PROCEDURE: the routine with the given argument

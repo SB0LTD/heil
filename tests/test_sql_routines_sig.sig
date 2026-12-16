@@ -662,6 +662,17 @@ fn polymorphism() !void {
     try expect("SELECT polyv(1, 2, 3), polyv('a'::text, 'b')", "3|b");
     try run("CREATE FUNCTION polys(a anyelement, n int) RETURNS SETOF anyelement AS $$ BEGIN FOR i IN 1..n LOOP RETURN NEXT a; END LOOP; END $$ LANGUAGE plpgsql");
     try expect("SELECT * FROM polys(7, 2)", "7;7");
+    // Signature errors in PostgreSQL's words (round 2).
+    try failsWith("CREATE FUNCTION sigf(a int = 1, b int) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "input parameters after one with a default value must also have defaults");
+    try failsWith("CREATE FUNCTION sigf(OUT int = 20) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "only input parameters can have default values");
+    try failsWith("CREATE FUNCTION sigf(a int, a int) RETURNS int AS 'SELECT 1' LANGUAGE sql", error.InvalidFunctionDefinition, "parameter name \"a\" used more than once");
+    try failsWith("CREATE PROCEDURE sigp(a VARIADIC int[], b OUT int) LANGUAGE sql AS 'SELECT 1'", error.InvalidFunctionDefinition, "VARIADIC parameter must be the last parameter");
+    try failsWith("CREATE FUNCTION sigf(IN f1 int, OUT f2 int) RETURNS float AS 'SELECT $1 + 1' LANGUAGE sql", error.InvalidFunctionDefinition, "function result type must be integer because of OUT parameters");
+    try failsWith("CREATE FUNCTION sigf(int) RETURNS int AS 'SELECT ''a''::text' LANGUAGE sql", error.InvalidFunctionDefinition, "return type mismatch in function declared to return integer");
+    try run("CREATE FUNCTION sigf(a int) RETURNS int AS 'SELECT $1' LANGUAGE sql");
+    try failsWith("CREATE OR REPLACE FUNCTION sigf(b int) RETURNS int AS 'SELECT $1' LANGUAGE sql", error.InvalidFunctionDefinition, "cannot change name of input parameter \"a\"");
+    try failsWith("CREATE OR REPLACE FUNCTION sigf(a int) RETURNS text AS 'SELECT ''x''' LANGUAGE sql", error.InvalidFunctionDefinition, "cannot change return type of existing function");
+    try run("DROP FUNCTION sigf(int)");
     try run("CREATE FUNCTION anyctest(anycompatible, anycompatible) RETURNS anycompatible AS $$ SELECT greatest($1, $2) $$ LANGUAGE sql");
     try expect("SELECT x, pg_typeof(x) FROM anyctest(11, 12.3) x", "12.3|numeric");
     try expect("SELECT x, pg_typeof(x) FROM anyctest('11', '12.3') x", "12.3|text");
