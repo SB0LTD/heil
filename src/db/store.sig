@@ -1295,6 +1295,14 @@ pub fn Store(comptime Raw: type) type {
             in_transaction: bool = false,
             simple_query_batch: ?SimpleQueryBatch = null,
             postgres_extended_implicit: bool = false,
+            /// Statements run in the open implicit extended group: from the
+            /// second on, PostgreSQL's XACT_FLAGS_PIPELINING (the group is
+            /// a transaction block to PreventInTransactionBlock, and LOCK,
+            /// SET LOCAL see one).
+            extended_statements: u32 = 0,
+            /// The running statement is its implicit group's first (run's
+            /// `outside_block` option).
+            outside_block: bool = false,
             /// Opt-in immutable autocommit SELECT route. The caller owns the
             /// context and excludes ALL storage mutations for the entire codec
             /// call, including result formatting. Never set for transaction,
@@ -2123,6 +2131,13 @@ pub fn Store(comptime Raw: type) type {
                 if (self.in_transaction) return;
                 try self.beginTransaction();
                 self.postgres_extended_implicit = true;
+                self.extended_statements = 0;
+            }
+
+            /// XACT_FLAGS_PIPELINING: a statement already ran in the open
+            /// implicit extended group.
+            fn pipelining(self: *const Connection) bool {
+                return self.postgres_extended_implicit and self.extended_statements != 0;
             }
 
             /// Errors at a simple Query or Sync boundary abort the open
@@ -2991,7 +3006,7 @@ pub fn Store(comptime Raw: type) type {
                     },
                     .set => |set| {
                         if (self.failed) return error.TransactionFailed;
-                        if (set.local and (!self.in_transaction or self.postgres_extended_implicit)) self.warn("25P01", "SET LOCAL can only be used in transaction blocks");
+                        if (set.local and (!self.in_transaction or (self.postgres_extended_implicit and !self.pipelining()))) self.warn("25P01", "SET LOCAL can only be used in transaction blocks");
                         const which = parameter(set.name.slice()) orelse {
                             if (comptime !has_engine_session) return error.UndefinedSetting;
                             try self.db().sessionSet(self.blockSlot(), set.local, set.name.slice(), set.kind, set.value.slice());
@@ -3013,7 +3028,7 @@ pub fn Store(comptime Raw: type) type {
                             // Outside a block SET TRANSACTION only warns.
                             if (self.in_transaction) try self.db().setTransaction(self.tx.?, modes);
                         } else if (modes.isolation == .repeatable_read or modes.isolation == .serializable) return error.UnsupportedStatement;
-                        if (!self.in_transaction or self.postgres_extended_implicit) self.warn("25P01", "SET TRANSACTION can only be used in transaction blocks");
+                        if (!self.in_transaction or (self.postgres_extended_implicit and !self.pipelining())) self.warn("25P01", "SET TRANSACTION can only be used in transaction blocks");
                         result.clear(0);
                         result.command = .set;
                     },
@@ -3221,7 +3236,9 @@ pub fn Store(comptime Raw: type) type {
                 return self.finish(slot, implicit, result);
             }
 
-            fn runStatement(self: *Connection, slot: u16, source: []const u8, result: *Result, options: @typeInfo(@TypeOf(Raw.statement)).@"fn".param_types[4].?) !void {
+            fn runStatement(self: *Connection, slot: u16, source: []const u8, result: *Result, given: @typeInfo(@TypeOf(Raw.statement)).@"fn".param_types[4].?) !void {
+                var options = given;
+                if (comptime @hasField(@TypeOf(options), "outside_block")) options.outside_block = self.outside_block;
                 if (comptime has_result_scans) if (self.result_scan_requested and self.read_context == null)
                     return self.db().statementStreaming(slot, source, result, &self.result_scan, options);
                 return self.db().statement(slot, source, result, options);
@@ -3883,6 +3900,12 @@ pub fn Store(comptime Raw: type) type {
                 // outside a transaction block: a CALL / DO there may end the
                 // transaction; a later pipelined one may not (proc-tx).
                 const fresh_group = extended and !self.in_transaction;
+                // The group's first statement runs before PostgreSQL sets
+                // XACT_FLAGS_PIPELINING; every later one sees a block.
+                const outside_block = extended and (fresh_group or (self.postgres_extended_implicit and self.extended_statements == 0));
+                defer if (extended and self.postgres_extended_implicit) {
+                    self.extended_statements +|= 1;
+                };
                 if (extended and !self.in_transaction) switch (command_kind) {
                     .none, .set, .reset, .set_transaction, .set_session_characteristics, .show => {
                         try self.beginExtendedGroup();
@@ -3908,6 +3931,8 @@ pub fn Store(comptime Raw: type) type {
                     break :blk slot;
                 };
                 const nonatomic = implicit or (fresh_group and self.postgres_extended_implicit);
+                self.outside_block = outside_block and self.postgres_extended_implicit;
+                defer self.outside_block = false;
                 return self.run(source, result, slot, implicit, false, nonatomic);
             }
 

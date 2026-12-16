@@ -1090,6 +1090,72 @@ fn pipelineAfterFailedBind() !void {
     try check(errors == 1 and descriptions == 1 and rows == 1);
 }
 
+const PipelineOutcome = struct { errors: usize = 0, notices: usize = 0, message: [128]u8 = undefined, message_len: usize = 0, rows: usize = 0 };
+
+/// Each statement as psql's \bind \sendpipeline (Parse, Bind, Describe
+/// portal, Execute), then one Sync.
+fn pipeline(a: *Client, statements: []const []const u8) !PipelineOutcome {
+    var buffer: [2048]u8 = undefined;
+    var used: usize = 0;
+    for (statements) |statement| {
+        var body: [256]u8 = undefined;
+        body[0] = 0;
+        @memcpy(body[1..][0..statement.len], statement);
+        @memcpy(body[1 + statement.len ..][0..3], "\x00\x00\x00");
+        used += frame(buffer[used..], 'P', body[0 .. statement.len + 4]).len;
+        used += frame(buffer[used..], 'B', "\x00\x00\x00\x00\x00\x00\x00\x00").len;
+        used += frame(buffer[used..], 'D', "P\x00").len;
+        used += frame(buffer[used..], 'E', "\x00\x00\x00\x00\x00").len;
+    }
+    used += frame(buffer[used..], 'S', "").len;
+    var out: PipelineOutcome = .{};
+    var at: usize = 0;
+    while (at < used) {
+        const reply = try a.handle(buffer[at..used]);
+        try check(reply.consumed != 0);
+        const bytes = output[0..reply.written];
+        var frames: Frames = .{ .bytes = bytes };
+        while (try frames.next()) |f| switch (f.tag) {
+            'E' => {
+                if (out.errors == 0) if (errorField(bytes, 'M')) |text| {
+                    out.message_len = @min(text.len, out.message.len);
+                    @memcpy(out.message[0..out.message_len], text[0..out.message_len]);
+                };
+                out.errors += 1;
+            },
+            'N' => out.notices += 1,
+            'D' => out.rows += 1,
+            else => {},
+        };
+        at += reply.consumed;
+    }
+    return out;
+}
+
+/// psql_pipeline's transaction-block rules: the first statement of a
+/// pipeline runs outside a block, later ones inside (XACT_FLAGS_PIPELINING).
+fn pipelineBlocks() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    _ = try a.query("CREATE TABLE pp (x INTEGER)");
+    var got = try pipeline(a, &.{ "LOCK pp", "SELECT 2" });
+    try check(got.errors == 1 and equal(got.message[0..got.message_len], "LOCK TABLE can only be used in transaction blocks"));
+    got = try pipeline(a, &.{ "SELECT 1", "LOCK pp", "SELECT 2" });
+    try check(got.errors == 0 and got.rows == 2);
+    got = try pipeline(a, &.{"VACUUM pp"});
+    try check(got.errors == 0);
+    got = try pipeline(a, &.{ "SELECT 1", "VACUUM pp" });
+    try check(got.errors == 1 and equal(got.message[0..got.message_len], "VACUUM cannot run inside a transaction block"));
+    got = try pipeline(a, &.{ "SET LOCAL statement_timeout='1h'", "SHOW statement_timeout" });
+    try check(got.errors == 0 and got.notices == 1 and got.rows == 1);
+    got = try pipeline(a, &.{ "SHOW statement_timeout", "SET LOCAL statement_timeout='2h'", "SHOW statement_timeout" });
+    try check(got.errors == 0 and got.notices == 0 and got.rows == 2);
+    try quiet(store);
+}
+
 /// pg_prepared_statements lists PREPAREd and named protocol statements
 /// (one namespace); Close and DEALLOCATE remove them.
 fn preparedStatements() !void {
@@ -1244,6 +1310,7 @@ pub fn main(init: std.process.Init) !void {
     try postgresSemantics();
     try preparedStatements();
     try pipelineAfterFailedBind();
+    try pipelineBlocks();
     var report: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"pg-copy\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);

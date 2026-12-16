@@ -270,6 +270,10 @@ pub const StatementOptions = struct {
     /// The statement runs in an implicit (autocommit) transaction: LOCK
     /// TABLE and DECLARE without WITH HOLD are 25P01 there.
     implicit: bool = false,
+    /// The first statement of an extended-protocol implicit group (before
+    /// PostgreSQL's XACT_FLAGS_PIPELINING): no transaction block for
+    /// PreventInTransactionBlock / RequireTransactionBlock, as `implicit`.
+    outside_block: bool = false,
     /// The caller runs the statement non-atomically (PostgreSQL's top-level
     /// CALL / DO outside a transaction block, B11 wave 5 proc-tx): a
     /// procedure's COMMIT / ROLLBACK ends the transaction through it in the
@@ -3506,6 +3510,9 @@ pub fn Database(comptime config: Config) type {
         /// A startup option is being applied (backend-context parameters).
         setting_startup: bool = false,
         statement_implicit: bool = false,
+        /// statement_implicit, or the first statement of an extended group
+        /// (StatementOptions.outside_block): no transaction block.
+        statement_outside_block: bool = false,
         /// Settings before the running statement's first set_config (a
         /// failed statement restores them).
         statement_settings: Sess.Values = .{},
@@ -5740,6 +5747,7 @@ pub fn Database(comptime config: Config) type {
                 tx.sub_len += 1;
             }
             self.statement_implicit = options.implicit;
+            self.statement_outside_block = options.implicit or options.outside_block;
             self.statement_control = options.transaction_control;
             self.call_commits = 0;
             self.routine_atomic = 0;
@@ -5903,8 +5911,8 @@ pub fn Database(comptime config: Config) type {
             // (under their stronger lock) and, as PostgreSQL, never run
             // inside a transaction block (25001).
             switch (parsed.*) {
-                .create_index => |*create| if (create.concurrently and !self.statement_implicit) return error.ActiveSqlTransaction,
-                .drop_index => |*drop| if (drop.concurrently and !self.statement_implicit) return error.ActiveSqlTransaction,
+                .create_index => |*create| if (create.concurrently and !self.statement_outside_block) return error.ActiveSqlTransaction,
+                .drop_index => |*drop| if (drop.concurrently and !self.statement_outside_block) return error.ActiveSqlTransaction,
                 else => {},
             }
             var statement_copy: A.Statement = undefined;
@@ -28129,7 +28137,7 @@ pub fn Database(comptime config: Config) type {
                     self.checkpoint_requested = true;
                 },
                 .vacuum, .analyze => {
-                    if (spec.operation == .vacuum and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
+                    if (spec.operation == .vacuum and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
                     if (spec.target_count == 0) {
                         // Every table of the database the role may maintain.
                         for (0..config.tables) |index| {
@@ -28177,7 +28185,7 @@ pub fn Database(comptime config: Config) type {
                     }
                 },
                 .reindex => {
-                    if (spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise();
+                    if (spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise();
                     switch (spec.reindex) {
                         .index, .table => {
                             const context = self.bindContext(source, .standard, snap);
@@ -28192,7 +28200,7 @@ pub fn Database(comptime config: Config) type {
                         .schema => {
                             const name = identName(source, spec.targets[0].name);
                             const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
-                            if (!spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
+                            if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
                             if (!self.ownsNamespace(namespace, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of schema {s}", .{name.slice()}).raise();
                         },
                         .database, .system => {
@@ -28201,7 +28209,7 @@ pub fn Database(comptime config: Config) type {
                                 if (!std.mem.eql(u8, name.slice(), self.session.database)) return self.raiseWith(error.UnsupportedStatement).message("can only reindex the currently open database", .{}).raise();
                             }
                             if (spec.reindex == .system and spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
-                            if (!spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
+                            if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
                             if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
                                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
                         },
@@ -28212,7 +28220,7 @@ pub fn Database(comptime config: Config) type {
                     if (spec.target_count == 0) {
                         // Re-clusters the tables clustered before: the engine
                         // records none (pg_index.indisclustered stays false).
-                        if (!self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("CLUSTER cannot run inside a transaction block", .{}).raise();
+                        if (!self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("CLUSTER cannot run inside a transaction block", .{}).raise();
                     } else {
                         const context = self.bindContext(source, .standard, snap);
                         const item = &spec.targets[0];
@@ -28478,7 +28486,7 @@ pub fn Database(comptime config: Config) type {
                 .temp => if (state.temp_namespace != 0) try self.dropTemporaryRelations(slot, state.temp_namespace, snap),
                 .all => {
                     // PreventInTransactionBlock: a top-level statement only.
-                    if (!self.statement_implicit and self.statement_control == null)
+                    if (!self.statement_outside_block and self.statement_control == null)
                         return self.raiseWith(error.ActiveSqlTransaction).message("DISCARD ALL cannot run inside a transaction block", .{}).raise();
                     self.cursors.closeSession(state.id);
                     self.syncCursorStreams();
@@ -28513,7 +28521,7 @@ pub fn Database(comptime config: Config) type {
         /// block (25P01); modes above ROW EXCLUSIVE are 25006 in a READ ONLY
         /// transaction. Views are 0A000, sequences 42809.
         noinline fn lockTables(self: *Self, slot: u16, source: []const u8, lock: anytype, snap: Snapshot) Error!void {
-            if (self.statement_implicit) return error.NoActiveTransaction;
+            if (self.statement_outside_block) return self.raiseWith(error.NoActiveTransaction).message("LOCK TABLE can only be used in transaction blocks", .{}).raise();
             if (self.txs[slot].read_only and @intFromEnum(lock.mode) > @intFromEnum(ast.TableLockMode.row_exclusive)) return error.ReadOnlyTransaction;
             const mode: locks_module.TableMode = switch (lock.mode) {
                 .access_share => .access_share,
@@ -36641,6 +36649,12 @@ pub fn Database(comptime config: Config) type {
                 var name: ControlText = .{};
                 try decodeIdent(source, fetch.name, &name);
                 if (!try self.describeCursor(name.slice(), result)) return error.PortalNotFound;
+                return;
+            }
+            // LOCK returns no rows (a pipelined LOCK is described first).
+            if (parsed.* == .session and parsed.session == .lock_table and top.explain == null) {
+                result.clear(0);
+                result.command = .lock_table;
                 return;
             }
             // EXECUTE returns its prepared statement's rows (UtilityTupleDescriptor:
