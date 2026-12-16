@@ -4732,6 +4732,9 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = .none;
             self.conflict_routed = false;
             self.conflict_updating = false;
+            // Transaction outcomes (pg_xact_status) follow the copied epoch.
+            self.finished_xids = source.finished_xids;
+            self.finished_xid_next = source.finished_xid_next;
             // Nothing is preparsed for a copy, and its statements parse
             // into its own pool.
             self.preparsed = .{ null, null };
