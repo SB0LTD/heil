@@ -686,6 +686,9 @@ pub const Node = struct {
     negated: bool = false,
     /// BETWEEN SYMMETRIC; consumed by binding into ordinary comparisons.
     symmetric: bool = false,
+    /// A cast the binder inserted (implicit coercion), which
+    /// strip_implicit_coercions looks through (query lane).
+    implicit_coercion: bool = false,
     insensitive: bool = false,
     /// Constant subtree (no column reference); set by the binder.
     constant: bool = false,
@@ -1773,6 +1776,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// statement kind and the source offset of its first keyword.
             dml: DmlKind = .none,
             dml_start: usize = 0,
+            /// The data-modifying body sits below the statement's top
+            /// level: the binder reports PostgreSQL's 0A000 at the name.
+            dml_nested: bool = false,
             /// SEARCH {DEPTH|BREADTH} FIRST BY columns SET name.
             search: SearchClause = .{},
             /// CYCLE columns SET mark [TO value DEFAULT value] USING path.

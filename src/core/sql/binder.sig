@@ -512,12 +512,17 @@ pub fn Binder(comptime config: types.Config) type {
         /// The WITH list of WITH ... UPDATE / DELETE (B12 wave 7): its
         /// entries, visible to FROM / USING items and subqueries. A
         /// data-modifying entry there is 0A000 (not yet run on this path).
+        /// parse_cte.c: a data-modifying WITH entry below the top level.
+        noinline fn topLevelDml(context: *const Context, cte: *const Ast.Cte) Error {
+            return failAt(context, error.UnsupportedStatement, identStart(cte.name)).message("WITH clause containing a data-modifying statement must be at the top level", .{}).raise();
+        }
+
         fn bindDmlWith(context: *const Context, with: u16, env: *CteEnv) Error!?*const CteEnv {
             if (with == none) return null;
             if (context.plans == null) return error.UnsupportedStatement;
             const q = &context.pool.queries[with];
             for (q.ctes[0..q.cte_count]) |*cte| {
-                if (cte.dml != .none) return error.UnsupportedStatement;
+                if (cte.dml != .none) return if (cte.dml_nested) topLevelDml(context, cte) else error.UnsupportedStatement;
                 try bindCte(context, q, cte, null, env);
             }
             return env;
@@ -2492,7 +2497,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.ty == target) return id;
             if (!value.castable(n.ty, target, mode)) return if (mode == .assignment) error.TypeMismatch else error.UndefinedFunction;
             const constant = n.constant;
-            const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target });
+            const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target, .implicit_coercion = mode != .explicit });
             context.node(cast_id).constant = constant;
             castCollation(context, cast_id, id);
             return cast_id;
@@ -4162,14 +4167,21 @@ pub fn Binder(comptime config: types.Config) type {
                     try orderableType(context.node(key.expr).ty);
                     try keyCollation(context, key.expr, true);
                     if (n.distinct) {
+                        // findTargetlistEntrySQL99: the argument with its
+                        // implicit coercions stripped.
                         var found = false;
                         var value_item = n.b;
                         for (0..value_count) |_| {
                             if (value_item == none) break;
-                            if (sameExpr(context, value_item, key.expr)) found = true;
+                            var stripped = value_item;
+                            while (context.node(stripped).kind == .cast and context.node(stripped).implicit_coercion) stripped = context.node(stripped).a;
+                            if (sameExpr(context, value_item, key.expr) or sameExpr(context, stripped, key.expr)) found = true;
                             value_item = context.node(value_item).next;
                         }
-                        if (!found) return error.InvalidColumnReference;
+                        if (!found) {
+                            const builder = if (frameStart(context, key.expr)) |start| failAt(context, error.InvalidColumnReference, start) else fail(context, error.InvalidColumnReference);
+                            return builder.message("in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list", .{}).raise();
+                        }
                     }
                     const bit = @as(u64, 1) << @intCast(index);
                     if (key.descending) layout.descending |= bit;
@@ -4206,6 +4218,27 @@ pub fn Binder(comptime config: types.Config) type {
             return .none;
         }
 
+        /// func_get_detail's 42883 for a hypothetical-set call whose direct
+        /// arguments do not pair with its ordering columns.
+        noinline fn hypotheticalCount(context: *const Context, n: *const ast.Node, direct: []const u16, keys: []const Ast.OrderKey, key_count: usize) Error {
+            const report = context.report orelse return error.UndefinedFunction;
+            const name = toName(context, n.name);
+            const builder = failAt(context, error.UndefinedFunction, identStart(n.name)).message("function {s}(", .{name.slice()});
+            var first = true;
+            for (direct) |arg| {
+                if (!first) report.append(.message, ", ");
+                first = false;
+                report.append(.message, typeDisplayName(context.node(arg).ty));
+            }
+            for (keys) |key| {
+                if (!first) report.append(.message, ", ");
+                first = false;
+                report.append(.message, typeDisplayName(context.node(key.expr).ty));
+            }
+            report.append(.message, ") does not exist");
+            return builder.hint("To use the hypothetical-set aggregate {s}, the number of hypothetical direct arguments (here {d}) must match the number of ordering columns (here {d}).", .{ name.slice(), direct.len, key_count }).raise();
+        }
+
         /// `f(direct...) WITHIN GROUP (ORDER BY key...)` (B11, after
         /// orderedsetaggs.c): percentile_cont(float8) over float8 or interval
         /// keys, percentile_disc(float8) and mode() over any sortable key,
@@ -4216,7 +4249,10 @@ pub fn Binder(comptime config: types.Config) type {
         fn typeOrderedSet(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             if (n.window != none) return error.UnsupportedStatement;
             const kind = orderedSetName(context, n);
-            if (kind == .none) return if (aggregateKind(context, n) != .none) error.WrongObjectType else error.UndefinedFunction;
+            if (kind == .none) {
+                if (aggregateKind(context, n) == .none) return error.UndefinedFunction;
+                return failAt(context, error.WrongObjectType, identStart(n.name)).message("{s} is not an ordered-set aggregate, so it cannot have WITHIN GROUP", .{toName(context, n.name).slice()}).raise();
+            }
             if (!scope.aggregates) return aggregatePlacement(context, scope, n);
             var inner = scope.*;
             inner.aggregates = false;
@@ -4236,7 +4272,10 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const hypothetical = @intFromEnum(kind) >= @intFromEnum(ast.Agg.hypothetical_rank);
             if (hypothetical) {
-                if (direct_count != spec.order_count) return error.UndefinedFunction;
+                if (direct_count != spec.order_count) {
+                    for (context.pool.orderMut(spec)) |*key| try typeExpr(context, &inner, key.expr);
+                    return hypotheticalCount(context, n, direct[0..direct_count], context.pool.orderOf(spec), spec.order_count);
+                }
             } else {
                 if (spec.order_count != 1) return error.UndefinedFunction;
                 if (direct_count != @as(usize, if (kind == .mode) 0 else 1)) return error.UndefinedFunction;
@@ -4247,7 +4286,12 @@ pub fn Binder(comptime config: types.Config) type {
                 for (context.pool.orderMut(spec), direct[0..direct_count]) |*key, *arg| {
                     var target: ast.Type = .unknown;
                     try unifyInto(&target, context.node(arg.*).ty);
-                    try unifyInto(&target, context.node(key.expr).ty);
+                    unifyInto(&target, context.node(key.expr).ty) catch |err| {
+                        if (err != error.TypeMismatch) return err;
+                        // select_common_type's error for the pair.
+                        const builder = if (frameStart(context, arg.*)) |start| failAt(context, error.TypeMismatch, start) else fail(context, error.TypeMismatch);
+                        return builder.message("WITHIN GROUP types {s} and {s} cannot be matched", .{ typeDisplayName(context.node(key.expr).ty), typeDisplayName(context.node(arg.*).ty) }).raise();
+                    };
                     if (target == .unknown) target = .text;
                     try sortableType(target);
                     arg.* = try convert(context, arg.*, target, -1, .implicit);
@@ -5075,6 +5119,12 @@ pub fn Binder(comptime config: types.Config) type {
                 return bindRoutineCall(context, n, count);
             }
             if (n.within_group) return typeOrderedSet(context, scope, n);
+            switch (orderedSetName(context, n)) {
+                // ParseFuncOrColumn: an ordered-set aggregate needs WITHIN GROUP.
+                .percentile_cont, .percentile_disc, .mode => if (n.window == none and n.qualifier.len == 0)
+                    return failAt(context, error.WrongObjectType, identStart(n.name)).message("WITHIN GROUP is required for ordered-set aggregate {s}", .{toName(context, n.name).slice()}).raise(),
+                else => {},
+            }
             if (n.order != none) {
                 // Aggregate ORDER BY is not implemented for window functions;
                 // elsewhere ORDER BY needs an aggregate (42809).
@@ -8538,6 +8588,15 @@ pub fn Binder(comptime config: types.Config) type {
                                 try coerce(context, n.a, .jsonb);
                                 try coerce(context, n.b, .jsonb);
                                 n.ty = .jsonb;
+                                return;
+                            }
+                            // bit varying || bit varying (bitcat); bit converts
+                            // to varbit and an untyped side reads as varbit.
+                            if ((value.bitType(left_ty) and (value.bitType(right_ty) or right_ty == .unknown)) or
+                                (value.bitType(right_ty) and left_ty == .unknown)) {
+                                n.a = try convert(context, n.a, .varbit, -1, .implicit);
+                                n.b = try convert(context, n.b, .varbit, -1, .implicit);
+                                n.ty = .varbit;
                                 return;
                             }
                             // bytea || bytea (byteacat); an untyped side is bytea.
@@ -13675,6 +13734,8 @@ pub fn Binder(comptime config: types.Config) type {
             plans.cte_len += 1;
             plans.ctes[id] = .{ .name = name };
             if (cte.dml != .none) {
+                // parse_cte.c: only the outermost query may modify data.
+                if (cte.dml_nested or parent != null) return topLevelDml(context, cte);
                 if (cte.search.present or cte.cycle.present) return error.Syntax;
                 try bindModifyingCte(context, cte, id);
                 local.ids[local.count] = id;

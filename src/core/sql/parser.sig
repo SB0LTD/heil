@@ -4273,7 +4273,7 @@ pub fn Parser(comptime config: types.Config) type {
                         // Data-modifying WITH entry (B11): checked here, bound
                         // again from its offset. PostgreSQL: only at the top
                         // level of the statement (0A000).
-                        if (self.recursion != 1) return error.UnsupportedStatement;
+                        cte.dml_nested = self.recursion != 1;
                         cte.dml_start = self.tokenStart();
                         cte.dml = if (self.isWord("INSERT")) .insert else if (self.isWord("UPDATE")) .update else .delete;
                         try self.advance();
