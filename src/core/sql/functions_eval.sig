@@ -784,7 +784,15 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                         zone = &named_zone;
                     }
                     switch (cells[1]) {
-                        .interval => |span| return .{ .interval = times.truncateInterval(field, span) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "interval") },
+                        .interval => |span| return .{ .interval = times.truncateInterval(field, span) catch |err| {
+                            // interval_trunc: weeks do not divide months.
+                            const failure = unitFailure(ctx, err, textOf(&cells[0]), "interval");
+                            if (err == error.UnsupportedStatement and field == .week) if (ctx.session.report) |report| if (report.describes(err)) {
+                                report.print(.detail, "Months usually have fractional weeks.", .{});
+                            };
+                            return failure;
+                        } },
+
                         .timestamp, .timestamptz => |us| {
                             const zoned = cells[1] == .timestamptz;
                             if (!temporal.finiteTimestamp(us)) {

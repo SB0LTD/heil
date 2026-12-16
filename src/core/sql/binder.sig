@@ -2666,7 +2666,17 @@ pub fn Binder(comptime config: types.Config) type {
                 n.ty = right;
                 return;
             }
+            if (sub and left == .date and right == .time) {
+                // No date - time operator: time casts implicitly to
+                // interval and date - interval gives a timestamp.
+                n.a = try convert(context, n.a, .timestamp, -1, .implicit);
+                n.b = try convert(context, n.b, .interval, -1, .implicit);
+                n.ty = .timestamp;
+                return;
+
+            }
             if (add and ((left == .date and timeType(right)) or (timeType(left) and right == .date))) {
+
                 n.ty = if (left == .timetz or right == .timetz) .timestamptz else .timestamp;
                 return;
             }
