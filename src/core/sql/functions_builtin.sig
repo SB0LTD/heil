@@ -35,6 +35,7 @@ const uuid_ossp = @import("ext_uuid_ossp.sig");
 const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
 const text_search = @import("text_search.sig");
+const text_search_headline = @import("text_search_headline.sig");
 const sequence_data = @import("sequence_data.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -71,11 +72,17 @@ pub const Fn = enum(u8) {
     json_strip_nulls,
     // pg_column_size("any") -> int4 (jsontext lane): the datum's bytes.
     pg_column_size,
+    // ts_headline([regconfig,] text | json | jsonb, tsquery [, text])
+    // (jsontext lane; text_search_headline.sig).
+    ts_headline,
     _,
 };
 
 /// `integer` bit 8: the last argument is a VARIADIC array.
 pub const variadic_flag: i64 = 0x100;
+/// `integer` bit 12 of ts_headline: no configuration argument (the
+/// session's default_text_search_config).
+pub const default_config_flag: i64 = 0x1000;
 
 const Entry = struct { name: []const u8, f: Fn };
 const entries = [_]Entry{
@@ -111,6 +118,7 @@ const entries = [_]Entry{
     .{ .name = "getdatabaseencoding", .f = .getdatabaseencoding },
     .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
     .{ .name = "pg_column_size", .f = .pg_column_size },
+    .{ .name = "ts_headline", .f = .ts_headline },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -734,6 +742,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .getdatabaseencoding => return E.textCell("UTF8"),
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .pg_column_size => return columnSize(ctx, n),
+                .ts_headline => return headlineCall(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
@@ -1718,6 +1727,62 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
 
         /// websearch_to_tsquery([config,] text): one argument uses
         /// default_text_search_config.
+        /// ts_headline (wparser.c ts_headline_byid_opt and its json /
+        /// jsonb forms): the options parse (and fail) before the document
+        /// is read; a json or jsonb document keeps its shape with every
+        /// string value replaced by its headline.
+        noinline fn headlineCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            const H = text_search_headline.Headline(TS);
+            var cells: [4]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const default_config = n.integer & default_config_flag != 0;
+            const first: usize = if (default_config) 0 else 1;
+            const ts_config: TS.Configuration = if (default_config)
+                (if (ctx.session.text_search_config == 0) .simple else .english)
+            else
+                try TS.configByName(cells[0].text.slice());
+            var doc_id = n.b;
+            for (0..first) |_| doc_id = node(ctx, doc_id).next;
+            const doc_type = node(ctx, doc_id).ty;
+            var query: TS.Query = .{};
+            try TS.readQuery(cells[first + 1].tsquery.slice(), &query, .as_is);
+            var option_bytes: [TS.text_capacity]u8 = undefined;
+            const options = if (evaluated.count > first + 2)
+                try text_search_headline.parseOptions(cells[first + 2].text.slice(), &option_bytes, ctx.session.report)
+            else
+                text_search_headline.Options{};
+            var prs: H.Parsed = undefined;
+            const control = ctx.session.control;
+            if (doc_type == .jsonb or doc_type == .json) {
+                var unescaped: [TS.text_capacity]u8 = undefined;
+                var scratch: [2 * TS.text_capacity]u8 = undefined;
+                var run: H.Run = .{ .prs = &prs, .query = &query, .config = ts_config, .options = options, .control = control, .unescaped = &unescaped, .scratch = &scratch };
+                if (doc_type == .jsonb) {
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    var out: J.Buffer = .{ .wide = claim.take(ctx.session, 2) };
+                    try H.jsonb(J, &run, cells[first].jsonb.slice(), 0, &out);
+                    const bytes = out.written();
+                    if (bytes.len <= config.text_bytes) {
+                        var text: V.Text = .{ .len = bytes.len };
+                        @memcpy(text.bytes[0..bytes.len], bytes);
+                        return .{ .jsonb = text };
+                    }
+                    return .{ .jsonb = try Io.textIn(bytes, ctx.session) };
+                }
+                var result: Io.Growing = undefined;
+                result.init(ctx.session);
+                H.jsonText(&run, cells[first].text.slice(), &result.out) catch |err| return result.failure(err);
+                return .{ .text = try result.finish(ctx.session) };
+            }
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            H.headline(&prs, textOf(&cells[first]), &query, ts_config, options, &result.out, control) catch |err| return result.failure(err);
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
         noinline fn webSearchCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             const TS = Io.TextSearch;
             var cells: [2]V.Cell = undefined;

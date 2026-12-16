@@ -625,6 +625,29 @@ fn extensionsSection() void {
     report("extensions",before);
 }
 
+// ---- ts_headline (text_search_headline.sig) -------------------------------
+
+fn ftsHeadline() void {
+    const before=begin("fts-headline");
+    value("SELECT ts_headline('english', 'the fat rats ate the fat cats', to_tsquery('english', 'rat & cat'))",25,"the fat <b>rats</b> ate the fat <b>cats</b>");
+    value("SELECT ts_headline('simple', 'a b c d e f', 'c <-> d'::tsquery, 'StartSel=[, StopSel=]')",25,"a b [c] [d] e f");
+    value("SELECT ts_headline('english', 'Lorem ipsum urna. Nullam nullam ullamcorper urna', to_tsquery('english','Lorem') && phraseto_tsquery('english','ullamcorper urna'), 'MaxWords=100, MinWords=1')",25,"<b>Lorem</b> ipsum <b>urna</b>. Nullam nullam <b>ullamcorper</b> <b>urna</b>");
+    value("SELECT ts_headline('english', 'one two three four five six seven', to_tsquery('english','six'), 'MaxWords=3, MinWords=2, ShortWord=0')",25,"<b>six</b> seven");
+    value("SELECT ts_headline('english', 'xxx yyy zzz aaa bbb ccc ddd eee fff ggg', to_tsquery('english','bbb | eee'), 'MaxFragments=2, MaxWords=2, MinWords=1, FragmentDelimiter=\" | \"')",25,"<b>bbb</b> | <b>eee</b>");
+    value("SELECT ts_headline('english', '<b>bold</b> word', to_tsquery('english','word'), 'HighlightAll=true')",25,"<b>bold</b> <b>word</b>");
+    value("SELECT ts_headline('simple', 'foo bar', ''::tsquery)",25,"foo bar");
+    value("SELECT ts_headline('{\"a\": \"aaa bbb\", \"b\": [\"ccc\", 1]}'::json, 'bbb'::tsquery)",114,"{\"a\":\"aaa <b>bbb</b>\",\"b\":[\"ccc\",1]}");
+    value("SELECT ts_headline('english', '{\"a\": \"aaa bbb\", \"b\": [\"ccc\", 1]}'::jsonb, 'ccc'::tsquery, 'StartSel=<, StopSel=>')",3802,"{\"a\": \"aaa bbb\", \"b\": [\"<ccc>\", 1]}");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MinWords=5, MaxWords=5')",error.InvalidParameterValue,"MinWords must be less than MaxWords");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MinWords=0')",error.InvalidParameterValue,"MinWords must be positive");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'ShortWord=-1')",error.InvalidParameterValue,"ShortWord must be >= 0");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MaxFragments=-1')",error.InvalidParameterValue,"MaxFragments must be >= 0");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'Foo=1')",error.InvalidParameterValue,"unrecognized headline parameter: \"Foo\"");
+    rejects("SELECT ts_headline('english', 'a', 'a'::tsquery, 'MaxWords x')",error.Syntax,"invalid parameter list format: \"MaxWords x\"");
+    row("SELECT ts_headline('a', NULL::tsquery), ts_headline(NULL::text, 'a'::tsquery)",&.{null,null});
+    report("fts-headline",before);
+}
+
 // ---- U-30: ts_rank, ts_rank_cd, websearch_to_tsquery ---------------------
 
 fn ftsRanking() void {
@@ -753,6 +776,7 @@ pub fn main(init:std.process.Init) !void {
     indexKinds();
     extensionsSection();
     ftsRanking();
+    ftsHeadline();
     ftsOrder();
     var buffer:[160]u8=undefined;
     const line=try std.fmt.bufPrint(&buffer,"{{\"suite\":\"sql-functions\",\"pass\":{s},\"assertions\":{d},\"failures\":{d}}}\n",.{if(failures==0) "true" else "false",assertions,failures});

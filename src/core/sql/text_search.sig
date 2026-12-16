@@ -2771,16 +2771,36 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
 
         // ---- @@ -----------------------------------------------------------
 
-        const Ternary = enum { no, yes, maybe };
+        pub const Ternary = enum { no, yes, maybe };
         /// ExecPhraseData: positions (in `arena`), width and negation.
-        const Phrase = struct { start: usize = 0, count: usize = 0, width: usize = 0, negate: bool = false };
+        pub const Phrase = struct { start: usize = 0, count: usize = 0, width: usize = 0, negate: bool = false };
 
-        const Matcher = struct {
+        /// A headline word (HeadlineWordEntry) as checkcondition_HL reads
+        /// it: the query operand it matched (`item`, a node index; none
+        /// when it matched nothing) and its lexeme position.
+        pub const HlWord = struct {
+            start: u32 = 0,
+            len: u32 = 0,
+            kind: u8 = 0,
+            pos: u16 = 0,
+            item: u16 = no_item,
+            repeated: bool = false,
+            selected: bool = false,
+            in: bool = false,
+            replace: bool = false,
+            skip: bool = false,
+        };
+        pub const no_item: u16 = 0xffff;
+
+        pub const Matcher = struct {
             vector: *const Vector,
             query: *const Query,
             arena: [max_positions * 4]u16 = undefined,
             used: usize = 0,
             control: ?*types.ExecutionControl,
+            /// Headline mode (checkcondition_HL): operands match the words
+            /// that point at them instead of the vector's lexemes.
+            words: ?[]const HlWord = null,
 
             fn reserve(self: *Matcher, count: usize) Error!usize {
                 if (count > self.arena.len - self.used) return error.ProgramLimitExceeded;
@@ -2805,8 +2825,29 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
                 return .{ .low = low, .high = high };
             }
 
+            /// checkcondition_HL: the positions of the words pointing at
+            /// operand `id`, strictly increasing.
+            fn wordOperand(self: *Matcher, words: []const HlWord, id: u16, data: ?*Phrase) Error!Ternary {
+                if (data) |out| {
+                    out.start = self.used;
+                    out.count = 0;
+                }
+                for (words) |word| {
+                    if (word.item != id) continue;
+                    const out = data orelse return .yes;
+                    if (out.count == 0 or self.arena[out.start + out.count - 1] < word.pos) {
+                        _ = try self.reserve(1);
+                        self.arena[out.start + out.count] = word.pos;
+                        out.count += 1;
+                    }
+                }
+                if (data) |out| if (out.count > 0) return .yes;
+                return .no;
+            }
+
             /// checkcondition_str / checkclass_str.
-            fn operand(self: *Matcher, n: Node, data: ?*Phrase) Error!Ternary {
+            fn operand(self: *Matcher, id: u16, n: Node, data: ?*Phrase) Error!Ternary {
+                if (self.words) |words| return self.wordOperand(words, id, data);
                 const range = self.entryRange(n);
                 if (range.low == range.high) return .no;
                 var result: Ternary = .no;
@@ -2856,12 +2897,12 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
                 return result;
             }
 
-            const both: u8 = 1;
-            const left_only: u8 = 2;
-            const right_only: u8 = 4;
+            pub const both: u8 = 1;
+            pub const left_only: u8 = 2;
+            pub const right_only: u8 = 4;
 
             /// TS_phrase_output.
-            fn output(self: *Matcher, data: ?*Phrase, left: Phrase, right: Phrase, emit: u8, left_offset: usize, right_offset: usize) Error!Ternary {
+            pub fn output(self: *Matcher, data: ?*Phrase, left: Phrase, right: Phrase, emit: u8, left_offset: usize, right_offset: usize) Error!Ternary {
                 var li: usize = 0;
                 var ri: usize = 0;
                 if (data) |out| {
@@ -2902,13 +2943,13 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
             }
 
             /// TS_phrase_execute.
-            fn phrase(self: *Matcher, id: u16, data: ?*Phrase, depth: usize) Error!Ternary {
+            pub fn phrase(self: *Matcher, id: u16, data: ?*Phrase, depth: usize) Error!Ternary {
                 if (depth > depth_limit + 2) return error.StatementTooComplex;
                 if (self.control) |active| try active.checkpoint();
                 const n = self.query.nodes[id];
                 switch (n.kind) {
                     .void => return .no,
-                    .operand => return self.operand(n, data),
+                    .operand => return self.operand(id, n, data),
                     .not => {
                         const out = data orelse return error.StatementTooComplex;
                         switch (try self.phrase(n.right, out, depth + 1)) {
@@ -2995,13 +3036,13 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
             }
 
             /// TS_execute_recurse (no TS_EXEC_PHRASE_NO_POS).
-            fn execute(self: *Matcher, id: u16, depth: usize) Error!Ternary {
+            pub fn execute(self: *Matcher, id: u16, depth: usize) Error!Ternary {
                 if (depth > depth_limit + 2) return error.StatementTooComplex;
                 if (self.control) |active| try active.checkpoint();
                 const n = self.query.nodes[id];
                 switch (n.kind) {
                     .void => return .no,
-                    .operand => return self.operand(n, null),
+                    .operand => return self.operand(id, n, null),
                     .not => return switch (try self.execute(n.right, depth + 1)) {
                         .no => .yes,
                         .yes => .no,

@@ -3701,6 +3701,7 @@ pub fn Binder(comptime config: types.Config) type {
                     finishBuiltin(context, n, args[0..count], .json, true);
                 },
                 .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
+                .ts_headline => return typeHeadline(context, n, args[0..count]),
                 .pg_column_size => {
                     if (count != 1) return error.UndefinedFunction;
                     if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
@@ -4748,6 +4749,42 @@ pub fn Binder(comptime config: types.Config) type {
             };
             try catalogPlacement(context, n);
             try setReturningCall(context, scope, n);
+        }
+
+        /// ts_headline([regconfig,] document, tsquery [, options]): the
+        /// document is text, json or jsonb (an untyped literal is text);
+        /// a configuration is an untyped literal, checked now when
+        /// constant; without one the call reads default_text_search_config
+        /// (STABLE).
+        fn typeHeadline(context: *const Context, n: *ast.Node, args: []u16) Error!void {
+            const T = ast.Type;
+            if (args.len < 2 or args.len > 4) return error.UndefinedFunction;
+            const with_config = args.len == 4 or (args.len == 3 and context.node(args[1]).ty != .tsquery);
+            var params: [4]T = undefined;
+            var used: usize = 0;
+            if (with_config) {
+                const config_node = context.node(args[0]);
+                if (config_node.ty != .unknown) return error.UndefinedFunction;
+                if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
+                params[0] = .text;
+                used = 1;
+            }
+            const doc_ty = context.node(args[used]).ty;
+            const document: T = if (doc_ty == .json or doc_ty == .jsonb) doc_ty else .text;
+            params[used] = document;
+            params[used + 1] = .tsquery;
+            used += 2;
+            if (used < args.len) {
+                params[used] = .text;
+                used += 1;
+            }
+            if (used != args.len) return error.UndefinedFunction;
+            try builtinSignature(context, n, args, params[0..used], document);
+            if (!with_config) {
+                n.func = .builtin_stable;
+                n.integer |= FB.default_config_flag;
+                n.constant = false;
+            }
         }
 
         /// `tsquery('a & b')`: a call of a type's name with one untyped
