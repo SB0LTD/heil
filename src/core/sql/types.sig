@@ -992,7 +992,9 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     // multirange value type per supported subtype (user_range_subtypes);
     // the typmod holds the range type's OID.
     ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
-    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr, _ };
+    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr,
+    // Transaction snapshots (xid8funcs.c / txid.c): canonical text cells.
+    pg_snapshot, txid_snapshot, _ };
 
 /// Bound expression type. `unknown` is an untyped string or NULL literal
 /// that has not been resolved by context yet. Unnamed values are array
@@ -1007,7 +1009,9 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     enum_value,
     refcursor,
     ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
-    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr, _ };
+    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr,
+    // Transaction snapshots (xid8funcs.c / txid.c): canonical text cells.
+    pg_snapshot, txid_snapshot, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
@@ -1282,6 +1286,8 @@ pub fn dataTypeOf(ty: Type) DataType {
         .record => .record,
         .enum_value => .enum_value,
         .refcursor => .refcursor,
+        .pg_snapshot => .pg_snapshot,
+        .txid_snapshot => .txid_snapshot,
         else => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
     };
 }
@@ -1358,6 +1364,8 @@ pub fn typeOfData(data_type: DataType) Type {
         .tstzmultirange => .tstzmultirange,
         .record => .record,
         .enum_value => .enum_value,
+        .pg_snapshot => .pg_snapshot,
+        .txid_snapshot => .txid_snapshot,
         .refcursor => .refcursor,
         else => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
     };
@@ -1497,6 +1505,8 @@ fn baseInfo(data_type: DataType) TypeInfo {
         // OID is the typmod. Arrays of them have none either.
         .enum_value => .{ .oid = anyenum_oid, .name = "anyenum", .len = 4, .category = 'E', .array = 0 },
         .refcursor => .{ .oid = 1790, .name = "refcursor", .len = -1, .category = 'U', .array = 2201 },
+        .pg_snapshot => .{ .oid = 5038, .name = "pg_snapshot", .len = -1, .category = 'U', .array = 5039, .alignment = 'd' },
+        .txid_snapshot => .{ .oid = 2970, .name = "txid_snapshot", .len = -1, .category = 'U', .array = 2949, .alignment = 'd' },
         // User range values: pseudo identities; the range type's OID is
         // the typmod (userRangeOid).
         else => if (userRangeIndex(data_type) != null)
@@ -1602,6 +1612,8 @@ fn baseSqlName(data_type: DataType) []const u8 {
         .record => "record",
         .enum_value => "anyenum",
         .refcursor => "refcursor",
+        .pg_snapshot => "pg_snapshot",
+        .txid_snapshot => "txid_snapshot",
         else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) "anymultirange" else "anyrange") else "",
     };
 }
@@ -1662,6 +1674,8 @@ pub fn typeInputName(data_type: DataType) []const u8 {
         .record => "record_in",
         .enum_value => "enum_in",
         .refcursor => "textin",
+        .pg_snapshot => "pg_snapshot_in",
+        .txid_snapshot => "txid_snapshot_in",
         else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) "multirange_in" else "range_in") else "array_in",
     };
 }
@@ -2151,7 +2165,7 @@ pub fn Values(comptime config: Config) type {
             return switch (data_type) {
                 .integer, .integer32, .smallint, .oid, .xid => .integer,
                 .boolean => .boolean,
-                .text, .name, .json, .varchar, .jsonpath, .aclitem, .refcursor => .text,
+                .text, .name, .json, .varchar, .jsonpath, .aclitem, .refcursor, .pg_snapshot, .txid_snapshot => .text,
                 .real => .float4,
                 .double => .float8,
                 .numeric, .mysql_bigint_unsigned => .numeric,

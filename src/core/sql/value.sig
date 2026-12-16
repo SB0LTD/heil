@@ -326,7 +326,11 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // B11 wave 7 (functions lane): the running transaction's id
     // (txid_current, pg_current_xact_id; flags 1: only when already
     // assigned, else null_value).
-    xact_id };
+    xact_id,
+    // pg_current_snapshot (canonical text into `out`) and pg_xact_status
+    // of id `x` (0 committed, 1 aborted, 2 in progress; null_value when
+    // too old to tell; 22023 for an id in the future).
+    current_snapshot, xact_status };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
@@ -509,6 +513,12 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
         if (stringType(from)) return context == .explicit;
         return false;
     }
+    if (from == .pg_snapshot or to == .pg_snapshot or from == .txid_snapshot or to == .txid_snapshot) {
+        // Snapshots have no pg_cast entries: strings by I/O conversion only.
+        if (stringType(to)) return context != .implicit;
+        if (stringType(from)) return context == .explicit;
+        return false;
+    }
     if (from == .jsonpath or to == .jsonpath) {
         // jsonpath has no pg_cast entries: strings by I/O conversion only.
         if (stringType(to)) return context != .implicit;
@@ -574,6 +584,8 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
         if (stringType(from)) return context == .explicit;
         return false;
     }
+    // xid(xid8): the explicit cast keeps the low 32 bits (pg_cast).
+    if (from == .xid8 and to == .xid) return context == .explicit;
     if (from == .pg_lsn or to == .pg_lsn or from == .xid8 or to == .xid8) {
         // pg_lsn and xid8 have no pg_cast entries for the supported types
         // (xid8 -> xid is outside them): strings by I/O conversion only.
@@ -693,6 +705,7 @@ pub fn comparisonType(a: Type, b: Type) ?Type {
     // xml and jsonpath have no comparison operators; tsvector and tsquery
     // compare only with their own type.
     if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor) return null;
+    if (a == .pg_snapshot or b == .pg_snapshot or a == .txid_snapshot or b == .txid_snapshot) return null;
     if (a != b and (a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery)) return null;
     if (a != b and (a == .pg_internal_char or b == .pg_internal_char)) {
         const other = if (a == .pg_internal_char) b else a;
@@ -1492,6 +1505,14 @@ pub fn Io(comptime config: types.Config) type {
             }
         };
 
+        /// pg_snapshot_in / txid_snapshot_in: the canonical text
+        /// (catalog_ids.canonicalSnapshot), longer ones out of line.
+        noinline fn snapshotIn(input: []const u8, session: *const Session) Error!V.Text {
+            var buffer: [4096]u8 = undefined;
+            const text = catalog_ids.canonicalSnapshot(input, &buffer) catch |err| return if (err == error.TextCapacity) error.ProgramLimitExceeded else err;
+            return textIn(text, session);
+        }
+
         /// An array writer whose result may outgrow a cell (value-heap
         /// lane): with a statement value region it writes there and
         /// finishArray keeps a result longer than a cell out of line;
@@ -1579,7 +1600,8 @@ pub fn Io(comptime config: types.Config) type {
                     if (ty == .int2 and (value < -32768 or value > 32767)) return error.NumericValueOutOfRange;
                     break :blk value;
                 } },
-                .oid, .xid => .{ .integer = blk: {
+                .xid => .{ .integer = try catalog_ids.parseXid(input) },
+                .oid => .{ .integer = blk: {
                     const value = expr.parseInteger(input, .int8) catch |err| return if (err == error.IntegerOverflow) error.NumericValueOutOfRange else err;
                     // oidin accepts -2^31..2^32-1, negatives wrap.
                     if (value < -2147483648 or value > 4294967295) return error.NumericValueOutOfRange;
@@ -1640,6 +1662,7 @@ pub fn Io(comptime config: types.Config) type {
                     break :blk .{ .xml = (try textCell(input)).text };
                 },
                 // jsonpath_in: the canonical text of the parsed path (B11).
+                .pg_snapshot, .txid_snapshot => .{ .text = try snapshotIn(input, session) },
                 .jsonpath => blk: {
                     const Paths = jsonpath.Engine(config);
                     var buffer: [config.text_bytes]u8 = undefined;
@@ -2194,6 +2217,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .oid, .xid => switch (cell) {
+                    .xid8 => |value| V.Cell{ .integer = @as(u32, @truncate(value)) },
                     .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else checkedInteger(value, .oid) catch |err| return integerRangeFailure(session, err, to) },
                     .text => |*value| try parse(.oid, -1, value.slice(), session),
                     else => return error.CannotCoerce,
@@ -2398,6 +2422,10 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .jsonpath => switch (cell) {
                     .text => |*value| try parse(.jsonpath, -1, value.slice(), session),
+                    else => return error.CannotCoerce,
+                },
+                .pg_snapshot, .txid_snapshot => switch (cell) {
+                    .text => |*value| if (from == .pg_snapshot or from == .txid_snapshot) cell else try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
                 .refcursor => switch (cell) {

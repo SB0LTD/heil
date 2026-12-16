@@ -3033,6 +3033,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const name = toName(context, n.name);
             if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
+            if (types.same(name.slice(), "pg_snapshot_xip") or types.same(name.slice(), "txid_snapshot_xip")) return snapshotXipCall(context, scope, n, name.slice());
             const series = types.same(name.slice(), "generate_series");
             const unnest = types.same(name.slice(), "unnest");
             const subscripts = types.same(name.slice(), "generate_subscripts");
@@ -3055,6 +3056,25 @@ pub fn Binder(comptime config: types.Config) type {
             n.typmod = -1;
             // unnest(composite[]): the composite type (records lane).
             if (unnest and n.ty == .record) n.typmod = context.node(n.b).typmod;
+            n.constant = false;
+            seen.* +|= 1;
+            return true;
+        }
+
+        /// pg_snapshot_xip(pg_snapshot) / txid_snapshot_xip(txid_snapshot):
+        /// setof xid8 / bigint, as unnest over the built-in's array of the
+        /// in-progress ids (the column keeps the call's name).
+        fn snapshotXipCall(context: *const Context, scope: *const Scope, n: *ast.Node, name: []const u8) Error!bool {
+            if (n.window != none) return error.WindowingError;
+            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            var inner = n.*;
+            inner.next = none;
+            const inner_id = try context.pool.add(inner);
+            try typeBuiltinScalar(context, scope, context.node(inner_id), FB.lookup(name).?);
+            n.b = inner_id;
+            n.ty = types.elementType(context.node(inner_id).ty).?;
+            n.func = .srf_unnest;
+            n.typmod = -1;
             n.constant = false;
             seen.* +|= 1;
             return true;
@@ -3773,6 +3793,17 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_sleep_until => return builtinSignature(context, n, args[0..count], &[_]T{.timestamptz}, .void),
                 .txid_current, .txid_current_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .int8),
                 .pg_current_xact_id, .pg_current_xact_id_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .xid8),
+                .pg_snapshot_xmin, .pg_snapshot_xmax => return builtinSignature(context, n, args[0..count], &[_]T{.pg_snapshot}, .xid8),
+                .txid_snapshot_xmin, .txid_snapshot_xmax => return builtinSignature(context, n, args[0..count], &[_]T{.txid_snapshot}, .int8),
+                .pg_snapshot_xip => return builtinSignature(context, n, args[0..count], &[_]T{.pg_snapshot}, types.arrayType(.xid8).?),
+                .txid_snapshot_xip => return builtinSignature(context, n, args[0..count], &[_]T{.txid_snapshot}, types.arrayType(.int8).?),
+                .pg_visible_in_snapshot => return builtinSignature(context, n, args[0..count], &[_]T{ .xid8, .pg_snapshot }, .boolean),
+                .txid_visible_in_snapshot => return builtinSignature(context, n, args[0..count], &[_]T{ .int8, .txid_snapshot }, .boolean),
+                .pg_current_snapshot => return builtinSignature(context, n, args[0..count], &[_]T{}, .pg_snapshot),
+                .txid_current_snapshot => return builtinSignature(context, n, args[0..count], &[_]T{}, .txid_snapshot),
+                .pg_xact_status => return builtinSignature(context, n, args[0..count], &[_]T{.xid8}, .text),
+                .txid_status => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
+                .xid8cmp => return builtinSignature(context, n, args[0..count], &[_]T{ .xid8, .xid8 }, .int4),
                 // Extension functions (B11 wave 7).
                 .digest => {
                     if (count != 2) return error.UndefinedFunction;
@@ -7887,8 +7918,37 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn typeExpr(context: *const Context, scope: *const Scope, id: u16) Error!void {
             try stack_guard.check();
-            typeExprKind(context, scope, id) catch |err| return unresolvedCall(context, id, err);
+            typeExprKind(context, scope, id) catch |err| {
+                if (err != error.UndefinedFunction or !try functionStyleCast(context, scope, id)) return unresolvedCall(context, id, err);
+            };
             try deriveCollation(context, id);
+        }
+
+        /// ParseFuncOrColumn's function-style cast: `typename(literal)`
+        /// naming no function but a type is a cast of the argument
+        /// (FUNCDETAIL_COERCION), e.g. regtype('int4'). The call node
+        /// becomes the cast. False when the name is no type.
+        noinline fn functionStyleCast(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            const n = context.node(id);
+            if (n.kind != .function or n.name.len == 0 or n.name.quoted or n.star or n.distinct or n.c != none or n.order != none or n.window != none or n.b == none) return false;
+            const argument = context.node(n.b);
+            if (argument.next != none) return false;
+            switch (argument.kind) {
+                .text_literal, .int_literal, .decimal_literal, .bool_literal, .null_literal => {},
+                else => return false,
+            }
+            if (n.qualifier.len != 0 and (n.qualifier.quoted or !types.same(toName(context, n.qualifier).slice(), "pg_catalog"))) return false;
+            const start = identStart(if (n.qualifier.len != 0) n.qualifier else n.name);
+            const end = n.name.span.start + n.name.span.len;
+            if (end > context.source.len or end <= start) return false;
+            const cast = P.parseCastTargetAt(context.source, start, end, context.pool, n.b) catch return false;
+            const target = context.node(cast).*;
+            if (target.kind != .cast) return false;
+            const next = n.next;
+            n.* = target;
+            n.next = next;
+            try typeExprKind(context, scope, id);
+            return true;
         }
 
         /// A function or operator no candidate takes (42883): ParseFuncOrColumn's

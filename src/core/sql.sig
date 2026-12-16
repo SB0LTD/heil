@@ -90,6 +90,7 @@
 //! std.fmt.float.render(buf, value, options); float_text.sig uses exactly
 //! those two (REAL/DOUBLE input and shortest round-trip output).
 const std = @import("std");
+const catalog_ids = @import("sql/catalog_ids.sig");
 const types = @import("sql/types.sig");
 const ast = @import("sql/ast.sig");
 const lexer = @import("sql/lexer.sig");
@@ -1528,6 +1529,9 @@ pub fn Database(comptime config: Config) type {
         /// catalog item + 1 (0: the permissive policies combined).
         pub const SecurityPart = struct { id: u16 = ast.none, start: u32 = 0, len: u32 = 0, policy: u32 = 0, kind: SecurityKind = .insert };
         pub const security_part_capacity = 24;
+
+        pub const FinishedXid = struct { epoch: u32 = 0, aborted: bool = false };
+        pub const finished_xid_capacity = 32;
 
         pub const Workspace = struct {
             nodes: A.Pool = .{},
@@ -3479,6 +3483,10 @@ pub fn Database(comptime config: Config) type {
         cid: u32 = 0,
         /// Transaction epoch counter (unique per transaction and replay).
         epoch: u32 = 0,
+        /// The latest transactions that were assigned an id (pg_xact_status):
+        /// epoch and outcome, a ring.
+        finished_xids: [finished_xid_capacity]FinishedXid = @splat(.{}),
+        finished_xid_next: u8 = 0,
         /// Bumped whenever locks are released or a transaction ends; parked
         /// callers re-deliver their statement when it changes.
         wake_epoch: u64 = 0,
@@ -5297,6 +5305,7 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const wrote = tx.write_len != 0;
             self.database_stats.xact_commit +%= 1;
+            if (tx.xid_assigned or wrote) self.recordFinishedXid(tx.epoch, false);
             if (tx.structural) self.catalog_epoch +%= 1;
             if (wrote) {
                 const csn = self.csn + 1;
@@ -5364,6 +5373,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return;
             self.database_stats.xact_rollback +%= 1;
             const tx = &self.txs[slot];
+            if (tx.xid_assigned or tx.write_len != 0) self.recordFinishedXid(tx.epoch, true);
             if (tx.structural) self.catalog_epoch +%= 1;
             M.abortSlice(self, slot, 0, 0);
             self.write_pool.release(tx);
@@ -5371,6 +5381,72 @@ pub fn Database(comptime config: Config) type {
             tx.seq_dirty = .{};
             self.endSessionTransaction(slot, false);
             self.free(slot);
+        }
+
+        fn recordFinishedXid(self: *Self, epoch: u32, aborted: bool) void {
+            self.finished_xids[self.finished_xid_next] = .{ .epoch = epoch, .aborted = aborted };
+            self.finished_xid_next = @intCast((@as(usize, self.finished_xid_next) + 1) % finished_xid_capacity);
+        }
+
+        /// pg_xact_status of transaction id `xid` (epoch + 2): 0
+        /// committed, 1 aborted, 2 in progress, null when older than what
+        /// is remembered (TransactionIdInRecentPast); 22023 in the future.
+        fn xactStatus(self: *Self, xid: u64) Error!value_module.SessionReply {
+            if (xid == 1 or xid == 2) return .{ .integer = 0 };
+            const next: u64 = @as(u64, self.epoch) + 3;
+            if (xid >= next) {
+                var shown: [20]u8 = undefined;
+                return self.raiseWith(error.InvalidParameterValue).message("transaction ID {s} is in the future", .{catalog_ids.formatXid8(xid, &shown)}).raise();
+            }
+            if (xid < 3) return .{ .null_value = true };
+            const epoch: u32 = @intCast(xid - 2);
+            for (&self.txs) |*tx| if (tx.active and tx.epoch == epoch) return .{ .integer = 2 };
+            var oldest: u32 = std.math.maxInt(u32);
+            for (&self.finished_xids) |entry| {
+                if (entry.epoch == 0) continue;
+                if (entry.epoch == epoch) return .{ .integer = @intFromBool(entry.aborted) };
+                oldest = @min(oldest, entry.epoch);
+            }
+            if (epoch > oldest) return .{ .integer = 0 };
+            return .{ .null_value = true };
+        }
+
+        /// pg_current_snapshot: xmin the oldest running transaction, xmax
+        /// the next id, the running ones in progress (ascending).
+        fn currentSnapshotText(self: *const Self, out: []u8) Error!usize {
+            const next: u64 = @as(u64, self.epoch) + 3;
+            var xmin = next;
+            for (&self.txs) |*tx| if (tx.active) {
+                xmin = @min(xmin, @as(u64, tx.epoch) + 2);
+            };
+            var length: usize = 0;
+            var shown: [20]u8 = undefined;
+            const write = struct {
+                fn add(buffer: []u8, at: *usize, bytes: []const u8) Error!void {
+                    if (bytes.len > buffer.len - at.*) return error.TextCapacity;
+                    @memcpy(buffer[at.*..][0..bytes.len], bytes);
+                    at.* += bytes.len;
+                }
+            };
+            try write.add(out, &length, catalog_ids.formatXid8(xmin, &shown));
+            try write.add(out, &length, ":");
+            try write.add(out, &length, catalog_ids.formatXid8(next, &shown));
+            try write.add(out, &length, ":");
+            var last: u64 = 0;
+            var first = true;
+            while (true) {
+                var best: ?u64 = null;
+                for (&self.txs) |*tx| if (tx.active) {
+                    const xid = @as(u64, tx.epoch) + 2;
+                    if (xid > last and (best == null or xid < best.?)) best = xid;
+                };
+                const xid = best orelse break;
+                if (!first) try write.add(out, &length, ",");
+                try write.add(out, &length, catalog_ids.formatXid8(xid, &shown));
+                first = false;
+                last = xid;
+            }
+            return length;
         }
 
         fn free(self: *Self, slot: u16) void {
@@ -28819,6 +28895,8 @@ pub fn Database(comptime config: Config) type {
                     tx.xid_assigned = true;
                     return .{ .integer = @as(i64, tx.epoch) + 2 };
                 },
+                .current_snapshot => return .{ .len = try self.currentSnapshotText(out) },
+                .xact_status => return self.xactStatus(@bitCast(x)),
                 .current_setting => {
                     const length = self.settingText(slot, a, out) catch |err| {
                         if (err == error.UndefinedSetting and flags & 1 != 0) return .{ .null_value = true };

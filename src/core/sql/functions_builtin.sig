@@ -36,6 +36,7 @@ const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
 const text_search = @import("text_search.sig");
 const sequence_data = @import("sequence_data.sig");
+const catalog_ids = @import("catalog_ids.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -69,6 +70,12 @@ pub const Fn = enum(u8) {
     getdatabaseencoding,
     // json_strip_nulls(json [, boolean]) (json lane).
     json_strip_nulls,
+    // Transaction snapshots and ids (xid8funcs.c, txid.c; catalog_ids.sig):
+    // the *_xip calls return the in-progress ids as an array, which the
+    // select list unnests (binder selectSetBuiltin).
+    pg_snapshot_xmin, pg_snapshot_xmax, pg_snapshot_xip, pg_visible_in_snapshot, pg_current_snapshot,
+    txid_snapshot_xmin, txid_snapshot_xmax, txid_snapshot_xip, txid_visible_in_snapshot, txid_current_snapshot,
+    pg_xact_status, txid_status, xid8cmp,
     _,
 };
 
@@ -108,6 +115,14 @@ const entries = [_]Entry{
     .{ .name = "json_object", .f = .json_object },         .{ .name = "jsonb_object", .f = .jsonb_object },
     .{ .name = "getdatabaseencoding", .f = .getdatabaseencoding },
     .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
+    .{ .name = "pg_snapshot_xmin", .f = .pg_snapshot_xmin },   .{ .name = "pg_snapshot_xmax", .f = .pg_snapshot_xmax },
+    .{ .name = "pg_snapshot_xip", .f = .pg_snapshot_xip },     .{ .name = "pg_visible_in_snapshot", .f = .pg_visible_in_snapshot },
+    .{ .name = "pg_current_snapshot", .f = .pg_current_snapshot },
+    .{ .name = "txid_snapshot_xmin", .f = .txid_snapshot_xmin }, .{ .name = "txid_snapshot_xmax", .f = .txid_snapshot_xmax },
+    .{ .name = "txid_snapshot_xip", .f = .txid_snapshot_xip }, .{ .name = "txid_visible_in_snapshot", .f = .txid_visible_in_snapshot },
+    .{ .name = "txid_current_snapshot", .f = .txid_current_snapshot },
+    .{ .name = "pg_xact_status", .f = .pg_xact_status },       .{ .name = "txid_status", .f = .txid_status },
+    .{ .name = "xid8cmp", .f = .xid8cmp },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -131,6 +146,8 @@ pub fn volatility(f: Fn) u8 {
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
+        .pg_current_snapshot, .txid_current_snapshot => 's',
+        .pg_xact_status, .txid_status => 'v',
         else => 'i',
     };
 }
@@ -711,6 +728,8 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .tsquery_and, .tsquery_or, .tsquery_not, .tsquery_phrase, .tsq_mcontains, .tsq_mcontained, .ts_lexize => return tsqueryCall(ctx, n, f),
                 .pg_get_sequence_data => return sequence_data.Eval(config, E).call(ctx, n),
                 .pg_input_is_valid, .pg_input_error_info => return E.inputCheck(ctx, n, f == .pg_input_error_info),
+                .pg_snapshot_xmin, .pg_snapshot_xmax, .pg_snapshot_xip, .pg_visible_in_snapshot, .pg_current_snapshot, .txid_snapshot_xmin, .txid_snapshot_xmax,
+                .txid_snapshot_xip, .txid_visible_in_snapshot, .txid_current_snapshot, .pg_xact_status, .txid_status, .xid8cmp => return snapshotCall(ctx, n, f),
                 else => {},
             }
             var cells: [7]V.Cell = undefined;
@@ -1700,6 +1719,71 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             var out: TS.Out = .{};
             try TS.webQuery(cells[if (default_config) 0 else 1].text.slice(), ts_config, &out);
             return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+        }
+
+        /// pg_snapshot / txid_snapshot functions, pg_xact_status /
+        /// txid_status and xid8cmp (xid8funcs.c).
+        noinline fn snapshotCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            if (f == .pg_current_snapshot or f == .txid_current_snapshot) {
+                const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+                var out: [1024]u8 = undefined;
+                const reply = try hook.call(hook.ptr, .current_snapshot, "", "", 0, 0, 0, &out);
+                return .{ .text = try Io.textIn(out[0..reply.len], ctx.session) };
+            }
+            var cells: [2]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const txid = switch (f) {
+                .txid_snapshot_xmin, .txid_snapshot_xmax, .txid_snapshot_xip, .txid_visible_in_snapshot, .txid_status => true,
+                else => false,
+            };
+            switch (f) {
+                .xid8cmp => return .{ .integer = switch (std.math.order(cells[0].xid8, cells[1].xid8)) {
+                    .lt => -1,
+                    .eq => 0,
+                    .gt => 1,
+                } },
+                .pg_xact_status, .txid_status => {
+                    const xid: u64 = if (txid) @bitCast(cells[0].integer) else cells[0].xid8;
+                    const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+                    var scratch: [1]u8 = undefined;
+                    const reply = try hook.call(hook.ptr, .xact_status, "", "", @bitCast(xid), 0, 0, &scratch);
+                    if (reply.null_value) return .null_value;
+                    return E.textCell(switch (reply.integer) {
+                        0 => "committed",
+                        1 => "aborted",
+                        else => "in progress",
+                    });
+                },
+                else => {},
+            }
+            const snapshot_cell = &cells[evaluated.count - 1];
+            const snap = catalog_ids.Snapshot.of(snapshot_cell.text.slice());
+            switch (f) {
+                .pg_snapshot_xmin => return .{ .xid8 = snap.xmin },
+                .pg_snapshot_xmax => return .{ .xid8 = snap.xmax },
+                .txid_snapshot_xmin => return .{ .integer = @bitCast(snap.xmin) },
+                .txid_snapshot_xmax => return .{ .integer = @bitCast(snap.xmax) },
+                .pg_visible_in_snapshot => return .{ .boolean = snap.visible(cells[0].xid8) },
+                .txid_visible_in_snapshot => return .{ .boolean = snap.visible(@bitCast(cells[0].integer)) },
+                .pg_snapshot_xip, .txid_snapshot_xip => {
+                    var count: usize = 0;
+                    var at: usize = 0;
+                    while (snap.nextXip(&at)) |_| count += 1;
+                    var shape: array_module.Shape = .{ .element = if (txid) .integer else .xid8, .ndim = if (count == 0) 0 else 1 };
+                    shape.dims[0] = @intCast(count);
+                    var out: V.Text = .{};
+                    var writer = try Io.arrayWriter(&out, &shape, ctx.session);
+                    at = 0;
+                    while (snap.nextXip(&at)) |xid| {
+                        const element: V.Cell = if (txid) .{ .integer = @bitCast(xid) } else .{ .xid8 = xid };
+                        try writer.append(&element);
+                    }
+                    try Io.finishArray(&writer, ctx.session);
+                    return .{ .array = out };
+                },
+                else => unreachable,
+            }
         }
 
         noinline fn xactCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
