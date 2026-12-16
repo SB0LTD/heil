@@ -8608,6 +8608,18 @@ pub fn Binder(comptime config: types.Config) type {
                     // A domain named anywhere in an expression (S071, B11
                     // wave 5); composite types too (composite lane); enums
                     // only as a projected root.
+                    // `'literal'::unknown` keeps the literal untyped.
+                    if (n.cast_type == .unknown and !n.star and n.name.len != 0 and types.same(toName(context, n.name).slice(), "unknown") and
+                        (n.qualifier.len == 0 or types.same(toName(context, n.qualifier).slice(), "pg_catalog")))
+                    {
+                        try typeExpr(context, scope, n.a);
+                        const operand = context.node(n.a);
+                        if (operand.ty != .unknown) return error.CannotCoerce;
+                        const next = n.next;
+                        n.* = operand.*;
+                        n.next = next;
+                        return;
+                    }
                     if (n.cast_type == .unknown and !try bindDomainCast(context, n) and !try bindEnumCast(context, n) and !try bindRangeCast(context, n)) {
                         // `x::name[]` (records lane): an array of a composite type.
                         if (n.star) return bindCompositeArrayCast(context, scope, id);

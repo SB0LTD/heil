@@ -381,6 +381,11 @@ fn updateForms() !void {
     try run("DROP TABLE uf_ind");
     try run("DROP TYPE uf_pair");
     try run("DROP TABLE uf_arr");
+    // Unknown literals of a view are text ('x'::unknown too).
+    try run("CREATE VIEW uf_unknown AS SELECT 42 AS i, 'foo' AS u, 'foo'::unknown AS u2, NULL AS n");
+    try expect("SELECT pg_typeof(u), pg_typeof(u2), pg_typeof(n), u2 FROM uf_unknown", "text|text|text|foo");
+    try expect("SELECT pg_get_viewdef('uf_unknown'::regclass)", " SELECT 42 AS i,\n    'foo'::text AS u,\n    'foo'::text AS u2,\n    NULL::text AS n;");
+    try run("DROP VIEW uf_unknown");
     try run("DROP TABLE uf CASCADE");
 }
 

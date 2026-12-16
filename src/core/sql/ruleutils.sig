@@ -876,6 +876,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn castExpr(self: *Self, scope: *const Scope, id: u16) Error!void {
             const n = self.node(id);
             if (n.domain_cast or n.enum_cast or n.flat_record_cast) return error.UnsupportedStatement;
+            // `'literal'::unknown` is the literal (an unknown Const).
+            if (n.cast_type == .unknown and !n.star and n.name.len != 0 and types.same(self.ident(n.name).slice(), "unknown")) {
+                try self.expr(scope, n.a);
+                const inner = self.node(n.a);
+                if (typeOf(inner) != R.UNKNOWN) return error.UnsupportedStatement;
+                const next = n.next;
+                n.* = inner.*;
+                n.next = next;
+                return;
+            }
             const target = try castTarget(n);
             try self.expr(scope, n.a);
             const inner = self.node(n.a);
