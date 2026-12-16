@@ -1250,6 +1250,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// The clause being bound (ParseExprKind, query lane): names
             /// where an aggregate or window call is not allowed.
             clause: Clause = .none,
+            /// Inside aggregate arguments: the clause around the outermost
+            /// aggregate (PostgreSQL's expression kind there), which a
+            /// window call reports before check_agg_arguments runs.
+            enclosing: Clause = .none,
         };
 
         /// The ParseExprKinds whose aggregate / window errors name them.
@@ -1288,7 +1292,10 @@ pub fn Binder(comptime config: types.Config) type {
         noinline fn windowPlacement(context: *const Context, scope: *const Scope, n: *const ast.Node) Error {
             switch (scope.clause) {
                 .none => return scope.window_error,
-                .aggregate_argument => return failAt(context, error.GroupingError, callStart(n)).message("aggregate function calls cannot contain window function calls", .{}).raise(),
+                .aggregate_argument => switch (scope.enclosing) {
+                    .none, .aggregate_argument, .window_argument => return failAt(context, error.GroupingError, callStart(n)).message("aggregate function calls cannot contain window function calls", .{}).raise(),
+                    else => |clause| return failAt(context, error.WindowingError, callStart(n)).message("window functions are not allowed in {s}", .{clause.text()}).raise(),
+                },
                 .window_argument => return failAt(context, error.WindowingError, callStart(n)).message("window function calls cannot be nested", .{}).raise(),
                 else => |clause| return failAt(context, error.WindowingError, callStart(n)).message("window functions are not allowed in {s}", .{clause.text()}).raise(),
             }
@@ -4258,6 +4265,7 @@ pub fn Binder(comptime config: types.Config) type {
             inner.aggregates = false;
             inner.windows = false;
             inner.window_error = if (scope.inside_window) error.WindowingError else error.GroupingError;
+            inner.enclosing = if (scope.clause == .aggregate_argument) scope.enclosing else scope.clause;
             inner.clause = .aggregate_argument;
             const spec = &context.pool.windows[n.order];
             if (spec.order_count > 24) return overList(context, "ORDER BY keys in one aggregate call", 24, error.ColumnCapacity);
@@ -4377,6 +4385,7 @@ pub fn Binder(comptime config: types.Config) type {
             inner.aggregates = false;
             inner.windows = false;
             inner.window_error=if(scope.inside_window) error.WindowingError else error.GroupingError;
+            inner.enclosing = if (scope.clause == .aggregate_argument) scope.enclosing else scope.clause;
             inner.clause = .aggregate_argument;
             var kind = kind_in;
             // WITHIN GROUP is required for an ordered-set aggregate (42809).
@@ -17307,7 +17316,9 @@ pub fn Binder(comptime config: types.Config) type {
                 win.offset_prefix=p.window_count==1 and offsetPrefixOrder(context,p,win);
                 if(p.limit==0 or (win.offset_repeatable and win.offset_total)) continue;
                 // Without LIMIT every row is computed, so several windows may
-                // hold offsets checked at run time (query lane).
+                // hold offsets checked at run time (query lane); volatile
+                // inputs still need the window alone.
+                if(!win.offset_repeatable and p.window_count!=1) return error.UnsupportedStatement;
                 if(p.limit!=0xffffffffffffffff and (p.window_count!=1 or !win.offset_prefix)) return error.UnsupportedStatement;
                 for(p.window_late[0..p.width]) |late| if(late) return error.UnsupportedStatement;
             }
