@@ -21530,9 +21530,21 @@ pub fn Database(comptime config: Config) type {
                 if (foreign) |item| try self.equalityOperators(table, item, .pf, snapshot, &pf) else .null_value,
                 if (foreign) |item| try self.equalityOperators(table, item, .pp, snapshot, &pp) else .null_value,
                 if (foreign) |item| try self.equalityOperators(table, item, .ff, snapshot, &ff) else .null_value,
-                .null_value, .null_value,
+                if (foreign) |item| try setColumnsArray(item) else .null_value, .null_value,
                 if (kind == .check) try E.textCell(nodeTreeReference(&reference, "CHECK :conoid", oid)) else .null_value,
             });
+        }
+
+        /// confdelsetcols: the ON DELETE SET ... (columns) attnums.
+        fn setColumnsArray(item: *const S.Constraint) Error!V.Cell {
+            if (!item.hasSetColumns()) return .null_value;
+            var columns: [S.key_capacity]S.ColumnNumber = undefined;
+            var count: usize = 0;
+            for (item.keyColumns(), 0..) |column, position| if (item.operators[position] == .overlap) {
+                columns[count] = column;
+                count += 1;
+            };
+            return attnumArray(columns[0..count]);
         }
 
         /// A NOT NULL constraint row (PostgreSQL 18 contype 'n', ddl-alter).
@@ -22374,6 +22386,16 @@ pub fn Database(comptime config: Config) type {
                     if (item.on_delete != .no_action) {
                         text.add(" ON DELETE ");
                         text.add(foreignActionText(item.on_delete));
+                        if (item.hasSetColumns()) {
+                            text.add(" (");
+                            var first = true;
+                            for (item.keyColumns(), 0..) |column, position| if (item.operators[position] == .overlap) {
+                                if (!first) text.add(", ");
+                                first = false;
+                                text.ident(table.columns[column].name.slice());
+                            };
+                            text.add(")");
+                        }
                     }
                 },
                 // WITHOUT OVERLAPS keys (tableddl lane); other EXCLUDE
@@ -24914,7 +24936,9 @@ pub fn Database(comptime config: Config) type {
                     .set_null, .set_default => {
                         var updated: E.Row = undefined;
                         S.copyVersionRow(child, goal, &updated);
-                        for (constraint.keyColumns()) |column| {
+                        for (constraint.keyColumns(), 0..) |column, position| {
+                            // ON DELETE SET ... (columns): only those.
+                            if (new == null and !constraint.setsColumn(position)) continue;
                             updated[column] = .null_value;
                             if (action == .set_default) {
                                 const context = self.bindContext("", .standard, snap);

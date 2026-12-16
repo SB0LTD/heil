@@ -1415,6 +1415,10 @@ pub fn Ast(comptime config: types.Config) type {
             ref_columns: Run = .{},
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
+            /// ON DELETE SET NULL / SET DEFAULT (columns) (Pool.namesOf); an
+            /// ON UPDATE action with a list records its offset (0A000).
+            set_columns: Run = .{},
+            update_set_columns_at: ?usize = null,
             /// MATCH FULL: a foreign key whose columns are all NULL or all
             /// non-NULL (MATCH SIMPLE is the default).
             match_full: bool = false,

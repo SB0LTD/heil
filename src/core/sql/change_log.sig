@@ -933,8 +933,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try writer.int(u32, constraint.ref_oid);
                         for (constraint.refColumns()) |column| try writer.number(wide, column);
                         // Bit 7: a temporal (PERIOD) key (tableddl lane).
-                        try writer.int(u8, @intFromEnum(constraint.on_delete) | @as(u8, if (constraint.period == 'f') 0x80 else 0));
+                        // Bit 6: ON DELETE SET ... (columns), a u8 per key
+                        // column after on_update (1: set).
+                        const listed = constraint.hasSetColumns();
+                        try writer.int(u8, @intFromEnum(constraint.on_delete) | @as(u8, if (constraint.period == 'f') 0x80 else 0) | @as(u8, if (listed) 0x40 else 0));
                         try writer.int(u8, @intFromEnum(constraint.on_update));
+                        if (listed) for (constraint.operators[0..constraint.column_count]) |operator| try writer.int(u8, @intFromBool(operator == .overlap));
                     },
                     .exclusion => for (constraint.operators[0..constraint.column_count], 0..) |operator, position| {
                         const period: u8 = if (position != 0) 0 else switch (constraint.period) { 'p' => 0x10, 'u' => 0x20, else => 0 };
@@ -2554,6 +2558,17 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (constraint.column_count < 2) return error.InvalidChangeRecord;
                             constraint.period = 'f';
                             on_delete &= 0x7f;
+                        }
+                        if (on_delete & 0x40 != 0) {
+                            on_delete &= 0x3f;
+                            var any = false;
+                            for (constraint.operators[0..constraint.column_count]) |*operator| {
+                                const flag = try reader.int(u8);
+                                if (flag > 1) return error.InvalidChangeRecord;
+                                operator.* = if (flag == 1) .overlap else .equal;
+                                any = any or flag == 1;
+                            }
+                            if (!any or (on_delete != 3 and on_delete != 4)) return error.InvalidChangeRecord;
                         }
                         if (on_delete > 4 or on_update > 4) return error.InvalidChangeRecord;
                         constraint.on_delete = @enumFromInt(on_delete);

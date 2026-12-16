@@ -958,6 +958,23 @@ fn addComputedColumns() !void {
     try expect("SELECT b FROM itest13 WHERE a = 5", "5");
 }
 
+/// ON DELETE SET NULL / SET DEFAULT (columns) (PostgreSQL 15).
+fn deleteSetColumns() !void {
+    reset();
+    try run("CREATE TABLE pk (tid int, id int, PRIMARY KEY (tid, id))");
+    try rejectsSaying("CREATE TABLE fk (tid int, id int, foo int, FOREIGN KEY (tid, id) REFERENCES pk ON DELETE SET NULL (bar))", error.ColumnNotFound, "column \"bar\" referenced in foreign key constraint does not exist", null, "SELECT count(*) FROM pg_class WHERE relname = 'fk'", "0");
+    try rejectsSaying("CREATE TABLE fk (tid int, id int, foo int, FOREIGN KEY (tid, id) REFERENCES pk ON DELETE SET NULL (foo))", error.InvalidForeignKey, "column \"foo\" referenced in ON DELETE SET action must be part of foreign key", null, "SELECT count(*) FROM pg_class WHERE relname = 'fk'", "0");
+    try rejectsSaying("CREATE TABLE fk (tid int, id int, foo int, FOREIGN KEY (tid, foo) REFERENCES pk ON UPDATE SET NULL (foo))", error.UnsupportedStatement, "a column list with SET NULL is only supported for ON DELETE actions", null, "SELECT count(*) FROM pg_class WHERE relname = 'fk'", "0");
+    try run("CREATE TABLE fk (tid int, id int, n int, d int DEFAULT 0, FOREIGN KEY (tid, n) REFERENCES pk ON DELETE SET NULL (n), FOREIGN KEY (tid, d) REFERENCES pk ON DELETE SET DEFAULT (d, d))");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'fk'::regclass ORDER BY conname COLLATE \"C\"", "FOREIGN KEY (tid, d) REFERENCES pk(tid, id) ON DELETE SET DEFAULT (d);FOREIGN KEY (tid, n) REFERENCES pk(tid, id) ON DELETE SET NULL (n)");
+    try expect("SELECT confdelsetcols::text FROM pg_constraint WHERE conrelid = 'fk'::regclass ORDER BY conname COLLATE \"C\"", "{4};{3}");
+    try run("INSERT INTO pk VALUES (1, 0), (1, 1), (1, 2)");
+    try run("INSERT INTO fk VALUES (1, 1, 1, NULL), (1, 2, NULL, 2)");
+    try run("DELETE FROM pk WHERE id = 1 OR id = 2");
+    try expect("SELECT tid, id, n, d FROM fk ORDER BY id", "1|1|NULL|NULL;1|2|NULL|0");
+    try sameState(&.{ "SELECT * FROM fk ORDER BY id", "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'fk'::regclass ORDER BY conname COLLATE \"C\"" });
+}
+
 /// Typed tables (CREATE TABLE ... OF type; transformOfType).
 fn typedTables() !void {
     reset();
@@ -1098,6 +1115,7 @@ fn tableddlMessages() !void {
 
 pub fn main() !void {
     try addComputedColumns();
+    try deleteSetColumns();
     try typedTables();
     try insertTargetBounds();
     try tableddlMessages();

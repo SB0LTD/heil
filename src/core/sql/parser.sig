@@ -3763,7 +3763,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (out.initially_deferred) out.deferrable = true;
         }
 
-        fn foreignAction(self: *Self) Error!Ast.ForeignAction {
+        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool) Error!Ast.ForeignAction {
+            const at = self.tokenStart();
             if (try self.takeWord("NO")) {
                 if (!try self.takeRaw("action")) return error.Syntax;
                 return .no_action;
@@ -3775,8 +3776,18 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectWord("DEFAULT");
                 break :blk .set_default;
             };
-            // SET NULL / SET DEFAULT (column list) is outside the subset.
-            if (self.isSymbol(.lparen)) return error.UnsupportedStatement;
+            // SET NULL / SET DEFAULT (columns) (PostgreSQL 15).
+            if (self.isSymbol(.lparen)) {
+                try self.advance();
+                if (!on_delete) out.update_set_columns_at = at;
+                while (true) {
+                    if (out.set_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    try self.pool.pushName(&out.set_columns, try self.identifier(), 0);
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
+                if (!on_delete) out.set_columns = .{};
+            }
             return action;
         }
 
@@ -3805,9 +3816,9 @@ pub fn Parser(comptime config: types.Config) type {
             }
             while (self.isWord("ON")) {
                 try self.advance();
-                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction() else {
+                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true) else {
                     try self.expectWord("UPDATE");
-                    out.on_update = try self.foreignAction();
+                    out.on_update = try self.foreignAction(out, false);
                 }
             }
             try self.deferrability(out);

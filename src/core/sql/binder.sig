@@ -20743,6 +20743,24 @@ pub fn Binder(comptime config: types.Config) type {
             }
             entry.on_delete = @enumFromInt(@intFromEnum(definition.on_delete));
             entry.on_update = @enumFromInt(@intFromEnum(definition.on_update));
+            // ON DELETE SET NULL / SET DEFAULT (columns) (validateFkOnDeleteSetColumns).
+            if (definition.update_set_columns_at) |at| {
+                const label: []const u8 = if (definition.on_update == .set_null) "SET NULL" else "SET DEFAULT";
+                return fail(context, error.UnsupportedStatement).message("a column list with {s} is only supported for ON DELETE actions", .{label}).position(at).raise();
+            }
+            if (definition.set_columns.len != 0) {
+                if (definition.on_delete != .set_null and definition.on_delete != .set_default) return error.Syntax;
+                for (context.pool.namesOf(definition.set_columns)) |ident| {
+                    const set_name = toName(context, ident);
+                    const column = for (columns, 0..) |*candidate, at| {
+                        if (types.same(candidate.name.slice(), set_name.slice())) break at;
+                    } else return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{set_name.slice()}).raise();
+                    const position = for (entry.keyColumns(), 0..) |key, at| {
+                        if (key == column) break at;
+                    } else return fail(context, error.InvalidForeignKey).message("column \"{s}\" referenced in ON DELETE SET action must be part of foreign key", .{set_name.slice()}).raise();
+                    entry.operators[position] = .overlap;
+                }
+            }
             entry.match_full = definition.match_full;
             const referenced_name = toName(context, definition.ref_table.name);
             const namespace = if (definition.ref_table.schema == null and types.same(referenced_name.slice(), out.name.slice()) and
