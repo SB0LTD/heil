@@ -14461,7 +14461,7 @@ pub fn Binder(comptime config: types.Config) type {
                 while(item!=none):(item=context.node(item).next) {
                     var found=false;
                     for(p.keys[0..p.key_count]) |key| if(sameExpr(context,item,key)){found=true;break;};
-                    if(!found) return error.GroupingError;
+                    if(!found) return groupingArgument(context,item);
                 }
                 return;
             }
@@ -14554,6 +14554,12 @@ pub fn Binder(comptime config: types.Config) type {
             return groupedOnly(context, p, n.b);
         }
 
+        /// parseCheckAggregates' 42803 for a GROUPING() argument.
+        noinline fn groupingArgument(context: *const Context, item: u16) Error {
+            const builder = if (frameStart(context, item)) |start| failAt(context, error.GroupingError, start) else fail(context, error.GroupingError);
+            return builder.message("arguments to GROUPING must be grouping expressions of the associated query level", .{}).raise();
+        }
+
         /// check_functional_grouping (catalog/pg_constraint.c): a column
         /// of a base table whose non-deferrable primary key columns are all
         /// GROUP BY keys of this block may be read ungrouped. It joins the
@@ -14563,6 +14569,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return;
             for (p.keys[0..p.key_count]) |key| if (sameExpr(context, id, key)) return;
             const n = context.node(id);
+            // GROUPING() arguments must be written GROUP BY expressions.
+            if (n.kind == .function and n.func == .grouping) return;
             switch (n.kind) {
                 .aggregate, .scalar_subquery, .exists_subquery, .catalog_tableoid => return,
                 .column => {
@@ -14626,7 +14634,7 @@ pub fn Binder(comptime config: types.Config) type {
                 while(item!=none):(item=context.node(item).next) {
                     var found:?usize=null;
                     for(p.keys[0..p.key_count],0..) |key,index| if(sameExpr(context,item,key)){found=index;break;};
-                    const index=found orelse return error.GroupingError;
+                    const index=found orelse return groupingArgument(context,item);
                     const arg=context.node(item);const next=arg.next;
                     arg.*=.{.kind=.int_literal,.integer=@intCast(index),.ty=.int4,.constant=true,.next=next};
                 }
