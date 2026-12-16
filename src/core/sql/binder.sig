@@ -6297,6 +6297,9 @@ pub fn Binder(comptime config: types.Config) type {
                         try coerce(context, right, types.arrayType(if (left_ty == .unknown) .text else left_ty) orelse return error.UndefinedFunction);
                     }
                     const element = types.elementType(context.node(right).ty) orelse return error.WrongObjectType;
+                    // An enum array's literal reads as a label of its
+                    // element type (the array's typmod names it).
+                    if (context.node(left).ty == .unknown and types.enumType(element)) context.node(left).typmod = outputTypmod(context, right);
                     if (context.node(left).ty == .unknown) try coerce(context, left, element);
                     const left_ty = context.node(left).ty;
                     if (left_ty == .json or element == .json) return error.UndefinedFunction;

@@ -1103,6 +1103,9 @@ fn tableddlMessages() !void {
     // Enum functions and ALTER TYPE messages (enum.c).
     try run("CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple')");
     try expect("SELECT enum_first(NULL::rainbow), enum_last('green'::rainbow)", "red|purple");
+    // A literal against an enum array reads as one of its labels.
+    try expect("SELECT 'red' = ANY ('{red,green,blue}'::rainbow[]), 'yellow' = ANY ('{red,green,blue}'::rainbow[])", "t|f");
+    try expect("SELECT 'blue' = ALL ('{blue,blue}'::rainbow[])", "t");
     try expect("SELECT enum_range(NULL::rainbow)", "{red,orange,yellow,green,blue,purple}");
     try expect("SELECT enum_range('orange'::rainbow, 'green'::rainbow)", "{orange,yellow,green}");
     try expect("SELECT enum_range(NULL, 'green'::rainbow)", "{red,orange,yellow,green}");
