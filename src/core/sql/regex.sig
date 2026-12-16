@@ -364,7 +364,20 @@ pub fn decode(bytes: []const u8, at: usize) struct { cp: u32, len: usize } {
 /// empty escape disables escaping; more than one character is 22025; a
 /// third escape-double-quote is 2200C. `out` holds 3 * pattern.len + 23
 /// bytes.
+/// similarToRegex with similar_escape_internal's messages.
+pub fn similarToRegexReported(pattern: []const u8, escape: ?[]const u8, out: []u8, report: anytype) Error![]const u8 {
+    return similarToRegex(pattern, escape, out) catch |err| {
+        if (report) |r| switch (err) {
+            error.InvalidEscapeSequence => _ = r.begin(err).message("invalid escape string", .{}).hint("Escape string must be empty or one character.", .{}),
+            error.InvalidEscapeCharacterUse => _ = r.begin(err).message("SQL regular expression may not contain more than two escape-double-quote separators", .{}),
+            else => {},
+        };
+        return err;
+    };
+}
+
 pub fn similarToRegex(pattern: []const u8, escape: ?[]const u8, out: []u8) Error![]const u8 {
+
     var esc: []const u8 = "\\";
     if (escape) |given| {
         esc = given;

@@ -1493,7 +1493,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (n.op == .regex_match) {
                         // SIMILAR TO: textregexeq(value, similar_to_escape(pattern, escape)).
                         var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                        const re = try regex.similarToRegex(pattern.text.slice(), if (n.c == none) null else escape.text.slice(), &converted);
+                        const re = try regex.similarToRegexReported(pattern.text.slice(), if (n.c == none) null else escape.text.slice(), &converted, ctx.session.report);
                         if (value == .null_value) return null;
                         if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
                         const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
@@ -2265,7 +2265,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const escape = if (escape_id != none) try eval(ctx, escape_id) else V.Cell.null_value;
                     if (pattern == .null_value or (escape_id != none and escape == .null_value)) return .null_value;
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                    return textCell(try regex.similarToRegex(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted));
+                    return textCell(try regex.similarToRegexReported(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted, ctx.session.report));
                 },
                 .pg_typeof => {
                     // The argument is evaluated (its errors surface); its

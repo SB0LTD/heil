@@ -189,7 +189,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 },
                 .substring_regex, .substring_similar => {
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                    const expression = if (n.func == .substring_similar) try regex.similarToRegex(pattern, args.cells[2].text.slice(), &converted) else pattern;
+                    const expression = if (n.func == .substring_similar) try regex.similarToRegexReported(pattern, args.cells[2].text.slice(), &converted, ctx.session.report) else pattern;
                     try compile(ctx, &m, expression, .{ .ascii = args.ascii });
                     if (!try m.match(subject, 0, m.groups() > 0, control)) return .null_value;
                     const capture = m.caps[if (m.groups() > 0) 1 else 0];
