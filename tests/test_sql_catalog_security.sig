@@ -2009,6 +2009,13 @@ fn regTypes() !void {
     try failsMessage("SELECT 'no_such_dictionary'::regdictionary", error.UndefinedObject, "text search dictionary \"no_such_dictionary\" does not exist");
     try expect("SELECT pg_typeof(regoper('||/'))::text, pg_typeof(to_regcollation('C'))::text", "regoper|regcollation");
     try expect("SELECT to_regtypemod('text'), to_regtypemod('timestamp(4)'), to_regtypemod('no_such_type(4)'), to_regtypemod('varchar(32)')", "-1|4|NULL|36");
+    try expect("SELECT to_regproc('now')::text, to_regprocedure('abs(numeric)')::text, to_regtype('varchar(32)')::text", "now|abs(numeric)|character varying");
+    try expect("SELECT message, sql_error_code FROM pg_input_error_info('ng_catalog.pg_class', 'regclass')", "relation \"ng_catalog.pg_class\" does not exist|42P01");
+    try expect("SELECT message, sql_error_code FROM pg_input_error_info('Nonexistent', 'regnamespace')", "schema \"nonexistent\" does not exist|3F000");
+    try expect("SELECT message, sql_error_code FROM pg_input_error_info('-', 'regoper')", "more than one operator named -|42725");
+    try expect("SELECT message, sql_error_code FROM pg_input_error_info('no_such_type', 'regtype')", "type \"no_such_type\" does not exist|42704");
+    try expect("SELECT pg_input_is_valid('ng_catalog.\"POSIX\"', 'regcollation'), to_regnamespace('foo.bar') IS NULL", "f|t");
+    try failsMessage("SELECT regnamespace('foo.bar')", error.InvalidName, "invalid name syntax");
 }
 
 pub fn main() !void {

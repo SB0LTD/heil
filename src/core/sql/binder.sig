@@ -3943,7 +3943,9 @@ pub fn Binder(comptime config: types.Config) type {
             const target = try P.parseCastTargetAt(context.source, quoted.start, quoted.end, context.pool, placeholder);
             try typeExpr(context, scope, target);
             const cast = context.node(target);
-            cast.a = input;
+            // A reg type's cast became its input function (regCast): the
+            // value is that call's argument.
+            if (cast.kind == .function) cast.b = input else cast.a = input;
             cast.constant = false;
             cast.next = none;
             const depth = @max(cast.depth, context.node(input).depth) + 2;

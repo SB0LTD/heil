@@ -7,6 +7,7 @@
 //! DivisionByZero (22012), and text input to integer/boolean casts follows
 //! int4in/int8in/boolin (22P02 on invalid input). Recursion follows the bound
 //! tree, whose depth the parser limits to Config.expr_depth.
+const std = @import("std");
 const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const interval_text = @import("interval_text.sig");
@@ -626,6 +627,14 @@ pub fn Eval(comptime config: types.Config) type {
 
         const encoding_names = catalog.encoding_names;
 
+        /// `name(modifiers)`: the name before the modifiers.
+        fn modifiedTypeName(text: []const u8) ?[]const u8 {
+            const trimmed = std.mem.trim(u8, text, " \t\r\n");
+            const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse return null;
+            if (trimmed.len == 0 or trimmed[trimmed.len - 1] != ')' or open == 0) return null;
+            return std.mem.trim(u8, trimmed[0..open], " \t\r\n");
+        }
+
         fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .current_database => return textCell(ctx.session.database),
@@ -690,6 +699,9 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .to_regtype, .regtype_in => {
                     if (types.typeByName(first.text.slice())) |data_type| return .{ .integer = types.typeOid(data_type) };
+                    // A built-in name with type modifiers (`varchar(32)`):
+                    // parseTypeString's type, without the typmod.
+                    if (modifiedTypeName(first.text.slice())) |base| if (types.typeByName(base)) |data_type| return .{ .integer = types.typeOid(data_type) };
                     // A user type (composite lane).
                     if (ctx.session.sequences) |hook| if (hook.type_oid) |lookup| {
                         const found = lookup(hook.ptr, first.text.slice()) catch |err| {
@@ -701,6 +713,9 @@ pub fn Eval(comptime config: types.Config) type {
                     // Catalog-only types (regclass, regnamespace, regrole, ...).
                     if (types.regtypeInput(first.text.slice())) |oid| return .{ .integer = oid } else |_| {}
                     if (n.func == .to_regtype) return .null_value;
+                    if (ctx.session.report) |report| {
+                        if (!report.active) _ = report.begin(error.UndefinedObject).message("type \"{s}\" does not exist", .{std.mem.trim(u8, first.text.slice(), " \t\r\n")});
+                    }
                     return error.UndefinedObject;
                 },
                 .to_regproc => {
@@ -2644,7 +2659,8 @@ pub fn Eval(comptime config: types.Config) type {
         pub noinline fn inputCheck(ctx: *const Context, n: *const ast.Node, info: bool) Error!V.Cell {
             if (n.planned_null) return .null_value;
             const target = node(ctx, n.b);
-            const value = try eval(ctx, target.a);
+            // A reg type's input function call carries the value in `b`.
+            const value = try eval(ctx, if (target.kind == .function) target.b else target.a);
             if (value == .null_value) return .null_value;
             if (value != .text) return error.TypeMismatch;
             const input = value.text.slice();

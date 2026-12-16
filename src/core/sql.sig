@@ -18931,10 +18931,16 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn postgresNamespaceLookup(ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 {
-            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const self: *Self = @ptrCast(@alignCast(ptr));
             const raw = std.mem.trim(u8, text, " \t\r\n");
             if (try numericRegOid(raw)) |oid| return oid;
-            const name = try namespaceIdentifier(raw);
+            // regnamespacein: one identifier (invalid name syntax, 42602);
+            // to_regnamespace reads NULL for it.
+            const name = namespaceIdentifier(raw) catch |err| {
+                if (!strict) return null;
+                if (err == error.InvalidName) return self.raiseWith(error.InvalidName).message("invalid name syntax", .{}).raise();
+                return err;
+            };
             if (namespaceFor(&self.catalog, name.slice(), self.seq_snap)) |oid| return oid;
             // regnamespace input of pg_temp / pg_temp_N (F531): any
             // session's temporary schema is a catalog name.
@@ -18945,7 +18951,7 @@ pub fn Database(comptime config: Config) type {
                 if (std.mem.eql(u8, space.slice(), name.slice())) return space.oid;
                 if (std.mem.eql(u8, space.toastSlice(), name.slice())) return space.toast_oid;
             };
-            if (strict) return error.UndefinedSchema;
+            if (strict) return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
             return null;
         }
 
