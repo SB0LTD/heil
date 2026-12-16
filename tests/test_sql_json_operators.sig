@@ -294,6 +294,13 @@ fn regressionLane() !void {
     try fails("UPDATE jsub SET j[-8] = '1' WHERE id = 1", error.InvalidParameterValue, "path element at position 1 is out of range: -8", null, null);
     try fails("UPDATE jsub SET j['a']['b'] = '1' WHERE id = 2", error.InvalidParameterValue, "cannot replace existing key", "The path assumes key is a composite object, but it is a scalar value.", null);
     try db.execute("DROP TABLE jsub", &result);
+    // populate_array: the shape of a JSON array value of an array field.
+    try fails("SELECT * FROM jsonb_to_record('{\"ia\": [[1], 2]}') AS x(ia int[])", error.InvalidTextRepresentation, "expected JSON array", null, "See the array element [1] of key \"ia\".");
+    try fails("SELECT * FROM json_to_record('{\"ia\": [[1, 2], 3]}') AS x(ia int[])", error.InvalidTextRepresentation, "expected JSON array", null, "See the array element [1] of key \"ia\".");
+    try fails("SELECT * FROM jsonb_to_record('{\"ia\": [[1], [2, 3]]}') AS x(ia int[])", error.InvalidTextRepresentation, "malformed JSON array", "Multidimensional arrays must have sub-arrays with matching dimensions.", null);
+    try fails("SELECT * FROM jsonb_to_record('{\"ia\": 5}') AS x(ia int[])", error.InvalidTextRepresentation, "expected JSON array", null, "See the value of key \"ia\".");
+    try row("SELECT ia::text AS value FROM jsonb_to_record('{\"ia\": [[], []]}') AS x(ia int[])", "{}", .text);
+    try row("SELECT ia::text AS value FROM json_to_record('{\"ia\": [[1, 2], [null, 4]]}') AS x(ia int[])", "{{1,2},{NULL,4}}", .text);
     try fails("SELECT jsonb_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "field name must not be null", null, null);
     try fails("SELECT json_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "null value not allowed for object key", null, null);
     // #> / #>> over any text[] expression; the operators' own functions.

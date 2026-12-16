@@ -479,6 +479,10 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             var out: J.Text = .{ .bytes = &text.bytes };
             if (types.isArray(ty) and tag != .string) {
                 if (tag != .array) return expectedArray(ctx, key);
+                var dims: ArrayDims = .{};
+                try arrayShape(ctx, &dims, bytes, at, 1, key);
+                // makeMdArrayResult: a dimension of length 0 is an empty array.
+                if (dims.empty()) return fromText(ctx, "{}", ty, typmod);
                 var literal: ArrayLiteral = .{};
                 try binaryArrayLiteral(bytes, at, &literal);
                 return fromText(ctx, literal.slice(), ty, typmod);
@@ -508,6 +512,9 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 if (first != '[') return expectedArray(ctx, key);
                 var buffer: J.Buffer = .{};
                 try J.rawToJsonb(text, start, end, &buffer, ctx.session.control);
+                var dims: ArrayDims = .{};
+                try arrayShape(ctx, &dims, buffer.bytes[0..buffer.len], 0, 1, key);
+                if (dims.empty()) return fromText(ctx, "{}", ty, typmod);
                 var literal: ArrayLiteral = .{};
                 try binaryArrayLiteral(buffer.bytes[0..buffer.len], 0, &literal);
                 return fromText(ctx, literal.slice(), ty, typmod);
@@ -515,6 +522,62 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             var out: J.Buffer = .{};
             _ = try J.rawText(text, start, end, &out, ctx.session.control);
             return fromText(ctx, out.bytes[0..out.len], ty, typmod);
+        }
+
+        /// PopulateArrayContext: dimensions found so far.
+        const ArrayDims = struct {
+            ndims: usize = 0,
+            dims: [7]i64 = @splat(-1),
+            sizes: [7]i64 = @splat(0),
+
+            fn empty(self: *const ArrayDims) bool {
+                if (self.sizes[0] == 0) return true;
+                for (self.dims[1..self.ndims]) |dim| if (dim == 0) return true;
+                return false;
+            }
+        };
+
+        /// populate_array_report_expected_array.
+        fn expectedArrayAt(ctx: *const E.Context, found: *const ArrayDims, ndim: usize, key: []const u8) Error {
+            if (ndim == 0) return expectedArray(ctx, key);
+            if (ctx.session.report) |report| {
+                var indices: [96]u8 = undefined;
+                var len: usize = 0;
+                for (found.sizes[0..ndim]) |size| {
+                    const written = std.fmt.bufPrint(indices[len..], "[{d}]", .{size}) catch break;
+                    len += written.len;
+                }
+                _ = report.begin(error.InvalidTextRepresentation).message("expected JSON array", .{}).hint("See the array element {s} of key \"{s}\".", .{ indices[0..len], key });
+            }
+            return error.InvalidTextRepresentation;
+        }
+
+        /// populate_array_dim_jsonb's shape checks (the elements are
+        /// converted from the array literal afterwards).
+        fn arrayShape(ctx: *const E.Context, found: *ArrayDims, bytes: []const u8, at: usize, ndim: usize, key: []const u8) Error!void {
+            if (ndim > 6) return error.ProgramLimitExceeded;
+            if (bytes[at] != @intFromEnum(jsonb.Tag.array)) return expectedArrayAt(ctx, found, ndim - 1, key);
+            var members = jsonb.Members.init(bytes, at);
+            var peek = members;
+            const first = peek.next();
+            if (found.ndims == 0 and (first == null or bytes[first.?.value] != @intFromEnum(jsonb.Tag.array))) found.ndims = ndim;
+            while (members.next()) |member| {
+                if (found.ndims > 0 and ndim >= found.ndims) {
+                    found.sizes[ndim - 1] += 1;
+                    continue;
+                }
+                try arrayShape(ctx, found, bytes, member.value, ndim + 1, key);
+                // populate_array_check_dimension.
+                const size = found.sizes[ndim];
+                if (found.dims[ndim] == -1) {
+                    found.dims[ndim] = size;
+                } else if (found.dims[ndim] != size) {
+                    if (ctx.session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("malformed JSON array", .{}).detail("Multidimensional arrays must have sub-arrays with matching dimensions.", .{});
+                    return error.InvalidTextRepresentation;
+                }
+                found.sizes[ndim] = 0;
+                found.sizes[ndim - 1] += 1;
+            }
         }
 
         const ArrayLiteral = struct {
