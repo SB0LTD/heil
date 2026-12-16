@@ -1016,6 +1016,71 @@ fn postgresSemantics() !void {
     try quiet(store);
 }
 
+/// Sends extended-protocol frames whole (a handler stops after an error
+/// and leaves the rest), returning the first error's SQLSTATE.
+fn extended(client: *Client, bytes: []const u8, state: *[5]u8) !bool {
+    var at: usize = 0;
+    var failed = false;
+    while (at < bytes.len) {
+        const reply = try client.handle(bytes[at..]);
+        try check(!reply.blocked and reply.consumed != 0);
+        if (!failed) if (sqlstate(output[0..reply.written])) |code| {
+            @memcpy(state, code[0..5]);
+            failed = true;
+        };
+        at += reply.consumed;
+    }
+    return failed;
+}
+
+/// pg_prepared_statements lists PREPAREd and named protocol statements
+/// (one namespace); Close and DEALLOCATE remove them.
+fn preparedStatements() !void {
+    const store = &struct { var static_fixture: Store = undefined; }.static_fixture;
+    store.* = .{};
+    const a = &struct { var static_fixture: Client = undefined; }.static_fixture;
+    a.* = .{ .connection = .{ .store = store, .id = 1 } };
+    try a.startup();
+    var bytes = try a.query("SELECT count(*) FROM pg_prepared_statements");
+    try check(sqlstate(bytes) == null and a.session.result.row(0)[0].integer == 0);
+    _ = try a.query("PREPARE q1(int) AS SELECT $1 + 1 AS a, 'x'::text AS b;");
+    bytes = try a.query("SELECT name, statement, from_sql FROM pg_prepared_statements");
+    try check(sqlstate(bytes) == null and a.session.result.row_count == 1);
+    var row = a.session.result.row(0);
+    try check(equal(row[0].text.slice(), "q1") and equal(row[1].text.slice(), "PREPARE q1(int) AS SELECT $1 + 1 AS a, 'x'::text AS b;") and row[2].boolean);
+    bytes = try a.query("SELECT parameter_types::text, result_types::text FROM pg_prepared_statements");
+    try check(sqlstate(bytes) == null);
+    row = a.session.result.row(0);
+    try check(equal(row[0].text.slice(), "{integer}") and equal(row[1].text.slice(), "{integer,text}"));
+    // A named Parse joins the list; the unnamed one does not.
+    var buffer: [256]u8 = undefined;
+    var state: [5]u8 = undefined;
+    var used: usize = 0;
+    used += frame(buffer[used..], 'P', "stmt1\x00SELECT 2\x00\x00\x00").len;
+    used += frame(buffer[used..], 'P', "\x00SELECT 3\x00\x00\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    try check(!try extended(a, buffer[0..used], &state));
+    bytes = try a.query("SELECT name, statement, from_sql FROM pg_prepared_statements ORDER BY name");
+    try check(a.session.result.row_count == 2);
+    row = a.session.result.row(1);
+    try check(equal(row[0].text.slice(), "stmt1") and equal(row[1].text.slice(), "SELECT 2") and !row[2].boolean);
+    // EXECUTE runs a protocol statement; PREPARE of its name is 42P05,
+    // and so is a Parse of a PREPAREd name.
+    bytes = try a.query("EXECUTE stmt1");
+    try check(sqlstate(bytes) == null and a.session.result.row(0)[0].integer == 2);
+    try check(equal(sqlstate(try a.query("PREPARE stmt1 AS SELECT 1")) orelse "", "42P05"));
+    used = frame(&buffer, 'P', "q1\x00SELECT 4\x00\x00\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    try check(try extended(a, buffer[0..used], &state) and equal(&state, "42P05"));
+    used = frame(&buffer, 'C', "Sstmt1\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    try check(!try extended(a, buffer[0..used], &state));
+    try check(sqlstate(try a.query("DEALLOCATE q1")) == null);
+    _ = try a.query("SELECT count(*) FROM pg_prepared_statements");
+    try check(a.session.result.row(0)[0].integer == 0);
+    try quiet(store);
+}
+
 /// COPY FROM into a table slot past 255 (temporary tables take the last
 /// slots): the open COPY keeps its target's whole slot index.
 const WideRaw = sql.Database(.{ .tables = 300, .columns = 2, .rows_per_table = 4, .text_bytes = 16, .transactions = 2 });
@@ -1072,6 +1137,7 @@ pub fn main(init: std.process.Init) !void {
     try copyFramesStartClean();
     try wideSlots();
     try postgresSemantics();
+    try preparedStatements();
     var report: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&report, "{{\"suite\":\"pg-copy\",\"pass\":true,\"assertions\":{d},\"session_bytes\":{d}}}\n", .{ assertions, @sizeOf(Session) });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);

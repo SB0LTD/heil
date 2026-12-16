@@ -2530,7 +2530,7 @@ pub fn Database(comptime config: Config) type {
                 // Describe only needs the static relation schema.
                 if (!describe_only) for (self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
                     for (block.sources[0..block.source_count]) |*item| {
-                        if (item.view == .pg_settings or item.view == .pg_cursors or item.sequence != null) return error.UnsupportedStatement;
+                        if (item.view == .pg_settings or item.view == .pg_cursors or item.view == .pg_prepared_statements or item.sequence != null) return error.UnsupportedStatement;
                         if (item.view) |view| if (monitorView(view)) return error.UnsupportedStatement;
                     }
                     // Table functions whose rows come through the serialized
@@ -19624,6 +19624,7 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (view == .pg_settings) return settingRows(self.sessionState(), sink);
             if (view == .pg_cursors) return self.cursorRows(sink);
+            if (view == .pg_prepared_statements) return self.preparedStatementRows(sink);
             if (monitorView(view)) return self.monitorRows(view, sink);
             return self.fillViewRows(&self.session,self.seq_snap,self.workspace.pool(),view,sink);
         }
@@ -20107,7 +20108,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Bootstrap and fixed catalog views; true when the view was one of them.
         noinline fn fixedSchemaViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!bool {
-            if (view == .pg_settings or view == .pg_cursors) return error.UnsupportedStatement;
+            if (view == .pg_settings or view == .pg_cursors or view == .pg_prepared_statements) return error.UnsupportedStatement;
             if (monitorView(view)) return error.UnsupportedStatement;
             if (view == .sequence_state) return error.UnsupportedStatement;
             // Parameter grants have no persisted objects. Stock tools still
@@ -26648,6 +26649,39 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// pg_prepared_statements: this session's PREPAREd and named
+        /// protocol statements. RamSQL keeps no plans, so generic_plans
+        /// and custom_plans count none.
+        fn preparedStatementRows(self: *Self, sink: *X.RowSink) Error!void {
+            const state = self.sessionState();
+            for (&state.prepared) |*entry| {
+                if (!entry.used) continue;
+                var parameters: [config.statement_parameters]u32 = undefined;
+                for (0..entry.count) |index| parameters[index] = state.preparedParameter(entry, index);
+                const results: Cell = if (entry.results) |count| blk: {
+                    var oids: [config.columns]u32 = undefined;
+                    const n = @min(@as(usize, count), oids.len);
+                    for (0..n) |index| oids[index] = state.preparedResult(entry, index);
+                    break :blk try regtypeArrayCell(oids[0..n]);
+                } else .null_value;
+                try sink.add(&.{ try objectTextCell(entry.name.slice()), try definitionCell(state.preparedStatementText(entry), sink),
+                    if (entry.prepared_us) |us| Cell{ .timestamptz = us } else .null_value, try regtypeArrayCell(parameters[0..entry.count]),
+                    results, boolCell(entry.from_sql), .{ .integer = 0 }, .{ .integer = 0 } });
+            }
+        }
+
+        fn regtypeArrayCell(oids: []const u32) Error!Cell {
+            var out: Text = .{};
+            var shape: array_module.Shape = .{ .element = .regtype, .ndim = if (oids.len == 0) 0 else 1 };
+            shape.dims[0] = @intCast(oids.len);
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            for (oids) |oid| {
+                const cell: Cell = .{ .regtype = oid };
+                try writer.append(&cell);
+            }
+            return .{ .array = out };
+        }
+
         /// Read-only preset options (internal context) that client drivers
         /// read from pg_settings, with PostgreSQL 18.7's values.
         const preset_settings = [_]struct { name: []const u8, value: []const u8, vartype: []const u8, description: []const u8, range: bool }{
@@ -29085,9 +29119,18 @@ pub fn Database(comptime config: Config) type {
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &copy, &bound);
-            const stored = state.appendPrepared(text) catch |err| return self.raiseWith(err).message("prepared statement memory exhausted ({d} bytes)", .{config.prepared_text_bytes}).raise();
+            // pg_prepared_statements: the text as submitted, then the
+            // result and parameter type OIDs (session.Prepared.text).
+            var submitted = source;
+            while (submitted.len != 0 and (submitted[submitted.len - 1] == ' ' or submitted[submitted.len - 1] == '\n' or submitted[submitted.len - 1] == '\r' or submitted[submitted.len - 1] == '\t')) submitted = submitted[0 .. submitted.len - 1];
+            var oid_bytes: [(config.columns + config.statement_parameters) * 4]u8 = undefined;
+            const results = self.boundResultOids(&bound, &oid_bytes);
+            const result_count: usize = results orelse 0;
+            for (0..prepare.count) |position| std.mem.writeInt(u32, oid_bytes[(result_count + position) * 4 ..][0..4], types.typeOid(types.dataTypeOf(prepare.types[position])), .little);
+            const stored = state.appendPreparedWith(submitted, oid_bytes[0 .. (result_count + prepare.count) * 4]) catch |err| return self.raiseWith(err).message("prepared statement memory exhausted ({d} bytes)", .{config.prepared_text_bytes}).raise();
             const entry = &state.prepared[index];
-            entry.* = .{ .used = true, .count = prepare.count, .text = stored };
+            entry.* = .{ .used = true, .count = prepare.count, .text = stored, .body = @intCast(prepare.body), .body_len = @intCast(text.len), .source_len = @intCast(submitted.len),
+                .results = if (results) |n| @intCast(n) else null, .from_sql = true, .prepared_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null };
             @memcpy(entry.name.bytes[0..name.len], name.slice());
             entry.name.len = name.len;
             for (0..prepare.count) |position| {
@@ -29095,6 +29138,33 @@ pub fn Database(comptime config: Config) type {
                 entry.typmods[position] = prepare.typmods[position];
             }
             self.outcome = .{ .command = .prepare };
+        }
+
+        /// The result column type OIDs of a bound statement into `out`
+        /// (u32 LE each); null when it returns no rows.
+        fn boundResultOids(self: *Self, bound: *const B.Bound, out: []u8) ?usize {
+            const room = out.len / 4 - config.statement_parameters;
+            switch (bound.*) {
+                .select => |*select| {
+                    const n = @min(select.count, room);
+                    for (0..n) |index| std.mem.writeInt(u32, out[index * 4 ..][0..4], types.typeOid(select.types[index]), .little);
+                    return n;
+                },
+                .query => |root| {
+                    const plan = &self.workspace.plans.items[root];
+                    const n = @min(plan.count, room);
+                    for (0..n) |index| std.mem.writeInt(u32, out[index * 4 ..][0..4], types.typeOid(types.dataTypeOf(plan.tys[index])), .little);
+                    return n;
+                },
+                inline .insert, .update, .delete => |*dml| {
+                    const list = &dml.returning;
+                    if (list.count == 0) return null;
+                    const n = @min(list.count, room);
+                    for (0..n) |index| std.mem.writeInt(u32, out[index * 4 ..][0..4], types.typeOid(list.types[index]), .little);
+                    return n;
+                },
+                else => return null,
+            }
         }
 
         /// EXECUTE: the arguments are bound without FROM, coerced to the

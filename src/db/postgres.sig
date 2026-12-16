@@ -769,6 +769,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn dropStatement(self: *Self, s: *Statement) void {
             if (!s.live) return;
             s.live = false;
+            // The engine's pg_prepared_statements entry goes with it.
+            if (comptime @hasDecl(DB, "closeStatement")) {
+                if (s.name.len != 0) if (self.current_database) |db| db.closeStatement(s.name.slice());
+            }
             self.heapFree(s.block);
         }
         fn dropPortal(self: *Self, p: *Portal) void {
@@ -4010,6 +4014,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const oids = oidView(tail[oid_at..][0 .. total * 4]);
             for (oids, 0..) |*oid, index| oid.* = if (index < count) read32(declared[4 * index ..][0..4]) else 0;
             if (unknown) try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            // StorePreparedStatement: a named statement shares PREPARE's
+            // namespace (42P05) and shows in pg_prepared_statements.
+            if (comptime @hasDecl(DB, "registerStatement")) {
+                if (name.len != 0) try db.registerStatement(name, tail[0..source.len], oids);
+            }
             next.hash = nameHash(name);
             next.block = self.heapCommit(need, .statement, self.statementIndex(slot));
             next.len = @intCast(source.len);

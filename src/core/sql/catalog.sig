@@ -63,6 +63,8 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_user, pg_shadow, pg_group,
     // The session's open cursors (E121-08, B11 wave 5).
     pg_cursors,
+    // The session's prepared statements (PREPARE and protocol Parse).
+    pg_prepared_statements,
     // The rest of information_schema (B11 wave 5, information_schema.sig).
     administrable_role_authorizations, applicable_roles, attributes, character_sets, check_constraint_routine_usage,
     check_constraints, collation_character_set_applicability, collations, column_column_usage, column_domain_usage,
@@ -1121,6 +1123,9 @@ const ramsql_stat_memory_columns = [_]ViewColumn{
     col("datid", .oid), col("datname", .name), col("region", .text), col("used_bytes", .int8), col("capacity_bytes", .int8),
 };
 
+const regtype_array = types.arrayType(.regtype).?;
+const pg_prepared_statements_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("prepare_time", .timestamptz), col("parameter_types", regtype_array),
+    col("result_types", regtype_array), col("from_sql", .boolean), col("generic_plans", .int8), col("custom_plans", .int8) };
 const pg_cursors_columns = [_]ViewColumn{ col("name", .text), col("statement", .text), col("is_holdable", .boolean), col("is_binary", .boolean), col("is_scrollable", .boolean), col("creation_time", .timestamptz) };
 
 const pg_settings_columns = [_]ViewColumn{
@@ -1143,6 +1148,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_foreign_table => &pg_foreign_table_columns,
         .pg_settings => &pg_settings_columns,
         .pg_cursors => &pg_cursors_columns,
+        .pg_prepared_statements => &pg_prepared_statements_columns,
         .pg_attribute => &pg_attribute_columns,
         .pg_index => &pg_index_columns,
         .pg_constraint => &pg_constraint_columns,
@@ -1223,7 +1229,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
         .pg_user, .pg_shadow, .pg_group,
-        .pg_cursors,
+        .pg_cursors, .pg_prepared_statements,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
         .pg_available_extensions };

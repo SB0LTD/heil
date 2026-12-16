@@ -194,10 +194,23 @@ pub fn Sessions(comptime config: types.Config) type {
         pub const Prepared = struct {
             used: bool = false,
             name: Name = .{},
+            /// The statement as submitted (pg_prepared_statements.statement),
+            /// then its result type OIDs (`results` of them), then for a
+            /// protocol statement its `count` parameter type OIDs (u32 LE).
             text: Span = .{},
             count: usize = 0,
             types: [config.statement_parameters]types.Type = undefined,
             typmods: [config.statement_parameters]i32 = undefined,
+            /// The executable statement within the submitted text.
+            body: u32 = 0,
+            body_len: u32 = 0,
+            /// Length of the submitted text within `text`.
+            source_len: u32 = 0,
+            /// Result columns (null: the statement returns no rows).
+            results: ?u16 = null,
+            /// PREPARE (true) or a protocol Parse message (false).
+            from_sql: bool = true,
+            prepared_us: ?i64 = null,
         };
 
         pub const ListenKind = enum(u8) { listen, unlisten, unlisten_all };
@@ -325,13 +338,45 @@ pub fn Sessions(comptime config: types.Config) type {
             }
 
             pub fn preparedSource(self: *const State, entry: *const Prepared) []const u8 {
-                return spanText(&self.prepared_text, entry.text);
+                const text = spanText(&self.prepared_text, entry.text);
+                if (entry.body_len == 0 and entry.body == 0) return text;
+                if (entry.body > text.len or entry.body_len > text.len - entry.body) return "";
+                return text[entry.body..][0..entry.body_len];
+            }
+
+            /// pg_prepared_statements.statement: the text as submitted.
+            pub fn preparedStatementText(self: *const State, entry: *const Prepared) []const u8 {
+                const text = spanText(&self.prepared_text, entry.text);
+                return text[0..@min(text.len, entry.source_len)];
+            }
+
+            /// Result column `index`'s type OID.
+            pub fn preparedResult(self: *const State, entry: *const Prepared, index: usize) u32 {
+                return self.preparedOid(entry, index);
+            }
+
+            /// A protocol statement's parameter `index` type OID.
+            pub fn preparedParameter(self: *const State, entry: *const Prepared, index: usize) u32 {
+                return self.preparedOid(entry, @as(usize, entry.results orelse 0) + index);
+            }
+
+            fn preparedOid(self: *const State, entry: *const Prepared, index: usize) u32 {
+                const text = spanText(&self.prepared_text, entry.text);
+                const at = entry.source_len + 4 * index;
+                if (at + 4 > text.len) return 0;
+                return std.mem.readInt(u32, text[at..][0..4], .little);
             }
 
             /// Room for `bytes` in prepared_text (compacting the texts of
             /// live statements first when needed); SessionCapacity beyond.
             pub fn appendPrepared(self: *State, bytes: []const u8) Error!Span {
-                if (bytes.len > config.prepared_text_bytes - self.prepared_used) {
+                return self.appendPreparedWith(bytes, "");
+            }
+
+            /// appendPrepared of `bytes` followed by `tail` in one span.
+            pub fn appendPreparedWith(self: *State, head: []const u8, tail: []const u8) Error!Span {
+                const total = head.len + tail.len;
+                if (total > config.prepared_text_bytes - self.prepared_used) {
                     // Slide live texts down in their order (PREPARE is not
                     // transactional: no other copy refers to them).
                     var write: u32 = 0;
@@ -351,12 +396,13 @@ pub fn Sessions(comptime config: types.Config) type {
                         write += entry.text.len;
                     }
                     self.prepared_used = write;
-                    if (bytes.len > config.prepared_text_bytes - self.prepared_used) return error.SessionCapacity;
+                    if (total > config.prepared_text_bytes - self.prepared_used) return error.SessionCapacity;
                 }
                 const start = self.prepared_used;
-                @memcpy(self.prepared_text[start..][0..bytes.len], bytes);
-                self.prepared_used += @intCast(bytes.len);
-                return .{ .start = start, .len = @intCast(bytes.len) };
+                @memcpy(self.prepared_text[start..][0..head.len], head);
+                @memcpy(self.prepared_text[start + head.len ..][0..tail.len], tail);
+                self.prepared_used += @intCast(total);
+                return .{ .start = start, .len = @intCast(total) };
             }
 
             pub fn findPrepared(self: *const State, name: []const u8) ?usize {
@@ -364,6 +410,44 @@ pub fn Sessions(comptime config: types.Config) type {
                     if (entry.used and types.same(entry.name.slice(), name)) return index;
                 }
                 return null;
+            }
+
+            /// A named extended-protocol statement (Parse) as PostgreSQL's
+            /// StorePreparedStatement keeps it: one namespace with PREPARE
+            /// (42P05 for a taken name), listed by pg_prepared_statements
+            /// with from_sql false, executable by EXECUTE. The wire session
+            /// keeps its own copy for Bind; this one is the catalog's.
+            pub fn registerProtocolStatement(self: *State, name: []const u8, source: []const u8, oids: []const u32, now_us: ?i64) Error!void {
+                if (name.len == 0) return;
+                if (name.len > config.name_bytes) return error.NameCapacity;
+                if (self.findPrepared(name) != null) return error.DuplicateStatement;
+                if (oids.len > config.statement_parameters) return error.SessionCapacity;
+                if (source.len > config.prepared_bytes) return error.SessionCapacity;
+                var slot_index: ?usize = null;
+                for (&self.prepared, 0..) |*entry, index| if (!entry.used) {
+                    slot_index = index;
+                    break;
+                };
+                const index = slot_index orelse return error.SessionCapacity;
+                var tail: [config.statement_parameters * 4]u8 = undefined;
+                for (oids, 0..) |oid, position| std.mem.writeInt(u32, tail[position * 4 ..][0..4], oid, .little);
+                const stored = try self.appendPreparedWith(source, tail[0 .. oids.len * 4]);
+                const entry = &self.prepared[index];
+                entry.* = .{ .used = true, .count = oids.len, .text = stored, .body = 0, .body_len = @intCast(source.len), .source_len = @intCast(source.len), .from_sql = false, .prepared_us = now_us };
+                @memcpy(entry.name.bytes[0..name.len], name);
+                entry.name.len = name.len;
+                for (oids, 0..) |oid, position| {
+                    entry.types[position] = if (oid == 0) .unknown else if (types.typeFromOid(oid)) |data_type| types.typeOfData(data_type) else .unknown;
+                    entry.typmods[position] = -1;
+                }
+            }
+
+            /// Close of a named protocol statement (or its replacement):
+            /// the catalog entry goes with the wire session's.
+            pub fn dropProtocolStatement(self: *State, name: []const u8) void {
+                if (name.len == 0) return;
+                const index = self.findPrepared(name) orelse return;
+                if (!self.prepared[index].from_sql) self.prepared[index].used = false;
             }
 
             /// Transaction start: empty savepoint stack; the settings

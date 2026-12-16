@@ -1511,6 +1511,19 @@ pub fn Store(comptime Raw: type) type {
                 self.applyRoleSettings();
             }
 
+            /// A named Parse: the statement joins the session's prepared
+            /// statements (PREPARE's namespace, pg_prepared_statements).
+            pub fn registerStatement(self: *Connection, name: []const u8, source: []const u8, oids: []const u32) !void {
+                if (comptime !has_engine_session or !@hasDecl(EngineSession, "registerProtocolStatement")) return;
+                try self.engine_session.registerProtocolStatement(name, source, oids, self.store.wallNow());
+            }
+
+            /// Close (or replacement) of a named protocol statement.
+            pub fn closeStatement(self: *Connection, name: []const u8) void {
+                if (comptime !has_engine_session or !@hasDecl(EngineSession, "dropProtocolStatement")) return;
+                self.engine_session.dropProtocolStatement(name);
+            }
+
             /// Backend pid reported with this session's NOTIFY (codec-set).
             pub fn setBackendPid(self: *Connection, pid: u32) void {
                 if (comptime has_engine_session) self.engine_session.pid = pid;
