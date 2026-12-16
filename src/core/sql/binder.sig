@@ -18464,6 +18464,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (options.set & 4 != 0) flags = (flags & ~S.view_invoker_on) | S.view_invoker_set | (if (options.invoker) S.view_invoker_on else 0);
             if (options.reset & 2 != 0) flags &= ~(S.view_barrier_set | S.view_barrier_on);
             if (options.reset & 4 != 0) flags &= ~(S.view_invoker_set | S.view_invoker_on);
+            // The order bit only matters (and is only kept) with both set.
+            if (flags & S.view_barrier_set == 0 or flags & S.view_invoker_set == 0) flags &= ~S.view_invoker_first;
             return flags;
         }
 
@@ -20389,7 +20391,14 @@ pub fn Binder(comptime config: types.Config) type {
                 if (context.dialect == .postgres) if (context.namespace_create) |privilege|
                     try privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, true);
                 if (existing_view == null or existing_view.?.kind != 'v') return error.WrongObjectType;
-            }
+            } else if (context.dialect == .postgres and !create.temporary) if (context.namespace_create) |privilege| {
+                // DefineView: CREATE on the namespace; the view's reads are
+                // checked as its owner when it is used.
+                privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, true) catch |err| {
+                    if (create.name.schema) |qualifier| return amendAt(context, err, identStart(qualifier));
+                    return err;
+                };
+            };
             const plans = context.plans orelse return error.UnsupportedStatement;
             plans.reset();
             var definition = context.*;
@@ -20405,7 +20414,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (star) return error.UnsupportedStatement;
             }
             const out = (try ddlSlot(context)).create();
-            out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null };
+            // A plain view needs no more than CREATE on its namespace (a
+            // populated materialized view runs its query: not plain).
+            out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null,
+                .plain_definition = !create.materialized };
             bound.* = .{ .create_table = out };
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             for (0..plan.count) |index| {

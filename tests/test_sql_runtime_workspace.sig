@@ -32,7 +32,11 @@ pub fn main(init:std.process.Init) !void {
     // per level in the image: about 7.6 KiB each at this shape. Each frame
     // also holds CREATE TABLE ... WITH (...) storage parameters (120 bytes),
     // which wait there until the nested statement runs.
-    try check(@sizeOf(DB)<1105*1024);
+    // pg_prepared_statements (viewsdml lane) keeps each prepared
+    // statement's result types, PREPARE time and statement start in the
+    // embedded session state (64 entries), and MERGE ... RETURNING its row
+    // count: about 0.8 KiB, hence 1106 KiB.
+    try check(@sizeOf(DB)<1106*1024);
     try check(try DB.queryWorkspaceBytes(1000000)==1000000*2*cfg.columns*@sizeOf(DB.Cell));
     if(DB.queryWorkspaceBytes(0)) |_| return error.ZeroAccepted else |err| try check(err==error.InvalidParameterValue);
     try check(asymmetric_bytes<bytes);

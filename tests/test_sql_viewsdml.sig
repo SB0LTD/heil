@@ -277,6 +277,8 @@ fn viewChecks() !void {
     try expect("SELECT reloptions FROM pg_class WHERE relname = 'vo'", "{security_invoker=false,security_barrier=true}");
     try run("CREATE OR REPLACE VIEW vo AS SELECT a FROM vt");
     try expect("SELECT reloptions IS NULL FROM pg_class WHERE relname = 'vo'", "t");
+    try run("CREATE VIEW vbare WITH (security_barrier) AS SELECT a FROM vt");
+    try expect("SELECT reloptions FROM pg_class WHERE relname = 'vbare'", "{security_barrier=true}");
     try run("CREATE VIEW vq WITH (security_barrier=true) AS SELECT a FROM vt");
     try run("ALTER VIEW vq SET (security_invoker=true)");
     try expect("SELECT reloptions FROM pg_class WHERE relname = 'vq'", "{security_barrier=true,security_invoker=true}");
@@ -308,7 +310,20 @@ fn mergeReturning() !void {
         "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", null, null);
 }
 
+fn viewOwner() !void {
+    try run("CREATE USER vd_user1");
+    try run("GRANT CREATE ON SCHEMA public TO vd_user1");
+    try run("SET SESSION AUTHORIZATION vd_user1");
+    try run("CREATE TABLE vd_base (a int, b text)");
+    try run("INSERT INTO vd_base VALUES (1, 'x')");
+    try run("CREATE VIEW vd_view AS SELECT b AS bb, a AS aa FROM vd_base");
+    try run("INSERT INTO vd_view VALUES ('y', 2)");
+    try expect("SELECT aa, bb FROM vd_view ORDER BY aa", "1|x;2|y");
+    try run("RESET SESSION AUTHORIZATION");
+}
+
 pub fn main() !void {
+    try viewOwner();
     try mergeReturning();
     try viewChecks();
     try transactionModes();
