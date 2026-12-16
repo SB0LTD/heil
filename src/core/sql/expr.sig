@@ -227,7 +227,7 @@ pub fn likeEscape(text: []const u8, pattern: []const u8, escape: []const u8, ins
 
 /// `ascii`: ILIKE under the C ctype of a "C", "POSIX" or ucs_basic
 /// collation (B11 wave 6): lower() leaves non-ASCII characters alone.
-fn likeMatch(text: []const u8, pattern: []const u8, escape: []const u8, insensitive: bool, ascii: bool, control: ?*types.ExecutionControl) Error!bool {
+pub fn likeMatch(text: []const u8, pattern: []const u8, escape: []const u8, insensitive: bool, ascii: bool, control: ?*types.ExecutionControl) Error!bool {
     var t: usize = 0;
     var p: usize = 0;
     var star_p: ?usize = null;

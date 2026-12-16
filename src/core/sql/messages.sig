@@ -20,6 +20,7 @@ const lexer = @import("lexer.sig");
 const temporal = @import("temporal.sig");
 const time_of_day = @import("time_of_day.sig");
 const network = @import("network.sig");
+const array_input = @import("array_input.sig");
 
 const Error = types.Error;
 
@@ -249,6 +250,7 @@ pub fn scalarInput(ty: types.Type) bool {
 /// (int4in, numeric_in, float8in, date_in ...); other errors and types
 /// are left undescribed.
 pub noinline fn describeInput(report: *Report, err: Error, ty: types.Type, input: []const u8) void {
+    if (types.elementType(ty)) |element| return describeArrayInput(report, err, element, input);
     // jsonpath_in describes its own failures (value.sig jsonpathFailure).
     if (ty == .jsonpath and report.describes(err)) return;
     if (describeOwnInput(report, err, ty, input)) return;
@@ -692,4 +694,21 @@ pub fn Pending(comptime entries: usize, comptime capacity: usize) type {
             return self.bytes[item.start + item.len ..][0..item.detail_len];
         }
     };
+}
+
+/// array_in's message for a rejected array literal: an element's own
+/// failure stands; otherwise the structural one (array_input.sig).
+noinline fn describeArrayInput(report: *Report, err: Error, element: types.Type, input: []const u8) void {
+    if (report.describes(err)) return;
+    switch (array_input.check(input, if (element == .box) ';' else ',')) {
+        .none => {},
+        .malformed => |detail| _ = report.begin(err).message("malformed array literal: \"{s}\"", .{input}).detail("{s}", .{detail}),
+        .bounds => |bound| _ = switch (bound) {
+            .lower_above_upper => report.begin(err).message("upper bound cannot be less than lower bound", .{}),
+            .upper_too_large => |upper| report.begin(err).message("array upper bound is too large: {d}", .{upper}),
+            .out_of_range => report.begin(err).message("array bound is out of integer range", .{}),
+            .too_many_dims => report.begin(err).message("number of array dimensions exceeds the maximum allowed ({d})", .{array_input.max_dims}),
+            .size_too_large => report.begin(err).message("array size exceeds the maximum allowed (134217727)", .{}),
+        },
+    }
 }

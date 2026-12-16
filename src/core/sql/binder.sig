@@ -6182,7 +6182,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_constructor => {
                     // ARRAY[...]: the common type of the elements (untyped
                     // ones are text), or of the sub-arrays (multi-dimensional).
-                    if (count == 0) return error.IndeterminateDatatype;
+                    if (count == 0) return fail(context, error.IndeterminateDatatype).message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
                     var common: ast.Type = .unknown;
                     var nested = false;
                     var item = n.b;
@@ -6235,9 +6235,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // Fixed-length geometric "arrays" (B11 wave 4).
                         .point, .line => .float8,
                         .box, .lseg => .point,
-                        else => types.elementType(base_ty) orelse return error.TypeMismatch,
+                        else => types.elementType(base_ty) orelse return fail(context, error.TypeMismatch).message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)}).raise(),
                     };
-                    if (value.geometryType(base_ty) and array_module.Subscripts.decode(n.integer).slice()) return error.UnsupportedStatement;
+                    if ((value.geometryType(base_ty) or base_ty == .name) and array_module.Subscripts.decode(n.integer).slice()) return fail(context, error.UnsupportedStatement).message("slices of fixed-length arrays not implemented", .{}).raise();
                     // Subscripts are int4 by assignment (array subscript
                     // must have type integer: 42804).
                     try convertTail(context, n.b, .int4, .assignment);
@@ -6259,6 +6259,11 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_any => {
                     var left = n.b;
                     var right = context.node(left).next;
+                    if (n.integer & ast.like_any_flag != 0) return typeLikeAny(context, n);
+                    switch (n.op) {
+                        .eq, .ne, .lt, .le, .gt, .ge => {},
+                        else => return quantifiedArithmeticFailure(context, n, right),
+                    }
                     if (context.node(right).ty == .unknown) {
                         const left_ty = context.node(left).ty;
                         try coerce(context, right, types.arrayType(if (left_ty == .unknown) .text else left_ty) orelse return error.UndefinedFunction);
@@ -6397,13 +6402,23 @@ pub fn Binder(comptime config: types.Config) type {
                     const base = n.b;
                     const base_ty = context.node(base).ty;
                     if (base_ty == .jsonb) return typeJsonbAssignment(context, n);
-                    const element = types.elementType(base_ty) orelse return error.TypeMismatch;
                     const layout = array_module.Subscripts.decode(n.integer);
+                    // point[0..1] / box[0..1]: raw_array_subscript_handler.
+                    const fixed = base_ty == .point or base_ty == .box;
+                    if (fixed and layout.slice()) return fail(context, error.UnsupportedStatement).message("slices of fixed-length arrays not implemented", .{}).raise();
+                    const element: ast.Type = if (base_ty == .point) .float8 else if (base_ty == .box) .point else types.elementType(base_ty) orelse return fail(context, error.TypeMismatch).message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)}).raise();
+
                     const assigned = context.node(base).next;
                     const rest = context.node(assigned).next;
                     context.node(assigned).next = none;
                     const typmod = outputTypmod(context, base);
-                    const converted = try convert(context, assigned, if (layout.slice()) base_ty else element, typmod, .assignment);
+                    const target = if (layout.slice()) base_ty else element;
+                    const from = context.node(assigned).ty;
+                    // transformAssignmentSubscripts' 42804 with the target column.
+                    if (from != .unknown and !value.castable(from, target, .assignment) and n.name.len != 0) {
+                        return failAt(context, error.TypeMismatch, identStart(n.name)).message("subscripted assignment to \"{s}\" requires type {s} but expression is of type {s}", .{ toName(context, n.name).slice(), typeDisplayName(target), typeDisplayName(from) }).hint("You will need to rewrite or cast the expression.", .{}).raise();
+                    }
+                    const converted = try convert(context, assigned, target, typmod, .assignment);
                     context.node(base).next = converted;
                     context.node(converted).next = rest;
                     try convertTail(context, converted, .int4, .assignment);
@@ -6422,6 +6437,35 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => unreachable,
             }
+        }
+
+        /// `x LIKE ANY (array)`: text ~~ text over a text[] (an untyped
+        /// literal is text[]); bpchar and name read as text.
+        fn typeLikeAny(context: *const Context, n: *ast.Node) Error!void {
+            var left = n.b;
+            var right = context.node(left).next;
+            context.node(left).next = none;
+            try coerce(context, left, .text);
+            if (context.node(left).ty == .bpchar) left = try convert(context, left, .text, -1, .implicit);
+            if (!value.characterType(context.node(left).ty)) return error.UndefinedFunction;
+            if (context.node(right).ty == .unknown) try coerce(context, right, types.arrayType(.text).?);
+            const element = types.elementType(context.node(right).ty) orelse return quantifiedArithmeticFailure(context, n, right);
+            if (!value.stringType(element)) return error.UndefinedFunction;
+            if (element == .bpchar) right = try convert(context, right, types.arrayType(.text).?, -1, .implicit);
+            context.node(left).next = right;
+            context.node(right).next = none;
+            n.b = left;
+            n.ty = .boolean;
+            n.constant = isConstant(context, left) and isConstant(context, right);
+        }
+
+        /// make_scalar_array_op's refusals of `a + ANY (x)`: a right side
+        /// that is no array, else an operator that does not yield boolean.
+        noinline fn quantifiedArithmeticFailure(context: *const Context, n: *const ast.Node, right: u16) Error {
+            const at: usize = if (n.text.start == 0) 0 else n.text.start - 1;
+            const ty = context.node(right).ty;
+            if (ty != .unknown and types.elementType(ty) == null) return failAt(context, error.WrongObjectType, at).message("op ANY/ALL (array) requires array on right side", .{}).raise();
+            return failAt(context, error.WrongObjectType, at).message("op ANY/ALL (array) requires operator to yield boolean", .{}).raise();
         }
 
         /// UPDATE SET j[...] = v over jsonb (jsonb_subscript_transform): the
@@ -7480,6 +7524,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (assignments) |*item| {
                 const column = try assignedColumn(context, scope, entry, item);
                 if (values[column] != none) return multipleAssignments(context, entry, column);
+                if (scope.rel_count > 1) try bindTargetBase(context, scope, item);
                 const assigned = try assignedValue(context, entry, column, item);
                 if (context.node(assigned).kind == .default_value) {
                     values[column] = assigned;
@@ -7494,7 +7539,29 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// ON CONFLICT DO UPDATE SET c[...] / c.f = v: the container `c` is
+        /// the target's column, not a name looked up beside EXCLUDED (it is
+        /// bound in the target relation alone, before the value).
+        fn bindTargetBase(context: *const Context, scope: *const Scope, item: *const Ast.Assignment) Error!void {
+            var base = if (item.indirection != none) item.indirection else item.value;
+            while (true) {
+                const n = context.node(base);
+                if (n.kind == .function and n.func == .array_set) {
+                    base = n.b;
+                } else if (item.indirection != none and isIndirectStep(n)) {
+                    base = indirectInner(context, base);
+                } else break;
+            }
+            const leaf = context.node(base);
+            if (leaf.kind != .column or leaf.name.len == 0 or leaf.qualifier.len != 0) return;
+            var target = scope.*;
+            target.rel_count = 1;
+            try resolveColumn(context, &target, leaf);
+            leaf.name = .{};
+        }
+
         /// The conflict arbiter must be the primary key (42P10 otherwise; a
+
         /// missing named constraint is 42704; DO UPDATE needs a target).
         fn bindConflict(context: *const Context, index: usize, entry: *const S.Table, table_alias: ?ast.Ident, conflict: *const Ast.OnConflict, out: *Conflict) Error!void {
             if (conflict.constraint) |ident| {
@@ -14178,7 +14245,7 @@ pub fn Binder(comptime config: types.Config) type {
             // No btree or hash operator classes (could not identify an
             // ordering/equality operator: 42883).
             // (tsvector and tsquery have them: B11 wave 7, U-30.)
-            if (ty == .point or ty == .box or ty == .xml or ty == .jsonpath or ty == .refcursor) return error.UndefinedFunction;
+            if (ty == .point or ty == .box or ty == .xml or ty == .jsonpath or ty == .refcursor or ty == .xid) return error.UndefinedFunction;
             if (types.unorderable(ty)) return error.UndefinedFunction;
         }
 

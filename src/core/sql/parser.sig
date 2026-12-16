@@ -475,6 +475,22 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// A refusal from a list with no option of its own: `what` it
         /// holds and how many.
+        /// transformContainerSubscripts' 54000: the subscripts past MAXDIM
+        /// are read (and dropped) to count them all.
+        fn tooManySubscripts(self: *Self) Error {
+            var count: usize = array_module.max_dims + 1;
+            while (true) {
+                if (!self.isSymbol(.colon)) _ = try self.expression();
+                if (try self.takeSymbol(.colon)) {
+                    if (!self.isSymbol(.rbracket)) _ = try self.expression();
+                }
+                try self.expectSymbol(.rbracket);
+                if (!try self.takeSymbol(.lbracket)) break;
+                count += 1;
+            }
+            return self.overList(array_module.dimensions_limit_what, count, error.ProgramLimitExceeded);
+        }
+
         fn overList(self: *Self, comptime what: []const u8, max: usize, err: Error) Error {
             self.pool.limit_what = what;
             self.pool.limit_max = max;
@@ -3076,6 +3092,14 @@ pub fn Parser(comptime config: types.Config) type {
         fn catalogTypeAhead(self: *Self) Error!bool {
             if (self.mode != .standard or self.tokens.dialect != .postgres) return false;
             if (try self.catalogQualifierAhead()) return true;
+            // `_int2`: a built-in array type by its typname (pg_catalog is
+            // searched first).
+            if (self.current.kind == .word) {
+                const word = self.current.raw(self.source);
+                if (types.same(word, "xid")) return true;
+                return word.len > 1 and word[0] == '_' and types.typeByCatalogName(word) != null and types.isArray(types.typeOfData(types.typeByCatalogName(word).?));
+
+            }
             if (self.current.kind != .quoted_word) return false;
             const name = self.current.raw(self.source);
             return catalogRegTypmod(name) != null or types.typeByCatalogName(name) != null;
@@ -5766,6 +5790,42 @@ pub fn Parser(comptime config: types.Config) type {
             return self.additiveTail(value);
         }
 
+        /// `a + ANY (array)` and the like: grammatical (a_expr subquery_Op
+        /// sub_type '(' a_expr ')'); the binder refuses an operator that
+        /// does not yield boolean (make_scalar_array_op). `text.start` is
+        /// the operator's offset + 1, for the error position.
+        fn quantifiedArithmetic(self: *Self, left: u16, op: ast.Op, op_at: usize) Error!u16 {
+            const all = self.isWord("ALL");
+            try self.advance();
+            try self.expectSymbol(.lparen);
+            if (self.isWord("SELECT") or self.isWord("WITH")) return error.Syntax;
+            const array = try self.expression();
+            try self.expectSymbol(.rparen);
+            const value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = op, .negated = all, .b = left, .text = .{ .start = op_at, .end = 0, .len = 0 } });
+            self.pool.nodes[left].next = array;
+            try self.pool.raise(value, left);
+            try self.pool.raise(value, array);
+            return value;
+        }
+
+        /// `x [NOT] [I]LIKE ANY|ALL (array)` (~~ ANY, !~~ ALL ...): an
+        /// array_any whose `integer` has like_flag, and not_like_flag for
+        /// NOT LIKE; `negated` is ALL, as for comparisons.
+        fn quantifiedLike(self: *Self, left: u16, not_like: bool, insensitive: bool) Error!u16 {
+            const all = self.isWord("ALL");
+            try self.advance();
+            try self.expectSymbol(.lparen);
+            if (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen)) return error.Syntax;
+            const array = try self.expression();
+            try self.expectSymbol(.rparen);
+            const flags: i64 = ast.like_any_flag | if (not_like) ast.not_like_any_flag else 0;
+            const value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = .eq, .negated = all, .insensitive = insensitive, .integer = flags, .b = left });
+            self.pool.nodes[left].next = array;
+            try self.pool.raise(value, left);
+            try self.pool.raise(value, array);
+            return value;
+        }
+
         fn oppositeComparison(op: ast.Op) ast.Op {
             return switch (op) {
                 .eq => .ne, .ne => .eq, .lt => .ge,
@@ -5840,6 +5900,7 @@ pub fn Parser(comptime config: types.Config) type {
             const insensitive = self.isWord("ILIKE");
             if (insensitive or self.isWord("LIKE")) {
                 try self.advance();
+                if (self.hasQuantifier()) return self.quantifiedLike(left, negated, insensitive);
                 const pattern_node = try self.other();
                 const escape_node = if (try self.takeRaw("escape")) try self.other() else none;
                 return self.pool.add(.{ .kind = .like, .negated = negated, .insensitive = insensitive, .a = left, .b = pattern_node, .c = escape_node });
@@ -5947,7 +6008,12 @@ pub fn Parser(comptime config: types.Config) type {
             var runs: Runs = .{};
             while (self.isSymbol(.plus) or self.isSymbol(.minus)) {
                 const op: ast.Op = if (self.isSymbol(.plus)) .add else .sub;
+                const op_at = self.current.start + 1;
                 try self.advance();
+                if (self.hasQuantifier()) {
+                    left = try self.quantifiedArithmetic(left, op, op_at);
+                    continue;
+                }
                 const right = try self.multiplicative();
                 left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
             }
@@ -5963,7 +6029,12 @@ pub fn Parser(comptime config: types.Config) type {
             var runs: Runs = .{};
             while (self.isSymbol(.star) or self.isSymbol(.slash) or self.isSymbol(.percent)) {
                 const op: ast.Op = if (self.isSymbol(.star)) .mul else if (self.isSymbol(.slash)) .div else .mod;
+                const op_at = self.current.start + 1;
                 try self.advance();
+                if (self.hasQuantifier()) {
+                    left = try self.quantifiedArithmetic(left, op, op_at);
+                    continue;
+                }
                 const right = try self.exponentTail(try self.atZone());
                 left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
             }
@@ -7613,10 +7684,18 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 const node = try self.pool.add(.{ .kind = .column, .name = column, .qualifier = qualifier });
                 if (schema) |named| ast.setColumnSchema(&self.pool.nodes[node], named);
-                return self.subscriptTail(node);
+                return self.columnTail(node);
             }
-            return self.subscriptTail(try self.pool.add(.{ .kind = .column, .name = name }));
+            return self.columnTail(try self.pool.add(.{ .kind = .column, .name = name }));
         }
+
+        /// A column's subscripts, then field selections after them
+        /// (`c2[2].f2`: indirection, as in a_expr's columnref).
+        fn columnTail(self: *Self, column: u16) Error!u16 {
+            const tree = try self.subscriptTail(column);
+            return if (tree == column) tree else self.fieldTail(tree);
+        }
+
 
         /// `[elem, ...]` after ARRAY (and nested `[...]` sub-arrays): an
         /// array_constructor call named `array`.
@@ -7682,7 +7761,7 @@ pub fn Parser(comptime config: types.Config) type {
             var layout: array_module.Subscripts = .{};
             var last = base;
             while (try self.takeSymbol(.lbracket)) {
-                if (layout.count == array_module.max_dims) return self.overList("dimensions in one array", array_module.max_dims, error.ProgramLimitExceeded);
+                if (layout.count == array_module.max_dims) return self.tooManySubscripts();
                 var flag: u3 = 0;
                 var bounds: [2]u16 = .{ none, none };
                 if (!self.isSymbol(.colon)) {

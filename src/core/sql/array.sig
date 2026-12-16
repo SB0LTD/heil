@@ -28,6 +28,9 @@ const DataType = types.DataType;
 
 /// MAXDIM.
 pub const max_dims: usize = 6;
+/// Ast.Pool.limit_what for too many subscripts (compared by address):
+/// PostgreSQL's "number of array dimensions (n) exceeds the maximum".
+pub const dimensions_limit_what: []const u8 = "array dimensions";
 const header_bytes: usize = 4;
 
 /// Header byte 3 of an int2vector / oidvector (B11 wave 6, catalog lane):

@@ -33291,7 +33291,10 @@ pub fn Database(comptime config: Config) type {
                 .window_keys => report.message("a window has more than {d} PARTITION BY or ORDER BY keys, or the windows of the statement more than {d} keys together, or those of one query block more than {d} (the window_keys, window_key_pool and block_window_keys limits, build options)", .{ config.window_keys, config.window_key_pool, config.block_window_keys }),
                 .group_keys => report.message("GROUPING SETS, ROLLUP or CUBE over more than 64 keys (a limit of the engine with no option of its own)", .{}),
                 .grouping_sets => report.message("GROUP BY expands to more than 4096 grouping sets (a limit of the engine with no option of its own)", .{}),
-                .fixed => report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
+                .fixed => if (pool.limit_what.ptr == array_module.dimensions_limit_what.ptr)
+                    report.message("number of array dimensions ({d}) exceeds the maximum allowed ({d})", .{ pool.limit_max, array_module.max_dims })
+                else
+                    report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
                 .work_cells => report.message("the statement needs more than the {d} value cells of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, held }),
                 .work_refs => report.message("the statement needs more than the {d} row references of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.refs.len, held }),
                 .work_fit => report.message("{s} did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ work.fit, work.cells.len, work.refs.len }),

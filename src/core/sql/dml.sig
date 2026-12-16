@@ -67,8 +67,10 @@ pub fn Dml(comptime config: types.Config) type {
             const report = session.report orelse return err;
             if (report.describes(err)) return err;
             switch (err) {
-                error.StringDataRightTruncation => switch (column.data_type) {
+                // An array column's typmod is its element's (char(5)[]).
+                error.StringDataRightTruncation => switch (types.elementData(column.data_type) orelse column.data_type) {
                     .varchar => _ = report.begin(err).message("value too long for type character varying({d})", .{column.typmod - 4}),
+
                     .bpchar => _ = report.begin(err).message("value too long for type character({d})", .{column.typmod - 4}),
                     else => {},
                 },
