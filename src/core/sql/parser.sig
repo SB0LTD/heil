@@ -104,9 +104,25 @@ pub fn Parser(comptime config: types.Config) type {
         /// token being scanned when the tokenizer failed, else the current
         /// token (gram.y reports the lookahead token).
         fn noteSyntax(self: *Self, err: Error) Error {
-            if (err != error.Syntax or self.source.len == 0) return err;
+            if ((err != error.Syntax and !(err == error.InvalidEscapeSequence and self.tokens.failure != .none)) or self.source.len == 0) return err;
             const pool = self.pool;
             const failure = self.tokens.failure;
+            if (self.tokens.failure_start) |start| {
+                // A Unicode escape: PostgreSQL's position inside the literal.
+                pool.syntax_start = start;
+                pool.syntax_end = self.tokens.failure_end;
+                pool.syntax_kind = switch (failure) {
+                    .unicode_escape => .unicode_escape,
+                    .unicode_escape_e => .unicode_escape_e,
+                    .surrogate_pair => .surrogate_pair,
+                    .surrogate_pair_near => .surrogate_pair_near,
+                    .escape_value => .escape_value,
+                    .escape_value_near => .escape_value_near,
+                    .uescape_literal => .uescape_literal,
+                    else => .uescape_character,
+                };
+                return err;
+            }
             if (failure != .none) {
                 pool.syntax_start = self.tokens.token_start;
                 pool.syntax_end = self.source.len;

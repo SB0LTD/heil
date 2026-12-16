@@ -29,7 +29,14 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
     return struct {
         const max_args = 7;
 
+        /// A string function's own refusal (varlena.c / oracle_compat.c).
+        noinline fn stringFailure(ctx: *const E.Context, err: Error, comptime fmt: []const u8, args: anytype) Error {
+            if (ctx.session.report) |report| _ = report.begin(err).message(fmt, args);
+            return err;
+        }
+
         fn node(ctx: *const E.Context, id: u16) *const ast.Node {
+
             return &ctx.pool.nodes[id];
         }
 
@@ -146,8 +153,20 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .starts_with => return .{ .boolean = strings.startsWith(textOf(&cells[0]), textOf(&cells[1])) },
                 .left => return textValue(ctx, try strings.left(textOf(&cells[0]), int32Of(&cells[1]), control)),
                 .right => return textValue(ctx, try strings.right(textOf(&cells[0]), int32Of(&cells[1]), control)),
-                .split_part => return textValue(ctx, try strings.splitPart(textOf(&cells[0]), textOf(&cells[1]), int32Of(&cells[2]), control)),
-                .chr => try strings.chr(cells[0].integer, &out),
+                .split_part => {
+                    if (int32Of(&cells[2]) == 0) return stringFailure(ctx, error.InvalidParameterValue, "field position must not be zero", .{});
+                    return textValue(ctx, try strings.splitPart(textOf(&cells[0]), textOf(&cells[1]), int32Of(&cells[2]), control));
+                },
+                .chr => {
+                    // chr(): PostgreSQL's refusals, in its order.
+                    const code = cells[0].integer;
+                    if (code < 0) return stringFailure(ctx, error.InvalidParameterValue, "character number must be positive", .{});
+                    if (code == 0) return stringFailure(ctx, error.ProgramLimitExceeded, "null character not permitted", .{});
+                    if (code > 0x10ffff) return stringFailure(ctx, error.ProgramLimitExceeded, "requested character too large for encoding: {d}", .{code});
+                    if (code >= 0xd800 and code <= 0xdfff) return stringFailure(ctx, error.ProgramLimitExceeded, "requested character not valid for encoding: {d}", .{code});
+                    try strings.chr(code, &out);
+                },
+
                 .to_hex => try strings.toHex(cells[0].integer, if (node(ctx, n.b).ty == .int8) 64 else 32, &out),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
                 .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)) catch |err| return mathFailure(ctx, n, &cells, count, err),

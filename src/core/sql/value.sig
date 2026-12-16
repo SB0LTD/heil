@@ -452,6 +452,8 @@ pub fn bitType(ty: Type) bool {
 
 /// pg_cast entries of the B11 types; null when the pair is not one of them.
 fn extendedCast(from: Type, to: Type, context: Context) ?bool {
+    // bytea <-> int2 / int4 / int8 (PostgreSQL 18), explicit.
+    if ((from == .bytea and (to == .int2 or to == .int4 or to == .int8)) or (to == .bytea and (from == .int2 or from == .int4 or from == .int8))) return context == .explicit;
     if (from == .void or to == .void) {
         // void (B11 wave 4): void_in/void_out only, by I/O conversion.
         if (stringType(to)) return context != .implicit;
@@ -1263,7 +1265,27 @@ pub fn Io(comptime config: types.Config) type {
             return bytes[0..end];
         }
 
+        /// bytea_int2 / bytea_int4 / bytea_int8: the bytes, most
+        /// significant first, in the integer's width (shorter is zero-
+        /// extended; longer is out of range).
+        noinline fn byteaInteger(bytes: []const u8, to: Type, session: *const Session) Error!V.Cell {
+            const width: usize = if (to == .int2) 2 else if (to == .int4) 4 else 8;
+            if (bytes.len > width) {
+                if (session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("{s} out of range", .{if (to == .int2) "smallint" else if (to == .int4) "integer" else "bigint"});
+                return error.NumericValueOutOfRange;
+            }
+            var word: u64 = 0;
+            for (bytes) |byte| word = (word << 8) | byte;
+            const value: i64 = switch (width) {
+                2 => @as(i16, @bitCast(@as(u16, @truncate(word)))),
+                4 => @as(i32, @bitCast(@as(u32, @truncate(word)))),
+                else => @bitCast(word),
+            };
+            return .{ .integer = value };
+        }
+
         fn textCell(bytes: []const u8) Error!V.Cell {
+
             var text: V.Text = .{};
             try appendBytes(&text, bytes);
             return .{ .text = text };
@@ -2120,6 +2142,16 @@ pub fn Io(comptime config: types.Config) type {
                 if (!characterType(to)) return error.CannotCoerce;
                 var buffer: [4]u8 = undefined;
                 return cast(try textCell(try format(&cell, true, session, &buffer)), .text, to, typmod, session);
+            }
+            if (cell == .bytea and (to == .int2 or to == .int4 or to == .int8)) return byteaInteger(cell.bytea.slice(), to, session);
+            if (to == .bytea and cell == .integer and (from == .int2 or from == .int4 or from == .int8)) {
+                // int2send / int4send / int8send: big-endian, two's complement.
+                const width: usize = if (from == .int2) 2 else if (from == .int4) 4 else 8;
+                var bytes: [8]u8 = undefined;
+                std.mem.writeInt(u64, &bytes, @bitCast(cell.integer), .big);
+                var text: V.Text = .{};
+                try appendBytes(&text, bytes[8 - width ..]);
+                return .{ .bytea = text };
             }
             if (cell == .xml and to != .xml) {
                 // xml -> text is binary coercible: the stored text (a wide

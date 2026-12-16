@@ -456,7 +456,18 @@ fn lineCommentEnd(source: []const u8, first: usize) usize {
 /// numeric_junk .. invalid_binary are scan.l's integer_junk / numeric_junk /
 /// real_junk / realfail, param_junk and hexfail / octfail / binfail; they
 /// end at `failure_end`.
-pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, numeric_junk, parameter_junk, invalid_hexadecimal, invalid_octal, invalid_binary };
+pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, numeric_junk, parameter_junk, invalid_hexadecimal, invalid_octal, invalid_binary,
+    // Unicode escapes (scan.l / parser.c str_udeescape): failure_start is
+    // where PostgreSQL places the error; `_near` ones quote failure_start
+    // .. failure_end ("at or near").
+    unicode_escape, unicode_escape_e, surrogate_pair, surrogate_pair_near, escape_value, escape_value_near, uescape_literal, uescape_character };
+
+/// Where a Unicode escape failed inside a literal body (offsets in it).
+pub const EscapeFailure = struct {
+    kind: ScanFailure = .none,
+    at: usize = 0,
+    end: usize = 0,
+};
 
 pub const Tokenizer = struct {
     source: []const u8,
@@ -470,6 +481,8 @@ pub const Tokenizer = struct {
     failure: ScanFailure = .none,
     /// Where a junk or fail token's text ends (numeric_junk ...).
     failure_end: usize = 0,
+    /// Where a Unicode escape failure is reported (not the token start).
+    failure_start: ?usize = null,
 
     fn skip(self: *Tokenizer) Error!void {
         const source = self.source;
@@ -616,7 +629,9 @@ pub const Tokenizer = struct {
         var at = try escapedQuoteEnd(source, start);
         // A newline-separated continuation stays an escape string.
         while (PostgresStatements.continuedQuote(source, at + 1)) |open| at = try escapedQuoteEnd(source, open + 1);
-        const len = try self.sized(try decodeEscape(source[start..at], null));
+        var fail: EscapeFailure = .{};
+        const decoded = decodeEscapeFailure(source[start..at], null, &fail) catch |err| return self.escapeFailure(err, start, &fail);
+        const len = try self.sized(decoded);
         self.position = at + 1;
         return .{ .kind = .string, .form = .escape, .start = start, .end = at, .len = len, .prefix = 2, .suffix = 1 };
     }
@@ -660,7 +675,9 @@ pub const Tokenizer = struct {
         if (clause != 0) token.suffix = self.position - token.end;
         const escape: u8 = if (clause == 0) '\\' else clause;
         token.escape = escape;
-        token.len = try self.sized(try decodeUnicode(self.source[token.start..token.end], escape, null));
+        var fail: EscapeFailure = .{};
+        const decoded = decodeUnicodeFailure(self.source[token.start..token.end], escape, '\'', null, &fail) catch |err| return self.escapeFailure(err, token.start, &fail);
+        token.len = try self.sized(decoded);
         return token;
     }
 
@@ -683,6 +700,22 @@ pub const Tokenizer = struct {
         return token;
     }
 
+    fn uescapeRefusal(self: *Tokenizer, kind: ScanFailure, start: usize, end: usize) Error {
+        self.failure = kind;
+        self.failure_start = start;
+        self.failure_end = end;
+        return error.Syntax;
+    }
+
+    /// A Unicode escape's failure at `base` + its offsets in the body.
+    fn escapeFailure(self: *Tokenizer, err: Error, base: usize, fail: *const EscapeFailure) Error {
+        if (fail.kind == .none) return err;
+        self.failure = fail.kind;
+        self.failure_start = base + fail.at;
+        self.failure_end = base + fail.end;
+        return err;
+    }
+
     /// The `UESCAPE 'c'` after a U&'' / U&"" body, or 0 (position restored).
     fn uescapeClause(self: *Tokenizer) Error!u8 {
         const after = self.position;
@@ -696,12 +729,20 @@ pub const Tokenizer = struct {
         try self.skip();
         // UESCAPE takes a plain string constant (never another U&'').
         const lead = if (self.position < self.source.len) self.source[self.position] else 0;
-        if ((lead == 'u' or lead == 'U') and self.position + 1 < self.source.len and self.source[self.position + 1] == '&') return error.Syntax;
+        const literal_start = self.position;
+        if ((lead == 'u' or lead == 'U') and self.position + 1 < self.source.len and self.source[self.position + 1] == '&') return self.uescapeRefusal(.uescape_literal, literal_start, literal_start + 2);
+        if (lead != '\'') {
+            // Not a string constant: the next token is quoted.
+            var end = literal_start + 1;
+            while (end < self.source.len and !isSpace(self.source[end]) and self.source[end] != ';') end += 1;
+            return self.uescapeRefusal(.uescape_literal, literal_start, @min(end, self.source.len));
+        }
         const literal = try self.next();
-        if (literal.kind != .string or literal.len != 1) return error.Syntax;
+        if (literal.kind != .string or literal.form != .standard) return self.uescapeRefusal(.uescape_literal, literal_start, literal.end + literal.suffix);
         var byte: [1]u8 = undefined;
+        if (literal.len != 1) return self.uescapeRefusal(.uescape_character, literal_start, literal.end + literal.suffix);
         decodeQuoted(self.source, literal.quoted(), &byte);
-        if (!uescapeCharacter(byte[0])) return error.Syntax;
+        if (!uescapeCharacter(byte[0])) return self.uescapeRefusal(.uescape_character, literal_start, literal.end + literal.suffix);
         return byte[0];
     }
 
@@ -1448,6 +1489,30 @@ fn hexDigits(raw: []const u8, at: usize, count: usize) ?u32 {
 /// escape produced NUL or a high-bit byte the result must be valid UTF-8
 /// (pg_verifymbstr, 22021). Returns the decoded length.
 pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
+    return decodeEscapeFailure(raw, out, null);
+}
+
+/// The xeu "token" at `at` for an "at or near" (an escape, else one
+/// character, else the closing quote).
+fn escapeNear(raw: []const u8, at: usize) usize {
+    if (at >= raw.len) return at + 1;
+    if (raw[at] == '\\' and at + 1 < raw.len) {
+        const width: usize = if (raw[at + 1] == 'u') 4 else if (raw[at + 1] == 'U') 8 else 0;
+        if (width != 0 and hexDigits(raw, at + 2, width) != null) return at + 2 + width;
+    }
+    const lead = raw[at];
+    const len: usize = if (lead < 0xc0) 1 else if (lead < 0xe0) 2 else if (lead < 0xf0) 3 else 4;
+    return @min(at + len, raw.len);
+}
+
+/// decodeEscape noting why and where a Unicode escape failed (scan.l xeu).
+pub fn decodeEscapeFailure(raw: []const u8, out: ?[]u8, fail: ?*EscapeFailure) Error!usize {
+    const Note = struct {
+        fn at(target: ?*EscapeFailure, kind: ScanFailure, start: usize, end: usize, err: Error) Error {
+            if (target) |f| f.* = .{ .kind = kind, .at = start, .end = end };
+            return err;
+        }
+    };
     var sink: Sink = .{ .out = out };
     var non_ascii = false;
     var pair: u32 = 0;
@@ -1455,7 +1520,7 @@ pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
     while (at < raw.len) {
         const byte = raw[at];
         // A high surrogate must be followed directly by its low surrogate.
-        if (pair != 0 and !(byte == '\\' and at + 1 < raw.len and (raw[at + 1] == 'u' or raw[at + 1] == 'U'))) return error.Syntax;
+        if (pair != 0 and !(byte == '\\' and at + 1 < raw.len and (raw[at + 1] == 'u' or raw[at + 1] == 'U'))) return Note.at(fail, .surrogate_pair_near, at, escapeNear(raw, at), error.Syntax);
         if (byte == '\'') {
             if (at + 1 < raw.len and raw[at + 1] == '\'') {
                 sink.byte('\'');
@@ -1500,16 +1565,19 @@ pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
             } else sink.byte('x'),
             'u', 'U' => {
                 const width: usize = if (kind == 'u') 4 else 8;
-                const code = hexDigits(raw, at + 2, width) orelse return error.InvalidEscapeSequence;
+                const escape_at = at;
+                const code = hexDigits(raw, at + 2, width) orelse return Note.at(fail, .unicode_escape_e, at, at, error.InvalidEscapeSequence);
                 at += 2 + width;
                 if (pair != 0) {
-                    if (!surrogateSecond(code)) return error.Syntax;
+                    if (!surrogateSecond(code)) return Note.at(fail, .surrogate_pair_near, escape_at, at, error.Syntax);
                     sink.scalar(0x10000 + ((pair & 0x3ff) << 10) + (code & 0x3ff));
                     pair = 0;
                 } else if (surrogateFirst(code)) {
                     pair = code;
-                } else if (surrogateSecond(code) or !validScalarValue(code)) {
-                    return error.Syntax;
+                } else if (!validScalarValue(code)) {
+                    return Note.at(fail, .escape_value_near, escape_at, at, error.Syntax);
+                } else if (surrogateSecond(code)) {
+                    return Note.at(fail, .surrogate_pair_near, escape_at, at, error.Syntax);
                 } else sink.scalar(code);
                 continue;
             },
@@ -1520,7 +1588,7 @@ pub fn decodeEscape(raw: []const u8, out: ?[]u8) Error!usize {
         }
         at += 2;
     }
-    if (pair != 0) return error.Syntax;
+    if (pair != 0) return Note.at(fail, .surrogate_pair_near, raw.len, raw.len + 1, error.Syntax);
     if (non_ascii and !sink.check.finish()) return error.CharacterNotInRepertoire;
     return sink.len;
 }
@@ -1562,23 +1630,36 @@ pub fn decodeUnicode(raw: []const u8, escape: u8, out: ?[]u8) Error!usize {
 }
 
 pub fn decodeUnicodeQuoted(raw: []const u8, escape: u8, quote: u8, out: ?[]u8) Error!usize {
+    return decodeUnicodeFailure(raw, escape, quote, out, null);
+}
+
+/// decodeUnicodeQuoted noting why and where it failed (str_udeescape's
+/// errors and their positions).
+pub fn decodeUnicodeFailure(raw: []const u8, escape: u8, quote: u8, out: ?[]u8, fail: ?*EscapeFailure) Error!usize {
     var sink: Sink = .{ .out = out };
     var plain: Plain = .{ .raw = raw, .quote = quote };
     var pair: u32 = 0;
+    const Note = struct {
+        fn at(target: ?*EscapeFailure, kind: ScanFailure, offset: usize) Error {
+            if (target) |f| f.* = .{ .kind = kind, .at = offset, .end = offset };
+            return error.Syntax;
+        }
+    };
     while (!plain.done()) {
         const byte = plain.peek(0).?;
         if (byte != escape) {
-            if (pair != 0) return error.Syntax;
+            if (pair != 0) return Note.at(fail, .surrogate_pair, plain.at);
             sink.byte(byte);
             plain.skip(1);
             continue;
         }
         if (plain.peek(1) == escape) {
-            if (pair != 0) return error.Syntax;
+            if (pair != 0) return Note.at(fail, .surrogate_pair, plain.at);
             sink.byte(escape);
             plain.skip(2);
             continue;
         }
+        const escape_at = plain.at;
         var code: u32 = 0;
         var width: usize = 4;
         var first: usize = 1;
@@ -1587,18 +1668,18 @@ pub fn decodeUnicodeQuoted(raw: []const u8, escape: u8, quote: u8, out: ?[]u8) E
             first = 2;
         }
         for (0..width) |index| {
-            const digit = plain.peek(first + index) orelse return error.Syntax;
-            code = code * 16 + (hexValue(digit) orelse return error.Syntax);
+            const digit = plain.peek(first + index) orelse return Note.at(fail, .unicode_escape, escape_at);
+            code = code * 16 + (hexValue(digit) orelse return Note.at(fail, .unicode_escape, escape_at));
         }
         plain.skip(first + width);
-        if (!validScalarValue(code)) return error.Syntax;
+        if (!validScalarValue(code) and !surrogateFirst(code) and !surrogateSecond(code)) return Note.at(fail, .escape_value, escape_at);
         if (pair != 0) {
-            if (!surrogateSecond(code)) return error.Syntax;
+            if (!surrogateSecond(code)) return Note.at(fail, .surrogate_pair, escape_at);
             code = 0x10000 + ((pair & 0x3ff) << 10) + (code & 0x3ff);
             pair = 0;
-        } else if (surrogateSecond(code)) return error.Syntax;
+        } else if (surrogateSecond(code)) return Note.at(fail, .surrogate_pair, escape_at);
         if (surrogateFirst(code)) pair = code else sink.scalar(code);
     }
-    if (pair != 0) return error.Syntax;
+    if (pair != 0) return Note.at(fail, .surrogate_pair, raw.len);
     return sink.len;
 }

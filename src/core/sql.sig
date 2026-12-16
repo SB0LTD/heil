@@ -5685,7 +5685,7 @@ pub fn Database(comptime config: Config) type {
                 top = &pre.top;
             } else P.parseTopInto(source, self.workspace.pool(), parse_options, &own_top) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
-                if (err == error.Syntax) self.syntaxFailure(source);
+                if (err == error.Syntax or err == error.InvalidEscapeSequence) self.syntaxFailure(source);
                 return legacy(options.mode, err);
             };
             const parsed = &top.command;
@@ -33339,6 +33339,14 @@ pub fn Database(comptime config: Config) type {
                 .invalid_hexadecimal => builder.message("invalid hexadecimal integer at or near \"{s}\"", .{near}),
                 .invalid_octal => builder.message("invalid octal integer at or near \"{s}\"", .{near}),
                 .invalid_binary => builder.message("invalid binary integer at or near \"{s}\"", .{near}),
+                .unicode_escape => builder.message("invalid Unicode escape", .{}).hint("Unicode escapes must be \\XXXX or \\+XXXXXX.", .{}),
+                .unicode_escape_e => out.begin(error.InvalidEscapeSequence).position(pool.syntax_start).message("invalid Unicode escape", .{}).hint("Unicode escapes must be \\uXXXX or \\UXXXXXXXX.", .{}),
+                .surrogate_pair => builder.message("invalid Unicode surrogate pair", .{}),
+                .surrogate_pair_near => builder.message("invalid Unicode surrogate pair at or near \"{s}\"", .{near}),
+                .escape_value => builder.message("invalid Unicode escape value", .{}),
+                .escape_value_near => builder.message("invalid Unicode escape value at or near \"{s}\"", .{near}),
+                .uescape_literal => builder.message("UESCAPE must be followed by a simple string literal at or near \"{s}\"", .{near}),
+                .uescape_character => builder.message("invalid Unicode escape character at or near \"{s}\"", .{near}),
                 else => builder.message("syntax error at or near \"{s}\"", .{near}),
             };
         }
@@ -33364,7 +33372,9 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_comment => .unterminated_comment,
                 .token => .token,
                 .numeric_junk, .parameter_junk, .invalid_hexadecimal, .invalid_octal, .invalid_binary => .token,
+                .unicode_escape, .unicode_escape_e, .surrogate_pair, .surrogate_pair_near, .escape_value, .escape_value_near, .uescape_literal, .uescape_character => .token,
                 .none => return,
+
             };
             if (pool.syntax_kind == .token) {
                 // The offending bytes up to the next space (noteSyntax).
