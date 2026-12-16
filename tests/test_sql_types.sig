@@ -523,6 +523,99 @@ fn typesLane() !void {
     try rejectsWith("SELECT 0x", error.Syntax, "invalid hexadecimal integer at or near \"0x\"");
 }
 
+fn exec(source: []const u8) !void {
+    db.execute(source, &result) catch |err| {
+        std.debug.print("failed: {s}: {s}\n", .{ source, @errorName(err) });
+        return err;
+    };
+    try check(true);
+}
+
+/// `source` fails with PostgreSQL's message and, when given, DETAIL / HINT.
+
+fn says(source: []const u8, message: []const u8, detail: ?[]const u8, hint: ?[]const u8) !void {
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidSqlAccepted;
+    } else |err| {
+        const described = db.messages.describes(err);
+        for ([_]?[]const u8{ message, detail, hint }, 0..) |text, field| {
+            const want = text orelse continue;
+            const got = if (!described) "" else switch (field) {
+                0 => db.messages.text(.message),
+                1 => db.messages.text(.detail),
+                else => db.messages.text(.hint),
+            };
+            if (!std.mem.eql(u8, got, want)) std.debug.print("{s}: {s} field {d} \"{s}\", expected \"{s}\"\n", .{ source, @errorName(err), field, got, want });
+            try check(std.mem.eql(u8, got, want));
+        }
+    }
+}
+
+/// Types lane, second part (regression round 2 follow-up): array input
+/// and function messages, LIKE ANY / ALL, regular expression and string
+/// escape messages, bytea <-> integer casts, inet messages, record input
+/// and comparison, range functions and messages, pg_lsn(numeric),
+/// time + time, jsonb_hash and hashenum. Texts follow PostgreSQL 18's
+/// src/test/regress expected output.
+fn typesLaneFollowUp() !void {
+    // arrays (array_in, arrayfuncs.c, array_userfuncs.c).
+    try says("SELECT '{1,2'::int[]", "malformed array literal: \"{1,2\"", "Unexpected end of input.", null);
+    try says("SELECT array_fill(1, array[2,2], array[1])", "wrong number of array subscripts", "Low bound array has different size than dimensions array.", null);
+    try says("SELECT trim_array(array[1,2,3], 5)", "number of elements to trim must be between 0 and 3", null, null);
+    try says("SELECT array_sample(array[1,2,3], 5)", "sample size must be between 0 and 3", null, null);
+    try says("SELECT array[]", "cannot determine type of empty array", null, "Explicitly cast to the desired type, for example ARRAY[]::integer[].");
+    try row("SELECT 'abc' LIKE ANY (array['a%','x']), 'abc' NOT LIKE ALL (array['a%','x']), 'abc' LIKE ALL (array['a%','%c'])", "t|f|t");
+    // regular expressions (regerror texts, regexp.c parameters).
+    try says("SELECT regexp_match('abc', 'b', 'g')", "regexp_match() does not support the \"global\" option", null, "Use the regexp_matches function instead.");
+    try says("SELECT regexp_replace('abc', '(', 'x')", "invalid regular expression: parentheses () not balanced", null, null);
+    try says("SELECT regexp_count('abc', 'b', 0)", "invalid value for parameter \"start\": 0", null, null);
+    try says("SELECT 'ab' SIMILAR TO 'a' ESCAPE 'xx'", "invalid escape string", null, "Escape string must be empty or one character.");
+    // string escapes and string functions.
+    try says("SELECT U&'\\D800'", "invalid Unicode surrogate pair", null, null);
+    try says("SELECT E'\\u00'", "invalid Unicode escape", null, "Unicode escapes must be \\uXXXX or \\UXXXXXXXX.");
+    try says("SELECT chr(0)", "null character not permitted", null, null);
+    try says("SELECT split_part('a,b', ',', 0)", "field position must not be zero", null, null);
+    try row("SELECT '\\x0102'::bytea::int2, 258::int4::bytea, '\\x0000000000000101'::bytea::int8", "258|\\x00000102|257");
+    try says("SELECT '\\x010203'::bytea::int2", "smallint out of range", null, null);
+    // inet / cidr (network.c).
+    try says("SELECT set_masklen('1.2.3.4'::inet, 33)", "invalid mask length: 33", null, null);
+    try says("SELECT inet_merge('1.2.3.4'::inet, '::1'::inet)", "cannot merge addresses from different families", null, null);
+    try says("SELECT '1.2.3.4'::inet & '::1'::inet", "cannot AND inet values of different sizes", null, null);
+    try says("SELECT '255.255.255.255'::inet + 1", "result is out of range", null, null);
+    // records (rowtypes.c).
+    try exec("CREATE TYPE r2_pair AS (a int, b text)");
+    try exec("CREATE TYPE r2_ints AS (a int, b int)");
+    try exec("CREATE TYPE r2_one AS (a int)");
+    try says("SELECT '(1)'::r2_pair", "malformed record literal: \"(1)\"", "Too few columns.", null);
+    try says("SELECT '(1,x,)'::r2_pair", "malformed record literal: \"(1,x,)\"", "Too many columns.", null);
+    try says("SELECT '[]'::r2_pair", "malformed record literal: \"[]\"", "Missing left parenthesis.", null);
+    try says("SELECT '(1,x) /'::r2_pair", "malformed record literal: \"(1,x) /\"", "Junk after right parenthesis.", null);
+    try says("SELECT row(1, 2)::r2_ints < row(1, 'abc')::r2_pair", "cannot compare dissimilar column types integer and text at record column 2", null, null);
+    try says("SELECT row(1, 2)::r2_ints <> row(1)::r2_one", "cannot compare record types with different numbers of columns", null, null);
+    try says("SELECT ROW() = ROW()", "cannot compare rows of zero length", null, null);
+    // ranges (rangetypes.c).
+    try row("SELECT range_contains(int4range(1,5), int4range(2,3)), range_adjacent(int4range(1,2), int4range(2,3)), range_minus(int4range(1,10), int4range(5,20)), range_contains_elem(int4range(1,5), 3)", "t|t|[1,5)|t");
+    try says("SELECT numrange(1.0, 2.0) + numrange(2.5, 3.0)", "result of range union would not be contiguous", null, null);
+    try says("SELECT int4range(1, 10) - int4range(4, 5)", "result of range difference would not be contiguous", null, null);
+    try says("SELECT int4range(2, 1)", "range lower bound must be less than or equal to range upper bound", null, null);
+    try says("SELECT int4range(1, 2, 'xx')", "invalid range bound flags", null, "Valid values are \"[]\", \"[)\", \"(]\", and \"()\".");
+    // pg_lsn(numeric) and pg_lsn('...').
+    try row("SELECT pg_lsn(23783416::numeric), pg_lsn(18446744073709551615::numeric), pg_lsn('0/16AE7F8')", "0/16AE7F8|FFFFFFFF/FFFFFFFF|0/16AE7F8");
+    try says("SELECT pg_lsn(-1::numeric)", "pg_lsn out of range", null, null);
+    try says("SELECT pg_lsn('NaN'::numeric)", "cannot convert NaN to pg_lsn", null, null);
+    // time + time is ambiguous (oper_select_candidate).
+    try says("SELECT time '01:00' + time '00:01'", "operator is not unique: time without time zone + time without time zone", null, "Could not choose a best candidate operator. You might need to add explicit type casts.");
+    // jsonb_hash folds the jsonb iterator's tokens as PostgreSQL does.
+    try row("SELECT jsonb_hash('null'), jsonb_hash('true'), jsonb_hash('{}'), jsonb_hash('[]')", "-2147483647|-2147483646|0|0");
+    try row("SELECT jsonb_hash('[1, \"x\", {\"k\": null}]')::bit(32) = jsonb_hash_extended('[1, \"x\", {\"k\": null}]', 0)::bit(32), jsonb_hash_extended('{\"a\": 1}', 0) = jsonb_hash_extended('{\"a\": 1}', 1)", "t|f");
+
+    // hashenum hashes the label's pg_enum OID; VALUES reads untyped labels.
+    try exec("CREATE TYPE r2_mood AS ENUM ('sad', 'ok')");
+    try row("SELECT hashenum('ok'::r2_mood) = hashoid((SELECT oid FROM pg_enum WHERE enumlabel = 'ok'))", "t");
+    try row("SELECT string_agg(v::text, ',') FROM (VALUES ('sad'), ('ok'::r2_mood)) x(v)", "sad,ok");
+}
+
 pub fn main(init: std.process.Init) !void {
     try rounding();
     try numeric();
@@ -533,6 +626,7 @@ pub fn main(init: std.process.Init) !void {
     try json();
     try changeLog();
     try typesLane();
+    try typesLaneFollowUp();
     var buffer: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-types\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
