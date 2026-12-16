@@ -5891,6 +5891,7 @@ pub fn Database(comptime config: Config) type {
                 else => reader_exclusion.require(),
             }
             try self.serializableSnapshot(slot);
+            if (parsed.* == .create_table and parsed.create_table.as_execute != null) return self.createAsExecute(slot, original, &parsed.create_table, snap, result, mode);
             // CREATE TEMP / pg_temp: the session's temporary schema (F531).
             if (self.createsTemporary(original, parsed, snap)) {
                 if (parsed.* == .create_table and parsed.create_table.global_temp)
@@ -28958,29 +28959,8 @@ pub fn Database(comptime config: Config) type {
         /// then runs as this statement with them as $1..$n.
         fn executePrepared(self: *Self, slot: u16, source: []const u8, command: anytype, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
             const state = self.sessionState();
-            var name: ControlText = .{};
-            try decodeIdent(source, command.name, &name);
-            const index = state.findPrepared(name.slice()) orelse
-                return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
-            const prepared = &state.prepared[index];
-            // "wrong number of parameters for prepared statement" (42601).
-            if (command.count != prepared.count) return self.raiseWith(error.Syntax).message("wrong number of parameters for prepared statement \"{s}\"", .{name.slice()})
-                .detail("Expected {d} parameters but got {d}.", .{ prepared.count, command.count }).raise();
-            var params: B.Parameters = .{ .count = prepared.count };
-            for (0..prepared.count) |position| params.types[position] = prepared.types[position];
-            if (prepared.count != 0) {
-                var context = self.bindContext(source, mode, snap);
-                context.plans = null;
-                var ids: [config.statement_parameters]u16 = undefined;
-                try B.bindArguments(&context, command.args, &params, &ids);
-                const eval_context = self.evalContext(source);
-                for (0..prepared.count) |position| {
-                    var cell = try E.eval(&eval_context, ids[position]);
-                    const ty = self.workspace.pool().nodes[ids[position]].ty;
-                    if (cell != .null_value and ty != params.types[position]) cell = try Io.cast(cell, ty, params.types[position], -1, &self.session);
-                    self.param_values[position] = cell;
-                }
-            }
+            var params: B.Parameters = .{};
+            const prepared = try self.preparedArguments(source, command.name, command.args, command.count, snap, mode, &params);
             const text = state.preparedSource(prepared);
             // EXECUTE runs per statement: parsed in place (see statementBody).
             var inner: A.Statement = undefined;
@@ -28992,6 +28972,75 @@ pub fn Database(comptime config: Config) type {
                 self.session.params = null;
             }
             try self.body(slot, text, &inner, snap, result, .{ .mode = mode });
+        }
+
+        /// EXECUTE's prepared statement and its argument values (in
+        /// param_values): 26000 for an unknown name, 42601 for a wrong count.
+        fn preparedArguments(self: *Self, source: []const u8, ident: ast.Ident, args: u16, count: usize, snap: Snapshot, mode: ParseMode, params: *B.Parameters) Error!*const Sess.Prepared {
+            const state = self.sessionState();
+            var name: ControlText = .{};
+            try decodeIdent(source, ident, &name);
+            const index = state.findPrepared(name.slice()) orelse
+                return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
+            const prepared = &state.prepared[index];
+            // "wrong number of parameters for prepared statement" (42601).
+            if (count != prepared.count) return self.raiseWith(error.Syntax).message("wrong number of parameters for prepared statement \"{s}\"", .{name.slice()})
+                .detail("Expected {d} parameters but got {d}.", .{ prepared.count, count }).raise();
+            params.* = .{ .count = prepared.count };
+            for (0..prepared.count) |position| params.types[position] = prepared.types[position];
+            if (prepared.count != 0) {
+                var context = self.bindContext(source, mode, snap);
+                context.plans = null;
+                var ids: [config.statement_parameters]u16 = undefined;
+                try B.bindArguments(&context, args, params, &ids);
+                const eval_context = self.evalContext(source);
+                for (0..prepared.count) |position| {
+                    var cell = try E.eval(&eval_context, ids[position]);
+                    const ty = self.workspace.pool().nodes[ids[position]].ty;
+                    if (cell != .null_value and ty != params.types[position]) cell = try Io.cast(cell, ty, params.types[position], -1, &self.session);
+                    self.param_values[position] = cell;
+                }
+            }
+            return prepared;
+        }
+
+        /// CREATE TABLE ... AS EXECUTE name(args) (ExecCreateTableAs over
+        /// an EXECUTE): the prepared SELECT becomes the statement's query,
+        /// its parameters the arguments' values. The statement text is
+        /// written in the query workspace's free cells.
+        fn createAsExecute(self: *Self, slot: u16, original: []const u8, create: *const A.CreateTable, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
+            const state = self.sessionState();
+            var params: B.Parameters = .{};
+            const prepared = try self.preparedArguments(original, create.as_execute.?, create.as_execute_args, create.as_execute_count, snap, mode, &params);
+            var query = state.preparedSource(prepared);
+            while (query.len != 0 and (query[query.len - 1] == ';' or std.ascii.isWhitespace(query[query.len - 1]))) query = query[0 .. query.len - 1];
+            const first = R.firstWordOf(query);
+            if (!types.keyword(first, "select") and !types.keyword(first, "with") and !types.keyword(first, "values") and !types.keyword(first, "table"))
+                return self.raiseWith(error.WrongObjectType).message("prepared statement is not a SELECT", .{}).raise();
+            const work = &self.workspace.query;
+            const bounds = viewBounds(work);
+            defer restoreBounds(work, bounds);
+            const wanted = create.as_execute_at + query.len + 16;
+            const need = nested_module.cellsFor(Cell, wanted);
+            if (work.cells.len - work.top_cells - work.pinned_cells < work.floor_cells + need) return work.short(.work_cells);
+            const at = work.cells.len - work.top_cells - work.pinned_cells - need;
+            work.top_cells = work.cells.len - at - work.pinned_cells;
+            if (work.cell_high > at) work.cell_high = at;
+            const bytes: [*]u8 = @ptrCast(&work.cells[at]);
+            var text: RewriteText = .{ .bytes = bytes[0..wanted], .len = 0 };
+            _ = try text.add(original[0..create.as_execute_at]);
+            _ = try text.add(query);
+            if (!create.with_data) _ = try text.add(" WITH NO DATA");
+            const composed = text.bytes[0..text.len];
+            var inner: A.Statement = undefined;
+            try P.parseInto(composed, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &inner);
+            self.active_params = &params;
+            self.session.params = @ptrCast(&self.param_values);
+            defer {
+                self.active_params = null;
+                self.session.params = null;
+            }
+            try self.body(slot, composed, &inner, snap, result, .{ .mode = mode });
         }
 
         /// current_setting / set_config / advisory locks / pg_backend_pid

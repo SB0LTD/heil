@@ -1483,6 +1483,12 @@ pub fn Ast(comptime config: types.Config) type {
             as_query: u16 = none,
             as_columns: Run = .{},
             with_data: bool = true,
+            /// CREATE TABLE ... AS EXECUTE name [(args)]: the prepared
+            /// statement, its argument list, and where EXECUTE starts.
+            as_execute: ?Ident = null,
+            as_execute_args: u16 = none,
+            as_execute_count: usize = 0,
+            as_execute_at: usize = 0,
             /// GLOBAL TEMP (PostgreSQL's deprecation WARNING, then LOCAL).
             global_temp: bool = false,
             /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).

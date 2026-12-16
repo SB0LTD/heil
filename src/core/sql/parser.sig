@@ -4012,6 +4012,23 @@ pub fn Parser(comptime config: types.Config) type {
         /// CREATE TABLE ... AS query [WITH [NO] DATA].
         fn createAs(self: *Self, initial: Ast.CreateTable) Error!Ast.CreateTable {
             var out = initial;
+            if (self.rawWord("execute")) {
+                // CREATE TABLE ... AS EXECUTE name [(args)] [WITH [NO] DATA].
+                out.as_execute_at = self.current.start;
+                try self.advance();
+                out.as_execute = try self.identifier();
+                if (try self.takeSymbol(.lparen)) {
+                    var args: ArgList = .{};
+                    try self.expressionList(&args);
+                    try self.expectSymbol(.rparen);
+                    out.as_execute_args = args.head;
+                    var item = args.head;
+                    while (item != ast.none) : (item = self.pool.nodes[item].next) out.as_execute_count += 1;
+                }
+                out.with_data = try self.withData();
+                try self.finish();
+                return out;
+            }
             if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
             out.as_query = try self.query();
             out.with_data = try self.withData();

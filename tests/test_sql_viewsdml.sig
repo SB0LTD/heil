@@ -9,7 +9,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 24, .columns = 16, .rows_per_table = 64, .work_rows = 256, .name_bytes = 63, .text_bytes = 512,
+const DB = sql.Database(.{ .tables = 40, .columns = 16, .rows_per_table = 64, .work_rows = 256, .name_bytes = 63, .text_bytes = 512,
     .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 2048, .result_rows = 128,
     .relations = 8, .subqueries = 16, .ctes = 8, .rules = 8, .cursors = 8, .cursor_rows = 128 });
 
@@ -122,6 +122,15 @@ fn prepared() !void {
     try expect("EXECUTE q6(2, 'b')", "b");
     try run("PREPARE q8 AS UPDATE pq SET v = $2 WHERE k = $1");
     try expect("SELECT name, parameter_types, result_types FROM pg_prepared_statements ORDER BY name", "q3|{text,integer}|{integer};q6|{integer,text}|{text};q8|{integer,text}|NULL");
+    // CREATE TABLE AS EXECUTE.
+    try run("PREPARE q5(int, text) AS SELECT k, v FROM pq WHERE k = $1 OR v = $2 ORDER BY k");
+    try run("CREATE TEMPORARY TABLE q5_results AS EXECUTE q5(1, 'b')");
+    try expect("SELECT * FROM q5_results ORDER BY k", "1|a;2|b");
+    try run("CREATE TEMPORARY TABLE q5_nodata AS EXECUTE q5(1, 'b') WITH NO DATA");
+    try expect("SELECT count(*) FROM q5_nodata", "0");
+    try fails("CREATE TABLE q5_bad AS EXECUTE q5(1)", "wrong number of parameters for prepared statement \"q5\"", "Expected 2 parameters but got 1.", null);
+    try fails("CREATE TABLE q8_bad AS EXECUTE q8(1, 'x')", "prepared statement is not a SELECT", null, null);
+    try run("DROP TABLE q5_results, q5_nodata");
     try run("DEALLOCATE ALL");
     try expect("SELECT count(*) FROM pg_prepared_statements", "0");
 }
