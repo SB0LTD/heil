@@ -5854,9 +5854,12 @@ pub fn Parser(comptime config: types.Config) type {
                 if (qualified) {
                     try self.advance();
                     try self.expectSymbol(.lparen);
-                    try self.requireCatalogQualifier(try self.identifier());
+                    const qualifier = try self.identifier();
                     try self.expectSymbol(.dot);
                     if (self.current.kind != .symbol) return error.Syntax;
+                    // A user operator may live in any schema (resolved on
+                    // the path; round 2, routines lane).
+                    if (self.current.symbol != .user_op) try self.requireCatalogQualifier(qualifier);
                 } else if (self.current.kind != .symbol) break;
                 const symbol = self.current.symbol;
                 const op: ast.Op = switch (symbol) {
@@ -5904,6 +5907,7 @@ pub fn Parser(comptime config: types.Config) type {
                     .star_le => .image_le,
                     .star_gt => .image_gt,
                     .star_ge => .image_ge,
+                    .user_op => .user_operator,
                     else => if (qualified) switch (symbol) {
                         .plus => .add,
                         .minus => .sub,
@@ -5916,6 +5920,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const comparison_op = if (qualified) self.comparisonOp() else null;
                 // The operator's offset (+1; 0 none) for op_error's position.
                 const op_at = self.current.start + 1;
+                const op_len = if (symbol == .user_op) self.current.len else 0;
                 try self.advance();
                 if (qualified) try self.expectSymbol(.rparen);
                 if (comparison_op) |comparison_operator| {
@@ -5926,7 +5931,7 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 const right = try self.additive();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = if (qualified) 0 else op_at, .end = 0, .len = 0 },
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = if (qualified and op_len == 0) 0 else op_at, .end = 0, .len = op_len },
                     .insensitive = symbol == .regex_icase or symbol == .not_regex_icase, .negated = symbol == .not_regex or symbol == .not_regex_icase });
             }
             return runs.finish(self, left);
@@ -6109,6 +6114,16 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 const operand = try self.additive();
                 return self.pool.add(.{ .kind = .unary, .op = op, .a = operand });
+            }
+            // A user prefix operator (round 2, routines lane).
+            if (self.mode == .standard and self.isSymbol(.user_op)) {
+                try self.enter();
+                defer self.leave();
+                const op_at = self.current.start + 1;
+                const op_len = self.current.len;
+                try self.advance();
+                const operand = try self.additive();
+                return self.pool.add(.{ .kind = .unary, .op = .user_operator, .a = operand, .text = .{ .start = op_at, .end = 0, .len = op_len } });
             }
             if (!self.isSymbol(.minus) and !self.isSymbol(.plus)) return self.castExpr();
             const negative = self.isSymbol(.minus);

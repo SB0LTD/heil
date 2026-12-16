@@ -4360,6 +4360,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .create_aggregate => "CREATE AGGREGATE",
                 .drop_aggregate => "DROP AGGREGATE",
                 .alter_aggregate => "ALTER AGGREGATE",
+                .create_operator => "CREATE OPERATOR",
+                .drop_operator => "DROP OPERATOR",
+                .alter_operator => "ALTER OPERATOR",
                 .drop_language => "DROP LANGUAGE",
                 else => null,
             };

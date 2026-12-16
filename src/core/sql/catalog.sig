@@ -747,7 +747,35 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks;
+} ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks;
+
+/// pg_proc rows CREATE OPERATOR may name (round 2, routines lane):
+/// factorial, and the selectivity estimators of RESTRICT (internal, oid,
+/// internal, int4) and JOIN (internal, oid, internal, int2, internal).
+/// The estimators are catalog rows only: no planner runs them.
+const operator_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1376, .name = "factorial", .args = &.{20}, .result = 1700, .source = "numeric_fac" },
+    .{ .oid = 101, .name = "eqsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 102, .name = "neqsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 103, .name = "scalarltsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 104, .name = "scalargtsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 336, .name = "scalarlesel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 337, .name = "scalargesel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 139, .name = "areasel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1300, .name = "positionsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1302, .name = "contsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 3437, .name = "matchingsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 105, .name = "eqjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 106, .name = "neqjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 107, .name = "scalarltjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 108, .name = "scalargtjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 386, .name = "scalarlejoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 398, .name = "scalargejoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 140, .name = "areajoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1301, .name = "positionjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1303, .name = "contjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 3438, .name = "matchingjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+};
 
 /// pg_proc rows of the aggregate support functions CREATE AGGREGATE may
 /// name (round 2, routines lane; PostgreSQL's OIDs, signatures and

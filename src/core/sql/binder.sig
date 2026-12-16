@@ -45,6 +45,7 @@ const JS = @import("json_sets.sig");
 const IC = @import("index_catalog.sig");
 const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
+const operator_catalog = @import("operator_catalog.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -8149,6 +8150,206 @@ pub fn Binder(comptime config: types.Config) type {
             return err;
         }
 
+        // ---- user operators (round 2, routines lane) ----------------------
+
+        /// The text of a user operator node (`n.text`: its name in the
+        /// statement, one past its start).
+        fn userOperatorName(context: *const Context, n: *const ast.Node) []const u8 {
+            if (n.text.start == 0 or n.text.start - 1 + n.text.len > context.source.len) return "";
+            return context.source[n.text.start - 1 ..][0..n.text.len];
+        }
+
+        /// The pg_type OID of a typed operand (pg_typeof's rules).
+        fn operandOid(context: *const Context, id: u16) u32 {
+            const operand = context.node(id);
+            if (operand.nominal != 0) return operand.nominal;
+            if (operand.ty == .unknown) return 705;
+            if (types.enumType(operand.ty) and outputTypmod(context, id) > 0)
+                return @as(u32, @intCast(outputTypmod(context, id))) + @intFromBool(operand.ty != .enum_value);
+            return types.typeOid(types.dataTypeOf(operand.ty));
+        }
+
+        /// How a declared operator input takes an operand: 2 exact, 1 an
+        /// unknown literal, 0 an implicit coercion, null not at all.
+        fn operatorInputScore(context: *const Context, declared: u32, operand: u32, operand_ty: ast.Type) ?u8 {
+            if (declared == operand) return 2;
+            if (operand == 705) return 1;
+            const typed = routineValueType(context, declared, -1) orelse return null;
+            if (typed.scalarUser()) return null;
+            if (value.castable(operand_ty, typed.ty, .implicit)) return 0;
+            return null;
+        }
+
+        /// A built-in operator symbol's ast.Op (the forms an operator's
+        /// function may be bound as).
+        fn builtinOperatorOp(name: []const u8, unary: bool) ?ast.Op {
+            const table = [_]struct { []const u8, ast.Op }{
+                .{ "=", .eq }, .{ "<>", .ne }, .{ "<", .lt }, .{ "<=", .le }, .{ ">", .gt }, .{ ">=", .ge },
+                .{ "+", .add }, .{ "-", .sub }, .{ "*", .mul }, .{ "/", .div }, .{ "%", .mod },
+            };
+            if (unary) {
+                if (std.mem.eql(u8, name, "-")) return .neg;
+                if (std.mem.eql(u8, name, "+")) return .pos;
+                return null;
+            }
+            for (table) |entry| if (std.mem.eql(u8, entry[0], name)) return entry[1];
+            return null;
+        }
+
+        /// A user operator (CREATE OPERATOR; round 2, routines lane):
+        /// oper_select_candidate over the visible operators of the name on
+        /// the search path (exact inputs first, then unknown literals, then
+        /// implicit coercions); the node becomes a call of its function.
+        fn typeUserOperator(context: *const Context, scope: *const Scope, id: u16) Error!void {
+            const n = context.node(id);
+            const binary = n.kind == .binary;
+            try typeExpr(context, scope, n.a);
+            if (binary) try typeExpr(context, scope, n.b);
+            const name = userOperatorName(context, n);
+            const left_id: u16 = if (binary) n.a else none;
+            const right_id: u16 = if (binary) n.b else n.a;
+            const left_oid: u32 = if (binary) operandOid(context, left_id) else 0;
+            const right_oid = operandOid(context, right_id);
+            const objects = compositeCatalog(context) orelse return userOperatorMissing(context, n, left_oid, right_oid);
+            var single: [1]u32 = .{catalog.public_namespace};
+            const path: []const u32 = if (context.routine_path_known) context.routine_path else &single;
+            var best: ?usize = null;
+            var best_score: u32 = 0;
+            var best_rank: usize = 0;
+            var ties: usize = 0;
+            for (&objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or !catalog_objects.Objects(config).visible(o, context.snapshot)) continue;
+                if (!std.mem.eql(u8, o.name.slice(), name)) continue;
+                const rank = std.mem.indexOfScalar(u32, path, o.target) orelse continue;
+                if ((o.grantee != 0) != binary) continue;
+                var score: u32 = 0;
+                if (binary) score += @as(u32, operatorInputScore(context, o.grantee, left_oid, context.node(left_id).ty) orelse continue) * 4;
+                score += operatorInputScore(context, @bitCast(o.sub), right_oid, context.node(right_id).ty) orelse continue;
+                // An earlier schema's operator of the same inputs hides it.
+                if (best) |chosen| {
+                    const other = &objects.items[chosen];
+                    if (other.grantee == o.grantee and other.sub == o.sub) {
+                        if (rank < best_rank) {
+                            best = index;
+                            best_rank = rank;
+                        }
+                        continue;
+                    }
+                }
+                if (best == null or score > best_score) {
+                    best = index;
+                    best_score = score;
+                    best_rank = rank;
+                    ties = 0;
+                } else if (score == best_score) ties += 1;
+            }
+            const chosen = best orelse return userOperatorMissing(context, n, left_oid, right_oid);
+            var signature_buffer: [256]u8 = undefined;
+            if (ties != 0) {
+                _ = failAt(context, error.AmbiguousFunction, n.text.start - 1).message("operator is not unique: {s}", .{operatorSignature(name, left_oid, right_oid, &signature_buffer)})
+                    .hint("Could not choose a best candidate operator. You might need to add explicit type casts.", .{});
+                return error.AmbiguousFunction;
+            }
+            const o = &objects.items[chosen];
+            const info = catalog_objects.decodeOperatorInfo(o.textSlice()) orelse catalog_objects.OperatorInfo{};
+            if (info.code == 0) {
+                _ = failAt(context, error.UndefinedFunction, n.text.start - 1).message("operator is only a shell: {s}", .{operatorSignature(name, o.grantee, @bitCast(o.sub), &signature_buffer)});
+                return error.UndefinedFunction;
+            }
+            const declared = [2]u32{ o.grantee, @bitCast(o.sub) };
+            const operands = [2]u16{ left_id, right_id };
+            const first: usize = if (binary) 0 else 1;
+            // A user function.
+            if (context.routines) |set| if (set.routineByOid(info.code, context.snapshot)) |index| {
+                const routine = &set.routines[index];
+                if (polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count]) or routine.retset) return error.UnsupportedStatement;
+                var head: u16 = none;
+                var tail: u16 = none;
+                for (first..2) |position| {
+                    const typed = routineValueType(context, declared[position], -1) orelse return error.UndefinedFunction;
+                    const bound = if (typed.scalarUser()) try userArgument(context, operands[position], &typed) else try convert(context, operands[position], typed.ty, -1, .implicit);
+                    context.node(bound).next = none;
+                    if (tail == none) head = bound else context.node(tail).next = bound;
+                    tail = bound;
+                }
+                const returned = routineValueType(context, routine.return_oid, routine.return_typmod) orelse return error.UnsupportedStatement;
+                n.kind = .function;
+                n.func = .routine;
+                n.integer = @intCast(index);
+                n.a = none;
+                n.b = head;
+                n.c = none;
+                n.name = .{};
+                n.ty = returned.ty;
+                n.typmod = if (returned.scalarUser()) returned.typmod else routine.return_typmod;
+                if (returned.scalarUser()) {
+                    n.nominal = returned.domain;
+                    n.nominal_array = returned.kind == .domain_array;
+                }
+                n.symmetric = false;
+                n.boolean = false;
+                n.constant = false;
+                return;
+            };
+            // A built-in operator's function: that operator.
+            for (operator_catalog.functions) |op| if (op.function_oid == info.code) {
+                const which = builtinOperatorOp(op.name, op.left == 0) orelse return error.UnsupportedStatement;
+                for (first..2) |position| {
+                    const typed = routineValueType(context, declared[position], -1) orelse return error.UndefinedFunction;
+                    const bound = try convert(context, operands[position], typed.ty, -1, .implicit);
+                    if (position == 0) n.a = bound else if (binary) n.b = bound else n.a = bound;
+                }
+                n.op = which;
+                return typeExpr(context, scope, id);
+            };
+            // Another built-in function, by name.
+            for (catalog.builtin_callbacks) |callback| if (callback.oid == info.code) {
+                const func = builtinFunction(callback.name);
+                if (func == .none) return error.UnsupportedStatement;
+                var head: u16 = none;
+                var tail: u16 = none;
+                for (first..2) |position| {
+                    const typed = routineValueType(context, declared[position], -1) orelse return error.UndefinedFunction;
+                    const bound = try convert(context, operands[position], typed.ty, -1, .implicit);
+                    context.node(bound).next = none;
+                    if (tail == none) head = bound else context.node(tail).next = bound;
+                    tail = bound;
+                }
+                n.kind = .function;
+                n.func = func;
+                n.a = none;
+                n.b = head;
+                n.name = .{};
+                return typeExpr(context, scope, id);
+            };
+            return error.UnsupportedStatement;
+        }
+
+        /// op_signature_string.
+        fn operatorSignature(name: []const u8, left: u32, right: u32, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            if (left != 0) writer.print("{s} ", .{operandTypeName(left)}) catch {};
+            writer.print("{s} {s}", .{ name, operandTypeName(right) }) catch {};
+            return out[0..writer.end];
+        }
+
+        fn operandTypeName(oid: u32) []const u8 {
+            if (oid == 705) return "unknown";
+            if (types.typeFromOid(oid)) |data| return types.sqlTypeName(data);
+            return types.regtypeName(oid) orelse "-";
+        }
+
+        /// op_error's 42883 for a user operator name no operator takes.
+        fn userOperatorMissing(context: *const Context, n: *const ast.Node, left: u32, right: u32) Error {
+            const name = userOperatorName(context, n);
+            var signature_buffer: [256]u8 = undefined;
+            const builder = failAt(context, error.UndefinedFunction, n.text.start - 1).message("operator does not exist: {s}", .{operatorSignature(name, left, right, &signature_buffer)});
+            if (left != 0) {
+                _ = builder.hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
+            } else _ = builder.hint("No operator matches the given name and argument type. You might need to add an explicit type cast.", .{});
+            return error.UndefinedFunction;
+        }
+
         /// format_type_be's name of a bound type (`unknown` for an untyped
         /// literal).
         fn typeDisplayName(ty: ast.Type) []const u8 {
@@ -8481,6 +8682,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .aggregate => n.constant = false,
                 .scalar_subquery, .exists_subquery, .in_subquery => try typeSubquery(context, scope, n),
                 .unary => {
+                    if (n.op == .user_operator) return typeUserOperator(context, scope, id);
                     try typeExpr(context, scope, n.a);
                     const ty = context.node(n.a).ty;
                     if (ty == .mysql_bigint_unsigned) {
@@ -8503,6 +8705,7 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = isConstant(context, n.a);
                 },
                 .binary => {
+                    if (n.op == .user_operator) return typeUserOperator(context, scope, id);
                     if (rowWise(context, n)) return bindRowCompare(context, scope, id);
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
@@ -8513,6 +8716,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (try geometryOperator(context, n)) return;
                     if (try multirangeOperator(context, n)) return;
                     switch (n.op) {
+                        .user_operator => unreachable,
                         .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct => {
                             try comparable(context, &n.a, &n.b);
                             n.ty = .boolean;

@@ -765,6 +765,90 @@ fn aggregates() !void {
     try expect("SELECT count(*) FROM pg_proc WHERE proname = 'collect'", "0");
 }
 
+/// User operators (round 2, routines lane): CREATE / ALTER / DROP
+/// OPERATOR as DefineOperator and OperatorCreate do them (shells for
+/// commutators and negators, link checks, estimators), the lexer's
+/// operator names, binding by operand types, pg_operator rows and replay.
+fn operators() !void {
+    // A prefix operator over a built-in function; a binary one over a
+    // user function.
+    try run("CREATE OPERATOR @#@ (rightarg = int8, procedure = factorial)");
+    try expect("SELECT @#@ 24", "620448401733239439360000");
+    try expect("SELECT @#@ 5::int8, pg_typeof(@#@ 5)", "120|numeric");
+    try run("CREATE OPERATOR !=- (rightarg = int8, procedure = factorial)");
+    try expect("SELECT !=- 10", "3628800");
+    try expect("SELECT 2 !=/**/ 1, 2 !=/**/ 2", "t|f");
+    try expect("SELECT true<>-1 BETWEEN 1 AND 1, false<=-1 BETWEEN 1 AND 1", "t|t");
+    try run("CREATE FUNCTION opadd(int, int) RETURNS int AS 'SELECT $1 * 10 + $2' LANGUAGE sql IMMUTABLE");
+    try run("CREATE OPERATOR <+> (leftarg = int, rightarg = int, function = opadd)");
+    try expect("SELECT 4 <+> 2, '7' <+> 1, x <+> x FROM (VALUES (3)) v(x)", "42|71|33");
+    try failsWith("SELECT 1.5 <+> 2", error.UndefinedFunction, "operator does not exist: numeric <+> integer");
+    try failsWith("SELECT ###### 1", error.UndefinedFunction, "operator does not exist: ###### integer");
+    // DefineOperator's checks, in its order.
+    try failsWith("CREATE OPERATOR #%# (leftarg = int8, procedure = factorial)", error.InvalidFunctionDefinition, "operator right argument type must be specified");
+    try failsWith("CREATE OPERATOR #@%# (procedure = factorial)", error.InvalidFunctionDefinition, "operator argument types must be specified");
+    try failsWith("CREATE OPERATOR #@%# (rightarg = int8)", error.InvalidFunctionDefinition, "operator function must be specified");
+    try failsWith("CREATE OPERATOR #*# (leftarg = SETOF int8, procedure = factorial)", error.InvalidFunctionDefinition, "SETOF type not allowed for operator argument");
+    try failsWith("CREATE OPERATOR #*# (rightarg = int4, procedure = factorial)", error.UndefinedFunction, "function factorial(integer) does not exist");
+    try failsWith("CREATE OPERATOR => (rightarg = int8, procedure = factorial)", error.Syntax, "syntax error at or near \"=>\"");
+    try failsWith("CREATE OPERATOR @#@ (rightarg = int8, procedure = factorial)", error.DuplicateFunction, "operator @#@ already exists");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, negator = ===)", error.InvalidFunctionDefinition, "operator cannot be its own negator");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, commutator = <<)", error.InvalidFunctionDefinition, "commutator operator << does not return the same data type as operator ===");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, commutator = =)", error.InvalidFunctionDefinition, "commutator operator = is already the commutator of operator =");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, negator = <>)", error.InvalidFunctionDefinition, "negator operator <> is already the negator of operator =");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4pl, negator = !===)", error.InvalidFunctionDefinition, "only boolean operators can have negators");
+    try failsWith("CREATE OPERATOR === (leftarg = integer, rightarg = integer, procedure = int4eq, restrict = eqjoinsel)", error.UndefinedFunction, "function eqjoinsel(internal, oid, internal, integer) does not exist");
+    try failsWith("CREATE OPERATOR === (rightarg = integer, procedure = int4um, hashes)", error.InvalidFunctionDefinition, "only binary operators can hash");
+    // Shells: a negator not yet defined, then filled in with its links.
+    try run("CREATE FUNCTION fn_op2(boolean, boolean) RETURNS boolean AS 'SELECT $1 = $2' LANGUAGE sql IMMUTABLE");
+    try run("CREATE OPERATOR ===== (LEFTARG = boolean, RIGHTARG = boolean, PROCEDURE = fn_op2, COMMUTATOR = =====, NEGATOR = !====, RESTRICT = contsel, JOIN = contjoinsel, SORT1, HASHES, MERGES)");
+    try expect("SELECT oprname, oprcode::text, oprresult::regtype::text, oprcom = oid, oprnegate <> 0 FROM pg_operator WHERE oprname IN ('=====', '!====') ORDER BY 1",
+        "!====|-|-|f|t;=====|fn_op2|boolean|t|t");
+    try expect("SELECT oprname, oprcanmerge, oprcanhash, oprrest::text, oprjoin::text FROM pg_operator WHERE oprname IN ('=====', '!====') ORDER BY 1",
+        "!====|f|f|-|-;=====|t|t|contsel|contjoinsel");
+    try expect("SELECT o.oprname FROM pg_operator o JOIN pg_operator n ON o.oprnegate = n.oid WHERE n.oprname = '====='", "!====");
+    try failsWith("SELECT true !==== false", error.UndefinedFunction, "operator is only a shell: boolean !==== boolean");
+    try run("CREATE OPERATOR !==== (LEFTARG = boolean, RIGHTARG = boolean, PROCEDURE = fn_op2, COMMUTATOR = !====)");
+    try expect("SELECT oprname, oprcode::text, oprcom = oid FROM pg_operator WHERE oprname IN ('=====', '!====') ORDER BY 1", "!====|fn_op2|t;=====|fn_op2|t");
+    try expect("SELECT count(*) FROM pg_operator a JOIN pg_operator b ON a.oprnegate = b.oid AND b.oprnegate = a.oid WHERE a.oprname IN ('=====', '!====')", "2");
+    try expect("SELECT true ===== true, true !==== false", "t|f");
+    try failsWith("CREATE OPERATOR =====!!! (leftarg = boolean, rightarg = boolean, procedure = fn_op2, negator = =====)", error.InvalidFunctionDefinition, "negator operator ===== is already the negator of operator !====");
+    // ALTER OPERATOR.
+    try run("ALTER OPERATOR <+> (int, int) SET (RESTRICT = NONE)");
+    try failsWith("ALTER OPERATOR <+> (int, int) SET (leftarg = int8)", error.Syntax, "operator attribute \"leftarg\" cannot be changed");
+    try failsWith("ALTER OPERATOR <+> (int, int) SET (wrong = 1)", error.Syntax, "operator attribute \"wrong\" not recognized");
+    try failsWith("ALTER OPERATOR <+> (int, int) SET (HASHES)", error.InvalidFunctionDefinition, "only boolean operators can hash");
+    try failsWith("ALTER OPERATOR <+> (int, int8) SET (RESTRICT = NONE)", error.UndefinedFunction, "operator does not exist: integer <+> bigint");
+    try run("ALTER OPERATOR ===== (boolean, boolean) SET (RESTRICT = eqsel, JOIN = eqjoinsel)");
+    try expect("SELECT oprrest::text, oprjoin::text FROM pg_operator WHERE oprname = '====='", "eqsel|eqjoinsel");
+    try failsWith("ALTER OPERATOR ===== (boolean, boolean) SET (MERGES = false)", error.InvalidFunctionDefinition, "operator attribute \"merges\" cannot be changed if it has already been set");
+    try run("CREATE SCHEMA opschema");
+    try run("ALTER OPERATOR <+> (int, int) SET SCHEMA opschema");
+    try failsWith("SELECT 4 <+> 2", error.UndefinedFunction, "operator does not exist: integer <+> integer");
+    try run("ALTER OPERATOR opschema.<+> (int, int) SET SCHEMA public");
+    try expect("SELECT 4 <+> 2", "42");
+    // COMMENT ON OPERATOR resolves the signature as DROP does.
+    try failsWith("COMMENT ON OPERATOR ###### (NONE, int4) IS 'bad prefix'", error.UndefinedFunction, "operator does not exist: ###### integer");
+    try failsWith("COMMENT ON OPERATOR ###### (int4, NONE) IS 'bad postfix'", error.Syntax, "postfix operators are not supported");
+    try failsWith("COMMENT ON OPERATOR ###### (int4, int8) IS 'bad infix'", error.UndefinedFunction, "operator does not exist: integer ###### bigint");
+    try run("COMMENT ON OPERATOR @#@ (NONE, int8) IS 'factorial, prefix'");
+    try expect("SELECT d.description FROM pg_description d JOIN pg_operator o ON d.objoid = o.oid WHERE d.classoid = 2617", "factorial, prefix");
+    // DROP OPERATOR clears the links that point at it.
+    try failsWith("DROP OPERATOR ###### (NONE, int4)", error.UndefinedFunction, "operator does not exist: ###### integer");
+    try failsWith("DROP OPERATOR ###### (int4, NONE)", error.Syntax, "postfix operators are not supported");
+    try failsWith("DROP OPERATOR ###### (int4, int8)", error.UndefinedFunction, "operator does not exist: integer ###### bigint");
+    try run("DROP OPERATOR IF EXISTS ###### (int4, int8)");
+    try failsWith("DROP OPERATOR = (int4, int4)", error.DependentObjects, "cannot drop operator =(integer,integer) because it is required by the database system");
+    try run("DROP OPERATOR !==== (boolean, boolean)");
+    try expect("SELECT oprcom <> 0, oprnegate FROM pg_operator WHERE oprname = '====='", "t|0");
+    try expect("SELECT count(*) FROM pg_operator WHERE oid >= 16384 AND (oprnegate <> 0 OR oprname = '!====')", "0");
+    // Leave the shared catalog as it was.
+    for ([_][]const u8{ "DROP OPERATOR ===== (boolean, boolean)", "DROP OPERATOR <+> (int, int)", "DROP OPERATOR @#@ (NONE, int8)", "DROP OPERATOR !=- (NONE, int8)",
+        "DROP FUNCTION fn_op2(boolean, boolean)", "DROP FUNCTION opadd(int, int)", "DROP SCHEMA opschema" }) |text| try run(text);
+    try expect("SELECT count(*) FROM pg_operator WHERE oid >= 16384", "0");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 2617", "0");
+}
+
 fn fixedClock() ?i64 {
     return 850735620123456;
 }
@@ -778,6 +862,7 @@ pub fn main() !void {
     try transactionControl();
     try polymorphism();
     try aggregates();
+    try operators();
     // timeofday(): PostgreSQL's "%a %b %d %H:%M:%S.%06d %Y %Z" text of
     // the wall clock (a fixed clock here: 2026-12-16 11:27:00.123456 UTC).
     db.session.clock = &fixedClock;

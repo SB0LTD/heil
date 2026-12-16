@@ -68,7 +68,9 @@ pub fn Routines(comptime config: types.Config) type {
             // Round 2 (routines lane): ALTER TRIGGER ... RENAME TO.
             alter_trigger,
             // Round 2 (routines lane): user aggregates.
-            create_aggregate, drop_aggregate, alter_aggregate };
+            create_aggregate, drop_aggregate, alter_aggregate,
+            // Round 2 (routines lane): user operators.
+            create_operator, drop_operator, alter_operator };
 
         /// A byte range of the statement source.
         pub const Span = struct { start: usize = 0, end: usize = 0 };
@@ -248,6 +250,85 @@ pub fn Routines(comptime config: types.Config) type {
             unknown_count: usize = 0,
         };
 
+        /// `[schema.]op` of an operator (round 2, routines lane).
+        pub const OperatorName = struct {
+            has_schema: bool = false,
+            schema: Name = .{},
+            name: Name = .{},
+            /// Where the name starts (error positions).
+            start: usize = 0,
+        };
+
+        /// `name (left | NONE, right | NONE)` of DROP / ALTER OPERATOR.
+        pub const OperatorSignature = struct {
+            op: OperatorName = .{},
+            left: Arg = .{},
+            right: Arg = .{},
+            left_none: bool = false,
+            right_none: bool = false,
+        };
+
+        /// A qualified function name of CREATE OPERATOR (no arguments).
+        pub const FunctionName = struct { has_schema: bool = false, schema: Name = .{}, name: Name = .{} };
+
+        /// CREATE OPERATOR name (definition) as DefineOperator reads it.
+        pub const CreateOperator = struct {
+            op: OperatorName = .{},
+            left: Arg = .{},
+            has_left: bool = false,
+            right: Arg = .{},
+            has_right: bool = false,
+            /// SETOF on an argument type: the error DefineOperator raises
+            /// after the WARNINGs of the attributes before it (their count).
+            setof_at: ?usize = null,
+            function: FunctionName = .{},
+            has_function: bool = false,
+            commutator: OperatorName = .{},
+            has_commutator: bool = false,
+            negator: OperatorName = .{},
+            has_negator: bool = false,
+            restrict: FunctionName = .{},
+            has_restrict: bool = false,
+            join: FunctionName = .{},
+            has_join: bool = false,
+            hashes: bool = false,
+            merges: bool = false,
+            /// Attribute names PostgreSQL does not recognize (WARNINGs).
+            unknown: [16]Name = @splat(.{}),
+            unknown_count: usize = 0,
+        };
+
+        pub const DropOperator = struct {
+            items: [4]OperatorSignature = @splat(.{}),
+            count: usize = 0,
+            if_exists: bool = false,
+            cascade: bool = false,
+        };
+
+        /// ALTER OPERATOR sig OWNER TO / SET SCHEMA / SET (options).
+        pub const AlterOperator = struct {
+            signature: OperatorSignature = .{},
+            action: enum { owner, set_schema, options } = .options,
+            owner: catalog_objects.Grantee = .{},
+            schema: Name = .{},
+            /// SET (RESTRICT = f | NONE, JOIN = ..., COMMUTATOR = op,
+            /// NEGATOR = op, MERGES [= bool], HASHES [= bool]).
+            update_restrict: bool = false,
+            restrict: ?FunctionName = null,
+            update_join: bool = false,
+            join: ?FunctionName = null,
+            commutator: ?OperatorName = null,
+            negator: ?OperatorName = null,
+            update_merges: bool = false,
+            merges: bool = false,
+            update_hashes: bool = false,
+            hashes: bool = false,
+            /// The first attribute in error: one that cannot change
+            /// (`fixed`) or an unknown one.
+            bad: Name = .{},
+            bad_fixed: bool = false,
+        };
+
         pub const Call = struct {
             name: Name = .{},
             has_schema: bool = false,
@@ -401,6 +482,9 @@ pub fn Routines(comptime config: types.Config) type {
             create_aggregate: CreateAggregate,
             drop_aggregate: DropRoutine,
             alter_aggregate: AlterOwner,
+            create_operator: CreateOperator,
+            drop_operator: DropOperator,
+            alter_operator: AlterOperator,
         };
 
         // ---- tokens -------------------------------------------------------
@@ -547,6 +631,7 @@ pub fn Routines(comptime config: types.Config) type {
                 if (cursor.is("function")) return .alter_function;
                 if (cursor.is("aggregate")) return .alter_aggregate;
                 if (cursor.is("procedure")) return .alter_procedure;
+                if (cursor.is("operator") and plainOperator(cursor)) return .alter_operator;
                 return null;
             }
             if (cursor.is("grant") or cursor.is("revoke")) {
@@ -596,7 +681,229 @@ pub fn Routines(comptime config: types.Config) type {
             if (cursor.is("rule")) return if (create) .create_rule else .drop_rule;
             if (cursor.is("cast")) return if (create) .create_cast else .drop_cast;
             if (cursor.is("aggregate")) return if (create) .create_aggregate else .drop_aggregate;
+            if (cursor.is("operator") and plainOperator(cursor)) return if (create) .create_operator else .drop_operator;
             return null;
+        }
+
+        /// OPERATOR not followed by CLASS / FAMILY (catalog_objects.sig
+        /// reads those).
+        fn plainOperator(cursor: Cursor) bool {
+            const next = cursor.peek() catch return false;
+            if (next.kind != .word) return true;
+            const word = next.raw(cursor.source);
+            return !types.keyword(word, "class") and !types.keyword(word, "family");
+        }
+
+        // ---- operators (round 2, routines lane) ---------------------------
+
+        /// `[schema.]op`: any operator token (scan.l's Op or a named one);
+        /// `=>` is not an operator name.
+        fn operatorName(cursor: *Cursor, pool: anytype) Error!OperatorName {
+            var out: OperatorName = .{ .start = cursor.start() };
+            if (cursor.current.kind == .word or cursor.current.kind == .quoted_word) {
+                const next = try cursor.peek();
+                if (next.kind != .symbol or next.symbol != .dot) return error.Syntax;
+                out.schema = try cursor.identifier();
+                out.has_schema = true;
+                try cursor.expectSymbol(.dot);
+            }
+            if (cursor.current.kind != .symbol) return error.Syntax;
+            switch (cursor.current.symbol) {
+                .comma, .lparen, .rparen, .semicolon, .dot, .lbracket, .rbracket, .colon, .cast => return syntaxNear(pool, cursor.current.start, cursor.current.end),
+                .eq => {
+                    const next = try cursor.peek();
+                    if (next.kind == .symbol and next.symbol == .gt and next.start == cursor.current.end) return syntaxNear(pool, cursor.current.start, next.end);
+                },
+                else => {},
+            }
+            const raw = cursor.lexeme();
+            if (raw.len > config.name_bytes) return error.NameCapacity;
+            @memcpy(out.name.bytes[0..raw.len], raw);
+            out.name.len = raw.len;
+            try cursor.advance();
+            return out;
+        }
+
+        /// gram.y's syntax error at the bytes [start, end) (the statement's
+        /// node pool carries it to the error report).
+        fn syntaxNear(pool: anytype, start: usize, end: usize) Error {
+            pool.syntax_kind = .token;
+            pool.syntax_start = start;
+            pool.syntax_end = end;
+            return error.Syntax;
+        }
+
+        fn functionName(cursor: *Cursor) Error!FunctionName {
+            var out: FunctionName = .{};
+            out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            return out;
+        }
+
+        /// `(left | NONE, right | NONE)`: PostgreSQL's oper_argtypes.
+        fn operatorArgs(cursor: *Cursor, pool: anytype, out: *OperatorSignature) Error!void {
+            try cursor.expectSymbol(.lparen);
+            if (try cursor.take("none")) out.left_none = true else out.left = try typeOrUser(cursor, pool);
+            // `(type)`: "missing argument" (42601).
+            if (cursor.symbol(.rparen)) return error.Syntax;
+            try cursor.expectSymbol(.comma);
+            if (try cursor.take("none")) out.right_none = true else out.right = try typeOrUser(cursor, pool);
+            try cursor.expectSymbol(.rparen);
+            if (out.left_none and out.right_none) return error.Syntax;
+        }
+
+        fn operatorSignature(cursor: *Cursor, pool: anytype) Error!OperatorSignature {
+            var out: OperatorSignature = .{ .op = try operatorName(cursor, pool) };
+            try operatorArgs(cursor, pool, &out);
+            return out;
+        }
+
+        fn createOperator(cursor: *Cursor, pool: anytype, out: *CreateOperator) Error!void {
+            try cursor.expect("create");
+            try cursor.expect("operator");
+            out.op = try operatorName(cursor, pool);
+            try cursor.expectSymbol(.lparen);
+            while (true) {
+                const key_token = cursor.current;
+                if (key_token.kind != .word and key_token.kind != .quoted_word) return error.Syntax;
+                const key = try cursor.anyIdentifier();
+                const k = key.slice();
+                // A quoted key is compared as written ("Leftarg" warns).
+                const known = key_token.kind == .word;
+                if (try cursor.takeSymbol(.eq)) {
+                    if (known and (eq(k, "leftarg") or eq(k, "rightarg"))) {
+                        if (try cursor.take("setof")) {
+                            if (out.setof_at == null) out.setof_at = out.unknown_count;
+                        }
+                        const typed = try typeOrUser(cursor, pool);
+                        if (eq(k, "leftarg")) {
+                            out.left = typed;
+                            out.has_left = true;
+                        } else {
+                            out.right = typed;
+                            out.has_right = true;
+                        }
+                    } else if (known and (eq(k, "function") or eq(k, "procedure"))) {
+                        out.function = try functionName(cursor);
+                        out.has_function = true;
+                    } else if (known and eq(k, "commutator")) {
+                        out.commutator = try operatorName(cursor, pool);
+                        out.has_commutator = true;
+                    } else if (known and eq(k, "negator")) {
+                        out.negator = try operatorName(cursor, pool);
+                        out.has_negator = true;
+                    } else if (known and eq(k, "restrict")) {
+                        out.restrict = try functionName(cursor);
+                        out.has_restrict = true;
+                    } else if (known and eq(k, "join")) {
+                        out.join = try functionName(cursor);
+                        out.has_join = true;
+                    } else if (known and eq(k, "hashes")) {
+                        out.hashes = try booleanValue(cursor);
+                    } else if (known and eq(k, "merges")) {
+                        out.merges = try booleanValue(cursor);
+                    } else if (known and (eq(k, "sort1") or eq(k, "sort2") or eq(k, "ltcmp") or eq(k, "gtcmp"))) {
+                        try skipDefinitionValue(cursor);
+                        out.merges = true;
+                    } else {
+                        try skipDefinitionValue(cursor);
+                        try noteUnknownOperator(out, key);
+                    }
+                } else if (known and eq(k, "hashes")) {
+                    out.hashes = true;
+                } else if (known and (eq(k, "merges") or eq(k, "sort1") or eq(k, "sort2") or eq(k, "ltcmp") or eq(k, "gtcmp"))) {
+                    out.merges = true;
+                } else try noteUnknownOperator(out, key);
+                if (try cursor.takeSymbol(.rparen)) break;
+                try cursor.expectSymbol(.comma);
+            }
+            try finish(cursor);
+        }
+
+        fn noteUnknownOperator(out: *CreateOperator, key: Name) Error!void {
+            if (out.unknown_count == out.unknown.len) return error.ProgramLimitExceeded;
+            out.unknown[out.unknown_count] = key;
+            out.unknown_count += 1;
+        }
+
+        fn dropOperator(cursor: *Cursor, pool: anytype, out: *DropOperator) Error!void {
+            try cursor.expect("drop");
+            try cursor.expect("operator");
+            if (try cursor.take("if")) {
+                try cursor.expect("exists");
+                out.if_exists = true;
+            }
+            while (true) {
+                if (out.count == out.items.len) return error.ProgramLimitExceeded;
+                out.items[out.count] = try operatorSignature(cursor, pool);
+                out.count += 1;
+                if (!try cursor.takeSymbol(.comma)) break;
+            }
+            if (try cursor.take("cascade")) {
+                out.cascade = true;
+            } else _ = try cursor.take("restrict");
+            try finish(cursor);
+        }
+
+        fn alterOperator(cursor: *Cursor, pool: anytype, out: *AlterOperator) Error!void {
+            try cursor.expect("alter");
+            try cursor.expect("operator");
+            out.signature = try operatorSignature(cursor, pool);
+            if (try cursor.take("owner")) {
+                try cursor.expect("to");
+                out.action = .owner;
+                out.owner = try executeRole(cursor);
+                return finish(cursor);
+            }
+            try cursor.expect("set");
+            if (try cursor.take("schema")) {
+                out.action = .set_schema;
+                out.schema = try cursor.identifier();
+                return finish(cursor);
+            }
+            try cursor.expectSymbol(.lparen);
+            while (true) {
+                const key_token = cursor.current;
+                if (key_token.kind != .word and key_token.kind != .quoted_word) return error.Syntax;
+                const key = try cursor.anyIdentifier();
+                const k = key.slice();
+                const known = key_token.kind == .word;
+                const has_value = try cursor.takeSymbol(.eq);
+                const none_value = has_value and cursor.is("none");
+                if (none_value) try cursor.advance();
+                if (known and (eq(k, "restrict") or eq(k, "join"))) {
+                    const value: ?FunctionName = if (!has_value or none_value) null else try functionName(cursor);
+                    if (eq(k, "restrict")) {
+                        out.update_restrict = true;
+                        out.restrict = value;
+                    } else {
+                        out.update_join = true;
+                        out.join = value;
+                    }
+                } else if (known and (eq(k, "commutator") or eq(k, "negator"))) {
+                    // defGetQualifiedName: a value is required.
+                    if (!has_value or none_value) return error.Syntax;
+                    const value = try operatorName(cursor, pool);
+                    if (eq(k, "commutator")) out.commutator = value else out.negator = value;
+                } else if (known and (eq(k, "merges") or eq(k, "hashes"))) {
+                    const value = if (has_value and !none_value) try booleanValue(cursor) else true;
+                    if (eq(k, "merges")) {
+                        out.update_merges = true;
+                        out.merges = value;
+                    } else {
+                        out.update_hashes = true;
+                        out.hashes = value;
+                    }
+                } else {
+                    if (has_value and !none_value) try skipDefinitionValue(cursor);
+                    if (out.bad.len == 0) {
+                        out.bad = key;
+                        out.bad_fixed = known and (eq(k, "leftarg") or eq(k, "rightarg") or eq(k, "function") or eq(k, "procedure"));
+                    }
+                }
+                if (try cursor.takeSymbol(.rparen)) break;
+                try cursor.expectSymbol(.comma);
+            }
+            try finish(cursor);
         }
 
         /// `(source AS target)` of CREATE / DROP CAST.
@@ -2093,6 +2400,18 @@ pub fn Routines(comptime config: types.Config) type {
                     out.* = .{ .alter_aggregate = .{} };
                     try alterOwner(&cursor, pool, &out.alter_aggregate);
                 },
+                .create_operator => {
+                    out.* = .{ .create_operator = .{} };
+                    try createOperator(&cursor, pool, &out.create_operator);
+                },
+                .drop_operator => {
+                    out.* = .{ .drop_operator = .{} };
+                    try dropOperator(&cursor, pool, &out.drop_operator);
+                },
+                .alter_operator => {
+                    out.* = .{ .alter_operator = .{} };
+                    try alterOperator(&cursor, pool, &out.alter_operator);
+                },
             }
         }
 
@@ -2119,6 +2438,9 @@ pub fn Routines(comptime config: types.Config) type {
                 .create_aggregate => .create_aggregate,
                 .drop_aggregate => .drop_aggregate,
                 .alter_aggregate => .alter_aggregate,
+                .create_operator => .create_operator,
+                .drop_operator => .drop_operator,
+                .alter_operator => .alter_operator,
             };
         }
 

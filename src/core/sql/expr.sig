@@ -735,6 +735,8 @@ pub fn Eval(comptime config: types.Config) type {
                     return .{ .integer = oid };
                 },
                 .regtype_out => {
+                    // InvalidOid prints as "-" (regtypeout).
+                    if (first.integer == 0) return textCell("-");
                     const data_type = if (first.integer >= 0 and first.integer <= 0xffffffff) types.typeFromOid(@intCast(first.integer)) else null;
                     if (data_type != null) return formatType(first.integer, null, ctx.session.quote_all_identifiers);
                     if (first.integer >= 0 and first.integer <= 0xffffffff) if (ctx.session.sequences) |hook| if (hook.type_name) |name| {

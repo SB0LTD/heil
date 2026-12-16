@@ -72,7 +72,10 @@ pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, n
     text_match,
     // record_image_eq ... record_image_ge: *= *<> *< *<= *> *>= (B11 wave
     // 6, records lane).
-    image_eq, image_ne, image_lt, image_le, image_gt, image_ge };
+    image_eq, image_ne, image_lt, image_le, image_gt, image_ge,
+    // A CREATE OPERATOR operator (round 2, routines lane): the node's
+    // `text` spans its name; the binder resolves it to its function.
+    user_operator };
 
 pub const DateAddPart = enum { days, weeks, months, quarters, years };
 

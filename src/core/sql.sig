@@ -10849,6 +10849,588 @@ pub fn Database(comptime config: Config) type {
             return oid;
         }
 
+        // ---- user operators (round 2, routines lane) ----------------------
+        // pg_operator rows of CREATE OPERATOR live in the catalog objects
+        // (CO.Kind.operator): Config-sized storage, no Database bytes.
+
+        /// An operator a reference names: a built-in (index null), a user
+        /// operator (its object), or a shell this statement makes (`shell`).
+        const OperatorTarget = struct {
+            oid: u32 = 0,
+            index: ?usize = null,
+            shell: ?usize = null,
+            builtin: bool = false,
+            name: []const u8 = "",
+            owner: u32 = CO.bootstrap_role,
+            result: u32 = 0,
+            commutator: u32 = 0,
+            negator: u32 = 0,
+            defined: bool = true,
+        };
+
+        /// A shell operator CREATE OPERATOR makes for a commutator or
+        /// negator not yet defined (OperatorShellMake).
+        const OperatorShell = struct { name: R.OperatorName, namespace: u32, left: u32, right: u32 };
+
+        fn operatorInfo(o: *const O.Object) CO.OperatorInfo {
+            return CO.decodeOperatorInfo(o.textSlice()) orelse .{};
+        }
+
+        fn userOperatorTarget(self: *const Self, index: usize) OperatorTarget {
+            const o = &self.catalog_objects.items[index];
+            const info = operatorInfo(o);
+            return .{ .oid = o.oid, .index = index, .name = o.name.slice(), .owner = o.owner, .result = o.flags, .commutator = info.commutator, .negator = info.negator, .defined = info.code != 0 };
+        }
+
+        /// The user operator `name` (left, right) of `namespace`.
+        fn userOperatorIn(self: *const Self, namespace: u32, name: []const u8, left: u32, right: u32, snap: Snapshot) ?usize {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or o.target != namespace or !O.visible(o, snap)) continue;
+                if (o.grantee == left and @as(u32, @bitCast(o.sub)) == right and std.mem.eql(u8, o.name.slice(), name)) return index;
+            }
+            return null;
+        }
+
+        /// OperatorLookup: the operator `name` taking exactly (left, right),
+        /// shells included: pg_catalog's first, then the named schema or
+        /// the search path.
+        fn operatorLookup(self: *const Self, name: *const R.OperatorName, left: u32, right: u32, snap: Snapshot) Error!?OperatorTarget {
+            const text = name.name.slice();
+            const catalog_named = name.has_schema and types.same(name.schema.slice(), "pg_catalog");
+            if (!name.has_schema or catalog_named) for (&operator_catalog.operators) |*op| {
+                if (op.left == left and op.right == right and std.mem.eql(u8, op.name, text))
+                    return .{ .oid = op.oid, .builtin = true, .name = op.name, .result = op.result, .commutator = op.commutator, .negator = op.negator };
+            };
+            if (catalog_named) return null;
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = try self.routineSearch(name.has_schema, name.schema, snap, &path);
+            for (path[0..count]) |namespace| {
+                if (self.userOperatorIn(namespace, text, left, right, snap)) |index| return self.userOperatorTarget(index);
+            }
+            return null;
+        }
+
+        /// get_opname.
+        fn operatorNameOf(self: *const Self, oid: u32, snap: Snapshot) []const u8 {
+            for (&operator_catalog.operators) |*op| if (op.oid == oid) return op.name;
+            const index = self.catalog_objects.byOid(.operator, oid, snap) orelse return "";
+            return self.catalog_objects.items[index].name.slice();
+        }
+
+        /// op_signature_string: `left name right` (no left for a prefix
+        /// operator), the name as written.
+        fn operatorSignatureText(self: *const Self, name: *const R.OperatorName, left: u32, right: u32, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            var buffer: [type_text_bytes]u8 = undefined;
+            if (left != 0) writer.print("{s} ", .{self.aggregateTypeName(left, &buffer)}) catch {};
+            if (name.has_schema) writer.print("{s}.", .{name.schema.slice()}) catch {};
+            writer.writeAll(name.name.slice()) catch {};
+            writer.print(" {s}", .{self.aggregateTypeName(right, &buffer)}) catch {};
+            return out[0..writer.end];
+        }
+
+        /// NameListToString of an operator name.
+        fn operatorNameText(name: *const R.OperatorName, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            if (name.has_schema) writer.print("{s}.", .{name.schema.slice()}) catch {};
+            writer.writeAll(name.name.slice()) catch {};
+            return out[0..writer.end];
+        }
+
+        fn functionNameText(func: *const R.FunctionName, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            if (func.has_schema) writer.print("{s}.", .{func.schema.slice()}) catch {};
+            writer.writeAll(func.name.slice()) catch {};
+            return out[0..writer.end];
+        }
+
+        const OperatorFunction = struct { oid: u32, result: u32, routine: ?usize = null };
+
+        /// LookupFuncName with exact argument types: pg_catalog's built-ins
+        /// first, then the user functions of the schema or search path;
+        /// 42883 unless `missing_ok`.
+        fn exactFunction(self: *Self, func: *const R.FunctionName, args: []const u32, snap: Snapshot, missing_ok: bool) Error!?OperatorFunction {
+            const name = func.name.slice();
+            const catalog_named = func.has_schema and types.same(func.schema.slice(), "pg_catalog");
+            if (!func.has_schema or catalog_named) {
+                for (catalog_module.builtin_callbacks) |callback| {
+                    if (types.same(callback.name, name) and std.mem.eql(u32, callback.args, args)) return .{ .oid = callback.oid, .result = callback.result };
+                }
+                for (operator_catalog.functions) |op| {
+                    if (!types.same(op.function_name, name)) continue;
+                    const pair = [2]u32{ op.left, op.right };
+                    const params: []const u32 = if (op.left == 0) pair[1..] else &pair;
+                    if (std.mem.eql(u32, params, args)) return .{ .oid = op.function_oid, .result = op.result };
+                }
+            }
+            if (!catalog_named) {
+                var path: [routine_path_capacity]u32 = undefined;
+                const path_len = try self.routineSearch(func.has_schema, func.schema, snap, &path);
+                for (path[0..path_len]) |namespace| {
+                    for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                        if (!routine.live or routine.kind != 'f' or routine.namespace != namespace or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name)) continue;
+                        if (std.mem.eql(u32, routine.args(), args)) return .{ .oid = routine.oid, .result = routine.return_oid, .routine = index };
+                    }
+                }
+            }
+            if (missing_ok) return null;
+            _ = self.raiseWith(error.UndefinedFunction);
+            const report = &self.messages;
+            report.print(.message, "function ", .{});
+            if (func.has_schema) report.appendPrint(.message, "{s}.", .{func.schema.slice()});
+            report.appendPrint(.message, "{s}(", .{name});
+            for (args, 0..) |oid, position| {
+                if (position != 0) report.append(.message, ", ");
+                var type_name: [type_text_bytes]u8 = undefined;
+                report.append(.message, self.aggregateTypeName(oid, &type_name));
+            }
+            report.append(.message, ") does not exist");
+            return error.UndefinedFunction;
+        }
+
+        /// ValidateRestrictionEstimator / ValidateJoinEstimator.
+        fn operatorEstimator(self: *Self, func: *const R.FunctionName, comptime join: bool, snap: Snapshot) Error!u32 {
+            const restrict_args = [_]u32{ R.internal_oid, 26, R.internal_oid, 23 };
+            const join_args = [_]u32{ R.internal_oid, 26, R.internal_oid, 21, R.internal_oid };
+            var text_buffer: [2 * config.name_bytes + 2]u8 = undefined;
+            const text = functionNameText(func, &text_buffer);
+            const found: OperatorFunction = if (!join) (try self.exactFunction(func, &restrict_args, snap, false)).? else blk: {
+                const five = try self.exactFunction(func, &join_args, snap, true);
+                const four = try self.exactFunction(func, join_args[0..4], snap, true);
+                if (five != null and four != null) return self.raiseWith(error.AmbiguousFunction).message("join estimator function {s} has multiple matches", .{text}).raise();
+                break :blk five orelse four orelse (try self.exactFunction(func, &join_args, snap, false)).?;
+            };
+            const what = if (join) "join" else "restriction";
+            if (found.result != 701) return self.raiseWith(error.InvalidObjectDefinition).message("{s} estimator function {s} must return type float8", .{ what, text }).raise();
+            if (found.routine != null and !self.privilegedRole(snap)) return self.denied("must be superuser to specify a non-built-in {s} estimator function", .{what});
+            return found.oid;
+        }
+
+        fn operatorTypeUsage(self: *const Self, oid: u32, snap: Snapshot) Error!void {
+            if (self.typeUsable(oid, self.session.role, snap)) return;
+            var buffer: [type_text_bytes]u8 = undefined;
+            return self.denied("permission denied for type {s}", .{self.aggregateTypeName(oid, &buffer)});
+        }
+
+        /// object_ownercheck for an operator.
+        fn operatorOwner(self: *const Self, owner: u32, snap: Snapshot) bool {
+            return self.privilegedRole(snap) or self.catalog_objects.memberOf(self.session.role, owner, true, snap);
+        }
+
+        fn operatorDefinitionError(self: *Self, comptime format: []const u8, args: anytype) Error {
+            return self.raiseWith(error.InvalidFunctionDefinition).message(format, args).raise();
+        }
+
+        /// OperatorValidateParams.
+        fn operatorValidateParams(self: *Self, left: u32, right: u32, result: u32, commutator: bool, negator: bool, restrict: bool, join: bool, merges: bool, hashes: bool) Error!void {
+            if (left == 0 or right == 0) {
+                if (commutator) return self.operatorDefinitionError("only binary operators can have commutators", .{});
+                if (join) return self.operatorDefinitionError("only binary operators can have join selectivity", .{});
+                if (merges) return self.operatorDefinitionError("only binary operators can merge join", .{});
+                if (hashes) return self.operatorDefinitionError("only binary operators can hash", .{});
+            }
+            if (result != 16) {
+                if (negator) return self.operatorDefinitionError("only boolean operators can have negators", .{});
+                if (restrict) return self.operatorDefinitionError("only boolean operators can have restriction selectivity", .{});
+                if (join) return self.operatorDefinitionError("only boolean operators can have join selectivity", .{});
+                if (merges) return self.operatorDefinitionError("only boolean operators can merge join", .{});
+                if (hashes) return self.operatorDefinitionError("only boolean operators can hash", .{});
+            }
+        }
+
+        /// QualifiedNameGetCreationNamespace (no CREATE check).
+        fn operatorCreationNamespace(self: *Self, has_schema: bool, schema: V.Name, snap: Snapshot) Error!u32 {
+            if (has_schema) return namespaceFor(&self.catalog, schema.slice(), snap) orelse error.UndefinedSchema;
+            var path: [routine_path_capacity]u32 = undefined;
+            if (self.routinePath(snap, &path) == 0) return error.UndefinedSchema;
+            return path[0];
+        }
+
+        /// get_other_operator: the commutator or negator `other` names,
+        /// taking (left, right); null when it names the operator being
+        /// defined; else a shell this statement makes (CREATE on its
+        /// schema), OID `next_oid` + its position in `shells`.
+        fn otherOperator(self: *Self, other: *const R.OperatorName, left: u32, right: u32, own: *const OperatorShell, shells: *[2]OperatorShell, shell_count: *usize, next_oid: u32, snap: Snapshot) Error!?OperatorTarget {
+            if (try self.operatorLookup(other, left, right, snap)) |found| return found;
+            const other_namespace = try self.operatorCreationNamespace(other.has_schema, other.schema, snap);
+            for (shells[0..shell_count.*], 0..) |*shell, at| {
+                if (shell.namespace == other_namespace and shell.left == left and shell.right == right and std.mem.eql(u8, shell.name.name.slice(), other.name.slice()))
+                    return .{ .oid = next_oid + @as(u32, @intCast(at)), .shell = at, .name = shell.name.name.slice(), .owner = self.session.role, .defined = false };
+            }
+            if (std.mem.eql(u8, other.name.slice(), own.name.name.slice()) and other_namespace == own.namespace and left == own.left and right == own.right) return null;
+            try bindNamespaceCreate(self, self.session.role, other_namespace, snap, true);
+            if (!CO.validOperatorName(other.name.slice())) return self.raiseWith(error.InvalidName).message("\"{s}\" is not a valid operator name", .{other.name.slice()}).raise();
+            const at = shell_count.*;
+            if (at == shells.len) return error.ProgramLimitExceeded;
+            shells[at] = .{ .name = other.*, .namespace = other_namespace, .left = left, .right = right };
+            shell_count.* += 1;
+            return .{ .oid = next_oid + @as(u32, @intCast(at)), .shell = at, .name = shells[at].name.name.slice(), .owner = self.session.role, .defined = false };
+        }
+
+        /// One link UpdateOperatorLinks sets on `target` (the commutator
+        /// or negator of `base`): 42P13 when it is another operator's
+        /// already or the result types differ. Whether the row changes;
+        /// built-in rows are read-only here (0A000).
+        fn operatorLink(self: *Self, found: *OperatorTarget, base: u32, base_name: []const u8, result: u32, comptime negator: bool, snap: Snapshot) Error!bool {
+            const what = if (negator) "negator" else "commutator";
+            const link = if (negator) &found.negator else &found.commutator;
+            var changed = false;
+            if (link.* != base) {
+                if (link.* != 0) return self.operatorDefinitionError("{s} operator {s} is already the {s} of operator {s}", .{ what, found.name, what, self.operatorNameOf(link.*, snap) });
+                link.* = base;
+                changed = true;
+            }
+            if (result != 0 and found.result != 0 and result != found.result)
+                return self.operatorDefinitionError("{s} operator {s} does not return the same data type as operator {s}", .{ what, found.name, base_name });
+            if (changed and found.builtin) return error.UnsupportedStatement;
+            return changed;
+        }
+
+        /// The operator `oid` (a built-in or a user operator).
+        fn operatorByOid(self: *const Self, oid: u32, snap: Snapshot) ?OperatorTarget {
+            for (&operator_catalog.operators) |*op| if (op.oid == oid)
+                return .{ .oid = op.oid, .builtin = true, .name = op.name, .result = op.result, .commutator = op.commutator, .negator = op.negator };
+            const index = self.catalog_objects.byOid(.operator, oid, snap) orelse return null;
+            return self.userOperatorTarget(index);
+        }
+
+        fn setOperatorInfo(object: *O.Object, info: CO.OperatorInfo) Error!void {
+            var bytes: [CO.operator_info_bytes]u8 = undefined;
+            CO.encodeOperatorInfo(info, &bytes);
+            if (bytes.len > object.text.len) return error.TextCapacity;
+            @memcpy(object.text[0..bytes.len], &bytes);
+            object.text_len = @intCast(bytes.len);
+        }
+
+        /// Rewrites user operator `index` with `target`'s links.
+        fn operatorRelink(self: *Self, slot: u16, index: usize, links: OperatorTarget, snap: Snapshot) Error!void {
+            const current = &self.catalog_objects.items[index];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+            var next = current.*;
+            var info = operatorInfo(current);
+            info.commutator = links.commutator;
+            info.negator = links.negator;
+            try setOperatorInfo(&next, info);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// The links of a commutator and negator UpdateOperatorLinks
+        /// rewrites (one row may be both).
+        fn operatorLinks(self: *Self, commutator: *?OperatorTarget, negator: *?OperatorTarget, base: u32, name: []const u8, result: u32, snap: Snapshot) Error![2]bool {
+            var changed: [2]bool = .{ false, false };
+            if (commutator.*) |*found| if (found.oid != base) {
+                changed[0] = try self.operatorLink(found, base, name, result, false, snap);
+            };
+            if (negator.*) |*found| {
+                if (commutator.*) |other| if (other.oid == found.oid) {
+                    found.commutator = other.commutator;
+                };
+                changed[1] = try self.operatorLink(found, base, name, result, true, snap);
+            }
+            return changed;
+        }
+
+        /// Writes the rows operatorLinks changed (after the base row).
+        fn operatorLinkWrites(self: *Self, slot: u16, commutator: ?OperatorTarget, negator: ?OperatorTarget, changed: [2]bool, snap: Snapshot) Error!void {
+            const same = commutator != null and negator != null and commutator.?.oid == negator.?.oid;
+            if (changed[0] and !same) if (commutator.?.index) |index| try self.operatorRelink(slot, index, commutator.?, snap);
+            if (changed[1] or (same and changed[0])) if (negator.?.index) |index| try self.operatorRelink(slot, index, negator.?, snap);
+        }
+
+        /// CREATE OPERATOR (DefineOperator, then OperatorCreate).
+        noinline fn createOperator(self: *Self, slot: u16, definition: *const R.CreateOperator, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            const owner = self.session.role;
+            if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+            const namespace = try self.routineCreateNamespace(definition.op.has_schema, definition.op.schema, snap);
+            const warned = definition.setof_at orelse definition.unknown_count;
+            for (definition.unknown[0..warned]) |key| self.notice(.warning).message("operator attribute \"{s}\" not recognized", .{key.slice()}).send();
+            if (definition.setof_at != null) return self.operatorDefinitionError("SETOF type not allowed for operator argument", .{});
+            if (!definition.has_function) return self.operatorDefinitionError("operator function must be specified", .{});
+            const left: u32 = if (definition.has_left) try self.aggregateArgOid(&definition.left, snap) else 0;
+            const right: u32 = if (definition.has_right) try self.aggregateArgOid(&definition.right, snap) else 0;
+            if (left == 0 and right == 0) return self.operatorDefinitionError("operator argument types must be specified", .{});
+            if (right == 0) return self.raiseWith(error.InvalidFunctionDefinition).message("operator right argument type must be specified", .{}).detail("Postfix operators are not supported.", .{}).raise();
+            if (left != 0) try self.operatorTypeUsage(left, snap);
+            try self.operatorTypeUsage(right, snap);
+            const pair = [2]u32{ left, right };
+            const inputs: []const u32 = if (left == 0) pair[1..] else &pair;
+            const function = (try self.exactFunction(&definition.function, inputs, snap, false)).?;
+            var text_buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+            if (function.routine) |index| if (!self.canExecuteRoutine(&self.objects.routines[index], snap))
+                return self.denied("permission denied for function {s}", .{functionNameText(&definition.function, &text_buffer)});
+            try self.operatorTypeUsage(function.result, snap);
+            const restrict: u32 = if (definition.has_restrict) try self.operatorEstimator(&definition.restrict, false, snap) else 0;
+            const join: u32 = if (definition.has_join) try self.operatorEstimator(&definition.join, true, snap) else 0;
+            // OperatorCreate.
+            const name = definition.op.name.slice();
+            if (!CO.validOperatorName(name)) return self.raiseWith(error.InvalidName).message("\"{s}\" is not a valid operator name", .{name}).raise();
+            const result = function.result;
+            const existing = self.userOperatorIn(namespace, name, left, right, latest);
+            var old: CO.OperatorInfo = .{};
+            if (existing) |index| {
+                const current = &self.catalog_objects.items[index];
+                if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+                if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+                old = operatorInfo(current);
+                if (old.code != 0) return self.raiseWith(error.DuplicateFunction).message("operator {s} already exists", .{name}).raise();
+                if (current.owner != owner) return self.denied("must be owner of operator {s}", .{name});
+            }
+            if (self.oid_counter + 3 >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
+            const next_oid = change_log.first_oid + self.oid_counter;
+            const own: OperatorShell = .{ .name = definition.op, .namespace = namespace, .left = left, .right = right };
+            var shells: [2]OperatorShell = undefined;
+            var shell_count: usize = 0;
+            var commutator: ?OperatorTarget = null;
+            var self_commutator = false;
+            if (definition.has_commutator) {
+                commutator = try self.otherOperator(&definition.commutator, right, left, &own, &shells, &shell_count, next_oid, snap);
+                if (commutator) |found| {
+                    if (!self.operatorOwner(found.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&definition.commutator, &text_buffer)});
+                } else self_commutator = true;
+            }
+            var negator: ?OperatorTarget = null;
+            if (definition.has_negator) {
+                negator = try self.otherOperator(&definition.negator, left, right, &own, &shells, &shell_count, next_oid, snap);
+                const found = negator orelse return self.operatorDefinitionError("operator cannot be its own negator", .{});
+                if (!self.operatorOwner(found.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&definition.negator, &text_buffer)});
+                if (existing != null and found.index == existing) return self.operatorDefinitionError("operator cannot be its own negator", .{});
+            }
+            const base_oid: u32 = if (existing) |index| self.catalog_objects.items[index].oid else next_oid + @as(u32, @intCast(shell_count));
+            // The shell being filled in, named as its own commutator.
+            if (commutator) |found| if (existing != null and found.index == existing) {
+                commutator = null;
+                self_commutator = true;
+            };
+            var commutator_oid: u32 = if (self_commutator) base_oid else if (commutator) |found| found.oid else 0;
+            var negator_oid: u32 = if (negator) |found| found.oid else 0;
+            if (old.commutator != 0) {
+                if (commutator_oid == 0) {
+                    commutator_oid = old.commutator;
+                    if (old.commutator == base_oid) self_commutator = true else commutator = self.operatorByOid(old.commutator, latest);
+                } else if (old.commutator != commutator_oid)
+                    return self.operatorDefinitionError("commutator operator {s} is already the commutator of operator {s}", .{ self.operatorNameOf(old.commutator, latest), name });
+            }
+            if (old.negator != 0) {
+                if (negator_oid == 0) {
+                    negator_oid = old.negator;
+                    negator = self.operatorByOid(old.negator, latest);
+                } else if (old.negator != negator_oid)
+                    return self.operatorDefinitionError("negator operator {s} is already the negator of operator {s}", .{ self.operatorNameOf(old.negator, latest), name });
+            }
+            try self.operatorValidateParams(left, right, result, commutator_oid != 0, negator_oid != 0, restrict != 0, join != 0, definition.merges, definition.hashes);
+            // UpdateOperatorLinks: the other rows point back at this one.
+            const changed = try self.operatorLinks(&commutator, &negator, base_oid, name, result, latest);
+            try self.reserveWrites(slot, shell_count + 6);
+            for (shells[0..shell_count], 0..) |*shell, at| {
+                var info: CO.OperatorInfo = .{};
+                if (commutator) |found| if (found.shell == at) {
+                    info.commutator = found.commutator;
+                    info.negator = found.negator;
+                };
+                if (negator) |found| if (found.shell == at) {
+                    info.commutator = found.commutator;
+                    info.negator = found.negator;
+                };
+                var object: O.Object = .{ .kind = .operator, .target = shell.namespace, .owner = owner, .name = shell.name.name, .grantee = shell.left, .sub = @bitCast(shell.right) };
+                try setOperatorInfo(&object, info);
+                _ = try self.objectInsert(slot, &object, true, snap);
+                if (object.oid != next_oid + @as(u32, @intCast(at))) return error.InvalidChangeRecord;
+            }
+            var object: O.Object = .{ .kind = .operator, .target = namespace, .owner = owner, .name = definition.op.name, .grantee = left, .sub = @bitCast(right), .flags = result,
+                .grant_flags = (if (definition.merges) CO.operator_merges else 0) | (if (definition.hashes) CO.operator_hashes else 0) };
+            try setOperatorInfo(&object, .{ .code = function.oid, .commutator = commutator_oid, .negator = negator_oid, .restrict = restrict, .join = join });
+            if (existing) |index| {
+                object.oid = base_oid;
+                self.objectDelete(slot, index, snap);
+                _ = try self.objectInsert(slot, &object, false, snap);
+            } else {
+                _ = try self.objectInsert(slot, &object, true, snap);
+                if (object.oid != base_oid) return error.InvalidChangeRecord;
+            }
+            try self.operatorLinkWrites(slot, commutator, negator, changed, snap);
+        }
+
+        /// LookupOperWithArgs: 42601 for a postfix signature, 42883 (or
+        /// null with `missing_ok`) when no operator takes the types.
+        fn operatorWithArgs(self: *Self, signature: *const R.OperatorSignature, missing_ok: bool, snap: Snapshot) Error!?OperatorTarget {
+            const left: u32 = if (signature.left_none) 0 else try self.aggregateArgOid(&signature.left, snap);
+            if (signature.right_none) return self.raiseWith(error.Syntax).message("postfix operators are not supported", .{}).raise();
+            const right = try self.aggregateArgOid(&signature.right, snap);
+            if (try self.operatorLookup(&signature.op, left, right, snap)) |found| return found;
+            if (missing_ok) return null;
+            var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+            return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{self.operatorSignatureText(&signature.op, left, right, &buffer)}).raise();
+        }
+
+        /// DROP OPERATOR [IF EXISTS] sig [, ...] (RemoveOperatorById clears
+        /// the commutator's and negator's links to it).
+        noinline fn dropOperator(self: *Self, slot: u16, drop: *const R.DropOperator, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            var found: [4]?usize = @splat(null);
+            var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+            for (drop.items[0..drop.count], 0..) |*item, at| {
+                const named = (try self.operatorWithArgs(item, drop.if_exists, latest)) orelse {
+                    self.notice(.notice).message("operator {s} does not exist, skipping", .{operatorNameText(&item.op, &buffer)}).send();
+                    continue;
+                };
+                if (!self.operatorOwner(named.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&item.op, &buffer)});
+                const index = named.index orelse {
+                    var left_buffer: [type_text_bytes]u8 = undefined;
+                    var right_buffer: [type_text_bytes]u8 = undefined;
+                    const left_text = if (item.left_none) "NONE" else self.aggregateTypeName(try self.aggregateArgOid(&item.left, snap), &left_buffer);
+                    const right_text = self.aggregateTypeName(try self.aggregateArgOid(&item.right, snap), &right_buffer);
+                    return self.raiseWith(error.DependentObjects).message("cannot drop operator {s}({s},{s}) because it is required by the database system", .{ named.name, left_text, right_text }).raise();
+                };
+                const current = &self.catalog_objects.items[index];
+                if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+                if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+                found[at] = index;
+            }
+            for (found[0..drop.count], 0..) |entry, at| {
+                const index = entry orelse continue;
+                // The same operator named twice is dropped once.
+                if (std.mem.indexOfScalar(?usize, found[0..at], index) != null) continue;
+                const info = operatorInfo(&self.catalog_objects.items[index]);
+                const own_oid = self.catalog_objects.items[index].oid;
+                try self.reserveWrites(slot, 5);
+                for ([_]u32{ info.commutator, info.negator }, 0..) |link, which| {
+                    if (link == 0 or link == own_oid) continue;
+                    if (which == 1 and link == info.commutator) continue;
+                    const other = self.catalog_objects.byOid(.operator, link, latest) orelse continue;
+                    if (std.mem.indexOfScalar(?usize, found[0..drop.count], other) != null) continue;
+                    var links = self.userOperatorTarget(other);
+                    if (link == info.commutator) links.commutator = 0;
+                    if (link == info.negator) links.negator = 0;
+                    try self.operatorRelink(slot, other, links, snap);
+                }
+                self.objectDelete(slot, index, snap);
+                try self.dropObjectsOf(slot, own_oid, snap);
+            }
+        }
+
+        /// ALTER OPERATOR sig OWNER TO / SET SCHEMA / SET (...).
+        noinline fn alterOperator(self: *Self, slot: u16, source: []const u8, alter: *const R.AlterOperator, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            const found = (try self.operatorWithArgs(&alter.signature, false, latest)).?;
+            var name_buffer: [2 * config.name_bytes + 2]u8 = undefined;
+            const index = found.index orelse {
+                if (!self.privilegedRole(snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&alter.signature.op, &name_buffer)});
+                return error.UnsupportedStatement;
+            };
+            const current = &self.catalog_objects.items[index];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+            var next = current.*;
+            switch (alter.action) {
+                .owner => {
+                    const new_owner = try self.objectRole(source, alter.owner, latest);
+                    if (new_owner == current.owner) return;
+                    if (!self.privilegedRole(snap)) {
+                        if (!self.operatorOwner(current.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&alter.signature.op, &name_buffer)});
+                        if (!self.catalog_objects.membershipPath(self.session.role, new_owner, .set, snap))
+                            return self.denied("must be able to SET ROLE \"{s}\"", .{self.catalog_objects.roleName(new_owner, latest) orelse ""});
+                        try bindNamespaceCreate(self, new_owner, current.target, snap, true);
+                    }
+                    if (self.catalog_objects.pendingReference(new_owner, snap)) |other| return self.objectPark(slot, other);
+                    next.owner = new_owner;
+                },
+                .set_schema => {
+                    const namespace = (try self.namespaceForUsage(self.session.role, alter.schema.slice(), snap)) orelse return error.UndefinedSchema;
+                    if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.UnsupportedStatement;
+                    if (!self.operatorOwner(current.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&alter.signature.op, &name_buffer)});
+                    if (!self.privilegedRole(snap)) try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
+                    if (namespace == current.target) return;
+                    const right: u32 = @bitCast(current.sub);
+                    if (self.userOperatorIn(namespace, current.name.slice(), current.grantee, right, latest) != null)
+                        return self.raiseWith(error.PrimaryKeyViolation).message("duplicate key value violates unique constraint \"pg_operator_oprname_l_r_n_index\"", .{})
+                            .detail("Key (oprname, oprleft, oprright, oprnamespace)=({s}, {d}, {d}, {d}) already exists.", .{ current.name.slice(), current.grantee, right, namespace }).raise();
+                    next.target = namespace;
+                },
+                .options => return self.alterOperatorOptions(slot, index, alter, latest, snap),
+            }
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// AlterOperator: SET (RESTRICT, JOIN, COMMUTATOR, NEGATOR, MERGES,
+        /// HASHES).
+        fn alterOperatorOptions(self: *Self, slot: u16, index: usize, alter: *const R.AlterOperator, latest: Snapshot, snap: Snapshot) Error!void {
+            if (alter.bad.len != 0) {
+                if (alter.bad_fixed) return self.raiseWith(error.Syntax).message("operator attribute \"{s}\" cannot be changed", .{alter.bad.slice()}).raise();
+                return self.raiseWith(error.Syntax).message("operator attribute \"{s}\" not recognized", .{alter.bad.slice()}).raise();
+            }
+            const current = self.catalog_objects.items[index];
+            const name = current.name.slice();
+            const left = current.grantee;
+            const right: u32 = @bitCast(current.sub);
+            var info = operatorInfo(&current);
+            if (!self.operatorOwner(current.owner, snap)) return self.denied("must be owner of operator {s}", .{name});
+            const restrict: u32 = if (alter.restrict) |*func| try self.operatorEstimator(func, false, snap) else 0;
+            const join: u32 = if (alter.join) |*func| try self.operatorEstimator(func, true, snap) else 0;
+            var commutator: ?OperatorTarget = null;
+            if (alter.commutator) |*other| commutator = try self.operatorReference(other, right, left, latest);
+            var negator: ?OperatorTarget = null;
+            if (alter.negator) |*other| {
+                const found = try self.operatorReference(other, left, right, latest);
+                if (found.oid == current.oid) return self.operatorDefinitionError("operator cannot be its own negator", .{});
+                negator = found;
+            }
+            const fixed = "operator attribute \"{s}\" cannot be changed if it has already been set";
+            if (commutator) |found| if (info.commutator != 0 and found.oid != info.commutator) return self.operatorDefinitionError(fixed, .{"commutator"});
+            if (negator) |found| if (info.negator != 0 and found.oid != info.negator) return self.operatorDefinitionError(fixed, .{"negator"});
+            if (alter.update_merges and current.grant_flags & CO.operator_merges != 0 and !alter.merges) return self.operatorDefinitionError(fixed, .{"merges"});
+            if (alter.update_hashes and current.grant_flags & CO.operator_hashes != 0 and !alter.hashes) return self.operatorDefinitionError(fixed, .{"hashes"});
+            try self.operatorValidateParams(left, right, current.flags, commutator != null, negator != null, restrict != 0, join != 0, alter.merges, alter.hashes);
+            if (alter.update_restrict) info.restrict = restrict;
+            if (alter.update_join) info.join = join;
+            if (commutator) |found| info.commutator = found.oid;
+            if (negator) |found| info.negator = found.oid;
+            var next = current;
+            if (alter.update_merges) next.grant_flags = if (alter.merges) next.grant_flags | CO.operator_merges else next.grant_flags & ~CO.operator_merges;
+            if (alter.update_hashes) next.grant_flags = if (alter.hashes) next.grant_flags | CO.operator_hashes else next.grant_flags & ~CO.operator_hashes;
+            const changed = try self.operatorLinks(&commutator, &negator, current.oid, name, current.flags, latest);
+            try setOperatorInfo(&next, info);
+            try self.reserveWrites(slot, 6);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+            try self.operatorLinkWrites(slot, commutator, negator, changed, snap);
+        }
+
+        /// ValidateOperatorReference: a defined operator the user owns.
+        fn operatorReference(self: *Self, name: *const R.OperatorName, left: u32, right: u32, snap: Snapshot) Error!OperatorTarget {
+            var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+            const found = (try self.operatorLookup(name, left, right, snap)) orelse
+                return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{self.operatorSignatureText(name, left, right, &buffer)}).raise();
+            if (!found.defined) return self.raiseWith(error.UndefinedFunction).message("operator is only a shell: {s}", .{self.operatorSignatureText(name, left, right, &buffer)}).raise();
+            if (!self.operatorOwner(found.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(name, &buffer)});
+            return found;
+        }
+
+        /// pg_operator rows of the user operators (shells: no function, no
+        /// result).
+        fn userOperatorRows(self: *const Self, snapshot: Snapshot, sink: anytype) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .operator or !O.visible(o, snapshot)) continue;
+                const info = operatorInfo(o);
+                try sink.add(&.{
+                    intCell(o.oid), nameCell(o.name.slice()), intCell(o.target), intCell(o.owner),
+                    .{ .pg_internal_char = if (o.grantee == 0) 'l' else 'b' }, boolCell(o.grant_flags & CO.operator_merges != 0), boolCell(o.grant_flags & CO.operator_hashes != 0),
+                    intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))), intCell(o.flags), intCell(info.commutator), intCell(info.negator),
+                    .{ .regproc = info.code }, .{ .regproc = info.restrict }, .{ .regproc = info.join },
+                });
+            }
+        }
+
         /// CREATE [OR REPLACE] AGGREGATE (DefineAggregate / AggregateCreate):
         /// a pg_proc row of kind 'a' whose body is its pg_aggregate data
         /// (aggregate_def.sig), logged as a routine.
@@ -16506,6 +17088,28 @@ pub fn Database(comptime config: Config) type {
                     key.grantee = CO.class_proc;
                     key.target = routine.oid;
                 },
+                .operator => {
+                    // The signature parses as DROP OPERATOR's (round 2,
+                    // routines lane); comments on built-in operators are
+                    // not kept.
+                    const prefix = "DROP OPERATOR ";
+                    const spec = std.mem.trim(u8, source[comment.routine_start..comment.routine_end], " \t\r\n");
+                    var buffer: [16 + 4 * config.name_bytes + 64]u8 = undefined;
+                    if (spec.len > buffer.len - prefix.len) return error.NameCapacity;
+                    @memcpy(buffer[0..prefix.len], prefix);
+                    @memcpy(buffer[prefix.len..][0..spec.len], spec);
+                    var parsed: R.Statement = undefined;
+                    try R.parse(buffer[0 .. prefix.len + spec.len], self.workspace.pool(), &parsed);
+                    if (parsed != .drop_operator or parsed.drop_operator.count != 1) return error.Syntax;
+                    var latest = snap;
+                    latest.csn = self.csn;
+                    const found = (try self.operatorWithArgs(&parsed.drop_operator.items[0], false, latest)).?;
+                    var name_buffer: [2 * config.name_bytes + 2]u8 = undefined;
+                    if (!self.operatorOwner(found.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&parsed.drop_operator.items[0].op, &name_buffer)});
+                    if (found.index == null) return error.UnsupportedStatement;
+                    key.grantee = CO.class_operator;
+                    key.target = found.oid;
+                },
                 .trigger => {
                     const table_slot = try self.objectTable(slot, source, comment.on, .access_share, snap);
                     const table = &self.tables[table_slot];
@@ -20545,6 +21149,7 @@ pub fn Database(comptime config: Config) type {
                         .{ .regproc = op.function_oid }, .{ .regproc = 0 }, .{ .regproc = 0 },
                     });
                 }
+                try self.userOperatorRows(snapshot, sink);
                 return true;
             }
             if (view == .pg_opclass or view == .pg_opfamily) {
@@ -30272,6 +30877,9 @@ pub fn Database(comptime config: Config) type {
                 .create_aggregate => |*definition| try self.createAggregate(slot, source, definition, snap),
                 .drop_aggregate => |*drop| try self.dropRoutine(slot, drop, snap),
                 .alter_aggregate => |*change| try self.alterRoutineOwner(slot, source, change, snap),
+                .create_operator => |*definition| try self.createOperator(slot, definition, snap),
+                .drop_operator => |*drop| try self.dropOperator(slot, drop, snap),
+                .alter_operator => |*alter| try self.alterOperator(slot, source, alter, snap),
             }
             self.outcome = .{ .affected = 0, .command = R.command(kind), .noop = kind == .call or kind == .do_block };
             if (statement_value == .alter_trigger and statement_value.alter_trigger.enable != 0) self.outcome.command = .alter_table;
@@ -34342,10 +34950,14 @@ pub fn Database(comptime config: Config) type {
             var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize) };
             while (true) {
                 const token = tokens.next() catch break;
-                if (token.kind == .end) return;
+                if (token.kind == .end) break;
             }
-            if (tokens.failure == .none) return;
             const pool = self.workspace.pool();
+            // A token the routine grammar rejected (round 2, routines lane).
+            if (tokens.failure == .none) {
+                if (pool.syntax_kind == .token) self.syntaxFailure(source);
+                return;
+            }
             pool.syntax_start = tokens.token_start;
             pool.syntax_end = source.len;
             pool.syntax_kind = switch (tokens.failure) {

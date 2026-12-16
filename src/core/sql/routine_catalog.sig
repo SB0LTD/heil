@@ -223,6 +223,8 @@ const internal_routines = [_]Internal{
     .{ .symbol = "numeric_ge", .body = "SELECT $1 >= $2" }, .{ .symbol = "numeric_abs", .body = "SELECT abs($1)" },
     .{ .symbol = "numeric_uminus", .body = "SELECT -$1" },  .{ .symbol = "numeric_larger", .body = "SELECT greatest($1, $2)" },
     .{ .symbol = "numeric_smaller", .body = "SELECT least($1, $2)" },
+    // Round 2 (routines lane): CREATE OPERATOR's factorial.
+    .{ .symbol = "numeric_fac", .body = "SELECT factorial($1)" },
     .{ .symbol = "texteq", .body = "SELECT $1 = $2" },          .{ .symbol = "textne", .body = "SELECT $1 <> $2" },
     .{ .symbol = "booleq", .body = "SELECT $1 = $2" },          .{ .symbol = "boolne", .body = "SELECT $1 <> $2" },
     .{ .symbol = "text_lt", .body = "SELECT $1 < $2" },         .{ .symbol = "text_le", .body = "SELECT $1 <= $2" },
