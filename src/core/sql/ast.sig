@@ -1694,6 +1694,8 @@ pub fn Ast(comptime config: types.Config) type {
         pub const FrameBound=struct {kind:BoundKind=.current_row,offset:u16=none};
         pub const Exclusion=enum {no_others,current_row,group,ties};
         pub const Window=struct {
+            /// The statement offset of the specification's `(` (its errors' position).
+            location:u32=0,
             definition:?Ident=null,base:?Ident=null,direct:bool=false,framed:bool=false,next:u16=none,
             partition_typed:bool=false,order_typed:bool=false,bounds_typed:bool=false,
             /// Keys live in the statement's Pool (partitionOf, orderOf).

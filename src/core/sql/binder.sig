@@ -878,6 +878,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Plan storage for general queries; null rejects subqueries.
             plans: ?*Plans = null,
             planning_plan:?*const Plan=null,
+            /// The FROM scope of the block whose grouped expressions are
+            /// being checked (query lane): an ungrouped column's error
+            /// names its relation and column.
+            grouping_scope: ?*const Scope = null,
             /// A chain is being judged whole (foldableScalar): the carry
             /// its runs start from stands for the runs before it. Alone, a
             /// run is never foldable: it has no value without them.
@@ -1238,7 +1242,50 @@ pub fn Binder(comptime config: types.Config) type {
             /// Set-returning calls may appear (one select-list target): the
             /// count of those seen (wave 4 text-json).
             set_calls: ?*u8 = null,
+            /// The clause being bound (ParseExprKind, query lane): names
+            /// where an aggregate or window call is not allowed.
+            clause: Clause = .none,
         };
+
+        /// The ParseExprKinds whose aggregate / window errors name them.
+        const Clause = enum { none, where, join_condition, group_by, having, returning, window_definition, filter, aggregate_argument, window_argument,
+            fn text(self: Clause) []const u8 {
+                return switch (self) {
+                    .where => "WHERE",
+                    .join_condition => "JOIN conditions",
+                    .group_by => "GROUP BY",
+                    .having => "HAVING",
+                    .returning => "RETURNING",
+                    .window_definition => "window definitions",
+                    .filter => "FILTER",
+                    else => "",
+                };
+            }
+        };
+
+        /// The first byte of a call as written (its qualifier or name).
+        fn callStart(n: *const ast.Node) usize {
+            return identStart(if (n.qualifier.len != 0) n.qualifier else n.name);
+        }
+
+        /// transformWindowFuncCall's placement errors (parse_agg.c).
+        noinline fn windowPlacement(context: *const Context, scope: *const Scope, n: *const ast.Node) Error {
+            switch (scope.clause) {
+                .none => return scope.window_error,
+                .aggregate_argument => return failAt(context, error.GroupingError, callStart(n)).message("aggregate function calls cannot contain window function calls", .{}).raise(),
+                .window_argument => return failAt(context, error.WindowingError, callStart(n)).message("window function calls cannot be nested", .{}).raise(),
+                else => |clause| return failAt(context, error.WindowingError, callStart(n)).message("window functions are not allowed in {s}", .{clause.text()}).raise(),
+            }
+        }
+
+        /// check_agglevels_and_constraints' placement errors (parse_agg.c).
+        noinline fn aggregatePlacement(context: *const Context, scope: *const Scope, n: *const ast.Node) Error {
+            switch (scope.clause) {
+                .none, .window_argument => return error.GroupingError,
+                .aggregate_argument => return failAt(context, error.GroupingError, callStart(n)).message("aggregate function calls cannot be nested", .{}).raise(),
+                else => |clause| return failAt(context, error.GroupingError, callStart(n)).message("aggregate functions are not allowed in {s}", .{clause.text()}).raise(),
+            }
+        }
 
         pub const SortKey = struct { column: u16, descending: bool, nulls_first: bool };
 
@@ -4149,11 +4196,12 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.window != none) return error.UnsupportedStatement;
             const kind = orderedSetName(context, n);
             if (kind == .none) return if (aggregateKind(context, n) != .none) error.WrongObjectType else error.UndefinedFunction;
-            if (!scope.aggregates) return error.GroupingError;
+            if (!scope.aggregates) return aggregatePlacement(context, scope, n);
             var inner = scope.*;
             inner.aggregates = false;
             inner.windows = false;
             inner.window_error = if (scope.inside_window) error.WindowingError else error.GroupingError;
+            inner.clause = .aggregate_argument;
             const spec = &context.pool.windows[n.order];
             if (spec.order_count > 24) return overList(context, "ORDER BY keys in one aggregate call", 24, error.ColumnCapacity);
             var direct: [24]u16 = undefined;
@@ -4231,6 +4279,7 @@ pub fn Binder(comptime config: types.Config) type {
             try linkAggregateInput(context, n, layout);
             if (n.c != none) {
                 inner.window_error = error.WindowingError;
+                inner.clause = .filter;
                 try typeExpr(context, &inner, n.c);
                 try booleanArgument(context, n.c);
             }
@@ -4249,11 +4298,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// float8). Its argument and FILTER see the input rows and cannot
         /// contain aggregates (42803).
         fn typeAggregate(context: *const Context, scope: *const Scope, n: *ast.Node, kind_in: ast.Agg) Error!void {
-            if (!scope.aggregates) return error.GroupingError;
+            if (!scope.aggregates) return aggregatePlacement(context, scope, n);
             var inner = scope.*;
             inner.aggregates = false;
             inner.windows = false;
             inner.window_error=if(scope.inside_window) error.WindowingError else error.GroupingError;
+            inner.clause = .aggregate_argument;
             var kind = kind_in;
             // WITHIN GROUP is required for an ordered-set aggregate (42809).
             if (ast.orderedSetAggregate(kind)) return error.WrongObjectType;
@@ -4278,6 +4328,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try aggregateInput(context, &inner, n, if (kind == .string_agg or kind == .json_object_agg or kind == .jsonb_object_agg) 2 else 1);
                 if (n.c != none) {
                     inner.window_error = error.WindowingError;
+                    inner.clause = .filter;
                     try typeExpr(context, &inner, n.c);
                     try booleanArgument(context, n.c);
                 }
@@ -4319,6 +4370,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (n.c != none) {
                 inner.window_error=error.WindowingError;
+                inner.clause = .filter;
                 try typeExpr(context, &inner, n.c);
                 try booleanArgument(context, n.c);
             }
@@ -4517,13 +4569,64 @@ pub fn Binder(comptime config: types.Config) type {
             else if(frameVariable(context,node.b)) return true;
             return false;
         }
-        fn typeFrameOffset(context:*const Context,scope:*const Scope,bound:*Ast.FrameBound) Error!void {
+        /// The in_range offset type for a RANGE sort key, or null when
+        /// PostgreSQL has no in_range support for it.
+        fn rangeOffsetType(key:ast.Type) ?ast.Type {
+            if(value.integral(key)) return .int8;
+            return switch(key) {
+                .float4,.float8=>.float8,
+                .numeric=>.numeric,
+                .date,.time,.timetz,.timestamp,.timestamptz,.interval=>.interval,
+                else=>null,
+            };
+        }
+
+        /// exprLocation of a frame offset: its literal, column or call.
+        fn frameStart(context:*const Context,id:u16) ?usize {
+            if(id==none) return null;
+            const n=context.node(id);
+            return switch(n.kind) {
+                .column=>if(n.name.len!=0) identStart(if(n.qualifier.len!=0) n.qualifier else n.name) else null,
+                .int_literal=>n.text.start,
+                .decimal_literal=>identStart(n.name),
+                .text_literal=>quotedStart(context.source,n.text),
+                .function=>if(n.name.len!=0) callStart(n) else null,
+                .cast=>frameStart(context,n.a),
+                .unary=>if(frameStart(context,n.a)) |start| start-|1 else null,
+                else=>null,
+            };
+        }
+
+        fn typeFrameOffset(context:*const Context,scope:*const Scope,spec:*const Ast.Window,bound:*Ast.FrameBound,range_key:ast.Type) Error!void {
             if(bound.offset==none) return;
             var inner=scope.*;inner.aggregates=false;inner.windows=false;
+            // Located before typing folds casts of literals away.
+            const at=frameStart(context,bound.offset);
             try typeExpr(context,&inner,bound.offset);
-            if(frameVariable(context,bound.offset)) return error.InvalidColumnReference;
+            const mode:[]const u8=switch(spec.frame) {.groups=>"GROUPS",.range=>"RANGE",else=>"ROWS"};
+            if(frameVariable(context,bound.offset)) {
+                const builder=if(at) |start| failAt(context,error.InvalidColumnReference,start) else fail(context,error.InvalidColumnReference);
+                return builder.message("argument of {s} must not contain variables",.{mode}).raise();
+            }
             const ty=context.node(bound.offset).ty;
-            if(ty!=.unknown and !value.castable(ty,.int8,.assignment)) return error.TypeMismatch;
+            if(range_key!=.unknown) {
+                const target=rangeOffsetType(range_key).?;
+                // An integer key's offset may be any integer; others must
+                // implicitly become the key's in_range offset type.
+                const fits=ty==.unknown or (if(target==.int8) value.integral(ty) else value.castable(ty,target,.implicit));
+                if(!fits) {
+                    const builder=if(at) |start| failAt(context,error.UndefinedFunction,start) else fail(context,error.UndefinedFunction);
+                    return builder.message("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {s} and offset type {s}",.{typeDisplayName(range_key),typeDisplayName(ty)})
+                        .hint("Cast the offset value to an appropriate type.",.{}).raise();
+                }
+                bound.offset=try convert(context,bound.offset,target,-1,.implicit);
+                if(generatedConstant(context,bound.offset)) _=try generatedValue(context,bound.offset);
+                return;
+            }
+            if(ty!=.unknown and !value.castable(ty,.int8,.assignment)) {
+                const builder=if(at) |start| failAt(context,error.TypeMismatch,start) else fail(context,error.TypeMismatch);
+                return builder.message("argument of {s} must be type bigint, not type {s}",.{mode,typeDisplayName(ty)}).raise();
+            }
             bound.offset=try convert(context,bound.offset,.int8,-1,.assignment);
             // Native planning folds immutable errors even when an optimized
             // ranking frame or LIMIT0 will avoid runtime offset evaluation.
@@ -4645,15 +4748,24 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
         fn typeWindowSpec(context:*const Context,scope:*const Scope,spec:*Ast.Window) Error!void {
-            var inner=scope.*;inner.windows=false;inner.inside_window=true;
+            var inner=scope.*;inner.windows=false;inner.inside_window=true;inner.clause=.window_definition;
             if(!spec.partition_typed) for(context.pool.partitionOf(spec)) |id| {try valueExpr(context,&inner,id);try sortableType(context.node(id).ty);try keyCollation(context,id,false);};
             if(!spec.order_typed) for(context.pool.orderOf(spec)) |key| {try valueExpr(context,&inner,key.expr);try orderableType(context.node(key.expr).ty);try keyCollation(context,key.expr,true);};
-            if(spec.frame==.groups and spec.order_count==0) return error.WindowingError;
+            if(spec.frame==.groups and spec.order_count==0) return failAt(context,error.WindowingError,spec.location).message("GROUPS mode requires an ORDER BY clause",.{}).raise();
+            // RANGE offsets take the in_range type of the sort key
+            // (transformFrameOffset): int8 for integers, float8, numeric,
+            // or interval for the date/time types.
+            var range_key:ast.Type=.unknown;
             if(spec.frame==.range and (spec.start.offset!=none or spec.end.offset!=none)) {
-                if(spec.order_count!=1) return error.WindowingError;
-                if(!value.integral(context.node(context.pool.orderOf(spec)[0].expr).ty)) return error.UnsupportedStatement;
+                if(spec.order_count!=1) return failAt(context,error.WindowingError,spec.location).message("RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column",.{}).raise();
+                range_key=context.node(context.pool.orderOf(spec)[0].expr).ty;
+                if(rangeOffsetType(range_key)==null) {
+                    const at=frameStart(context,if(spec.start.offset!=none) spec.start.offset else spec.end.offset);
+                    const builder=if(at) |start| failAt(context,error.UndefinedFunction,start) else fail(context,error.UndefinedFunction);
+                    return builder.message("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {s}",.{typeDisplayName(range_key)}).raise();
+                }
             }
-            if(!spec.bounds_typed) {try typeFrameOffset(context,scope,&spec.start);try typeFrameOffset(context,scope,&spec.end);}
+            if(!spec.bounds_typed) {try typeFrameOffset(context,scope,spec,&spec.start,range_key);try typeFrameOffset(context,scope,spec,&spec.end,range_key);}
             if(spec.exclude==.no_others and spec.start.kind==.unbounded_preceding) {
                 if(spec.end.kind==.unbounded_following) spec.frame=.full
                 else if(spec.end.kind==.current_row and spec.frame!=.default) spec.frame=if(spec.frame==.rows or spec.frame==.rows_prefix) .rows_prefix else .default;
@@ -4664,11 +4776,11 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn typeWindow(context:*const Context,scope:*const Scope,n:*ast.Node) Error!void {
-            if(!scope.windows) return scope.window_error;
+            if(!scope.windows) return windowPlacement(context,scope,n);
             if(n.distinct) return error.UnsupportedStatement;
             const spec=&context.pool.windows[n.window];
             try inheritWindow(context,spec,scope.window_defs,none);
-            var inner=scope.*;inner.windows=false;inner.inside_window=true;
+            var inner=scope.*;inner.windows=false;inner.inside_window=true;inner.clause=.window_argument;
             const name=toName(context,n.name);
             const tile=types.same(name.slice(),"ntile");
             const ranking=rankWindowName(context,n) or tile;
@@ -8693,8 +8805,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// compact scan filters, whose collectors keep the general
         /// evaluator for conditions with more leaves.
         fn bindWhere(context: *const Context, scope: *const Scope, root: u16) Error!u16 {
+            return bindCondition(context, scope, root, .where);
+        }
+
+        fn bindCondition(context: *const Context, scope: *const Scope, root: u16, clause: Clause) Error!u16 {
             if (root == none) return none;
-            try typeExpr(context, scope, root);
+            var inner = scope.*;
+            inner.clause = clause;
+            try typeExpr(context, &inner, root);
             try booleanArgument(context, root);
             return root;
         }
@@ -10332,6 +10450,7 @@ pub fn Binder(comptime config: types.Config) type {
             const entry = &context.tables[index];
             if (list.output and (context.dialect != .tds or context.nested_dml or entry.relkind != 'r')) return error.UnsupportedStatement;
             if (!list.output) try returningImages(context, list, &scope, index);
+            scope.clause = .returning;
             for (context.pool.returningOf(list.targets)) |*target| {
                 var deleted = false;
                 if (list.output) {
@@ -14158,7 +14277,7 @@ pub fn Binder(comptime config: types.Config) type {
             try integerConstant(context, n, "GROUP BY");
             var key = id;
             if (n.kind == .int_literal) {
-                if (n.integer < 1 or n.integer > q.count) return error.InvalidColumnReference;
+                if (n.integer < 1 or n.integer > q.count) return failAt(context, error.InvalidColumnReference, n.text.start).message("GROUP BY position {d} is not in select list", .{n.integer}).raise();
                 const target = &q.targets[@intCast(n.integer - 1)];
                 for (q.targets[0..@intCast(n.integer)]) |*t| if (t.star) return error.UnsupportedStatement;
                 key = try cloneTree(context, target.expr);
@@ -14178,6 +14297,7 @@ pub fn Binder(comptime config: types.Config) type {
             var inner = scope.*;
             inner.aggregates = false;
             inner.saw_aggregate = null;
+            inner.clause = .group_by;
             try valueExpr(context, &inner, key);
             try sortableType(context.node(key).ty);
             return key;
@@ -14279,7 +14399,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Binding already validated aggregate arguments and nesting.
                 // An aggregate eliminated by strict NULL must not execute.
                 .aggregate, .scalar_subquery, .exists_subquery => return,
-                .column, .catalog_tableoid => if (n.level == 0) return error.GroupingError else return,
+                .column, .catalog_tableoid => if (n.level == 0) return ungroupedColumn(context, n, false) else return,
                 else => {},
             }
             try validateDiscardedGroup(context, p, n.a);
@@ -14297,9 +14417,48 @@ pub fn Binder(comptime config: types.Config) type {
             var item = context.node(input).b;
             for (0..layout.values) |_| {
                 if (item == none) break;
-                if (!groupedOnly(context, p, item)) return error.GroupingError;
+                if (!groupedOnly(context, p, item)) {
+                    if (firstUngrouped(context, p, item)) |column| return ungroupedColumn(context, context.node(column), true);
+                    return error.GroupingError;
+                }
                 item = context.node(item).next;
             }
+        }
+
+        /// The first column of this block in `id` outside the GROUP BY
+        /// keys (aggregates and subqueries aside), as groupedOnly walks.
+        fn firstUngrouped(context: *const Context, p: *const Plan, id: u16) ?u16 {
+            if (id == none) return null;
+            for (p.keys[0..p.key_count]) |key| if (sameExpr(context, id, key)) return null;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid => return if (n.level == 0) id else null,
+                .aggregate, .scalar_subquery, .exists_subquery => return null,
+                else => {},
+            }
+            if (firstUngrouped(context, p, n.a)) |found| return found;
+            if (firstUngrouped(context, p, n.c)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (firstUngrouped(context, p, item)) |found| return found;
+                return null;
+            }
+            return firstUngrouped(context, p, n.b);
+        }
+
+        /// check_ungrouped_columns' 42803: the column as its FROM item
+        /// names it, at the reference (parse_agg.c), with the ordered-set
+        /// DETAIL for a direct argument.
+        noinline fn ungroupedColumn(context: *const Context, n: *const ast.Node, direct_argument: bool) Error {
+            const scope = context.grouping_scope orelse return error.GroupingError;
+            if (n.relation >= scope.rel_count) return error.GroupingError;
+            const rel = &scope.rels[n.relation];
+            const written = toName(context, n.name);
+            const column_name = if (n.kind == .catalog_tableoid) "tableoid" else if (n.column < relationWidth(context, rel)) relationColumnName(context, rel, n.column) else written.slice();
+            const builder = if (n.name.len != 0) failAt(context, error.GroupingError, identStart(if (n.qualifier.len != 0) n.qualifier else n.name)) else fail(context, error.GroupingError);
+            _ = builder.message("column \"{s}.{s}\" must appear in the GROUP BY clause or be used in an aggregate function", .{ rel.name.slice(), column_name });
+            if (direct_argument) _ = builder.detail("Direct arguments of an ordered-set aggregate must use only grouped columns.", .{});
+            return error.GroupingError;
         }
 
         fn groupedOnly(context: *const Context, p: *const Plan, id: u16) bool {
@@ -14318,6 +14477,70 @@ pub fn Binder(comptime config: types.Config) type {
                 return true;
             }
             return groupedOnly(context, p, n.b);
+        }
+
+        /// check_functional_grouping (catalog/pg_constraint.c): a column
+        /// of a base table whose non-deferrable primary key columns are all
+        /// GROUP BY keys of this block may be read ungrouped. It joins the
+        /// keys (one value per group, the key being unique), so the grouped
+        /// row carries it.
+        fn functionalKeys(context: *const Context, scope: *const Scope, p: *Plan, user_keys: usize, id: u16) Error!void {
+            if (id == none) return;
+            for (p.keys[0..p.key_count]) |key| if (sameExpr(context, id, key)) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .aggregate, .scalar_subquery, .exists_subquery, .catalog_tableoid => return,
+                .column => {
+                    if (n.level != 0 or n.relation >= scope.rel_count) return;
+                    if (!primaryKeyGrouped(context, scope, p, user_keys, n.relation)) return;
+                    sortableType(n.ty) catch return;
+                    if (p.key_count == p.keys.len) return;
+                    const copy = try context.pool.add(n.*);
+                    context.node(copy).next = none;
+                    try keyCollation(context, copy, false);
+                    p.keys[p.key_count] = copy;
+                    p.key_count += 1;
+                    return;
+                },
+                else => {},
+            }
+            if (n.window != none) return;
+            try functionalKeys(context, scope, p, user_keys, n.a);
+            try functionalKeys(context, scope, p, user_keys, n.c);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try functionalKeys(context, scope, p, user_keys, item);
+            } else try functionalKeys(context, scope, p, user_keys, n.b);
+        }
+
+        /// Whether every column of FROM item `relation`'s primary key (a
+        /// table's, not deferrable) is a plain GROUP BY key.
+        fn primaryKeyGrouped(context: *const Context, scope: *const Scope, p: *const Plan, user_keys: usize, relation: usize) bool {
+            const table = scope.rels[relation].table orelse return false;
+            const entry = &context.tables[table];
+            if (S.primaryConstraint(entry)) |index| if (entry.constraints[index].deferrable) return false;
+            var single: [1]S.ColumnNumber = undefined;
+            const columns: []const S.ColumnNumber = if (entry.primary_column) |column| blk: {
+                single[0] = @intCast(column);
+                break :blk single[0..1];
+            } else blk: {
+                const index = S.primaryConstraint(entry) orelse return false;
+                if (entry.constraints[index].deferrable) return false;
+                break :blk entry.constraints[index].keyColumns();
+            };
+            if (columns.len == 0) return false;
+            for (columns) |column| {
+                var found = false;
+                for (p.keys[0..@min(user_keys, p.key_count)]) |key| {
+                    const k = context.node(key);
+                    if (k.kind == .column and k.level == 0 and k.relation == relation and k.column == column) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return false;
+            }
+            return true;
         }
 
         fn groupify(context: *const Context, p: *Plan, id: u16) Error!void {
@@ -14354,7 +14577,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const index = try registerAgg(context, p, id);
                     return groupColumn(n, p.key_count + index, n.typmod);
                 },
-                .column, .catalog_tableoid => if (n.level == 0) return error.GroupingError else return,
+                .column, .catalog_tableoid => if (n.level == 0) return ungroupedColumn(context, n, false) else return,
                 .scalar_subquery, .exists_subquery => return,
                 .in_subquery => return groupify(context, p, n.a),
                 else => {},
@@ -15616,7 +15839,7 @@ pub fn Binder(comptime config: types.Config) type {
                 on = try bindNaturalClause(context, scope, item, k, last);
             } else if (item.using.len != 0) {
                 on = try bindUsingClause(context, scope, item, k, last);
-            } else if (item.on != none) on = try bindWhere(context, scope, item.on);
+            } else if (item.on != none) on = try bindCondition(context, scope, item.on, .join_condition);
             p.sources[k].on = on;
             if (p.sources[k].table) |table| if ((item.join == .inner or item.join == .left) and last == k and !p.general_join) {
                 p.sources[k].probe = joinProbe(context, table, on, k);
@@ -16298,6 +16521,8 @@ pub fn Binder(comptime config: types.Config) type {
             p.width = p.count;
             if (q.having != none) {
                 scope.windows=false;
+                scope.clause = .having;
+                defer scope.clause = .none;
                 try typeExpr(context, &scope, q.having);
                 try booleanArgument(context, q.having);
                 p.having = q.having;
@@ -16357,21 +16582,39 @@ pub fn Binder(comptime config: types.Config) type {
             p.rollup=q.rollup;
             p.grouped = q.rollup or p.key_count != 0 or saw or p.having != none or p.grouping_sets != none;
             if (p.grouped) {
+                // Ungrouped columns name their FROM item (query lane).
+                var grouping_context = context.*;
+                grouping_context.grouping_scope = &scope;
+                const gc = &grouping_context;
+                // Columns functionally dependent on a grouped primary key
+                // (check_functional_grouping) group with it.
+                if (!q.rollup and p.grouping_sets == none and user_keys != 0) {
+                    window_def=q.window_defs;
+                    while(window_def!=none) : (window_def=context.pool.windows[window_def].next) {
+                        const spec=&context.pool.windows[window_def];
+                        for(context.pool.partitionOf(spec)) |item| try functionalKeys(context,&scope,p,user_keys,item);
+                        for(context.pool.orderOf(spec)) |key| try functionalKeys(context,&scope,p,user_keys,key.expr);
+                    }
+                    for (p.targets[0..p.count]) |target| try functionalKeys(context, &scope, p, user_keys, target);
+                    try functionalKeys(context, &scope, p, user_keys, p.having);
+                    for (order_refs[0..q.order_count]) |ref| if (ref == .expr) try functionalKeys(context, &scope, p, user_keys, ref.expr);
+                    for (on_refs[0..q.distinct_on_count]) |ref| if (ref == .expr) try functionalKeys(context, &scope, p, user_keys, ref.expr);
+                }
                 window_def=q.window_defs;
                 while(window_def!=none) : (window_def=context.pool.windows[window_def].next) {
                     const spec=&context.pool.windows[window_def];
-                    for(context.pool.partitionOf(spec)) |item| try groupify(context,p,item);
-                    for(context.pool.orderOf(spec)) |key| try groupify(context,p,key.expr);
+                    for(context.pool.partitionOf(spec)) |item| try groupify(gc,p,item);
+                    for(context.pool.orderOf(spec)) |key| try groupify(gc,p,key.expr);
                 }
                 p.window_aggregate_count=p.agg_count;
-                for (p.targets[0..p.count]) |target| try groupify(context, p, target);
-                try groupify(context, p, p.having);
-                for (order_refs[0..q.order_count]) |ref| if (ref == .expr) groupify(context, p, ref.expr) catch |err| {
+                for (p.targets[0..p.count]) |target| try groupify(gc, p, target);
+                try groupify(gc, p, p.having);
+                for (order_refs[0..q.order_count]) |ref| if (ref == .expr) groupify(gc, p, ref.expr) catch |err| {
                     // A sort key outside the select list of a DISTINCT bound
                     // as GROUP BY is DISTINCT's error, not GROUP BY's.
                     return if (distinct_grouped and err == error.GroupingError) error.InvalidColumnReference else err;
                 };
-                for (on_refs[0..q.distinct_on_count]) |ref| if (ref == .expr) try groupify(context, p, ref.expr);
+                for (on_refs[0..q.distinct_on_count]) |ref| if (ref == .expr) try groupify(gc, p, ref.expr);
                 for (0..p.count) |column| {
                     p.tys[column] = context.node(p.targets[column]).ty;
                     p.typmods[column] = outputTypmod(context, p.targets[column]);

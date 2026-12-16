@@ -1,0 +1,147 @@
+//! Query-lane semantics (regression round 2): GROUP BY errors and
+//! functional dependency on primary keys, aggregate / window placement
+//! errors, and RANGE frames with offsets over float, numeric and
+//! date/time keys (PostgreSQL's in_range).
+const std = @import("std");
+const sql = @import("sql");
+const DB = sql.Database(.{ .tables = 4, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
+var db: DB = .{};
+var result: DB.Result = .{};
+var assertions: usize = 0;
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) return error.QueryLaneContractFailed;
+}
+
+/// Rows formatted as `a|b|...`, one string per row.
+fn rows(source: []const u8, expected: []const []const u8) !void {
+    db.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+    if (result.row_count != expected.len) std.debug.print("{s}: {d} rows, want {d}\n", .{ source, result.row_count, expected.len });
+    try check(result.row_count == expected.len);
+    for (expected, 0..) |wanted, i| {
+        var line: [512]u8 = undefined;
+        var used: usize = 0;
+        for (result.row(i)[0..result.column_count], 0..) |*cell, column| {
+            if (column != 0) {
+                line[used] = '|';
+                used += 1;
+            }
+            var buffer: [DB.Io.format_bytes]u8 = undefined;
+            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, &db.session, &buffer);
+            @memcpy(line[used..][0..text.len], text);
+            used += text.len;
+        }
+        if (!std.mem.eql(u8, line[0..used], wanted)) std.debug.print("{s}: row {d} got {s} want {s}\n", .{ source, i, line[0..used], wanted });
+        try check(std.mem.eql(u8, line[0..used], wanted));
+    }
+}
+
+/// The statement fails with `message` (and its position and hint when given).
+fn fails(source: []const u8, message: []const u8, at: ?[]const u8, hint: ?[]const u8) !void {
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidSqlAccepted;
+    } else |err| {
+        const described = db.messages.describes(err);
+        const got = if (described) db.messages.text(.message) else @errorName(err);
+        if (!std.mem.eql(u8, got, message)) std.debug.print("{s}: got \"{s}\" want \"{s}\"\n", .{ source, got, message });
+        try check(std.mem.eql(u8, got, message));
+        if (at) |marker| {
+            const offset = std.mem.indexOf(u8, source, marker).?;
+            if (db.messages.position != offset + 1) std.debug.print("{s}: position {d} want {d}\n", .{ source, db.messages.position, offset + 1 });
+            try check(db.messages.position == offset + 1);
+        }
+        if (hint) |wanted| try check(std.mem.eql(u8, db.messages.text(.hint), wanted));
+    }
+    try check(db.usage().transactions == 0);
+}
+
+fn grouping() !void {
+    try db.execute("CREATE TABLE g(a INTEGER, b INTEGER, c TEXT)", &result);
+    try db.execute("INSERT INTO g VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'z')", &result);
+    try fails("SELECT a, count(*) FROM g GROUP BY b", "column \"g.a\" must appear in the GROUP BY clause or be used in an aggregate function", "a, count", null);
+    try fails("SELECT g2.c FROM g AS g2 GROUP BY g2.b", "column \"g2.c\" must appear in the GROUP BY clause or be used in an aggregate function", "g2.c FROM", null);
+    try fails("SELECT b FROM g GROUP BY 3", "GROUP BY position 3 is not in select list", "3", null);
+    try fails("SELECT percentile_disc(a) WITHIN GROUP (ORDER BY b) FROM g GROUP BY b", "column \"g.a\" must appear in the GROUP BY clause or be used in an aggregate function", "a) WITHIN", null);
+    try check(std.mem.eql(u8, db.messages.text(.detail), "Direct arguments of an ordered-set aggregate must use only grouped columns."));
+    // Functional dependency: the primary key determines the other columns.
+    try db.execute("CREATE TABLE fd(id INTEGER PRIMARY KEY, name TEXT, v INTEGER)", &result);
+    try db.execute("CREATE TABLE fd_item(fd_id INTEGER, n INTEGER)", &result);
+    try db.execute("INSERT INTO fd VALUES (1, 'one', 10), (2, 'two', 20)", &result);
+    try db.execute("INSERT INTO fd_item VALUES (1, 5), (1, 6), (2, 7)", &result);
+    try rows("SELECT id, name, v, count(*) FROM fd GROUP BY id ORDER BY id", &.{ "1|one|10|1", "2|two|20|1" });
+    try rows("SELECT fd.id, fd.name, sum(i.n) FROM fd JOIN fd_item i ON i.fd_id = fd.id GROUP BY fd.id ORDER BY 1", &.{ "1|one|11", "2|two|7" });
+    try rows("SELECT name FROM fd GROUP BY id HAVING v > 15", &.{"two"});
+    try fails("SELECT fd.name, i.n FROM fd JOIN fd_item i ON i.fd_id = fd.id GROUP BY fd.id", "column \"i.n\" must appear in the GROUP BY clause or be used in an aggregate function", "i.n FROM", null);
+    try fails("SELECT id, name FROM fd GROUP BY name", "column \"fd.id\" must appear in the GROUP BY clause or be used in an aggregate function", "id, name", null);
+}
+
+fn placement() !void {
+    try fails("SELECT * FROM g WHERE row_number() OVER (ORDER BY a) < 10", "window functions are not allowed in WHERE", "row_number", null);
+    try fails("SELECT * FROM g JOIN fd ON row_number() OVER (ORDER BY a) < 10", "window functions are not allowed in JOIN conditions", "row_number", null);
+    try fails("SELECT count(*) FROM g GROUP BY rank() OVER (ORDER BY a)", "window functions are not allowed in GROUP BY", "rank", null);
+    try fails("SELECT rank() OVER (ORDER BY rank() OVER (ORDER BY a)) FROM g", "window functions are not allowed in window definitions", "rank() OVER (ORDER BY a)", null);
+    try fails("DELETE FROM g RETURNING rank() OVER (ORDER BY a)", "window functions are not allowed in RETURNING", "rank", null);
+    try fails("SELECT * FROM g WHERE sum(a) > 1", "aggregate functions are not allowed in WHERE", "sum", null);
+    try fails("SELECT * FROM g JOIN fd ON max(a) = 1", "aggregate functions are not allowed in JOIN conditions", "max", null);
+    try fails("SELECT sum(max(a)) FROM g", "aggregate function calls cannot be nested", "max", null);
+    try fails("SELECT sum(rank() OVER (ORDER BY a)) FROM g", "aggregate function calls cannot contain window function calls", "rank", null);
+    try fails("SELECT count(*) FILTER (WHERE sum(a) > 0) FROM g", "aggregate functions are not allowed in FILTER", "sum(a) >", null);
+    try db.execute("SELECT * FROM g", &result);
+    try check(result.row_count == 3);
+}
+
+fn ranges() !void {
+    try db.execute("CREATE TABLE r(id INTEGER, f FLOAT8, n NUMERIC, d DATE, ts TIMESTAMP, t TIME, iv INTERVAL)", &result);
+    try db.execute(
+        \\INSERT INTO r VALUES
+        \\ (1, 1.0, 1.5, '2020-01-01', '2020-01-01 00:00', '10:00', '1 day'),
+        \\ (2, 1.5, 2.0, '2020-01-03', '2020-01-01 12:00', '11:00', '2 days'),
+        \\ (3, 3.0, 4.5, '2020-02-01', '2020-01-03 00:00', '12:30', '5 days'),
+        \\ (4, 'NaN', 'NaN', 'infinity', 'infinity', '23:30', '1 month'),
+        \\ (5, NULL, NULL, NULL, NULL, NULL, NULL)
+    , &result);
+    try rows("SELECT id, sum(id) OVER (ORDER BY f RANGE BETWEEN 0.5 PRECEDING AND 1 FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY f DESC RANGE BETWEEN 1 PRECEDING AND 0.5 FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY f RANGE BETWEEN 'inf' PRECEDING AND CURRENT ROW) FROM r ORDER BY id", &.{ "1|1", "2|3", "3|6", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY n RANGE BETWEEN CURRENT ROW AND 'infinity' FOLLOWING) FROM r ORDER BY id", &.{ "1|6", "2|5", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY d RANGE BETWEEN '2 days' PRECEDING AND CURRENT ROW) FROM r ORDER BY id", &.{ "1|1", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY d RANGE BETWEEN CURRENT ROW AND 'infinity' FOLLOWING) FROM r ORDER BY id", &.{ "1|10", "2|9", "3|7", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY ts RANGE BETWEEN '12 hours' PRECEDING AND '12 hours' FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY t RANGE BETWEEN '1 hour' PRECEDING AND '1 hour' FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY t RANGE BETWEEN CURRENT ROW AND '10 hours' FOLLOWING) FROM r ORDER BY id", &.{ "1|6", "2|5", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY iv RANGE BETWEEN '1 day' PRECEDING AND '1 day' FOLLOWING) FROM r ORDER BY id", &.{ "1|3", "2|3", "3|3", "4|4", "5|5" });
+    try rows("SELECT id, sum(id) OVER (ORDER BY iv DESC RANGE BETWEEN '3 days' PRECEDING AND CURRENT ROW) FROM r ORDER BY id", &.{ "1|3", "2|5", "3|3", "4|4", "5|5" });
+    try fails("SELECT sum(id) OVER (ORDER BY n RANGE BETWEEN 1 PRECEDING AND 1.1::float8 FOLLOWING) FROM r", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type numeric and offset type double precision", "1.1::", "Cast the offset value to an appropriate type.");
+    try fails("SELECT sum(id) OVER (ORDER BY d RANGE BETWEEN 1 PRECEDING AND 2 FOLLOWING) FROM r", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type date and offset type integer", "1 PRECEDING", "Cast the offset value to an appropriate type.");
+    try fails("SELECT sum(id) OVER (ORDER BY id RANGE BETWEEN '1 year'::interval PRECEDING AND CURRENT ROW) FROM r", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type integer and offset type interval", "'1 year'", "Cast the offset value to an appropriate type.");
+    try fails("SELECT sum(id) OVER (ORDER BY f, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM r", "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column", "(ORDER", null);
+    try fails("SELECT sum(id) OVER (ORDER BY 'a'::text RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM r", "RANGE with offset PRECEDING/FOLLOWING is not supported for column type text", "1 PRECEDING", null);
+    try fails("SELECT sum(id) OVER (PARTITION BY id GROUPS 1 PRECEDING) FROM r", "GROUPS mode requires an ORDER BY clause", "(PARTITION", null);
+    try fails("SELECT sum(id) OVER (ORDER BY f RANGE BETWEEN -1 PRECEDING AND CURRENT ROW) FROM r", "invalid preceding or following size in window function", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY f RANGE BETWEEN 'NaN' PRECEDING AND CURRENT ROW) FROM r", "invalid preceding or following size in window function", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY d RANGE BETWEEN '-1 day' PRECEDING AND CURRENT ROW) FROM r", "invalid preceding or following size in window function", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN -1 PRECEDING AND CURRENT ROW) FROM r", "frame starting offset must not be negative", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND -1 FOLLOWING) FROM r", "frame ending offset must not be negative", null, null);
+    try fails("SELECT sum(id) OVER (ORDER BY id ROWS BETWEEN NULL PRECEDING AND CURRENT ROW) FROM r", "frame starting offset must not be null", null, null);
+    // UNBOUNDED is a frame keyword only before PRECEDING / FOLLOWING.
+    try fails("SELECT sum(x) OVER (ROWS BETWEEN unbounded.x PRECEDING AND CURRENT ROW) FROM (VALUES (1)) AS unbounded(x)", "argument of ROWS must not contain variables", "unbounded.x", null);
+    try rows("SELECT id, sum(id) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM r ORDER BY id", &.{ "1|1", "2|3", "3|6", "4|10", "5|15" });
+}
+
+fn fixedClock() ?i64 {
+    return 830000000000000;
+}
+
+pub fn main() !void {
+    db.session.clock = &fixedClock;
+    try grouping();
+    try placement();
+    try ranges();
+    std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
+}

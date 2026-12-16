@@ -6916,6 +6916,7 @@ pub fn Parser(comptime config: types.Config) type {
             if(allow_bare and !self.isSymbol(.lparen)) {
                 spec.base=try self.identifier();spec.direct=true;return @intCast(index);
             }
+            spec.location=@intCast(self.current.start);
             try self.expectSymbol(.lparen);
             if((self.current.kind==.word or self.current.kind==.quoted_word) and !self.isWord("PARTITION") and !self.isWord("ORDER") and !self.isWord("ROWS") and !self.isWord("RANGE") and !self.isWord("GROUPS")) spec.base=try self.identifier();
                 // Keys collect here and enter the pool together (a key may
@@ -6962,8 +6963,17 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.rparen);return @intCast(index);
         }
 
+        /// UNBOUNDED is a frame keyword only before PRECEDING or FOLLOWING;
+        /// otherwise it starts an offset expression (a column, parameter
+        /// or function named unbounded).
+        fn unboundedKeyword(next: lexer.Token) bool {
+            if (next.kind != .word) return false;
+            return next.keyword == .preceding or next.keyword == .following;
+        }
+
         fn frameBound(self:*Self,owner:u16) Error!Ast.FrameBound {
-            if(try self.takeWord("UNBOUNDED")) {
+            if(self.isWord("UNBOUNDED") and unboundedKeyword(try self.peek())) {
+                try self.advance();
                 if(try self.takeWord("PRECEDING")) return .{.kind=.unbounded_preceding};
                 try self.expectWord("FOLLOWING");return .{.kind=.unbounded_following};
             }
