@@ -2470,6 +2470,12 @@ pub fn Database(comptime config: Config) type {
                 return db.enumLabelText(type_oid, key, out, db.detachedEnumSnapshot(self.snapshot));
             }
 
+            fn readEnumOid(ptr: *anyopaque, type_oid: u32, key: u64) Error!u32 {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return error.InvalidParameterValue;
+                return db.enumOidOf(type_oid, key, db.detachedEnumSnapshot(self.snapshot));
+            }
+
             fn readEnumKey(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
                 const self: *Context = @ptrCast(@alignCast(ptr));
                 const db = self.database orelse return error.InvalidParameterValue;
@@ -2509,7 +2515,7 @@ pub fn Database(comptime config: Config) type {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
                 self.installComposites();
-                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey};
+                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey,.enum_oid=&readEnumOid};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;
                 try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
@@ -11995,6 +12001,19 @@ pub fn Database(comptime config: Config) type {
         fn enumLabelHook(ptr: *anyopaque, type_oid: u32, key: u64, out: []u8) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             return self.enumLabelText(type_oid, key, out, self.enumSnapshot());
+        }
+
+        fn enumOidHook(ptr: *anyopaque, type_oid: u32, key: u64) Error!u32 {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            return self.enumOidOf(type_oid, key, self.enumSnapshot());
+        }
+
+        /// The pg_enum OID of the label with sort key `key`.
+        fn enumOidOf(self: *const Self, type_oid: u32, key: u64, snap: Snapshot) Error!u32 {
+            const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
+            var entries = object.enumEntries();
+            while (entries.next()) |entry| if (entry.key == key) return entry.oid;
+            return error.InternalError;
         }
 
         fn enumKeyHook(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
@@ -25114,7 +25133,7 @@ pub fn Database(comptime config: Config) type {
             self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .role_name = &postgresRoleName };
             self.session.sequences = &self.output_hook;
             // Enum labels format after the statement too (domains lane).
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_oid = &enumOidHook };
             self.session.domains = &self.domain_hook;
         }
 
@@ -25140,7 +25159,7 @@ pub fn Database(comptime config: Config) type {
             self.session.prng = &self.sessionState().prng;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
             self.session.routines = &self.routine_hook;
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_oid = &enumOidHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
             self.session.routine_frame = null;
@@ -36096,7 +36115,7 @@ pub fn Database(comptime config: Config) type {
         fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
             // Enum labels and domains resolve while binding (domains lane).
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_oid = &enumOidHook };
             self.session.domains = &self.domain_hook;
             if (R.classify(source)) |kind| {
                 var routine: R.Statement = undefined;

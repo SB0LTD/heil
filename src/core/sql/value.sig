@@ -180,6 +180,8 @@ pub const DomainHook = struct {
     /// when it has no such label, 55P04 for a label this transaction added
     /// to an older type).
     enum_key: *const fn (ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64,
+    /// The pg_enum OID of an enum value (hashenum); null: unavailable.
+    enum_oid: ?*const fn (ptr: *anyopaque, type_oid: u32, key: u64) Error!u32 = null,
 };
 
 /// A value becoming a value of user type `oid` (a domain or a domain's

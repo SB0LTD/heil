@@ -18,6 +18,7 @@ const bit_string = @import("bit_string.sig");
 const float_special = @import("float_special.sig");
 const hash = @import("hash_func.sig");
 const numeric = @import("numeric.sig");
+const jsonb = @import("jsonb.sig");
 const unicode = @import("unicode");
 const Error = types.Error;
 const Fn = builtin.Fn;
@@ -816,6 +817,52 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .integer = @as(i32, @bitCast(@as(u32, @truncate(value)))) };
         }
 
+        /// JB_FARRAY / JB_FOBJECT as jsonb_hash (32-bit) or
+        /// jsonb_hash_extended (both halves) folds them.
+        fn jsonbContainerFlag(tag: jsonb.Tag, extended: bool) u64 {
+            const flag: u64 = if (tag == .array) 0x40000000 else 0x20000000;
+            return if (extended) (flag << 32) | flag else flag;
+        }
+
+        /// JsonbHashScalarValue[Extended] over every scalar, key and
+        /// container start of the value at `at`.
+        fn jsonbHashValue(ctx: *const E.Context, bytes: []const u8, at: usize, state: *u64, seed: u64, extended: bool) Error!void {
+            const tag: jsonb.Tag = @enumFromInt(bytes[at]);
+            switch (tag) {
+                .array, .object => {
+                    state.* ^= jsonbContainerFlag(tag, extended);
+                    var members = jsonb.Members.init(bytes, at);
+                    while (members.next()) |member| {
+                        if (tag == .object) jsonbFold(state, if (extended) hash.bytesExtended(member.key, seed) else hash.bytesExtended(member.key, 0), extended);
+                        try jsonbHashValue(ctx, bytes, member.value, state, seed, extended);
+                    }
+                },
+                .null_value => jsonbFold(state, if (extended) seed +% 1 else 1, extended),
+                .true_value, .false_value => {
+                    const flag: u32 = if (tag == .true_value) 0x02 else 0x04;
+                    jsonbFold(state, if (extended and seed != 0) hash.uint32Extended(flag, seed) else flag, extended);
+                },
+                .string => jsonbFold(state, hash.bytesExtended(jsonb.stringAt(bytes, at), if (extended) seed else 0), extended),
+                .number => {
+                    const cell: V.Cell = .{ .numeric = jsonb.numberAt(bytes, at) };
+                    var buffer: [Io.format_bytes]u8 = undefined;
+                    const text = try Io.format(&cell, false, ctx.session, &buffer);
+                    jsonbFold(state, hash.numericExtended(text, if (extended) seed else 0), extended);
+                },
+            }
+        }
+
+        /// pg_rotate_left32 (or ROTATE_HIGH_AND_LOW_32BITS) then xor.
+        fn jsonbFold(state: *u64, value: u64, extended: bool) void {
+            if (extended) {
+                state.* = ((state.* << 1) & 0xfffffffefffffffe) | ((state.* >> 31) & 0x100000001);
+                state.* ^= value;
+            } else {
+                const low: u32 = @truncate(state.*);
+                state.* = std.math.rotl(u32, low, 1) ^ @as(u32, @truncate(value));
+            }
+        }
+
         /// The extended hash of `cell` (a value of `ty`) under `seed`; its
         /// low 32 bits under seed 0 are the standard hash.
         fn hashValue(ctx: *const E.Context, cell: *const V.Cell, ty: types.Type, seed: u64, extended: bool) Error!u64 {
@@ -826,7 +873,12 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     .int8 => hash.int8Extended(v, seed),
                     else => hash.uint32Extended(@truncate(@as(u64, @bitCast(v))), seed),
                 },
-                .enum_value => |v| return hash.uint32Extended(@truncate(v.key ^ v.type_oid), seed),
+                // hashenum: the label's pg_enum OID (hash_uint32).
+                .enum_value => |v| {
+                    const hook = ctx.session.domains orelse return error.UnsupportedStatement;
+                    const label_oid = hook.enum_oid orelse return error.UnsupportedStatement;
+                    return hash.uint32Extended(try label_oid(hook.ptr, v.type_oid, v.key), seed);
+                },
                 .boolean => |v| return hash.uint32Extended(@intFromBool(v), seed),
                 .pg_internal_char => |v| return hash.uint32Extended(@bitCast(@as(i32, @as(i8, @bitCast(v)))), seed),
                 .float4 => |v| return hash.float8Extended(v, seed),
@@ -863,8 +915,17 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     return hash.numericExtended(text, seed);
                 },
                 .jsonb => |*v| {
-                    // The canonical binary form: equal documents hash alike.
-                    return hash.bytesExtended(v.slice(), seed);
+                    // jsonb_hash / jsonb_hash_extended: the iterator's tokens
+                    // folded in document order (an empty root container: 0).
+                    const bytes = v.slice();
+                    if (bytes.len == 0) return 0;
+                    const tag = jsonb.tagOf(bytes);
+                    if ((tag == .array or tag == .object) and jsonb.countAt(bytes, 0) == 0) return 0;
+                    var state: u64 = 0;
+                    // A top-level scalar is a one-element raw scalar array.
+                    if (tag != .array and tag != .object) state ^= jsonbContainerFlag(.array, extended);
+                    try jsonbHashValue(ctx, bytes, 0, &state, seed, extended);
+                    return state;
                 },
                 .array => |*v| {
                     var reader = V.Arrays.Reader.init(v.slice());

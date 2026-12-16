@@ -8238,7 +8238,16 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .binary => {
                     const symbol = operatorSymbol(n.op) orelse return err;
+                    if (n.op == .add and context.node(n.a).ty == .time and context.node(n.b).ty == .time) {
+                        // time + interval, date + time and interval + time
+                        // all take (time, time) through time -> interval
+                        // (oper_select_candidate: 42725).
+                        const ambiguous = if (n.text.start != 0 and n.text.end == 0) failAt(context, error.AmbiguousFunction, n.text.start - 1) else fail(context, error.AmbiguousFunction);
+                        return ambiguous.message("operator is not unique: time without time zone + time without time zone", .{})
+                            .hint("Could not choose a best candidate operator. You might need to add explicit type casts.", .{}).raise();
+                    }
                     const builder = if (n.text.start != 0 and n.text.end == 0) failAt(context, err, n.text.start - 1) else fail(context, err);
+
                     _ = builder.message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(context.node(n.a).ty), symbol, typeDisplayName(context.node(n.b).ty) })
                         .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
                 },
@@ -13710,8 +13719,10 @@ pub fn Binder(comptime config: types.Config) type {
             const width = q.count;
             var targets: [config.columns]ast.Type = @splat(.unknown);
             var typmods: [config.columns]i32 = @splat(-1);
+            var enum_seen: [config.columns]bool = @splat(false);
             var row = q.values;
             var first = true;
+
             while (row != none) : (row = context.node(row).next) {
                 var item = context.node(row).b;
                 var column: usize = 0;
@@ -13720,7 +13731,13 @@ pub fn Binder(comptime config: types.Config) type {
                     const ty = context.node(item).ty;
                     try unifyInto(&targets[column], ty);
                     const typmod = outputTypmod(context, item);
-                    if (first) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
+                    if (types.enumType(ty)) {
+                        // An enum column's type is its typed rows' (an
+                        // untyped row reads as a label of it).
+                        if (!enum_seen[column]) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
+                        enum_seen[column] = true;
+
+                    } else if (types.enumType(targets[column]) and ty == .unknown) {} else if (first) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
                     column += 1;
                 }
                 first = false;
@@ -13743,10 +13760,13 @@ pub fn Binder(comptime config: types.Config) type {
                     const target = targets[column];
                     const ty = context.node(item).ty;
                     var converted = item;
-                    if (ty == .unknown) {
+                    if (ty == .unknown and types.enumType(target) and typmods[column] > 0) {
+                        converted = try convert(context, item, target, typmods[column], .implicit);
+                    } else if (ty == .unknown) {
                         try coerce(context, item, target);
                         typmods[column] = -1;
                     } else if (ty != target) {
+
                         typmods[column] = -1;
                         if (!(value.integral(ty) and value.integral(target))) converted = try convert(context, item, target, -1, .implicit);
                     }
