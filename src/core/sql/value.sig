@@ -1985,9 +1985,23 @@ pub fn Io(comptime config: types.Config) type {
             return error.DatetimeFieldOverflow;
         }
 
+        /// float_overflow_error / float_underflow_error (22003).
+        pub noinline fn floatRangeFailure(session: *const Session, underflow: bool) Error {
+            const report = session.report orelse return error.NumericValueOutOfRange;
+            _ = report.begin(error.NumericValueOutOfRange).message("value out of range: {s}", .{if (underflow) "underflow" else "overflow"});
+            return error.NumericValueOutOfRange;
+        }
+
+        /// A float operator's range error: overflow when the raw result is
+        /// infinite, underflow when it is zero (division by zero is kept).
+        noinline fn floatOpFailure(session: *const Session, err: Error, raw: anytype) Error {
+            if (err != error.NumericValueOutOfRange) return err;
+            return floatRangeFailure(session, !float_text.isInf(raw));
+        }
+
         /// int84 / int42 ...: `smallint out of range` and its kin for the
         /// client (messages lane; off the cast's own frame).
-        noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
+        pub noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
             const report = session.report orelse return err;
             const text = switch (to) {
                 .int2 => "smallint out of range",
@@ -2188,20 +2202,20 @@ pub fn Io(comptime config: types.Config) type {
                         const range = integerRange(to);
                         break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return integerRangeFailure(session, if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow, to) };
                     },
-                    .text => |*value| try parse(to, -1, value.slice(), session),
+                    .text => |*value| parse(to, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, to, value.slice()),
                     // bittoint4 / bittoint8.
                     .bits => |*value| V.Cell{ .integer = try value.toInteger(if (to == .int4) 32 else 64) },
                     else => return error.CannotCoerce,
                 },
                 .oid, .xid => switch (cell) {
                     .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else checkedInteger(value, .oid) catch |err| return integerRangeFailure(session, err, to) },
-                    .text => |*value| try parse(.oid, -1, value.slice(), session),
+.text => |*value| parse(.oid, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, to, value.slice()),
                     else => return error.CannotCoerce,
                 },
                 .boolean => switch (cell) {
                     .integer => |value| V.Cell{ .boolean = value != 0 },
                     .boolean => cell,
-                    .text => |*value| V.Cell{ .boolean = try expr.parseBoolean(value.slice()) },
+                    .text => |*value| parse(.boolean, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, .boolean, value.slice()),
                     else => return error.CannotCoerce,
                 },
                 .mysql_bigint_unsigned => switch (cell) {
@@ -2229,8 +2243,8 @@ pub fn Io(comptime config: types.Config) type {
                     .float4 => cell,
                     .float8 => |value| blk: {
                         const narrowed: f32 = @floatCast(value);
-                        if (float_text.isInf(narrowed) and !float_text.isInf(value)) return error.NumericValueOutOfRange;
-                        if (narrowed == 0 and value != 0) return error.NumericValueOutOfRange;
+                        if (float_text.isInf(narrowed) and !float_text.isInf(value)) return floatRangeFailure(session, false);
+                        if (narrowed == 0 and value != 0) return floatRangeFailure(session, true);
                         break :blk V.Cell{ .float4 = narrowed };
                     },
                     .text => |*value| try parse(.float4, -1, value.slice(), session),
@@ -2469,14 +2483,14 @@ pub fn Io(comptime config: types.Config) type {
         /// both sides to the operator's type) and the datetime operators.
         pub fn arithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, result: Type, session: *const Session) Error!V.Cell {
             if (try timeArithmetic(op, left, right, session)) |cell| return cell;
-            if (try moneyArithmetic(op, left, right)) |cell| return cell;
+            if (moneyArithmetic(op, left, right) catch |err| return moneyFailure(session, err)) |cell| return cell;
             if (try lsnArithmetic(op, left, right)) |cell| return cell;
             if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right);
             switch (left.*) {
                 .integer => |a| switch (right.*) {
                     .integer => |b| {
-                        const value = try expr.arithmetic(op, .int8, a, b);
-                        return .{ .integer = try checkedInteger(value, result) };
+                        const value = expr.arithmetic(op, .int8, a, b) catch |err| return integerRangeFailure(session, err, if (integral(result)) result else .int8);
+                        return .{ .integer = checkedInteger(value, result) catch |err| return integerRangeFailure(session, err, result) };
                     },
                     .date => |b| return .{ .date = try temporal.datePlusDays(b, a) },
                     else => {},
@@ -2496,20 +2510,20 @@ pub fn Io(comptime config: types.Config) type {
                 .float8 => |a| {
                     const b = right.float8;
                     return .{ .float8 = switch (op) {
-                        .add => try F8.add(a, b),
-                        .sub => try F8.sub(a, b),
-                        .mul => try F8.mul(a, b),
-                        .div => try F8.div(a, b),
+                        .add => F8.add(a, b) catch |err| return floatOpFailure(session, err, a + b),
+                        .sub => F8.sub(a, b) catch |err| return floatOpFailure(session, err, a - b),
+                        .mul => F8.mul(a, b) catch |err| return floatOpFailure(session, err, a * b),
+                        .div => F8.div(a, b) catch |err| return floatOpFailure(session, err, if (b == 0) 0 else a / b),
                         else => return error.UndefinedFunction,
                     } };
                 },
                 .float4 => |a| {
                     const b = right.float4;
                     return .{ .float4 = switch (op) {
-                        .add => try F4.add(a, b),
-                        .sub => try F4.sub(a, b),
-                        .mul => try F4.mul(a, b),
-                        .div => try F4.div(a, b),
+                        .add => F4.add(a, b) catch |err| return floatOpFailure(session, err, a + b),
+                        .sub => F4.sub(a, b) catch |err| return floatOpFailure(session, err, a - b),
+                        .mul => F4.mul(a, b) catch |err| return floatOpFailure(session, err, a * b),
+                        .div => F4.div(a, b) catch |err| return floatOpFailure(session, err, if (b == 0) 0 else a / b),
                         else => return error.UndefinedFunction,
                     } };
                 },
@@ -2620,6 +2634,17 @@ pub fn Io(comptime config: types.Config) type {
 
         /// MONEY operators (cash.c): money +- money, money * / integer or
         /// float8, number * money and money / money (float8).
+        /// cash.c's overflow message (22003).
+        noinline fn moneyFailure(session: *const Session, err: Error) Error {
+            switch (err) {
+                error.NumericValueOutOfRange, error.IntegerOverflow => {
+                    if (session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("money out of range", .{});
+                    return error.NumericValueOutOfRange;
+                },
+                else => return err,
+            }
+        }
+
         fn moneyArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!?V.Cell {
             switch (left.*) {
                 .money => |a| switch (right.*) {

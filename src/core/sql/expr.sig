@@ -1715,7 +1715,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const right = try evalRef(ctx, n.b, &right_value);
                     if (left.* == .null_value or right.* == .null_value) return .null_value;
                     if (left.* == .integer and right.* == .integer and value_module.integral(n.ty))
-                        return .{ .integer = try arithmetic(n.op, n.ty, left.integer, right.integer) };
+                        return .{ .integer = arithmetic(n.op, n.ty, left.integer, right.integer) catch |err| return integerFailure(ctx, err, n.ty) };
                     if (n.ty == .interval and (n.op == .mul or n.op == .div)) {
                         const span = if (left.* == .interval) left.interval else right.interval;
                         const factor = if (left.* == .interval) right.float8 else left.float8;
@@ -1723,6 +1723,13 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     return Io.arithmetic(n.op, left, right, n.ty, ctx.session);
 
+        }
+
+        /// int2/int4/int8 arithmetic overflow: `smallint out of range`
+        /// and its kin (division by zero keeps its own message).
+        noinline fn integerFailure(ctx: *const Context, err: Error, ty: ast.Type) Error {
+            if (err != error.IntegerOverflow and err != error.NumericValueOutOfRange) return err;
+            return Io.integerRangeFailure(ctx.session, err, ty);
         }
 
         fn evalBinaryGeneral(ctx: *const Context, n: *const ast.Node, id: u16) Error!V.Cell {
@@ -2179,8 +2186,8 @@ pub fn Eval(comptime config: types.Config) type {
                         .sqrt=>blk:{if(argument.float8<0) return negativeRoot(ctx, error.InvalidArgumentForPowerFunction);break :blk @sqrt(argument.float8);},
                         .abs=>@abs(argument.float8),.ceil=>@ceil(argument.float8),.floor=>@floor(argument.float8),.trunc=>@trunc(argument.float8),
                         .sign=>if(argument.float8>0) @as(f64,1) else if(argument.float8<0) -1 else 0,else=>unreachable}};
-                    if(argument.integer==(-0x7fffffffffffffff-1)) return error.IntegerOverflow;
-                    return .{.integer=try checkRange(if(argument.integer<0) -argument.integer else argument.integer,n.ty)};
+                    if(argument.integer==(-0x7fffffffffffffff-1)) return integerFailure(ctx, error.IntegerOverflow, n.ty);
+                    return .{.integer=checkRange(if(argument.integer<0) -argument.integer else argument.integer,n.ty) catch |err| return integerFailure(ctx, err, n.ty)};
                 },
                 .round => {
                     const argument = try eval(ctx, n.b);
@@ -2745,6 +2752,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (value == .null_value) return .null_value;
                     if (n.op == .pos) return value;
                     if (n.op == .bit_not) return .{ .integer = try checkRange(~value.integer, n.ty) };
+                    if (value == .integer) return Io.negate(&value, n.ty) catch |err| return integerFailure(ctx, err, n.ty);
                     return Io.negate(&value, n.ty);
                 },
                 .binary => unreachable,

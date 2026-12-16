@@ -115,8 +115,14 @@ pub fn Parser(comptime config: types.Config) type {
                     .unterminated_identifier => .unterminated_identifier,
                     .unterminated_dollar => .unterminated_dollar,
                     .unterminated_comment => .unterminated_comment,
+                    .numeric_junk => .numeric_junk,
+                    .parameter_junk => .parameter_junk,
+                    .invalid_hexadecimal => .invalid_hexadecimal,
+                    .invalid_octal => .invalid_octal,
+                    .invalid_binary => .invalid_binary,
                     else => .token,
                 };
+                if (@intFromEnum(failure) >= @intFromEnum(lexer.ScanFailure.numeric_junk)) pool.syntax_end = self.tokens.failure_end;
                 if (pool.syntax_kind == .token) {
                     // The offending bytes up to the next space.
                     var end = @min(self.tokens.token_start + 1, self.source.len);
@@ -5953,15 +5959,33 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn multiplicativeTail(self: *Self, initial: u16) Error!u16 {
-            var left = initial;
+            var left = try self.exponentTail(initial);
             var runs: Runs = .{};
             while (self.isSymbol(.star) or self.isSymbol(.slash) or self.isSymbol(.percent)) {
                 const op: ast.Op = if (self.isSymbol(.star)) .mul else if (self.isSymbol(.slash)) .div else .mod;
                 try self.advance();
-                const right = try self.atZone();
+                const right = try self.exponentTail(try self.atZone());
                 left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
             }
             return runs.finish(self, left);
+        }
+
+        /// `a ^ b` (left-associative, tighter than `*`, looser than AT
+        /// TIME ZONE): power(a, b) as an unnamed call (?column?).
+        fn exponentTail(self: *Self, initial: u16) Error!u16 {
+            var left = initial;
+            while (self.mode == .standard and self.isSymbol(.caret)) {
+                try self.enter();
+                defer self.leave();
+                try self.advance();
+                const right = try self.atZone();
+                self.pool.nodes[left].next = right;
+                const call = try self.pool.add(.{ .kind = .function, .func = .power, .b = left });
+                try self.pool.raise(call, left);
+                try self.pool.raise(call, right);
+                left = call;
+            }
+            return left;
         }
 
         /// `x AT TIME ZONE z` binds tighter than `*` and looser than COLLATE.
@@ -6109,6 +6133,23 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 const operand = try self.additive();
                 return self.pool.add(.{ .kind = .unary, .op = op, .a = operand });
+            }
+            // Numeric prefix operators @ |/ ||/ (abs, sqrt, cbrt) bind
+            // like the generic Op as well: unnamed calls (?column?).
+            const numeric_prefix: ?ast.Func = if (self.mode != .standard or self.current.kind != .symbol) null else switch (self.current.symbol) {
+                .at_sign => .abs,
+                .root => .sqrt,
+                .cube_root => .cbrt,
+                else => null,
+            };
+            if (numeric_prefix) |func| {
+                try self.enter();
+                defer self.leave();
+                try self.advance();
+                const operand = try self.additive();
+                const call = try self.pool.add(.{ .kind = .function, .func = func, .b = operand });
+                try self.pool.raise(call, operand);
+                return call;
             }
             if (!self.isSymbol(.minus) and !self.isSymbol(.plus)) return self.castExpr();
             const negative = self.isSymbol(.minus);
@@ -7328,15 +7369,20 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.pool.add(.{ .kind = .cast, .cast_type = .bpchar, .typmod = -1, .a = inner });
                     }
                 }
-                // Bit-string constant B'...' (the quote follows the B directly):
-                // BIT without a typmod, read by bit_in.
-                if (token.len == 1 and wordIs(self.source, token, "b")) {
+                // Bit-string constants B'...' and X'...' (the quote follows
+                // the letter directly): BIT without a typmod, read by bit_in
+                // (an X literal reaches it as x and the hex digits).
+                const hex_bits = token.len == 1 and wordIs(self.source, token, "x") and self.tokens.dialect == .postgres;
+                if (token.len == 1 and (hex_bits or wordIs(self.source, token, "b"))) {
                     const after = try self.peek();
-                    if (after.kind == .string and after.start == token.end + 1) {
+                    if (after.kind == .string and after.form == .standard and after.start == token.end + 1) {
                         try self.advance();
                         const literal = self.current;
                         try self.advance();
-                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = literal.quoted() });
+                        var quoted = literal.quoted();
+                        quoted.form = if (hex_bits) .hex_bits else .bin_bits;
+                        if (hex_bits) quoted.len += 1;
+                        const inner = try self.pool.add(.{ .kind = .text_literal, .text = quoted });
                         return self.pool.add(.{ .kind = .cast, .cast_type = .bit, .typmod = -1, .a = inner });
                     }
                 }

@@ -18,7 +18,9 @@ const types = @import("types.sig");
 const Error = types.Error;
 
 /// How a string token's raw span decodes.
-pub const QuoteForm = enum(u8) { standard, escape, dollar, unicode };
+/// `hex_bits` is X'...' (bit_in reads an x before the digits) and
+/// `bin_bits` B'...': standard quoting after a one-letter prefix.
+pub const QuoteForm = enum(u8) { standard, escape, dollar, unicode, hex_bits, bin_bits };
 
 pub const Quoted = struct {
     /// First raw byte after the opening quote.
@@ -379,6 +381,12 @@ pub const Symbol = enum {
     star_le,
     star_gt,
     star_ge,
+    // Numeric operators (types lane): binary ^ (power) and prefix @ (abs),
+    // |/ (square root) and ||/ (cube root).
+    caret,
+    at_sign,
+    root,
+    cube_root,
 };
 
 pub const Token = struct {
@@ -445,7 +453,10 @@ fn lineCommentEnd(source: []const u8, first: usize) usize {
 
 /// Why scanning a token failed (B11 wave 6, messages lane: scan.l's
 /// "unterminated ..." errors; `token` is any other bad token).
-pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+/// numeric_junk .. invalid_binary are scan.l's integer_junk / numeric_junk /
+/// real_junk / realfail, param_junk and hexfail / octfail / binfail; they
+/// end at `failure_end`.
+pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, numeric_junk, parameter_junk, invalid_hexadecimal, invalid_octal, invalid_binary };
 
 pub const Tokenizer = struct {
     source: []const u8,
@@ -457,6 +468,8 @@ pub const Tokenizer = struct {
     /// a syntax error (messages lane).
     token_start: usize = 0,
     failure: ScanFailure = .none,
+    /// Where a junk or fail token's text ends (numeric_junk ...).
+    failure_end: usize = 0,
 
     fn skip(self: *Tokenizer) Error!void {
         const source = self.source;
@@ -527,6 +540,13 @@ pub const Tokenizer = struct {
         return count;
     }
 
+    /// A junk or fail token of scan.l: its text ends at `end`.
+    fn junk(self: *Tokenizer, failure: ScanFailure, end: usize) Error {
+        self.failure = failure;
+        self.failure_end = end;
+        return error.Syntax;
+    }
+
     fn number(self: *Tokenizer) Error!Token {
         const source = self.source;
         const start = self.position;
@@ -539,7 +559,17 @@ pub const Tokenizer = struct {
         if (self.dialect == .postgres and (marker == 'x' or marker == 'o' or marker == 'b')) {
             // 0x / 0o / 0b integers (PostgreSQL 16); `0x` alone is hexfail.
             self.position = start + 2;
-            if (self.digitRun(if (marker == 'x') 16 else if (marker == 'o') 8 else 2, true, &magnitude, &overflow) == 0) return error.Syntax;
+            if (self.digitRun(if (marker == 'x') 16 else if (marker == 'o') 8 else 2, true, &magnitude, &overflow) == 0) {
+                // integer_junk ("0" and an identifier) when it is longer
+                // than hexfail / octfail / binfail (0x, 0x_).
+                const fail_end = if (start + 2 < source.len and source[start + 2] == '_') start + 3 else start + 2;
+                if (identifierEnd(source, start + 1) > fail_end) return self.junk(.numeric_junk, identifierEnd(source, start + 1));
+                return self.junk(switch (marker) {
+                    'x' => .invalid_hexadecimal,
+                    'o' => .invalid_octal,
+                    else => .invalid_binary,
+                }, fail_end);
+            }
         } else {
             _ = self.digitRun(10, false, &magnitude, &overflow);
             if (self.position < source.len and source[self.position] == '.') {
@@ -555,12 +585,18 @@ pub const Tokenizer = struct {
                 if (self.position < source.len and types.digit(source[self.position])) {
                     token.kind = .decimal;
                     _ = self.digitRun(10, false, &ignored, &ignored_overflow);
+                } else if (self.position > mark + 1 and self.dialect == .postgres) {
+                    // realfail: an exponent sign without digits.
+                    return self.junk(.numeric_junk, self.position);
                 } else self.position = mark;
             }
         }
         // Trailing junk after a numeric literal (an identifier start) is a
         // syntax error.
-        if (self.position < source.len and (types.letter(source[self.position]) or (self.dialect == .postgres and source[self.position] >= 0x80))) return error.Syntax;
+        if (self.position < source.len and (types.letter(source[self.position]) or (self.dialect == .postgres and source[self.position] >= 0x80))) {
+            if (self.dialect == .postgres) return self.junk(.numeric_junk, identifierEnd(source, self.position));
+            return error.Syntax;
+        }
         if (token.kind == .integer and overflow) token.kind = .decimal;
         token.integer = magnitude;
         token.end = self.position;
@@ -769,7 +805,10 @@ pub const Tokenizer = struct {
                 if (value > 65535) return error.Syntax;
             }
             if (self.position == start + 1 or value == 0) return error.Syntax;
-            if (self.position < source.len and types.letter(source[self.position])) return error.Syntax;
+            if (self.position < source.len and (types.letter(source[self.position]) or (self.dialect == .postgres and source[self.position] >= 0x80))) {
+                if (self.dialect == .postgres) return self.junk(.parameter_junk, identifierEnd(source, self.position));
+                return error.Syntax;
+            }
             return .{ .kind = .parameter, .start = start, .end = self.position, .len = self.position - start, .integer = value };
         }
         const following: u8 = if (start + 1 < source.len) source[start + 1] else 0;
@@ -856,7 +895,13 @@ pub const Tokenizer = struct {
                 width = if (third == '*') 3 else 2;
                 break :blk if (third == '*') Symbol.not_regex_icase else Symbol.not_regex;
             } else return error.Syntax,
-            '|' => if (following == '|') blk: {
+            '|' => if (following == '|' and third == '/' and self.dialect == .postgres) blk: {
+                width = 3;
+                break :blk Symbol.cube_root;
+            } else if (following == '/' and self.dialect == .postgres) blk: {
+                width = 2;
+                break :blk Symbol.root;
+            } else if (following == '|') blk: {
                 width = 2;
                 break :blk Symbol.concat;
             } else if (following == '>' and third == '>') blk: {
@@ -911,13 +956,26 @@ pub const Tokenizer = struct {
             } else if (following == '@') blk: {
                 width = 2;
                 break :blk Symbol.at_at;
-            } else return error.Syntax,
+            } else if (self.dialect == .postgres) .at_sign else return error.Syntax,
+            '^' => if (self.dialect == .postgres) .caret else return error.Syntax,
             else => return error.Syntax,
         };
         self.position += width;
         return .{ .kind = .symbol, .symbol = symbol, .start = start, .end = self.position, .len = width };
     }
 };
+
+/// The end of scan.l's {identifier} starting at `at` (ident_start then
+/// ident_cont: letters, digits, `_`, `$` and non-ASCII bytes).
+fn identifierEnd(source: []const u8, at: usize) usize {
+    var end = at;
+    while (end < source.len) : (end += 1) {
+        const byte = source[end];
+        const ok = types.letter(byte) or byte == '_' or byte >= 0x80 or (end > at and (types.digit(byte) or byte == '$'));
+        if (!ok) break;
+    }
+    return end;
+}
 
 /// A numeric literal written with decimal digits, a point and an exponent
 /// only (no 0x / 0o / 0b prefix, no underscores): float input reads it.
@@ -1266,7 +1324,11 @@ fn identifierQuote(open: u8) u8 {
 pub fn decodeQuoted(source: []const u8, quoted: Quoted, out: []u8) void {
     const raw = source[quoted.start..quoted.end];
     switch (quoted.form) {
-        .standard => decodeQuotedWith(source, quoted, '\'', out),
+        .standard, .bin_bits => decodeQuotedWith(source, quoted, '\'', out),
+        .hex_bits => {
+            out[0] = 'x';
+            decodeQuotedWith(source, quoted, '\'', out[1..]);
+        },
         .dollar => @memcpy(out[0..raw.len], raw),
         .escape => _ = decodeEscape(raw, out[0..quoted.len]) catch {},
         .unicode => _ = decodeUnicode(raw, quoted.escape, out[0..quoted.len]) catch {},

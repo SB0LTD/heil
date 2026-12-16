@@ -38,6 +38,7 @@ const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const FB = @import("functions_builtin.sig");
+const FT = @import("functions_types.sig");
 const SD = @import("sequence_data.sig");
 const JS = @import("json_sets.sig");
 const IC = @import("index_catalog.sig");
@@ -2358,7 +2359,7 @@ pub fn Binder(comptime config: types.Config) type {
                     while (start > 0 and source[start - 1] != '$') start -= 1;
                     return if (start > 0) start - 1 else 0;
                 },
-                .escape => return start -| 2,
+                .escape, .hex_bits, .bin_bits => return start -| 2,
                 .unicode => return start -| 3,
                 else => return start -| 1,
             }
@@ -3521,6 +3522,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_get_sequence_data => &.{"sequence_oid"},
                 .json_strip_nulls => &.{ "target", "strip_in_arrays" },
                 .pg_input_is_valid, .pg_input_error_info => &.{ "value", "type_name" },
+                .parse_ident => &.{ "str", "strict" },
                 else => &.{},
             };
         }
@@ -3569,11 +3571,12 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
             n.integer = @intFromEnum(f);
             n.func = FB.funcOf(FB.volatility(f));
-            var args: [8]u16 = undefined;
+            // FUNC_MAX_ARGS: format() and the variadic built-ins take up to 100.
+            var args: [100]u16 = undefined;
             var count: usize = 0;
             var variadic = false;
             // Named notation: the parameter slot of each named argument.
-            var slots: [8]u16 = undefined;
+            var slots: [100]u16 = undefined;
             const params = builtinParams(f);
             var named_count: usize = 0;
             var item = n.b;
@@ -3605,7 +3608,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (named_count != 0) {
                 // Reorder into parameter order; missing parameters take
                 // their defaults (make_interval 0, random_normal 0 and 1).
-                var ordered: [8]u16 = @splat(none);
+                var ordered: [100]u16 = @splat(none);
                 const positional = count - named_count;
                 for (args[0..positional], 0..) |arg, index| ordered[index] = arg;
                 for (slots[0..named_count], args[positional..count]) |slot, arg| ordered[slot] = arg;
@@ -3840,6 +3843,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // ts_lexize(regdictionary, text): the dictionary by name.
                 .ts_lexize => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, types.arrayType(.text).?),
                 _ => return error.UndefinedFunction,
+                else => if (FT.owns(f)) return typeTypesBuiltin(context, n, args[0..count], f) else return error.UndefinedFunction,
             }
         }
 
@@ -4917,6 +4921,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.func == .none and n.window == none) try positionalJsonCall(context, n);
             if (n.func == .none and n.window == none and try jsonOperatorFunction(context, scope, n)) return;
             if (n.func == .none and n.window == none and !n.within_group and n.order == none and namedArguments(context, n)) {
+                if (try variadicConcat(context, scope, n)) return;
                 if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
                 var count: usize = 0;
                 var item = n.b;
@@ -5022,7 +5027,10 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = listConstant(context, n.b);
                 },
                 .routine, .routine_param => {},
-                .none => return bindRoutineCall(context, n, count),
+                .none => return bindRoutineCall(context, n, count) catch |err| {
+                    if (err == error.UndefinedFunction and try functionStyleCast(context, n, count)) return;
+                    return err;
+                },
                 .aggregate_input => return,
                 // Bound by bindJsonTable only (B11).
                 .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.Syntax,
@@ -6753,8 +6761,213 @@ pub fn Binder(comptime config: types.Config) type {
             return context.node(item).ty;
         }
 
+        /// The types lane's built-ins (functions_types.sig) by their
+        /// pg_proc signatures: bit and bytea accessors, float specials,
+        /// bool and money support, parse_ident, to_bin / to_oct, crc32 /
+        /// crc32c and the hash functions (the family in `integer` bits 16+).
+        noinline fn typeTypesBuiltin(context: *const Context, n: *ast.Node, args: []u16, f: FB.Fn) Error!void {
+            const T = ast.Type;
+            const first: T = if (args.len != 0) context.node(args[0]).ty else .unknown;
+            const bits = value.bitType(first);
+            switch (f) {
+                .get_bit, .set_bit, .bit_count => {
+                    if (first == .unknown) return error.AmbiguousFunction;
+                    if (!bits and first != .bytea) return error.UndefinedFunction;
+                    const index: T = if (bits) .int4 else .int8;
+                    return switch (f) {
+                        .get_bit => builtinSignature(context, n, args, &[_]T{ first, index }, .int4),
+                        .set_bit => builtinSignature(context, n, args, &[_]T{ first, index, .int4 }, if (bits) .bit else .bytea),
+                        else => builtinSignature(context, n, args, &[_]T{first}, .int8),
+                    };
+                },
+                .get_byte => return builtinSignature(context, n, args, &[_]T{ .bytea, .int4 }, .int4),
+                .set_byte => return builtinSignature(context, n, args, &[_]T{ .bytea, .int4, .int4 }, .bytea),
+                .float4send => return builtinSignature(context, n, args, &[_]T{.float4}, .bytea),
+                .float8send => return builtinSignature(context, n, args, &[_]T{.float8}, .bytea),
+                .erf, .erfc, .gamma, .lgamma => return builtinSignature(context, n, args, &[_]T{.float8}, .float8),
+                .booleq, .boolne, .boollt, .boolgt, .boolle, .boolge => return builtinSignature(context, n, args, &[_]T{ .boolean, .boolean }, .boolean),
+                .cashlarger, .cashsmaller => return builtinSignature(context, n, args, &[_]T{ .money, .money }, .money),
+                .cash_words => return builtinSignature(context, n, args, &[_]T{.money}, .text),
+                .unistr => return builtinSignature(context, n, args, &[_]T{.text}, .text),
+                .unicode_assigned => return builtinSignature(context, n, args, &[_]T{.text}, .boolean),
+                .unicode_version => return builtinSignature(context, n, args, &[_]T{}, .text),
+                .parse_ident => return builtinSignature(context, n, args, if (args.len == 1) &[_]T{.text} else &[_]T{ .text, .boolean }, types.arrayType(.text).?),
+                .to_bin, .to_oct => return builtinSignature(context, n, args, &[_]T{if (first == .int8) .int8 else .int4}, .text),
+                .crc32, .crc32c => return builtinSignature(context, n, args, &[_]T{.bytea}, .int8),
+                .type_hash => {
+                    const spec = FT.hashLookup(toName(context, n.name).slice()) orelse return error.UndefinedFunction;
+                    n.integer |= FT.hashBits(spec);
+                    const param: T = FT.hashParameter(spec.kind) orelse switch (spec.kind) {
+                        .array => if (types.isArray(first)) first else return error.UndefinedFunction,
+                        .record => if (first == .record or types.pseudoRecord(first)) first else return error.UndefinedFunction,
+                        .range => if (types.isRange(first)) first else return error.UndefinedFunction,
+                        .multirange => if (multirange_module.rangeOf(types.dataTypeOf(first)) != null) first else return error.UndefinedFunction,
+                        .enumeration => if (types.enumType(first) and !types.isArray(first)) first else return error.UndefinedFunction,
+                        else => unreachable,
+                    };
+                    if (spec.extended) return builtinSignature(context, n, args, &[_]T{ param, .int8 }, .int8);
+                    return builtinSignature(context, n, args, &[_]T{param}, .int4);
+                },
+                else => return error.UndefinedFunction,
+            }
+        }
+
+        /// concat / concat_ws (VARIADIC "any") called with VARIADIC array:
+        /// the array's elements are the trailing arguments (`integer` 1
+        /// marks it for functions_eval.concat). Whether `n` was one.
+        noinline fn variadicConcat(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            const func = functionName(context, n);
+            if (func != .concat and func != .concat_ws) return false;
+            if (n.distinct or n.c != none or n.star or n.qualifier.len != 0) return false;
+            var previous: u16 = none;
+            var item = n.b;
+            var count: usize = 0;
+            while (item != none) : (item = context.node(item).next) {
+                const wrapper = context.node(item);
+                if (wrapper.kind == .named_argument) {
+                    if (wrapper.integer != 1 or wrapper.name.len != 0 or wrapper.next != none) return false;
+                    // Unwrap the VARIADIC argument in place of its wrapper.
+                    const inner = wrapper.a;
+                    context.node(inner).next = none;
+                    if (previous == none) n.b = inner else context.node(previous).next = inner;
+                    try typeExpr(context, scope, inner);
+                    if (context.node(inner).ty == .unknown) try coerce(context, inner, types.arrayType(.text).?);
+                    if (!types.isArray(context.node(inner).ty)) {
+                        if (leftmostStart(context, inner)) |at| return failAt(context, error.TypeMismatch, at).message("VARIADIC argument must be an array", .{}).raise();
+                        return variadicNotArray(context);
+                    }
+                    count += 1;
+                    break;
+                }
+                try typeExpr(context, scope, item);
+                previous = item;
+                count += 1;
+            }
+            n.func = func;
+            try typeStringFunction(context, n, count);
+            n.integer = 1;
+            return true;
+        }
+
+        /// `typename(x)` with no function of that name: func_get_detail's
+        /// FUNCDETAIL_COERCION, an explicit cast to the type named by its
+        /// pg_type name (float8(int8), int4(numeric), text(x)). The call
+        /// keeps its name, so its column is still named after it.
+        noinline fn functionStyleCast(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            if (count != 1 or n.distinct or n.star or n.c != none or n.window != none) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            const arg = n.b;
+            if (context.node(arg).kind == .named_argument) return false;
+            const data = types.typeByCatalogName(toName(context, n.name).slice()) orelse return false;
+            const target = types.typeOfData(data);
+            if (types.isArray(target) or target == .record or target == .unknown) return false;
+            const from = context.node(arg).ty;
+            if (from != .unknown and !value.castable(from, target, .explicit)) return false;
+            if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+            const converted = if (from == target) arg else try convert(context, arg, target, -1, .explicit);
+            // The call becomes the identity built-in over the cast value.
+            n.integer = @intFromEnum(FB.Fn.type_cast);
+            n.func = .builtin_immutable;
+            finishBuiltin(context, n, &.{converted}, target, true);
+            n.typmod = -1;
+            return true;
+        }
+
+        /// The bit string and bytea overloads of the string functions
+        /// (varbit.c, varlena.c): length, octet_length, bit_length,
+        /// substring, position, overlay, reverse and the trims. Whether
+        /// the call was one.
+        noinline fn typesStringOverload(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            const T = ast.Type;
+            if (count == 0 or count > 4) return false;
+            const first = argumentType(context, n, 0);
+            const bits = value.bitType(first);
+            if (!bits and first != .bytea) return false;
+            const B: T = if (bits) .varbit else .bytea;
+            var args: [4]u16 = undefined;
+            var item = n.b;
+            for (0..count) |index| {
+                args[index] = item;
+                item = context.node(item).next;
+            }
+            const second: T = if (count >= 2) context.node(args[1]).ty else .unknown;
+            const same = second == .unknown or (if (bits) value.bitType(second) else second == .bytea);
+            const f: FB.Fn, const params: []const T, const result: T = switch (n.func) {
+                .char_length => if (count == 1) .{ .varbit_length, &[_]T{B}, .int4 } else return false,
+                .octet_length => if (count == 1) .{ .varbit_octet_length, &[_]T{B}, .int4 } else return false,
+                .bit_length => if (count == 1) .{ .varbit_bit_length, &[_]T{B}, .int4 } else return false,
+                .substring => switch (count) {
+                    2 => .{ if (bits) .varbit_substring else .bytea_substring, &[_]T{ B, .int4 }, if (bits) .bit else .bytea },
+                    3 => .{ if (bits) .varbit_substring else .bytea_substring, &[_]T{ B, .int4, .int4 }, if (bits) .bit else .bytea },
+                    else => return false,
+                },
+                .strpos => if (count == 2 and same) .{ if (bits) .varbit_position else .bytea_position, &[_]T{ B, B }, .int4 } else return false,
+                .overlay => if (!same) return false else switch (count) {
+                    3 => .{ if (bits) .varbit_overlay else .bytea_overlay, &[_]T{ B, B, .int4 }, if (bits) .bit else .bytea },
+                    4 => .{ if (bits) .varbit_overlay else .bytea_overlay, &[_]T{ B, B, .int4, .int4 }, if (bits) .bit else .bytea },
+                    else => return false,
+                },
+                .reverse => if (count == 1 and !bits) .{ .bytea_reverse, &[_]T{.bytea}, .bytea } else return false,
+                .btrim, .ltrim, .rtrim => if (count == 2 and !bits and same) .{ switch (n.func) {
+                    .btrim => .bytea_btrim,
+                    .ltrim => .bytea_ltrim,
+                    else => .bytea_rtrim,
+                }, &[_]T{ .bytea, .bytea }, .bytea } else return false,
+                else => return false,
+            };
+            n.integer = @intFromEnum(f);
+            n.func = FB.funcOf(FB.volatility(f));
+            try builtinSignature(context, n, args[0..count], params, result);
+            return true;
+        }
+
+        /// The bit / bit varying operators (varbit.c) as their
+        /// functions_types built-ins: & | # over equal-length strings, the
+        /// shifts by an integer, ~ and || (bit varying). Whether `n` was one.
+        noinline fn bitOperator(context: *const Context, n: *ast.Node) Error!bool {
+            const T = ast.Type;
+            const unary = n.kind == .unary;
+            const left = context.node(n.a).ty;
+            const right: T = if (unary) .unknown else context.node(n.b).ty;
+            const left_bits = value.bitType(left);
+            const right_bits = !unary and value.bitType(right);
+            if (!left_bits and !right_bits) return false;
+            if (!unary and !(left_bits or left == .unknown)) return false;
+            var args = [2]u16{ n.a, if (unary) none else n.b };
+            const common: T = if (left_bits and right_bits and left == right) left else if (left_bits and !right_bits) left else if (right_bits and !left_bits) right else .varbit;
+            const f: FB.Fn, const params: []const T, const result: T = switch (n.op) {
+                .bit_not => .{ .varbit_not, &[_]T{left}, left },
+                .shift_left, .shift_right => blk: {
+                    if (!left_bits) return false;
+                    if (right != .unknown and right != .int2 and right != .int4) return error.UndefinedFunction;
+                    break :blk .{ if (n.op == .shift_left) .varbit_shift_left else .varbit_shift_right, &[_]T{ left, .int4 }, left };
+                },
+                .bit_and, .bit_or, .bit_xor => blk: {
+                    if (!(right_bits or right == .unknown)) return error.UndefinedFunction;
+                    break :blk .{ switch (n.op) {
+                        .bit_and => .varbit_and,
+                        .bit_or => .varbit_or,
+                        else => .varbit_xor,
+                    }, &[_]T{ common, common }, common };
+                },
+                .concat => blk: {
+                    if (!(right_bits or right == .unknown)) return false;
+                    break :blk .{ .varbit_concat, &[_]T{ .varbit, .varbit }, .varbit };
+                },
+                else => return false,
+            };
+            n.kind = .function;
+            n.a = none;
+            n.name = .{};
+            n.integer = @intFromEnum(f);
+            n.func = FB.funcOf(FB.volatility(f));
+            try builtinSignature(context, n, args[0..if (unary) 1 else 2], params, result);
+            return true;
+        }
+
         /// PostgreSQL string functions (pg_proc signatures over text/int4).
         fn typeStringFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
+            if (try typesStringOverload(context, n, count)) return;
             const T = ast.Type;
             switch (n.func) {
                 .lower, .upper, .initcap, .casefold, .reverse, .quote_ident => try bindSignature(context, n, &[_]T{.text}, .text, true),
@@ -8273,6 +8486,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (ty == .unknown) return error.AmbiguousFunction;
                     if (try extUnary(context, n)) return;
                     if (try geometryUnary(context, n)) return;
+                    if (n.op == .bit_not and try bitOperator(context, n)) return;
                     if (n.op != .neg and n.op != .pos and n.op != .bit_not) return error.UndefinedFunction;
                     if (!value.numericCategory(ty) and ty != .interval) return error.UndefinedFunction;
                     if (n.op == .bit_not and !value.integral(ty)) return error.UndefinedFunction;
@@ -8307,6 +8521,7 @@ pub fn Binder(comptime config: types.Config) type {
                             try textMatchOperator(context, n);
                         } else try jsonOperatorCall(context, n, .jsonb_path_match_op),
                         .concat => {
+                            if (try bitOperator(context, n)) return;
                             const left_ty = context.node(n.a).ty;
                             const right_ty = context.node(n.b).ty;
                             // tsvector || tsvector (wave 4 text-json).
@@ -8352,8 +8567,8 @@ pub fn Binder(comptime config: types.Config) type {
                         .within_eq, .contains_eq => try networkOperator(context, n),
                         .over_left, .over_right, .adjacent => try rangeOperator(context, n),
                         .arrow, .arrow_text, .path, .path_text, .exists => try jsonOperator(context, n),
-                        .shift_left, .shift_right => if (types.isRange(context.node(n.a).ty) or types.isRange(context.node(n.b).ty)) try rangeOperator(context, n) else if (networkType(context.node(n.a).ty) or networkType(context.node(n.b).ty)) try networkOperator(context, n) else try bitwiseType(context, n),
-                        .bit_and, .bit_or, .bit_xor => try bitwiseType(context, n),
+                        .shift_left, .shift_right => if (try bitOperator(context, n)) {} else if (types.isRange(context.node(n.a).ty) or types.isRange(context.node(n.b).ty)) try rangeOperator(context, n) else if (networkType(context.node(n.a).ty) or networkType(context.node(n.b).ty)) try networkOperator(context, n) else try bitwiseType(context, n),
+                        .bit_and, .bit_or, .bit_xor => if (!try bitOperator(context, n)) try bitwiseType(context, n),
                         .regex_match => try regexOperator(context, n),
                         .text_match => try textMatchOperator(context, n),
                         // record_image_* over two records (records lane).
@@ -9550,6 +9765,11 @@ pub fn Binder(comptime config: types.Config) type {
                 .cast => blk: {
                     if (n.flat_record_cast and context.node(n.a).kind == .row_constructor)
                         break :blk .{ .name = "row", .strength = 2 };
+                    // B'...' and X'...' are constants (A_Const), not casts.
+                    if (n.cast_type == .bit and context.node(n.a).kind == .text_literal) switch (context.node(n.a).text.form) {
+                        .bin_bits, .hex_bits => break :blk .{ .name = "?column?", .strength = 0 },
+                        else => {},
+                    };
                     const inner = figure(context, n.a, buffer);
                     if (inner.strength > 1) break :blk inner;
                     if (n.domain_cast or n.enum_cast or n.range_cast or n.flat_record_cast or ((n.cast_type == .record or types.recordArray(n.cast_type)) and n.name.len != 0)) {

@@ -36,6 +36,7 @@ const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
 const text_search = @import("text_search.sig");
 const sequence_data = @import("sequence_data.sig");
+const functions_types = @import("functions_types.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -69,6 +70,16 @@ pub const Fn = enum(u8) {
     getdatabaseencoding,
     // json_strip_nulls(json [, boolean]) (json lane).
     json_strip_nulls,
+    // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
+    // float specials, bool and money support, parse_ident and the hash
+    // functions (type_hash: the family in `integer` bits 16-24). Keep
+    // varbit_length first and type_hash last (functions_types.owns).
+    varbit_length, varbit_octet_length, varbit_bit_length, varbit_substring, varbit_overlay, varbit_position,
+    get_bit, set_bit, bit_count, get_byte, set_byte, varbit_and, varbit_or, varbit_xor, varbit_not, varbit_shift_left, varbit_shift_right, varbit_concat,
+    float4send, float8send, erf, erfc, gamma, lgamma,
+    booleq, boolne, boollt, boolgt, boolle, boolge, cashlarger, cashsmaller, parse_ident,
+    type_cast, cash_words, unistr, unicode_assigned, unicode_version, bytea_reverse, bytea_position, bytea_substring, bytea_overlay, bytea_btrim, bytea_ltrim, bytea_rtrim, to_bin, to_oct, crc32, crc32c,
+    type_hash,
     _,
 };
 
@@ -113,7 +124,7 @@ const entries = [_]Entry{
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
 pub fn lookup(name: []const u8) ?Fn {
     for (entries) |entry| if (types.same(name, entry.name)) return entry.f;
-    return null;
+    return functions_types.lookup(name);
 }
 
 /// The Fn of a bound call node.
@@ -399,10 +410,16 @@ pub fn uuidTimestamp(id: *const [16]u8) ?i64 {
 /// generate_uuidv7 at `ns` nanoseconds since the Unix epoch, with the
 /// 12-bit sub-millisecond fraction (RFC 9562 method 3) and 64 random bits.
 pub fn uuidV7(ns: i64, random_tail: *const [8]u8) [16]u8 {
+    return uuidV7At(@divFloor(ns, 1000000), @mod(ns, 1000000), random_tail);
+}
+
+/// generate_uuidv7(unix_ts_ms, sub_ms): the millisecond and its
+/// nanoseconds apart, so dates past 2262 (an i64 of nanoseconds) fit.
+pub fn uuidV7At(unix_ms: i64, sub_ms_ns: i64, random_tail: *const [8]u8) [16]u8 {
     var id: [16]u8 = undefined;
-    const ms: u64 = @bitCast(@divFloor(ns, 1000000));
+    const ms: u64 = @bitCast(unix_ms);
     for (0..6) |index| id[index] = @truncate(ms >> @intCast(8 * (5 - index)));
-    const fraction: u32 = @intCast(@divFloor(@mod(ns, 1000000) * 4096, 1000000));
+    const fraction: u32 = @intCast(@divFloor(sub_ms_ns * 4096, 1000000));
     id[6] = @truncate(fraction >> 8);
     id[7] = @truncate(fraction);
     @memcpy(id[8..16], random_tail);
@@ -690,6 +707,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             // A strict call with a syntactic NULL argument (binder).
             if (n.planned_null) return .null_value;
             const f = of(n);
+            if (functions_types.owns(f)) return functions_types.Eval(config, E).call(ctx, n, f);
             switch (f) {
                 .format => return format(ctx, n),
                 .num_nulls, .num_nonnulls => return countNulls(ctx, n, f == .num_nulls),
@@ -1414,12 +1432,24 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 if (state.previous_ns + uuidv7_step_ns >= ns) ns = state.previous_ns + uuidv7_step_ns;
                 state.previous_ns = ns;
             }
+            var tail: [8]u8 = undefined;
             if (shift) |span| {
+                // uuidv7(interval): infinite shifts and times outside the
+                // 48-bit millisecond field are 22008.
+                if (!temporal.finiteInterval(span)) {
+                    if (ctx.session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("interval out of range for UUID version 7", .{}).detail("UUID version 7 does not support infinite intervals.", .{});
+                    return error.DatetimeFieldOverflow;
+                }
                 const us = @divFloor(ns, 1000) - unix_days * usecs_per_day;
                 const moved = try temporal.timestamptzPlus(us, span, &ctx.session.zone);
-                ns = (moved + unix_days * usecs_per_day) * 1000 + @mod(ns, 1000);
+                const unix_us = moved + unix_days * usecs_per_day;
+                if (unix_us < 0 or @divFloor(unix_us, 1000) > (1 << 48) - 1) {
+                    if (ctx.session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("timestamp out of range for UUID version 7", .{}).detail("UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889.", .{});
+                    return error.DatetimeFieldOverflow;
+                }
+                try strongRandom(ctx, &tail);
+                return .{ .uuid = uuidV7At(@divFloor(unix_us, 1000), @mod(unix_us, 1000) * 1000 + @mod(ns, 1000), &tail) };
             }
-            var tail: [8]u8 = undefined;
             try strongRandom(ctx, &tail);
             return .{ .uuid = uuidV7(ns, &tail) };
         }

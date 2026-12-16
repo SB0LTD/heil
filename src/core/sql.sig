@@ -33331,6 +33331,11 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_identifier => builder.message("unterminated quoted identifier at or near \"{s}\"", .{near}),
                 .unterminated_dollar => builder.message("unterminated dollar-quoted string at or near \"{s}\"", .{near}),
                 .unterminated_comment => builder.message("unterminated /* comment at or near \"{s}\"", .{near}),
+                .numeric_junk => builder.message("trailing junk after numeric literal at or near \"{s}\"", .{near}),
+                .parameter_junk => builder.message("trailing junk after parameter at or near \"{s}\"", .{near}),
+                .invalid_hexadecimal => builder.message("invalid hexadecimal integer at or near \"{s}\"", .{near}),
+                .invalid_octal => builder.message("invalid octal integer at or near \"{s}\"", .{near}),
+                .invalid_binary => builder.message("invalid binary integer at or near \"{s}\"", .{near}),
                 else => builder.message("syntax error at or near \"{s}\"", .{near}),
             };
         }
@@ -33355,6 +33360,7 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_dollar => .unterminated_dollar,
                 .unterminated_comment => .unterminated_comment,
                 .token => .token,
+                .numeric_junk, .parameter_junk, .invalid_hexadecimal, .invalid_octal, .invalid_binary => .token,
                 .none => return,
             };
             if (pool.syntax_kind == .token) {
