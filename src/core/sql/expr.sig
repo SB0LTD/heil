@@ -838,9 +838,22 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     return renderCatalogDefinition(hook.ptr, definition, @intCast(first.integer), pretty.boolean, ctx.session.value_bytes);
                 },
-                .pg_get_statisticsobjdef_columns, .pg_get_partkeydef => {
+                .pg_partition_root => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const render = if (n.func == .pg_get_partkeydef) hook.partition_key_definition else hook.statistics_columns;
+                    const lookup = hook.partition_ancestors orelse return error.UnsupportedStatement;
+                    if (first.integer < 0 or first.integer > 0xffffffff) return .null_value;
+                    var ancestors: [config.tables]u32 = undefined;
+                    const count = try lookup(hook.ptr, @intCast(first.integer), &ancestors);
+                    if (count == 0) return .null_value;
+                    return .{ .integer = ancestors[count - 1] };
+                },
+                .pg_get_statisticsobjdef_columns, .pg_get_partkeydef, .pg_get_partition_constraintdef => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const render = switch (n.func) {
+                        .pg_get_partkeydef => hook.partition_key_definition,
+                        .pg_get_partition_constraintdef => hook.partition_constraint_definition,
+                        else => hook.statistics_columns,
+                    };
                     const definition = render orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
                     const length = try definition(hook.ptr, @intCast(first.integer), &buffer) orelse return .null_value;
@@ -2210,7 +2223,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
-                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => return catalogValue(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
@@ -2550,7 +2563,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
-                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => &catalogValue,
                 .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
                 .mysql_date_add => &mysqlDateAdd,

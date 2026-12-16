@@ -2584,7 +2584,7 @@ pub fn Database(comptime config: Config) type {
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode=>return error.UnsupportedStatement,
-                        .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
+                        .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.pg_partition_root,.pg_get_partition_constraintdef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         // pg_get_expr deparses through the catalog hook; a
                         // user type's name (format_type) too.
                         .pg_get_expr,.format_type=>return error.UnsupportedStatement,
@@ -22003,6 +22003,406 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// pg_partition_tree (partfuncs.c): the relation and every
+        /// partition below it, breadth first with each parent's partitions
+        /// in OID order; none for a relation that is neither partitioned
+        /// nor a partition.
+        fn postgresPartitionTree(ptr: *anyopaque, oid: u32, out: []value_module.PartitionTreeRow) Error!usize {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const snapshot = self.seq_snap;
+            const root = self.visibleTableSlot(oid, snapshot) orelse return 0;
+            const first = &self.tables[root];
+            if (first.relkind != 'p' and first.partition.bound == .none) return 0;
+            if (out.len == 0) return error.TableCapacity;
+            out[0] = .{ .relid = first.oid, .parent = if (first.partition.bound != .none) first.parent else 0, .leaf = first.relkind != 'p', .level = 0 };
+            var count: usize = 1;
+            var relations: [K.relation_rows]K.Found = undefined;
+            const relation_count = self.catalog.visibleRelations(snapshot, &relations);
+            var at: usize = 0;
+            while (at < count) : (at += 1) {
+                const parent = out[at];
+                if (parent.leaf) continue;
+                const start = count;
+                for (relations[0..relation_count]) |found| {
+                    if (found.kind == 'S') continue;
+                    const child = &self.tables[found.slot];
+                    if (child.parent != parent.relid or child.partition.bound == .none) continue;
+                    if (count == out.len) return error.TableCapacity;
+                    var place = count;
+                    while (place > start and out[place - 1].relid > child.oid) : (place -= 1) out[place] = out[place - 1];
+                    out[place] = .{ .relid = child.oid, .parent = parent.relid, .leaf = child.relkind != 'p', .level = parent.level + 1 };
+                    count += 1;
+                }
+            }
+            return count;
+        }
+
+        /// Text spans of a partition constraint under construction
+        /// (partbounds.c get_qual_from_partbound), deparsed as
+        /// pg_get_partition_constraintdef prints them.
+        const QualText = struct {
+            text: CatalogTextWriter,
+            spans: [96][2]usize = undefined,
+            count: usize = 0,
+
+            fn mark(q: *const QualText) usize {
+                return q.text.len;
+            }
+
+            fn push(q: *QualText, start: usize) void {
+                if (q.count == q.spans.len) {
+                    q.text.shortened = true;
+                    return;
+                }
+                q.spans[q.count] = .{ start, q.text.len };
+                q.count += 1;
+            }
+
+            fn span(q: *const QualText, index: usize) []const u8 {
+                return q.text.out[q.spans[index][0]..q.spans[index][1]];
+            }
+
+            /// Replaces spans [from, count) by one: the span alone, else
+            /// `(a OP b ...)`.
+            fn combine(q: *QualText, from: usize, op: []const u8) void {
+                if (q.count - from <= 1) return;
+                const start = q.mark();
+                q.text.add("(");
+                for (from..q.count) |index| {
+                    if (index != from) q.text.add(op);
+                    const piece = q.spans[index];
+                    const take = @min(piece[1] - piece[0], q.text.out.len - q.text.len);
+                    std.mem.copyForwards(u8, q.text.out[q.text.len..][0..take], q.text.out[piece[0]..][0..take]);
+                    q.text.len += take;
+                    q.text.shortened = q.text.shortened or take != piece[1] - piece[0];
+                }
+                q.text.add(")");
+                q.count = from;
+                q.push(start);
+            }
+        };
+
+        /// A partition key element as the constraint shows it: the column,
+        /// else its expression (parenthesized unless a function call).
+        fn qualKey(self: *const Self, parent: *const S.Table, position: usize, q: *QualText) void {
+            const column = parent.partition.keys[position];
+            if (column != S.expression_key) return q.text.ident(parent.columns[column].name.slice());
+            var parts = std.mem.splitScalar(u8, parent.partition.expressions.slice(), 0);
+            var source: []const u8 = "";
+            for (parent.partition.keyColumns()[0 .. position + 1]) |key| {
+                if (key == S.expression_key) source = parts.next() orelse "";
+            }
+            var buffer: [512]u8 = undefined;
+            const scope = self.writerScope();
+            const shown = if (self.deparseExpression(&scope, parent, source, 0, -1, false, false, &buffer) catch null) |length| buffer[0..length] else source;
+            const call = partitionLooksLikeFunction(shown);
+            if (!call) q.text.add("(");
+            q.text.add(shown);
+            if (!call) q.text.add(")");
+        }
+
+        /// ruleutils get_const_expr for a bound value: integer and boolean
+        /// constants bare (a negative integer quoted and labeled), numeric
+        /// with a decimal point bare, everything else quoted with its type.
+        fn qualConstant(self: *const Self, cell: *const Cell, data_type: DataType, q: *QualText) void {
+            var buffer: [Io.format_bytes]u8 = undefined;
+            const ty = types.typeOfData(data_type);
+            const formatted = Io.format(cell, ty == .boolean, &self.session, &buffer) catch {
+                q.text.shortened = true;
+                return;
+            };
+            switch (ty) {
+                .boolean => return q.text.add(formatted),
+                .int4 => if (formatted.len != 0 and formatted[0] != '-') return q.text.add(formatted),
+                .numeric => if (formatted.len != 0 and std.ascii.isDigit(formatted[0]) and std.mem.indexOfAny(u8, formatted, ".eE") != null) return q.text.add(formatted),
+                else => {},
+            }
+            q.text.literal(formatted);
+            q.text.add("::");
+            q.text.add(types.sqlTypeName(data_type));
+        }
+
+        fn qualCompare(self: *const Self, parent: *const S.Table, position: usize, op: []const u8, cell: *const Cell, q: *QualText) void {
+            const start = q.mark();
+            q.text.add("(");
+            self.qualKey(parent, position, q);
+            q.text.add(op);
+            self.qualConstant(cell, parent.partition.key_types[position], q);
+            q.text.add(")");
+            q.push(start);
+        }
+
+        fn qualNullTest(self: *const Self, parent: *const S.Table, position: usize, not_null: bool, q: *QualText) void {
+            const start = q.mark();
+            q.text.add("(");
+            self.qualKey(parent, position, q);
+            q.text.add(if (not_null) " IS NOT NULL)" else " IS NULL)");
+            q.push(start);
+        }
+
+        /// get_qual_for_list: `key = ANY (ARRAY[...])` (or one `=`, or ORed
+        /// `=` for array keys) with the NULL test the bound implies.
+        fn qualList(self: *const Self, parent: *const S.Table, values: []const Cell, group: bool, q: *QualText) void {
+            var has_null = false;
+            var non_null: usize = 0;
+            for (values) |*cell| {
+                if (cell.* == .null_value) has_null = true else non_null += 1;
+            }
+            const from = q.count;
+            if (!has_null) self.qualNullTest(parent, 0, true, q);
+            const data_type = parent.partition.key_types[0];
+            if (non_null != 0) {
+                if (types.elementData(data_type) != null) {
+                    const arms = q.count;
+                    for (values) |*cell| if (cell.* != .null_value) self.qualCompare(parent, 0, " = ", cell, q);
+                    q.combine(arms, " OR ");
+                } else if (non_null == 1) {
+                    for (values) |*cell| if (cell.* != .null_value) self.qualCompare(parent, 0, " = ", cell, q);
+                } else {
+                    const start = q.mark();
+                    q.text.add("(");
+                    self.qualKey(parent, 0, q);
+                    q.text.add(" = ANY (ARRAY[");
+                    var first = true;
+                    for (values) |*cell| {
+                        if (cell.* == .null_value) continue;
+                        if (!first) q.text.add(", ");
+                        first = false;
+                        self.qualConstant(cell, data_type, q);
+                    }
+                    q.text.add("]))");
+                    q.push(start);
+                }
+            }
+            if (has_null) {
+                const nulls = q.count;
+                self.qualNullTest(parent, 0, false, q);
+                // `(key IS NULL) OR (key = ...)`: the NULL test first.
+                if (q.count - from == 2) {
+                    const saved = q.spans[from];
+                    q.spans[from] = q.spans[nulls];
+                    q.spans[nulls] = saved;
+                    q.combine(from, " OR ");
+                }
+            } else if (group) q.combine(from, " AND ");
+        }
+
+        /// get_qual_for_range (non-default): equal leading columns as `=`,
+        /// then the lower and upper OR arms.
+        fn qualRange(self: *const Self, parent: *const S.Table, bound: *const S.Partition, nulltests: bool, q: *QualText) void {
+            const n: usize = parent.partition.key_count;
+            const from = q.count;
+            if (nulltests) for (0..n) |position| self.qualNullTest(parent, position, true, q);
+            var i: usize = 0;
+            while (i < n) : (i += 1) {
+                if (bound.kinds[i] != 0 or bound.kinds[n + i] != 0) break;
+                const lower = bound.value(i);
+                const upper = bound.value(n + i);
+                if (V.compare(&lower, &upper) != 0) break;
+                if (i == n - 1) break;
+                self.qualCompare(parent, i, " = ", &lower, q);
+            }
+            var need_lower = true;
+            var need_upper = true;
+            var lower_arms: [S.partition_keys][2]usize = undefined;
+            var upper_arms: [S.partition_keys][2]usize = undefined;
+            var lower_count: usize = 0;
+            var upper_count: usize = 0;
+            var arm: usize = 0;
+            while (arm < n - i) : (arm += 1) {
+                const lower_from = q.count;
+                var lower_args: usize = 0;
+                var upper_args: usize = 0;
+                var j = i;
+                // Lower arm first, then the upper arm (separately grouped).
+                var upper_spans: [S.partition_keys][2]usize = undefined;
+                while (j < n) {
+                    const lower_value = bound.kinds[j] == 0;
+                    const upper_value = bound.kinds[n + j] == 0;
+                    const lower_next: ?u8 = if (j + 1 < n) bound.kinds[j + 1] else null;
+                    const upper_next: ?u8 = if (j + 1 < n) bound.kinds[n + j + 1] else null;
+                    if (need_lower and lower_value) {
+                        const op: []const u8 = if (j - i < arm) " = " else if (j == n - 1 or (lower_next != null and lower_next.? == 1)) " >= " else " > ";
+                        const cell = bound.value(j);
+                        self.qualCompare(parent, j, op, &cell, q);
+                        lower_args += 1;
+                    }
+                    if (need_upper and upper_value) {
+                        const op: []const u8 = if (j - i < arm) " = " else if (upper_next != null and upper_next.? == 2) " <= " else " < ";
+                        const cell = bound.value(n + j);
+                        const before = q.count;
+                        self.qualCompare(parent, j, op, &cell, q);
+                        if (q.count > before) {
+                            upper_spans[upper_args] = q.spans[before];
+                            q.count = before;
+                            upper_args += 1;
+                        }
+                    }
+                    j += 1;
+                    if (j - i > arm) {
+                        if (!lower_value or lower_next == null or lower_next.? != 0) need_lower = false;
+                        if (!upper_value or upper_next == null or upper_next.? != 0) need_upper = false;
+                        break;
+                    }
+                }
+                if (lower_args != 0) {
+                    q.combine(lower_from, " AND ");
+                    lower_arms[lower_count] = q.spans[q.count - 1];
+                    lower_count += 1;
+                    q.count -= 1;
+                }
+                if (upper_args != 0) {
+                    const upper_from = q.count;
+                    for (upper_spans[0..upper_args]) |piece| {
+                        q.spans[q.count] = piece;
+                        q.count += 1;
+                    }
+                    q.combine(upper_from, " AND ");
+                    upper_arms[upper_count] = q.spans[q.count - 1];
+                    upper_count += 1;
+                    q.count -= 1;
+                }
+                if (!need_lower and !need_upper) break;
+            }
+            if (lower_count != 0) {
+                const start = q.count;
+                for (lower_arms[0..lower_count]) |piece| {
+                    q.spans[q.count] = piece;
+                    q.count += 1;
+                }
+                q.combine(start, " OR ");
+            }
+            if (upper_count != 0) {
+                const start = q.count;
+                for (upper_arms[0..upper_count]) |piece| {
+                    q.spans[q.count] = piece;
+                    q.count += 1;
+                }
+                q.combine(start, " OR ");
+            }
+            if (!nulltests) q.combine(from, " AND ");
+        }
+
+        /// One level of partition constraint (get_qual_from_partbound) of
+        /// `table` under `parent`; false when it has none.
+        fn qualLevel(self: *const Self, parent: *const S.Table, table: *const S.Table, snapshot: Snapshot, q: *QualText) bool {
+            const bound = &table.partition;
+            switch (bound.bound) {
+                .none => return false,
+                .hash => {
+                    const start = q.mark();
+                    var digits: [64]u8 = undefined;
+                    q.text.add(std.fmt.bufPrint(&digits, "satisfies_hash_partition('{d}'::oid, {d}, {d}", .{ parent.oid, bound.modulus, bound.remainder }) catch "");
+                    for (0..parent.partition.key_count) |position| {
+                        q.text.add(", ");
+                        self.qualKey(parent, position, q);
+                    }
+                    q.text.add(")");
+                    q.push(start);
+                },
+                .list => {
+                    var values: [S.partition_values]Cell = undefined;
+                    const count = bound.values(&values);
+                    self.qualList(parent, values[0..count], false, q);
+                },
+                .range => self.qualRange(parent, bound, true, q),
+                .default => {
+                    var relations: [K.relation_rows]K.Found = undefined;
+                    const relation_count = self.catalog.visibleRelations(snapshot, &relations);
+                    if (parent.partition.strategy == .list) {
+                        var values: [S.partition_values]Cell = undefined;
+                        var count: usize = 0;
+                        for (relations[0..relation_count]) |found| {
+                            if (found.kind == 'S') continue;
+                            const sibling = &self.tables[found.slot];
+                            if (sibling.parent != parent.oid or sibling.partition.bound != .list) continue;
+                            var own: [S.partition_values]Cell = undefined;
+                            for (own[0..sibling.partition.values(&own)]) |cell| {
+                                if (count == values.len) break;
+                                values[count] = cell;
+                                count += 1;
+                            }
+                        }
+                        if (count == 0) return false;
+                        std.sort.insertion(Cell, values[0..count], {}, struct {
+                            fn less(_: void, a: Cell, b: Cell) bool {
+                                if (a == .null_value or b == .null_value) return b == .null_value and a != .null_value;
+                                return V.compare(&a, &b) < 0;
+                            }
+                        }.less);
+                        const start = q.mark();
+                        q.text.add("(NOT ");
+                        const inner = q.count;
+                        self.qualList(parent, values[0..count], true, q);
+                        const piece = q.spans[inner];
+                        q.count = inner;
+                        q.text.add(q.text.out[piece[0]..piece[1]]);
+                        q.text.add(")");
+                        q.push(start);
+                        return true;
+                    }
+                    // Range: NOT (null tests AND (each sibling's range
+                    // constraint, ORed)).
+                    const from = q.count;
+                    for (0..parent.partition.key_count) |position| self.qualNullTest(parent, position, true, q);
+                    const arms = q.count;
+                    for (relations[0..relation_count]) |found| {
+                        if (found.kind == 'S') continue;
+                        const sibling = &self.tables[found.slot];
+                        if (sibling.parent != parent.oid or sibling.partition.bound != .range) continue;
+                        self.qualRange(parent, &sibling.partition, false, q);
+                    }
+                    if (q.count == arms) {
+                        q.count = from;
+                        return false;
+                    }
+                    q.combine(arms, " OR ");
+                    q.combine(from, " AND ");
+                    const piece = q.spans[from];
+                    q.count = from;
+                    const start = q.mark();
+                    q.text.add("(NOT ");
+                    q.text.add(q.text.out[piece[0]..piece[1]]);
+                    q.text.add(")");
+                    q.push(start);
+                },
+            }
+            return true;
+        }
+
+        /// pg_get_partition_constraintdef: the partition constraint of a
+        /// partition (its ancestors' first), NULL for any other relation.
+        fn postgresPartitionConstraint(ptr: *anyopaque, oid: u32, out: []u8) Error!?usize {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const snapshot = self.seq_snap;
+            const slot = self.visibleTableSlot(oid, snapshot) orelse return null;
+            if (self.tables[slot].partition.bound == .none) return null;
+            var chain: [config.tables]usize = undefined;
+            var depth: usize = 0;
+            var current = slot;
+            while (self.tables[current].partition.bound != .none and depth < chain.len) {
+                chain[depth] = current;
+                depth += 1;
+                current = self.visibleTableSlot(self.tables[current].parent, snapshot) orelse break;
+            }
+            var scratch: [config.text_bytes]u8 = undefined;
+            var q: QualText = .{ .text = .{ .out = &scratch, .quote_all = self.session.quote_all_identifiers } };
+            var level = depth;
+            while (level > 0) {
+                level -= 1;
+                const table = &self.tables[chain[level]];
+                const parent_slot = self.visibleTableSlot(table.parent, snapshot) orelse return null;
+                _ = self.qualLevel(&self.tables[parent_slot], table, snapshot, &q);
+            }
+            if (q.count == 0) return null;
+            q.combine(0, " AND ");
+            if (q.text.shortened) return error.TextCapacity;
+            const text = q.span(0);
+            if (text.len > out.len) return error.TextCapacity;
+            @memcpy(out[0..text.len], text);
+            return text.len;
+        }
+
         fn postgresPartitionAncestors(ptr: *anyopaque, oid: u32, out: []u32) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
@@ -22891,6 +23291,42 @@ pub fn Database(comptime config: Config) type {
         /// Acquire AccessExclusive on every target before writing. One
         /// truncate entry per table covers all latest rows. Commit stamps
         /// those marks, and abort or ROLLBACK TO clears them.
+        /// heap_truncate_check_FKs: a table outside the list with a foreign
+        /// key to a listed one (the lowest OID first, then the first listed
+        /// table it references) is 0A000 with PostgreSQL's DETAIL and HINT.
+        fn truncateForeignKeys(self: *Self, truncate: *const B.Truncate, relations: []const K.Found) Error!void {
+            var culprit: ?usize = null;
+            for (relations) |found| {
+                if (found.kind == 'S') continue;
+                const other = &self.tables[found.slot];
+                if (culprit) |known| if (self.tables[known].oid < other.oid) continue;
+                var listed = false;
+                for (truncate.tables[0..truncate.count]) |index| listed = listed or index == found.slot;
+                if (listed) continue;
+                for (truncate.tables[0..truncate.count]) |index| {
+                    if (truncateReferences(other, self.tables[index].oid)) {
+                        culprit = found.slot;
+                        break;
+                    }
+                }
+            }
+            const referencing = culprit orelse return;
+            const other = &self.tables[referencing];
+            for (truncate.tables[0..truncate.count]) |index| {
+                if (!truncateReferences(other, self.tables[index].oid)) continue;
+                return self.raiseWith(error.UnsupportedStatement).message("cannot truncate a table referenced in a foreign key constraint", .{})
+                    .detail("Table \"{s}\" references \"{s}\".", .{ other.name.slice(), self.tables[index].name.slice() })
+                    .hint("Truncate table \"{s}\" at the same time, or use TRUNCATE ... CASCADE.", .{other.name.slice()}).raise();
+            }
+        }
+
+        fn truncateReferences(table: *const S.Table, oid: u32) bool {
+            for (table.constraints[0..table.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign and constraint.ref_oid == oid) return true;
+            }
+            return false;
+        }
+
         noinline fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
             for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index);
             for (truncate.tables[0..truncate.count]) |index| try self.lockTable(slot, index, .access_exclusive);
@@ -22903,19 +23339,10 @@ pub fn Database(comptime config: Config) type {
             const relation_count = self.catalog.visibleRelations(current, &relations);
             for (truncate.tables[0..truncate.count]) |index| {
                 var present = false;
-                for (relations[0..relation_count]) |found| {
-                    if (found.kind == 'S') continue;
-                    present = present or found.slot == index;
-                    var listed = false;
-                    for (truncate.tables[0..truncate.count]) |other| listed = listed or other == found.slot;
-                    if (listed) continue;
-                    const other = &self.tables[found.slot];
-                    for (other.constraints[0..other.constraint_count]) |*constraint| {
-                        if (constraint.kind == .foreign and constraint.ref_oid == self.tables[index].oid) return error.UnsupportedStatement;
-                    }
-                }
+                for (relations[0..relation_count]) |found| present = present or (found.kind != 'S' and found.slot == index);
                 if (!present) return error.SerializationFailure;
             }
+            try self.truncateForeignKeys(truncate, relations[0..relation_count]);
             // RESTART IDENTITY: every sequence a column of the table owns
             // (identity, SERIAL) restarts, transactionally (ALTER SEQUENCE).
             if (truncate.restart_identity or self.dialect == .mysql) {
@@ -25298,7 +25725,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();

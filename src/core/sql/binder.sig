@@ -106,6 +106,8 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "pg_get_statisticsobjdef_columns", .func = .pg_get_statisticsobjdef_columns },
         .{ .name = "pg_relation_is_publishable", .func = .pg_relation_is_publishable },
         .{ .name = "pg_get_partkeydef", .func = .pg_get_partkeydef },
+        .{ .name = "pg_partition_root", .func = .pg_partition_root },
+        .{ .name = "pg_get_partition_constraintdef", .func = .pg_get_partition_constraintdef },
         // String functions (B11).
         .{ .name = "lower", .func = .lower },               .{ .name = "casefold", .func = .casefold },               .{ .name = "upper", .func = .upper },
         .{ .name = "initcap", .func = .initcap },           .{ .name = "length", .func = .char_length },
@@ -1330,6 +1332,8 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Series = enum { none, integer, numeric, timestamp,
             // JSON_TABLE (B11 json-agg lane): `function` is the table node.
             json_table, partition_ancestors, options_to_table, unnest,
+            // pg_partition_tree (round 2 partitioning lane).
+            partition_tree,
             // ts_token_type / ts_parse / ts_debug: `function` is the call,
             // its `integer` the text_search.SetFunction.
             text_search,
@@ -5228,7 +5232,14 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, signature, .text, true);
                     n.constant = false;
                 },
-                .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => {
+                .pg_partition_root => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    try regclassArgument(context, n);
+                    try bindSignature(context, n, &.{.oid}, .oid, true);
+                    n.reg = .regclass;
+                    n.constant = false;
+                },
+                .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_get_partition_constraintdef => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{.oid}, if (n.func == .pg_relation_is_publishable) .boolean else .text, true);
                     n.constant = false;
@@ -15111,6 +15122,11 @@ pub fn Binder(comptime config: types.Config) type {
             return if (schema) |namespace| types.same(toName(context, namespace).slice(), "pg_catalog") else true;
         }
 
+        fn partitionTreeName(context: *const Context, name: ast.Ident, schema: ?ast.Ident) bool {
+            if (context.dialect != .postgres or !types.same(toName(context, name).slice(), "pg_partition_tree")) return false;
+            return if (schema) |namespace| types.same(toName(context, namespace).slice(), "pg_catalog") else true;
+        }
+
         fn partitionAncestorsTarget(context: *const Context, select: *const Ast.Select) ?u16 {
             if (select.item_count != 0 or select.count != 1 or select.targets[0].star) return null;
             var expression = select.targets[0].expr;
@@ -15248,14 +15264,15 @@ pub fn Binder(comptime config: types.Config) type {
                 const kind = try bindSeriesArguments(context, &inner, call);
                 series = kind.series;
                 ty = kind.ty;
-            } else if (partitionAncestorsName(context, item.name, item.schema)) {
+            } else if (partitionAncestorsName(context, item.name, item.schema) or partitionTreeName(context, item.name, item.schema)) {
                 if (call.star or call.distinct or call.c != none or call.order != none or call.b == none or context.node(call.b).next != none) return error.UndefinedFunction;
+                const tree = partitionTreeName(context, item.name, item.schema);
                 const converted = try context.pool.add(.{ .kind = .cast, .cast_type = .oid, .typmod = ast.regclass_typmod, .a = call.b });
                 try typeExpr(context, &inner, converted);
                 call.b = converted;
                 call.func = .pg_partition_ancestors;
                 call.ty = .oid;
-                series = .partition_ancestors;
+                series = if (tree) .partition_tree else .partition_ancestors;
                 ty = .oid;
             } else if (context.dialect == .postgres and types.same(name.slice(), "aclexplode") and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
@@ -15402,6 +15419,25 @@ pub fn Binder(comptime config: types.Config) type {
                     p.typmods[column] = -1;
                 }
                 p.count = names.len;
+            }
+            // pg_partition_ancestors(regclass, OUT relid regclass);
+            // pg_partition_tree(... OUT relid, parentrelid regclass, isleaf
+            // bool, level int).
+            if (series == .partition_ancestors or series == .partition_tree) {
+                p.typmods[0] = ast.regclass_typmod;
+                if (item.alias == null) p.names[0] = literalName("relid");
+            }
+            if (series == .partition_tree) {
+                try roomColumns(context, p, 4);
+                const names = [_][]const u8{ "relid", "parentrelid", "isleaf", "level" };
+                const column_types = [_]ast.Type{ .oid, .oid, .boolean, .int4 };
+                for (1..4) |column| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = column_types[column], .typmod = if (column == 1) ast.regclass_typmod else -1, .constant = true });
+                    p.names[column] = literalName(names[column]);
+                    p.tys[column] = column_types[column];
+                    p.typmods[column] = if (column == 1) ast.regclass_typmod else -1;
+                }
+                p.count = 4;
             }
             if (series == .options_to_table) {
                 try roomColumns(context, p, 2);
@@ -21417,7 +21453,9 @@ pub fn Binder(comptime config: types.Config) type {
                 const only_item = item.only;
                 const index: types.TableSlot(config) = @intCast(try resolveRelationTable(context, reference));
                 // A partitioned table holds no rows: ONLY is 42809.
-                if (only_item and context.tables[index].relkind == 'p') return error.WrongObjectType;
+                if (only_item and context.tables[index].relkind == 'p')
+                    return fail(context, error.WrongObjectType).message("cannot truncate only a partitioned table", .{})
+                        .hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.", .{}).raise();
                 for (out.tables[0..out.count], 0..) |previous, position| {
                     if (previous == index) {
                         only[position] = only[position] and only_item;
@@ -21436,22 +21474,6 @@ pub fn Binder(comptime config: types.Config) type {
                 var next = position + 1;
                 defer position = next;
                 const oid = context.tables[out.tables[position]].oid;
-                // CASCADE: every table with a foreign key to a truncated
-                // table (itself, not its children, as PostgreSQL).
-                if (truncate.cascade) for (slots[0..count]) |slot| {
-                    const other = &context.tables[slot];
-                    var references = false;
-                    for (other.constraints[0..other.constraint_count]) |*constraint| references = references or (constraint.kind == .foreign and constraint.ref_oid == oid);
-                    if (!references) continue;
-                    for (out.tables[0..out.count]) |previous| {
-                        if (previous == slot) break;
-                    } else {
-                        if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
-                        out.tables[out.count] = @intCast(slot);
-                        only[out.count] = true;
-                        out.count += 1;
-                    }
-                };
                 if (only[position]) continue;
                 for (slots[0..count]) |slot| {
                     if (!S.inheritsFrom(&context.tables[slot], oid)) continue;
@@ -21472,7 +21494,68 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
             }
+            // CASCADE (ExecuteTruncate): rounds of the tables with a
+            // foreign key to a listed one, each round in OID order, each
+            // named in a NOTICE; a partitioned one brings its partitions.
+            if (truncate.cascade) while (true) {
+                var round: [config.tables]usize = undefined;
+                var found: usize = 0;
+                for (slots[0..count]) |slot| {
+                    const other = &context.tables[slot];
+                    if (truncateListed(&out, slot)) continue;
+                    var references = false;
+                    for (other.constraints[0..other.constraint_count]) |*constraint| {
+                        if (constraint.kind != .foreign) continue;
+                        for (out.tables[0..out.count]) |listed| references = references or context.tables[listed].oid == constraint.ref_oid;
+                    }
+                    if (!references) continue;
+                    var at = found;
+                    while (at > 0 and context.tables[round[at - 1]].oid > other.oid) : (at -= 1) round[at] = round[at - 1];
+                    round[at] = slot;
+                    found += 1;
+                }
+                if (found == 0) break;
+                for (round[0..found]) |slot| {
+                    skipNotice(context, "00000", "truncate cascades to table \"{s}\"", .{context.tables[slot].name.slice()});
+                    if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
+                    out.tables[out.count] = @intCast(slot);
+                    out.count += 1;
+                    if (context.tables[slot].relkind != 'p') continue;
+                    var members: [config.tables]usize = undefined;
+                    for (try familyOf(context, slot, slots[0..count], &members)) |partition_slot| {
+                        if (truncateListed(&out, partition_slot)) continue;
+                        if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
+                        out.tables[out.count] = @intCast(partition_slot);
+                        out.count += 1;
+                    }
+                }
+            };
             return out;
+        }
+
+        fn truncateListed(out: *const Truncate, slot: usize) bool {
+            for (out.tables[0..out.count]) |listed| if (listed == slot) return true;
+            return false;
+        }
+
+        /// The partitions (all levels) of partitioned table `slot`.
+        fn familyOf(context: *const Context, slot: usize, slots: []const usize, out: *[config.tables]usize) Error![]const usize {
+            var count: usize = 0;
+            var at: usize = 0;
+            var current = slot;
+            while (true) {
+                const oid = context.tables[current].oid;
+                for (slots) |candidate| {
+                    if (context.tables[candidate].parent != oid) continue;
+                    if (count == out.len) return error.TableCapacity;
+                    out[count] = candidate;
+                    count += 1;
+                }
+                if (at == count) break;
+                current = out[at];
+                at += 1;
+            }
+            return out[0..count];
         }
 
         /// COPY's target: field p fills column mapping[p]; every other

@@ -1011,6 +1011,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .json_table) return self.jsonTableRows(p, outer);
                 if (p.series == .xml_table) return self.xmlTableRows(p, outer);
                 if (p.series == .partition_ancestors) return self.partitionAncestorRows(p, &ctx);
+                if (p.series == .partition_tree) return self.partitionTreeRows(p, &ctx);
                 if (p.series == .options_to_table) return self.optionRows(p, &ctx);
                 if (p.series == .text_search) return self.textSearchRows(p, &ctx);
                 if (p.series == .acl_explode) return self.aclRows(p, &ctx);
@@ -1061,7 +1062,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
+                    .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
                 }
                 if (direction == 0) return error.InvalidParameterValue;
                 var current = args[0];
@@ -1144,6 +1145,27 @@ pub fn Exec(comptime config: types.Config) type {
                     const at = try self.cells(p.width);
                     self.work.cells[at] = .{ .integer = oid };
                     if (p.ordinality) self.work.cells[at + 1] = .{ .integer = @intCast(position) };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            fn partitionTreeRows(self: *Query, p: *const B.Plan, ctx: *E.Context) Error!List {
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                const value = try E.eval(ctx, self.pool.nodes[p.function].b);
+                if (value == .null_value or value.integer < 0 or value.integer > 0xffffffff) return rows;
+                const hook = self.session.sequences orelse return error.UnsupportedStatement;
+                const lookup = hook.partition_tree orelse return error.UnsupportedStatement;
+                var tree: [config.tables]value_module.PartitionTreeRow = undefined;
+                const count = try lookup(hook.ptr, @intCast(value.integer), &tree);
+                for (tree[0..count], 1..) |entry, position| {
+                    const at = try self.cells(p.width);
+                    const out = self.work.cells[at..][0..p.width];
+                    out[0] = .{ .integer = entry.relid };
+                    out[1] = if (entry.parent == 0) .null_value else .{ .integer = entry.parent };
+                    out[2] = .{ .boolean = entry.leaf };
+                    out[3] = .{ .integer = entry.level };
+                    if (p.ordinality) out[4] = .{ .integer = @intCast(position) };
                     try self.push(&rows, at);
                 }
                 return self.finish(p, rows);
