@@ -1052,10 +1052,27 @@ fn preparedStatements() !void {
     try check(sqlstate(bytes) == null);
     row = a.session.result.row(0);
     try check(equal(row[0].text.slice(), "{integer}") and equal(row[1].text.slice(), "{integer,text}"));
-    // A named Parse joins the list; the unnamed one does not.
+    // \gdesc of EXECUTE: Describe gives the prepared statement's columns.
     var buffer: [256]u8 = undefined;
     var state: [5]u8 = undefined;
     var used: usize = 0;
+    used += frame(buffer[used..], 'P', "\x00EXECUTE q1(1)\x00\x00\x00").len;
+    used += frame(buffer[used..], 'D', "S\x00").len;
+    used += frame(buffer[used..], 'S', "").len;
+    var described: ?u16 = null;
+    var at: usize = 0;
+    while (at < used) {
+        const reply = try a.handle(buffer[at..used]);
+        var frames: Frames = .{ .bytes = output[0..reply.written] };
+        while (try frames.next()) |f| if (f.tag == 'T') {
+            described = @as(u16, f.body[0]) << 8 | f.body[1];
+        };
+        try check(sqlstate(output[0..reply.written]) == null);
+        at += reply.consumed;
+    }
+    try check(described != null and described.? == 2);
+    // A named Parse joins the list; the unnamed one does not.
+    used = 0;
     used += frame(buffer[used..], 'P', "stmt1\x00SELECT 2\x00\x00\x00").len;
     used += frame(buffer[used..], 'P', "\x00SELECT 3\x00\x00\x00").len;
     used += frame(buffer[used..], 'S', "").len;

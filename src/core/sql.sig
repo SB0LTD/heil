@@ -36643,6 +36643,27 @@ pub fn Database(comptime config: Config) type {
                 if (!try self.describeCursor(name.slice(), result)) return error.PortalNotFound;
                 return;
             }
+            // EXECUTE returns its prepared statement's rows (UtilityTupleDescriptor:
+            // FetchPreparedStatementResultDesc); EXPLAIN EXECUTE the plan text.
+            if (parsed.* == .session and parsed.session == .execute) {
+                if (top.explain) |options| {
+                    explainHeader(result);
+                    if (!options.json) result.column_types[0] = .text;
+                    return;
+                }
+                const state = self.sessionState();
+                var name: ControlText = .{};
+                try decodeIdent(source, parsed.session.execute.name, &name);
+                const index = state.findPrepared(name.slice()) orelse
+                    return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
+                const prepared = &state.prepared[index];
+                var params: B.Parameters = .{ .count = prepared.count };
+                for (0..prepared.count) |position| params.types[position] = prepared.types[position];
+                const saved = self.active_params;
+                self.active_params = &params;
+                defer self.active_params = saved;
+                return self.describeBody(slot, state.preparedSource(prepared), result);
+            }
             // A described CREATE TEMP binds in the session's temporary
             // schema too (claimed as the execution would, F531).
             if (self.createsTemporary(source, parsed, snap)) _ = try self.claimTempNamespace(snap, false);
