@@ -3734,6 +3734,7 @@ pub fn Binder(comptime config: types.Config) type {
                     finishBuiltin(context, n, args[0..count], .json, true);
                 },
                 .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
+                .pg_settings_get_flags => return builtinSignature(context, n, args[0..count], &[_]T{.text}, types.arrayType(.text).?),
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
@@ -15364,6 +15365,15 @@ pub fn Binder(comptime config: types.Config) type {
             return call.ty;
         }
 
+        /// FROM [pg_catalog.]pg_show_all_settings() with no arguments.
+        fn showAllSettings(context: *const Context, item: *const Ast.FromItem) bool {
+            if (context.dialect != .postgres or item.ordinality or item.name.quoted) return false;
+            const call = context.node(item.function);
+            if (call.kind != .function or call.b != none or call.star or call.distinct) return false;
+            if (item.schema) |schema| if (!types.same(toName(context, schema).slice(), "pg_catalog")) return false;
+            return types.same(toName(context, item.name).slice(), "pg_show_all_settings");
+        }
+
         /// A function in FROM (B11) as a plan of its own: generate_series
         /// over int4/int8/numeric (optional step) or timestamp[tz] with an
         /// interval step, otherwise any scalar function (one row). Arguments
@@ -16266,13 +16276,20 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const id = try newPlan(context);
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .window_defs=q.window_defs };
-            for (q.items[0..q.item_count]) |*item| if (item.group_end != none or item.lateral or item.function != none) {
+            for (q.items[0..q.item_count]) |*item| if (item.group_end != none or item.lateral or (item.function != none and !showAllSettings(context, item))) {
                 plans.items[id].general_join = true;
             };
             for (q.items[0..q.item_count], 0..) |*item, index| {
                 var rel: Relation = .{};
                 var source: Source = .{ .join = item.join, .group_end = item.group_end };
-                if (item.function != none) {
+                if (item.function != none and showAllSettings(context, item)) {
+                    // pg_show_all_settings(): the function the pg_settings
+                    // view selects from, with the view's rows.
+                    rel.view = .pg_settings;
+                    rel.catalog_oid = catalog.bootstrapRelationOid(.pg_settings) orelse 0;
+                    rel.name = toName(context, item.name);
+                    source.view = .pg_settings;
+                } else if (item.function != none) {
                     // A function in FROM is implicitly LATERAL (B11).
                     const saved = scope.rel_first;
                     scope.rel_first = enclosingGroup(q, index);

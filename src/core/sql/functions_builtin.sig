@@ -37,6 +37,7 @@ const text_search_rank = @import("text_search_rank.sig");
 const text_search = @import("text_search.sig");
 const sequence_data = @import("sequence_data.sig");
 const catalog_ids = @import("catalog_ids.sig");
+const guc_flags = @import("guc_flags.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -76,6 +77,8 @@ pub const Fn = enum(u8) {
     pg_snapshot_xmin, pg_snapshot_xmax, pg_snapshot_xip, pg_visible_in_snapshot, pg_current_snapshot,
     txid_snapshot_xmin, txid_snapshot_xmax, txid_snapshot_xip, txid_visible_in_snapshot, txid_current_snapshot,
     pg_xact_status, txid_status, xid8cmp,
+    // pg_settings_get_flags(text) -> text[] (guc_funcs.c; guc_flags.sig).
+    pg_settings_get_flags,
     _,
 };
 
@@ -123,6 +126,7 @@ const entries = [_]Entry{
     .{ .name = "txid_current_snapshot", .f = .txid_current_snapshot },
     .{ .name = "pg_xact_status", .f = .pg_xact_status },       .{ .name = "txid_status", .f = .txid_status },
     .{ .name = "xid8cmp", .f = .xid8cmp },
+    .{ .name = "pg_settings_get_flags", .f = .pg_settings_get_flags },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -148,6 +152,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
+        .pg_settings_get_flags => 's',
         else => 'i',
     };
 }
@@ -652,6 +657,26 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return &ctx.pool.nodes[id];
         }
 
+        /// pg_settings_get_flags: the reported GUC_* flags of a parameter
+        /// as text[] ('{}' without any), NULL for no such parameter.
+        fn settingsFlags(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const entry = guc_flags.find(textOf(&cells[0])) orelse return .null_value;
+            const count: u32 = @popCount(entry.flags);
+            var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
+            shape.dims[0] = count;
+            var out: V.Text = .{};
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            for (guc_flags.flag_names, 0..) |flag, bit| {
+                if (entry.flags & (@as(u8, 1) << @intCast(bit)) == 0) continue;
+                const element = try E.textCell(flag);
+                try writer.append(&element);
+            }
+            return .{ .array = out };
+        }
+
         fn textOf(cell: *const V.Cell) []const u8 {
             return switch (cell.*) {
                 .bpchar => |*value| value.slice(),
@@ -719,6 +744,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .array_to_json => return arrayToJson(ctx, n),
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
                 .getdatabaseencoding => return E.textCell("UTF8"),
+                .pg_settings_get_flags => return settingsFlags(ctx, n),
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),

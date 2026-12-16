@@ -131,6 +131,7 @@ const index_catalog = @import("sql/index_catalog.sig");
 const extensions_module = @import("sql/extensions.sig");
 const session_module = @import("sql/session.sig");
 const guc_catalog = @import("sql/guc_catalog.sig");
+const guc_flags = @import("sql/guc_flags.sig");
 const ssi_module = @import("sql/ssi.sig");
 const routine_catalog = @import("sql/routine_catalog.sig");
 const routine_types = @import("sql/routine_types.sig");
@@ -18911,12 +18912,13 @@ pub fn Database(comptime config: Config) type {
                 if (o.kind != .event_trigger or !O.visible(o, snapshot)) continue;
                 const event = ET.flagsEvent(o.flags) orelse continue;
                 try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), nameCell(ET.eventName(event)), intCell(o.owner), intCell(o.grantee),
-                    .{ .pg_internal_char = ET.flagsEnabled(o.flags) }, try eventTagsCell(o.textSlice()) });
+                    .{ .pg_internal_char = ET.flagsEnabled(o.flags) }, try commaArrayCell(o.textSlice()) });
             }
         }
 
-        /// evttags: the WHEN TAG IN list as text[], NULL without one.
-        fn eventTagsCell(list: []const u8) Error!Cell {
+        /// A comma-separated list as text[] (evttags, enumvals), NULL when
+        /// empty.
+        fn commaArrayCell(list: []const u8) Error!Cell {
             if (list.len == 0) return .null_value;
             var count: usize = 1;
             for (list) |byte| count += @intFromBool(byte == ',');
@@ -27192,6 +27194,110 @@ pub fn Database(comptime config: Config) type {
                     .null_value, .null_value, boolCell(false),
                 });
             }
+            try knownSettingRows(state, sink);
+        }
+
+        /// pg_settings rows of the parameters kept without behaviour of
+        /// their own (guc_catalog), with PostgreSQL's category and short
+        /// description (guc_flags); GUC_NO_SHOW_ALL ones are not shown.
+        noinline fn knownSettingRows(state: *const Sess.State, sink: *X.RowSink) Error!void {
+            for (&guc_catalog.gucs) |*guc| {
+                const facts = guc_flags.find(guc.name) orelse continue;
+                if (facts.flags & guc_flags.no_show_all != 0) continue;
+                const custom = state.values.findCustom(&state.custom_text, guc.name);
+                const current = if (custom) |index| state.customValue(&state.values.custom[index]) else guc.default;
+                var setting_buffer: [96]u8 = undefined;
+                var boot_buffer: [96]u8 = undefined;
+                var min_buffer: [32]u8 = undefined;
+                var max_buffer: [32]u8 = undefined;
+                const with_range = guc.kind == .integer or guc.kind == .real;
+                try sink.add(&.{
+                    try objectTextCell(guc.name), try sinkTextCell(sink, rawSetting(guc, current, &setting_buffer)),
+                    if (unitName(guc.unit)) |unit| nameCell(unit) else .null_value,
+                    try catalogLongText(sink, facts.category), try catalogLongText(sink, facts.short_desc), .null_value,
+                    nameCell(contextName(guc.context)), nameCell(@tagName(guc.kind)), nameCell(if (custom != null) "session" else "default"),
+                    if (with_range) nameCell(boundText(guc.min, &min_buffer)) else .null_value,
+                    if (with_range) nameCell(boundText(guc.max, &max_buffer)) else .null_value,
+                    if (guc.kind == .@"enum") try commaArrayCell(guc.values) else .null_value,
+                    try sinkTextCell(sink, rawSetting(guc, guc.default, &boot_buffer)), try sinkTextCell(sink, rawSetting(guc, guc.default, &boot_buffer)),
+                    .null_value, .null_value, boolCell(false),
+                });
+            }
+        }
+
+        /// A long catalog text, or NULL where the scan has no value region.
+        fn catalogLongText(sink: *X.RowSink, bytes: []const u8) Error!Cell {
+            if (bytes.len > config.text_bytes and sink.valueBytes() == null) return .null_value;
+            return sinkTextCell(sink, bytes);
+        }
+
+        fn contextName(context: guc_catalog.Context) []const u8 {
+            return switch (context) {
+                .internal => "internal",
+                .postmaster => "postmaster",
+                .sighup => "sighup",
+                .superuser_backend => "superuser-backend",
+                .backend => "backend",
+                .superuser => "superuser",
+                .user => "user",
+            };
+        }
+
+        fn unitName(unit: guc_catalog.Unit) ?[]const u8 {
+            return switch (unit) {
+                .none => null,
+                .bytes => "B",
+                .kilobytes => "kB",
+                .blocks => "8kB",
+                .megabytes => "MB",
+                .milliseconds => "ms",
+                .seconds => "s",
+                .minutes => "min",
+            };
+        }
+
+        /// min_val / max_val text: integral bounds as integers, others as
+        /// %g does.
+        fn boundText(value: f64, out: *[32]u8) []const u8 {
+            if (@abs(value) < 1e15 and value == @trunc(value)) return std.fmt.bufPrint(out, "{d}", .{@as(i64, @intFromFloat(value))}) catch "";
+            if (@abs(value) >= 1e15) {
+                const text = std.fmt.bufPrint(out[0..31], "{e}", .{value}) catch return "";
+                // Zig writes 1.79769e308; %g writes 1.79769e+308.
+                const e = std.mem.indexOfScalar(u8, text, 'e') orelse return text;
+                if (e + 1 < text.len and text[e + 1] != '-') {
+                    std.mem.copyBackwards(u8, out[e + 2 .. text.len + 1], out[e + 1 .. text.len]);
+                    out[e + 1] = '+';
+                    return out[0 .. text.len + 1];
+                }
+                return text;
+            }
+            return std.fmt.bufPrint(out, "{d}", .{value}) catch "";
+        }
+
+        /// pg_settings.setting of a numeric parameter with a unit: SHOW's
+        /// text (1min, 512kB) in the parameter's own unit (60, 64).
+        fn rawSetting(guc: *const guc_catalog.Guc, text: []const u8, out: *[96]u8) []const u8 {
+            if ((guc.kind != .integer and guc.kind != .real) or guc.unit == .none) return text;
+            var end: usize = 0;
+            while (end < text.len and (std.ascii.isDigit(text[end]) or text[end] == '.' or text[end] == '-' or text[end] == '+')) end += 1;
+            if (end == 0 or end == text.len) return text;
+            const number = std.fmt.parseFloat(f64, text[0..end]) catch return text;
+            const suffix = std.mem.trim(u8, text[end..], " ");
+            const memory = guc.unit == .bytes or guc.unit == .kilobytes or guc.unit == .blocks or guc.unit == .megabytes;
+            const scale: f64 = if (memory) (if (std.mem.eql(u8, suffix, "B")) 1 else if (std.mem.eql(u8, suffix, "kB")) 1024 else if (std.mem.eql(u8, suffix, "MB")) 1024 * 1024 else if (std.mem.eql(u8, suffix, "GB")) 1024 * 1024 * 1024 else if (std.mem.eql(u8, suffix, "TB")) 1024.0 * 1024 * 1024 * 1024 else return text) else (if (std.mem.eql(u8, suffix, "us")) 0.001 else if (std.mem.eql(u8, suffix, "ms")) 1 else if (std.mem.eql(u8, suffix, "s")) 1000 else if (std.mem.eql(u8, suffix, "min")) 60000 else if (std.mem.eql(u8, suffix, "h")) 3600000 else if (std.mem.eql(u8, suffix, "d")) 86400000 else return text);
+            const base: f64 = switch (guc.unit) {
+                .bytes => 1,
+                .kilobytes => 1024,
+                .blocks => 8192,
+                .megabytes => 1024 * 1024,
+                .milliseconds => 1,
+                .seconds => 1000,
+                .minutes => 60000,
+                .none => 1,
+            };
+            const value = number * scale / base;
+            if (guc.kind == .integer or value == @trunc(value)) return std.fmt.bufPrint(out, "{d}", .{@as(i64, @intFromFloat(@round(value)))}) catch text;
+            return std.fmt.bufPrint(out, "{d}", .{value}) catch text;
         }
 
         /// check_createrole_self_grant: comma-separated `set` / `inherit`

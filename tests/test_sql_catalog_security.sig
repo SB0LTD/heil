@@ -2222,7 +2222,27 @@ fn eventTriggers() !void {
     try run("DROP TABLE evt_log");
 }
 
+/// pg_settings_get_flags and pg_show_all_settings with PostgreSQL 18.7's
+/// categories and flags (guc_tables.c data, guc_flags.sig).
+fn settingFlags() !void {
+    try expect("SELECT pg_settings_get_flags('search_path')", "{EXPLAIN}");
+    try expect("SELECT pg_settings_get_flags('DATA_CHECKSUMS')", "{NOT_IN_SAMPLE,RUNTIME_COMPUTED}");
+    try expect("SELECT pg_settings_get_flags('event_triggers')", "{}");
+    try expect("SELECT pg_settings_get_flags('does_not_exist'), pg_settings_get_flags(NULL)", "NULL|NULL");
+    try expect("SELECT setting, unit, category, context, vartype, source, min_val, max_val, boot_val FROM pg_settings WHERE name = 'authentication_timeout'",
+        "60|s|Connections and Authentication / Authentication|sighup|integer|default|1|600|60");
+    try expect("SELECT setting, unit FROM pg_settings WHERE name = 'bgwriter_flush_after'", "64|8kB");
+    try expect("SELECT enumvals, setting FROM pg_settings WHERE name = 'archive_mode'", "{always,on,off}|off");
+    try expect("SELECT count(*) FROM pg_settings WHERE name = 'default_with_oids'", "0");
+    try run("SET event_triggers = off");
+    try expect("SELECT setting, source, boot_val FROM pg_show_all_settings() WHERE name = 'event_triggers'", "off|session|on");
+    try run("RESET event_triggers");
+    // The lateral form over every parameter runs in the pg-settings
+    // contract (this workspace holds 128 rows).
+}
+
 pub fn main() !void {
+    try settingFlags();
     try eventTriggers();
     try regTypes();
     try ownedViews();
