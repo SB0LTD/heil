@@ -3431,6 +3431,9 @@ pub fn Binder(comptime config: types.Config) type {
                     context.node(n.b).next = try convert(context, second, document, -1, .implicit);
                     n.ty = .record;
                     n.typmod = base.typmod;
+                    // A domain over a composite type: the result is the
+                    // domain (populate_record's anyelement), checked.
+                    n.nominal = if (base.nominal_array) 0 else base.nominal;
                 },
                 else => {
                     if (f == .string_to_table) {

@@ -319,6 +319,15 @@ fn regressionLane() !void {
     try fails("SELECT i FROM jsonb_populate_record(NULL::jdrec, '{\"i\": null}') q", error.NotNullViolation, "domain jdom_nn does not allow null values", null, null);
     try fails("SELECT a FROM jsonb_populate_record(NULL::jdrec, '{\"i\": 1, \"a\": [1, 2, 3, 4]}') q", error.CheckViolation, "value for domain jdom_a3 violates check constraint \"jdom_a3_check\"", null, null);
     try rejects("DROP DOMAIN jdom_nn", error.DependentObjects);
+    // A domain over a composite type as populate_record's base.
+    try db.execute("CREATE TYPE jdpair AS (x int, y int)", &result);
+    try db.execute("CREATE DOMAIN jdordered AS jdpair CHECK((VALUE).x <= (VALUE).y)", &result);
+    try row("SELECT json_populate_record(null::jdordered, '{\"x\": 0, \"y\": 1}')::text AS value", "(0,1)", .text);
+    try row("SELECT jsonb_populate_record(row(1,2)::jdordered, '{\"x\": 0}')::text AS value", "(0,2)", .text);
+    try row("SELECT string_agg(r::text, ';') AS value FROM (SELECT json_populate_recordset(row(1,2)::jdordered, '[{\"x\": 0}, {\"y\": 3}]') AS r) s", "(0,2);(1,3)", .text);
+    try fails("SELECT json_populate_record(row(1,2)::jdordered, '{\"x\": 1, \"y\": 0}')", error.CheckViolation, "value for domain jdordered violates check constraint \"jdordered_check\"", null, null);
+    try db.execute("DROP DOMAIN jdordered", &result);
+    try db.execute("DROP TYPE jdpair", &result);
     try db.execute("DROP TYPE jdrec", &result);
     try db.execute("DROP DOMAIN jdom_nn", &result);
     try db.execute("DROP DOMAIN jdom_a3", &result);

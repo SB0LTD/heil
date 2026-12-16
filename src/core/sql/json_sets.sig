@@ -269,6 +269,8 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 sink: @TypeOf(sink),
                 ctx: *const E.Context,
                 oid: u32,
+                /// A domain over the composite type (the call's nominal).
+                domain: u32,
                 data_types: []const types.DataType,
                 typmods: []const i32,
                 fn row(raw: *anyopaque, cells: []const V.Cell) Error!bool {
@@ -279,10 +281,11 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     for (cells, 0..) |*cell, index| try builder.append(self.data_types[index], self.typmods[index], cell);
                     try Io.finishRecord(&builder, self.ctx.session);
                     const record: V.Cell = .{ .record = out };
+                    try value_module.checkDomain(self.ctx.session, self.domain, &record);
                     return self.sink.row(self.sink.context, &record);
                 }
             };
-            var composite: Composite = .{ .sink = sink, .ctx = ctx, .oid = oid, .data_types = data_types[0..width], .typmods = typmods[0..width] };
+            var composite: Composite = .{ .sink = sink, .ctx = ctx, .oid = oid, .domain = call.nominal, .data_types = data_types[0..width], .typmods = typmods[0..width] };
             return recordRows(ctx, call, f, .{ .tys = tys[0..width], .typmods = typmods[0..width], .names = field_names[0..width] }, .{ .context = &composite, .row = Composite.row });
         }
 
