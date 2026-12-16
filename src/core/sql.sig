@@ -2584,7 +2584,7 @@ pub fn Database(comptime config: Config) type {
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode=>return error.UnsupportedStatement,
-                        .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.pg_partition_root,.pg_get_partition_constraintdef,.acldefault,.current_schemas=>return error.UnsupportedStatement,
+                        .pg_get_statisticsobjdef_columns,.pg_relation_is_publishable,.pg_get_partkeydef,.pg_partition_root,.pg_get_partition_constraintdef,.satisfies_hash_partition,.acldefault,.current_schemas=>return error.UnsupportedStatement,
                         // pg_get_expr deparses through the catalog hook; a
                         // user type's name (format_type) too.
                         .pg_get_expr,.format_type=>return error.UnsupportedStatement,
@@ -22402,6 +22402,41 @@ pub fn Database(comptime config: Config) type {
             return text.len;
         }
 
+        /// satisfies_hash_partition after its modulus / remainder checks
+        /// (partbounds.c): the parent must be a hash-partitioned table, the
+        /// values one per key column of the key's types (binary coercible;
+        /// a VARIADIC array's element type exactly), NULLs skipped by the
+        /// row hash (compute_partition_hash_value).
+        fn postgresHashPartitionSatisfies(ptr: *anyopaque, oid: u32, modulus: i64, remainder: i64, keys_ptr: *const anyopaque, key_types: []const ast.Type, variadic: bool) Error!bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const keys: [*]const Cell = @ptrCast(@alignCast(keys_ptr));
+            var snapshot = self.seq_snap;
+            snapshot.csn = @max(snapshot.csn, self.csn);
+            const slot = self.visibleTableSlot(oid, snapshot) orelse
+                return self.raiseWith(error.InternalError).message("could not open relation with OID {d}", .{oid}).raise();
+            const table = &self.tables[slot];
+            const partition = &table.partition;
+            if (table.relkind != 'p' or partition.strategy != .hash)
+                return self.raiseWith(error.InvalidParameterValue).message("\"{s}\" is not a hash partitioned table", .{table.name.slice()}).raise();
+            if (partition.key_count != key_types.len)
+                return self.raiseWith(error.InvalidParameterValue).message("number of partitioning columns ({d}) does not match number of partition keys provided ({d})", .{ partition.key_count, key_types.len }).raise();
+            for (key_types, 0..) |supplied, position| {
+                const wanted = types.typeOfData(partition.key_types[position]);
+                if (supplied == wanted or (!variadic and supplied == .varchar and wanted == .text)) continue;
+                var wanted_buffer: [128]u8 = undefined;
+                var supplied_buffer: [128]u8 = undefined;
+                var wanted_out: ruleutils_module.Out = .{ .buf = &wanted_buffer };
+                var supplied_out: ruleutils_module.Out = .{ .buf = &supplied_buffer };
+                try ruleutils_module.formatType(types.typeOid(partition.key_types[position]), -1, &wanted_out);
+                if (supplied == .unknown) try supplied_out.add("unknown") else try ruleutils_module.formatType(types.typeOid(types.dataTypeOf(supplied)), -1, &supplied_out);
+                const builder = self.raiseWith(error.InvalidParameterValue);
+                if (variadic) return builder.message("column {d} of the partition key has type \"{s}\", but supplied value is of type \"{s}\"", .{ position + 1, wanted_buffer[0..wanted_out.len], supplied_buffer[0..supplied_out.len] }).raise();
+                return builder.message("column {d} of the partition key has type {s}, but supplied value is of type {s}", .{ position + 1, wanted_buffer[0..wanted_out.len], supplied_buffer[0..supplied_out.len] }).raise();
+            }
+            const row = S.partitionRowHash(partition, keys[0..key_types.len]) orelse return error.UnsupportedStatement;
+            return row % @as(u64, @intCast(modulus)) == @as(u64, @intCast(remainder));
+        }
+
         fn postgresPartitionAncestors(ptr: *anyopaque, oid: u32, out: []u32) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
@@ -25724,7 +25759,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .hash_partition_satisfies = &postgresHashPartitionSatisfies, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();

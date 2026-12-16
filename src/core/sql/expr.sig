@@ -626,6 +626,63 @@ pub fn Eval(comptime config: types.Config) type {
 
         const encoding_names = catalog.encoding_names;
 
+        /// satisfies_hash_partition(parent, modulus, remainder, VARIADIC
+        /// "any") (partbounds.c): NULL parent, modulus, remainder or
+        /// VARIADIC array is false; the modulus and remainder are checked
+        /// before the parent is opened; the database checks the key.
+        fn satisfiesHashPartition(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const parent = try eval(ctx, n.b);
+            const modulus_id = node(ctx, n.b).next;
+            const modulus = try eval(ctx, modulus_id);
+            const remainder_id = node(ctx, modulus_id).next;
+            const remainder = try eval(ctx, remainder_id);
+            if (parent == .null_value or modulus == .null_value or remainder == .null_value) return .{ .boolean = false };
+            const problem: ?[]const u8 = if (modulus.integer <= 0)
+                "modulus for hash partition must be an integer value greater than zero"
+            else if (remainder.integer < 0)
+                "remainder for hash partition must be an integer value greater than or equal to zero"
+            else if (remainder.integer >= modulus.integer)
+                "remainder for hash partition must be less than modulus"
+            else
+                null;
+            if (problem) |text| {
+                if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("{s}", .{text});
+                return error.InvalidParameterValue;
+            }
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const satisfies = hook.hash_partition_satisfies orelse return error.UnsupportedStatement;
+            const oid: u32 = if (parent.integer < 0 or parent.integer > 0xffffffff) 0 else @intCast(parent.integer);
+            var keys: [64]V.Cell = undefined;
+            var key_types: [64]ast.Type = undefined;
+            var count: usize = 0;
+            const variadic = n.integer & functions_builtin.variadic_flag != 0;
+            var item = node(ctx, remainder_id).next;
+            if (variadic) {
+                const array_cell = try eval(ctx, item);
+                if (array_cell == .null_value) return .{ .boolean = false };
+                const bytes = array_cell.array.slice();
+                const element = types.typeOfData(V.Arrays.shape(bytes).element);
+                var reader = V.Arrays.Reader.init(bytes);
+                var cell: V.Cell = undefined;
+                while (reader.next(&cell)) {
+                    if (count == keys.len) return error.ProgramLimitExceeded;
+                    keys[count] = cell;
+                    key_types[count] = element;
+                    count += 1;
+                }
+                // An empty array still names its element type.
+                if (count == 0) key_types[0] = element;
+            } else {
+                while (item != none) : (item = node(ctx, item).next) {
+                    if (count == keys.len) return error.ProgramLimitExceeded;
+                    keys[count] = try eval(ctx, item);
+                    key_types[count] = node(ctx, item).ty;
+                    count += 1;
+                }
+            }
+            return .{ .boolean = try satisfies(hook.ptr, oid, modulus.integer, remainder.integer, @ptrCast(&keys), key_types[0..count], variadic) };
+        }
+
         fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .current_database => return textCell(ctx.session.database),
@@ -2235,6 +2292,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => return catalogValue(ctx, n),
+                .satisfies_hash_partition => return satisfiesHashPartition(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
@@ -2575,6 +2633,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => &catalogValue,
+                .satisfies_hash_partition => &satisfiesHashPartition,
                 .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
                 .mysql_date_add => &mysqlDateAdd,

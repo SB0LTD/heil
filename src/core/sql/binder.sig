@@ -108,6 +108,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "pg_get_partkeydef", .func = .pg_get_partkeydef },
         .{ .name = "pg_partition_root", .func = .pg_partition_root },
         .{ .name = "pg_get_partition_constraintdef", .func = .pg_get_partition_constraintdef },
+        .{ .name = "satisfies_hash_partition", .func = .satisfies_hash_partition },
         // String functions (B11).
         .{ .name = "lower", .func = .lower },               .{ .name = "casefold", .func = .casefold },               .{ .name = "upper", .func = .upper },
         .{ .name = "initcap", .func = .initcap },           .{ .name = "length", .func = .char_length },
@@ -5239,6 +5240,7 @@ pub fn Binder(comptime config: types.Config) type {
                     n.reg = .regclass;
                     n.constant = false;
                 },
+                .satisfies_hash_partition => try typeSatisfiesHashPartition(context, n, count),
                 .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_get_partition_constraintdef => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{.oid}, if (n.func == .pg_relation_is_publishable) .boolean else .text, true);
@@ -12637,6 +12639,26 @@ pub fn Binder(comptime config: types.Config) type {
                     n.integer = FB.variadic_flag;
                     return;
                 },
+                // satisfies_hash_partition(oid, int4, int4, VARIADIC "any"):
+                // a VARIADIC fourth and last argument is the key array.
+                .satisfies_hash_partition => {
+                    var previous: u16 = none;
+                    var item = n.b;
+                    var position: usize = 0;
+                    while (item != none) : (item = context.node(item).next) {
+                        const wrapper = context.node(item);
+                        if (wrapper.kind == .named_argument) {
+                            if (wrapper.name.len != 0 or position != 3 or wrapper.next != none or previous == none) return;
+                            context.node(previous).next = wrapper.a;
+                            context.node(wrapper.a).next = none;
+                            n.integer = FB.variadic_flag;
+                            return;
+                        }
+                        previous = item;
+                        position += 1;
+                    }
+                    return;
+                },
                 else => {},
             }
             const params = jsonParams(f);
@@ -15018,6 +15040,41 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A regclass argument of the table mapping functions: an untyped
         /// literal is looked up (42P01 when missing); an OID stays.
+        /// satisfies_hash_partition(oid, int4, int4, VARIADIC "any"): the
+        /// key values keep their own types (the executor checks them
+        /// against the partition key); a VARIADIC array must be the fourth
+        /// and last argument (FB.variadic_flag in `integer`).
+        fn typeSatisfiesHashPartition(context: *const Context, n: *ast.Node, count: usize) Error!void {
+            if (context.dialect != .postgres or count < 3) return error.UndefinedFunction;
+            try regclassArgument(context, n);
+            var args: [3 + 64]u16 = undefined;
+            var total: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (total == args.len) return error.UndefinedFunction;
+                args[total] = item;
+                total += 1;
+            }
+            const fixed = [_]ast.Type{ .oid, .int4, .int4 };
+            for (fixed, args[0..3]) |target, *arg| {
+                const ty = context.node(arg.*).ty;
+                if (context.node(arg.*).kind == .named_argument) return error.UndefinedFunction;
+                if (ty != .unknown and !value.castable(ty, target, .implicit)) return error.UndefinedFunction;
+                arg.* = try convert(context, arg.*, target, -1, .implicit);
+            }
+            for (args[3..total]) |arg| if (context.node(arg).kind == .named_argument) return error.UndefinedFunction;
+            if (n.integer & FB.variadic_flag != 0) {
+                n.integer = FB.variadic_flag;
+                if (total != 4) return error.UndefinedFunction;
+                const ty = context.node(args[3]).ty;
+                if (ty == .unknown or !types.isArray(ty)) return variadicNotArray(context);
+            } else n.integer = 0;
+            for (args[0..total], 0..) |arg, index| context.node(arg).next = if (index + 1 < total) args[index + 1] else none;
+            n.b = args[0];
+            n.ty = .boolean;
+            n.constant = false;
+        }
+
         fn regclassArgument(context: *const Context, n: *ast.Node) Error!void {
             const first = n.b;
             if (context.node(first).ty != .unknown) return;

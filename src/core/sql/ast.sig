@@ -149,6 +149,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // Round 2 partitioning lane: pg_partition_root and
     // pg_get_partition_constraintdef (strict, oid -> regclass / text).
     pg_partition_root, pg_get_partition_constraintdef,
+    // satisfies_hash_partition(oid, int4, int4, VARIADIC "any") (not
+    // strict: NULL modulus / remainder / array is false).
+    satisfies_hash_partition,
     // Regular expressions (B11 text lane, regex.sig).
     regexp_like, similar_to_escape,
     // Full text search (B11 text lane, text_search.sig): the first argument

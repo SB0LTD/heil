@@ -1003,6 +1003,7 @@ pub fn main() !void {
     try searchPath();
     try regressDml();
     try partitionShapes();
+    try satisfiesHashPartition();
     try partitionTrees();
     try partitionIndexes();
     try truncateForeignKeys();
@@ -1469,4 +1470,38 @@ fn partitionIndexes() !void {
     try run("INSERT INTO ix VALUES (1, 1), (15, 1), (25, 2)");
     try expect("SELECT a FROM ix WHERE b = 1 ORDER BY a", "1;15");
     try sameState(&.{ names, "SELECT a, b FROM ix ORDER BY a" });
+}
+
+/// satisfies_hash_partition (partbounds.c): argument checks in
+/// PostgreSQL's order and wording, VARIADIC arrays, and agreement with the
+/// routing of rows into hash partitions.
+fn satisfiesHashPartition() !void {
+    reset();
+    try run("CREATE TABLE sh (a INT, b TEXT) PARTITION BY HASH (a, b)");
+    try run("CREATE TABLE sh0 PARTITION OF sh FOR VALUES WITH (MODULUS 2, REMAINDER 0)");
+    try run("CREATE TABLE sh1 PARTITION OF sh FOR VALUES WITH (MODULUS 2, REMAINDER 1)");
+    try run("CREATE TABLE si (a INT, b INT) PARTITION BY HASH (a, b)");
+    try run("CREATE TABLE sr (a INT) PARTITION BY RANGE (a)");
+    const probe = "SELECT COUNT(*) FROM sh";
+    try rejectsSaying("SELECT satisfies_hash_partition(0, 4, 0, NULL)", error.InternalError, "could not open relation with OID 0", null, probe, "0");
+    try rejectsSaying("SELECT satisfies_hash_partition('sr'::regclass, 4, 0, NULL)", error.InvalidParameterValue, "\"sr\" is not a hash partitioned table", null, probe, "0");
+    try rejectsSaying("SELECT satisfies_hash_partition('sh0'::regclass, 4, 0, NULL)", error.InvalidParameterValue, "\"sh0\" is not a hash partitioned table", null, probe, "0");
+    try rejectsSaying("SELECT satisfies_hash_partition('sh'::regclass, 0, 0, NULL)", error.InvalidParameterValue, "modulus for hash partition must be an integer value greater than zero", null, probe, "0");
+    try rejectsSaying("SELECT satisfies_hash_partition('sh'::regclass, 1, -1, NULL)", error.InvalidParameterValue, "remainder for hash partition must be an integer value greater than or equal to zero", null, probe, "0");
+    try rejectsSaying("SELECT satisfies_hash_partition('sh'::regclass, 1, 1, NULL)", error.InvalidParameterValue, "remainder for hash partition must be less than modulus", null, probe, "0");
+    try expect("SELECT satisfies_hash_partition('sh'::regclass, NULL, 0, NULL)", "f");
+    try expect("SELECT satisfies_hash_partition('sh'::regclass, 4, NULL, NULL)", "f");
+    try expect("SELECT satisfies_hash_partition('sh'::regclass, 4, 0, VARIADIC NULL::int[])", "f");
+    try rejectsSaying("SELECT satisfies_hash_partition('sh'::regclass, 4, 0, NULL::int, NULL::text, NULL::json)", error.InvalidParameterValue, "number of partitioning columns (2) does not match number of partition keys provided (3)", null, probe, "0");
+    try rejectsSaying("SELECT satisfies_hash_partition('sh'::regclass, 2, 1, NULL::int, NULL::int)", error.InvalidParameterValue, "column 2 of the partition key has type text, but supplied value is of type integer", null, probe, "0");
+    try rejectsSaying("SELECT satisfies_hash_partition('sh'::regclass, 2, 1, VARIADIC ARRAY[1,2]::int[])", error.InvalidParameterValue, "column 2 of the partition key has type \"text\", but supplied value is of type \"integer\"", null, probe, "0");
+    try rejectsSaying("SELECT satisfies_hash_partition('si'::regclass, 4, 0, VARIADIC ARRAY[]::int[])", error.InvalidParameterValue, "number of partitioning columns (2) does not match number of partition keys provided (0)", null, probe, "0");
+    // Every row lands in the partition whose remainder the function
+    // accepts, and in no other.
+    try run("INSERT INTO sh SELECT g, 'v' || g FROM generate_series(1, 20) g");
+    try expect("SELECT COUNT(*) > 0 FROM sh0", "t");
+    try expect("SELECT COUNT(*) > 0 FROM sh1", "t");
+    try expect("SELECT COUNT(*) FROM sh0 WHERE NOT satisfies_hash_partition('sh'::regclass, 2, 0, a, b) OR satisfies_hash_partition('sh'::regclass, 2, 1, a, b)", "0");
+    try expect("SELECT COUNT(*) FROM sh1 WHERE NOT satisfies_hash_partition('sh'::regclass, 2, 1, a, b)", "0");
+    try expect("SELECT satisfies_hash_partition('si'::regclass, 4, 0, VARIADIC ARRAY[0, 0]) = satisfies_hash_partition('si'::regclass, 4, 0, 0, 0)", "t");
 }
