@@ -29,8 +29,10 @@ pub fn main(init:std.process.Init) !void {
     // (64 KiB of shared PREPARE text and 64 prepared statements, LIM-21);
     // binding those per session at run time is open (docs/SQL_CAPACITY.md).
     // Nested DDL (Config.ddl_depth, default 3) keeps a definition frame
-    // per level in the image: about 7.6 KiB each at this shape.
-    try check(@sizeOf(DB)<1104*1024);
+    // per level in the image: about 7.6 KiB each at this shape. Each frame
+    // also holds CREATE TABLE ... WITH (...) storage parameters (120 bytes),
+    // which wait there until the nested statement runs.
+    try check(@sizeOf(DB)<1105*1024);
     try check(try DB.queryWorkspaceBytes(1000000)==1000000*2*cfg.columns*@sizeOf(DB.Cell));
     if(DB.queryWorkspaceBytes(0)) |_| return error.ZeroAccepted else |err| try check(err==error.InvalidParameterValue);
     try check(asymmetric_bytes<bytes);
