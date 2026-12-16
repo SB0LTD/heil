@@ -9625,6 +9625,8 @@ pub fn Binder(comptime config: types.Config) type {
                             break :blk .{ .name = buffer.slice(), .strength = 2 };
                         },
                         .ext_op => break :blk .{ .name = "?column?", .strength = 0 },
+                        // `a ^ b` is an operator: unnamed like PostgreSQL's.
+                        .power => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
                         .xmlelement, .xmlforest, .xmlpi, .xmlroot => break :blk .{ .name = @tagName(n.func), .strength = 2 },
                         .xml_call => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
                         .inet_abbrev => break :blk .{ .name = "abbrev", .strength = 2 },

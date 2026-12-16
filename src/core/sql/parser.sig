@@ -5765,6 +5765,7 @@ pub fn Parser(comptime config: types.Config) type {
             value = try self.castTail(value);
             value = try self.collateTail(value);
             value = try self.atZoneTail(value);
+            value = try self.exponentTail(value);
             value = try self.multiplicativeTail(value);
             return self.additiveTail(value);
         }
@@ -5958,7 +5959,26 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn multiplicative(self: *Self) Error!u16 {
-            return self.multiplicativeTail(try self.atZone());
+            return self.multiplicativeTail(try self.exponent());
+        }
+
+        /// `a ^ b` (gram.y: left-associative, tighter than `*`, looser
+        /// than AT TIME ZONE): a call of power(a, b).
+        fn exponent(self: *Self) Error!u16 {
+            return self.exponentTail(try self.atZone());
+        }
+
+        fn exponentTail(self: *Self, initial: u16) Error!u16 {
+            var left = initial;
+            while (self.mode == .standard and self.isSymbol(.caret)) {
+                try self.advance();
+                const right = try self.atZone();
+                self.pool.nodes[left].next = right;
+                left = try self.pool.add(.{ .kind = .function, .func = .power, .b = left });
+                try self.pool.raise(left, self.pool.nodes[left].b);
+                try self.pool.raise(left, right);
+            }
+            return left;
         }
 
         fn multiplicativeTail(self: *Self, initial: u16) Error!u16 {
@@ -5967,7 +5987,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (self.isSymbol(.star) or self.isSymbol(.slash) or self.isSymbol(.percent)) {
                 const op: ast.Op = if (self.isSymbol(.star)) .mul else if (self.isSymbol(.slash)) .div else .mod;
                 try self.advance();
-                const right = try self.atZone();
+                const right = try self.exponent();
                 left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
             }
             return runs.finish(self, left);

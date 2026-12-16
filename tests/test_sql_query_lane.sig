@@ -170,11 +170,18 @@ fn withQueries() !void {
     try rows(head ++ "CYCLE f, t SET c USING p SELECT f, c FROM sg WHERE c ORDER BY f", &.{ "1|t", "2|t", "3|t" });
 }
 
+fn exponents() !void {
+    try rows("SELECT 10.0 ^ (-2), 2^3, 2^3^2, -2^2, 2*3^2, pg_typeof(2^3), pg_typeof(2.0^3)", &.{"0.010000000000000000|8|64|4|18|double precision|numeric"});
+    try check(std.mem.eql(u8, result.column_names[0].slice(), "?column?"));
+    try rows("SELECT n, trim_scale(abs(1 - 10.0^(-n))) FROM generate_series(-1, 1) n", &.{ "-1|9", "0|0", "1|0.9" });
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
     try placement();
     try ranges();
     try withQueries();
+    try exponents();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
