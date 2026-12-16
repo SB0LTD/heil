@@ -4320,7 +4320,9 @@ pub fn Parser(comptime config: types.Config) type {
                 while (true) {
                     if (block.order_count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
                     var key: Ast.OrderKey = .{ .expr = try self.expression() };
-                    if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    if (!try self.orderUsing(&key)) {
+                        if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    }
                     if (try self.takeWord("NULLS")) {
                         if (try self.takeWord("FIRST")) key.nulls_first = true else if (try self.takeWord("LAST")) key.nulls_first = false else return error.Syntax;
                     } else if (has_core_limit) {
@@ -5998,6 +6000,44 @@ pub fn Parser(comptime config: types.Config) type {
             return self.atZoneTail(try self.collated());
         }
 
+        /// `ORDER BY expr USING op` (transformSortClause's SORTBY_USING):
+        /// `<` sorts ascending and `>` descending (NULLS default as for
+        /// ASC/DESC); text_pattern_ops' `~<~` / `~>~` compare bytewise,
+        /// which is the "C" collation's order; record_image's `*<` / `*>`
+        /// order as `<` / `>`. Returns true when USING was written.
+        fn orderUsing(self: *Self, key: *Ast.OrderKey) Error!bool {
+            if (!try self.takeWord("USING")) return false;
+            const start = self.current.start;
+            var end = start;
+            while (self.current.kind == .symbol and (end == start or self.current.start == end)) {
+                const text = self.current.raw(self.source);
+                var operator = text.len != 0;
+                for (text) |byte| {
+                    var known = false;
+                    for ("~!@#^&|`?+-*/%<>=") |allowed| known = known or byte == allowed;
+                    if (!known) operator = false;
+                }
+                if (!operator) break;
+                end = self.current.end;
+                try self.advance();
+            }
+            const op = self.source[start..end];
+            if (types.same(op, "<") or types.same(op, "*<")) {
+                key.descending = false;
+            } else if (types.same(op, ">") or types.same(op, "*>")) {
+                key.descending = true;
+            } else if (types.same(op, "~<~") or types.same(op, "~>~")) {
+                key.descending = op[1] == '>';
+                const target = &self.pool.nodes[key.expr];
+                if (!target.collate_clause) {
+                    target.collation = collation_module.c_oid;
+                    target.collation_state = .explicit;
+                    target.collate_clause = true;
+                }
+            } else return error.Syntax;
+            return true;
+        }
+
         /// `x COLLATE name` binds tighter than AT TIME ZONE and looser than
         /// unary minus.
         fn collated(self: *Self) Error!u16 {
@@ -6923,7 +6963,9 @@ pub fn Parser(comptime config: types.Config) type {
                 const item = try self.expression();
                 try self.pool.raise(owner, item);
                 var key: Ast.OrderKey = .{ .expr = item };
-                if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                if (!try self.orderUsing(&key)) {
+                        if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    }
                 if (try self.takeWord("NULLS")) {
                     if (try self.takeWord("FIRST")) key.nulls_first = true else {
                         try self.expectWord("LAST");
@@ -6969,7 +7011,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (order_count==config.window_keys) return self.over(.window_keys, error.StatementTooComplex);
                         const item=try self.expression();try self.pool.raise(owner,item);
                         var key:Ast.OrderKey=.{.expr=item};
-                        if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");
+                        if(!try self.orderUsing(&key)) {if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");}
                         if(try self.takeWord("NULLS")) {
                             if(try self.takeWord("FIRST")) key.nulls_first=true else {try self.expectWord("LAST");key.nulls_first=false;}
                         }

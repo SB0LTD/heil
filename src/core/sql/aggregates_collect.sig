@@ -290,6 +290,37 @@ pub fn Collect(comptime config: types.Config) type {
             return rows.at(rownum - 1, 0).*;
         }
 
+        /// percentile_cont/percentile_disc(float8[]) (orderedsetaggs.c's
+        /// percentile_*_multi_final): the input array's shape, each element
+        /// the percentile of its fraction; a NULL fraction gives NULL.
+        pub fn percentileArray(rows: Rows, fractions: *const V.Cell, discrete: bool, element: Type, session: *const Session) Error!V.Cell {
+            const input = A.shape(fractions.array.slice());
+            var layout: array_module.Shape = .{ .element = types.dataTypeOf(element), .ndim = input.ndim };
+            for (0..input.ndim) |dim| {
+                layout.dims[dim] = input.dims[dim];
+                layout.lbounds[dim] = input.lbounds[dim];
+            }
+            // Every fraction is checked before any result is written.
+            var check = A.Reader.init(fractions.array.slice());
+            var item: V.Cell = undefined;
+            while (check.next(&item)) _ = try fraction(&item);
+            var text: V.Text = .{};
+            var writer = try Io.arrayWriter(&text, &layout, session);
+            var reader = A.Reader.init(fractions.array.slice());
+            while (reader.next(&item)) {
+                try poll(session);
+                const percentile = (try fraction(&item)) orelse {
+                    const missing: V.Cell = .null_value;
+                    try writer.append(&missing);
+                    continue;
+                };
+                const result = if (discrete) percentileDisc(rows, percentile) else try percentileCont(rows, percentile, element);
+                try writer.append(&result);
+            }
+            try Io.finishArray(&writer, session);
+            return .{ .array = text };
+        }
+
         /// mode: the most frequent key; ties go to the first in sort order.
         pub fn mode(rows: Rows, session: *const Session) Error!V.Cell {
             const count = rows.handles.len;

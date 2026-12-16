@@ -14503,6 +14503,10 @@ pub fn Exec(comptime config: types.Config) type {
                         return self.jsonReturning(try C.objectAgg(sorted, node_ty(self, members[0]), node_ty(self, members[1]), agg.kind == .jsonb_object_agg, agg.variant & 2 != 0, self.session), agg);
                     },
                     .percentile_cont, .percentile_disc => {
+                        if (types.elementType(agg.ty)) |element| {
+                            if (direct_values[0] == .null_value or sorted.handles.len == 0) return .null_value;
+                            return C.percentileArray(sorted, &direct_values[0], agg.kind == .percentile_disc, element, self.session);
+                        }
                         const percentile = try C.fraction(&direct_values[0]) orelse return .null_value;
                         if (agg.kind == .percentile_disc) return C.percentileDisc(sorted, percentile);
                         return C.percentileCont(sorted, percentile, agg.ty);

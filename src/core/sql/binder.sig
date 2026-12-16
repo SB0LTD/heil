@@ -3759,6 +3759,16 @@ pub fn Binder(comptime config: types.Config) type {
                     finishBuiltin(context, n, args[0..count], .json, true);
                 },
                 .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
+                .erf, .erfc => return builtinSignature(context, n, args[0..count], &[_]T{.float8}, .float8),
+                .float8_accum, .float8_regr_accum, .float8_combine, .float8_regr_combine => {
+                    const float8_array = types.arrayType(.float8).?;
+                    return switch (f) {
+                        .float8_accum => builtinSignature(context, n, args[0..count], &[_]T{ float8_array, .float8 }, float8_array),
+                        .float8_regr_accum => builtinSignature(context, n, args[0..count], &[_]T{ float8_array, .float8, .float8 }, float8_array),
+                        else => builtinSignature(context, n, args[0..count], &[_]T{ float8_array, float8_array }, float8_array),
+                    };
+                },
+                .booland_statefunc, .boolor_statefunc => return builtinSignature(context, n, args[0..count], &[_]T{ .boolean, .boolean }, .boolean),
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
@@ -4265,8 +4275,17 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (kind != .mode) {
                     const ty = context.node(direct[0]).ty;
-                    if (ty != .unknown and !value.castable(ty, .float8, .implicit)) return error.UndefinedFunction;
-                    direct[0] = try convert(context, direct[0], .float8, -1, .implicit);
+                    if (types.isArray(ty)) {
+                        // percentile_cont/disc(float8[]): one result per
+                        // fraction, in the fractions' array shape.
+                        const float8_array = types.arrayType(.float8).?;
+                        if (!value.castable(ty, float8_array, .implicit)) return error.UndefinedFunction;
+                        direct[0] = try convert(context, direct[0], float8_array, -1, .implicit);
+                        result = types.arrayType(result) orelse return error.UndefinedFunction;
+                    } else {
+                        if (ty != .unknown and !value.castable(ty, .float8, .implicit)) return error.UndefinedFunction;
+                        direct[0] = try convert(context, direct[0], .float8, -1, .implicit);
+                    }
                 }
             }
             // Relink the direct arguments (casts may have replaced them),
@@ -4479,7 +4498,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 // array_larger/array_smaller compare whole arrays.
                 .min, .max => if (types.isArray(arg_ty)) arg_ty else switch (arg_ty) {
-                    .int2, .int4, .int8, .numeric, .float4, .float8, .text, .oid, .date, .timestamp, .timestamptz, .interval, .bpchar, .time, .timetz, .money => arg_ty,
+                    .int2, .int4, .int8, .numeric, .float4, .float8, .text, .oid, .date, .timestamp, .timestamptz, .interval, .bpchar, .time, .timetz, .money, .bytea => arg_ty,
                     // record_larger / record_smaller (composite lane);
                     // enum_larger / enum_smaller (domains lane).
                     .record, .enum_value => arg_ty,
@@ -7999,8 +8018,34 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn typeExpr(context: *const Context, scope: *const Scope, id: u16) Error!void {
             try stack_guard.check();
-            typeExprKind(context, scope, id) catch |err| return unresolvedCall(context, id, err);
+            typeExprKind(context, scope, id) catch |err| {
+                if (err != error.UndefinedFunction or !try functionStyleCast(context, scope, id)) return unresolvedCall(context, id, err);
+            };
             try deriveCollation(context, id);
+        }
+
+        /// func_get_detail's FUNCDETAIL_COERCION: `typename(x)` with no
+        /// function of that name and one plain argument is the explicit
+        /// cast `x::typename` when one exists (int4(2.5), date(now()),
+        /// float8(8::int8)); a record to a string type is not.
+        noinline fn functionStyleCast(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            const n = context.node(id);
+            if (n.kind != .function or n.func != .none or n.b == none) return false;
+            if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
+            if (context.report) |report| if (report.active) return false;
+            const arg = n.b;
+            const argument = context.node(arg);
+            if (argument.next != none or argument.kind == .named_argument) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            const data = types.typeByCatalogName(toName(context, n.name).slice()) orelse return false;
+            const target = types.typeOfData(data);
+            if (types.isArray(target) or target == .unknown) return false;
+            const from = argument.ty;
+            if (from == .record and value.stringType(target)) return false;
+            if (from != .unknown and from != target and !value.castable(from, target, .explicit)) return false;
+            n.* = .{ .kind = .cast, .cast_type = target, .typmod = -1, .a = arg, .next = n.next };
+            try typeExprKind(context, scope, id);
+            return true;
         }
 
         /// A function or operator no candidate takes (42883): ParseFuncOrColumn's
