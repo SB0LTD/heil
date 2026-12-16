@@ -3551,6 +3551,27 @@ pub fn Store(comptime Raw: type) type {
                 return self.insertCopyRow(slot);
             }
 
+            /// copyRow with the row's origin (line number, text, extra
+            /// fields, DEFAULT markers): errors carry PostgreSQL's COPY
+            /// CONTEXT line and ON_ERROR IGNORE applies.
+            pub const CopyAt = if (@hasDecl(Raw, "CopyAt")) Raw.CopyAt else void;
+            pub fn copyRowAt(self: *Connection, source: []const u8, fields: []const ?[]const u8, at: CopyAt) !void {
+                const slot = self.tx orelse return error.NoActiveTransaction;
+                if (self.pending.active) return error.QueryCanceled;
+                try self.checkTransactionTimeout();
+                self.db().copyBuildAt(slot, source, fields, at, &self.copy_row) catch |err| {
+                    self.terminal(self.copy_implicit);
+                    return err;
+                };
+                return self.insertCopyRow(slot);
+            }
+
+            /// Describe an error the COPY data stream itself has (framing,
+            /// header line, end-of-copy marker), as PostgreSQL words it.
+            pub fn copyRaise(self: *Connection, err: anytype) RaiseBuilder {
+                return self.raise(err);
+            }
+
             fn insertCopyRow(self: *Connection, slot: u16) !void {
                 self.db().copyInsert(slot, &self.copy_row) catch |err| {
                     if (err == error.WouldBlock) {

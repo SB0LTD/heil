@@ -24700,9 +24700,26 @@ pub fn Database(comptime config: Config) type {
             quote: u8 = '"',
             escape: u8 = '"',
             header: ast.CopyHeader = .off,
+            /// DEFAULT 'marker' (COPY FROM): a field equal to it (unquoted,
+            /// unescaped) takes its column's default.
+            default_bytes: [64]u8 = @splat(0),
+            default_len: usize = 0,
+            has_default: bool = false,
+            on_error_ignore: bool = false,
+            verbosity: ast.CopyVerbosity = .default,
+            /// REJECT_LIMIT (0: none).
+            reject_limit: i64 = 0,
+            freeze: bool = false,
+            /// The file's encoding (catalog.encoding_names; UTF8 unless
+            /// ENCODING names another).
+            encoding: u8 = 6,
 
             pub fn nullString(self: *const CopyOptions) []const u8 {
                 return self.null_bytes[0..self.null_len];
+            }
+
+            pub fn defaultString(self: *const CopyOptions) ?[]const u8 {
+                return if (self.has_default) self.default_bytes[0..self.default_len] else null;
             }
         };
 
@@ -24730,6 +24747,8 @@ pub fn Database(comptime config: Config) type {
             typmods: [config.columns]i32 = @splat(-1),
             select_len: usize = 0,
             force_quote: CopyForceQuote = .none,
+            /// The target table (COPY FROM's error context lines).
+            table: Name = .{},
             /// FROM 'file' / TO 'file': the server reads or writes the
             /// file (copyFileOpen) instead of the client's copy stream.
             file: bool = false,
@@ -24864,24 +24883,38 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// PostgreSQL ProcessCopyOptions (PostgreSQL 16 SQLSTATEs): binary
-        /// with DELIMITER/NULL 42601; non-single-byte DELIMITER/QUOTE/ESCAPE,
-        /// QUOTE/ESCAPE outside CSV, HEADER in binary and HEADER MATCH in
-        /// COPY TO 0A000; newline delimiters/NULL, a text delimiter from
-        /// `\.a-z0-9`, delimiter = quote and delimiter or quote inside NULL
-        /// 22023. NULL longer than 64 bytes is TextCapacity (54000).
-        fn copyOptions(copy: *const A.Copy) Error!CopyOptions {
+        /// PostgreSQL ProcessCopyOptions: the first error of its option
+        /// loop the parser recorded, then the checks of the combination in
+        /// PostgreSQL's order, with its messages and SQLSTATEs.
+        fn copyOptions(self: *Self, copy: *const A.Copy) Error!CopyOptions {
             const given = &copy.options;
-            const direction = copy.direction;
+            const from = copy.direction == .from;
+            const at: usize = if (given.bad_at != 0) given.bad_at - 1 else 0;
+            const value = given.bad_value.slice();
+            switch (given.bad) {
+                .none => {},
+                .conflict => return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(at).raise(),
+                .format => return self.raiseWith(error.InvalidParameterValue).message("COPY format \"{s}\" not recognized", .{value}).position(at).raise(),
+                .header_value => return self.raiseWith(error.Syntax).message("{s} requires a Boolean value or \"match\"", .{value}).raise(),
+                .header_match_to => return self.raiseWith(error.UnsupportedStatement).message("cannot use \"{s}\" with HEADER in COPY TO", .{value}).raise(),
+                .on_error_to => return self.raiseWith(error.InvalidParameterValue).message("COPY ON_ERROR cannot be used with COPY TO", .{}).position(at).raise(),
+                .on_error_value => return self.raiseWith(error.InvalidParameterValue).message("COPY ON_ERROR \"{s}\" not recognized", .{value}).position(at).raise(),
+                .verbosity_value => return self.raiseWith(error.InvalidParameterValue).message("COPY LOG_VERBOSITY \"{s}\" not recognized", .{value}).position(at).raise(),
+                .unknown_option => return self.raiseWith(error.Syntax).message("option \"{s}\" not recognized", .{value}).position(at).raise(),
+                .column_list => return self.raiseWith(error.InvalidParameterValue).message("argument to option \"{s}\" must be a list of column names", .{value}).position(at).raise(),
+                .needs_parameter => return self.raiseWith(error.Syntax).message("{s} requires a parameter", .{value}).raise(),
+                .needs_boolean => return self.raiseWith(error.Syntax).message("{s} requires a Boolean value", .{value}).raise(),
+                .encoding => return self.raiseWith(error.InvalidParameterValue).message("argument to option \"{s}\" must be a valid encoding name", .{value}).position(at).raise(),
+                .reject_limit_numeric => return self.raiseWith(error.Syntax).message("{s} requires a numeric value", .{value}).raise(),
+                .reject_limit_value => return self.raiseWith(error.InvalidParameterValue).message("REJECT_LIMIT ({s}) must be greater than zero", .{value}).raise(),
+            }
             const binary = given.format == .binary;
             const csv = given.format == .csv;
-            if (binary and given.delimiter.set) return error.Syntax;
-            if (binary and given.null_string.set) return error.Syntax;
-            var out: CopyOptions = .{ .format = given.format, .header = given.header };
-            if (given.delimiter.set) {
-                if (given.delimiter.len != 1) return error.UnsupportedStatement;
-                out.delimiter = given.delimiter.bytes[0];
-            } else out.delimiter = if (csv) ',' else '\t';
+            if (binary and given.delimiter.set) return self.raiseWith(error.Syntax).message("cannot specify DELIMITER in BINARY mode", .{}).raise();
+            if (binary and given.null_string.set) return self.raiseWith(error.Syntax).message("cannot specify NULL in BINARY mode", .{}).raise();
+            if (binary and given.default_string.set) return self.raiseWith(error.Syntax).message("cannot specify DEFAULT in BINARY mode", .{}).raise();
+            var out: CopyOptions = .{ .format = given.format, .header = given.header, .freeze = given.freeze };
+            const delimiter: []const u8 = if (given.delimiter.set) given.delimiter.slice() else if (csv) "," else "\t";
             if (given.null_string.set) {
                 if (given.null_string.len > out.null_bytes.len) return error.TextCapacity;
                 out.null_len = given.null_string.len;
@@ -24890,42 +24923,97 @@ pub fn Database(comptime config: Config) type {
                 out.null_len = 2;
                 @memcpy(out.null_bytes[0..2], "\\N");
             }
+            const quote: []const u8 = if (given.quote.set) given.quote.slice() else "\"";
+            const escape: []const u8 = if (given.escape.set) given.escape.slice() else quote;
+            if (given.delimiter.len != 1 and given.delimiter.set) return self.raiseWith(error.UnsupportedStatement).message("COPY delimiter must be a single one-byte character", .{}).raise();
+            out.delimiter = delimiter[0];
             const null_text = out.nullString();
-            if (out.delimiter == '\r' or out.delimiter == '\n') return error.InvalidParameterValue;
-            for (null_text) |byte| if (byte == '\r' or byte == '\n') return error.InvalidParameterValue;
-            if (!csv) {
-                for ("\\.abcdefghijklmnopqrstuvwxyz0123456789") |byte| if (out.delimiter == byte) return error.InvalidParameterValue;
+            if (std.mem.indexOfAny(u8, delimiter, "\r\n") != null) return self.raiseWith(error.InvalidParameterValue).message("COPY delimiter cannot be newline or carriage return", .{}).raise();
+            if (std.mem.indexOfAny(u8, null_text, "\r\n") != null) return self.raiseWith(error.InvalidParameterValue).message("COPY null representation cannot use newline or carriage return", .{}).raise();
+            if (given.default_string.set) {
+                if (given.default_string.len > out.default_bytes.len) return error.TextCapacity;
+                out.default_len = given.default_string.len;
+                @memcpy(out.default_bytes[0..out.default_len], given.default_string.bytes[0..out.default_len]);
+                out.has_default = true;
+                if (std.mem.indexOfAny(u8, out.default_bytes[0..out.default_len], "\r\n") != null) return self.raiseWith(error.InvalidParameterValue).message("COPY default representation cannot use newline or carriage return", .{}).raise();
             }
-            if (binary and given.header != .off) return error.UnsupportedStatement;
-            if (given.header == .match and direction == .to) return error.UnsupportedStatement;
-            if (!csv and given.quote.set) return error.UnsupportedStatement;
-            if (csv) {
-                if (given.quote.set) {
-                    if (given.quote.len != 1) return error.UnsupportedStatement;
-                    out.quote = given.quote.bytes[0];
-                }
-                if (out.delimiter == out.quote) return error.InvalidParameterValue;
+            if (!csv and std.mem.indexOfScalar(u8, "\\.abcdefghijklmnopqrstuvwxyz0123456789", out.delimiter) != null)
+                return self.raiseWith(error.InvalidParameterValue).message("COPY delimiter cannot be \"{s}\"", .{delimiter}).raise();
+            if (binary and given.header != .off) return self.raiseWith(error.UnsupportedStatement).message("cannot specify HEADER in BINARY mode", .{}).raise();
+            if (!csv and given.quote.set) return self.raiseWith(error.UnsupportedStatement).message("COPY QUOTE requires CSV mode", .{}).raise();
+            if (csv and quote.len != 1) return self.raiseWith(error.UnsupportedStatement).message("COPY quote must be a single one-byte character", .{}).raise();
+            if (csv) out.quote = quote[0];
+            if (csv and out.delimiter == out.quote) return self.raiseWith(error.InvalidParameterValue).message("COPY delimiter and quote must be different", .{}).raise();
+            if (!csv and given.escape.set) return self.raiseWith(error.UnsupportedStatement).message("COPY ESCAPE requires CSV mode", .{}).raise();
+            if (csv and escape.len != 1) return self.raiseWith(error.UnsupportedStatement).message("COPY escape must be a single one-byte character", .{}).raise();
+            out.escape = if (csv) escape[0] else out.quote;
+            const force_quote = copy.force_quote_all or copy.force_quote_columns.len != 0;
+            if (!csv and force_quote) return self.raiseWith(error.UnsupportedStatement).message("COPY FORCE_QUOTE requires CSV mode", .{}).raise();
+            if (force_quote and from) return self.raiseWith(error.UnsupportedStatement).message("COPY FORCE_QUOTE cannot be used with COPY FROM", .{}).raise();
+            const force_not_null = given.force_not_null_all or copy.force_not_null_columns.len != 0;
+            if (!csv and force_not_null) return self.raiseWith(error.UnsupportedStatement).message("COPY FORCE_NOT_NULL requires CSV mode", .{}).raise();
+            if (force_not_null and !from) return self.raiseWith(error.InvalidParameterValue).message("COPY FORCE_NOT_NULL cannot be used with COPY TO", .{}).raise();
+            const force_null = given.force_null_all or copy.force_null_columns.len != 0;
+            if (!csv and force_null) return self.raiseWith(error.UnsupportedStatement).message("COPY FORCE_NULL requires CSV mode", .{}).raise();
+            if (force_null and !from) return self.raiseWith(error.InvalidParameterValue).message("COPY FORCE_NULL cannot be used with COPY TO", .{}).raise();
+            if (std.mem.indexOfScalar(u8, null_text, out.delimiter) != null) return self.raiseWith(error.InvalidParameterValue).message("COPY delimiter character must not appear in the NULL specification", .{}).raise();
+            if (csv and std.mem.indexOfScalar(u8, null_text, out.quote) != null) return self.raiseWith(error.InvalidParameterValue).message("CSV quote character must not appear in the NULL specification", .{}).raise();
+            if (given.freeze and !from) return self.raiseWith(error.InvalidParameterValue).message("COPY FREEZE cannot be used with COPY TO", .{}).raise();
+            if (out.defaultString()) |marker| {
+                if (!from) return self.raiseWith(error.UnsupportedStatement).message("COPY DEFAULT cannot be used with COPY TO", .{}).raise();
+                if (std.mem.indexOfScalar(u8, marker, out.delimiter) != null) return self.raiseWith(error.UnsupportedStatement).message("COPY delimiter character must not appear in the DEFAULT specification", .{}).raise();
+                if (csv and std.mem.indexOfScalar(u8, marker, out.quote) != null) return self.raiseWith(error.UnsupportedStatement).message("CSV quote character must not appear in the DEFAULT specification", .{}).raise();
+                if (std.mem.eql(u8, marker, null_text)) return self.raiseWith(error.UnsupportedStatement).message("NULL specification and DEFAULT specification cannot be the same", .{}).raise();
             }
-            if (!csv and given.escape.set) return error.UnsupportedStatement;
-            if (csv) {
-                out.escape = out.quote;
-                if (given.escape.set) {
-                    if (given.escape.len != 1) return error.UnsupportedStatement;
-                    out.escape = given.escape.bytes[0];
-                }
-            }
-            if ((copy.force_quote_all or copy.force_quote_columns.len != 0) and (!csv or direction != .to)) return error.UnsupportedStatement;
-            for (null_text) |byte| if (byte == out.delimiter) return error.InvalidParameterValue;
-            if (csv) for (null_text) |byte| if (byte == out.quote) return error.InvalidParameterValue;
+            out.on_error_ignore = given.on_error == .ignore;
+            if (binary and out.on_error_ignore) return self.raiseWith(error.Syntax).message("only ON_ERROR STOP is allowed in BINARY mode", .{}).raise();
+            if (given.reject_limit_set and given.on_error != .ignore) return self.raiseWith(error.InvalidParameterValue).message("COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE", .{}).raise();
+            out.reject_limit = if (given.reject_limit_set) given.reject_limit else 0;
+            out.verbosity = if (given.log_verbosity == .unset) .default else given.log_verbosity;
+            if (given.encoding_set) out.encoding = catalog_module.encodingId(given.encoding.slice()) orelse 6;
             return out;
         }
 
+        /// Parses a COPY statement; a syntax error is described as gram.y
+        /// does (and COPY TO's WHERE is refused there).
         fn parseCopy(self: *Self, source: []const u8) Error!A.Copy {
-            const parsed = try P.parse(source, self.workspace.pool(), .standard);
-            return switch (parsed) {
-                .copy => |copy| copy,
-                else => error.UnsupportedStatement,
+            const parsed = P.parse(source, self.workspace.pool(), .standard) catch |err| {
+                if (err == error.Syntax) self.syntaxFailure(source);
+                return err;
             };
+            const copy = switch (parsed) {
+                .copy => |copy| copy,
+                else => return error.UnsupportedStatement,
+            };
+            if (copy.direction == .to and copy.where_at != 0)
+                return self.raiseWith(error.UnsupportedStatement).message("WHERE clause not allowed with COPY TO", .{}).position(copy.where_at - 1).raise();
+            return copy;
+        }
+
+        /// A COPY (query) that is SELECT ... INTO (gram.y's 0A000).
+        fn copySelectInto(text: []const u8) bool {
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            var first = true;
+            var select = false;
+            while (true) {
+                const token = tokens.next() catch return false;
+                switch (token.kind) {
+                    .end => return false,
+                    .symbol => switch (token.symbol) {
+                        .lparen => depth += 1,
+                        .rparen => depth -|= 1,
+                        else => {},
+                    },
+                    .word => {
+                        const word = text[token.start..token.end];
+                        if (first and depth == 0) select = types.same(word, "select");
+                        if (select and depth == 0 and types.same(word, "into")) return true;
+                    },
+                    else => {},
+                }
+                if (depth == 0 and token.kind != .symbol) first = false;
+            }
         }
 
         fn appendText(out: []u8, used: *usize, bytes: []const u8) Error!void {
@@ -24956,9 +25044,10 @@ pub fn Database(comptime config: Config) type {
             };
             var info: CopyInfo = .{ .direction = copy.direction };
             try self.copyFileTarget(&copy, source, snap, &info);
-            info.options = try copyOptions(&copy);
+            info.options = try self.copyOptions(&copy);
             if (copy.force_quote_all) info.force_quote = .all;
             if (copy.query) |span| {
+                if (copySelectInto(span.slice(source))) return self.raiseWith(error.UnsupportedStatement).message("COPY (SELECT INTO) is not supported", .{}).raise();
                 if (copy.force_quote_columns.len != 0) {
                     const names = self.workspace.pool().quoteNamesOf(copy.force_quote_columns);
                     info.force_quote = .{ .names = .{ .columns = undefined, .count = names.len } };
@@ -25018,7 +25107,7 @@ pub fn Database(comptime config: Config) type {
                 if (tx.pin != null or tx.copy_table != null) return error.QueryCanceled;
                 const copy = try self.parseCopy(source);
                 if (copy.direction != .from) return error.UnsupportedStatement;
-                _ = try copyOptions(&copy);
+                _ = try self.copyOptions(&copy);
                 if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
                 tx.cid +%= 1;
                 snap = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
@@ -25042,13 +25131,57 @@ pub fn Database(comptime config: Config) type {
                 self.wake_epoch +%= 1;
                 return err;
             };
-            // BEFORE STATEMENT triggers of the target (B11 wave 5).
-            self.copyTriggers(slot, routine_catalog.tg_before) catch |err| {
-                self.dropStatement(slot);
-                self.wake_epoch +%= 1;
-                return if (err == error.WouldBlock) error.LockNotAvailable else err;
-            };
+            // CopyFrom's checks and BEFORE STATEMENT triggers run with the
+            // first row (copyStart), after the client got CopyInResponse.
             return info;
+        }
+
+        /// CopyFrom's FREEZE precondition: the table was created or
+        /// truncated since the innermost savepoint (the statement's own
+        /// subtransaction does not count).
+        fn copyFreezeAllowed(self: *const Self, slot: u16, table_index: usize) bool {
+            const tx = &self.txs[slot];
+            var start: usize = 0;
+            var depth = tx.sub_len;
+            while (depth > 0) {
+                depth -= 1;
+                if (!tx.subs[depth].statement) {
+                    start = tx.subs[depth].write_start;
+                    break;
+                }
+            }
+            const oid = self.tables[table_index].oid;
+            for (tx.writes[start..tx.write_len]) |entry| switch (entry.kind) {
+                .create_table, .truncate => if (self.tables[entry.table].oid == oid) return true,
+                else => {},
+            };
+            return false;
+        }
+
+        /// CopyFrom's start, once per COPY FROM before its first row (or
+        /// its end): the relation kinds it cannot fill, FREEZE's
+        /// preconditions, then the BEFORE STATEMENT triggers (B11 wave 5).
+        fn copyStart(self: *Self, slot: u16, freeze: bool) Error!void {
+            const tx = &self.txs[slot];
+            if (tx.copy_started) return;
+            const table_index = tx.copy_table orelse return error.NoActiveTransaction;
+            const table = &self.tables[table_index];
+            const name = table.name.slice();
+            switch (table.relkind) {
+                'r', 'p' => {},
+                'v' => if (!self.insteadTriggers(table_index, routine_catalog.tg_insert, tx.copy_snap))
+                    return self.raiseWith(error.WrongObjectType).message("cannot copy to view \"{s}\"", .{name}).hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger.", .{}).raise(),
+                'm' => return self.raiseWith(error.WrongObjectType).message("cannot copy to materialized view \"{s}\"", .{name}).raise(),
+                'S' => return self.raiseWith(error.WrongObjectType).message("cannot copy to sequence \"{s}\"", .{name}).raise(),
+                else => return self.raiseWith(error.WrongObjectType).message("cannot copy to non-table relation \"{s}\"", .{name}).raise(),
+            }
+            if (freeze) {
+                if (table.relkind == 'p') return self.raiseWith(error.UnsupportedStatement).message("cannot perform COPY FREEZE on a partitioned table", .{}).raise();
+                if (!self.copyFreezeAllowed(slot, table_index))
+                    return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction", .{}).raise();
+            }
+            tx.copy_started = true;
+            self.copyTriggers(slot, routine_catalog.tg_before) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
         }
 
         /// Statement storage for the triggers COPY FROM fires (the caller's
@@ -25091,9 +25224,10 @@ pub fn Database(comptime config: Config) type {
                 // COPY FROM is not supported with row-level security (0A000).
                 if (try self.checkRowSecurity(self.session.role, self.tables[bound.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
             }
-            info.options = try copyOptions(&copy);
+            info.options = try self.copyOptions(&copy);
             info.count = bound.count;
             const table = &self.tables[bound.table];
+            info.table = table.name;
             for (bound.mapping[0..bound.count], 0..) |column, field| {
                 info.names[field] = table.columns[column].name;
                 info.types[field] = table.columns[column].data_type;
@@ -25104,6 +25238,10 @@ pub fn Database(comptime config: Config) type {
             tx.copy_table = @intCast(bound.table);
             tx.copy_snap = snap;
             tx.copy_rows = 0;
+            tx.copy_started = false;
+            tx.copy_skipped = 0;
+            tx.copy_freeze = info.options.freeze;
+            tx.copy_silent = info.options.verbosity == .silent;
             return info;
         }
 
@@ -25175,17 +25313,99 @@ pub fn Database(comptime config: Config) type {
         /// columns and generated columns, and validates like INSERT. Writes
         /// nothing; a sequence value drawn by a default is consumed as in
         /// PostgreSQL. Errors are terminal for the COPY.
+        /// Where a COPY FROM row came from, for PostgreSQL's error context
+        /// ("COPY t, line N[, column c]: ..."): its line number (0: not
+        /// known), the line's text (terminator stripped; null for binary
+        /// rows or a line not kept), whether the line held more fields
+        /// than the COPY reads, and the fields that were the DEFAULT
+        /// marker.
+        pub const CopyAt = struct {
+            line: u64 = 0,
+            text: ?[]const u8 = null,
+            binary: bool = false,
+            extra: bool = false,
+            defaults: ?[]const bool = null,
+        };
+
         pub fn copyBuild(self: *Self, slot: u16, source: []const u8, fields: []const ?[]const u8, out: *Row) Error!void {
+            return self.copyBuildAt(slot, source, fields, .{}, out);
+        }
+
+        /// copyBuild with the row's origin: its errors carry PostgreSQL's
+        /// CONTEXT line, and ON_ERROR IGNORE skips a row whose input a
+        /// column's type refuses (copy_skip; counted, NOTICEd when
+        /// verbose, REJECT_LIMIT enforced).
+        pub fn copyBuildAt(self: *Self, slot: u16, source: []const u8, fields: []const ?[]const u8, at: CopyAt, out: *Row) Error!void {
             if (!self.active(slot)) return error.NoActiveTransaction;
             const tx = &self.txs[slot];
             const table_index = tx.copy_table orelse return error.NoActiveTransaction;
             const copy = try self.parseCopy(source);
+            const options = try self.copyOptions(&copy);
+            try self.copyStart(slot, options.freeze);
+            var described = false;
+            self.copyBuildRow(slot, table_index, source, &copy, &options, fields, at, out, &described) catch |err| {
+                if (!described) self.copyContext(err, table_index, at, .line, "", "");
+                return err;
+            };
+        }
+
+        const CopyContextKind = enum { line, column, null_column, relation };
+
+        /// CopyFromErrorCallback's CONTEXT line, after any the error has.
+        fn copyContext(self: *Self, err: Error, table_index: usize, at: CopyAt, kind: CopyContextKind, column: []const u8, value: []const u8) void {
+            if (at.line == 0) return;
+            const report = &self.messages;
+            if (!report.describes(err)) _ = report.begin(err);
+            const name = self.tables[table_index].name.slice();
+            const had = report.text(.context).len != 0;
+            const separator: []const u8 = if (had) "\n" else "";
+            switch (kind) {
+                .relation => report.appendPrint(.context, "{s}COPY {s}", .{ separator, name }),
+                .column => if (at.binary)
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}, column {s}", .{ separator, name, at.line, column })
+                else
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}, column {s}: \"{s}{s}\"", .{ separator, name, at.line, column, copyPrintout(value), copyEllipsis(value) }),
+                .null_column => if (at.binary)
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}, column {s}", .{ separator, name, at.line, column })
+                else
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}, column {s}: null input", .{ separator, name, at.line, column }),
+                .line => if (at.text) |text|
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}: \"{s}{s}\"", .{ separator, name, at.line, copyPrintout(text), copyEllipsis(text) })
+                else
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}", .{ separator, name, at.line }),
+            }
+        }
+
+        /// CopyLimitPrintoutLength: at most 100 bytes (whole characters),
+        /// then "...".
+        fn copyPrintout(text: []const u8) []const u8 {
+            if (text.len <= 100) return text;
+            return text[0..messages.utf8Prefix(text, 100)];
+        }
+
+        fn copyEllipsis(text: []const u8) []const u8 {
+            return if (text.len > 100) "..." else "";
+        }
+
+        fn copyBuildRow(self: *Self, slot: u16, table_index: usize, source: []const u8, copy: *const A.Copy, options: *const CopyOptions, fields: []const ?[]const u8, at: CopyAt, out: *Row, described: *bool) Error!void {
+            const tx = &self.txs[slot];
             const snap = tx.copy_snap;
             const context = self.bindContext(source, .standard, snap);
-            const bound = try B.bindCopy(&context, &copy, true);
+            const bound = try B.bindCopy(&context, copy, true);
             if (bound.table != table_index) return error.TableNotFound;
-            if (fields.len != bound.count) return error.BadCopyFormat;
             const table = &self.tables[table_index];
+            // CopyReadAttributes: a DEFAULT marker for a column without one.
+            if (at.defaults) |marks| for (marks[0..@min(marks.len, fields.len, bound.count)], 0..) |marked, position| {
+                if (!marked) continue;
+                const column = &table.columns[bound.mapping[position]];
+                if (column.default_kind == .none)
+                    return self.raiseWith(error.BadCopyFormat).message("unexpected default marker in COPY data", .{}).detail("Column \"{s}\" has no default value.", .{column.name.slice()}).raise();
+            };
+            // NextCopyFrom: more fields than columns.
+            if (at.extra or fields.len > bound.count) {
+                if (at.binary) return self.raiseWith(error.BadCopyFormat).message("row field count is {d}, expected {d}", .{ fields.len, bound.count }).raise();
+                return self.raiseWith(error.BadCopyFormat).message("extra data after last expected column", .{}).raise();
+            }
             self.statementHooks(slot, snap);
             // Fields longer than a cell holds inline (and defaults built
             // from them) spill into the database's statement value region:
@@ -25198,14 +25418,55 @@ pub fn Database(comptime config: Config) type {
                 work.values = .{ .bytes = work.valueBacking() };
                 self.session.value_bytes = &work.values;
             }
+            self.copy_skip = false;
+            const null_text = options.nullString();
             var provided: [config.columns]?Cell = @splat(null);
-            for (fields, 0..) |field, position| {
-                const column = &table.columns[bound.mapping[position]];
-                provided[bound.mapping[position]] = if (field) |text| try Io.parse(types.typeOfData(column.data_type), column.typmod, text, &self.session) else .null_value;
+            for (0..bound.count) |position| {
+                const column_index = bound.mapping[position];
+                const column = &table.columns[column_index];
+                if (position >= fields.len)
+                    return self.raiseWith(error.BadCopyFormat).message("missing data for column \"{s}\"", .{column.name.slice()}).raise();
+                if (at.defaults) |marks| if (position < marks.len and marks[position]) continue;
+                var field = fields[position];
+                if (options.format == .csv) {
+                    if (field == null and bound.force_not_null[position]) {
+                        field = null_text;
+                    } else if (field != null and bound.force_null[position] and std.mem.eql(u8, field.?, null_text)) field = null;
+                }
+                const cell: Cell = if (field) |text| Io.parse(types.typeOfData(column.data_type), column.typmod, text, &self.session) catch |err| {
+                    if (options.on_error_ignore and messages.softInputState(err) != null) return self.copySkipRow(slot, table_index, options, at, column.name.slice(), field);
+                    if (!self.messages.describes(err)) messages.describeInput(&self.messages, err, types.typeOfData(column.data_type), text);
+                    self.copyContext(err, table_index, at, .column, column.name.slice(), text);
+                    described.* = true;
+                    return err;
+                } else .null_value;
+                // A domain's constraints refuse the input softly too.
+                if (options.on_error_ignore and column.domain != 0) {
+                    self.checkDomainValue(column.domain, &cell, snap) catch |err| {
+                        if (messages.softInputState(err) != null or err == error.CheckViolation or err == error.NotNullViolation)
+                            return self.copySkipRow(slot, table_index, options, at, column.name.slice(), field);
+                        return err;
+                    };
+                }
+                provided[column_index] = cell;
             }
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &bound.defaults, .generated = &bound.generated, .checks = &bound.checks };
-            self.copy_skip = false;
+            // A view with INSTEAD OF INSERT triggers: they take the row
+            // (counted when processed; nothing is inserted here).
+            if (table.relkind == 'v') {
+                var cells: E.Row = undefined;
+                try D.copiedRowDeferred(&ctx, table, &provided, derived, &cells);
+                try self.copyWhere(source, &bound, &cells);
+                if (self.copy_skip) return;
+                self.routine_result = self.copy_result;
+                self.statement_start = tx.subs[tx.sub_len - 1].write_start;
+                const processed = self.insteadRow(table_index, routine_catalog.tg_insert, &cells, null, snap) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
+                if (processed) tx.copy_rows += 1;
+                self.copy_skip = true;
+                out.cells = cells;
+                return;
+            }
             // BEFORE ROW triggers between the defaults and NOT NULL,
             // generated columns and CHECK (B11 wave 5; COPY applies no rules).
             if (self.beforeRowTriggers(table_index, routine_catalog.tg_insert, snap)) {
@@ -25220,10 +25481,41 @@ pub fn Database(comptime config: Config) type {
                 }
                 var check_ctx = self.evalContext(source);
                 try D.finishRow(&check_ctx, table, derived, &cells);
+                try self.copyWhere(source, &bound, &cells);
                 out.cells = cells;
                 return;
             }
             try D.copiedRow(&ctx, table, &provided, derived, &out.cells);
+            try self.copyWhere(source, &bound, &out.cells);
+        }
+
+        /// COPY FROM ... WHERE: a row the condition does not accept is
+        /// not inserted (copy_skip).
+        fn copyWhere(self: *Self, source: []const u8, bound: *const B.Copy, cells: *const E.Row) Error!void {
+            if (bound.where == ast.none) return;
+            var ctx = self.evalContext(source);
+            ctx.row = cells;
+            const verdict = try E.eval(&ctx, bound.where);
+            if (!(verdict == .boolean and verdict.boolean)) self.copy_skip = true;
+        }
+
+        /// ON_ERROR IGNORE: the row is skipped (counted; a verbose NOTICE
+        /// names it); past REJECT_LIMIT the COPY fails.
+        fn copySkipRow(self: *Self, slot: u16, table_index: usize, options: *const CopyOptions, at: CopyAt, column: []const u8, field: ?[]const u8) Error!void {
+            const tx = &self.txs[slot];
+            tx.copy_skipped += 1;
+            self.messages.reset();
+            if (options.verbosity == .verbose) {
+                var line: [160]u8 = undefined;
+                const context = std.fmt.bufPrint(&line, "COPY {s}", .{self.tables[table_index].name.slice()}) catch "";
+                if (field) |text|
+                    self.notice(.notice).message("skipping row due to data type incompatibility at line {d} for column \"{s}\": \"{s}{s}\"", .{ at.line, column, copyPrintout(text), copyEllipsis(text) }).field(.context, context).send()
+                else
+                    self.notice(.notice).message("skipping row due to data type incompatibility at line {d} for column \"{s}\": null input", .{ at.line, column }).field(.context, context).send();
+            }
+            if (options.reject_limit > 0 and tx.copy_skipped > @as(u64, @intCast(options.reject_limit)))
+                return self.raiseWith(error.InvalidTextRepresentation).message("skipped more than REJECT_LIMIT ({d}) rows due to data type incompatibility", .{options.reject_limit}).raise();
+            self.copy_skip = true;
         }
 
         /// Whether table `index` (or a partitioned ancestor) has BEFORE ROW
@@ -25267,10 +25559,13 @@ pub fn Database(comptime config: Config) type {
             tx.pin = null;
             tx.waiting_for = .{};
             const snap = tx.copy_snap;
-            const table = &self.tables[table_index];
+            // A partitioned target routes each row to its leaf (CopyFrom's
+            // ExecFindPartition).
+            const leaf = if (self.tables[table_index].relkind == 'p') try self.routeRow(slot, table_index, &row.cells, snap) else table_index;
+            const table = &self.tables[leaf];
             if (table.primary_column) |column| switch (S.primaryKeyCheck(table, &row.cells[column], 0xffffffff, snap)) {
                 .free => {},
-                .taken => return self.uniqueViolation(table_index, .primary, &row.cells),
+                .taken => return self.uniqueViolation(leaf, .primary, &row.cells),
                 .wait => |owner| {
                     var waits: L.Set = .{};
                     waits.add(owner);
@@ -25278,22 +25573,22 @@ pub fn Database(comptime config: Config) type {
                     return self.park(slot, waits);
                 },
             };
-            if (self.uniqueTaken(slot, table_index, &row.cells, 0xffffffff, null, snap)) |taken| {
+            if (self.uniqueTaken(slot, leaf, &row.cells, 0xffffffff, null, snap)) |taken| {
                 if (taken != null) return error.PrimaryKeyViolation;
             } else |err| {
                 if (err == error.WouldBlock) tx.pin = snap;
                 return err;
             }
-            self.exclusionTaken(slot, table_index, &row.cells, 0xffffffff, null, snap) catch |err| {
+            self.exclusionTaken(slot, leaf, &row.cells, 0xffffffff, null, snap) catch |err| {
                 if (err == error.WouldBlock) tx.pin = snap;
                 return err;
             };
-            self.checkReferences(slot, table_index, &row.cells, null, snap) catch |err| {
+            self.checkReferences(slot, leaf, &row.cells, null, snap) catch |err| {
                 if (err == error.WouldBlock) tx.pin = snap;
                 return err;
             };
-            try self.partitionBound(table_index, &row.cells, snap);
-            try self.appendRow(slot, table_index, &row.cells, snap);
+            try self.partitionBound(leaf, &row.cells, snap);
+            try self.appendRow(slot, leaf, &row.cells, snap);
             tx.copy_rows += 1;
         }
 
@@ -25303,9 +25598,17 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return error.NoActiveTransaction;
             const tx = &self.txs[slot];
             if (tx.copy_table == null) return error.NoActiveTransaction;
+            try self.copyStart(slot, tx.copy_freeze);
             // AFTER ROW, then AFTER STATEMENT triggers (B11 wave 5); an
             // error leaves the COPY to the caller's rollback.
             self.copyTriggers(slot, 0) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
+            // CopyFrom's summary of rows ON_ERROR IGNORE skipped.
+            if (tx.copy_skipped != 0 and !tx.copy_silent) {
+                if (tx.copy_skipped == 1)
+                    self.notice(.notice).message("{d} row was skipped due to data type incompatibility", .{tx.copy_skipped}).send()
+                else
+                    self.notice(.notice).message("{d} rows were skipped due to data type incompatibility", .{tx.copy_skipped}).send();
+            }
             const rows = tx.copy_rows;
             tx.copy_table = null;
             tx.copy_rows = 0;

@@ -469,6 +469,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             binary_header: bool = false,
             ended: bool = false,
             eol: pg_copy.Eol = .unknown,
+            /// COPY FROM's line (or binary tuple) number, for its CONTEXT.
+            line_no: u64 = 0,
             /// COPY FROM 'file': the open file the rows are read from
             /// (no CopyData arrives; the COPY runs until the file ends or
             /// a row parks on a key wait).
@@ -3035,6 +3037,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.releaseCopyLines();
             self.copy.ended = false;
             self.copy.eol = .unknown;
+            self.copy.line_no = 0;
             self.copy.binary_header = begun.options.format == .binary;
             self.copy.header_pending = begun.options.format != .binary and begun.options.header != .off;
             if (file) |token| {
@@ -3363,6 +3366,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 try self.terminateTransaction(db, w);
                 return true;
             }
+            // NOTICEs the rows raised (triggers, ON_ERROR) come first.
+            writeNotice(db, w) catch {};
             db.copyFail();
             try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
@@ -3532,31 +3537,84 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 return self.copyInsert(db, fields[0..count]);
             }
             try self.validText(row);
-            const line = try pg_copy.stripLine(row, &self.copy.eol, terminated);
-            if (options.format == .text and equal(line, "\\.")) {
-                self.copy.ended = true;
-                return false;
-            }
+            self.copy.line_no += 1;
+            const csv = options.format == .csv;
+            const previous_eol = self.copy.eol;
+            const line = pg_copy.stripLine(row, &self.copy.eol, terminated) catch {
+                // CopyReadLineText: a terminator other than the first line's.
+                if (previous_eol == .nl) return self.copyStreamError(db, if (csv) "unquoted carriage return found in data" else "literal carriage return found in data", if (csv) "Use quoted CSV field to represent carriage return." else "Use \"\\r\" to represent carriage return.", null);
+                return self.copyStreamError(db, if (csv) "unquoted newline found in data" else "literal newline found in data", if (csv) "Use quoted CSV field to represent newline." else "Use \"\\n\" to represent newline.", null);
+            };
+            if (options.format == .text) switch (pg_copy.endMarker(line)) {
+                .end => {
+                    self.copy.ended = true;
+                    return false;
+                },
+                .not_alone => return self.copyStreamError(db, "end-of-copy marker is not alone on its line", null, null),
+                .none => {},
+            };
             // HEADER skips the first line; HEADER MATCH checks its names.
             if (self.copy.header_pending and info.options.header == .on) {
                 self.copy.header_pending = false;
                 return false;
             }
-            const capacity = @max(info.count, 1);
-            const count = if (options.format == .csv)
-                try pg_copy.csvFields(&options, line, self.scratchBytes(), fields[0..capacity])
-            else
-                try pg_copy.textFields(&options, line, self.scratchBytes(), fields[0..capacity]);
-            if (count != info.count) return error.BadCopyFormat;
-            if (self.copy.header_pending) {
+            var split_options = options;
+            if (comptime @hasDecl(@TypeOf(info.options), "defaultString")) split_options.default_string = info.options.defaultString();
+            var marks: [field_capacity]bool = undefined;
+            const header = self.copy.header_pending;
+            const capacity = if (header) field_capacity else @min(@max(info.count, 1), field_capacity);
+            const split = pg_copy.splitFields(&split_options, line, self.scratchBytes(), fields[0..capacity], marks[0..capacity]) catch |err| {
+                if (err == error.BadCopyFormat and csv) return self.copyStreamError(db, "unterminated CSV quoted field", null, line);
+                return err;
+            };
+            const count = split.count;
+            if (header) {
                 self.copy.header_pending = false;
+                if (count != info.count) return self.copyHeaderError(db, line, "wrong number of fields in header line: got {d}, expected {d}", .{ count, info.count });
                 for (fields[0..count], 0..) |field, index| {
-                    const value = field orelse return error.BadCopyFormat;
-                    if (!equal(value, info.names[index].slice())) return error.BadCopyFormat;
+                    const expected = info.names[index].slice();
+                    const value = field orelse return self.copyHeaderError(db, line, "column name mismatch in header line field {d}: got null value (\"{s}\"), expected \"{s}\"", .{ index + 1, options.null_string, expected });
+                    if (!equal(value, expected)) return self.copyHeaderError(db, line, "column name mismatch in header line field {d}: got \"{s}\", expected \"{s}\"", .{ index + 1, value, expected });
                 }
                 return false;
             }
+            if (comptime @hasDecl(DB, "copyRowAt") and DB.CopyAt != void) {
+                const at: DB.CopyAt = .{ .line = self.copy.line_no, .text = line, .extra = split.extra, .defaults = if (split_options.default_string != null) marks[0..count] else null };
+                db.copyRowAt(self.copy.sql[self.copy.sql_start..][0..self.copy.sql_len], fields[0..count], at) catch |err| {
+                    if (err == error.WouldBlock) return true;
+                    return err;
+                };
+                return false;
+            }
+            if (split.extra or count != info.count) return error.BadCopyFormat;
             return self.copyInsert(db, fields[0..count]);
+        }
+
+        /// A COPY data error the stream itself has, with PostgreSQL's
+        /// CONTEXT ("COPY t, line N[: \"line\"]").
+        fn copyStreamError(self: *Self, db: *DB, message: []const u8, hint: ?[]const u8, line: ?[]const u8) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                var context: [512]u8 = undefined;
+                const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, line);
+                const builder = db.copyRaise(error.BadCopyFormat).message("{s}", .{message}).field(.context, text);
+                if (hint) |value| _ = builder.hint("{s}", .{value});
+            }
+            return error.BadCopyFormat;
+        }
+
+        fn copyHeaderError(self: *Self, db: *DB, line: []const u8, comptime format: []const u8, args: anytype) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                var context: [512]u8 = undefined;
+                const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, line);
+                _ = db.copyRaise(error.BadCopyFormat).message(format, args).field(.context, text);
+            }
+            return error.BadCopyFormat;
+        }
+
+        fn copyContextText(buffer: []u8, table: []const u8, line_no: u64, line: ?[]const u8) []const u8 {
+            const text = line orelse return std.fmt.bufPrint(buffer, "COPY {s}, line {d}", .{ table, line_no }) catch "";
+            const cut = sql.messages.utf8Prefix(text, 100);
+            return std.fmt.bufPrint(buffer, "COPY {s}, line {d}: \"{s}{s}\"", .{ table, line_no, text[0..cut], if (cut < text.len) "..." else "" }) catch "";
         }
 
         fn copyInsert(self: *Self, db: *DB, fields: []const ?[]const u8) !bool {
@@ -3581,6 +3639,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             if (self.copy.binary_header) return error.BadCopyFormat;
             const copied = try db.copyEnd();
+            try writeNotice(db, w);
             if (comptime has_simple_batch) {
                 if (self.continuingSimpleQuery() and self.simple_batch.remaining == 0) {
                     try db.finishSimpleQueryBatch(true);

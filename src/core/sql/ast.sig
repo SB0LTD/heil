@@ -1927,6 +1927,14 @@ pub fn Ast(comptime config: types.Config) type {
             file: ?lexer.Quoted = null,
             /// FROM PROGRAM / TO PROGRAM (refused: no program is run).
             program: bool = false,
+            /// FORCE_NOT_NULL / FORCE_NULL column names (Pool.quoteNamesOf;
+            /// the `_all` flags of CopyOptions say `*`).
+            force_not_null_columns: Run = .{},
+            force_null_columns: Run = .{},
+            /// COPY FROM ... WHERE condition (a node; none: no WHERE) and
+            /// the WHERE keyword's offset + 1 (COPY TO refuses it there).
+            where: u16 = none,
+            where_at: u32 = 0,
         };
 
         /// TRUNCATE [TABLE] [ONLY] name [, ...] [RESTART | CONTINUE IDENTITY]
@@ -2094,6 +2102,45 @@ pub const CopyText = struct {
     }
 };
 
+pub const CopyOnError = enum(u8) { unset, stop, ignore };
+pub const CopyVerbosity = enum(u8) { unset, default, verbose, silent };
+
+/// The first error of ProcessCopyOptions' option loop (in list order),
+/// raised by Database.copyInfo with PostgreSQL's text: `bad_at` is the
+/// option name's offset + 1 (its statement position), `bad_value` the
+/// value or name the message quotes.
+pub const CopyBad = enum(u8) {
+    none,
+    /// conflicting or redundant options (42601, position).
+    conflict,
+    /// COPY format "x" not recognized (22023, position).
+    format,
+    /// HEADER requires a Boolean value or "match" (42601).
+    header_value,
+    /// cannot use "match" with HEADER in COPY TO (0A000).
+    header_match_to,
+    /// COPY ON_ERROR cannot be used with COPY TO (22023, position).
+    on_error_to,
+    /// COPY ON_ERROR "x" not recognized (22023, position).
+    on_error_value,
+    /// COPY LOG_VERBOSITY "x" not recognized (22023, position).
+    verbosity_value,
+    /// option "x" not recognized (42601, position).
+    unknown_option,
+    /// argument to option "x" must be a list of column names (22023, position).
+    column_list,
+    /// x requires a parameter (42601).
+    needs_parameter,
+    /// x requires a Boolean value (42601).
+    needs_boolean,
+    /// argument to option "encoding" must be a valid encoding name (22023, position).
+    encoding,
+    /// REJECT_LIMIT requires a numeric value (42601).
+    reject_limit_numeric,
+    /// REJECT_LIMIT (n) must be greater than zero (22023).
+    reject_limit_value,
+};
+
 /// COPY options as written; Database.copyInfo validates them and fills the
 /// PostgreSQL defaults (text: tab and \N; csv: comma, empty NULL, `"`).
 pub const CopyOptions = struct {
@@ -2107,6 +2154,24 @@ pub const CopyOptions = struct {
     header_set: bool = false,
     freeze_set: bool = false,
     encoding_set: bool = false,
+    /// DEFAULT 'marker' (COPY FROM).
+    default_string: CopyText = .{},
+    freeze: bool = false,
+    /// ENCODING 'name' as written.
+    encoding: CopyText = .{},
+    on_error: CopyOnError = .unset,
+    log_verbosity: CopyVerbosity = .unset,
+    reject_limit: i64 = 0,
+    reject_limit_set: bool = false,
+    force_quote_set: bool = false,
+    force_not_null_set: bool = false,
+    force_not_null_all: bool = false,
+    force_null_set: bool = false,
+    force_null_all: bool = false,
+    convert_selectively: bool = false,
+    bad: CopyBad = .none,
+    bad_at: u32 = 0,
+    bad_value: CopyText = .{},
 };
 
 pub const Overriding = enum { none, system, user };
