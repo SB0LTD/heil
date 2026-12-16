@@ -392,6 +392,12 @@ pub const RoutineHook = struct {
     /// lane): its arguments' resolved types (`arg_types`: `count`
     /// polymorphic.Arg), which the Database binds the body with.
     polymorphic: ?*const fn (ptr: *anyopaque, routine: usize, arg_types: *const anyopaque, count: usize) void = null,
+    /// One step of user aggregate `routine` (round 2, routines lane):
+    /// `step` 0 gives its initial state, 1 the transition (`args`: the
+    /// state, then the inputs), 2 the final value (`args`: the state, then
+    /// NULL for every input). `arg_types` are the aggregate's inputs'
+    /// types (`type_count` polymorphic.Arg).
+    aggregate: ?*const fn (ptr: *anyopaque, routine: usize, step: u8, args: *const anyopaque, count: usize, arg_types: *const anyopaque, type_count: usize, out: *anyopaque) Error!void = null,
 };
 
 pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,

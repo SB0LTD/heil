@@ -539,7 +539,10 @@ pub const Agg = enum { none, count, count_star, sum, avg, min, max, bool_and, bo
     xmlagg,
     // ANY_VALUE (T626, wave 5): the first non-null input, any type; a
     // fixed-size transition like min/max, not collecting.
-    any_value };
+    any_value,
+    // A user aggregate (CREATE AGGREGATE, round 2 routines lane):
+    // collecting; its support functions run through the routine hook.
+    user };
 
 /// Aggregates that need their group's whole input (Exec.collectAggregate).
 pub fn collectingAggregate(agg: Agg) bool {

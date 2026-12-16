@@ -22,6 +22,7 @@ const array_module = @import("array.sig");
 const json_eval = @import("json_eval.sig");
 const xml_eval = @import("xml_eval.sig");
 const types_ext_eval = @import("types_ext_eval.sig");
+const polymorphic = @import("polymorphic.sig");
 const regex_eval = @import("regex_eval.sig");
 const json_sets = @import("json_sets.sig");
 const temporal = @import("temporal.sig");
@@ -14244,7 +14245,7 @@ pub fn Exec(comptime config: types.Config) type {
                     // Collecting aggregates have no fixed-size transition
                     // state: other operators reject them (B11, 0A000).
                     .array_agg, .string_agg, .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg,
-                    .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg => return error.UnsupportedStatement,
+                    .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg, .user => return error.UnsupportedStatement,
                     .corr, .covar_pop, .covar_samp, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => {
                         if (comptime config.text_bytes < 16) {
                             return error.WorkspaceCapacity;
@@ -14439,6 +14440,8 @@ pub fn Exec(comptime config: types.Config) type {
                         .json_object_agg, .jsonb_object_agg => agg.variant & 1 != 0 and first_cell.* != .null_value and self.work.cells[slot + 1] == .null_value,
                         .string_agg, .percentile_cont, .percentile_disc, .mode => first_cell.* == .null_value,
                         .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist => false,
+                        // A user aggregate's transition function decides.
+                        .user => false,
                         // Strict ordinary aggregates skip a NULL argument.
                         else => first_cell.* == .null_value,
                     };
@@ -14510,6 +14513,7 @@ pub fn Exec(comptime config: types.Config) type {
                         return C.percentileCont(sorted, percentile, agg.ty);
                     },
                     .mode => return C.mode(sorted, self.session),
+                    .user => return self.userAggregate(agg, sorted.handles, members[direct..][0..width], layout.values),
                     .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist => {
                         var keys: [24]C.Key = undefined;
                         for (0..layout.keys) |index| keys[index] = .{ .descending = (layout.descending >> @intCast(index)) & 1 != 0, .nulls_first = (layout.nulls_first >> @intCast(index)) & 1 != 0 };
@@ -14530,6 +14534,33 @@ pub fn Exec(comptime config: types.Config) type {
                         return self.finishAggregate(agg, &acc);
                     },
                 }
+            }
+
+            /// A user aggregate over one group's sorted inputs (round 2,
+            /// routines lane): the initial state, one transition per row and
+            /// the final value, each a step of the routine hook.
+            fn userAggregate(self: *Query, agg: *const B.Agg, rows: []const u32, members: []const u16, values: usize) Error!V.Cell {
+                const hook = self.session.routines orelse return error.UnsupportedStatement;
+                const step = hook.aggregate orelse return error.UnsupportedStatement;
+                var arg_types: [32]polymorphic.Arg = undefined;
+                if (values > arg_types.len - 1) return error.UnsupportedStatement;
+                for (members[0..values], 0..) |id, index| arg_types[index] = polymorphic.known(self.pool.nodes[id].ty, self.pool.nodes[id].typmod);
+                var args: [32]V.Cell = undefined;
+                var state: V.Cell = .null_value;
+                try step(hook.ptr, agg.variant, 0, &args, 0, &arg_types, values, &state);
+                for (rows) |handle| {
+                    try self.session.checkpoint();
+                    args[0] = state;
+                    for (0..values) |column| args[1 + column] = self.work.cells[handle + column];
+                    var next: V.Cell = .null_value;
+                    try step(hook.ptr, agg.variant, 1, &args, values + 1, &arg_types, values, &next);
+                    state = next;
+                }
+                args[0] = state;
+                for (0..values) |column| args[1 + column] = .null_value;
+                var out: V.Cell = .null_value;
+                try step(hook.ptr, agg.variant, 2, &args, values + 1, &arg_types, values, &out);
+                return out;
             }
 
             fn aggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {

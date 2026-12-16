@@ -218,6 +218,8 @@ const BuiltinCallback = struct {
     outs: []const u32 = &.{},
     /// proargnames: the IN then the OUT parameters' names (empty: none).
     names: []const []const u8 = &.{},
+    /// The last argument is VARIADIC (round 2: ordered_set_transition_multi).
+    variadic: bool = false,
 };
 
 /// Catalog identities of the tokenizer used by the simple configuration.
@@ -743,7 +745,36 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ overlap_callbacks ++ wave7_callbacks;
+} ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks;
+
+/// pg_proc rows of the aggregate support functions CREATE AGGREGATE may
+/// name (round 2, routines lane; PostgreSQL's OIDs, signatures and
+/// strictness). 2281 is internal, 2276 "any", 2283 anyelement, 2275
+/// cstring. The ones with an SQL-expressible body run through
+/// routine_catalog.internalBody; the internal-state ones are catalog rows.
+const aggregate_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1219, .name = "int8inc", .args = &.{20}, .result = 20 },
+    .{ .oid = 2804, .name = "int8inc_any", .args = &.{ 20, 2276 }, .result = 20 },
+    .{ .oid = 1963, .name = "int4_avg_accum", .args = &.{ 1016, 23 }, .result = 1016 },
+    .{ .oid = 1964, .name = "int8_avg", .args = &.{1016}, .result = 1700 },
+    .{ .oid = 222, .name = "float8_accum", .args = &.{ 1022, 701 }, .result = 1022 },
+    .{ .oid = 1830, .name = "float8_avg", .args = &.{1022}, .result = 701 },
+    .{ .oid = 768, .name = "int4larger", .args = &.{ 23, 23 }, .result = 23 },
+    .{ .oid = 769, .name = "int4smaller", .args = &.{ 23, 23 }, .result = 23 },
+    .{ .oid = 1236, .name = "int8larger", .args = &.{ 20, 20 }, .result = 20 },
+    .{ .oid = 1237, .name = "int8smaller", .args = &.{ 20, 20 }, .result = 20 },
+    .{ .oid = 378, .name = "array_append", .args = &.{ 5078, 5077 }, .result = 5078, .strict = false },
+    .{ .oid = 1702, .name = "numeric_out", .args = &.{1700}, .result = 2275 },
+    .{ .oid = 2858, .name = "numeric_avg_accum", .args = &.{ 2281, 1700 }, .result = 2281, .strict = false },
+    .{ .oid = 1837, .name = "numeric_avg", .args = &.{2281}, .result = 1700, .strict = false },
+    .{ .oid = 3337, .name = "numeric_avg_combine", .args = &.{ 2281, 2281 }, .result = 2281, .strict = false },
+    .{ .oid = 2740, .name = "numeric_avg_serialize", .args = &.{2281}, .result = 17 },
+    .{ .oid = 2741, .name = "numeric_avg_deserialize", .args = &.{ 17, 2281 }, .result = 2281 },
+    .{ .oid = 3970, .name = "ordered_set_transition", .args = &.{ 2281, 2276 }, .result = 2281, .strict = false },
+    .{ .oid = 3971, .name = "ordered_set_transition_multi", .args = &.{ 2281, 2276 }, .result = 2281, .strict = false, .variadic = true },
+    .{ .oid = 3973, .name = "percentile_disc_final", .args = &.{ 2281, 701, 2283 }, .result = 2283, .strict = false },
+    .{ .oid = 3987, .name = "rank_final", .args = &.{ 2281, 2276 }, .result = 20, .strict = false, .variadic = true },
+};
 
 /// pg_proc rows of the B11 wave 7 built-ins (functions lane,
 /// functions_builtin.sig): native OIDs, volatility, strictness and C

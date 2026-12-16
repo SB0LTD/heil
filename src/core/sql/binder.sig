@@ -38,6 +38,7 @@ const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const polymorphic = @import("polymorphic.sig");
+const aggregate_def = @import("aggregate_def.sig");
 const FB = @import("functions_builtin.sig");
 const SD = @import("sequence_data.sig");
 const JS = @import("json_sets.sig");
@@ -4253,6 +4254,213 @@ pub fn Binder(comptime config: types.Config) type {
             if (scope.saw_aggregate) |flag| flag.* = true;
         }
 
+        /// The search path of a routine call `n` (bindRoutineCall's).
+        fn callPath(context: *const Context, n: *const ast.Node, single: *[1]u32) Error![]const u32 {
+            if (n.qualifier.len != 0) {
+                single[0] = try qualifierNamespace(context, n.qualifier);
+                return single;
+            }
+            if (context.stored_source_start != 0 and n.name.span.start >= context.stored_source_start) return single;
+            if (context.routine_path_known) return context.routine_path;
+            return if (publicLookup(context, n.name)) single else &.{};
+        }
+
+        /// A visible user aggregate (pg_proc kind 'a') named like call `n`
+        /// on its path (round 2, routines lane).
+        fn userAggregateNamed(context: *const Context, n: *const ast.Node) bool {
+            const set = context.routines orelse return false;
+            var single: [1]u32 = .{catalog.public_namespace};
+            const path = callPath(context, n, &single) catch return false;
+            if (path.len == 0) return false;
+            const name = toName(context, n.name);
+            for (set.routines[0..set.routines_end]) |*routine| {
+                if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name.slice())) continue;
+                if (std.mem.indexOfScalar(u32, path, routine.namespace) != null) return true;
+            }
+            return false;
+        }
+
+        /// How well a user aggregate's inputs take the call's arguments
+        /// (func_get_detail, positional; VARIADIC expands; "any" takes
+        /// anything, polymorphic inputs must agree): the exact-match score,
+        /// null when it is no candidate.
+        fn userAggregateMatch(routine: *const RC.Routine, arg_types: []const ast.Type, unknown: []const bool, resolver: *polymorphic.Resolver) ?usize {
+            const params = routine.arg_oids[0..routine.arg_count];
+            const variadic = routine.variadic();
+            if (variadic) {
+                if (arg_types.len < params.len) return null;
+            } else if (arg_types.len != params.len) return null;
+            var score: usize = 0;
+            resolver.* = .{};
+            for (arg_types, unknown, 0..) |ty, untyped, position| {
+                var param = params[@min(position, params.len - 1)];
+                // VARIADIC: the trailing arguments are elements.
+                if (variadic and position + 1 >= params.len) {
+                    if (param == polymorphic.anyarray) {
+                        param = polymorphic.anyelement;
+                    } else if (param == polymorphic.anycompatiblearray) {
+                        param = polymorphic.anycompatible;
+                    } else if (param != routine_catalog.any_oid) {
+                        const data = types.typeFromOid(param) orelse return null;
+                        const element = types.elementType(types.typeOfData(data)) orelse return null;
+                        param = types.typeOid(types.dataTypeOf(element));
+                    }
+                }
+                if (param == routine_catalog.any_oid) continue;
+                if (polymorphic.isPolymorphic(param)) {
+                    if (!resolver.add(param, .{ .ty = ty, .typmod = -1, .unknown = untyped or ty == .unknown })) return null;
+                    continue;
+                }
+                const data = types.typeFromOid(param) orelse return null;
+                const declared = types.typeOfData(data);
+                if (untyped or ty == .unknown) continue;
+                if (ty == declared) {
+                    score += 2;
+                    continue;
+                }
+                if (!value.castable(ty, declared, .implicit)) return null;
+            }
+            if (!resolver.consistent()) return null;
+            if (resolver.enforce() != .none) return null;
+            return score;
+        }
+
+        /// A user aggregate call (round 2, routines lane): the visible
+        /// aggregate of that name whose inputs take the arguments; they
+        /// are converted to the input types and run, with any ORDER BY
+        /// keys, through the collecting aggregate path (Exec calls the
+        /// support functions through the routine hook). n.integer is the
+        /// routine slot.
+        fn typeUserAggregate(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            if (!scope.aggregates) return error.GroupingError;
+            if (n.window != none or n.within_group) return error.UnsupportedStatement;
+            var inner = scope.*;
+            inner.aggregates = false;
+            inner.windows = false;
+            inner.window_error = if (scope.inside_window) error.WindowingError else error.GroupingError;
+            const set = context.routines orelse return error.UndefinedFunction;
+            var single: [1]u32 = .{catalog.public_namespace};
+            const path = try callPath(context, n, &single);
+            var arg_types: [config.routine_args]ast.Type = undefined;
+            var unknown: [config.routine_args]bool = undefined;
+            var values: [config.routine_args]u16 = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (count == config.routine_args) return error.UndefinedFunction;
+                try typeExpr(context, &inner, item);
+                const kind = context.node(item).kind;
+                values[count] = item;
+                arg_types[count] = context.node(item).ty;
+                unknown[count] = kind == .text_literal or kind == .null_literal or context.node(item).ty == .unknown;
+                count += 1;
+            }
+            if (n.star and count != 0) return error.Syntax;
+            const name = toName(context, n.name);
+            var best: ?usize = null;
+            var best_score: usize = 0;
+            var ambiguous = false;
+            var resolver: polymorphic.Resolver = .{};
+            var best_resolver: polymorphic.Resolver = .{};
+            for (set.routines[0..set.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name.slice())) continue;
+                if (routineHidden(set, index, path, context.snapshot)) continue;
+                // An ordered-set aggregate needs WITHIN GROUP (42809).
+                const def = aggregate_def.decode(routine.body.slice()) catch continue;
+                if (def.kind != 'n') continue;
+                const score = userAggregateMatch(routine, arg_types[0..count], unknown[0..count], &resolver) orelse continue;
+                if (best == null or score > best_score) {
+                    best = index;
+                    best_score = score;
+                    best_resolver = resolver;
+                    ambiguous = false;
+                } else if (score == best_score) ambiguous = true;
+            }
+            const chosen = best orelse return error.UndefinedFunction;
+            if (ambiguous) return error.AmbiguousFunction;
+            const routine = &set.routines[chosen];
+            // The arguments, converted to the input types; VARIADIC ones
+            // (not "any") become ARRAY[...] as in a function call.
+            var tail: u16 = none;
+            var array_node: u16 = none;
+            var element_tail: u16 = none;
+            const params = routine.arg_oids[0..routine.arg_count];
+            const variadic = routine.variadic();
+            const last_param = if (params.len != 0) params[params.len - 1] else 0;
+            n.b = none;
+            for (values[0..count], 0..) |value_id, position| {
+                const spread = variadic and position + 1 >= params.len;
+                var param = params[@min(position, params.len - 1)];
+                if (spread) {
+                    if (param == polymorphic.anyarray) {
+                        param = polymorphic.anyelement;
+                    } else if (param == polymorphic.anycompatiblearray) {
+                        param = polymorphic.anycompatible;
+                    } else if (param != routine_catalog.any_oid) {
+                        const element = types.elementType(types.typeOfData(types.typeFromOid(param) orelse return error.UndefinedFunction)) orelse return error.UndefinedFunction;
+                        param = types.typeOid(types.dataTypeOf(element));
+                    }
+                }
+                var bound = value_id;
+                if (param == routine_catalog.any_oid) {
+                    if (context.node(value_id).ty == .unknown) try coerce(context, value_id, .text);
+                } else if (polymorphic.isPolymorphic(param)) {
+                    var failure: polymorphic.Failure = .none;
+                    const resolved = best_resolver.resolve(param, &failure) orelse return error.TypeMismatch;
+                    bound = try convert(context, value_id, resolved.ty, resolved.typmod, .implicit);
+                } else {
+                    const declared = types.typeOfData(types.typeFromOid(param) orelse return error.UndefinedFunction);
+                    bound = try convert(context, value_id, declared, -1, .implicit);
+                }
+                context.node(bound).next = none;
+                if (spread and last_param != routine_catalog.any_oid) {
+                    if (array_node == none) {
+                        var array_ty: ast.Type = undefined;
+                        if (polymorphic.isPolymorphic(last_param)) {
+                            var failure: polymorphic.Failure = .none;
+                            array_ty = (best_resolver.resolve(last_param, &failure) orelse return error.TypeMismatch).ty;
+                        } else array_ty = types.typeOfData(types.typeFromOid(last_param).?);
+                        array_node = try context.pool.add(.{ .kind = .function, .func = .array_constructor, .name = n.name, .ty = array_ty, .typmod = -1, .constant = false });
+                        if (tail == none) n.b = array_node else context.node(tail).next = array_node;
+                        tail = array_node;
+                    }
+                    if (element_tail == none) context.node(array_node).b = bound else context.node(element_tail).next = bound;
+                    element_tail = bound;
+                    continue;
+                }
+                if (tail == none) n.b = bound else context.node(tail).next = bound;
+                tail = bound;
+            }
+            const value_count: usize = if (array_node != none) params.len else count;
+            // The result type.
+            var result: ast.Type = undefined;
+            var result_typmod: i32 = -1;
+            if (polymorphic.isPolymorphic(routine.return_oid)) {
+                var failure: polymorphic.Failure = .none;
+                const resolved = best_resolver.resolve(routine.return_oid, &failure) orelse return error.TypeMismatch;
+                result = resolved.ty;
+                result_typmod = resolved.typmod;
+            } else {
+                const data = types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
+                result = types.typeOfData(data);
+            }
+            try aggregateInput(context, &inner, n, value_count);
+            if (n.c != none) {
+                inner.window_error = error.WindowingError;
+                try typeExpr(context, &inner, n.c);
+                try booleanArgument(context, n.c);
+            }
+            n.kind = .aggregate;
+            n.agg = .user;
+            n.a = n.b;
+            n.b = none;
+            n.ty = result;
+            n.typmod = result_typmod;
+            n.integer = @intCast(chosen);
+            n.constant = false;
+            if (scope.saw_aggregate) |flag| flag.* = true;
+        }
+
         /// Types an aggregate call (PostgreSQL result types: COUNT int8,
         /// SUM(int2/int4) int8, SUM(int8)/AVG(integers) numeric, AVG(float)
         /// float8). Its argument and FILTER see the input rows and cannot
@@ -4454,7 +4662,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Collection / ordered-set aggregates type elsewhere; as
                 // window functions they are not provided (0A000).
                 .array_agg, .string_agg, .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg,
-                .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg => return error.UnsupportedStatement,
+                .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg, .user => return error.UnsupportedStatement,
                 .none => unreachable,
             };
         }
@@ -4940,7 +5148,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Aggregate ORDER BY is not implemented for window functions;
                 // elsewhere ORDER BY needs an aggregate (42809).
                 if (n.window != none) return error.UnsupportedStatement;
-                if (aggregateKind(context, n) == .none) return error.WrongObjectType;
+                if (aggregateKind(context, n) == .none and !userAggregateNamed(context, n)) return error.WrongObjectType;
             }
             if(n.window!=none) return typeWindow(context,scope,n);
             if(valueWindowName(context,n)) {try typeValueArguments(context,scope,n);return error.WrongObjectType;}
@@ -4969,6 +5177,11 @@ pub fn Binder(comptime config: types.Config) type {
             const agg = aggregateKind(context, n);
             if (agg != .none) {
                 try typeAggregate(context, scope, n, agg);
+                return outerLevelAggregate(context, scope, n);
+            }
+            // A user aggregate (round 2, routines lane).
+            if (n.func == .none and userAggregateNamed(context, n)) {
+                try typeUserAggregate(context, scope, n);
                 return outerLevelAggregate(context, scope, n);
             }
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
@@ -12279,6 +12492,8 @@ pub fn Binder(comptime config: types.Config) type {
             var candidate: RC.Match = undefined;
             for (set.routines[0..set.routines_end], 0..) |*routine, index| {
                 if (!routine.live or !routine.stamp.visible(context.snapshot)) continue;
+                // Aggregates are bound as aggregates (round 2).
+                if (routine.kind == 'a') continue;
                 if (!types.same(routine.name.slice(), name.slice())) continue;
                 if (routineHidden(set, index, path, context.snapshot)) continue;
                 const param_count = RC.callParams(routine, false, &params);
@@ -14327,7 +14542,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn registerAgg(context: *const Context, p: *Plan, id: u16) Error!usize {
             const n = context.node(id);
-            const variant: u8 = if (jsonAggregate(n.agg)) @intCast(n.integer & 3) else 0;
+            // A user aggregate's variant is its routine slot (round 2).
+            const variant: u8 = if (jsonAggregate(n.agg)) @intCast(n.integer & 3) else if (n.agg == .user) @intCast(n.integer) else 0;
             for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
                 if (agg.kind == n.agg and agg.variant == variant and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }

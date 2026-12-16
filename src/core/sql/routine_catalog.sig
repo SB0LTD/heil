@@ -64,6 +64,7 @@ const routine_types = @import("routine_types.sig");
 const execute_privilege = @import("catalog_objects.sig").priv_execute;
 const storage = @import("storage.sig");
 const polymorphic = @import("polymorphic.sig");
+const aggregate_def = @import("aggregate_def.sig");
 const Error = types.Error;
 
 pub const void_oid: u32 = 2278;
@@ -188,6 +189,13 @@ pub const Reader = struct {
 /// Routine.language of LANGUAGE internal (B11 wave 6; 0 sql, 1 plpgsql).
 pub const internal_language: u8 = 3;
 
+/// Round 2 (routines lane): user aggregates are routines of kind 'a'
+/// with this language; their body is the aggregate_def encoding.
+pub const aggregate_language: u8 = 4;
+/// The "any" and internal pseudo-types (aggregate signatures).
+pub const any_oid: u32 = 2276;
+pub const internal_oid: u32 = 2281;
+
 /// LANGUAGE internal symbols (PostgreSQL's fmgr_builtins names, as
 /// pg_proc.prosrc spells them) and the SQL body each runs as here:
 /// the routine's arguments are $1, $2, .... A symbol not listed is
@@ -258,6 +266,14 @@ const internal_routines = [_]Internal{
     .{ .symbol = "session_user", .body = "SELECT session_user" }, .{ .symbol = "current_database", .body = "SELECT current_database()" },
     .{ .symbol = "array_length", .body = "SELECT array_length($1, $2)" }, .{ .symbol = "array_upper", .body = "SELECT array_upper($1, $2)" },
     .{ .symbol = "array_lower", .body = "SELECT array_lower($1, $2)" }, .{ .symbol = "array_ndims", .body = "SELECT array_ndims($1)" },
+    // Aggregate support functions (round 2, routines lane): int4_avg_accum's
+    // state is {count, sum}; float8_accum's {N, Sx, Sxx} (Youngs-Cramer).
+    .{ .symbol = "int8inc_any", .body = "SELECT $1 + 1" },
+    .{ .symbol = "int4_avg_accum", .body = "SELECT ARRAY[$1[1] + 1, $1[2] + $2]::int8[]" },
+    .{ .symbol = "int8_avg", .body = "SELECT CASE WHEN $1[1] = 0 THEN NULL ELSE $1[2]::numeric / $1[1] END" },
+    .{ .symbol = "float8_accum", .body = "SELECT ARRAY[$1[1] + 1, $1[2] + $2, CASE WHEN $1[1] > 0 THEN $1[3] + ($2 * ($1[1] + 1) - ($1[2] + $2)) * ($2 * ($1[1] + 1) - ($1[2] + $2)) / ($1[1] * ($1[1] + 1)) ELSE 0 END]::float8[]" },
+    .{ .symbol = "float8_avg", .body = "SELECT CASE WHEN $1[1] = 0 THEN NULL ELSE $1[2] / $1[1] END" },
+    .{ .symbol = "array_append", .body = "SELECT array_append($1, $2)" },
 };
 
 /// The SQL body a LANGUAGE internal symbol runs as (null: unknown).
@@ -1273,6 +1289,11 @@ pub fn Catalog(comptime config: types.Config) type {
 
         /// A built-in type, or an allocated OID: a composite type (B11
         /// wave 5, composite lane) that replay checks against the catalog.
+        /// "any" and internal: aggregate arguments only (round 2).
+        fn pseudoAggregateType(oid: u32) bool {
+            return oid == any_oid or oid == internal_oid;
+        }
+
         fn knownType(oid: u32) bool {
             return types.typeFromOid(oid) != null or polymorphic.isPolymorphic(oid) or (oid >= 16384 and oid != 0xffffffff);
         }
@@ -1325,7 +1346,9 @@ pub fn Catalog(comptime config: types.Config) type {
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p') or (out.language > 1 and out.language != internal_language) or strict > 1 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language) or strict > 1 or count > config.routine_args) return error.InvalidChangeRecord;
+            // A user aggregate (round 2): kind 'a' with the aggregate body.
+            if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
             out.strict = strict == 1;
             out.arg_count = count;
@@ -1337,16 +1360,17 @@ pub fn Catalog(comptime config: types.Config) type {
                 } else try readName(&reader, &out.arg_names[index]);
                 out.arg_oids[index] = try reader.int(u32);
                 out.arg_typmods[index] = try reader.int(i32);
-                if (!knownType(out.arg_oids[index])) return error.InvalidChangeRecord;
+                if (!knownType(out.arg_oids[index]) and !(out.kind == 'a' and pseudoAggregateType(out.arg_oids[index]))) return error.InvalidChangeRecord;
             }
             out.return_oid = try reader.int(u32);
             out.return_typmod = try reader.int(i32);
             // record needs the extension (several OUT parameters).
-            if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid)) return error.InvalidChangeRecord;
+            if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid) and !(out.kind == 'a' and pseudoAggregateType(out.return_oid))) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.return_oid != void_oid and out.return_oid != record_oid) return error.InvalidChangeRecord;
             out.body.len = try readText(&reader, &out.body.bytes);
             // LANGUAGE internal (B11 wave 6): a known built-in symbol.
             if (out.language == internal_language and internalBody(out.body.slice()) == null) return error.InvalidChangeRecord;
+            if (out.kind == 'a') _ = aggregate_def.decode(out.body.slice()) catch return error.InvalidChangeRecord;
             if (!reader.finished()) {
                 out.owner = try reader.int(u32);
                 if (out.owner == 0) return error.InvalidChangeRecord;
@@ -1440,6 +1464,8 @@ pub fn Catalog(comptime config: types.Config) type {
                 if (userTypeOid(out.arg_oids[index])) continue;
                 const variadic_oid = out.arg_oids[index];
                 if (variadic_oid == polymorphic.anyarray or variadic_oid == polymorphic.anycompatiblearray) continue;
+                // VARIADIC "any" of an aggregate (round 2).
+                if (out.kind == 'a' and variadic_oid == any_oid) continue;
                 if (types.typeFromOid(variadic_oid) == null or types.elementData(types.typeFromOid(variadic_oid).?) == null) return error.InvalidChangeRecord;
             }
             for (out.param_modes[0..count]) |mode| if (mode == 't' and !out.retset) return error.InvalidChangeRecord;

@@ -860,7 +860,9 @@ pub const CommentTarget = enum { table, view, materialized_view, sequence, index
     rule,
     /// COMMENT ON FUNCTION / PROCEDURE / ROUTINE name[(args)] and ON
     /// TRIGGER name ON table (round 2, routines lane).
-    function, procedure, routine, trigger };
+    function, procedure, routine, trigger,
+    /// COMMENT ON AGGREGATE name(args) (round 2, routines lane).
+    aggregate };
 pub const Comment = struct {
     large_object: u32 = 0,
     target: CommentTarget = .table,
@@ -2707,8 +2709,8 @@ const Parser = struct {
             out.object = .{ .name = try self.ident() };
             try self.expect("on");
             out.on = try self.qualified();
-        } else if (self.word("function") or self.word("procedure") or self.word("routine")) {
-            out.target = if (self.word("function")) .function else if (self.word("procedure")) .procedure else .routine;
+        } else if (self.word("function") or self.word("procedure") or self.word("routine") or self.word("aggregate")) {
+            out.target = if (self.word("function")) .function else if (self.word("procedure")) .procedure else if (self.word("aggregate")) .aggregate else .routine;
             try self.advance();
             out.routine_start = self.current.start - self.current.prefix;
             out.object = try self.qualified();

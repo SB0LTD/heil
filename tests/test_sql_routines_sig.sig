@@ -13,7 +13,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 6, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 2, .expr_nodes = 1024, .routines = 64, .triggers = 2, .rules = 1, .routine_args = 6, .routine_bytes = 768, .schemas = 4, .work_rows = 512 });
+const DB = sql.Database(.{ .tables = 6, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 2, .expr_nodes = 1024, .routines = 96, .triggers = 2, .rules = 1, .routine_args = 6, .routine_bytes = 768, .schemas = 4, .work_rows = 512 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -692,6 +692,68 @@ fn polymorphism() !void {
     try expect("SELECT x, pg_typeof(x) FROM anyctest('11', '12.3') x", "12.3|text");
 }
 
+/// CREATE / DROP / ALTER / COMMENT ON AGGREGATE and user aggregate calls
+/// (round 2, routines lane).
+fn aggregates() !void {
+    // Built-in support functions (old and new syntax).
+    try run("CREATE AGGREGATE newsum (sfunc1 = int4pl, basetype = int4, stype1 = int4, initcond1 = '0')");
+    try expect("SELECT newsum(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "6");
+    try run("CREATE AGGREGATE newcnt (*) (sfunc = int8inc, stype = int8, initcond = '0', parallel = safe)");
+    try expect("SELECT newcnt(*) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
+    try run("CREATE AGGREGATE newavg (sfunc = int4_avg_accum, basetype = int4, stype = _int8, finalfunc = int8_avg, initcond1 = '{0,0}')");
+    try expect("SELECT newavg(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "2.0000000000000000");
+    try run("CREATE AGGREGATE newcnt (\"any\") (sfunc = int8inc_any, stype = int8, initcond = '0')");
+    try expect("SELECT newcnt(b), newcnt(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "3|3");
+    try expect("SELECT newsum(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f) GROUP BY b IS NULL ORDER BY 1", "3;3");
+    // Strict transition without INITCOND starts from the first input.
+    try run("CREATE AGGREGATE mymax (int) (sfunc = int4larger, stype = int)");
+    try expect("SELECT mymax(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "3");
+    try expect("SELECT prokind, prosrc FROM pg_proc WHERE proname = 'newsum'", "a|aggregate_dummy");
+    // SQL support functions, polymorphic state and a final function.
+    try run("CREATE FUNCTION aggtf(anyarray, anyelement) RETURNS anyarray AS 'SELECT array_append($1, $2)' LANGUAGE sql");
+    try run("CREATE FUNCTION aggff(anyarray) RETURNS int AS 'SELECT array_length($1, 1)' LANGUAGE sql");
+    try run("CREATE AGGREGATE collect (anyelement) (sfunc = aggtf, stype = anyarray, initcond = '{}')");
+    try expect("SELECT collect(a ORDER BY a DESC) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "{NULL,3,2,1}");
+    try expect("SELECT collect(b) FILTER (WHERE b > 10) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "{20,40}");
+    try run("CREATE AGGREGATE collectn (anyelement) (sfunc = aggtf, stype = anyarray, finalfunc = aggff, initcond = '{}')");
+    try expect("SELECT collectn(f) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
+    // Errors in PostgreSQL's words.
+    try failsWith("CREATE AGGREGATE bad (int) (sfunc = int4pl)", error.InvalidFunctionDefinition, "aggregate stype must be specified");
+    try failsWith("CREATE AGGREGATE bad (int) (stype = int)", error.InvalidFunctionDefinition, "aggregate sfunc must be specified");
+    try failsWith("CREATE AGGREGATE bad (numeric) (stype = internal, sfunc = numeric_avg_accum, serialfunc = numeric_avg_serialize)", error.InvalidFunctionDefinition, "must specify both or neither of serialization and deserialization functions");
+    try failsWith("CREATE AGGREGATE bad (numeric) (stype = internal, sfunc = numeric_avg_accum, finalfunc = numeric_avg, serialfunc = numeric_avg_deserialize, deserialfunc = numeric_avg_deserialize)", error.UndefinedFunction, "function numeric_avg_deserialize(internal) does not exist");
+    try failsWith("CREATE AGGREGATE bad (int) (stype = int, sfunc = int4pl, parallel = pear)", error.InvalidParameterValue, "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE");
+    try failsWith("CREATE AGGREGATE bad (*) (sfunc = aggtf, stype = anyarray, initcond = '{}')", error.InvalidFunctionDefinition, "cannot determine transition data type");
+    try failsWith("CREATE AGGREGATE bad (BASETYPE = anyelement, SFUNC = aggtf, STYPE = int[], INITCOND = '{}')", error.UndefinedFunction, "function aggtf(integer[], anyelement) does not exist");
+    try run("CREATE FUNCTION least_accum(int8, int8) RETURNS int8 LANGUAGE sql AS 'SELECT least($1, $2)'");
+    try failsWith("CREATE AGGREGATE least_agg(int4) (stype = int8, sfunc = least_accum)", error.TypeMismatch, "function least_accum(bigint, bigint) requires run-time type coercion");
+    try run("CREATE FUNCTION float8mi_n(float8, float8) RETURNS float8 AS 'SELECT $1 - $2' LANGUAGE sql");
+    try failsWith("CREATE AGGREGATE bad (float8) (stype = float8, sfunc = float8pl, mstype = float8, msfunc = float8pl, minvfunc = float8mi_n)", error.InvalidFunctionDefinition, "strictness of aggregate's forward and inverse transition functions must match");
+    try failsWith("CREATE AGGREGATE bad (\"Sfunc1\" = int4pl, \"Basetype\" = int4, \"Stype1\" = int4)", error.InvalidFunctionDefinition, "aggregate stype must be specified");
+    // OR REPLACE, kinds and DROP.
+    try run("CREATE AGGREGATE myavg (numeric) (stype = internal, sfunc = numeric_avg_accum, finalfunc = numeric_avg, serialfunc = numeric_avg_serialize, deserialfunc = numeric_avg_deserialize, combinefunc = numeric_avg_combine, finalfunc_modify = shareable)");
+    try run("CREATE OR REPLACE AGGREGATE myavg (numeric) (stype = numeric, sfunc = numeric_add)");
+    try failsWith("CREATE OR REPLACE AGGREGATE myavg (numeric) (stype = numeric, sfunc = numeric_add, finalfunc = numeric_out)", error.InvalidFunctionDefinition, "cannot change return type of existing function");
+    try failsWith("CREATE OR REPLACE AGGREGATE myavg (ORDER BY numeric) (stype = numeric, sfunc = numeric_add)", error.WrongObjectType, "cannot change routine kind");
+    try run("CREATE FUNCTION sum3x(int8, int8, int8) RETURNS int8 AS 'SELECT $1 + $2 + $3' LANGUAGE sql STRICT");
+    try failsWith("CREATE OR REPLACE AGGREGATE least_accum (int8, int8) (stype = int8, sfunc = sum3x)", error.WrongObjectType, "cannot change routine kind");
+    try failsWith("DROP FUNCTION myavg(numeric)", error.WrongObjectType, "myavg(numeric) is an aggregate function");
+    try failsWith("DROP AGGREGATE least_accum(int8, int8)", error.WrongObjectType, "function least_accum(bigint, bigint) is not an aggregate");
+    try failsWith("COMMENT ON AGGREGATE nosuchagg (*) IS 'x'", error.UndefinedFunction, "aggregate nosuchagg(*) does not exist");
+    try run("COMMENT ON AGGREGATE newcnt (*) IS 'an agg(*) comment'");
+    try expect("SELECT count(*) FROM pg_description WHERE description = 'an agg(*) comment'", "1");
+    try run("ALTER AGGREGATE newcnt (*) RENAME TO newcount");
+    try expect("SELECT newcount(*) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
+    try run("DROP AGGREGATE myavg (numeric)");
+    try run("DROP AGGREGATE IF EXISTS myavg (numeric)");
+    try failsWith("DROP AGGREGATE myavg (numeric)", error.UndefinedFunction, "aggregate myavg(numeric) does not exist");
+    // Leave the shared catalog as it was.
+    for ([_][]const u8{ "DROP AGGREGATE newsum(int4)", "DROP AGGREGATE newcount(*)", "DROP AGGREGATE newavg(int4)", "DROP AGGREGATE newcnt(\"any\")", "DROP AGGREGATE mymax(int)",
+        "DROP AGGREGATE collect(anyelement)", "DROP AGGREGATE collectn(anyelement)", "DROP FUNCTION aggtf(anyarray, anyelement)", "DROP FUNCTION aggff(anyarray)",
+        "DROP FUNCTION least_accum(int8, int8)", "DROP FUNCTION float8mi_n(float8, float8)", "DROP FUNCTION sum3x(int8, int8, int8)" }) |text| try run(text);
+    try expect("SELECT count(*) FROM pg_proc WHERE proname = 'collect'", "0");
+}
+
 pub fn main() !void {
     try diagnostics();
     try schemas();
@@ -700,5 +762,6 @@ pub fn main() !void {
     try setFunctions();
     try transactionControl();
     try polymorphism();
+    try aggregates();
     std.debug.print("routines-sig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }

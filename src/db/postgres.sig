@@ -4357,6 +4357,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .create_language => "CREATE LANGUAGE",
                 .alter_language => "ALTER LANGUAGE",
                 .alter_trigger => "ALTER TRIGGER",
+                .create_aggregate => "CREATE AGGREGATE",
+                .drop_aggregate => "DROP AGGREGATE",
+                .alter_aggregate => "ALTER AGGREGATE",
                 .drop_language => "DROP LANGUAGE",
                 else => null,
             };

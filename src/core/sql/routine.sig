@@ -58,11 +58,17 @@ pub fn Routines(comptime config: types.Config) type {
 
         pub const internalBody = routine_catalog.internalBody;
 
+        /// The "any" and internal pseudo-types (aggregate signatures).
+        pub const any_oid: u32 = routine_catalog.any_oid;
+        pub const internal_oid: u32 = routine_catalog.internal_oid;
+
         pub const Kind = enum { create_function, create_procedure, drop_function, drop_procedure, call, do_block, create_trigger, drop_trigger, create_rule, drop_rule, alter_rule, grant_execute, revoke_execute, alter_function, alter_procedure,
             // B11 wave 5 (composite lane).
             create_cast, drop_cast,
             // Round 2 (routines lane): ALTER TRIGGER ... RENAME TO.
-            alter_trigger };
+            alter_trigger,
+            // Round 2 (routines lane): user aggregates.
+            create_aggregate, drop_aggregate, alter_aggregate };
 
         /// A byte range of the statement source.
         pub const Span = struct { start: usize = 0, end: usize = 0 };
@@ -165,6 +171,9 @@ pub fn Routines(comptime config: types.Config) type {
 
         pub const DropRoutine = struct {
             procedure: bool = false,
+            /// DROP / ALTER / COMMENT ON AGGREGATE (round 2): the signature
+            /// may be `(*)` and hold ORDER BY; "any" and internal parse.
+            aggregate: bool = false,
             any_kind: bool = false,
             has_schema: bool = false,
             schema: Name = .{},
@@ -177,6 +186,66 @@ pub fn Routines(comptime config: types.Config) type {
             arg_count: usize = 0,
             /// User type names of `args` (0 OIDs until resolved; B11 wave 5).
             arg_users: [config.routine_args]UserType = @splat(.{}),
+        };
+
+        /// A support function named in CREATE AGGREGATE (round 2).
+        pub const AggregateFunc = struct { name: Name = .{}, schema: Name = .{}, has_schema: bool = false,
+            pub fn named(self: *const AggregateFunc) bool {
+                return self.name.len != 0;
+            }
+        };
+
+        /// CREATE [OR REPLACE] AGGREGATE (round 2, routines lane): the
+        /// definition list as PostgreSQL's DefineAggregate reads it.
+        pub const CreateAggregate = struct {
+            replace: bool = false,
+            has_schema: bool = false,
+            schema: Name = .{},
+            name: Name = .{},
+            /// The old syntax: no argument list, BASETYPE in the definition.
+            old_style: bool = false,
+            /// `(*)`: no inputs.
+            star: bool = false,
+            args: [config.routine_args]Arg = @splat(.{}),
+            arg_count: usize = 0,
+            /// ORDER BY was written: the arguments before it are direct
+            /// (an ordered-set aggregate).
+            ordered: bool = false,
+            direct_count: usize = 0,
+            sfunc: AggregateFunc = .{},
+            finalfunc: AggregateFunc = .{},
+            combinefunc: AggregateFunc = .{},
+            serialfunc: AggregateFunc = .{},
+            deserialfunc: AggregateFunc = .{},
+            msfunc: AggregateFunc = .{},
+            minvfunc: AggregateFunc = .{},
+            mfinalfunc: AggregateFunc = .{},
+            stype: Arg = .{},
+            has_stype: bool = false,
+            mstype: Arg = .{},
+            has_mstype: bool = false,
+            basetype: Arg = .{},
+            has_basetype: bool = false,
+            sspace: i32 = 0,
+            msspace: i32 = 0,
+            final_extra: bool = false,
+            mfinal_extra: bool = false,
+            /// 'r' read_only, 's' shareable, 'w' read_write; 0 unset.
+            final_modify: u8 = 0,
+            mfinal_modify: u8 = 0,
+            /// The INITCOND / MINITCOND strings (spans of the source,
+            /// decoded at CREATE).
+            initcond: ?lexer.Quoted = null,
+            minitcond: ?lexer.Quoted = null,
+            /// SORTOP: an operator symbol.
+            sortop: [8]u8 = @splat(0),
+            sortop_len: u8 = 0,
+            /// 's', 'r', 'u'; 0 unset; 'x' an unknown word (22023).
+            parallel: u8 = 0,
+            hypothetical: bool = false,
+            /// Attribute names PostgreSQL does not recognize (WARNINGs).
+            unknown: [8]Name = @splat(.{}),
+            unknown_count: usize = 0,
         };
 
         pub const Call = struct {
@@ -329,6 +398,9 @@ pub fn Routines(comptime config: types.Config) type {
             create_cast: CreateCast,
             drop_cast: DropCast,
             alter_trigger: AlterRule,
+            create_aggregate: CreateAggregate,
+            drop_aggregate: DropRoutine,
+            alter_aggregate: AlterOwner,
         };
 
         // ---- tokens -------------------------------------------------------
@@ -473,6 +545,7 @@ pub fn Routines(comptime config: types.Config) type {
                     if (enableTriggerStatement(cursor) catch false) return .alter_trigger;
                 }
                 if (cursor.is("function")) return .alter_function;
+                if (cursor.is("aggregate")) return .alter_aggregate;
                 if (cursor.is("procedure")) return .alter_procedure;
                 return null;
             }
@@ -522,6 +595,7 @@ pub fn Routines(comptime config: types.Config) type {
             if (cursor.is("constraint") and create) return .create_trigger;
             if (cursor.is("rule")) return if (create) .create_rule else .drop_rule;
             if (cursor.is("cast")) return if (create) .create_cast else .drop_cast;
+            if (cursor.is("aggregate")) return if (create) .create_aggregate else .drop_aggregate;
             return null;
         }
 
@@ -1058,8 +1132,9 @@ pub fn Routines(comptime config: types.Config) type {
         fn dropRoutine(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {
             out.* = .{};
             try cursor.expect("drop");
-            out.procedure = try cursor.take("procedure");
-            if (!out.procedure) try cursor.expect("function");
+            out.aggregate = try cursor.take("aggregate");
+            out.procedure = !out.aggregate and try cursor.take("procedure");
+            if (!out.procedure and !out.aggregate) try cursor.expect("function");
             if (cursor.is("if")) {
                 try cursor.advance();
                 try cursor.expect("exists");
@@ -1075,8 +1150,9 @@ pub fn Routines(comptime config: types.Config) type {
         fn alterOwner(cursor: *Cursor, pool: anytype, out: *AlterOwner) Error!void {
             out.* = .{};
             try cursor.expect("alter");
-            out.routine.procedure = try cursor.take("procedure");
-            if (!out.routine.procedure) try cursor.expect("function");
+            out.routine.aggregate = try cursor.take("aggregate");
+            out.routine.procedure = !out.routine.aggregate and try cursor.take("procedure");
+            if (!out.routine.procedure and !out.routine.aggregate) try cursor.expect("function");
             out.routine.name = try qualifiedName(cursor, &out.routine.has_schema, &out.routine.schema);
             try routineSignature(cursor, pool, &out.routine);
             if (try cursor.take("owner")) {
@@ -1174,6 +1250,7 @@ pub fn Routines(comptime config: types.Config) type {
         }
 
         fn routineSignature(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {
+            if (out.aggregate) return aggregateSignature(cursor, pool, out);
             if (try cursor.takeSymbol(.lparen)) {
                 out.has_args = true;
                 if (!try cursor.takeSymbol(.rparen)) while (true) {
@@ -1191,6 +1268,242 @@ pub fn Routines(comptime config: types.Config) type {
                     if (try cursor.takeSymbol(.rparen)) break;
                     try cursor.expectSymbol(.comma);
                 };
+            }
+        }
+
+        /// An aggregate argument's type: `"any"` and `internal` beside the
+        /// types a function takes (round 2).
+        fn aggregateType(cursor: *Cursor, pool: anytype) Error!Arg {
+            if (cursor.current.kind == .quoted_word and std.mem.eql(u8, cursor.lexeme(), "any")) {
+                try cursor.advance();
+                return .{ .oid = any_oid };
+            }
+            if (cursor.is("internal")) {
+                try cursor.advance();
+                return .{ .oid = internal_oid };
+            }
+            return typeOrUser(cursor, pool);
+        }
+
+        /// `[IN | VARIADIC] [name] type` of an aggregate's argument list.
+        fn aggregateArgument(cursor: *Cursor, pool: anytype) Error!Arg {
+            const arg_start = cursor.start();
+            var mode: u8 = 'i';
+            if (cursor.is("in") or cursor.is("variadic")) {
+                const next = try cursor.peek();
+                if (next.kind == .word or next.kind == .quoted_word) {
+                    mode = if (cursor.is("in")) 'i' else 'v';
+                    try cursor.advance();
+                }
+            }
+            if (cursor.is("out") or cursor.is("inout")) return error.UnsupportedStatement;
+            var probe = cursor.*;
+            const typed = aggregateType(&probe, pool) catch null;
+            const alone = typed != null and (probe.symbol(.comma) or probe.symbol(.rparen) or probe.is("order"));
+            var name: Name = .{};
+            if (!alone) name = try cursor.identifier();
+            var arg = try aggregateType(cursor, pool);
+            arg.name = name;
+            arg.mode = mode;
+            arg.start = arg_start;
+            return arg;
+        }
+
+        /// `(*)`, `(args)`, `(args ORDER BY args)` or `(ORDER BY args)`.
+        fn aggregateArguments(cursor: *Cursor, pool: anytype, args: *[config.routine_args]Arg, count: *usize, star: *bool, ordered: *bool, direct: *usize) Error!void {
+            try cursor.expectSymbol(.lparen);
+            if (try cursor.takeSymbol(.star)) {
+                star.* = true;
+                return cursor.expectSymbol(.rparen);
+            }
+            if (try cursor.takeSymbol(.rparen)) return error.Syntax;
+            while (true) {
+                if (!ordered.* and try cursor.take("order")) {
+                    try cursor.expect("by");
+                    ordered.* = true;
+                    direct.* = count.*;
+                }
+                if (count.* == config.routine_args) return error.ColumnCapacity;
+                args[count.*] = try aggregateArgument(cursor, pool);
+                count.* += 1;
+                if (try cursor.takeSymbol(.rparen)) break;
+                if (cursor.is("order")) continue;
+                try cursor.expectSymbol(.comma);
+            }
+        }
+
+        fn aggregateSignature(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {
+            var args: [config.routine_args]Arg = undefined;
+            var count: usize = 0;
+            var star = false;
+            var ordered = false;
+            var direct: usize = 0;
+            if (!cursor.symbol(.lparen)) return error.Syntax;
+            try aggregateArguments(cursor, pool, &args, &count, &star, &ordered, &direct);
+            out.has_args = true;
+            for (args[0..count]) |arg| {
+                out.args[out.arg_count] = arg.oid;
+                out.arg_users[out.arg_count] = arg.user_type;
+                out.arg_count += 1;
+            }
+        }
+
+        /// A support function name (`[schema.]name`).
+        fn aggregateFunc(cursor: *Cursor) Error!AggregateFunc {
+            var out: AggregateFunc = .{};
+            out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            return out;
+        }
+
+        /// CREATE [OR REPLACE] AGGREGATE name (args) (definition) or the old
+        /// form name (definition with BASETYPE).
+        fn createAggregate(cursor: *Cursor, pool: anytype, out: *CreateAggregate) Error!void {
+            try cursor.expect("create");
+            if (try cursor.take("or")) {
+                try cursor.expect("replace");
+                out.replace = true;
+            }
+            try cursor.expect("aggregate");
+            out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            // The new form has two parenthesized lists.
+            var probe = cursor.*;
+            if (!probe.symbol(.lparen)) return error.Syntax;
+            try probe.advance();
+            const word = probe.current.kind == .word or probe.current.kind == .quoted_word;
+            var old = false;
+            if (word) {
+                const next = try probe.peek();
+                old = next.kind == .symbol and next.symbol == .eq;
+            }
+            if (old) {
+                out.old_style = true;
+            } else try aggregateArguments(cursor, pool, &out.args, &out.arg_count, &out.star, &out.ordered, &out.direct_count);
+            try cursor.expectSymbol(.lparen);
+            while (true) {
+                const key_token = cursor.current;
+                if (key_token.kind != .word and key_token.kind != .quoted_word) return error.Syntax;
+                const key = try cursor.anyIdentifier();
+                // A quoted key is compared as written (PostgreSQL warns
+                // about "Sfunc").
+                const k = key.slice();
+                const quoted = key_token.kind == .quoted_word;
+                const known = !quoted;
+                if (try cursor.takeSymbol(.eq)) {
+                    if (known and (eq(k, "sfunc") or eq(k, "sfunc1"))) {
+                        out.sfunc = try aggregateFunc(cursor);
+                    } else if (known and (eq(k, "stype") or eq(k, "stype1"))) {
+                        out.stype = try aggregateType(cursor, pool);
+                        out.has_stype = true;
+                    } else if (known and eq(k, "basetype")) {
+                        if (cursor.current.kind == .string) {
+                            var buffer: [64]u8 = undefined;
+                            const len = try cursor.string(&buffer);
+                            if (types.same(buffer[0..len], "any")) {
+                                out.basetype = .{ .oid = any_oid };
+                            } else return error.UnsupportedStatement;
+                        } else out.basetype = try aggregateType(cursor, pool);
+                        out.has_basetype = true;
+                    } else if (known and (eq(k, "initcond") or eq(k, "initcond1") or eq(k, "minitcond"))) {
+                        var quoted_value: lexer.Quoted = undefined;
+                        if (cursor.current.kind == .string) {
+                            quoted_value = cursor.current.quoted();
+                        } else {
+                            // A bare word or number stands for its text.
+                            quoted_value = .{ .start = cursor.current.start, .end = cursor.current.end, .len = cursor.current.end - cursor.current.start, .form = .standard };
+                        }
+                        try cursor.advance();
+                        if (eq(k, "minitcond")) out.minitcond = quoted_value else out.initcond = quoted_value;
+                    } else if (known and eq(k, "finalfunc")) {
+                        out.finalfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "combinefunc")) {
+                        out.combinefunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "serialfunc")) {
+                        out.serialfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "deserialfunc")) {
+                        out.deserialfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "msfunc")) {
+                        out.msfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "minvfunc")) {
+                        out.minvfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "mfinalfunc")) {
+                        out.mfinalfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "mstype")) {
+                        out.mstype = try aggregateType(cursor, pool);
+                        out.has_mstype = true;
+                    } else if (known and (eq(k, "sspace") or eq(k, "msspace"))) {
+                        if (cursor.current.kind != .integer) return error.Syntax;
+                        const value: i32 = @intCast(@min(cursor.current.integer, std.math.maxInt(i32)));
+                        try cursor.advance();
+                        if (eq(k, "sspace")) out.sspace = value else out.msspace = value;
+                    } else if (known and (eq(k, "finalfunc_extra") or eq(k, "mfinalfunc_extra"))) {
+                        const value = try booleanValue(cursor);
+                        if (eq(k, "finalfunc_extra")) out.final_extra = value else out.mfinal_extra = value;
+                    } else if (known and (eq(k, "finalfunc_modify") or eq(k, "mfinalfunc_modify"))) {
+                        const word_value = try cursor.anyIdentifier();
+                        const mode: u8 = if (eq(word_value.slice(), "read_only")) 'r' else if (eq(word_value.slice(), "shareable")) 's' else if (eq(word_value.slice(), "read_write")) 'w' else return error.InvalidParameterValue;
+                        if (eq(k, "finalfunc_modify")) out.final_modify = mode else out.mfinal_modify = mode;
+                    } else if (known and eq(k, "sortop")) {
+                        // An operator symbol, or OPERATOR(schema.op).
+                        if (cursor.current.kind == .word and cursor.is("operator")) return error.UnsupportedStatement;
+                        const raw = cursor.current.whole(cursor.source);
+                        if (raw.len == 0 or raw.len > out.sortop.len) return error.Syntax;
+                        @memcpy(out.sortop[0..raw.len], raw);
+                        out.sortop_len = @intCast(raw.len);
+                        try cursor.advance();
+                    } else if (known and eq(k, "parallel")) {
+                        const word_value = try cursor.anyIdentifier();
+                        out.parallel = if (eq(word_value.slice(), "safe")) 's' else if (eq(word_value.slice(), "restricted")) 'r' else if (eq(word_value.slice(), "unsafe")) 'u' else 'x';
+                    } else if (known and eq(k, "hypothetical")) {
+                        out.hypothetical = try booleanValue(cursor);
+                    } else {
+                        try skipDefinitionValue(cursor);
+                        try noteUnknown(out, key);
+                    }
+                } else if (known and eq(k, "hypothetical")) {
+                    out.hypothetical = true;
+                } else if (known and (eq(k, "finalfunc_extra") or eq(k, "mfinalfunc_extra"))) {
+                    if (eq(k, "finalfunc_extra")) out.final_extra = true else out.mfinal_extra = true;
+                } else try noteUnknown(out, key);
+                if (try cursor.takeSymbol(.rparen)) break;
+                try cursor.expectSymbol(.comma);
+            }
+            try finish(cursor);
+        }
+
+        fn eq(a: []const u8, comptime b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
+
+        fn noteUnknown(out: *CreateAggregate, key: Name) Error!void {
+            if (out.unknown_count == out.unknown.len) return error.ProgramLimitExceeded;
+            out.unknown[out.unknown_count] = key;
+            out.unknown_count += 1;
+        }
+
+        /// true / false / on / off / 1 / 0 (PostgreSQL's defGetBoolean).
+        fn booleanValue(cursor: *Cursor) Error!bool {
+            if (cursor.current.kind == .integer) {
+                const value = cursor.current.integer;
+                try cursor.advance();
+                if (value > 1) return error.InvalidParameterValue;
+                return value == 1;
+            }
+            const word_value = try cursor.anyIdentifier();
+            const text = word_value.slice();
+            if (eq(text, "true") or eq(text, "on")) return true;
+            if (eq(text, "false") or eq(text, "off")) return false;
+            return error.InvalidParameterValue;
+        }
+
+        /// One definition value of an unrecognized attribute: a word, a
+        /// qualified name, a type with brackets, a string or a number.
+        fn skipDefinitionValue(cursor: *Cursor) Error!void {
+            var depth: usize = 0;
+            while (!cursor.atEnd()) {
+                if (depth == 0 and (cursor.symbol(.comma) or cursor.symbol(.rparen))) return;
+                if (cursor.symbol(.lparen) or cursor.symbol(.lbracket)) depth += 1;
+                if ((cursor.symbol(.rparen) or cursor.symbol(.rbracket)) and depth > 0) depth -= 1;
+                try cursor.advance();
             }
         }
 
@@ -1761,6 +2074,18 @@ pub fn Routines(comptime config: types.Config) type {
                     out.* = .{ .drop_cast = .{} };
                     try dropCast(&cursor, pool, &out.drop_cast);
                 },
+                .create_aggregate => {
+                    out.* = .{ .create_aggregate = .{} };
+                    try createAggregate(&cursor, pool, &out.create_aggregate);
+                },
+                .drop_aggregate => {
+                    out.* = .{ .drop_aggregate = .{} };
+                    try dropRoutine(&cursor, pool, &out.drop_aggregate);
+                },
+                .alter_aggregate => {
+                    out.* = .{ .alter_aggregate = .{} };
+                    try alterOwner(&cursor, pool, &out.alter_aggregate);
+                },
             }
         }
 
@@ -1784,6 +2109,9 @@ pub fn Routines(comptime config: types.Config) type {
                 .revoke_execute => .revoke,
                 .create_cast => .create_cast,
                 .drop_cast => .drop_cast,
+                .create_aggregate => .create_aggregate,
+                .drop_aggregate => .drop_aggregate,
+                .alter_aggregate => .alter_aggregate,
             };
         }
 
