@@ -18,6 +18,7 @@ const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value = @import("value.sig");
+const messages = @import("messages.sig");
 const jsonb = @import("jsonb.sig");
 const json_build = @import("json_build.sig");
 const jsonpath = @import("jsonpath.sig");
@@ -977,7 +978,11 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (document == .null_value) {
                 // The path is still evaluated (its errors surface).
                 _ = try E.eval(ctx, column.a);
-                return .null_value;
+                if (n.nominal == 0) return .null_value;
+                // A NULL result still becomes a value of the RETURNING
+                // domain (its NOT NULL failing goes to ON ERROR).
+                var none_state: TableState = .{ .ctx = ctx, .table = n, .names = &.{}, .tys = &.{}, .typmods = &.{}, .vars = null, .sink = undefined, .error_on_error = false };
+                return returningValue(&none_state, column, .null_value, n);
             }
             const vars_cell = try passingObject(ctx, n.b);
             const vars: ?[]const u8 = if (vars_cell == .jsonb) vars_cell.jsonb.slice() else null;
@@ -990,7 +995,81 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             var state: TableState = .{ .ctx = ctx, .table = n, .names = &.{}, .tys = &.{}, .typmods = &.{}, .vars = vars, .sink = .{ .context = &unused, .row = Sinkless.row }, .error_on_error = false };
             var name_buffer: [64]u8 = undefined;
             const name = try identifier(ctx, column.name, &name_buffer);
-            return columnValue(&state, column, .{ .bytes = document.jsonb.slice(), .at = 0 }, 0, name, n.ty, n.typmod);
+            return queryColumnValue(&state, column, .{ .bytes = document.jsonb.slice(), .at = 0 }, name, n);
+        }
+
+        /// JSON_VALUE / JSON_QUERY's result (ExecEvalJsonExprPath with
+        /// ExecEvalJsonCoercionFinish): the path's value coerced to the
+        /// RETURNING type, its domain included; a soft failure takes the ON
+        /// ERROR behavior, and an ON EMPTY / ON ERROR value that cannot be
+        /// coerced is 42804 "could not coerce ... expression (...) to the
+        /// RETURNING type" with the coercion's message as DETAIL (raised as
+        /// is when ON ERROR is ERROR).
+        fn queryColumnValue(state: *TableState, column: *const ast.Node, item: JP.Item, name: []const u8, n: *const ast.Node) Error!V.Cell {
+            const spec = ast.JsonTableColumn.decode(column.integer);
+            if (spec.kind == .exists) return columnValue(state, column, item, 0, name, n.ty, n.typmod);
+            const on_error: ast.JsonTableColumn.Behavior = if (spec.on_error == .unspecified) .null_value else spec.on_error;
+            const produced = columnResult(state, column, &spec, item, name, n.ty, n.typmod) catch |err| {
+                if (!catchable(err)) return err;
+                if (on_error == .error_value) {
+                    // The RETURNING typmod's own message (char(n) lengths,
+                    // numeric precision).
+                    if (state.ctx.session.report) |report| if (!report.describes(err)) messages.describeTypmod(report, err, n.ty, n.typmod, 0);
+                    return err;
+                }
+                forget(state.ctx, err);
+                return coercedBehavior(state, column.c, on_error, true, false, n);
+            };
+            if (produced) |cell| return returningValue(state, column, cell, n);
+            const on_empty: ast.JsonTableColumn.Behavior = if (spec.on_empty == .unspecified) .null_value else spec.on_empty;
+            if (on_empty == .error_value) return error.NoSqlJsonItem;
+            return coercedBehavior(state, column.b, on_empty, false, on_error == .error_value, n);
+        }
+
+        /// A produced value through the RETURNING domain's constraints.
+        fn returningValue(state: *TableState, column: *const ast.Node, cell: V.Cell, n: *const ast.Node) Error!V.Cell {
+            value.checkDomain(state.ctx.session, n.nominal, &cell) catch |err| {
+                const spec = ast.JsonTableColumn.decode(column.integer);
+                const on_error: ast.JsonTableColumn.Behavior = if (spec.on_error == .unspecified) .null_value else spec.on_error;
+                if (messages.softInputState(err) == null or on_error == .error_value) return err;
+                forget(state.ctx, err);
+                return coercedBehavior(state, column.c, on_error, true, false, n);
+            };
+            return cell;
+        }
+
+        fn forget(ctx: *const E.Context, err: Error) void {
+            if (ctx.session.report) |report| if (report.describes(err)) report.reset();
+        }
+
+        /// An ON EMPTY / ON ERROR behavior's value coerced to the RETURNING
+        /// type and domain.
+        fn coercedBehavior(state: *TableState, default_id: u16, kind: ast.JsonTableColumn.Behavior, on_error: bool, raw: bool, n: *const ast.Node) Error!V.Cell {
+            const cell = behavior(state, default_id, kind, n.ty, n.typmod) catch |err| return coercionFailure(state.ctx, err, kind, on_error, raw);
+            value.checkDomain(state.ctx.session, n.nominal, &cell) catch |err| return coercionFailure(state.ctx, err, kind, on_error, raw);
+            return cell;
+        }
+
+        noinline fn coercionFailure(ctx: *const E.Context, err: Error, kind: ast.JsonTableColumn.Behavior, on_error: bool, raw: bool) Error {
+            if (raw or kind == .error_value or messages.softInputState(err) == null) return err;
+            const report = ctx.session.report orelse return err;
+            var detail: [256]u8 = undefined;
+            const original = if (report.describes(err)) report.text(.message) else @errorName(err);
+            const length = @min(original.len, detail.len);
+            @memcpy(detail[0..length], original[0..length]);
+            report.reset();
+            const behavior_name = switch (kind) {
+                .null_value => "NULL",
+                .default_value => "DEFAULT",
+                .empty_array => "EMPTY ARRAY",
+                .empty_object => "EMPTY OBJECT",
+                .true_value => "TRUE",
+                .false_value => "FALSE",
+                .unknown => "UNKNOWN",
+                else => "ERROR",
+            };
+            _ = report.begin(error.TypeMismatch).message("could not coerce {s} expression ({s}) to the RETURNING type", .{ if (on_error) "ON ERROR" else "ON EMPTY", behavior_name }).detail("{s}", .{detail[0..length]});
+            return error.TypeMismatch;
         }
 
         fn columnValue(state: *TableState, n: *const ast.Node, item: JP.Item, ordinal: i64, name: []const u8, ty: types.Type, typmod: i32) Error!V.Cell {

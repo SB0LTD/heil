@@ -319,6 +319,22 @@ fn regressionLane() !void {
     try fails("SELECT i FROM jsonb_populate_record(NULL::jdrec, '{\"i\": null}') q", error.NotNullViolation, "domain jdom_nn does not allow null values", null, null);
     try fails("SELECT a FROM jsonb_populate_record(NULL::jdrec, '{\"i\": 1, \"a\": [1, 2, 3, 4]}') q", error.CheckViolation, "value for domain jdom_a3 violates check constraint \"jdom_a3_check\"", null, null);
     try rejects("DROP DOMAIN jdom_nn", error.DependentObjects);
+    // JSON_VALUE / JSON_QUERY RETURNING a domain.
+    try db.execute("CREATE DOMAIN jqnn AS int NOT NULL", &result);
+    try db.execute("CREATE DOMAIN jqc2 AS char(2) CHECK (VALUE NOT IN ('12'))", &result);
+    try fails("SELECT JSON_VALUE(jsonb 'null', '$' RETURNING jqnn)", error.TypeMismatch, "could not coerce ON ERROR expression (NULL) to the RETURNING type", "domain jqnn does not allow null values", null);
+    try fails("SELECT JSON_VALUE(jsonb 'null', '$' RETURNING jqnn ERROR ON ERROR)", error.NotNullViolation, "domain jqnn does not allow null values", null, null);
+    try row("SELECT JSON_VALUE(jsonb '1', '$.a' RETURNING jqnn DEFAULT 2 ON EMPTY ERROR ON ERROR)::text AS value", "2", .text);
+    try fails("SELECT JSON_VALUE(jsonb '1', '$.a' RETURNING jqnn DEFAULT NULL ON EMPTY ERROR ON ERROR)", error.NotNullViolation, "domain jqnn does not allow null values", null, null);
+    try fails("SELECT JSON_QUERY(jsonb '{\"a\": 1}', '$.b' RETURNING jqnn)", error.TypeMismatch, "could not coerce ON EMPTY expression (NULL) to the RETURNING type", "domain jqnn does not allow null values", null);
+    try row("SELECT JSON_QUERY(jsonb '{\"a\": 1}', '$.a' RETURNING jqnn)::text AS value", "1", .text);
+    try row("SELECT JSON_VALUE(NULL::jsonb, 'strict $.a' RETURNING jqnn DEFAULT 1 ON ERROR)::text AS value", "1", .text);
+    try fails("SELECT JSON_VALUE(jsonb '\"a\"', '$' RETURNING jqnn DEFAULT NULL ON ERROR)", error.TypeMismatch, "could not coerce ON ERROR expression (DEFAULT) to the RETURNING type", "domain jqnn does not allow null values", null);
+    try row("SELECT JSON_VALUE(jsonb '12', '$' RETURNING jqc2)::text AS value", null, .text);
+    try fails("SELECT JSON_VALUE(jsonb '123', '$' RETURNING jqc2 ERROR ON ERROR)", error.StringDataRightTruncation, "value too long for type character(2)", null, null);
+    try fails("SELECT JSON_VALUE(jsonb '[\"1\"]', '$[*]' RETURNING record)", error.UnsupportedStatement, "returning pseudo-types is not supported in SQL/JSON functions", null, null);
+    try db.execute("DROP DOMAIN jqnn", &result);
+    try db.execute("DROP DOMAIN jqc2", &result);
     // jsonb_populate_record_valid: field errors caught softly.
     try db.execute("CREATE TYPE jvc2 AS (a char(2))", &result);
     try db.execute("CREATE TYPE jvia AS (a int[])", &result);
