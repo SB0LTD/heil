@@ -462,6 +462,67 @@ fn changeLog() !void {
     try check(std.mem.eql(u8, try Io.format(&result.row(0)[7], false, &db.session, &buffer), "{\"raw\" : 1}"));
 }
 
+/// A statement fails with `wanted` and PostgreSQL's message text.
+fn rejectsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidSqlAccepted;
+    } else |err| {
+        const actual = if (db.messages.describes(err)) db.messages.text(.message) else "";
+        if (err != wanted or !std.mem.eql(u8, actual, message)) std.debug.print("{s}: {s} \"{s}\"\n", .{ source, @errorName(err), actual });
+        try check(err == wanted);
+        try check(std.mem.eql(u8, actual, message));
+    }
+}
+
+/// Types lane (regression round 2): bit strings, bytea accessors, float
+/// specials, hash functions, parse_ident, unistr, scan.l junk messages and
+/// the PostgreSQL error texts of the integer, float and money types.
+/// Expected values follow PostgreSQL 18 (src/test/regress expected output).
+fn typesLane() !void {
+    // varbit.c functions and operators.
+    try row("SELECT B'1010' & B'1100', B'1010' | B'1100', B'1010' # B'1100', ~B'1010'", "1000|1110|0110|0101");
+    try row("SELECT B'1010' << 1, B'1010' >> 2, B'10' || B'011', B'1010' << -1", "0100|0010|10011|0101");
+    try row("SELECT length(B'10101'), octet_length(B'101010101'), bit_length(B'101'), bit_count(B'1101')", "5|2|3|3");
+    try row("SELECT substring(B'0101011' from 2 for 3), position(B'11' in B'0101011'), overlay(B'010101' placing B'11' from 2)", "101|6|011101");
+    try row("SELECT get_bit(B'0101', 1), set_bit(B'0101', 0, 1), x'1F', X'a'", "1|1101|00011111|1010");
+    try check(std.mem.eql(u8, result.column_names[2].slice(), "?column?"));
+    try rejectsWith("SELECT B'10' & B'101'", error.StringDataLengthMismatch, "cannot AND bit strings of different sizes");
+    try rejectsWith("SELECT get_bit(B'0101', 10)", error.ArraySubscriptError, "bit index 10 out of valid range (0..3)");
+    try rejectsWith("SELECT SUBSTRING('01010101'::varbit FROM -10 FOR -2147483646)", error.SubstringError, "negative substring length not allowed");
+    try rejectsWith("SELECT x' 0'", error.InvalidTextRepresentation, "\" \" is not a valid hexadecimal digit");
+    // bytea accessors.
+    try row("SELECT get_bit('\\x01'::bytea, 0), set_bit('\\x00'::bytea, 0, 1), get_byte('\\x1234'::bytea, 1), set_byte('\\x1234'::bytea, 0, 255)", "1|\\x01|52|\\xff34");
+    try row("SELECT reverse('\\xabcd'::bytea), position('\\x22'::bytea in '\\x1122'::bytea), substr('\\x112233'::bytea, 2), btrim('\\x0011220000'::bytea, '\\x00'::bytea)", "\\xcdab|2|\\x2233|\\x1122");
+    try row("SELECT to_bin(-1234), to_oct(-1234::bigint), crc32(''), crc32('The quick brown fox jumps over the lazy dog.'), crc32c('The quick brown fox jumps over the lazy dog.')", "11111111111111111111101100101110|1777777777777777775456|0|1368401385|419469235");
+    // float.c specials and operators.
+    try row("SELECT float4send(1.5::float4), float8send(-2.5::float8), 2 ^ 3, |/ 16, @ -5", "\\x3fc00000|\\xc004000000000000|8|4|5");
+    try row("SELECT erf(0.5), erfc(0.5), gamma(5), gamma(0.5)", "0.5204998778130465|0.4795001221869535|24|1.772453850905516");
+    try rejectsWith("SELECT gamma(0::float8)", error.NumericValueOutOfRange, "value out of range: overflow");
+    try rejectsWith("SELECT lgamma(-2::float8)", error.NumericValueOutOfRange, "value out of range: overflow");
+    try rejectsWith("SELECT 1e300::float8 * 1e300::float8", error.NumericValueOutOfRange, "value out of range: overflow");
+    try row("SELECT 'NaN'::float8 / 0", "NaN");
+    // Integer, money and width_bucket messages.
+    try rejectsWith("SELECT 1::int2 + 32767::int2", error.NumericValueOutOfRange, "smallint out of range");
+    try rejectsWith("SELECT '92233720368547758.07'::money + '0.01'::money", error.NumericValueOutOfRange, "money out of range");
+    try rejectsWith("SELECT width_bucket(5.0, 3.0, 4.0, 0)", error.InvalidArgumentForWidthBucket, "count must be greater than zero");
+    try row("SELECT cash_words('123.45'::money), cashlarger(1::money, 2::money), booleq(true, false)", "One hundred twenty three dollars and forty five cents|$2.00|f");
+    // Hash functions: the standard hash is the low half of the seed-0 extended one.
+    try row("SELECT hashint4(1) = hashint8(1), hashint4extended(1, 0)::bit(32)::int4 = hashint4(1), hashint4extended(1, 1) <> hashint4extended(1, 0), hash_numeric(0)", "t|t|t|-1");
+    try rejectsWith("SELECT hash_array('{101}'::varbit[])", error.UndefinedFunction, "could not identify a hash function for type bit varying");
+    // parse_ident, unistr, function-style casts, VARIADIC concat, format().
+    try row("SELECT parse_ident('Schemax.Tabley'), parse_ident('\"SchemaX\".\"TableY\"'), parse_ident('foo.boo[]', strict => false)", "{schemax,tabley}|{SchemaX,TableY}|{foo,boo}");
+    try rejectsWith("SELECT parse_ident('.foo')", error.InvalidParameterValue, "string is not a valid identifier: \".foo\"");
+    try row("SELECT unistr('d\\u0061t\\U000000610'), float8(5::int8), int4(4.7::numeric), concat_ws(',', variadic array[1,2,3])", "data0|5|5|1,2,3");
+    try check(std.mem.eql(u8, result.column_names[1].slice(), "float8"));
+    try row("SELECT format('%1$s %12$s', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)", "1 12");
+    try rejectsWith("SELECT unistr('wrong: \\db99')", error.Syntax, "invalid Unicode surrogate pair");
+    // scan.l junk and fail tokens.
+    try rejectsWith("SELECT 123abc", error.Syntax, "trailing junk after numeric literal at or near \"123abc\"");
+    try rejectsWith("SELECT 0.0e+a", error.Syntax, "trailing junk after numeric literal at or near \"0.0e+\"");
+    try rejectsWith("SELECT 0x", error.Syntax, "invalid hexadecimal integer at or near \"0x\"");
+}
+
 pub fn main(init: std.process.Init) !void {
     try rounding();
     try numeric();
@@ -471,6 +532,7 @@ pub fn main(init: std.process.Init) !void {
     try tzif();
     try json();
     try changeLog();
+    try typesLane();
     var buffer: [256]u8 = undefined;
     const line = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql-types\",\"pass\":true,\"assertions\":{d},\"database_bytes\":{d}}}\n", .{ assertions, DB.storageBytes() });
     try std.Io.File.stdout().writeStreamingAll(init.io, line);
