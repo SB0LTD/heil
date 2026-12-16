@@ -330,7 +330,31 @@ fn viewOwner() !void {
     try run("RESET SESSION AUTHORIZATION");
 }
 
+fn updateForms() !void {
+    try run("CREATE TABLE uf (a int, b int, c text)");
+    try run("INSERT INTO uf VALUES (5, 10, 'foo'), (21, 100, 'bar')");
+    try fails("UPDATE uf SET a = v.* FROM (VALUES (100, 20)) AS v(i, j) WHERE uf.b = v.j",
+        "column \"a\" is of type integer but expression is of type record", null, "You will need to rewrite or cast the expression.");
+    try run("UPDATE uf SET (a, b) = ROW(v.*) FROM (VALUES (21, 101)) AS v(i, j) WHERE uf.a = v.i");
+    try expect("SELECT a, b FROM uf ORDER BY a", "5|10;21|101");
+    try fails("UPDATE uf SET (a, b) = (v.*) FROM (VALUES (21, 101)) AS v(i, j) WHERE uf.a = v.i",
+        "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression", null, null);
+    try fails("INSERT INTO uf (a, b, a) VALUES (1, 2, 3)", "column \"a\" specified more than once", null, null);
+    // Two view columns over one base column; a set-returning view.
+    try run("CREATE VIEW uf_v16 AS SELECT a, b, a AS aa FROM uf");
+    try fails("INSERT INTO uf_v16 VALUES (3, 4, 3)", "multiple assignments to same column \"a\"", null, null);
+    try fails("INSERT INTO uf_v16 (aa, a) VALUES (3, 3)", "multiple assignments to same column \"a\"", null, null);
+    try fails("INSERT INTO uf_v16 (a, a) VALUES (3, 3)", "column \"a\" specified more than once", null, null);
+    try run("INSERT INTO uf_v16 (a, b) VALUES (3, 4)");
+    try run("CREATE VIEW uf_v20 AS SELECT a, b, generate_series(1, a) g FROM uf");
+    try fails("UPDATE uf_v20 SET b = b + 1", "cannot update view \"uf_v20\"", "Views that return set-returning functions are not automatically updatable.",
+        "To enable updating the view, provide an INSTEAD OF UPDATE trigger or an unconditional ON UPDATE DO INSTEAD rule.");
+    try expect("SELECT is_updatable FROM information_schema.views WHERE table_name = 'uf_v20'", "NO");
+    try run("DROP TABLE uf CASCADE");
+}
+
 pub fn main() !void {
+    try updateForms();
     try viewOwner();
     try mergeReturning();
     try viewChecks();

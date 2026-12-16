@@ -33508,6 +33508,7 @@ pub fn Database(comptime config: Config) type {
             pub const limit = "Views containing LIMIT or OFFSET are not automatically updatable.";
             pub const aggregate = "Views that return aggregate functions are not automatically updatable.";
             pub const window = "Views that return window functions are not automatically updatable.";
+            pub const set_returning = "Views that return set-returning functions are not automatically updatable.";
             pub const single = "Views that do not select from a single table or view are not automatically updatable.";
             pub const no_columns = "Views that have no updatable columns are not automatically updatable.";
             pub const column = "View columns that are not columns of their base relation are not updatable.";
@@ -33984,6 +33985,9 @@ pub fn Database(comptime config: Config) type {
                 if (containsKind(pool, item_target.expr, .aggregate)) return self.viewError(view_details.aggregate);
                 if (containsWindow(pool, item_target.expr)) return self.viewError(view_details.window);
             }
+            for (q.targets[0..q.count]) |item_target| {
+                if (!item_target.star and containsSetCall(pool, text.bytes[0..text.len], item_target.expr)) return self.viewError(view_details.set_returning);
+            }
             if (q.item_count != 1 or q.from == null and q.item_count == 0) return self.viewError(view_details.single);
             const item = q.items[0];
             if (item.query != ast.none or item.function != ast.none or item.join != .first or item.sample_method != 0 or item.column_aliases != ast.none)
@@ -34044,6 +34048,20 @@ pub fn Database(comptime config: Config) type {
             for ([_]u16{ n.a, n.b, n.c }) |child| {
                 var item = child;
                 while (item != ast.none) : (item = pool.nodes[item].next) if (containsKind(pool, item, kind)) return true;
+            }
+            return false;
+        }
+
+        /// A set-returning call in a view's target list (hasTargetSRFs).
+        fn containsSetCall(pool: *const A.Pool, source: []const u8, id: u16) bool {
+            if (id == ast.none) return false;
+            const n = &pool.nodes[id];
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return false;
+            if (ast.selectSetCall(n)) return true;
+            if (n.kind == .function and n.func == .none and n.name.len != 0 and ast.setReturningName(identName(source, n.name).slice())) return true;
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) if (containsSetCall(pool, source, item)) return true;
             }
             return false;
         }
@@ -34263,6 +34281,25 @@ pub fn Database(comptime config: Config) type {
             return P.parseExpressionAt(text.bytes[0..text.len], start, start + expression.len, self.workspace.pool());
         }
 
+        /// rewriteTargetListIU: two different view columns of an INSERT
+        /// that name one base column (42601); the same view column twice
+        /// is checkInsertTargets' 42701 at the column.
+        fn viewAssignedOnce(self: *Self, text: []const u8, listed: ast.Run, columns: ast.Run) Error!void {
+            const pool = self.workspace.pool();
+            const explicit = listed.len == columns.len;
+            for (0..columns.len) |later| for (0..later) |earlier| {
+                const name = identName(text, pool.names[columns.start + later]);
+                if (!types.same(name.slice(), identName(text, pool.names[columns.start + earlier]).slice())) continue;
+                if (explicit) {
+                    const view_column = pool.names[listed.start + later];
+                    const view_name = identName(text, view_column);
+                    if (types.same(view_name.slice(), identName(text, pool.names[listed.start + earlier]).slice()))
+                        return self.raiseWith(error.DuplicateColumn).message("column \"{s}\" specified more than once", .{view_name.slice()}).position(view_column.span.start).raise();
+                }
+                return self.raiseWith(error.Syntax).message("multiple assignments to same column \"{s}\"", .{name.slice()}).raise();
+            };
+        }
+
         fn viewTargetColumn(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, ident: ast.Ident, action: ViewAction) Error!ast.Ident {
             const wanted = identName(text, ident);
             const table = &self.tables[view];
@@ -34384,6 +34421,7 @@ pub fn Database(comptime config: Config) type {
                                 try name_pool.pushName(&columns, name_pool.nodes[shape.columns[column]].name, 0);
                             }
                         }
+                        try self.viewAssignedOnce(current, insert.columns, columns);
                         insert.columns = columns;
                         insert.explicit_columns = columns.len != 0;
                         insert.schema = shape.item.schema;

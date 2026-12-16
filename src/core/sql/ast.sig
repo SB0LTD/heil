@@ -490,6 +490,18 @@ pub fn selectSetCall(n: *const Node) bool {
     return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or (n.func == .routine and n.boolean);
 }
 
+/// A built-in set-returning function by name, for unbound definitions
+/// (a view's stored query before binding names its calls only).
+pub fn setReturningName(name: []const u8) bool {
+    const names = [_][]const u8{
+        "generate_series", "generate_subscripts", "unnest", "regexp_matches", "regexp_split_to_table", "jsonb_path_query",
+        "json_array_elements", "jsonb_array_elements", "json_array_elements_text", "jsonb_array_elements_text",
+        "json_each", "jsonb_each", "json_each_text", "jsonb_each_text", "json_object_keys", "jsonb_object_keys", "aclexplode",
+    };
+    for (names) |known| if (types.same(known, name)) return true;
+    return false;
+}
+
 /// Cast typmods marking `::regclass` / `::regtype` (OID-valued casts).
 pub const regclass_typmod: i32 = -2;
 pub const regtype_typmod: i32 = -3;

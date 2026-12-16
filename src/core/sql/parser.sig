@@ -5447,9 +5447,34 @@ pub fn Parser(comptime config: types.Config) type {
                 if (index != 0) try self.expectSymbol(.comma);
                 if (items.len == config.columns) return error.DuplicateColumn;
                 const value = try self.valueItem();
+                if (index == 0 and width > 1 and self.isSymbol(.rparen)) return self.singleSourceSet(items, names, row, value);
                 try self.pool.pushAssignment(items, .{ .column = column, .value = value });
             }
             try self.expectSymbol(.rparen);
+        }
+
+        /// `(a, b) = ROW(v.*)`: the star's fields by position, one per
+        /// column (transformMultiAssignRef over the expanded RowExpr).
+        /// `(a, b) = (expr)` is no RowExpr: a field_select marked
+        /// `boolean` the binder refuses with PostgreSQL's 42601.
+        fn singleSourceSet(self: *Self, items: *ast.Run, names: ast.Run, row: bool, value: u16) Error!void {
+            try self.expectSymbol(.rparen);
+            const source = self.pool.nodes[value];
+            if (!row) {
+                const marker = try self.pool.add(.{ .kind = .field_select, .a = value, .boolean = true });
+                try self.pool.raise(marker, value);
+                return self.pool.pushAssignment(items, .{ .column = self.pool.names[names.start], .value = marker });
+            }
+            if (source.kind != .column or !source.star) return error.Syntax;
+            for (0..names.len) |index| {
+                if (index != 0 and items.len == config.columns) return error.DuplicateColumn;
+                const base = if (index == 0) value else try self.pool.add(.{ .kind = .column, .star = true, .qualifier = source.qualifier });
+                const record = try self.pool.add(.{ .kind = .row_constructor, .b = base });
+                try self.pool.raise(record, base);
+                const field = try self.pool.add(.{ .kind = .field_select, .a = record, .integer = @intCast(index) });
+                try self.pool.raise(field, record);
+                try self.pool.pushAssignment(items, .{ .column = self.pool.names[names.start + index], .value = field });
+            }
         }
 
         /// `column[...] = value` (B11 wave 4): the column becomes

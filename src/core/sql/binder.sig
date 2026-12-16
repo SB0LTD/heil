@@ -9471,7 +9471,34 @@ pub fn Binder(comptime config: types.Config) type {
             if (target == .boolean and value.integral(ty) and context.booleanIntegers()) return id;
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
-            return convert(context, id, target, -1, .assignment);
+            return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
+        }
+
+        /// transformAssignedExpr's 42804 when no assignment cast exists:
+        /// the column, both types and the expression's position.
+        noinline fn assignmentMismatch(context: *const Context, id: u16, column: *const V.Column, ty: ast.Type, target: ast.Type, err: Error) Error {
+            if (err != error.TypeMismatch and err != error.CannotCoerce) return err;
+            const report = context.report orelse return err;
+            if (report.active and report.err == err) return err;
+            if (ty == .unknown) return err;
+            var column_buffer: [64]u8 = undefined;
+            var value_buffer: [64]u8 = undefined;
+            const builder = if (expressionStart(context, id)) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch);
+            return builder.message("column \"{s}\" is of type {s} but expression is of type {s}", .{ column.name.slice(), typeNameText(target, &column_buffer), typeNameText(ty, &value_buffer) })
+                .hint("You will need to rewrite or cast the expression.", .{}).raise();
+        }
+
+        /// exprLocation for the expressions that record where they start:
+        /// a column (its qualifier first), a named call, a cast's operand.
+        fn expressionStart(context: *const Context, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .column => if (n.qualifier.len != 0) identStart(n.qualifier) else if (n.name.len != 0) identStart(n.name) else null,
+                .function => if (n.qualifier.len != 0) identStart(n.qualifier) else if (n.name.len != 0) identStart(n.name) else null,
+                .cast => expressionStart(context, n.a),
+                else => null,
+            };
         }
 
         const Strength = struct { name: []const u8, strength: u8 };
@@ -11409,6 +11436,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// 42703 when its row type has no such field.
         fn bindFieldSelect(context: *const Context, scope: *const Scope, id: u16) Error!void {
             const n = context.node(id);
+            // `SET (a, b) = (expr)` (parser singleSourceSet).
+            if (n.boolean) return (if (expressionStart(context, n.a)) |offset| failAt(context, error.Syntax, offset) else fail(context, error.Syntax))
+                .message("source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression", .{}).raise();
             // `(a).*` is a select list's row expansion only (0A000 here).
             if (n.star) return error.UnsupportedStatement;
             try typeExpr(context, scope, n.a);
@@ -17644,7 +17674,8 @@ pub fn Binder(comptime config: types.Config) type {
                                 for (0..position) |earlier| if (targets.columns[earlier] == column and targets.templates[earlier] == none) {
                                     plain = true;
                                 };
-                                if (plain) return if (template != none or insert.indirection != none) multipleAssignments(context, entry, column) else error.DuplicateColumn;
+                                if (plain) return if (template != none or insert.indirection != none) multipleAssignments(context, entry, column) else
+                                    failAt(context, error.DuplicateColumn, ident.span.start).message("column \"{s}\" specified more than once", .{toName(context, ident).slice()}).raise();
                                 continue;
                             }
                             mapping[count] = column;

@@ -907,7 +907,7 @@ pub fn Rows(comptime config: types.Config) type {
                     if (item.query != ast.none or item.function != ast.none or item.join != .first or item.sample_method != 0 or item.column_aliases != ast.none) return null;
                     for (q.targets[0..q.count]) |target| {
                         if (target.star) continue;
-                        if (contains(pool, target.expr, .aggregate) or containsWindow(pool, target.expr)) return null;
+                        if (contains(pool, target.expr, .aggregate) or containsWindow(pool, target.expr) or containsSetCall(pool, source, target.expr)) return null;
                     }
                     var schema_buffer: [256]u8 = undefined;
                     var name_buffer: [256]u8 = undefined;
@@ -952,6 +952,22 @@ pub fn Rows(comptime config: types.Config) type {
                     for ([_]u16{ node.a, node.b, node.c }) |child| {
                         var item = child;
                         while (item != ast.none) : (item = pool.nodes[item].next) if (contains(pool, item, kind)) return true;
+                    }
+                    return false;
+                }
+
+                fn containsSetCall(pool: *const A.Pool, source: []const u8, id: u16) bool {
+                    if (id == ast.none) return false;
+                    const node = &pool.nodes[id];
+                    if (node.kind == .scalar_subquery or node.kind == .exists_subquery or node.kind == .in_subquery) return false;
+                    if (ast.selectSetCall(node)) return true;
+                    if (node.kind == .function and node.func == .none and node.name.len != 0) {
+                        var buffer: [256]u8 = undefined;
+                        if (ast.setReturningName(identifier(source, node.name, &buffer))) return true;
+                    }
+                    for ([_]u16{ node.a, node.b, node.c }) |child| {
+                        var item = child;
+                        while (item != ast.none) : (item = pool.nodes[item].next) if (containsSetCall(pool, source, item)) return true;
                     }
                     return false;
                 }
