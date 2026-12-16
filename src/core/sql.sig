@@ -22094,11 +22094,8 @@ pub fn Database(comptime config: Config) type {
             }
             var buffer: [512]u8 = undefined;
             const scope = self.writerScope();
-            const shown = if (self.deparseExpression(&scope, parent, source, 0, -1, false, false, &buffer) catch null) |length| buffer[0..length] else source;
-            const call = partitionLooksLikeFunction(shown);
-            if (!call) q.text.add("(");
-            q.text.add(shown);
-            if (!call) q.text.add(")");
+            // The deparsed operator expression brings its own parentheses.
+            q.text.add(if (self.deparseExpression(&scope, parent, source, 0, -1, false, false, &buffer) catch null) |length| buffer[0..length] else source);
         }
 
         /// ruleutils get_const_expr for a bound value: integer and boolean
@@ -22330,12 +22327,12 @@ pub fn Database(comptime config: Config) type {
                                 return V.compare(&a, &b) < 0;
                             }
                         }.less);
-                        const start = q.mark();
-                        q.text.add("(NOT ");
                         const inner = q.count;
                         self.qualList(parent, values[0..count], true, q);
                         const piece = q.spans[inner];
                         q.count = inner;
+                        const start = q.mark();
+                        q.text.add("(NOT ");
                         q.text.add(q.text.out[piece[0]..piece[1]]);
                         q.text.add(")");
                         q.push(start);
@@ -22385,7 +22382,7 @@ pub fn Database(comptime config: Config) type {
                 depth += 1;
                 current = self.visibleTableSlot(self.tables[current].parent, snapshot) orelse break;
             }
-            var scratch: [config.text_bytes]u8 = undefined;
+            var scratch: [4096]u8 = undefined;
             var q: QualText = .{ .text = .{ .out = &scratch, .quote_all = self.session.quote_all_identifiers } };
             var level = depth;
             while (level > 0) {

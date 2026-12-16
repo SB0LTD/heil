@@ -12163,6 +12163,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.kind = .column;
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
+                // A regclass (regtype, ...) output column of a FROM item
+                // keeps printing names.
+                if (n.ty == .oid and rel.table == null and rel.view == null) n.reg = ast.regKind(n.typmod);
                 // A domain column's values are named by the domain.
                 n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
@@ -18552,6 +18555,15 @@ pub fn Binder(comptime config: types.Config) type {
                 .view_options => return error.WrongObjectType,
                 else => {},
             };
+            // A partition key column cannot be dropped (42P16), whatever
+            // else the partitioned table supports.
+            if (kind == 'p') for (context.pool.actionsOf(alter.actions)) |*action| if (action.* == .drop_column) {
+                const keyed = &context.tables[index];
+                const name = toName(context, action.drop_column.name);
+                const column = definitionColumn(keyed.columns[0..keyed.column_count], name.slice()) orelse continue;
+                if (partitionKeyUses(context, keyed, column))
+                    return fail(context, error.InvalidTableDefinition).message("cannot drop column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ name.slice(), keyed.name.slice() }).raise();
+            };
             if (kind != 'r' and !(kind == 'p' and type_only)) return error.WrongObjectType;
             const entry = &context.tables[index];
             if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
@@ -21033,6 +21045,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// system columns; a constant is no key.
         fn partitionExpressionShape(context: *const Context, id: u16, start: u32) Error!void {
             if (try partitionExpressionWalk(context, id, start)) return;
+            // ComputePartitionAttrs: mutable functions first, then a key
+            // that folds to a constant.
+            const empty: Scope = .{};
+            typeExpr(context, &empty, id) catch {};
+            if (!immutableExpression(context, id, false)) return fail(context, error.InvalidObjectDefinition)
+                .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
             return fail(context, error.InvalidObjectDefinition).message("cannot use constant expression as partition key", .{}).raise();
         }
 

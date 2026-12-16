@@ -1002,6 +1002,9 @@ pub fn main() !void {
     try columnCommands();
     try searchPath();
     try regressDml();
+    try partitionShapes();
+    try partitionTrees();
+    try truncateForeignKeys();
     std.debug.print("ddl-dml: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
 
@@ -1275,4 +1278,170 @@ fn regressDml() !void {
     try rejectsSaying("MERGE INTO oc t USING (VALUES (1), (1)) s(k) ON t.k = s.k WHEN MATCHED THEN UPDATE SET v = 'x'", error.CardinalityViolation, "MERGE command cannot affect row a second time", null, oc, "1|a");
     try rejectsSaying("MERGE INTO oc t USING (VALUES (1)) s(k) ON t.k = s.k WHEN MATCHED THEN DELETE WHEN MATCHED AND t.v = 'a' THEN DELETE", error.Syntax, "unreachable WHEN clause specified after unconditional WHEN clause", null, oc, "1|a");
     try sameState(&.{ options, "SELECT key, fruit FROM kt ORDER BY key", arrays, fields, oc, "SELECT c FROM cn" });
+}
+
+// ---- round 2 partitioning lane: key shapes, hash routing, bounds, errors,
+// ---- partition information functions, TRUNCATE foreign keys
+
+const Notices = struct {
+    text: [512]u8 = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const Notices) []const u8 {
+        return self.text[0..self.len];
+    }
+};
+var partition_notices: Notices = .{};
+
+fn noticeSink(context: ?*anyopaque, _: []const u8, message: []const u8) void {
+    const sink: *Notices = @ptrCast(@alignCast(context.?));
+    if (sink.len != 0 and sink.len < sink.text.len) {
+        sink.text[sink.len] = ';';
+        sink.len += 1;
+    }
+    const take = @min(message.len, sink.text.len - sink.len);
+    @memcpy(sink.text[sink.len..][0..take], message[0..take]);
+    sink.len += take;
+}
+
+fn noShow(_: ?*anyopaque, _: []const u8, _: []u8) ?usize {
+    return null;
+}
+
+fn noSet(_: ?*anyopaque, _: []const u8, _: []const u8, _: bool, _: bool) sql.Error!bool {
+    return false;
+}
+
+/// As `rejectsSaying`, with the HINT too.
+fn rejectsHinting(source: []const u8, wanted: anyerror, message: []const u8, detail: ?[]const u8, hint: []const u8) !void {
+    var result: DB.Result = .{};
+    var used: usize = 0;
+    if (db.executeChanges(source, &result, &record, &used, null, null)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.DdlDmlContractFailed;
+        try same(report.text(.message), message);
+        if (detail) |text| try same(report.text(.detail), text);
+        try same(report.text(.hint), hint);
+    }
+}
+
+fn partitionShapes() !void {
+    reset();
+    // Multi-column RANGE with MINVALUE / MAXVALUE; routing compares the
+    // columns in order (partition_rbound_datum_cmp).
+    try run("CREATE TABLE mr (a INT, b INT, v TEXT) PARTITION BY RANGE (a, b)");
+    try run("CREATE TABLE mr1 PARTITION OF mr FOR VALUES FROM (MINVALUE, MINVALUE) TO (1, 10)");
+    try run("CREATE TABLE mr2 PARTITION OF mr FOR VALUES FROM (1, 10) TO (1, MAXVALUE)");
+    try run("CREATE TABLE mr3 PARTITION OF mr FOR VALUES FROM (2, MINVALUE) TO (MAXVALUE, MAXVALUE)");
+    try run("INSERT INTO mr VALUES (0, 99, 'a'), (1, 9, 'b'), (1, 10, 'c'), (1, 1000, 'd'), (2, -5, 'e')");
+    try expect("SELECT tableoid::regclass::text, v FROM mr ORDER BY v", "mr1|a;mr1|b;mr2|c;mr2|d;mr3|e");
+    try expect("SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'mr2'", "FOR VALUES FROM (1, 10) TO (1, MAXVALUE)");
+    try expect("SELECT pg_get_partkeydef('mr'::regclass)", "RANGE (a, b)");
+    try expect("SELECT partstrat, partnatts, partattrs::text FROM pg_partitioned_table WHERE partrelid = 'mr'::regclass", "r|2|{1,2}");
+    // A key outside every bound: PostgreSQL's message and DETAIL.
+    try rejectsSaying("INSERT INTO mr VALUES (NULL, 1, 'x')", error.CheckViolation, "no partition of relation \"mr\" found for row", "Partition key of the failing row contains (a, b) = (null, 1).", "SELECT COUNT(*) FROM mr", "5");
+    try rejectsSaying("INSERT INTO mr1 VALUES (5, 5, 'x')", error.CheckViolation, "new row for relation \"mr1\" violates partition constraint", "Failing row contains (5, 5, x).", "SELECT COUNT(*) FROM mr", "5");
+    // Overlap (42P17) names the partition, an empty range has DETAIL.
+    try rejectsSaying("CREATE TABLE mr4 PARTITION OF mr FOR VALUES FROM (1, 50) TO (1, 60)", error.InvalidObjectDefinition, "partition \"mr4\" would overlap partition \"mr2\"", null, "SELECT COUNT(*) FROM pg_inherits", "3");
+    try rejectsSaying("CREATE TABLE mr4 PARTITION OF mr FOR VALUES FROM (1, 2) TO (1, 1)", error.InvalidObjectDefinition, "empty range bound specified for partition \"mr4\"", "Specified lower bound (1, 2) is greater than or equal to upper bound (1, 1).", "SELECT COUNT(*) FROM pg_inherits", "3");
+    try rejectsSaying("CREATE TABLE mr4 PARTITION OF mr FOR VALUES FROM (1) TO (2)", error.InvalidTableDefinition, "FROM must specify exactly one value per partitioning column", null, "SELECT COUNT(*) FROM pg_inherits", "3");
+    try rejectsSaying("CREATE TABLE mr4 PARTITION OF mr FOR VALUES FROM (MAXVALUE, 1) TO (MAXVALUE, 2)", error.InvalidTableDefinition, "every bound following MAXVALUE must also be MAXVALUE", null, "SELECT COUNT(*) FROM pg_inherits", "3");
+    // LIST takes one column (42P17); a missing key column is 42703.
+    try rejectsSaying("CREATE TABLE ml (a INT, b INT) PARTITION BY LIST (a, b)", error.InvalidObjectDefinition, "cannot use \"list\" partition strategy with more than one column", null, "SELECT COUNT(*) FROM pg_partitioned_table", "1");
+    try rejectsSaying("CREATE TABLE ml (a INT) PARTITION BY LIST (z)", error.ColumnNotFound, "column \"z\" named in partition key does not exist", null, "SELECT COUNT(*) FROM pg_partitioned_table", "1");
+
+    // Expression keys: routed through the key program, shown deparsed.
+    try run("CREATE TABLE me (a INT, b TEXT) PARTITION BY RANGE ((a + 1), lower(b))");
+    try run("CREATE TABLE me1 PARTITION OF me FOR VALUES FROM (MINVALUE, MINVALUE) TO (10, 'm')");
+    try run("CREATE TABLE me2 PARTITION OF me FOR VALUES FROM (10, 'm') TO (MAXVALUE, MAXVALUE)");
+    try run("INSERT INTO me VALUES (8, 'Zed'), (9, 'Abe'), (9, 'Nod')");
+    try expect("SELECT tableoid::regclass::text, b FROM me ORDER BY b", "me1|Abe;me2|Nod;me1|Zed");
+    try expect("SELECT pg_get_partkeydef('me'::regclass)", "RANGE (((a + 1)), lower(b))");
+    try expect("SELECT partattrs::text FROM pg_partitioned_table WHERE partrelid = 'me'::regclass", "{0,0}");
+    try expect("SELECT pg_get_partition_constraintdef('me2'::regclass)", "(((a + 1) IS NOT NULL) AND (lower(b) IS NOT NULL) AND (((a + 1) > 10) OR (((a + 1) = 10) AND (lower(b) >= 'm'::text))))");
+    try rejectsSaying("ALTER TABLE me DROP COLUMN a", error.InvalidTableDefinition, "cannot drop column \"a\" because it is part of the partition key of relation \"me\"", null, "SELECT COUNT(*) FROM me", "3");
+    try rejectsSaying("CREATE TABLE mx (a INT) PARTITION BY RANGE (random())", error.InvalidObjectDefinition, "functions in partition key expression must be marked IMMUTABLE", null, "SELECT COUNT(*) FROM pg_partitioned_table", "2");
+    try rejectsSaying("CREATE TABLE mx (a INT) PARTITION BY RANGE ((1))", error.InvalidObjectDefinition, "cannot use constant expression as partition key", null, "SELECT COUNT(*) FROM pg_partitioned_table", "2");
+
+    // HASH: PostgreSQL's hash_uint32_extended with the partition seed
+    // routes int4 keys (0 and 1 to remainder 0, 3 and 5 to 1, 2 to 2,
+    // 4 and 6 to 3 for modulus 4).
+    try run("CREATE TABLE mh (a INT, v TEXT) PARTITION BY HASH (a)");
+    try run("CREATE TABLE mh0 PARTITION OF mh FOR VALUES WITH (MODULUS 4, REMAINDER 0)");
+    try run("CREATE TABLE mh1 PARTITION OF mh FOR VALUES WITH (MODULUS 4, REMAINDER 1)");
+    try run("CREATE TABLE mh2 PARTITION OF mh FOR VALUES WITH (MODULUS 4, REMAINDER 2)");
+    try rejectsSaying("INSERT INTO mh VALUES (4, 'x')", error.CheckViolation, "no partition of relation \"mh\" found for row", "Partition key of the failing row contains (a) = (4).", "SELECT COUNT(*) FROM mh", "0");
+    try run("CREATE TABLE mh3 PARTITION OF mh FOR VALUES WITH (MODULUS 4, REMAINDER 3)");
+    try run("INSERT INTO mh VALUES (0, 'a'), (1, 'b'), (2, 'c'), (3, 'd'), (4, 'e'), (5, 'f'), (6, 'g')");
+    try expect("SELECT tableoid::regclass::text, string_agg(v, '' ORDER BY v) FROM mh GROUP BY 1 ORDER BY 1", "mh0|ab;mh1|df;mh2|c;mh3|eg");
+    try expect("SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'mh3'", "FOR VALUES WITH (modulus 4, remainder 3)");
+    try expect("SELECT partstrat FROM pg_partitioned_table WHERE partrelid = 'mh'::regclass", "h");
+    try rejectsSaying("CREATE TABLE mh4 PARTITION OF mh FOR VALUES WITH (MODULUS 4, REMAINDER 3)", error.InvalidObjectDefinition, "partition \"mh4\" would overlap partition \"mh3\"", null, "SELECT COUNT(*) FROM mh", "7");
+    try rejectsSaying("CREATE TABLE mh4 PARTITION OF mh FOR VALUES WITH (MODULUS 0, REMAINDER 0)", error.InvalidTableDefinition, "modulus for hash partition must be an integer value greater than zero", null, "SELECT COUNT(*) FROM mh", "7");
+    try rejectsSaying("CREATE TABLE mh4 PARTITION OF mh FOR VALUES WITH (MODULUS 4, REMAINDER 4)", error.InvalidTableDefinition, "remainder for hash partition must be less than modulus", null, "SELECT COUNT(*) FROM mh", "7");
+    try rejectsSaying("CREATE TABLE mh4 PARTITION OF mh DEFAULT", error.InvalidTableDefinition, "a hash-partitioned table may not have a default partition", null, "SELECT COUNT(*) FROM mh", "7");
+    try rejectsSaying("CREATE TABLE mh4 PARTITION OF mh FOR VALUES IN (1)", error.InvalidTableDefinition, "invalid bound specification for a hash partition", null, "SELECT COUNT(*) FROM mh", "7");
+
+    try expect("SELECT pg_get_partition_constraintdef('mr2'::regclass)", "((a IS NOT NULL) AND (b IS NOT NULL) AND (a = 1) AND (b >= 10))");
+    try sameState(&.{ "SELECT tableoid::regclass::text, v FROM mr ORDER BY v", "SELECT tableoid::regclass::text, b FROM me ORDER BY b", "SELECT tableoid::regclass::text, v FROM mh ORDER BY v" });
+}
+
+fn partitionTrees() !void {
+    reset();
+    // Sub-partitioning: rows route through both levels; the tree and root
+    // functions walk it.
+    try run("CREATE TABLE ms (a INT, b INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE ms1 PARTITION OF ms FOR VALUES FROM (0) TO (10) PARTITION BY LIST (b)");
+    try run("CREATE TABLE ms11 PARTITION OF ms1 FOR VALUES IN (1)");
+    try run("CREATE TABLE ms12 PARTITION OF ms1 DEFAULT");
+    try run("CREATE TABLE ms2 PARTITION OF ms FOR VALUES FROM (10) TO (20)");
+    try run("INSERT INTO ms VALUES (1, 1), (2, 2), (15, 1)");
+    try expect("SELECT tableoid::regclass::text, a FROM ms ORDER BY a", "ms11|1;ms12|2;ms2|15");
+    try expect("SELECT relid::text, parentrelid::text, isleaf, level FROM pg_partition_tree('ms') ORDER BY level, relid::text", "ms|NULL|f|0;ms1|ms|f|1;ms2|ms|t|1;ms11|ms1|t|2;ms12|ms1|t|2");
+    try expect("SELECT relid::text FROM pg_partition_tree('ms1') ORDER BY 1", "ms1;ms11;ms12");
+    try expect("SELECT pg_partition_root('ms11')::text, pg_partition_root('ms')::text, pg_partition_root(NULL) IS NULL", "ms|ms|t");
+    try expect("SELECT relid::text FROM pg_partition_ancestors('ms11')", "ms11;ms1;ms");
+    try expect("SELECT COUNT(*) FROM pg_partition_tree('ms2'::regclass::oid::int)", "1");
+    try expect("SELECT pg_get_partition_constraintdef('ms11'::regclass)", "((a IS NOT NULL) AND (a >= 0) AND (a < 10) AND (b IS NOT NULL) AND (b = 1))");
+    try expect("SELECT pg_get_partition_constraintdef('ms12'::regclass)", "((a IS NOT NULL) AND (a >= 0) AND (a < 10) AND (NOT ((b IS NOT NULL) AND (b = 1))))");
+    try expect("SELECT pg_get_partition_constraintdef('ms'::regclass) IS NULL", "t");
+    // DETACH ... CONCURRENTLY with a DEFAULT partition (55000).
+    try rejectsSaying("ALTER TABLE ms1 DETACH PARTITION ms11 CONCURRENTLY", error.ObjectNotInPrerequisiteState, "cannot detach partitions concurrently when a default partition exists", null, "SELECT COUNT(*) FROM ms", "3");
+    try sameState(&.{"SELECT tableoid::regclass::text, a FROM ms ORDER BY a"});
+}
+
+fn truncateForeignKeys() !void {
+    reset();
+    try run("CREATE TABLE ta (id INT PRIMARY KEY)");
+    try run("CREATE TABLE tb (a INT REFERENCES ta)");
+    try run("CREATE TABLE tc2 (id INT PRIMARY KEY)");
+    try run("CREATE TABLE td (a INT REFERENCES tc2)");
+    try run("CREATE TABLE te (a INT REFERENCES ta, b INT REFERENCES tc2)");
+    try run("INSERT INTO ta VALUES (1)");
+    try run("INSERT INTO tb VALUES (1)");
+    const hint = "Truncate table \"tb\" at the same time, or use TRUNCATE ... CASCADE.";
+    try rejectsHinting("TRUNCATE ta", error.UnsupportedStatement, "cannot truncate a table referenced in a foreign key constraint", "Table \"tb\" references \"ta\".", hint);
+    try rejectsHinting("TRUNCATE ta, tb", error.UnsupportedStatement, "cannot truncate a table referenced in a foreign key constraint", "Table \"te\" references \"ta\".", "Truncate table \"te\" at the same time, or use TRUNCATE ... CASCADE.");
+    try rejectsHinting("TRUNCATE ta RESTRICT", error.UnsupportedStatement, "cannot truncate a table referenced in a foreign key constraint", "Table \"tb\" references \"ta\".", hint);
+    try run("TRUNCATE ta, tb, te");
+    // CASCADE: each round in OID order, a NOTICE per added table.
+    try run("ALTER TABLE ta ADD FOREIGN KEY (id) REFERENCES tc2");
+    try run("INSERT INTO tc2 VALUES (1)");
+    try run("INSERT INTO ta VALUES (1)");
+    try run("INSERT INTO tb VALUES (1)");
+    try run("INSERT INTO td VALUES (1)");
+    partition_notices = .{};
+    db.settings_provider = .{ .context = &partition_notices, .show = noShow, .set = noSet, .notice = noticeSink };
+    defer db.settings_provider = null;
+    try run("TRUNCATE tc2 CASCADE");
+    try same(partition_notices.slice(), "truncate cascades to table \"ta\";truncate cascades to table \"td\";truncate cascades to table \"te\";truncate cascades to table \"tb\"");
+    try expect("SELECT (SELECT COUNT(*) FROM ta) + (SELECT COUNT(*) FROM tb) + (SELECT COUNT(*) FROM tc2) + (SELECT COUNT(*) FROM td)", "0");
+    // ONLY on a partitioned table: message and HINT.
+    try run("CREATE TABLE tp2 (k INT) PARTITION BY LIST (k)");
+    try rejectsHinting("TRUNCATE ONLY tp2", error.WrongObjectType, "cannot truncate only a partitioned table", null, "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.");
+    try sameState(&.{"SELECT COUNT(*) FROM ta"});
 }

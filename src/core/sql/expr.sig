@@ -856,7 +856,18 @@ pub fn Eval(comptime config: types.Config) type {
                     };
                     const definition = render orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
-                    const length = try definition(hook.ptr, @intCast(first.integer), &buffer) orelse return .null_value;
+                    const oid: u32 = @intCast(first.integer);
+                    const length = (definition(hook.ptr, oid, &buffer) catch |err| {
+                        // Wider than a text cell: the statement's value
+                        // region, 54000 only beyond it.
+                        if (err != error.TextCapacity) return err;
+                        const region = ctx.session.value_bytes orelse return err;
+                        const available = region.available();
+                        const used = (definition(hook.ptr, oid, available) catch |wide_err|
+                            return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                        region.used += used;
+                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                    }) orelse return .null_value;
                     return textCell(buffer[0..length]);
                 },
                 .pg_relation_is_publishable => {
