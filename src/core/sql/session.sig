@@ -544,6 +544,12 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Cursors.rowids), or null.
             table: ?usize = null,
             table_oid: u32 = 0,
+            /// DECLARE ... FOR UPDATE / SHARE (WHERE CURRENT OF's 24000
+            /// wording for another table).
+            locking: bool = false,
+            /// DECLARE ... BINARY (pg_cursors.is_binary; rows still go out
+            /// in the client's format).
+            binary: bool = false,
             /// pg_cursors (E121-08): the DECLARE text, kept in the cursor's
             /// value bytes at this offset from value_base, and its time.
             statement_offset: usize = 0,

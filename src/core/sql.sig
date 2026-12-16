@@ -111,6 +111,7 @@ const network = @import("sql/network.sig");
 const catalog_module = @import("sql/catalog.sig");
 const information_schema = @import("sql/information_schema.sig");
 const information_schema_rows = @import("sql/information_schema_rows.sig");
+const system_views = @import("sql/system_views.sig");
 const collation = @import("sql/collation.sig");
 const value_module = @import("sql/value.sig");
 const flat_record = @import("sql/flat_record.sig");
@@ -5457,7 +5458,7 @@ pub fn Database(comptime config: Config) type {
         pub fn savepoint(self: *Self, slot: u16, name: []const u8) Error!void {
             const tx = &self.txs[slot];
             if (tx.sub_len >= config.savepoints) return error.SavepointCapacity;
-            var sub: M.Sub = .{ .write_start = @intCast(tx.write_len), .lock_start = @intCast(tx.lock_len) };
+            var sub: M.Sub = .{ .write_start = @intCast(tx.write_len), .lock_start = @intCast(tx.lock_len), .read_only = tx.read_only };
             if (name.len > config.name_bytes) return error.NameCapacity;
             sub.name.len = name.len;
             @memcpy(sub.name.bytes[0..name.len], name);
@@ -5481,6 +5482,7 @@ pub fn Database(comptime config: Config) type {
         /// Returns the savepoint's depth (its index in the stack).
         pub fn release(self: *Self, slot: u16, name: []const u8) Error!usize {
             const index = self.findSavepoint(slot, name) catch |err| return self.raiseWith(err).message("savepoint \"{s}\" does not exist", .{name}).raise();
+            self.txs[slot].read_only = self.txs[slot].subs[index].read_only;
             self.txs[slot].sub_len = index;
             if (self.txs[slot].large_objects.used) self.txs[slot].large_objects.release(index);
             if (self.ownSession(slot)) |state| state.release(index);
@@ -5493,6 +5495,7 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const sub = tx.subs[index];
             M.abortSlice(self, slot, sub.write_start, sub.lock_start);
+            tx.read_only = sub.read_only;
             tx.sub_len = index + 1;
             if (tx.large_objects.used) tx.large_objects.discard(index + 1, null);
             self.sessionRollback(slot, index + 1, false);
@@ -19879,7 +19882,15 @@ pub fn Database(comptime config: Config) type {
             // Object catalogs bypass the relation and type row builders.
             return switch (view) {
                 .pg_largeobject => self.largeObjectRows(session_values, snapshot, sink),
-                .pg_proc, .pg_trigger, .pg_rewrite, .pg_rules => self.objectViewRows(&scope, snapshot, view, sink),
+                .pg_proc, .pg_trigger, .pg_rewrite => self.objectViewRows(&scope, snapshot, view, sink),
+                .pg_rules => {
+                    try systemRuleRows(sink);
+                    return self.objectViewRows(&scope, snapshot, view, sink);
+                },
+                .pg_views => {
+                    try self.systemViewRows(snapshot, sink);
+                    return self.fillSchemaViewRows(session_values, snapshot, pool, view, sink);
+                },
                 // Built-in ACL defaults come from acldefault() and have no stored row.
                 .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
                 .pg_db_role_setting, .pg_policy, .pg_policies, .pg_description, .pg_shdescription,
@@ -19889,6 +19900,23 @@ pub fn Database(comptime config: Config) type {
                 .pg_available_extensions => self.objectRowsAvailableExtensions(snapshot, sink),
                 else => self.fillSchemaViewRows(session_values, snapshot, pool, view, sink),
             };
+        }
+
+        /// pg_views rows of the pg_catalog system views (system_views.sig).
+        fn systemViewRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            const owner = self.catalog_objects.roleName(CO.bootstrap_role, snapshot) orelse "";
+            const wants_definition = sink.referencesColumn(3);
+            for (&system_views.views) |*item| {
+                try sink.add(&.{ nameCell("pg_catalog"), nameCell(item.name), nameCell(owner), if (wants_definition) try definitionCell(item.definition, sink) else .null_value });
+            }
+        }
+
+        /// pg_rules rows of PostgreSQL's rules on pg_catalog views.
+        fn systemRuleRows(sink: *X.RowSink) Error!void {
+            const wants_definition = sink.referencesColumn(3);
+            for (&system_views.rules) |*item| {
+                try sink.add(&.{ nameCell("pg_catalog"), nameCell(item.table), nameCell(item.name), if (wants_definition) try definitionCell(item.definition, sink) else .null_value });
+            }
         }
 
         fn largeObjectRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, sink: *X.RowSink) Error!void {
@@ -25503,16 +25531,21 @@ pub fn Database(comptime config: Config) type {
             if (self.routine_frame) |frame| if (frame.variables.find(portal)) |variable| {
                 if (frame.variables.items[variable].ty == .refcursor and frame.cells[variable] == .text) portal = frame.cells[variable].text.slice();
             };
-            const index = self.cursors.find(state.id, portal) orelse return error.PortalNotFound;
+            const index = self.cursors.find(state.id, portal) orelse return self.cursorMissing(portal);
             const cursor = &self.cursors.slots[index];
-            if (cursor.committed) return error.InvalidCursorState;
-            if (cursor.table == null or cursor.table_oid != self.tables[table_index].oid) return error.InvalidCursorState;
+            const table_name = self.tables[table_index].name.slice();
+            // execCurrentOf's 24000 texts.
+            if (cursor.committed) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is held from a previous transaction", .{portal}).raise();
+            if (cursor.table == null or cursor.table_oid != self.tables[table_index].oid) {
+                if (cursor.locking) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" does not have a FOR UPDATE/SHARE reference to table \"{s}\"", .{ portal, table_name }).raise();
+                return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is not a simply updatable scan of table \"{s}\"", .{ portal, table_name }).raise();
+            }
             if (cursor.stream != 0) {
                 const stream = self.cursorStreamOf(index) orelse return error.InvalidCursorState;
-                const rowid = stream.current_rowid orelse return error.InvalidCursorState;
+                const rowid = stream.current_rowid orelse return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is not positioned on a row", .{portal}).raise();
                 return S.findRow(&self.tables[table_index], rowid);
             }
-            if (cursor.position == 0 or cursor.position > cursor.count) return error.InvalidCursorState;
+            if (cursor.position == 0 or cursor.position > cursor.count) return self.raiseWith(error.InvalidCursorState).message("cursor \"{s}\" is not positioned on a row", .{portal}).raise();
             return S.findRow(&self.tables[table_index], self.cursors.rowids[cursor.base + cursor.position - 1]);
         }
 
@@ -26112,15 +26145,24 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const in_sub = tx.userSavepoints() != 0;
             const level = levelOf(modes.isolation, tx.isolation);
-            if (!from_begin and level != tx.isolation and (started or in_sub)) return error.ActiveSqlTransaction;
+            // variable.c's check_transaction_isolation / _read_only /
+            // _deferrable (25001).
+            if (!from_begin and level != tx.isolation) {
+                if (started) return self.raiseWith(error.ActiveSqlTransaction).message("SET TRANSACTION ISOLATION LEVEL must be called before any query", .{}).raise();
+                if (in_sub) return self.raiseWith(error.ActiveSqlTransaction).message("SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction", .{}).raise();
+            }
             var read_only = tx.read_only;
             if (modes.read_only) |value| {
-                if (!from_begin and !value and tx.read_only and (started or in_sub)) return error.ActiveSqlTransaction;
+                if (!from_begin and !value and tx.read_only) {
+                    if (in_sub) return self.raiseWith(error.ActiveSqlTransaction).message("cannot set transaction read-write mode inside a read-only transaction", .{}).raise();
+                    if (started) return self.raiseWith(error.ActiveSqlTransaction).message("transaction read-write mode must be set before any query", .{}).raise();
+                }
                 read_only = value;
             }
             var deferrable = tx.deferrable;
             if (modes.deferrable) |value| {
-                if (!from_begin and (started or in_sub)) return error.ActiveSqlTransaction;
+                if (!from_begin and in_sub) return self.raiseWith(error.ActiveSqlTransaction).message("SET TRANSACTION [NOT] DEFERRABLE cannot be called within a subtransaction", .{}).raise();
+                if (!from_begin and started) return self.raiseWith(error.ActiveSqlTransaction).message("SET TRANSACTION [NOT] DEFERRABLE must be called before any query", .{}).raise();
                 deferrable = value;
             }
             tx.isolation = level;
@@ -26195,7 +26237,7 @@ pub fn Database(comptime config: Config) type {
             for (self.cursors.slots[0..self.cursors.slot_end]) |*cursor| {
                 if (!cursor.used or cursor.session != state.id) continue;
                 const declared = self.cursors.value_backing[cursor.value_base + cursor.statement_offset ..][0..cursor.statement_len];
-                try sink.add(&.{ try objectTextCell(cursor.name.slice()), try definitionCell(declared, sink), boolCell(cursor.hold), boolCell(false),
+                try sink.add(&.{ try objectTextCell(cursor.name.slice()), try definitionCell(declared, sink), boolCell(cursor.hold), boolCell(cursor.binary),
                     boolCell(cursor.scroll), if (cursor.created_us) |us| Cell{ .timestamptz = us } else .null_value });
             }
         }
@@ -26207,10 +26249,10 @@ pub fn Database(comptime config: Config) type {
             for (&state.prepared) |*entry| {
                 if (!entry.used) continue;
                 var parameter_oids: [config.statement_parameters]Cell = undefined;
-                for (0..entry.count) |position| parameter_oids[position] = .{ .integer = types.typeOid(types.dataTypeOf(entry.types[position])) };
+                for (0..entry.count) |position| parameter_oids[position] = .{ .regtype = types.typeOid(types.dataTypeOf(entry.types[position])) };
                 const results = state.preparedResults(entry);
                 var result_oids: [config.columns]Cell = undefined;
-                for (results, 0..) |byte, position| result_oids[position] = .{ .integer = types.typeOid(@enumFromInt(byte)) };
+                for (results, 0..) |byte, position| result_oids[position] = .{ .regtype = types.typeOid(@enumFromInt(byte)) };
                 try sink.add(&.{ try objectTextCell(entry.name.slice()), try definitionCell(state.preparedStatement(entry), sink),
                     if (entry.prepared_us) |us| Cell{ .timestamptz = us } else .null_value,
                     try regtypeArrayCell(parameter_oids[0..entry.count], sink), if (results.len == 0) .null_value else try regtypeArrayCell(result_oids[0..results.len], sink),
@@ -26545,6 +26587,10 @@ pub fn Database(comptime config: Config) type {
         /// is null outside a transaction block (SET LOCAL then has no
         /// effect, as PostgreSQL warns).
         fn setSetting(self: *Self, slot: ?u16, local: bool, name: []const u8, kind: SettingValueKind, value: []const u8) Error!void {
+            // GUC_NO_RESET (transaction_isolation, _read_only, _deferrable).
+            if (kind == .default) for ([_][]const u8{ "transaction_isolation", "transaction_read_only", "transaction_deferrable" }) |fixed| {
+                if (Sess.sameInsensitive(name, fixed)) return self.raiseWith(error.UnsupportedStatement).message("parameter \"{s}\" cannot be reset", .{fixed}).raise();
+            };
             self.setSettingRaw(slot, local, name, kind, value) catch |err| return self.settingFailure(err, name, value);
         }
 
@@ -27956,7 +28002,7 @@ pub fn Database(comptime config: Config) type {
                     } else {
                         var name: ControlText = .{};
                         try decodeIdent(source, close.name, &name);
-                        const index = self.cursors.find(state.id, name.slice()) orelse return error.PortalNotFound;
+                        const index = self.cursors.find(state.id, name.slice()) orelse return self.cursorMissing(name.slice());
                         self.closeCursor(index);
                     }
                     self.outcome = .{ .command = .close_cursor };
@@ -28142,13 +28188,12 @@ pub fn Database(comptime config: Config) type {
         /// rows in the shared cursor pool.
         fn declareCursor(self: *Self, slot: u16, source: []const u8, declare: anytype, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
             const tx = &self.txs[slot];
-            if (!declare.hold and self.statement_implicit) return error.NoActiveTransaction;
-            if (declare.binary) return error.UnsupportedStatement;
+            if (!declare.hold and self.statement_implicit) return self.raiseWith(error.NoActiveTransaction).message("DECLARE CURSOR can only be used in transaction blocks", .{}).raise();
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, declare.name, &name);
             if (name.len > config.name_bytes) return error.NameCapacity;
-            if (self.cursors.find(state.id, name.slice()) != null) return error.DuplicatePortal;
+            if (self.cursors.find(state.id, name.slice()) != null) return self.raiseWith(error.DuplicatePortal).message("cursor \"{s}\" already exists", .{name.slice()}).raise();
             const index = self.cursors.free() orelse return error.SessionCapacity;
             const inner_source = source[declare.body..];
             var inner: A.Statement = undefined;
@@ -28158,7 +28203,15 @@ pub fn Database(comptime config: Config) type {
                 else => return error.Syntax,
             };
             // PostgreSQL: FOR UPDATE/SHARE cursors cannot be SCROLL or WITH HOLD.
-            if (locking and ((declare.scroll orelse false) or declare.hold)) return error.UnsupportedStatement;
+            if (locking and (declare.scroll orelse false)) return self.raiseWith(error.UnsupportedStatement).message("DECLARE SCROLL CURSOR ... FOR UPDATE is not supported", .{}).detail("Scrollable cursors must be READ ONLY.", .{}).raise();
+            if (locking and declare.hold) return self.raiseWith(error.UnsupportedStatement).message("DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported", .{}).detail("Holdable cursors must be READ ONLY.", .{}).raise();
+            // Without SCROLL / NO SCROLL a cursor scrolls when its plan can
+            // run backward (ExecSupportsBackwardScan): a scan of one
+            // relation, not a join, an aggregate or a FROM-less Result.
+            const default_scroll = switch (inner) {
+                .select => |query| self.workspace.pool().queries[query].from != null,
+                else => false,
+            };
             // A simple single-table query keeps its rows' rowids for WHERE
             // CURRENT OF (B11 wave 5). Without FOR UPDATE / SHARE, as
             // PostgreSQL's plan search, a sorted scan is not simply
@@ -28178,7 +28231,7 @@ pub fn Database(comptime config: Config) type {
             if (!declare.hold and !locking and self.nested_depth == 0 and self.routine_depth == 0 and
                 self.active_params == null and self.session.params == null)
             {
-                stream.* = .{ .always = !(declare.scroll orelse true), .mode = mode };
+                stream.* = .{ .always = !(declare.scroll orelse default_scroll), .mode = mode };
                 self.cursor_stream_capture = stream;
             }
             defer self.cursor_stream_capture = null;
@@ -28195,6 +28248,7 @@ pub fn Database(comptime config: Config) type {
                     self.releaseCursorStream(stream);
                     return err;
                 };
+                if (declare.scroll == null) self.cursors.slots[index].scroll = default_scroll;
                 return;
             }
             const rows = result.row_count;
@@ -28222,7 +28276,9 @@ pub fn Database(comptime config: Config) type {
             _ = values.copy(source) catch return error.SessionCapacity;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
+            cursor.* = .{ .used = true, .session = state.id, .hold = declare.hold, .scroll = declare.scroll orelse default_scroll, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = rows, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial() };
+            cursor.locking = locking;
+            cursor.binary = declare.binary;
             @memcpy(cursor.name.bytes[0..name.len], name.slice());
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -28246,6 +28302,18 @@ pub fn Database(comptime config: Config) type {
 
         /// The rows a FETCH / MOVE step covers from the cursor's position
         /// (55000 for a backward step of a NO SCROLL cursor).
+        /// PerformPortalFetch / PortalRunSelect: a NO SCROLL cursor moving
+        /// back (55000) with PostgreSQL's hint.
+        fn scrollRefused(self: *Self, err: Error) Error {
+            if (err != error.ObjectNotInPrerequisiteState) return err;
+            return self.raiseWith(err).message("cursor can only scan forward", .{}).hint("Declare it with SCROLL option to enable backward scan.", .{}).raise();
+        }
+
+        /// 34000 naming the cursor (FETCH, MOVE, CLOSE, WHERE CURRENT OF).
+        fn cursorMissing(self: *Self, name: []const u8) Error {
+            return self.raiseWith(error.PortalNotFound).message("cursor \"{s}\" does not exist", .{name}).raise();
+        }
+
         fn cursorStep(cursor: *const Sess.Cursor, direction: ast.FetchDirection, count: i64, all: bool) Error!Sess.Move {
             return cursorStepIn(cursor.scroll, cursor.position, cursor.count, direction, count, all);
         }
@@ -28295,10 +28363,10 @@ pub fn Database(comptime config: Config) type {
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, fetch.name, &name);
-            const index = self.cursors.find(state.id, name.slice()) orelse return error.PortalNotFound;
+            const index = self.cursors.find(state.id, name.slice()) orelse return self.cursorMissing(name.slice());
             const cursor = &self.cursors.slots[index];
             if (self.cursorStreamOf(index)) |stream| return self.fetchStreamed(slot, index, stream, fetch, result);
-            const step = try cursorStep(cursor, fetch.direction, fetch.count, fetch.all);
+            const step = cursorStep(cursor, fetch.direction, fetch.count, fetch.all) catch |err| return self.scrollRefused(err);
             if (fetch.move) {
                 cursor.position = step.position;
                 self.outcome = .{ .affected = step.rows, .command = .move };
@@ -28409,14 +28477,14 @@ pub fn Database(comptime config: Config) type {
             const cursor = &self.cursors.slots[index];
             const position = cursor.position;
             const unknown: usize = std.math.maxInt(usize) / 4;
-            var step = try cursorStepIn(cursor.scroll, position, stream.total orelse unknown, fetch.direction, fetch.count, fetch.all);
+            var step = cursorStepIn(cursor.scroll, position, stream.total orelse unknown, fetch.direction, fetch.count, fetch.all) catch |err| return self.scrollRefused(err);
             // ABSOLUTE -n counts from the end; anything that looks back
             // needs the row count too.
             if (stream.total == null and (step.backward or step.position < position or (step.rows != 0 and step.first <= position) or
                 (fetch.direction == .absolute and fetch.count < 0)))
             {
                 try self.seekStream(slot, index, stream, unknown, result);
-                step = try cursorStepIn(cursor.scroll, position, stream.total.?, fetch.direction, fetch.count, fetch.all);
+                step = cursorStepIn(cursor.scroll, position, stream.total.?, fetch.direction, fetch.count, fetch.all) catch |err| return self.scrollRefused(err);
             }
             var landed = step.position;
             var rows: usize = 0;
@@ -28493,7 +28561,7 @@ pub fn Database(comptime config: Config) type {
             if (self.cursor_stream_serial == 0) self.cursor_stream_serial = 1;
             const cursor = &self.cursors.slots[index];
             self.cursors.occupy(index);
-            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial };
+            cursor.* = .{ .used = true, .session = state.id, .scroll = declare.scroll orelse true, .epoch = tx.epoch, .slot = slot, .depth = tx.userSavepoints(), .column_count = columns, .base = self.cursors.used_rows, .cell_base = self.cursors.used_cells, .count = 0, .value_base = value_base, .value_len = values.used - value_base, .serial = self.cursors.takeSerial(), .stream = self.cursor_stream_serial, .binary = declare.binary };
             @memcpy(cursor.name.bytes[0..name.len], name);
             cursor.name.len = name.len;
             @memcpy(cursor.names[0..columns], result.column_names[0..columns]);
@@ -32592,12 +32660,14 @@ pub fn Database(comptime config: Config) type {
             // Rules on tables and views (B11 wave 4); materialized views
             // are outside the subset.
             if (table.relkind != 'r' and table.relkind != 'p' and table.relkind != 'v') return error.UnsupportedStatement;
-            const where = source[definition.where.start..definition.where.end];
+            var qualified_where: [config.routine_bytes]u8 = undefined;
+            const where = try self.qualifyRuleCondition(table_index, source[definition.where.start..definition.where.end], definition.event, &qualified_where);
             if (where.len > config.routine_bytes) return error.TextCapacity;
             if (where.len != 0) try self.validateRecordCondition(table_index, where, definition.event, true, false);
             const action = source[definition.action.start..definition.action.end];
             if (action.len > config.routine_bytes) return error.TextCapacity;
             if (action.len != 0) try self.validateRuleAction(action, definition.event);
+            if (action.len != 0) try self.ruleActionColumns(table_index, action, definition.action.start);
             if (self.objects.ruleWriter(table.oid, definition.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const existing = self.objects.findRule(table.oid, definition.name.slice(), snap);
             if (existing != null and !definition.replace) return error.DuplicateObject;
@@ -32610,6 +32680,52 @@ pub fn Database(comptime config: Config) type {
             try item.where.set(where);
             try item.action.set(action);
             self.createdObject(slot, .rule, index, snap);
+        }
+
+        /// transformRuleStmt's qualification namespace: an ON INSERT rule
+        /// sees NEW and an ON DELETE rule OLD, so a bare column of the
+        /// relation names that row's column (stored qualified, as
+        /// pg_get_ruledef prints it). UPDATE qualifications must qualify.
+        fn qualifyRuleCondition(self: *Self, table_index: usize, text: []const u8, event: u8, out: *[config.routine_bytes]u8) Error![]const u8 {
+            if (text.len == 0 or (event != '3' and event != '4')) return text;
+            const prefix: []const u8 = if (event == '3') "new." else "old.";
+            const pool = self.workspace.pool();
+            const mark = poolMark(pool);
+            defer poolRestore(pool, mark);
+            _ = P.parseExpressionAt(text, 0, text.len, pool) catch return text;
+            var starts: [64]usize = undefined;
+            var count: usize = 0;
+            const table = &self.tables[table_index];
+            for (pool.nodes[mark.len..pool.len]) |*n| {
+                if (n.kind != .column or n.qualifier.len != 0 or n.star or n.name.len == 0) continue;
+                const name = identName(text, n.name);
+                const known = for (table.columns[0..table.column_count]) |*column| {
+                    if (std.mem.eql(u8, column.name.slice(), name.slice())) break true;
+                } else false;
+                if (!known) continue;
+                if (count == starts.len) return text;
+                const start = if (n.name.quoted and n.name.span.start != 0) n.name.span.start - 1 else n.name.span.start;
+                // In source order (the pool may hold them otherwise).
+                var at = count;
+                while (at > 0 and starts[at - 1] > start) : (at -= 1) starts[at] = starts[at - 1];
+                starts[at] = start;
+                count += 1;
+            }
+            if (count == 0) return text;
+            if (text.len + count * prefix.len > out.len) return error.TextCapacity;
+            var used: usize = 0;
+            var from: usize = 0;
+            for (starts[0..count]) |start| {
+                if (start < from) continue;
+                @memcpy(out[used..][0 .. start - from], text[from..start]);
+                used += start - from;
+                @memcpy(out[used..][0..prefix.len], prefix);
+                used += prefix.len;
+                from = start;
+            }
+            @memcpy(out[used..][0 .. text.len - from], text[from..]);
+            used += text.len - from;
+            return out[0..used];
         }
 
         fn dropRule(self: *Self, slot: u16, drop: *const R.DropObject, snap: Snapshot) Error!void {
@@ -32684,6 +32800,34 @@ pub fn Database(comptime config: Config) type {
                     const qualifier = identName(text, n.qualifier);
                     if (event == '3' and types.same(qualifier.slice(), "old")) return error.InvalidObjectDefinition;
                     if (event == '4' and types.same(qualifier.slice(), "new")) return error.InvalidObjectDefinition;
+                }
+            }
+        }
+
+        /// transformRuleStmt adds NEW and OLD to an action's relation
+        /// namespace only: a bare column in an INSERT action's VALUES names
+        /// nothing (42703), with PostgreSQL's DETAIL when the rule's
+        /// relation has that column. `base` is the action's offset in the
+        /// statement.
+        fn ruleActionColumns(self: *Self, table_index: usize, action: []const u8, base: usize) Error!void {
+            var statements: R.Statements = .{ .source = action };
+            while (try statements.next()) |span| {
+                const text = action[span.start..span.end];
+                const parsed_action = P.parse(text, self.workspace.pool(), .standard) catch continue;
+                if (parsed_action != .insert or parsed_action.insert.source != .values) continue;
+                const pool = self.workspace.pool();
+                for (pool.nodes[0..pool.len]) |*n| {
+                    if (n.kind != .column or n.qualifier.len != 0 or n.star or n.name.len == 0) continue;
+                    const name = identName(text, n.name);
+                    const start = base + span.start + (if (n.name.quoted and n.name.span.start != 0) n.name.span.start - 1 else n.name.span.start);
+                    const table = &self.tables[table_index];
+                    const known = for (table.columns[0..table.column_count]) |*column| {
+                        if (std.mem.eql(u8, column.name.slice(), name.slice())) break true;
+                    } else false;
+                    const builder = self.raiseWith(error.ColumnNotFound).message("column \"{s}\" does not exist", .{name.slice()}).position(start);
+                    if (!known) return builder.raise();
+                    return builder.detail("There are columns named \"{s}\", but they are in tables that cannot be referenced from this part of the query.", .{name.slice()})
+                        .hint("Try using a table-qualified name.", .{}).raise();
                 }
             }
         }
@@ -34051,6 +34195,13 @@ pub fn Database(comptime config: Config) type {
                 .update => tg.tg_update,
                 else => tg.tg_delete,
             };
+            // rewriteTargetView: positioned writes stop at a view (0A000).
+            const positioned = switch (rewritten.*) {
+                .update => |*update| update.current_of != null,
+                .delete => |*delete| delete.current_of != null,
+                else => false,
+            };
+            if (positioned) return self.raiseWith(error.UnsupportedStatement).message("WHERE CURRENT OF on a view is not implemented", .{}).raise();
             // insert_or_update: INSERT, UPDATE, or a MERGE with such an
             // action; the error of a view that is not updatable names the
             // first MERGE action that writes.
@@ -34665,7 +34816,7 @@ pub fn Database(comptime config: Config) type {
         fn portalStep(self: *Self, index: usize, direction: ast.FetchDirection, count: i64, all: bool, capture: ?*R.Capture) Error!usize {
             const cursor = &self.cursors.slots[index];
             if (cursor.stream != 0) return self.streamedCursorRefused(cursor);
-            const step = try cursorStep(cursor, direction, count, all);
+            const step = cursorStep(cursor, direction, count, all) catch |err| return self.scrollRefused(err);
             cursor.position = step.position;
             if (capture) |out| {
                 out.count = cursor.column_count;

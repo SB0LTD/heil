@@ -1,0 +1,272 @@
+//! Views and DML contract (regression round 2, viewsdml lane): SELECT ...
+//! INTO, PREPARE / EXECUTE and pg_prepared_statements, rule
+//! qualifications, cursor errors and the other statement forms of
+//! PostgreSQL 18.7's rules, create_view, updatable_views, returning, merge,
+//! insert, update, select_into, transactions, portals and prepare files.
+//! Every expectation (values in PostgreSQL's text output, primary message,
+//! DETAIL and HINT) was taken from PostgreSQL 18.7's own output for the
+//! same statements. The assertion counter proves this suite ran.
+const std = @import("std");
+const sql = @import("sql");
+
+const DB = sql.Database(.{ .tables = 24, .columns = 16, .rows_per_table = 64, .work_rows = 256, .name_bytes = 63, .text_bytes = 512,
+    .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 8, .expr_nodes = 2048, .result_rows = 128,
+    .relations = 8, .subqueries = 16, .ctes = 8, .rules = 8, .cursors = 8, .cursor_rows = 128 });
+
+var assertions: usize = 0;
+var db: DB = .{};
+
+fn check(ok: bool) !void {
+    assertions += 1;
+    if (!ok) {
+        std.debug.print("viewsdml contract failed at assertion {d}\n", .{assertions});
+        std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress() });
+        return error.ViewsDmlContractFailed;
+    }
+}
+
+var text_buffer: [16384]u8 = undefined;
+/// Rows as `a|b;c|d`, NULL for null cells (PostgreSQL text output).
+fn render(result: *const DB.Result) ![]const u8 {
+    var at: usize = 0;
+    var cell_buffer: [DB.Io.format_bytes]u8 = undefined;
+    for (0..result.row_count) |row| {
+        if (row != 0) {
+            text_buffer[at] = ';';
+            at += 1;
+        }
+        for (0..result.column_count) |column| {
+            if (column != 0) {
+                text_buffer[at] = '|';
+                at += 1;
+            }
+            const cell = &result.row(row)[column];
+            const text = if (cell.* == .null_value) "NULL" else try DB.Io.format(cell, false, DB.Result.default_session, &cell_buffer);
+            @memcpy(text_buffer[at..][0..text.len], text);
+            at += text.len;
+        }
+    }
+    return text_buffer[0..at];
+}
+
+fn same(got: []const u8, wanted: []const u8) !void {
+    if (!std.mem.eql(u8, got, wanted)) std.debug.print("  got  {s}\n  want {s}\n", .{ got, wanted });
+    try check(std.mem.eql(u8, got, wanted));
+}
+
+fn run(source: []const u8) !void {
+    var result: DB.Result = .{};
+    db.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+}
+
+fn expect(source: []const u8, wanted: []const u8) !void {
+    var result: DB.Result = .{};
+    db.execute(source, &result) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+    try same(try render(&result), wanted);
+}
+
+/// The statement fails with PostgreSQL's primary message (and DETAIL /
+/// HINT when given; "" checks they are absent).
+fn fails(source: []const u8, message: []const u8, detail: ?[]const u8, hint: ?[]const u8) !void {
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        try check(false);
+    } else |err| {
+        const described = db.messages.describes(err);
+        const got = if (described) db.messages.text(.message) else @errorName(err);
+        if (!std.mem.eql(u8, got, message)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, got, message });
+        try check(std.mem.eql(u8, got, message));
+        if (detail) |wanted| try same(if (described) db.messages.text(.detail) else "", wanted);
+        if (hint) |wanted| try same(if (described) db.messages.text(.hint) else "", wanted);
+    }
+}
+
+fn selectInto() !void {
+    try run("CREATE TABLE si_src (a int, b text)");
+    try run("INSERT INTO si_src VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("SELECT a, b INTO TABLE si_copy FROM si_src WHERE a < 3");
+    try expect("SELECT * FROM si_copy ORDER BY a", "1|one;2|two");
+    try run("SELECT a * 10 AS ten INTO TEMP si_temp FROM si_src");
+    try expect("SELECT ten FROM si_temp ORDER BY 1", "10;20;30");
+    try run("SELECT b INTO UNLOGGED si_unlogged FROM si_src WHERE a = 3");
+    try expect("SELECT * FROM si_unlogged", "three");
+    try fails("SELECT * FROM (SELECT 1 INTO f) bar", "SELECT ... INTO is not allowed here", null, null);
+    try fails("INSERT INTO si_src SELECT 1 INTO f", "SELECT ... INTO is not allowed here", null, null);
+    try fails("CREATE VIEW si_view AS SELECT 1 INTO si_x", "views must not contain SELECT INTO", null, null);
+    try fails("COPY (SELECT 1 INTO frak UNION SELECT 2) TO STDOUT", "COPY (SELECT INTO) is not supported", null, null);
+    try fails("CREATE TABLE si_names (x, y, z) AS SELECT a, b FROM si_src", "too many column names were specified", null, null);
+}
+
+fn prepared() !void {
+    try expect("SELECT name, statement, parameter_types, result_types FROM pg_prepared_statements", "");
+    try run("PREPARE q1 AS SELECT 1 AS a;");
+    try expect("EXECUTE q1", "1");
+    try expect("SELECT name, statement, parameter_types, result_types, from_sql FROM pg_prepared_statements", "q1|PREPARE q1 AS SELECT 1 AS a;|{}|{integer}|t");
+    try fails("PREPARE q1 AS SELECT 2", "prepared statement \"q1\" already exists", null, null);
+    try run("DEALLOCATE q1");
+    try run("CREATE TABLE pq (k int, v text)");
+    try run("INSERT INTO pq VALUES (1, 'a'), (2, 'b')");
+    try run("PREPARE q3(text, int) AS SELECT k FROM pq WHERE v = $1 OR k = $2");
+    try fails("EXECUTE q3('a')", "wrong number of parameters for prepared statement \"q3\"", "Expected 2 parameters but got 1.", null);
+    try fails("EXECUTE q3('a', 1, 2)", "wrong number of parameters for prepared statement \"q3\"", "Expected 2 parameters but got 3.", null);
+    try fails("EXECUTE q3('a', true)", "parameter $2 of type boolean cannot be coerced to the expected type integer", null, "You will need to rewrite or cast the expression.");
+    // Undeclared parameter types come from their context.
+    try run("PREPARE q6 AS SELECT v FROM pq WHERE k = $1 AND v = $2");
+    try expect("EXECUTE q6(2, 'b')", "b");
+    try run("PREPARE q8 AS UPDATE pq SET v = $2 WHERE k = $1");
+    try expect("SELECT name, parameter_types, result_types FROM pg_prepared_statements ORDER BY name", "q3|{text,integer}|{integer};q6|{integer,text}|{text};q8|{integer,text}|NULL");
+    try run("DEALLOCATE ALL");
+    try expect("SELECT count(*) FROM pg_prepared_statements", "0");
+}
+
+var tx: u16 = 0;
+
+fn txRun(source: []const u8) !void {
+    var result: DB.Result = .{};
+    db.statement(tx, source, &result, .{}) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+}
+
+fn txExpect(source: []const u8, wanted: []const u8) !void {
+    var result: DB.Result = .{};
+    db.statement(tx, source, &result, .{}) catch |err| {
+        std.debug.print("{s}: {s} {s}\n", .{ source, @errorName(err), if (db.messages.describes(err)) db.messages.text(.message) else "" });
+        return err;
+    };
+    try same(try render(&result), wanted);
+}
+
+fn txFails(source: []const u8, message: []const u8, hint: ?[]const u8) !void {
+    var result: DB.Result = .{};
+    if (db.statement(tx, source, &result, .{})) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        try check(false);
+    } else |err| {
+        const got = if (db.messages.describes(err)) db.messages.text(.message) else @errorName(err);
+        if (!std.mem.eql(u8, got, message)) std.debug.print("{s}\n  got  {s}\n  want {s}\n", .{ source, got, message });
+        try check(std.mem.eql(u8, got, message));
+        if (hint) |wanted| try same(if (db.messages.describes(err)) db.messages.text(.hint) else "", wanted);
+    }
+}
+
+fn cursors() !void {
+    try run("CREATE TABLE uc (f1 int, f2 text)");
+    try run("INSERT INTO uc VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("CREATE TABLE uc_other (g int)");
+    try run("CREATE VIEW uc_view AS SELECT * FROM uc");
+    tx = try db.begin();
+    try txRun("DECLARE c1 NO SCROLL CURSOR FOR SELECT * FROM uc");
+    try txExpect("FETCH 1 FROM c1", "1|one");
+    try txFails("FETCH BACKWARD 1 FROM c1", "cursor can only scan forward", "Declare it with SCROLL option to enable backward scan.");
+    db.abort(tx);
+    tx = try db.begin();
+    try txFails("FETCH FROM no_such_cursor", "cursor \"no_such_cursor\" does not exist", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txFails("CLOSE no_such_cursor", "cursor \"no_such_cursor\" does not exist", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c2 CURSOR FOR SELECT * FROM uc");
+    try txFails("DELETE FROM uc WHERE CURRENT OF c2", "cursor \"c2\" is not positioned on a row", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c3 CURSOR FOR SELECT * FROM uc_other");
+    try txFails("DELETE FROM uc WHERE CURRENT OF c3", "cursor \"c3\" is not a simply updatable scan of table \"uc\"", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c4 CURSOR FOR SELECT * FROM uc_other FOR SHARE");
+    try txFails("DELETE FROM uc WHERE CURRENT OF c4", "cursor \"c4\" does not have a FOR UPDATE/SHARE reference to table \"uc\"", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c5 CURSOR FOR SELECT * FROM uc_view");
+    try txExpect("FETCH 1 FROM c5", "1|one");
+    try txFails("DELETE FROM uc_view WHERE CURRENT OF c5", "WHERE CURRENT OF on a view is not implemented", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("DECLARE c6 BINARY CURSOR FOR SELECT * FROM uc");
+    try txRun("DECLARE c7 CURSOR FOR SELECT 1");
+    try txExpect("SELECT name, is_binary, is_scrollable FROM pg_cursors ORDER BY name", "c6|t|t;c7|f|f");
+    try txFails("DECLARE c6 CURSOR FOR SELECT 2", "cursor \"c6\" already exists", null);
+    db.abort(tx);
+    try fails("DECLARE c8 CURSOR FOR SELECT 1", "DECLARE CURSOR can only be used in transaction blocks", null, null);
+    tx = try db.begin();
+    try txFails("DECLARE c9 SCROLL CURSOR FOR SELECT * FROM uc FOR UPDATE", "DECLARE SCROLL CURSOR ... FOR UPDATE is not supported", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txFails("DECLARE c9 CURSOR FOR SELECT 1 INTO uc_into", "SELECT ... INTO is not allowed here", null);
+    db.abort(tx);
+}
+
+fn rules() !void {
+    try run("CREATE TABLE rf (f1 int)");
+    try run("CREATE TABLE rf2 (f1 int)");
+    // A bare column of an ON INSERT rule's qualification is NEW's.
+    try run("CREATE RULE rf_rule AS ON INSERT TO rf WHERE f1 < 100 DO INSTEAD NOTHING");
+    try run("INSERT INTO rf VALUES (1)");
+    try run("INSERT INTO rf VALUES (1001)");
+    try expect("SELECT * FROM rf", "1001");
+    try expect("SELECT definition FROM pg_rules WHERE rulename = 'rf_rule'", "CREATE RULE rf_rule AS\n    ON INSERT TO public.rf\n   WHERE (new.f1 < 100) DO INSTEAD NOTHING;");
+    try run("DROP RULE rf_rule ON rf");
+    try fails("CREATE RULE rf_rule AS ON INSERT TO rf WHERE f1 < 100 DO INSTEAD INSERT INTO rf2 VALUES (f1)", "column \"f1\" does not exist",
+        "There are columns named \"f1\", but they are in tables that cannot be referenced from this part of the query.", "Try using a table-qualified name.");
+    try run("CREATE RULE rf_rule AS ON INSERT TO rf WHERE f1 < 100 DO INSTEAD INSERT INTO rf2 VALUES (new.f1)");
+    try run("INSERT INTO rf VALUES (2)");
+    try expect("SELECT * FROM rf2", "2");
+    // PostgreSQL's system views and rules.
+    try expect("SELECT count(*) > 70 FROM pg_views WHERE schemaname = 'pg_catalog'", "t");
+    try expect("SELECT definition FROM pg_views WHERE viewname = 'pg_user'", " SELECT usename,\n    usesysid,\n    usecreatedb,\n    usesuper,\n    userepl,\n    usebypassrls,\n    '********'::text AS passwd,\n    valuntil,\n    useconfig\n   FROM pg_shadow;");
+    try expect("SELECT rulename FROM pg_rules WHERE schemaname = 'pg_catalog' ORDER BY 1", "pg_settings_n;pg_settings_u");
+}
+
+fn transactionModes() !void {
+    try run("CREATE TABLE wt (a int)");
+    tx = try db.begin();
+    try txRun("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE");
+    try txExpect("SELECT * FROM wt", "");
+    try txFails("SET TRANSACTION READ WRITE", "transaction read-write mode must be set before any query", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("SET TRANSACTION READ ONLY");
+    try txRun("SET TRANSACTION READ WRITE");
+    try txRun("SET TRANSACTION READ ONLY");
+    try txExpect("SELECT * FROM wt", "");
+    try db.savepoint(tx, "x");
+    try txRun("SET TRANSACTION READ ONLY");
+    try txFails("SET TRANSACTION READ WRITE", "cannot set transaction read-write mode inside a read-only transaction", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txRun("SET TRANSACTION READ WRITE");
+    try db.savepoint(tx, "x");
+    try txRun("SET TRANSACTION READ ONLY");
+    try txExpect("SELECT * FROM wt", "");
+    _ = try db.rollbackTo(tx, "x");
+    try txExpect("SHOW transaction_read_only", "off");
+    try db.savepoint(tx, "y");
+    try txRun("SET TRANSACTION READ ONLY");
+    _ = try db.release(tx, "y");
+    try txExpect("SHOW transaction_read_only", "off");
+    try txFails("RESET transaction_isolation", "parameter \"transaction_isolation\" cannot be reset", null);
+    db.abort(tx);
+    tx = try db.begin();
+    try txExpect("SELECT * FROM wt", "");
+    try txFails("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE", "SET TRANSACTION ISOLATION LEVEL must be called before any query", null);
+    db.abort(tx);
+}
+
+pub fn main() !void {
+    try transactionModes();
+    try cursors();
+    try rules();
+    try selectInto();
+    try prepared();
+    std.debug.print("{{\"suite\":\"sql-viewsdml\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
+}
