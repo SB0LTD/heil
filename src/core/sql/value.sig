@@ -180,6 +180,9 @@ pub const DomainHook = struct {
     /// when it has no such label, 55P04 for a label this transaction added
     /// to an older type).
     enum_key: *const fn (ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64,
+    /// The sort keys of enum type `type_oid`, ascending, into `out`
+    /// (enum_first / enum_last / enum_range); their count.
+    enum_keys: ?*const fn (ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize = null,
 };
 
 /// A value becoming a value of user type `oid` (a domain or a domain's

@@ -964,6 +964,24 @@ fn tableddlMessages() !void {
     try run("RESET ROLE");
     try expect("SELECT n.nspname, pg_get_userbyid(n.nspowner) FROM pg_namespace n WHERE n.nspname = 'nsr'", "nsr|nsr");
     try expect("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'nsr'", "1");
+    // Enum functions and ALTER TYPE messages (enum.c).
+    try run("CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple')");
+    try expect("SELECT enum_first(NULL::rainbow), enum_last('green'::rainbow)", "red|purple");
+    try expect("SELECT enum_range(NULL::rainbow)", "{red,orange,yellow,green,blue,purple}");
+    try expect("SELECT enum_range('orange'::rainbow, 'green'::rainbow)", "{orange,yellow,green}");
+    try expect("SELECT enum_range(NULL, 'green'::rainbow)", "{red,orange,yellow,green}");
+    try expect("SELECT enum_range('orange'::rainbow, NULL)", "{orange,yellow,green,blue,purple}");
+    try expect("SELECT enum_range('green'::rainbow, 'orange'::rainbow)", "{}");
+    try run("ALTER TYPE rainbow ADD VALUE 'indigo' BEFORE 'purple'");
+    try expect("SELECT enum_range('blue'::rainbow, NULL)", "{blue,indigo,purple}");
+    const labels = "SELECT count(*) FROM pg_enum";
+    try rejectsSaying("ALTER TYPE rainbow ADD VALUE 'x' AFTER 'zeus'", error.InvalidParameterValue, "\"zeus\" is not an existing enum label", null, labels, "7");
+    try rejectsSaying("ALTER TYPE rainbow ADD VALUE 'red'", error.DuplicateObject, "enum label \"red\" already exists", null, labels, "7");
+    try run("ALTER TYPE rainbow ADD VALUE IF NOT EXISTS 'red'");
+    try rejectsSaying("ALTER TYPE rainbow RENAME VALUE 'blue' TO 'green'", error.DuplicateObject, "enum label \"green\" already exists", null, labels, "7");
+    try rejectsSaying("ALTER TYPE rainbow ADD VALUE 'plutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutopluto'", error.InvalidName,
+        "invalid enum label \"plutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutopluto\"", "Labels must be 63 bytes or less.", labels, "7");
+    try rejects("SELECT enum_first(NULL)", error.TypeMismatch, labels, "7");
 }
 
 pub fn main() !void {

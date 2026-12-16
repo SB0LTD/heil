@@ -297,7 +297,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // `next`) and is the value of the last: evaluated in a loop, with the
     // operands in written order and every operator applied as written, so
     // an expression's depth counts nesting and not the length of a chain.
-    chain, chain_carry };
+    chain, chain_carry,
+    // enum_first / enum_last / enum_range (tableddl lane, enum.c).
+    enum_first, enum_last, enum_range };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.

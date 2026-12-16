@@ -12081,6 +12081,22 @@ pub fn Database(comptime config: Config) type {
             return self.enumLabelText(type_oid, key, out, self.enumSnapshot());
         }
 
+        fn enumKeysHook(ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const object = self.enumObject(type_oid, self.enumSnapshot()) orelse return error.UndefinedObject;
+            var entries = object.enumEntries();
+            var count: usize = 0;
+            while (entries.next()) |entry| {
+                if (count == out.len) return error.ProgramLimitExceeded;
+                // Insertion by sort key (labels keep their creation order).
+                var at = count;
+                while (at > 0 and out[at - 1] > entry.key) : (at -= 1) out[at] = out[at - 1];
+                out[at] = entry.key;
+                count += 1;
+            }
+            return count;
+        }
+
         fn enumKeyHook(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             return self.enumKeyOf(type_oid, label, self.enumSnapshot());
@@ -12118,7 +12134,11 @@ pub fn Database(comptime config: Config) type {
             const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
             var entries = object.enumEntries();
             while (entries.next()) |entry| if (types.same(entry.label, label)) {
-                if (object.xmin_csn == 0 and !self.enumLabelCommitted(object.oid, entry.key, snap)) return error.UnsafeNewEnumValueUsage;
+                if (object.xmin_csn == 0 and !self.enumLabelCommitted(object.oid, entry.key, snap)) {
+                    const mutable: *Self = @constCast(self);
+                    return mutable.raiseWith(error.UnsafeNewEnumValueUsage).message("unsafe use of new value \"{s}\" of enum type {s}", .{ entry.label, object.name.slice() })
+                        .hint("New enum values must be committed before they can be used.", .{}).raise();
+                }
                 return entry.key;
             };
             return error.InvalidTextRepresentation;
@@ -12240,26 +12260,29 @@ pub fn Database(comptime config: Config) type {
                 .attributes => unreachable,
                 .add_value => {
                     var label_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
-                    const label = try enumLabelLiteral(source, change.label, &label_buffer);
+                    const label = try self.enumLabelChecked(source, change.label, &label_buffer);
                     if (enumEntryIndex(&object, label) != null) {
                         // IF NOT EXISTS: a notice, nothing changes (42710 else).
-                        if (change.if_not_exists) return;
-                        return error.DuplicateObject;
+                        if (change.if_not_exists) {
+                            self.notice(.notice).state("42710").message("enum label \"{s}\" already exists, skipping", .{label}).send();
+                            return;
+                        }
+                        return self.raiseWith(error.DuplicateObject).message("enum label \"{s}\" already exists", .{label}).raise();
                     }
                     var neighbor_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
                     const neighbor: ?usize = if (change.neighbor) |quoted| blk: {
-                        const text = try enumLabelLiteral(source, quoted, &neighbor_buffer);
-                        break :blk enumEntryIndex(&object, text) orelse return error.InvalidParameterValue;
+                        const text = try self.enumLabelChecked(source, quoted, &neighbor_buffer);
+                        break :blk enumEntryIndex(&object, text) orelse return self.raiseWith(error.InvalidParameterValue).message("\"{s}\" is not an existing enum label", .{text}).raise();
                     } else null;
                     try self.addEnumLabel(&object, label, neighbor, change.before);
                 },
                 .rename_value => {
                     var from_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
                     var to_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
-                    const from = try enumLabelLiteral(source, change.label, &from_buffer);
-                    const to = try enumLabelLiteral(source, change.new_label, &to_buffer);
-                    const position = enumEntryIndex(&object, from) orelse return error.InvalidParameterValue;
-                    if (enumEntryIndex(&object, to) != null) return error.DuplicateObject;
+                    const from = try self.enumLabelChecked(source, change.label, &from_buffer);
+                    const to = try self.enumLabelChecked(source, change.new_label, &to_buffer);
+                    const position = enumEntryIndex(&object, from) orelse return self.raiseWith(error.InvalidParameterValue).message("\"{s}\" is not an existing enum label", .{from}).raise();
+                    if (enumEntryIndex(&object, to) != null) return self.raiseWith(error.DuplicateObject).message("enum label \"{s}\" already exists", .{to}).raise();
                     try renameEnumLabel(&object, position, to);
                 },
                 .rename => {
@@ -12301,6 +12324,20 @@ pub fn Database(comptime config: Config) type {
             _ = try self.objectInsert(slot, &object, false, snap);
             // OWNER TO moves the type's grants (privileges lane).
             if (old_owner != 0) try self.changeAclOwner(slot, .type_acl, object.oid, old_owner, object.owner, snap);
+        }
+
+        /// enumLabelLiteral with PostgreSQL's message for a label longer
+        /// than NAMEDATALEN - 1 bytes.
+        fn enumLabelChecked(self: *Self, source: []const u8, quoted: lexer.Quoted, out: *[CO.enum_label_bytes + 1]u8) Error![]const u8 {
+            return enumLabelLiteral(source, quoted, out) catch |err| {
+                if (err != error.InvalidName or quoted.len <= CO.enum_label_bytes) return err;
+                var long: [512]u8 = undefined;
+                const text = if (quoted.len <= long.len) blk: {
+                    lexer.decodeQuoted(source, quoted, long[0..quoted.len]);
+                    break :blk long[0..quoted.len];
+                } else source[quoted.start..quoted.end];
+                return self.raiseWith(error.InvalidName).message("invalid enum label \"{s}\"", .{text}).detail("Labels must be {d} bytes or less.", .{CO.enum_label_bytes}).raise();
+            };
         }
 
         /// A decoded label literal (42602 beyond 63 bytes, as CREATE TYPE).
@@ -25517,7 +25554,7 @@ pub fn Database(comptime config: Config) type {
             self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .role_name = &postgresRoleName };
             self.session.sequences = &self.output_hook;
             // Enum labels format after the statement too (domains lane).
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook };
             self.session.domains = &self.domain_hook;
         }
 
@@ -25543,7 +25580,7 @@ pub fn Database(comptime config: Config) type {
             self.session.prng = &self.sessionState().prng;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
             self.session.routines = &self.routine_hook;
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
             self.session.routine_frame = null;
@@ -36499,7 +36536,7 @@ pub fn Database(comptime config: Config) type {
         fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
             // Enum labels and domains resolve while binding (domains lane).
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook };
             self.session.domains = &self.domain_hook;
             if (R.classify(source)) |kind| {
                 var routine: R.Statement = undefined;

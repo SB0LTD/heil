@@ -106,6 +106,9 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "pg_get_viewdef", .func = .pg_get_viewdef },
         .{ .name = "pg_get_statisticsobjdef_columns", .func = .pg_get_statisticsobjdef_columns },
         .{ .name = "pg_relation_is_publishable", .func = .pg_relation_is_publishable },
+        .{ .name = "enum_first", .func = .enum_first },
+        .{ .name = "enum_last", .func = .enum_last },
+        .{ .name = "enum_range", .func = .enum_range },
         .{ .name = "pg_get_partkeydef", .func = .pg_get_partkeydef },
         // String functions (B11).
         .{ .name = "lower", .func = .lower },               .{ .name = "casefold", .func = .casefold },               .{ .name = "upper", .func = .upper },
@@ -5451,6 +5454,29 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .pg_get_serial_sequence => try bindSignature(context, n, &[_]ast.Type{ .text, .text }, .text, true),
+                // enum_first(anyenum) / enum_last(anyenum) /
+                // enum_range(anyenum [, anyenum]): the enum type comes from
+                // a typed argument (its typmod); the values are read when
+                // the call runs. NULLs only give the type.
+                .enum_first, .enum_last, .enum_range => {
+                    if (count == 0 or count > 2 or (count == 2 and n.func != .enum_range)) return error.UndefinedFunction;
+                    var type_oid: i32 = 0;
+                    var enum_arg = n.b;
+                    while (enum_arg != none) : (enum_arg = context.node(enum_arg).next) {
+                        const argument = context.node(enum_arg);
+                        if (argument.ty == .unknown) continue;
+                        if (argument.ty != .enum_value) return error.UndefinedFunction;
+                        const typmod = outputTypmod(context, enum_arg);
+                        if (typmod <= 0) return error.UndefinedFunction;
+                        if (type_oid != 0 and type_oid != typmod) return error.UndefinedFunction;
+                        type_oid = typmod;
+                    }
+                    if (type_oid == 0) return fail(context, error.TypeMismatch).message("could not determine polymorphic type because input has type unknown", .{}).raise();
+                    n.integer = type_oid;
+                    n.ty = if (n.func == .enum_range) types.arrayType(.enum_value).? else .enum_value;
+                    n.typmod = type_oid;
+                    n.constant = false;
+                },
                 // pg_collation_for("any") (B11 wave 6): the call's input
                 // collation (its argument's; none for a conflict).
                 .pg_collation_for => {
