@@ -19,6 +19,8 @@ const float_special = @import("float_special.sig");
 const hash = @import("hash_func.sig");
 const numeric = @import("numeric.sig");
 const jsonb = @import("jsonb.sig");
+const encoding = @import("encoding.sig");
+const catalog = @import("catalog.sig");
 const unicode = @import("unicode");
 const Error = types.Error;
 const Fn = builtin.Fn;
@@ -42,6 +44,8 @@ const entries = [_]Entry{
     .{ .name = "cash_words", .f = .cash_words },     .{ .name = "unistr", .f = .unistr },
     .{ .name = "unicode_assigned", .f = .unicode_assigned }, .{ .name = "unicode_version", .f = .unicode_version },
     .{ .name = "pg_lsn", .f = .pg_lsn_numeric },
+    .{ .name = "convert_to", .f = .convert_to },    .{ .name = "convert_from", .f = .convert_from },
+    .{ .name = "convert", .f = .convert_bytes },
 };
 
 pub fn lookup(name: []const u8) ?Fn {
@@ -280,8 +284,17 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 return .null_value;
             };
             switch (f) {
+                // byteaoctetlen / bit_length(bytea): bytes, and bits.
+                .varbit_length, .varbit_octet_length, .varbit_bit_length => if (cells[0] == .bytea) {
+                    const bytes = cells[0].bytea.len;
+                    return .{ .integer = @intCast(if (f == .varbit_bit_length) bytes * 8 else bytes) };
+                },
+                else => {},
+            }
+            switch (f) {
                 .varbit_length, .varbit_bit_length => return .{ .integer = @intCast(cells[0].bits.len) },
                 .varbit_octet_length => return .{ .integer = @intCast(bit_string.byteLength(cells[0].bits.len)) },
+
                 .varbit_substring => return .{ .bits = try substring(ctx, &cells[0].bits, cells[1].integer, if (count == 3) cells[2].integer else null) },
                 .varbit_overlay => {
                     const t1 = &cells[0].bits;
@@ -514,6 +527,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     return .{ .integer = ~crc };
                 },
                 .type_hash => return hashCall(ctx, n, &cells[0], if (count == 2) @bitCast(cells[1].integer) else 0),
+                .convert_to, .convert_from, .convert_bytes => return convertCall(ctx, f, &cells),
                 .pg_lsn_numeric => {
                     // numeric_pg_lsn: rounded to an integer, 0 .. 2^64-1.
                     const x = &cells[0].numeric;
@@ -815,6 +829,37 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const value = try hashValue(ctx, cell, ty, seed, spec.extended);
             if (spec.extended) return .{ .integer = @bitCast(value) };
             return .{ .integer = @as(i32, @bitCast(@as(u32, @truncate(value)))) };
+        }
+
+        /// pg_convert behind convert_to(text, name), convert_from(bytea,
+        /// name) and convert(bytea, name, name); the server encoding is
+        /// UTF8.
+        fn convertCall(ctx: *const E.Context, f: Fn, cells: []const V.Cell) Error!V.Cell {
+            const source: u8 = switch (f) {
+                .convert_to => encoding.utf8,
+                else => catalog.encodingId(textOf(&cells[1])) orelse return describe(ctx, error.InvalidParameterValue, "invalid source encoding name \"{s}\"", .{textOf(&cells[1])}),
+            };
+            const target: u8 = switch (f) {
+                .convert_to => catalog.encodingId(textOf(&cells[1])) orelse return describe(ctx, error.InvalidParameterValue, "invalid destination encoding name \"{s}\"", .{textOf(&cells[1])}),
+                .convert_from => encoding.utf8,
+                else => catalog.encodingId(textOf(&cells[2])) orelse return describe(ctx, error.InvalidParameterValue, "invalid destination encoding name \"{s}\"", .{textOf(&cells[2])}),
+            };
+            const input = textOf(&cells[0]);
+            var buffer: [config.text_bytes]u8 = undefined;
+            switch (encoding.convert(source, target, input, &buffer)) {
+                .bytes => |bytes| return if (f == .convert_from) E.textCell(bytes) else bytea(bytes),
+                .failure => |failure| {
+                    var list: [64]u8 = undefined;
+                    const names = catalog.encoding_names;
+                    return switch (failure.kind) {
+                        .invalid => describe(ctx, error.CharacterNotInRepertoire, "invalid byte sequence for encoding \"{s}\": {s}", .{ names[failure.encoding], encoding.byteList(input[failure.at..][0..failure.len], &list) }),
+                        .untranslatable => describe(ctx, error.UntranslatableCharacter, "character with byte sequence {s} in encoding \"{s}\" has no equivalent in encoding \"{s}\"", .{ encoding.byteList(input[failure.at..][0..failure.len], &list), names[failure.encoding], names[failure.target] }),
+                        .no_conversion => describe(ctx, error.UndefinedFunction, "default conversion function for encoding \"{s}\" to \"{s}\" does not exist", .{ names[failure.encoding], names[failure.target] }),
+                        .unsupported => describe(ctx, error.UnsupportedStatement, "conversion from {s} to {s} is not supported", .{ names[failure.encoding], names[failure.target] }),
+                        .capacity => error.TextCapacity,
+                    };
+                },
+            }
         }
 
         /// JB_FARRAY / JB_FOBJECT as jsonb_hash (32-bit) or

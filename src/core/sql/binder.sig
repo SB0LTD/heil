@@ -6839,6 +6839,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .parse_ident => return builtinSignature(context, n, args, if (args.len == 1) &[_]T{.text} else &[_]T{ .text, .boolean }, types.arrayType(.text).?),
                 .to_bin, .to_oct => return builtinSignature(context, n, args, &[_]T{if (first == .int8) .int8 else .int4}, .text),
                 .crc32, .crc32c => return builtinSignature(context, n, args, &[_]T{.bytea}, .int8),
+                .convert_to => return builtinSignature(context, n, args, &[_]T{ .text, .name }, .bytea),
+                .convert_from => return builtinSignature(context, n, args, &[_]T{ .bytea, .name }, .text),
+                .convert_bytes => return builtinSignature(context, n, args, &[_]T{ .bytea, .name, .name }, .bytea),
                 // pg_lsn(numeric); pg_lsn('0/1') stays the type's cast.
                 .pg_lsn_numeric => {
                     if (args.len == 1 and (first == .numeric or value.integral(first))) return builtinSignature(context, n, args, &[_]T{.numeric}, .pg_lsn);
