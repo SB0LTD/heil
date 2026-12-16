@@ -4719,6 +4719,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .function=>if(n.name.len!=0) callStart(n) else null,
                 .cast=>frameStart(context,n.a),
                 .unary=>if(frameStart(context,n.a)) |start| start-|1 else null,
+                // An operator expression is located at its operator.
+                .binary=>if(n.text.start!=0 and n.text.end==0) n.text.start-1 else null,
                 else=>null,
             };
         }
@@ -16897,16 +16899,6 @@ pub fn Binder(comptime config: types.Config) type {
             const p = &plans.items[id];
             p.source_count = q.item_count;
             try resolveWindows(context,q.window_defs);
-            p.where = try bindWhere(context, &scope, q.where);
-            if (p.source_count == 1 and !p.general_join and p.sources[0].sample_method == 0 and !p.sources[0].lateral) if (p.sources[0].table) |table| {
-                p.sources[0].index = planIndex(context, table, p.where);
-            };
-            if (!p.general_join) for (p.sources[0..p.source_count], 0..) |*source, index| {
-                if (source.sample_method != 0 or source.lateral) continue;
-                if (source.table) |table| source.key = sourceKey(context, &context.tables[table], p.where, index);
-            };
-            p.sources[0].reverse = reverseProbe(context, p, false);
-            p.sources[0].fold = if (p.source_count != 2) none else if (p.sources[0].reverse != none) p.sources[0].reverse else reverseProbe(context, p, true);
             for (q.group[0..q.group_count]) |expr_id| {
                 p.keys[p.key_count] = try groupKey(context, &scope, q, expr_id);
                 try keyCollation(context, p.keys[p.key_count], false);
@@ -16960,6 +16952,24 @@ pub fn Binder(comptime config: types.Config) type {
                 try addTarget(context, p, target.expr, name);
             }
             p.width = p.count;
+            // transformSelectStmt: the target list, then WHERE.
+            {
+                var where_scope = scope;
+                where_scope.aggregates = false;
+                where_scope.windows = false;
+                where_scope.saw_aggregate = null;
+                where_scope.set_calls = null;
+                p.where = try bindWhere(context, &where_scope, q.where);
+            }
+            if (p.source_count == 1 and !p.general_join and p.sources[0].sample_method == 0 and !p.sources[0].lateral) if (p.sources[0].table) |table| {
+                p.sources[0].index = planIndex(context, table, p.where);
+            };
+            if (!p.general_join) for (p.sources[0..p.source_count], 0..) |*source, index| {
+                if (source.sample_method != 0 or source.lateral) continue;
+                if (source.table) |table| source.key = sourceKey(context, &context.tables[table], p.where, index);
+            };
+            p.sources[0].reverse = reverseProbe(context, p, false);
+            p.sources[0].fold = if (p.source_count != 2) none else if (p.sources[0].reverse != none) p.sources[0].reverse else reverseProbe(context, p, true);
             if (q.having != none) {
                 scope.windows=false;
                 scope.clause = .having;

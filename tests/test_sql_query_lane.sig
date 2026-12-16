@@ -231,6 +231,10 @@ fn recursiveForms() !void {
     try db.execute("DROP VIEW nums", &result);
     try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x FOR UPDATE) SELECT * FROM x", "FOR UPDATE/SHARE in a recursive query is not implemented", null, null);
     try fails("SELECT 1 UNION SELECT 2 FOR SHARE", "FOR SHARE is not allowed with UNION/INTERSECT/EXCEPT", null, null);
+    // The target list is typed before WHERE (transformSelectStmt), and an
+    // operator error points at the operator.
+    try fails("WITH RECURSIVE t(n) AS (SELECT '7' UNION ALL SELECT n+1 FROM t WHERE n < 10) SELECT n FROM t", "operator does not exist: text + integer", "+1", "No operator matches the given name and argument types. You might need to add explicit type casts.");
+    try fails("SELECT a * 'x'::text FROM g", "operator does not exist: integer * text", "* 'x'", null);
     // WITH (data-modifying ... RETURNING) INSERT ... SELECT runs the WITH first.
     try db.execute("CREATE TABLE wq(i INTEGER)", &result);
     try db.execute("INSERT INTO wq VALUES (1), (2), (3)", &result);

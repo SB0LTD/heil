@@ -6013,9 +6013,11 @@ pub fn Parser(comptime config: types.Config) type {
             var runs: Runs = .{};
             while (self.isSymbol(.plus) or self.isSymbol(.minus)) {
                 const op: ast.Op = if (self.isSymbol(.plus)) .add else .sub;
+                // The operator's offset (+1) for op_error's position.
+                const op_at = self.current.start + 1;
                 try self.advance();
                 const right = try self.multiplicative();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = op_at, .end = 0, .len = 0 } });
             }
             return runs.finish(self, left);
         }
@@ -6048,9 +6050,10 @@ pub fn Parser(comptime config: types.Config) type {
             var runs: Runs = .{};
             while (self.isSymbol(.star) or self.isSymbol(.slash) or self.isSymbol(.percent)) {
                 const op: ast.Op = if (self.isSymbol(.star)) .mul else if (self.isSymbol(.slash)) .div else .mod;
+                const op_at = self.current.start + 1;
                 try self.advance();
                 const right = try self.exponent();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = op_at, .end = 0, .len = 0 } });
             }
             return runs.finish(self, left);
         }
