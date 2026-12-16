@@ -7,7 +7,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 16, .columns = 16, .rows_per_table = 10000, .versions_per_table = 10400, .name_bytes = 64, .text_bytes = 160, .nulls_first_ascending = false, .transactions = 4, .expr_nodes = 4096, .relations = 16, .subqueries = 32, .result_rows = 64, .tx_writes = 10400, .table_indexes = 6, .work_rows = 20000 });
+const DB = sql.Database(.{ .tables = 24, .columns = 34, .rows_per_table = 10000, .versions_per_table = 10400, .name_bytes = 64, .text_bytes = 160, .nulls_first_ascending = false, .transactions = 4, .expr_nodes = 4096, .relations = 16, .subqueries = 32, .result_rows = 64, .tx_writes = 10400, .table_indexes = 6, .work_rows = 20000 });
 
 var assertions: usize = 0;
 var failures: usize = 0;
@@ -159,6 +159,117 @@ fn distinctOn() !void {
     try plan("SELECT DISTINCT ON (four) four,hundred FROM tenk1 WHERE four = 0 ORDER BY 1,2", "Limit\n  ->  Index Scan using tenk1_hundred on tenk1\n        Filter: (four = 0)");
 }
 
+/// PostgreSQL 18.7's plans for statements of the regression files (their
+/// expected output), with the planner settings in force there.
+const pg_cases = [_][4][]const u8{
+    .{ "select_distinct", "SELECT DISTINCT four,1,2,3 FROM tenk1 WHERE four = 0", "Limit\n  ->  Seq Scan on tenk1\n        Filter: (four = 0)", "set work_mem = default;set enable_hashagg = true;set jit_above_cost = default;set enable_sort = true" },
+    .{ "select_distinct_on", "SELECT DISTINCT ON (four) four,two FROM tenk1 WHERE four = 0 ORDER BY 1", "Limit\n  ->  Seq Scan on tenk1\n        Filter: (four = 0)", "" },
+    .{ "select_distinct_on", "SELECT DISTINCT ON (four) four,two FROM tenk1 WHERE four = 0 ORDER BY 1,2", "Limit\n  ->  Sort\n        Sort Key: two\n        ->  Seq Scan on tenk1\n              Filter: (four = 0)", "" },
+    .{ "select_distinct_on", "SELECT DISTINCT ON (four) four,hundred FROM tenk1 WHERE four = 0 ORDER BY 1,2", "Limit\n  ->  Index Scan using tenk1_hundred on tenk1\n        Filter: (four = 0)", "" },
+    .{ "union", "select * from int8_tbl intersect select q2, q1 from int8_tbl order by 1, 2", "Sort\n  Sort Key: int8_tbl.q1, int8_tbl.q2\n  ->  HashSetOp Intersect\n        ->  Seq Scan on int8_tbl\n        ->  Seq Scan on int8_tbl int8_tbl_1", "set enable_hashagg = on" },
+    .{ "subselect", "select * from int4_tbl o where exists (select 1 from int4_tbl i where i.f1=o.f1 limit null)", "Hash Semi Join\n  Hash Cond: (o.f1 = i.f1)\n  ->  Seq Scan on int4_tbl o\n  ->  Hash\n        ->  Seq Scan on int4_tbl i", "" },
+    .{ "subselect", "select * from int4_tbl o where not exists (select 1 from int4_tbl i where i.f1=o.f1 limit 1)", "Hash Anti Join\n  Hash Cond: (o.f1 = i.f1)\n  ->  Seq Scan on int4_tbl o\n  ->  Hash\n        ->  Seq Scan on int4_tbl i", "" },
+    .{ "subselect", "select * from int4_tbl o where exists (select 1 from int4_tbl i where i.f1=o.f1 limit 0)", "Seq Scan on int4_tbl o\n  Filter: EXISTS(SubPlan 1)\n  SubPlan 1\n    ->  Limit\n          ->  Seq Scan on int4_tbl i\n                Filter: (f1 = o.f1)", "" },
+    .{ "subselect", "select (1 = any(array_agg(f1))) = any (select false) from int4_tbl", "Aggregate\n  ->  Seq Scan on int4_tbl\n  SubPlan 1\n    ->  Result", "" },
+    .{ "join", "select * from tenk1 a, tenk1 b where exists(select * from tenk1 c where b.twothousand = c.twothousand and b.fivethous <> c.fivethous) and a.tenthous = b.tenthous and a.tenthous < 5000", "Hash Semi Join\n  Hash Cond: (b.twothousand = c.twothousand)\n  Join Filter: (b.fivethous <> c.fivethous)\n  ->  Hash Join\n        Hash Cond: (b.tenthous = a.tenthous)\n        ->  Seq Scan on tenk1 b\n        ->  Hash\n              ->  Seq Scan on tenk1 a\n                    Filter: (tenthous < 5000)\n  ->  Hash\n        ->  Seq Scan on tenk1 c", "" },
+    .{ "join", "select * from int4_tbl t1 left join (select now() from int4_tbl t2 left join int4_tbl t3 on t2.f1 = t3.f1 left join int4_tbl t4 on t3.f1 = t4.f1) s on true inner join int4_tbl t5 on true", "Nested Loop\n  ->  Nested Loop Left Join\n        ->  Seq Scan on int4_tbl t1\n        ->  Materialize\n              ->  Hash Left Join\n                    Hash Cond: (t3.f1 = t4.f1)\n                    ->  Hash Left Join\n                          Hash Cond: (t2.f1 = t3.f1)\n                          ->  Seq Scan on int4_tbl t2\n                          ->  Hash\n                                ->  Seq Scan on int4_tbl t3\n                    ->  Hash\n                          ->  Seq Scan on int4_tbl t4\n  ->  Materialize\n        ->  Seq Scan on int4_tbl t5", "set geqo = on;set geqo_threshold = 2" },
+    .{ "join", "select * from int4_tbl t1 left join int4_tbl t2 on true left join int4_tbl t3 on true left join int4_tbl t4 on t2.f1 = t3.f1", "Nested Loop Left Join\n  Join Filter: (t2.f1 = t3.f1)\n  ->  Nested Loop Left Join\n        ->  Nested Loop Left Join\n              ->  Seq Scan on int4_tbl t1\n              ->  Materialize\n                    ->  Seq Scan on int4_tbl t2\n        ->  Materialize\n              ->  Seq Scan on int4_tbl t3\n  ->  Materialize\n        ->  Seq Scan on int4_tbl t4", "set geqo = on;set geqo_threshold = 2" },
+    .{ "join", "select count(*) from tenk1 a, tenk1 b where a.hundred = b.thousand and (b.fivethous % 10) < 10", "Aggregate\n  ->  Hash Join\n        Hash Cond: (a.hundred = b.thousand)\n        ->  Index Only Scan using tenk1_hundred on tenk1 a\n        ->  Hash\n              ->  Seq Scan on tenk1 b\n                    Filter: ((fivethous % 10) < 10)", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4;set work_mem = '64kb';set enable_mergejoin = off;set enable_memoize = off" },
+    .{ "join", "select a.* from tenk1 a where unique1 in (select unique2 from tenk1 b)", "Hash Semi Join\n  Hash Cond: (a.unique1 = b.unique2)\n  ->  Seq Scan on tenk1 a\n  ->  Hash\n        ->  Index Only Scan using tenk1_unique2 on tenk1 b", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4" },
+    .{ "join", "select a.* from tenk1 a where unique1 not in (select unique2 from tenk1 b)", "Seq Scan on tenk1 a\n  Filter: (NOT (ANY (unique1 = (hashed SubPlan 1).col1)))\n  SubPlan 1\n    ->  Index Only Scan using tenk1_unique2 on tenk1 b", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4" },
+    .{ "join", "select a.* from tenk1 a where exists (select 1 from tenk1 b where a.unique1 = b.unique2)", "Hash Semi Join\n  Hash Cond: (a.unique1 = b.unique2)\n  ->  Seq Scan on tenk1 a\n  ->  Hash\n        ->  Index Only Scan using tenk1_unique2 on tenk1 b", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4" },
+    .{ "join", "select a.* from tenk1 a where not exists (select 1 from tenk1 b where a.unique1 = b.unique2)", "Hash Anti Join\n  Hash Cond: (a.unique1 = b.unique2)\n  ->  Seq Scan on tenk1 a\n  ->  Hash\n        ->  Index Only Scan using tenk1_unique2 on tenk1 b", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4" },
+    .{ "join", "select a.* from tenk1 a left join tenk1 b on a.unique1 = b.unique2 where b.unique2 is null", "Hash Anti Join\n  Hash Cond: (a.unique1 = b.unique2)\n  ->  Seq Scan on tenk1 a\n  ->  Hash\n        ->  Index Only Scan using tenk1_unique2 on tenk1 b", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4" },
+    .{ "join", "select a.* from tenk1 a where exists (select 1 from tenk1 b where a.unique1 = b.unique2 group by b.unique1)", "Hash Semi Join\n  Hash Cond: (a.unique1 = b.unique2)\n  ->  Seq Scan on tenk1 a\n  ->  Hash\n        ->  Index Only Scan using tenk1_unique2 on tenk1 b", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4" },
+    .{ "join", "select count(*) from tenk1 a join tenk1 b on a.unique1 = b.unique2 left join tenk1 c on a.unique2 = b.unique1 and c.thousand = a.thousand join int4_tbl on b.thousand = f1", "Aggregate\n  ->  Nested Loop Left Join\n        Join Filter: (a.unique2 = b.unique1)\n        ->  Nested Loop\n              ->  Nested Loop\n                    ->  Seq Scan on int4_tbl\n                    ->  Bitmap Heap Scan on tenk1 b\n                          Recheck Cond: (thousand = int4_tbl.f1)\n                          ->  Bitmap Index Scan on tenk1_thous_tenthous\n                                Index Cond: (thousand = int4_tbl.f1)\n              ->  Index Scan using tenk1_unique1 on tenk1 a\n                    Index Cond: (unique1 = b.unique2)\n        ->  Index Only Scan using tenk1_thous_tenthous on tenk1 c\n              Index Cond: (thousand = a.thousand)", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4;set enable_mergejoin = 0;set enable_hashjoin = 0;set enable_nestloop = 0;set from_collapse_limit = 2" },
+    .{ "join", "select * from int4_tbl a left join tenk1 b on f1 = unique2 where f1 = 0", "Nested Loop Left Join\n  ->  Seq Scan on int4_tbl a\n        Filter: (f1 = 0)\n  ->  Index Scan using tenk1_unique2 on tenk1 b\n        Index Cond: (unique2 = 0)", "set geqo = on;set geqo_threshold = 2;set parallel_setup_cost = 0;set parallel_tuple_cost = 0;set min_parallel_table_scan_size = 0;set max_parallel_workers_per_gather = 4;set enable_mergejoin = 0;set enable_hashjoin = 0;set enable_nestloop = 0" },
+    .{ "aggregates", "select sum(two order by two),max(four order by four), min(four order by four) from tenk1", "Aggregate\n  ->  Sort\n        Sort Key: four\n        ->  Seq Scan on tenk1", "set max_parallel_workers_per_gather = 0;set enable_sort = off" },
+    .{ "aggregates", "select sum(two order by two), max(four order by four), min(four order by four), max(two order by two) from tenk1", "Aggregate\n  ->  Sort\n        Sort Key: two\n        ->  Seq Scan on tenk1", "set max_parallel_workers_per_gather = 0;set enable_sort = off" },
+    .{ "aggregates", "select max(four order by four), sum(two order by two), min(four order by four), max(two order by two) from tenk1", "Aggregate\n  ->  Sort\n        Sort Key: four\n        ->  Seq Scan on tenk1", "set max_parallel_workers_per_gather = 0;set enable_sort = off" },
+    .{ "aggregates", "select max(four order by four), sum(two order by two), min(four order by four), max(two order by two), sum(ten order by ten), min(ten order by ten), max(ten order by ten) from tenk1", "Aggregate\n  ->  Sort\n        Sort Key: ten\n        ->  Seq Scan on tenk1", "set max_parallel_workers_per_gather = 0;set enable_sort = off" },
+    .{ "aggregates", "select sum(unique1 order by ten, two), sum(unique1 order by four), sum(unique1 order by two, four) from tenk1 group by ten", "GroupAggregate\n  Group Key: ten\n  ->  Sort\n        Sort Key: ten, two, four\n        ->  Seq Scan on tenk1", "set max_parallel_workers_per_gather = 0;set enable_sort = off" },
+    .{ "aggregates", "select sum(two order by two) from tenk1", "Aggregate\n  ->  Seq Scan on tenk1", "set max_parallel_workers_per_gather = 0;set enable_sort = off;set enable_presorted_aggregate = off" },
+    .{ "aggregates", "select sum(two order by two) filter (where two > 1) from tenk1", "Aggregate\n  ->  Sort\n        Sort Key: two\n        ->  Seq Scan on tenk1", "set max_parallel_workers_per_gather = 0;set enable_sort = off" },
+    .{ "select", "select unique2 from onek2 where unique2 = 11 and stringu1 < 'C'", "Seq Scan on onek2\n  Filter: ((stringu1 < 'C'::name) AND (unique2 = 11))", "set enable_sort = false" },
+    .{ "create_index", "SELECT * FROM tenk1 WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3 OR tenthous = 42 OR tenthous = 0)", "Index Scan using tenk1_thous_tenthous on tenk1\n  Index Cond: ((thousand = 42) AND (tenthous = ANY ('{1,3,42,0}'::integer[])))", "" },
+    .{ "create_index", "SELECT * FROM tenk1 WHERE thousand = 42 AND (tenthous = 1 OR tenthous = 3 OR tenthous = 42)", "Index Scan using tenk1_thous_tenthous on tenk1\n  Index Cond: ((thousand = 42) AND (tenthous = ANY ('{1,3,42}'::integer[])))", "" },
+    .{ "create_index", "SELECT count(*) FROM tenk1, tenk2 WHERE tenk1.hundred = 42 AND (tenk2.thousand = 42 OR tenk1.thousand = 41 OR tenk2.tenthous = 2) AND tenk2.hundred = tenk1.hundred", "Aggregate\n  ->  Nested Loop\n        Join Filter: ((tenk2.thousand = 42) OR (tenk1.thousand = 41) OR (tenk2.tenthous = 2))\n        ->  Bitmap Heap Scan on tenk1\n              Recheck Cond: (hundred = 42)\n              ->  Bitmap Index Scan on tenk1_hundred\n                    Index Cond: (hundred = 42)\n        ->  Materialize\n              ->  Bitmap Heap Scan on tenk2\n                    Recheck Cond: (hundred = 42)\n                    ->  Bitmap Index Scan on tenk2_hundred\n                          Index Cond: (hundred = 42)", "" },
+    .{ "create_index", "SELECT unique1 FROM tenk1 WHERE unique1 IN (1,42,7) ORDER BY unique1", "Index Only Scan using tenk1_unique1 on tenk1\n  Index Cond: (unique1 = ANY ('{1,42,7}'::integer[]))", "" },
+    .{ "create_index", "SELECT thousand, tenthous FROM tenk1 WHERE thousand < 2 AND tenthous IN (1001,3000) ORDER BY thousand", "Index Only Scan using tenk1_thous_tenthous on tenk1\n  Index Cond: ((thousand < 2) AND (tenthous = ANY ('{1001,3000}'::integer[])))", "" },
+    .{ "create_index", "SELECT thousand, tenthous FROM tenk1 WHERE thousand > 995 and tenthous in (998, 999) ORDER BY thousand desc", "Index Only Scan Backward using tenk1_thous_tenthous on tenk1\n  Index Cond: ((thousand > 995) AND (tenthous = ANY ('{998,999}'::integer[])))", "" },
+    .{ "create_index", "SELECT unique1 FROM tenk1 WHERE unique1 IS NULL AND unique1 IS NULL", "Index Only Scan using tenk1_unique1 on tenk1\n  Index Cond: ((unique1 IS NULL) AND (unique1 IS NULL))", "" },
+    .{ "create_index", "SELECT unique1 FROM tenk1 WHERE unique1 IN (1, 42, 7) and unique1 = 1", "Index Only Scan using tenk1_unique1 on tenk1\n  Index Cond: ((unique1 = ANY ('{1,42,7}'::integer[])) AND (unique1 = 1))", "" },
+    .{ "create_index", "SELECT unique1 FROM tenk1 WHERE unique1 IN (1, 42, 7) and unique1 = 12345", "Index Only Scan using tenk1_unique1 on tenk1\n  Index Cond: ((unique1 = ANY ('{1,42,7}'::integer[])) AND (unique1 = 12345))", "" },
+    .{ "create_index", "SELECT unique1 FROM tenk1 WHERE unique1 IN (1, 42, 7) and unique1 >= 42", "Index Only Scan using tenk1_unique1 on tenk1\n  Index Cond: ((unique1 = ANY ('{1,42,7}'::integer[])) AND (unique1 >= 42))", "" },
+    .{ "create_index", "SELECT unique1 FROM tenk1 WHERE unique1 IN (1, 42, 7) and unique1 > 42", "Index Only Scan using tenk1_unique1 on tenk1\n  Index Cond: ((unique1 = ANY ('{1,42,7}'::integer[])) AND (unique1 > 42))", "" },
+    .{ "create_index", "SELECT unique1 FROM tenk1 WHERE unique1 > 9996 and unique1 >= 9999", "Index Only Scan using tenk1_unique1 on tenk1\n  Index Cond: ((unique1 > 9996) AND (unique1 >= 9999))", "" },
+    .{ "create_index", "SELECT unique1 FROM tenk1 WHERE unique1 < 3 and unique1 <= 3", "Index Only Scan using tenk1_unique1 on tenk1\n  Index Cond: ((unique1 < 3) AND (unique1 <= 3))", "" },
+    .{ "create_index", "SELECT thousand, tenthous FROM tenk1 WHERE thousand > -1 and thousand >= 0 AND tenthous = 3000 ORDER BY thousand", "Index Only Scan using tenk1_thous_tenthous on tenk1\n  Index Cond: ((thousand > '-1'::integer) AND (thousand >= 0) AND (tenthous = 3000))", "" },
+    .{ "create_index", "SELECT thousand, tenthous FROM tenk1 WHERE thousand < 3 and thousand <= 2 AND tenthous = 1001 ORDER BY thousand", "Index Only Scan using tenk1_thous_tenthous on tenk1\n  Index Cond: ((thousand < 3) AND (thousand <= 2) AND (tenthous = 1001))", "" },
+    .{ "create_index", "SELECT thousand, tenthous FROM tenk1 WHERE thousand > -1 AND tenthous IN (1001,3000) ORDER BY thousand limit 2", "Limit\n  ->  Index Only Scan using tenk1_thous_tenthous on tenk1\n        Index Cond: ((thousand > '-1'::integer) AND (tenthous = ANY ('{1001,3000}'::integer[])))", "" },
+    .{ "btree_index", "SELECT thousand, tenthous FROM tenk1 WHERE thousand IN (182, 183) AND tenthous > 7550", "Index Only Scan using tenk1_thous_tenthous on tenk1\n  Index Cond: ((thousand = ANY ('{182,183}'::integer[])) AND (tenthous > 7550))", "" },
+    .{ "btree_index", "select hundred, twenty from tenk1 where hundred < 48 order by hundred desc limit 1", "Limit\n  ->  Index Scan Backward using tenk1_hundred on tenk1\n        Index Cond: (hundred < 48)", "set enable_seqscan = false;set enable_indexscan = true;set enable_bitmapscan = false" },
+    .{ "btree_index", "select hundred, twenty from tenk1 where hundred <= 48 order by hundred desc limit 1", "Limit\n  ->  Index Scan Backward using tenk1_hundred on tenk1\n        Index Cond: (hundred <= 48)", "set enable_seqscan = false;set enable_indexscan = true;set enable_bitmapscan = false" },
+    .{ "btree_index", "select thousand from tenk1 where thousand in (364, 366,380) and tenthous = 200000", "Index Only Scan using tenk1_thous_tenthous on tenk1\n  Index Cond: ((thousand = ANY ('{364,366,380}'::integer[])) AND (tenthous = 200000))", "set enable_seqscan = false;set enable_indexscan = true;set enable_bitmapscan = false" },
+};
+
+fn pgCorpus() !void {
+    try exec("CREATE TABLE int8_tbl (q1 int8, q2 int8)");
+    try exec("INSERT INTO int8_tbl VALUES ('  123   ','  456'), ('123   ','4567890123456789'), ('4567890123456789','123'), (+4567890123456789,'4567890123456789'), ('+4567890123456789','-4567890123456789')");
+    try exec("VACUUM int8_tbl");
+    try exec("CREATE TABLE tenk2 AS SELECT * FROM tenk1");
+    try exec("CREATE INDEX tenk2_unique1 ON tenk2 USING btree (unique1)");
+    try exec("CREATE INDEX tenk2_unique2 ON tenk2 USING btree (unique2)");
+    try exec("CREATE INDEX tenk2_hundred ON tenk2 USING btree (hundred)");
+    try exec("VACUUM ANALYZE tenk2");
+    try exec("CREATE TABLE onek2 AS SELECT * FROM onek");
+    try exec("CREATE INDEX onek2_u1_prtl ON onek2 USING btree(unique1 int4_ops) where unique1 < 20 or unique1 > 980");
+    try exec("CREATE INDEX onek2_u2_prtl ON onek2 USING btree(unique2 int4_ops) where stringu1 < 'B'");
+    try exec("CREATE INDEX onek2_stu1_prtl ON onek2 USING btree(stringu1 name_ops) where onek2.stringu1 >= 'J' and onek2.stringu1 < 'K'");
+    try exec("VACUUM ANALYZE onek2");
+    try exec("CREATE INDEX onek_stringu1 ON onek USING btree(stringu1 name_ops)");
+    try exec("CREATE TABLE int2_tbl (f1 int2)");
+    try exec("INSERT INTO int2_tbl VALUES (0), (1234), (-1234), (32767), (-32767)");
+    try exec("VACUUM int2_tbl");
+    try exec("CREATE TABLE float8_tbl (f1 float8)");
+    try exec("INSERT INTO float8_tbl VALUES ('0.0'), ('-34.84'), ('-1004.30'), ('-1.2345678901234e+200'), ('-1.2345678901234e-200')");
+    try exec("VACUUM float8_tbl");
+    try exec("CREATE TABLE text_tbl (f1 text)");
+    try exec("INSERT INTO text_tbl VALUES ('doh!'), ('hi de ho neighbor')");
+    try exec("VACUUM text_tbl");
+    try exec("RESET enable_partitionwise_join");
+    var bad: usize = 0;
+    var by_file: [16]struct { name: []const u8 = "", bad: usize = 0, all: usize = 0 } = @splat(.{});
+    for (pg_cases) |c| {
+        _ = db.execute("RESET ALL", &result) catch {};
+        var sets = std.mem.splitScalar(u8, c[3], ';');
+        while (sets.next()) |set| {
+            if (set.len != 0) _ = db.execute(set, &result) catch |err| std.debug.print("SET {s}: {s}\n", .{ set, @errorName(err) });
+        }
+        var slot: usize = 0;
+        while (slot < by_file.len and by_file[slot].name.len != 0 and !std.mem.eql(u8, by_file[slot].name, c[0])) slot += 1;
+        if (slot < by_file.len) {
+            by_file[slot].name = c[0];
+            by_file[slot].all += 1;
+        }
+        var statement: [4096]u8 = undefined;
+        const source = try std.fmt.bufPrint(&statement, "EXPLAIN (COSTS OFF) {s}", .{c[1]});
+        var ok = false;
+        if (db.execute(source, &result)) |_| {
+            const got = try render(&result);
+            ok = std.mem.eql(u8, got, c[2]);
+            if (!ok) std.debug.print("--- [{s}] {s}\n{s}\n+++ got\n{s}\n\n", .{ c[0], c[1], c[2], got });
+        } else |err| std.debug.print("[{s}] {s}: {s}\n", .{ c[0], c[1], @errorName(err) });
+        try check(ok);
+        if (!ok) {
+            bad += 1;
+            if (slot < by_file.len) by_file[slot].bad += 1;
+        }
+    }
+    _ = db.execute("RESET ALL", &result) catch {};
+    for (by_file) |f| if (f.bad != 0) std.debug.print("pg plans {s}: {d} of {d} differ\n", .{ f.name, f.bad, f.all });
+}
+
 pub fn main() !void {
     try setup();
     try scans();
@@ -166,6 +277,7 @@ pub fn main() !void {
     try subplans();
     try partitions();
     try distinctOn();
+    try pgCorpus();
     std.debug.print("explain-plans: {d} assertions, {d} differ\n", .{ assertions, failures });
     if (failures != 0) return error.ExplainPlansContractFailed;
 }

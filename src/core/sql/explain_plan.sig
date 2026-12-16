@@ -292,6 +292,7 @@ pub fn Explain(comptime config: types.Config) type {
         failed: bool = false,
         semi_inner: [planner.max_clauses]Ref = @splat(.{ .node = none, .plan = none }),
         pulled_up: [max_plans]bool = @splat(false),
+        deparse_depth: u16 = 0,
         /// A pulled-up EXISTS: its select list and GROUP BY are dropped
         /// (simplify_EXISTS_query), so they read no columns.
         exists_pulled: [max_plans]bool = @splat(false),
@@ -779,7 +780,7 @@ pub fn Explain(comptime config: types.Config) type {
         }
 
         fn collectSublinks(self: *Self, root: u16, id: u16, seen: *[max_plans]bool, queue: *[max_plans]u16, tail: *usize) void {
-            if (root == none or root >= self.pool.nodes.len) return;
+            if (root == none or root >= self.pool.len) return;
             const n = self.nd(root);
             switch (n.kind) {
                 .scalar_subquery, .exists_subquery, .in_subquery => {
@@ -1051,7 +1052,7 @@ pub fn Explain(comptime config: types.Config) type {
         /// relsOf; `hops` counts flattened subquery columns followed (a
         /// lateral reference cycle stops there).
         fn relsOfAt(self: *const Self, plan_id: u16, root: u16, depth: u8, hops: u8) planner.Set {
-            if (root == none or root >= self.pool.nodes.len or plan_id == none or hops > 32) return 0;
+            if (root == none or root >= self.pool.len or plan_id == none or hops > 32) return 0;
             const n = self.nd(root);
             switch (n.kind) {
                 .column => {
@@ -1073,9 +1074,12 @@ pub fn Explain(comptime config: types.Config) type {
             }
             var set = self.relsOfAt(plan_id, n.a, depth, hops) | self.relsOfAt(plan_id, n.b, depth, hops) | self.relsOfAt(plan_id, n.c, depth, hops);
             if (n.kind == .in_list or n.kind == .function or n.kind == .coalesce or n.kind == .row_constructor) {
-                var item = if (n.kind == .in_list) n.b else n.a;
-                if (item != none) item = self.nd(item).next;
-                while (item != none) : (item = self.nd(item).next) set |= self.relsOfAt(plan_id, item, depth, hops);
+                // Every list member after the first (a / b are walked above).
+                for ([_]u16{ n.a, n.b }) |head| {
+                    var item = head;
+                    if (item != none) item = self.nd(item).next;
+                    while (item != none) : (item = self.nd(item).next) set |= self.relsOfAt(plan_id, item, depth, hops);
+                }
             }
             return set;
         }
@@ -1635,6 +1639,7 @@ pub fn Explain(comptime config: types.Config) type {
                 try self.addOnClauses(js, plan_id, n.a, special);
                 return self.addOnClauses(js, plan_id, n.b, special);
             }
+            if (n.kind == .bool_literal and n.boolean) return;
             const sj = js.planner.specials[special];
             const rels = self.relsOf(plan_id, root, 0);
             if (rels != 0 and planner.subset(rels, sj.syn_rhs) and sj.kind != .full) {
@@ -1652,6 +1657,8 @@ pub fn Explain(comptime config: types.Config) type {
                 try self.addWhere(js, plan_id, n.a, 0);
                 return self.addWhere(js, plan_id, n.b, 0);
             }
+            // A constant TRUE qual is no qual (eval_const_expressions).
+            if (n.kind == .bool_literal and n.boolean) return;
             // EXISTS / NOT EXISTS / IN (subquery): pull up into semi / anti joins.
             if (try self.pullUpSublink(js, plan_id, root)) return;
             const rels = self.relsOf(plan_id, root, 0);
@@ -2010,7 +2017,7 @@ pub fn Explain(comptime config: types.Config) type {
 
         /// Whether expression `root` of block `plan_id` reads relation `r`.
         fn readsRel(self: *const Self, js: *const JoinState, plan_id: u16, root: u16, r: u8) bool {
-            if (root == none or root >= self.pool.nodes.len) return false;
+            if (root == none or root >= self.pool.len) return false;
             const n = self.nd(root);
             if (n.kind == .column) {
                 if (self.baseColumn(plan_id, root)) |c| if (ownRel(js, c) and c.rel == r) return true;
@@ -2338,7 +2345,7 @@ pub fn Explain(comptime config: types.Config) type {
         }
 
         fn markUsed(self: *const Self, js: *JoinState, plan_id: u16, root: u16) void {
-            if (root == none or root >= self.pool.nodes.len) return;
+            if (root == none or root >= self.pool.len) return;
             const n = self.nd(root);
             if (n.kind == .column) {
                 if (n.star) {
@@ -3656,7 +3663,7 @@ pub fn Explain(comptime config: types.Config) type {
         }
 
         fn collectSubplanRefs(self: *const Self, root: u16, list: *[16]u16, count: *usize) void {
-            if (root == none or root >= self.pool.nodes.len) return;
+            if (root == none or root >= self.pool.len) return;
             const n = self.nd(root);
             switch (n.kind) {
                 .scalar_subquery, .exists_subquery, .in_subquery => {
@@ -3871,7 +3878,15 @@ pub fn Explain(comptime config: types.Config) type {
         /// ruleutils' expression text for EXPLAIN (operator expressions
         /// parenthesized, constants labeled as get_const_expr does).
         fn deparse(self: *Self, root: u16, plan_id: u16, prefix: bool, top_key: bool, w: *Writer) void {
-            if (root == none or root >= self.pool.nodes.len) {
+            // A reference cycle through flattened lateral subqueries stops
+            // here instead of exhausting the stack.
+            if (self.deparse_depth > 64) {
+                w.add("?");
+                return;
+            }
+            self.deparse_depth += 1;
+            defer self.deparse_depth -= 1;
+            if (root == none or root >= self.pool.len) {
                 w.add("?");
                 return;
             }
@@ -4010,7 +4025,8 @@ pub fn Explain(comptime config: types.Config) type {
                 .function => {
                     w.add(self.functionName(root));
                     w.add("(");
-                    var item = n.a;
+                    // Calls list their arguments from b (callNode).
+                    var item = if (n.b != none) n.b else n.a;
                     var first = true;
                     while (item != none) : (item = self.nd(item).next) {
                         if (!first) w.add(", ");
@@ -4021,7 +4037,7 @@ pub fn Explain(comptime config: types.Config) type {
                 },
                 .coalesce => {
                     w.add("COALESCE(");
-                    var item = n.a;
+                    var item = if (n.b != none) n.b else n.a;
                     var first = true;
                     while (item != none) : (item = self.nd(item).next) {
                         if (!first) w.add(", ");
@@ -4111,7 +4127,7 @@ pub fn Explain(comptime config: types.Config) type {
                 .date => "date",
                 .timestamp => "timestamp without time zone",
                 .timestamptz => "timestamp with time zone",
-                else => @tagName(ty),
+                else => std.enums.tagName(ast.Type, ty) orelse "unknown",
             };
         }
 
@@ -4224,7 +4240,7 @@ pub fn Explain(comptime config: types.Config) type {
         }
 
         fn sublinksIn(self: *Self, root: u16, plan_id: u16) Error!void {
-            if (root == none or root >= self.pool.nodes.len) return;
+            if (root == none or root >= self.pool.len) return;
             const n = self.nd(root);
             switch (n.kind) {
                 .scalar_subquery, .exists_subquery, .in_subquery => {
