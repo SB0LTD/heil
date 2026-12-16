@@ -4380,7 +4380,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// float8). Its argument and FILTER see the input rows and cannot
         /// contain aggregates (42803).
         fn typeAggregate(context: *const Context, scope: *const Scope, n: *ast.Node, kind_in: ast.Agg) Error!void {
-            if (!scope.aggregates) return aggregatePlacement(context, scope, n);
+            // Inside a sub-select the call may belong to an enclosing block
+            // (its arguments decide, check_agglevels_and_constraints).
+            if (!scope.aggregates and scope.parent == null) return aggregatePlacement(context, scope, n);
             var inner = scope.*;
             inner.aggregates = false;
             inner.windows = false;
@@ -4424,8 +4426,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // array_agg(composite): an array of that type (records lane).
                 if (returning_ty == .unknown and types.recordArray(result)) n.typmod = input_typmod;
                 n.constant = false;
-                if (scope.saw_aggregate) |flag| flag.* = true;
-                return;
+                return aggregateLevel(context, scope, n);
             }
             if (n.star) {
                 if (kind != .count or n.distinct or n.order != none) return error.Syntax;
@@ -4473,7 +4474,26 @@ pub fn Binder(comptime config: types.Config) type {
                 outputTypmod(context, n.a)
             else -1;
             n.constant = false;
-            if (scope.saw_aggregate) |flag| flag.* = true;
+            return aggregateLevel(context, scope, n);
+        }
+
+        /// check_agglevels_and_constraints: the aggregate belongs to the
+        /// nearest block its arguments read (agglevelsup, kept in `level`);
+        /// placement is checked at that block, which is marked aggregated.
+        /// The owning block's groupify lifts the call (groupifySublink).
+        fn aggregateLevel(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            var level = @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
+            if (level == no_level) level = 0;
+            var owner: *const Scope = scope;
+            for (0..level) |_| owner = owner.parent orelse return error.GroupingError;
+            if (level != 0 and owner.from_clause) return failAt(context, error.GroupingError, identStart(n.name)).message("aggregate functions are not allowed in FROM clause of their own query level", .{}).raise();
+            if (!owner.aggregates) return aggregatePlacement(context, owner, n);
+            // check_agg_arguments: an argument holds an aggregate of this
+            // level or a lower one.
+            if (nestedAggregate(context, n.a, level) orelse nestedAggregate(context, n.c, level)) |inner|
+                return failAt(context, error.GroupingError, callStart(context.node(inner))).message("aggregate function calls cannot be nested", .{}).raise();
+            n.level = @intCast(level);
+            if (owner.saw_aggregate) |flag| flag.* = true;
         }
 
         /// PostgreSQL's check_agglevels_and_constraints: an aggregate whose
@@ -4489,6 +4509,27 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         const no_level: u8 = 0xff;
+
+        /// An aggregate call in `id`'s own expression tree that belongs to
+        /// block `level` or a nearer one, or null.
+        fn nestedAggregate(context: *const Context, id: u16, level: usize) ?u16 {
+            if (id == none) return null;
+            const n = context.node(id);
+            switch (n.kind) {
+                .aggregate => if (n.level <= level) return id,
+                .scalar_subquery, .exists_subquery => return null,
+                .in_subquery => return nestedAggregate(context, n.a, level),
+                else => {},
+            }
+            if (nestedAggregate(context, n.a, level)) |found| return found;
+            if (nestedAggregate(context, n.c, level)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (nestedAggregate(context, item, level)) |found| return found;
+                return null;
+            }
+            return nestedAggregate(context, n.b, level);
+        }
 
         /// The smallest query level of the columns `id` reads in its own
         /// expression tree (sub-selects excluded), or no_level.
@@ -13568,6 +13609,7 @@ pub fn Binder(comptime config: types.Config) type {
             const sublink = if (context.plans) |plans| plans.sublink else .none;
             if (context.plans) |plans| plans.sublink = .none;
             if (q.lock.strength != .none and q.values != none) return fail(context, error.UnsupportedStatement).message("{s} cannot be applied to VALUES", .{ast.lockWords(q.lock.strength)}).raise();
+            if (q.lock.strength != .none and q.set_op != .none) return fail(context, error.UnsupportedStatement).message("{s} is not allowed with UNION/INTERSECT/EXCEPT", .{ast.lockWords(q.lock.strength)}).raise();
             var local: CteEnv = .{ .parent = env };
             var visible = env;
             if (q.cte_count != 0) {
@@ -13746,6 +13788,10 @@ pub fn Binder(comptime config: types.Config) type {
                 // parse_cte.c: only the outermost query may modify data.
                 if (cte.dml_nested or parent != null) return topLevelDml(context, cte);
                 if (cte.search.present or cte.cycle.present) return error.Syntax;
+                // parse_cte.c: a data-modifying WITH query that reads its
+                // own name (cterecursive) cannot be recursive.
+                if (q.recursive and try dmlReadsItself(context, cte, name.slice()))
+                    return failAt(context, error.InvalidRecursion, identStart(cte.name)).message("recursive query \"{s}\" must not contain data-modifying statements", .{name.slice()}).raise();
                 try bindModifyingCte(context, cte, id);
                 local.ids[local.count] = id;
                 local.count += 1;
@@ -13852,6 +13898,21 @@ pub fn Binder(comptime config: types.Config) type {
         /// runs every entry once, before the main query, under the same
         /// snapshot (Database.modifyingCtes). Reading an entry without
         /// RETURNING is 0A000.
+        /// Whether the data-modifying body of `cte` names `name` as an
+        /// unqualified FROM item of one of its query blocks.
+        fn dmlReadsItself(context: *const Context, cte: *const Ast.Cte, name: []const u8) Error!bool {
+            const first = context.pool.query_len;
+            _ = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
+            for (context.pool.queries[first..context.pool.query_len]) |*block| {
+                for (block.items[0..block.item_count]) |*item| {
+                    if (item.schema != null or item.query != none) continue;
+                    const item_name = toName(context, item.name);
+                    if (types.same(item_name.slice(), name)) return true;
+                }
+            }
+            return false;
+        }
+
         fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8) Error!void {
             const plans = plansOf(context);
             if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
@@ -14807,13 +14868,18 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.kind) {
                 .row_compare => if (n.a != none) return validateDiscardedGroup(context, p, n.a),
                 .aggregate => {
+                    // An enclosing block's aggregate: lifted by that block.
+                    if (n.level != 0) return;
                     if (ast.orderedSetAggregate(n.agg)) try groupedDirectArguments(context, p, n.a);
                     const index = try registerAgg(context, p, id);
                     return groupColumn(n, p.key_count + index, n.typmod);
                 },
                 .column, .catalog_tableoid => if (n.level == 0) return ungroupedColumn(context, n, false) else return,
-                .scalar_subquery, .exists_subquery => return,
-                .in_subquery => return groupify(context, p, n.a),
+                .scalar_subquery, .exists_subquery => return groupifySublink(context, p, @intCast(n.integer), 1),
+                .in_subquery => {
+                    try groupify(context, p, n.a);
+                    return groupifySublink(context, p, @intCast(n.integer), 1);
+                },
                 else => {},
             }
             try groupify(context, p, n.a);
@@ -14822,6 +14888,146 @@ pub fn Binder(comptime config: types.Config) type {
                 var item = n.b;
                 while (item != none) : (item = context.node(item).next) try groupify(context, p, item);
             } else try groupify(context, p, n.b);
+        }
+
+        /// check_ungrouped_columns / agglevelsup for a sub-select of the
+        /// grouped block `p`, `depth` levels below it: its references to
+        /// `p`'s columns must be GROUP BY keys (read from the grouped row)
+        /// and aggregates whose arguments read `p` are `p`'s aggregates.
+        /// Every block on the way keeps its correlation keys in step.
+        fn groupifySublink(context: *const Context, p: *Plan, plan_id: u16, depth: u8) Error!void {
+            if (plan_id == none) return;
+            const sub = &plansOf(context).items[plan_id];
+            if (sub.set_op != .none) {
+                try groupifySublink(context, p, sub.left, depth);
+                try groupifySublink(context, p, sub.right, depth);
+            }
+            for (sub.targets[0..sub.width]) |target| try groupifyOuter(context, p, sub, target, depth);
+            try groupifyOuter(context, p, sub, sub.where, depth);
+            try groupifyOuter(context, p, sub, sub.having, depth);
+            for (sub.keys[0..sub.key_count]) |key| try groupifyOuter(context, p, sub, key, depth);
+            for (sub.aggs[0..sub.agg_count]) |agg| {
+                try groupifyOuter(context, p, sub, agg.arg, depth);
+                try groupifyOuter(context, p, sub, agg.filter, depth);
+            }
+            for (sub.decor.outer[0..sub.decor.count]) |outer| try groupifyOuter(context, p, sub, outer, depth);
+            try groupifyOuter(context, p, sub, sub.decor.where, depth);
+            try groupifyOuter(context, p, sub, sub.range.term, depth);
+            try groupifyOuter(context, p, sub, sub.range.outer, depth);
+            try groupifyOuter(context, p, sub, sub.limit_expr, depth);
+            try groupifyOuter(context, p, sub, sub.offset_expr, depth);
+            for (sub.sources[0..sub.source_count]) |source| {
+                try groupifyOuter(context, p, sub, source.on, depth);
+                if (source.plan != none and source.cte == no_cte) try groupifySublink(context, p, source.plan, if (source.lateral) depth + 1 else depth);
+            }
+            // Correlation keys naming `p`'s columns now name its grouped row.
+            if (sub.param_count != param_overflow) for (sub.params[0..sub.param_count]) |*param| {
+                if (param.level != depth or param.relation == group_relation) continue;
+                for (p.keys[0..p.key_count], 0..) |key, index| {
+                    const k = context.node(key);
+                    if (k.kind == .column and k.level == 0 and k.relation == param.relation and k.column == param.column) {
+                        param.* = .{ .level = depth, .relation = group_relation, .column = @intCast(index) };
+                        break;
+                    }
+                }
+            };
+        }
+
+        fn groupifyOuter(context: *const Context, p: *Plan, sub: *Plan, id: u16, depth: u8) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid => {
+                    if (n.level != depth or n.relation == group_relation) return;
+                    for (p.keys[0..p.key_count], 0..) |key, index| {
+                        const k = context.node(key);
+                        if (k.kind == n.kind and k.level == 0 and k.relation == n.relation and k.column == n.column) {
+                            groupColumn(n, index, k.typmod);
+                            n.level = depth;
+                            return;
+                        }
+                    }
+                    return ungroupedOuterColumn(context, n);
+                },
+                .aggregate => if (n.level == depth) {
+                    shiftLevels(context, n.a, 0, depth);
+                    shiftLevels(context, n.c, 0, depth);
+                    const index = try registerAgg(context, p, id);
+                    groupColumn(n, p.key_count + index, n.typmod);
+                    n.level = depth;
+                    noteOuter(sub, .{ .level = depth, .relation = group_relation, .column = @intCast(p.key_count + index) });
+                    return;
+                },
+                .scalar_subquery, .exists_subquery => return groupifySublink(context, p, @intCast(n.integer), depth + 1),
+                .in_subquery => {
+                    try groupifyOuter(context, p, sub, n.a, depth);
+                    return groupifySublink(context, p, @intCast(n.integer), depth + 1);
+                },
+                else => {},
+            }
+            try groupifyOuter(context, p, sub, n.a, depth);
+            try groupifyOuter(context, p, sub, n.c, depth);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try groupifyOuter(context, p, sub, item, depth);
+            } else try groupifyOuter(context, p, sub, n.b, depth);
+        }
+
+        /// A lifted aggregate's arguments are read by the block `depth`
+        /// levels up: references leaving the call (`at` blocks inside it
+        /// for its sub-selects) move up with it.
+        fn shiftLevels(context: *const Context, id: u16, at: u8, depth: u8) void {
+            if (id == none) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .column, .catalog_tableoid => if (n.level >= at + depth) {
+                    n.level -= depth;
+                },
+                .scalar_subquery, .exists_subquery => shiftPlan(context, @intCast(n.integer), at + 1, depth),
+                .in_subquery => shiftPlan(context, @intCast(n.integer), at + 1, depth),
+                else => {},
+            }
+            shiftLevels(context, n.a, at, depth);
+            shiftLevels(context, n.c, at, depth);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) shiftLevels(context, item, at, depth);
+            } else shiftLevels(context, n.b, at, depth);
+        }
+
+        fn shiftPlan(context: *const Context, plan_id: u16, at: u8, depth: u8) void {
+            if (plan_id == none) return;
+            const sub = &plansOf(context).items[plan_id];
+            if (sub.set_op != .none) {
+                shiftPlan(context, sub.left, at, depth);
+                shiftPlan(context, sub.right, at, depth);
+            }
+            for (sub.targets[0..sub.width]) |target| shiftLevels(context, target, at, depth);
+            for ([_]u16{ sub.where, sub.having, sub.decor.where, sub.range.term, sub.range.outer, sub.limit_expr, sub.offset_expr }) |expression| shiftLevels(context, expression, at, depth);
+            for (sub.keys[0..sub.key_count]) |key| shiftLevels(context, key, at, depth);
+            for (sub.aggs[0..sub.agg_count]) |agg| {
+                shiftLevels(context, agg.arg, at, depth);
+                shiftLevels(context, agg.filter, at, depth);
+            }
+            for (sub.decor.outer[0..sub.decor.count]) |outer| shiftLevels(context, outer, at, depth);
+            for (sub.sources[0..sub.source_count]) |source| {
+                shiftLevels(context, source.on, at, depth);
+                if (source.plan != none and source.cte == no_cte) shiftPlan(context, source.plan, if (source.lateral) at + 1 else at, depth);
+            }
+            if (sub.param_count != param_overflow) for (sub.params[0..sub.param_count]) |*param| {
+                if (param.level >= at + depth) param.level -= depth;
+            };
+        }
+
+        /// check_ungrouped_columns_walker's error for a sub-select.
+        noinline fn ungroupedOuterColumn(context: *const Context, n: *const ast.Node) Error {
+            const scope = context.grouping_scope orelse return error.GroupingError;
+            if (n.relation >= scope.rel_count) return error.GroupingError;
+            const rel = &scope.rels[n.relation];
+            const written = toName(context, n.name);
+            const column_name = if (n.kind == .catalog_tableoid) "tableoid" else if (n.column < relationWidth(context, rel)) relationColumnName(context, rel, n.column) else written.slice();
+            const builder = if (n.name.len != 0) failAt(context, error.GroupingError, identStart(if (n.qualifier.len != 0) n.qualifier else n.name)) else fail(context, error.GroupingError);
+            return builder.message("subquery uses ungrouped column \"{s}.{s}\" from outer query", .{ rel.name.slice(), column_name }).raise();
         }
 
         fn expandStar(context: *const Context, scope: *const Scope, q: *const Ast.Select, p: *Plan, target: *const Ast.Target) Error!void {
@@ -20747,6 +20953,44 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The view text with `schema.` before each relation recorded in
         /// context.view_qualifiers (ddl-alter, wave 5).
+        /// The stored text of a recursive view: the query it stands for,
+        /// WITH RECURSIVE name (columns) AS (body) SELECT columns FROM name.
+        fn recursiveViewText(context: *const Context, create: *const Ast.CreateView, out: []u8) Error!usize {
+            var length: usize = 0;
+            const columns = context.pool.namesOf(create.columns);
+            const Writer = struct {
+                fn put(buffer: []u8, at: *usize, bytes: []const u8) Error!void {
+                    if (bytes.len > buffer.len - at.*) return error.TextCapacity;
+                    @memcpy(buffer[at.*..][0..bytes.len], bytes);
+                    at.* += bytes.len;
+                }
+                fn ident(buffer: []u8, at: *usize, item: ast.Ident, source: []const u8) Error!void {
+                    if (item.quoted) try put(buffer, at, "\"");
+                    try put(buffer, at, item.span.slice(source));
+                    if (item.quoted) try put(buffer, at, "\"");
+                }
+                fn list(buffer: []u8, at: *usize, items: []const ast.Ident, source: []const u8) Error!void {
+                    for (items, 0..) |item, index| {
+                        if (index != 0) try put(buffer, at, ", ");
+                        try ident(buffer, at, item, source);
+                    }
+                }
+            };
+            try Writer.put(out, &length, "WITH RECURSIVE ");
+            try Writer.ident(out, &length, create.name.name, context.source);
+            try Writer.put(out, &length, "(");
+            try Writer.list(out, &length, columns, context.source);
+            try Writer.put(out, &length, ") AS (");
+            if (context.view_qualifiers.len != 0) {
+                length += try qualifiedViewText(context, create.text, out[length..]);
+            } else try Writer.put(out, &length, create.text.slice(context.source));
+            try Writer.put(out, &length, ") SELECT ");
+            try Writer.list(out, &length, columns, context.source);
+            try Writer.put(out, &length, " FROM ");
+            try Writer.ident(out, &length, create.name.name, context.source);
+            return length;
+        }
+
         fn qualifiedViewText(context: *const Context, span: ast.Span, out: []u8) Error!usize {
             var length: usize = 0;
             var at = span.start;
@@ -20873,7 +21117,9 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.check_option = create.check_option;
             out.extras.view_flags = viewFlags(0, &create.view_options);
             out.extras.relkind = if (create.materialized) 'm' else 'v';
-            if (context.view_qualifiers.len != 0) {
+            if (create.recursive) {
+                out.extras.query.len = try recursiveViewText(context, create, &out.extras.query.bytes);
+            } else if (context.view_qualifiers.len != 0) {
                 out.extras.query.len = try qualifiedViewText(context, create.text, &out.extras.query.bytes);
             } else if (text.len > out.extras.query.bytes.len) {
                 out.extras.query.len = try lexer.compactDefinition(text, &out.extras.query.bytes);

@@ -208,6 +208,32 @@ fn orderingAndAggregates() !void {
     try rows("SELECT B'101' || B'0011', pg_typeof(B'1' || B'1'), B'10101010' || B'1'", &.{"1010011|bit varying|101010101"});
 }
 
+fn outerAggregates() !void {
+    // Sub-selects of a grouped block read its grouped row; an aggregate
+    // whose arguments read only the enclosing block is that block's.
+    try rows("SELECT b, (SELECT b + 0) FROM g GROUP BY b ORDER BY b", &.{ "1|1", "2|2" });
+    try rows("SELECT b, (SELECT sum(g.a)) FROM g GROUP BY b ORDER BY b", &.{ "1|3", "2|3" });
+    try rows("SELECT (SELECT sum(g.a)) FROM g", &.{"6"});
+    try rows("SELECT b, EXISTS (SELECT 1 FROM fd HAVING max(g.a) > 2) FROM g GROUP BY b ORDER BY b", &.{ "1|f", "2|t" });
+    try rows("SELECT b, (SELECT count(*) + sum(g.a) FROM fd WHERE fd.id = g.b) FROM g GROUP BY b ORDER BY b", &.{ "1|4", "2|4" });
+    try rows("SELECT (SELECT max((SELECT f.v FROM fd f WHERE f.id = o.b)) FILTER (WHERE o.a < 3)) FROM g o", &.{"10"});
+    try fails("SELECT b, (SELECT a) FROM g GROUP BY b", "subquery uses ungrouped column \"g.a\" from outer query", "a) FROM", null);
+    try fails("SELECT (SELECT max(min(a)) FROM fd) FROM g", "aggregate function calls cannot be nested", "min", null);
+    try fails("SELECT * FROM g WHERE (SELECT sum(g.a)) > 1", "aggregate functions are not allowed in WHERE", "sum", null);
+}
+
+fn recursiveForms() !void {
+    // CREATE RECURSIVE VIEW is WITH RECURSIVE name (columns) AS (...).
+    try db.execute("CREATE RECURSIVE VIEW nums (n) AS VALUES (1) UNION ALL SELECT n + 1 FROM nums WHERE n < 3", &result);
+    try rows("SELECT * FROM nums", &.{ "1", "2", "3" });
+    try db.execute("CREATE OR REPLACE RECURSIVE VIEW nums (n) AS VALUES (1) UNION ALL SELECT n + 1 FROM nums WHERE n < 4", &result);
+    try rows("SELECT count(*), max(n) FROM nums", &.{"4|4"});
+    try db.execute("DROP VIEW nums", &result);
+    try fails("WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM x FOR UPDATE) SELECT * FROM x", "FOR UPDATE/SHARE in a recursive query is not implemented", null, null);
+    try fails("SELECT 1 UNION SELECT 2 FOR SHARE", "FOR SHARE is not allowed with UNION/INTERSECT/EXCEPT", null, null);
+    try fails("WITH RECURSIVE t AS (INSERT INTO graph SELECT * FROM t) VALUES (false)", "recursive query \"t\" must not contain data-modifying statements", "t AS", null);
+}
+
 fn havingAndIn() !void {
     // HAVING without aggregates or GROUP BY: one group, FROM/WHERE unread.
     try rows("SELECT 1 AS one FROM g WHERE 1 / (a - a) = 1 HAVING 1 < 2", &.{"1"});
@@ -235,5 +261,7 @@ pub fn main() !void {
     try exponents();
     try orderingAndAggregates();
     try havingAndIn();
+    try outerAggregates();
+    try recursiveForms();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

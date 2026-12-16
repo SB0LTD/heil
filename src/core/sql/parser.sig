@@ -1151,8 +1151,9 @@ pub fn Parser(comptime config: types.Config) type {
                 // Routine CREATE OR REPLACE is handled by catalog_objects.
                 // Do not accept OR REPLACE for unrelated schema objects.
                 const temporary = try self.temporaryPrefix();
-                if (!try self.takeRaw("view")) return if (temporary != .none) error.Syntax else error.UnsupportedStatement;
-                var view = try self.createView(false);
+                const recursive = try self.takeWord("RECURSIVE");
+                if (!try self.takeRaw("view")) return if (temporary != .none or recursive) error.Syntax else error.UnsupportedStatement;
+                var view = if (recursive) try self.recursiveView() else try self.createView(false);
                 view.replace = true;
                 view.temporary = temporary != .none;
                 return .{ .create_view = view };
@@ -1171,6 +1172,13 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (try self.takeRaw("view")) {
                 var view = try self.createView(false);
+                view.temporary = temporary;
+                return .{ .create_view = view };
+            }
+            if (self.isWord("RECURSIVE") and wordIs(self.source, try self.peek(), "view")) {
+                try self.advance();
+                try self.advance();
+                var view = try self.recursiveView();
                 view.temporary = temporary;
                 return .{ .create_view = view };
             }
@@ -1348,6 +1356,54 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeRaw("check") or !try self.takeRaw("option")) return error.Syntax;
             }
             try self.finish();
+            return out;
+        }
+
+        /// CREATE [TEMP] RECURSIVE VIEW name (columns) AS query: gram.y's
+        /// makeRecursiveViewSelect, WITH RECURSIVE name (columns) AS
+        /// (query) SELECT columns FROM name. A column list is required.
+        fn recursiveView(self: *Self) Error!Ast.CreateView {
+            var out: Ast.CreateView = .{ .recursive = true };
+            out.name = try self.qualifiedName();
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+            if (try self.takeWord("WITH")) {
+                out.view_options = try self.viewOptions(false);
+                if (out.view_options.set & 1 != 0) out.check_option = out.view_options.check_option;
+            }
+            try self.expectWord("AS");
+            if (!self.queryWord() and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
+            const start = self.tokenStart();
+            const body = try self.query();
+            out.text = try self.storedSpan(start);
+            if (try self.takeWord("WITH")) {
+                out.check_option = 2;
+                if (try self.takeRaw("local")) out.check_option = 1 else _ = try self.takeRaw("cascaded");
+                if (!try self.takeRaw("check") or !try self.takeRaw("option")) return error.Syntax;
+            }
+            try self.finish();
+            self.pool.complex = true;
+            const cte: Ast.Cte = .{ .name = out.name.name, .columns = out.columns, .query = body };
+            const slot = try self.pool.newCte(&cte);
+            const outer = try self.pool.newQuery();
+            const block = &self.pool.queries[outer];
+            block.ctes = try self.pool.cteRun(&.{slot});
+            block.cte_count = 1;
+            block.recursive = true;
+            for (self.pool.namesOf(out.columns)) |column| {
+                const node = try self.pool.add(.{ .kind = .column, .name = column });
+                try self.pool.pushTarget(block, .{ .expr = node });
+            }
+            block.count = block.targets.len;
+            block.items[0] = .{ .name = out.name.name };
+            block.item_count = 1;
+            block.from = .{ .name = out.name.name };
+            out.query = outer;
             return out;
         }
 
@@ -4348,7 +4404,8 @@ pub fn Parser(comptime config: types.Config) type {
                 // FOR strength [OF name, ...] [NOWAIT | SKIP LOCKED] ...;
                 // LIMIT / OFFSET / FETCH may follow them (PostgreSQL's
                 // for_locking_clause opt_select_limit).
-                if (block.set_op != .none) return error.Syntax;
+                // On a set operation the binder reports PostgreSQL's 0A000
+                // (or, in a recursive query, checkWellFormedRecursion's).
                 while (try self.takeWord("FOR")) try self.lockingClause(block);
                 if (!limited and !offset_seen) try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
                 if (block.with_ties and block.order_count == 0) return error.Syntax;

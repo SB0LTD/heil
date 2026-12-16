@@ -1545,6 +1545,9 @@ pub fn Ast(comptime config: types.Config) type {
             check_option: u8 = 0,
             /// CREATE [OR REPLACE] TEMP VIEW (F531).
             temporary: bool = false,
+            /// CREATE RECURSIVE VIEW: `query` is makeRecursiveViewSelect's
+            /// WITH RECURSIVE name (columns) AS (text) SELECT columns FROM name.
+            recursive: bool = false,
             /// WITH (security_barrier, security_invoker ...) (B11 wave 6).
             view_options: ViewOptions = .{},
         };
