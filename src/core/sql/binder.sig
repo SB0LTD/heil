@@ -19638,13 +19638,14 @@ pub fn Binder(comptime config: types.Config) type {
                 if (findColumnIndex(parent, column.name.slice()) == null) return fail(context, error.TypeMismatch).message("table \"{s}\" contains column \"{s}\" not found in parent \"{s}\"", .{ entry.name.slice(), column.name.slice(), parent.name.slice() })
                     .detail("The new partition may contain only the columns present in parent.", .{}).raise();
             }
-            for (parent.columns[0..parent.column_count], 0..) |*column, position| {
+            for (parent.columns[0..parent.column_count]) |*column| {
                 const at = findColumnIndex(entry, column.name.slice()) orelse return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                 const own = &entry.columns[at];
                 if (own.data_type != column.data_type or own.typmod != column.typmod) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
                 if (column.not_null and !own.not_null) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table \"{s}\" must be marked NOT NULL", .{ column.name.slice(), entry.name.slice() }).raise();
                 if ((column.default_kind == .generated) != (own.default_kind == .generated) or column.virtual != own.virtual) return error.TypeMismatch;
-                if (at != position) return error.UnsupportedStatement;
+                // Columns may be ordered otherwise: rows are routed and
+                // checked by column name (Database.remapRow).
             }
             for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                 if (constraint.kind != .check) continue;
@@ -19683,6 +19684,12 @@ pub fn Binder(comptime config: types.Config) type {
                 keys[key_count].columns[0] = @intCast(column);
                 key_count += 1;
             };
+            // In the partition's own column numbering (matched by name).
+            for (keys[0..key_count]) |*constraint| {
+                for (constraint.columns[0..constraint.column_count]) |*column| {
+                    column.* = @intCast(definitionColumn(out.columns[0..out.count], parent.columns[column.*].name.slice()) orelse column.*);
+                }
+            }
             for (keys[0..key_count]) |*constraint| {
                 var present = constraint.column_count == 1 and out.columns[constraint.columns[0]].primary_key;
                 for (out.constraints[0..out.constraint_count]) |*own| {

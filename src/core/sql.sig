@@ -6478,7 +6478,15 @@ pub fn Database(comptime config: Config) type {
         /// delete and the insert, as PostgreSQL's do.
         noinline fn moveRow(self: *Self, slot: u16, ctx: *E.Context, update: *const B.Update, old: u32, old_cells: *const E.Row, cells: *E.Row, snap: Snapshot) Error!bool {
             const root = self.family_root orelse return error.CheckViolation;
-            const destination = try self.routeRow(slot, root, cells, snap);
+            // Routed in the root's numbering, written in the destination's.
+            const member_layout = sameLayout(&self.tables[update.table], &self.tables[root]);
+            var root_cells: E.Row = undefined;
+            if (!member_layout) remapRow(&self.tables[update.table], &self.tables[root], cells, &root_cells);
+            const destination = try self.routeRow(slot, root, if (member_layout) cells else &root_cells, snap);
+            if (!member_layout or !sameLayout(&self.tables[root], &self.tables[destination])) {
+                if (member_layout) root_cells = cells.*;
+                remapRow(&self.tables[root], &self.tables[destination], &root_cells, cells);
+            }
             if (self.rowHooks(update.table, routine_catalog.tg_delete, '4', snap) or self.insertHooks(destination, snap)) return error.UnsupportedStatement;
             // The destination's NOT NULL and CHECK constraints.
             const target_table = &self.tables[destination];
@@ -20379,7 +20387,7 @@ pub fn Database(comptime config: Config) type {
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes()));
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
-                            try classRow(sink, entry.oid, entry.name, table.namespace, 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace) });
+                            try classRow(sink, entry.oid, entry.name, table.namespace, if (table.relkind == 'p') 'I' else 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace) });
                         }
                     },
                     .pg_index => {
@@ -23880,7 +23888,12 @@ pub fn Database(comptime config: Config) type {
                         if (other.rows[row].newest == 0) continue;
                         const version = S.visibleAt(other, row, snap) orelse continue;
                         try self.session.checkpoint();
-                        const cells = S.borrowVersionRow(other, version, &row_scratch);
+                        const stored = S.borrowVersionRow(other, version, &row_scratch);
+                        var parent_cells: E.Row = undefined;
+                        const cells = if (sameLayout(other, parent)) stored else blk: {
+                            remapRow(other, parent, stored, &parent_cells);
+                            break :blk &parent_cells;
+                        };
                         var key: [S.partition_keys]Cell = undefined;
                         const n = try S.partitionKeyValues(&parent.partition, cells, &key);
                         const hash: ?u64 = if (parent.partition.strategy == .hash) S.partitionRowHash(&parent.partition, key[0..n]) else null;
@@ -23902,7 +23915,12 @@ pub fn Database(comptime config: Config) type {
                         if (part.rows[row].newest == 0) continue;
                         const version = S.visibleAt(part, row, snap) orelse continue;
                         try self.session.checkpoint();
-                        const cells = S.borrowVersionRow(part, version, &row_scratch);
+                        const stored = S.borrowVersionRow(part, version, &row_scratch);
+                        var parent_cells: E.Row = undefined;
+                        const cells = if (sameLayout(part, parent)) stored else blk: {
+                            remapRow(part, parent, stored, &parent_cells);
+                            break :blk &parent_cells;
+                        };
                         var key: [S.partition_keys]Cell = undefined;
                         const n = try S.partitionKeyValues(&parent.partition, cells, &key);
                         self.partitionKeyFits(index, key[0..n], snap) catch |err| {
@@ -24131,7 +24149,7 @@ pub fn Database(comptime config: Config) type {
             switch (arbiter) {
                 .any => return .any,
                 .primary => {
-                    if (leaf.primary_column != null and leaf.primary_column == parent.primary_column) return .primary;
+                    if (leaf.primary_column) |column| if (parent.primary_column) |wanted| if (columnIn(parent, wanted, leaf) == column) return .primary;
                     return error.UnsupportedStatement;
                 },
                 .constraint => |position| {
@@ -24140,10 +24158,10 @@ pub fn Database(comptime config: Config) type {
                         if (!S.scannedUnique(leaf, candidate) or candidate.nulls_not_distinct != wanted.nulls_not_distinct) continue;
                         if (candidate.column_count != wanted.column_count) continue;
                         var same = true;
-                        for (candidate.keyColumns(), wanted.keyColumns()) |a, b| same = same and a == b;
+                        for (candidate.keyColumns(), wanted.keyColumns()) |a, b| same = same and columnIn(parent, b, leaf) == a;
                         if (same) return .{ .constraint = index };
                     }
-                    if (wanted.kind == .primary and wanted.column_count == 1 and leaf.primary_column == wanted.columns[0]) return .primary;
+                    if (wanted.kind == .primary and wanted.column_count == 1) if (leaf.primary_column) |column| if (columnIn(parent, wanted.columns[0], leaf) == column) return .primary;
                     return error.UnsupportedStatement;
                 },
                 .index => return error.UnsupportedStatement,
@@ -24155,6 +24173,9 @@ pub fn Database(comptime config: Config) type {
         /// layout) with the partition's CHECK constraints. A new row that
         /// would leave the partition is 0A000, as in PostgreSQL.
         noinline fn routedConflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
+            // SET and its EXCLUDED reads are bound in the target's column
+            // numbering: a partition ordering them otherwise is outside.
+            if (!sameLayout(&self.tables[update.table], &self.tables[table_index])) return error.UnsupportedStatement;
             var routed = update.*;
             routed.table = table_index;
             routed.checks = @splat(ast.none);
@@ -24241,6 +24262,12 @@ pub fn Database(comptime config: Config) type {
                 try self.securityCheck(ctx, insert.table, &cells);
                 try D.constrainRow(ctx, &self.tables[insert.table], derived, &cells);
             } else try self.securityCheck(ctx, insert.table, &cells);
+            // The routed partition's own column numbering.
+            if (table_index != insert.table and !sameLayout(&self.tables[insert.table], &self.tables[table_index])) {
+                var leaf_cells: E.Row = undefined;
+                remapRow(&self.tables[insert.table], &self.tables[table_index], &cells, &leaf_cells);
+                cells = leaf_cells;
+            }
             const table = &self.tables[table_index];
             const replaced = insert.replace and try self.replaceMysqlConflict(slot, table_index, &cells, snap);
             // ON CONFLICT: the arbiter is checked first (PostgreSQL's
@@ -24627,6 +24654,7 @@ pub fn Database(comptime config: Config) type {
         /// `row` of table `from` in the column numbering of table `to` (a
         /// partition and its ancestor: the same columns by name).
         fn remapRow(from: *const S.Table, to: *const S.Table, row: *const E.Row, out: *E.Row) void {
+            for (out[to.column_count..]) |*cell| cell.* = .null_value;
             for (to.columns[0..to.column_count], 0..) |*column, position| {
                 out[position] = .null_value;
                 for (from.columns[0..from.column_count], 0..) |*source, at| {
@@ -24636,6 +24664,24 @@ pub fn Database(comptime config: Config) type {
                     }
                 }
             }
+        }
+
+        /// Whether two tables of one partition tree number their columns
+        /// alike (an attached table may order them otherwise).
+        fn sameLayout(a: *const S.Table, b: *const S.Table) bool {
+            if (a == b) return true;
+            if (a.column_count != b.column_count) return false;
+            for (a.columns[0..a.column_count], b.columns[0..b.column_count]) |*x, *y| {
+                if (!std.mem.eql(u8, x.name.slice(), y.name.slice())) return false;
+            }
+            return true;
+        }
+
+        /// Column `column` of table `from` in table `to` (by name).
+        fn columnIn(from: *const S.Table, column: usize, to: *const S.Table) ?usize {
+            const name = from.columns[column].name.slice();
+            for (to.columns[0..to.column_count], 0..) |*candidate, at| if (std.mem.eql(u8, candidate.name.slice(), name)) return at;
+            return null;
         }
 
         const PartitionKey = struct { lookup: KeyLookup, table: usize };
@@ -25169,11 +25215,19 @@ pub fn Database(comptime config: Config) type {
             try self.checkPartitionBound(table_index, cells, snap);
             var current = table_index;
             var depth: usize = 0;
+            // The row in the current level's column numbering (an attached
+            // partition may order its columns otherwise).
+            var mapped: E.Row = undefined;
+            var row = cells;
             while (self.tables[current].relkind == 'p') : (depth += 1) {
                 if (depth == config.tables) return error.CheckViolation;
                 const parent = &self.tables[current];
+                if (current != table_index and !sameLayout(&self.tables[table_index], parent)) {
+                    remapRow(&self.tables[table_index], parent, cells, &mapped);
+                    row = &mapped;
+                } else row = cells;
                 var key: [S.partition_keys]Cell = undefined;
-                const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                const n = try S.partitionKeyValues(&parent.partition, row, &key);
                 const hash: ?u64 = if (parent.partition.strategy == .hash) (S.partitionRowHash(&parent.partition, key[0..n]) orelse return error.UnsupportedStatement) else null;
                 var chosen: ?usize = null;
                 var fallback: ?usize = null;
@@ -25231,12 +25285,22 @@ pub fn Database(comptime config: Config) type {
         /// without a message (callers test it).
         fn partitionBound(self: *const Self, index: usize, cells: *const E.Row, snap: Snapshot) Error!void {
             var current = index;
+            // The row in the current level's column numbering.
+            var mapped: E.Row = undefined;
+            var row = cells;
             for (0..config.tables) |_| {
                 const table = &self.tables[current];
                 if (table.parent == 0 or table.partition.bound == .none) return;
                 const parent_slot = self.visibleTableSlot(table.parent, snap) orelse return;
+                const parent = &self.tables[parent_slot];
+                if (!sameLayout(table, parent)) {
+                    var next: E.Row = undefined;
+                    remapRow(table, parent, row, &next);
+                    mapped = next;
+                    row = &mapped;
+                }
                 var key: [S.partition_keys]Cell = undefined;
-                const n = try S.partitionKeyValues(&self.tables[parent_slot].partition, cells, &key);
+                const n = try S.partitionKeyValues(&parent.partition, row, &key);
                 try self.partitionKeyFits(current, key[0..n], snap);
                 current = parent_slot;
             }

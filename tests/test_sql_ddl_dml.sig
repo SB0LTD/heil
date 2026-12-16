@@ -627,7 +627,8 @@ fn attachDetach() !void {
     try expect("SELECT id FROM x1 ORDER BY id", "1;2");
     try run("INSERT INTO x1 VALUES (3, 9, 'free')");
     try rejects("ALTER TABLE al DETACH PARTITION x1", error.TableNotFound, attach_probes[1], "al1|al");
-    // Column checks (42804), reordered columns (0A000), an inheritance
+    // Column checks (42804), reordered columns (attached, matched by
+    // name: round 2 partitioning lane), an inheritance
     // child (42809), a table that is not partitioned (42809).
     try run("CREATE TABLE x2 (id INT, k INT, v TEXT)");
     try rejects("ALTER TABLE al ATTACH PARTITION x2 FOR VALUES IN (5)", error.TypeMismatch, attach_probes[1], "al1|al");
@@ -638,7 +639,10 @@ fn attachDetach() !void {
     try run("CREATE TABLE x6 (id INT, k INT NOT NULL)");
     try rejects("ALTER TABLE al ATTACH PARTITION x6 FOR VALUES IN (6)", error.TypeMismatch, attach_probes[1], "al1|al");
     try run("CREATE TABLE x5 (k INT NOT NULL, id INT, v TEXT)");
-    try rejects("ALTER TABLE al ATTACH PARTITION x5 FOR VALUES IN (5)", error.UnsupportedStatement, attach_probes[1], "al1|al");
+    try run("ALTER TABLE al ATTACH PARTITION x5 FOR VALUES IN (5)");
+    try expect(attach_probes[1], "al1|al;x5|al");
+    try run("ALTER TABLE al DETACH PARTITION x5");
+    try expect(attach_probes[1], "al1|al");
     try run("CREATE TABLE xp (id INT, k INT NOT NULL, v TEXT)");
     try run("CREATE TABLE xc () INHERITS (xp)");
     try rejects("ALTER TABLE al ATTACH PARTITION xc FOR VALUES IN (8)", error.WrongObjectType, attach_probes[1], "al1|al;xc|xp");
@@ -1005,6 +1009,7 @@ pub fn main() !void {
     try partitionShapes();
     try satisfiesHashPartition();
     try referencedPartitions();
+    try reorderedPartitions();
     try partitionTrees();
     try partitionIndexes();
     try truncateForeignKeys();
@@ -1533,4 +1538,31 @@ fn referencedPartitions() !void {
     try run("TRUNCATE TABLE rp21 CASCADE");
     try expect(probe, "");
     try expect("SELECT a FROM rp ORDER BY a", "5;25");
+}
+
+/// Partitions that order their columns otherwise (ATTACH PARTITION of an
+/// existing table): rows are routed, checked and stored by column name.
+fn reorderedPartitions() !void {
+    reset();
+    try run("CREATE TABLE op (f1 INT PRIMARY KEY, f2 TEXT) PARTITION BY RANGE (f1)");
+    try run("CREATE TABLE oc1 (f2 TEXT, f1 INT PRIMARY KEY)");
+    try run("CREATE TABLE oc2 (f1 INT PRIMARY KEY, f2 TEXT)");
+    try run("ALTER TABLE op ATTACH PARTITION oc1 FOR VALUES FROM (1) TO (5)");
+    try run("ALTER TABLE op ATTACH PARTITION oc2 FOR VALUES FROM (5) TO (100)");
+    try run("INSERT INTO op SELECT x, x::text FROM generate_series(1, 6) x");
+    try expect("SELECT tableoid::regclass::text, f1, f2 FROM op ORDER BY f1", "oc1|1|1;oc1|2|2;oc1|3|3;oc1|4|4;oc2|5|5;oc2|6|6");
+    try expect("SELECT * FROM oc1 ORDER BY f1", "1|1;2|2;3|3;4|4");
+    try rejectsSaying("INSERT INTO oc1 VALUES ('x', 7)", error.CheckViolation, "new row for relation \"oc1\" violates partition constraint", "Failing row contains (x, 7).", "SELECT COUNT(*) FROM op", "6");
+    try run("UPDATE op SET f1 = 50 WHERE f1 = 2");
+    try expect("SELECT tableoid::regclass::text, f1, f2 FROM op WHERE f2 = '2'", "oc2|50|2");
+    // A sub-partitioned level in yet another order.
+    try run("CREATE TABLE lp (a INT, b TEXT, c TEXT) PARTITION BY LIST (a)");
+    try run("CREATE TABLE lc (b TEXT, c TEXT, a INT) PARTITION BY LIST (b)");
+    try run("CREATE TABLE lg (c TEXT, b TEXT, a INT)");
+    try run("ALTER TABLE lc ATTACH PARTITION lg FOR VALUES IN ('a')");
+    try run("ALTER TABLE lp ATTACH PARTITION lc FOR VALUES IN (1)");
+    try run("INSERT INTO lp VALUES (1, 'a', 'c')");
+    try rejectsSaying("INSERT INTO lp VALUES (1, 'b', 'c')", error.CheckViolation, "no partition of relation \"lc\" found for row", "Partition key of the failing row contains (b) = (b).", "SELECT COUNT(*) FROM lp", "1");
+    try expect("SELECT tableoid::regclass::text, a, b, c FROM lp", "lg|1|a|c");
+    try expect("SELECT * FROM lg", "c|a|1");
 }
