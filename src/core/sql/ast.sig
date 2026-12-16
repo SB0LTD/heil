@@ -1995,6 +1995,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// list (tableddl lane); RESTART and SET GENERATED in the same
             /// list are their own actions.
             identity_options: struct { column: Ident, options: sequence.Options },
+            /// ALTER COLUMN c SET EXPRESSION AS (expression) (PostgreSQL 17).
+            set_expression: struct { column: Ident, expression: Span },
             /// ALTER CONSTRAINT name [NOT] ENFORCED.
             alter_enforced: struct { name: Ident, enforced: bool },
             /// ALTER [COLUMN] c [SET DATA] TYPE t [COLLATE n] [USING expr]

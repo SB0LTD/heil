@@ -879,6 +879,17 @@ fn identityOptionLists() !void {
     try rejects("INSERT INTO mf VALUES (NULL, 2)", error.ForeignKeyViolation, "SELECT count(*) FROM mf", "0");
     try rejects("CREATE TABLE mx(a INET, b INT, FOREIGN KEY (a, b) REFERENCES mp)", error.TypeMismatch, "SELECT count(*) FROM mf", "0");
     try rejects("CREATE TABLE mx(a INT REFERENCES io(zz))", error.ColumnNotFound, "SELECT count(*) FROM mf", "0");
+    // SET EXPRESSION AS: stored columns are computed again, virtual ones
+    // read the new expression.
+    try run("CREATE TABLE ge(a INT, s INT GENERATED ALWAYS AS (a * 2) STORED, v INT GENERATED ALWAYS AS (a + 1) VIRTUAL)");
+    try run("INSERT INTO ge(a) VALUES (1), (5)");
+    try run("ALTER TABLE ge ALTER COLUMN s SET EXPRESSION AS (a * 10)");
+    try run("ALTER TABLE ge ALTER COLUMN v SET EXPRESSION AS (a - 1)");
+    const generated = "SELECT a, s, v FROM ge ORDER BY a";
+    try expect(generated, "1|10|0;5|50|4");
+    try expect("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'ge'::regclass ORDER BY adnum", "(a * 10);(a - 1)");
+    try rejects("ALTER TABLE ge ALTER COLUMN a SET EXPRESSION AS (1)", error.ObjectNotInPrerequisiteState, generated, "1|10|0;5|50|4");
+    try sameState(&.{generated});
 }
 
 pub fn main() !void {

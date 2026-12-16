@@ -1852,6 +1852,16 @@ pub fn Parser(comptime config: types.Config) type {
                         try self.pushAction(&out, action);
                     } else if (self.mode == .standard and self.isWord("SET") and self.identityOptionAhead(try self.peek())) {
                         try self.identityOptionList(&out, name);
+                    } else if (self.mode == .standard and self.isWord("SET") and wordIs(self.source, try self.peek(), "expression")) {
+                        try self.advance();
+                        try self.advance();
+                        try self.expectWord("AS");
+                        try self.expectSymbol(.lparen);
+                        const start = self.tokenStart();
+                        _ = try self.expression();
+                        const span = try self.storedSpan(start);
+                        try self.expectSymbol(.rparen);
+                        try self.pushAction(&out, .{ .set_expression = .{ .column = name, .expression = span } });
                     } else if (try self.takeWord("SET")) {
                         if (try self.takeWord("DEFAULT")) {
                             const start = self.tokenStart();

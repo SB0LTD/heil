@@ -19124,6 +19124,31 @@ pub fn Binder(comptime config: types.Config) type {
                     out.identity_options.restart = true;
                     out.identity_options.restart_value = restart.value;
                 },
+                .set_expression => |*set| {
+                    const position = try alterColumnNamed(context, out, set.column);
+                    const column = &out.columns[position];
+                    if (column.default_kind != .generated) return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not a generated column", .{ column.name.slice(), out.name.slice() }).raise();
+                    if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / SET EXPRESSION must be applied to child tables too", .{}).raise();
+                    if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot alter generation expression of inherited column", .{}).raise();
+                    if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    const text = set.expression.slice(context.source);
+                    if (text.len > config.text_bytes) return error.TextCapacity;
+                    var target = column.*;
+                    target.expression.len = text.len;
+                    @memcpy(target.expression.bytes[0..text.len], text);
+                    _ = try bindExpressionText(context, &target, index, -1);
+                    // The column is computed again for every row (virtual
+                    // columns keep their values in the row too).
+                    if (out.rewrites[position] != none or out.sources[position] == S.added_column) return error.UnsupportedStatement;
+                    var sub = context.*;
+                    sub.source = text;
+                    const parsed = try P.parseExpression(sub.source, context.pool);
+                    const scope = tableScope(&sub, index);
+                    try typeExpr(&sub, &scope, parsed);
+                    out.rewrites[position] = try assignment(&sub, parsed, &target);
+                    out.rewrite_spans[position] = set.expression;
+                    column.* = target;
+                },
                 .identity_options => |*set| {
                     const position = try alterColumnNamed(context, out, set.column);
                     switch (out.columns[position].default_kind) {
