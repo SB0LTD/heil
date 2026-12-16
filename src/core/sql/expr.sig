@@ -792,17 +792,17 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .to_regrole, .regrole_in => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const lookup = hook.role_lookup orelse return error.UnsupportedStatement;
-                    const oid = try lookup(hook.ptr, first.text.slice(), n.func == .regrole_in) orelse return .null_value;
+                    const lookup = hook.reg_lookup orelse return error.UnsupportedStatement;
+                    const oid = try lookup(hook.ptr, @intFromEnum(ast.Reg.regrole), first.text.slice(), n.func == .regrole_in) orelse return .null_value;
                     return .{ .integer = oid };
                 },
                 .regrole_out => {
                     if (first.integer == 0) return textCell("-");
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const name = hook.role_name orelse return error.UnsupportedStatement;
+                    const name = hook.reg_name orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
                     if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
-                    const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    const length = try name(hook.ptr, @intFromEnum(ast.Reg.regrole), @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
                     return textCell(buffer[0..length]);
                 },
                 .regnamespace_out => {
@@ -2170,8 +2170,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const length = try eval(ctx, node(ctx, n.b).next);
                     if (descriptor == .null_value or length == .null_value) return .null_value;
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const call = hook.large_object_truncate orelse return error.UnsupportedStatement;
-                    return .{ .integer = try call(hook.ptr, @intCast(descriptor.integer), length.integer) };
+                    const call = hook.large_object_function orelse return error.UnsupportedStatement;
+                    const function: u32 = if (n.func == .lo_truncate) 1004 else 3172;
+                    const numbers: [3]i64 = .{ descriptor.integer, length.integer, 0 };
+                    var empty: [0]u8 = .{};
+                    return .{ .integer = try call(hook.ptr, function, numbers, empty[0..], empty[0..]) };
                 },
                 .lo_from_bytea, .lo_get => {
                     const a = try eval(ctx, n.b);

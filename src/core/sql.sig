@@ -862,7 +862,7 @@ pub fn Database(comptime config: Config) type {
                         .regclass => if (hook.relation_display_name) |name| try name(hook.ptr, oid, out) else null,
                         .regnamespace => if (hook.namespace_name) |name| try name(hook.ptr, oid, out) else null,
                         .regprocedure => if (hook.procedure_name) |name| try name(hook.ptr, oid, out) else null,
-                        .regrole => if (hook.role_name) |name| try name(hook.ptr, oid, out) else null,
+                        .regrole => if (hook.reg_name) |name| try name(hook.ptr, @intFromEnum(ast.Reg.regrole), oid, out) else null,
                         .regoper, .regoperator, .regcollation, .regconfig, .regdictionary => if (hook.reg_name) |name| try name(hook.ptr, @intFromEnum(regOfRepresentation(kind)), oid, out) else null,
                         else => null,
                     };
@@ -8909,6 +8909,11 @@ pub fn Database(comptime config: Config) type {
         fn largeObjectFunctionCall(ptr: *anyopaque, function: u32, numbers: [3]i64, bytes: []const u8, output: []u8) Error!i64 {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const slot = self.seq_slot;
+            // lo_truncate / lo_truncate64 (pg_proc 1004 / 3172).
+            if (function == 1004 or function == 3172) {
+                const fd = std.math.cast(i32, numbers[0]) orelse return error.UndefinedObject;
+                return @as(i64, try truncateLargeObject(ptr, fd, numbers[1]));
+            }
             const op = large_object_command.Function.fromOid(function) orelse return error.UnsupportedStatement;
             const writes = switch (op) {
                 .lowrite, .lo_put => true,
@@ -19193,8 +19198,9 @@ pub fn Database(comptime config: Config) type {
         /// is an operator name); otherwise the object the text names.
         /// Without `strict` (to_regoper, ...) a soft failure is NULL.
         fn postgresRegLookup(ptr: *anyopaque, kind: u8, raw: []const u8, strict: bool) Error!?u32 {
-            const self: *Self = @ptrCast(@alignCast(ptr));
             const reg: ast.Reg = @enumFromInt(kind);
+            if (reg == .regrole) return postgresRoleLookup(ptr, raw, strict);
+            const self: *Self = @ptrCast(@alignCast(ptr));
             const text = std.mem.trim(u8, raw, " \t\r\n");
             const operator = reg == .regoper or reg == .regoperator;
             if (!(operator and text.len == 1 and text[0] == '-')) {
@@ -19376,8 +19382,9 @@ pub fn Database(comptime config: Config) type {
         /// The output functions of the security lane's reg types; null
         /// (the number) when no object has the OID.
         fn postgresRegName(ptr: *anyopaque, kind: u8, oid: u32, out: []u8) Error!?usize {
-            const self: *Self = @ptrCast(@alignCast(ptr));
             const reg: ast.Reg = @enumFromInt(kind);
+            if (reg == .regrole) return postgresRoleName(ptr, oid, out);
+            const self: *Self = @ptrCast(@alignCast(ptr));
             var writer: ContextWriter = .{ .out = out };
             switch (reg) {
                 .regoper, .regoperator => {
@@ -25844,7 +25851,7 @@ pub fn Database(comptime config: Config) type {
         /// and regtype text; the Store's wire session has no statement
         /// hooks then; S071, B11 wave 5).
         pub fn installOutputHooks(self: *Self) void {
-            self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .role_name = &postgresRoleName, .reg_name = &postgresRegName };
+            self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .reg_name = &postgresRegName };
             self.session.sequences = &self.output_hook;
             // Enum labels format after the statement too (domains lane).
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
@@ -25852,7 +25859,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_function = &largeObjectFunctionCall, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_function = &largeObjectFunctionCall, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_ancestors = &postgresPartitionAncestors, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();

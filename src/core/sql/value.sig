@@ -212,10 +212,10 @@ pub const LargeObjectFileHook = struct {
 
 pub const SequenceHook = struct {
     large_object_file: ?LargeObjectFileHook = null,
-    large_object_truncate: ?*const fn (ptr: *anyopaque, fd: i32, length: i64) Error!i32 = null,
     /// lo_open, lo_close, loread, lowrite, lo_lseek[64], lo_tell[64] and
-    /// lo_put by pg_proc OID: the numeric arguments in order, the bytea
-    /// one in `bytes`; loread's bytes go to `output` (the count returns).
+    /// lo_put by pg_proc OID (lo_truncate / lo_truncate64 too): the
+    /// numeric arguments in order, the bytea one in `bytes`; loread's
+    /// bytes go to `output` (the count returns).
     large_object_function: ?*const fn (ptr: *anyopaque, function: u32, numbers: [3]i64, bytes: []const u8, output: []u8) Error!i64 = null,
     large_object: ?*const fn (ptr: *anyopaque, create: bool, oid: u32) Error!u32 = null,
     large_object_data: ?*const fn (ptr: *anyopaque, operation: LargeObjectData, oid: u32, offset: i64, input: []const u8, output: []u8, requested: ?usize) Error!usize = null,
@@ -258,10 +258,8 @@ pub const SequenceHook = struct {
     procedure_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
     procedure_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// regrolein / to_regrole and regroleout (RamSQL 0.5.0 roles).
-    role_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
-    role_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
-    /// regoper / regoperator / regcollation / regconfig / regdictionary
-    /// input and output (security lane); `kind` is the ast.Reg ordinal.
+    /// regrole / regoper / regoperator / regcollation / regconfig /
+    /// regdictionary input and output; `kind` is the ast.Reg ordinal.
     reg_lookup: ?*const fn (ptr: *anyopaque, kind: u8, text: []const u8, strict: bool) Error!?u32 = null,
     reg_name: ?*const fn (ptr: *anyopaque, kind: u8, oid: u32, out: []u8) Error!?usize = null,
     routine_lookup: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
