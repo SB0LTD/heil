@@ -816,8 +816,39 @@ fn relationSettings() !void {
     try rejects("CREATE UNLOGGED TABLE pu(a INT) PARTITION BY RANGE (a)", error.UnsupportedStatement, options, "NULL");
 }
 
+// ---- WITHOUT OVERLAPS keys (tableddl lane) -----------------------------------
+
+fn withoutOverlaps() !void {
+    reset();
+    const probe = "SELECT count(*) FROM pg_class WHERE relname LIKE 'tr%'";
+    try rejects("CREATE TABLE tr(v daterange, CONSTRAINT tr_pk PRIMARY KEY (v WITHOUT OVERLAPS))", error.Syntax, probe, "0");
+    try rejects("CREATE TABLE tr(id int4range, v TEXT, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.TypeMismatch, probe, "0");
+    try rejects("CREATE TABLE tr(id INT, v int4range, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.UndefinedObject, probe, "0");
+    try run("CREATE TABLE tr(id int4range, v int4range, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))");
+    const definition = "SELECT contype, conperiod, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tr_pk'";
+    try expect(definition, "p|t|PRIMARY KEY (id, v WITHOUT OVERLAPS)");
+    try expect("SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = 'tr'::regclass AND attnum > 0 ORDER BY attnum", "id|t;v|t");
+    try expect("SELECT i.indisunique, i.indisprimary, i.indisexclusion, pg_get_indexdef(i.indexrelid) FROM pg_index i WHERE i.indrelid = 'tr'::regclass",
+        "t|t|t|CREATE UNIQUE INDEX tr_pk ON public.tr USING gist (id, v)");
+    try run("INSERT INTO tr VALUES ('[1,2)', '[1,5)'), ('[1,2)', '[5,9)'), ('[2,3)', '[1,5)')");
+    const rows_probe = "SELECT count(*) FROM tr";
+    try rejects("INSERT INTO tr VALUES ('[1,2)', '[4,6)')", error.ExclusionViolation, rows_probe, "3");
+    try rejects("INSERT INTO tr VALUES ('[3,4)', 'empty')", error.CheckViolation, rows_probe, "3");
+    try rejects("INSERT INTO tr VALUES ('[3,4)', NULL)", error.NotNullViolation, rows_probe, "3");
+    try sameState(&.{ definition, "SELECT * FROM tr ORDER BY 1, 2" });
+    // ADD CONSTRAINT over existing rows.
+    try run("CREATE TABLE tr2(id int4range, v int4range)");
+    try run("INSERT INTO tr2 VALUES ('[1,2)', '[1,5)'), ('[1,2)', '[3,9)')");
+    try rejects("ALTER TABLE tr2 ADD CONSTRAINT tr2_uq UNIQUE (id, v WITHOUT OVERLAPS)", error.ExclusionViolation, "SELECT count(*) FROM pg_constraint WHERE conname = 'tr2_uq'", "0");
+    try run("DELETE FROM tr2 WHERE v = '[3,9)'");
+    try run("ALTER TABLE tr2 ADD CONSTRAINT tr2_uq UNIQUE (id, v WITHOUT OVERLAPS)");
+    try expect("SELECT contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tr2_uq'", "u|UNIQUE (id, v WITHOUT OVERLAPS)");
+    try sameState(&.{"SELECT contype, conperiod FROM pg_constraint WHERE conname = 'tr2_uq'"});
+}
+
 pub fn main() !void {
     try relationSettings();
+    try withoutOverlaps();
     try alterColumnType();
     try alterTypeTransactions();
     try craftedRewrites();

@@ -1425,6 +1425,12 @@ pub fn Ast(comptime config: types.Config) type {
             /// Parser only: a table-level NOT NULL on this column (the
             /// callers turn it into a NotNullDef).
             not_null_column: ?Ident = null,
+            /// PRIMARY KEY / UNIQUE (..., last WITHOUT OVERLAPS) and FOREIGN
+            /// KEY (..., PERIOD last) REFERENCES t (..., PERIOD last)
+            /// (PostgreSQL 18 temporal keys; tableddl lane).
+            without_overlaps: bool = false,
+            period: bool = false,
+            ref_period: bool = false,
         };
 
         /// LIKE source [INCLUDING | EXCLUDING option ...] inside CREATE TABLE:

@@ -759,6 +759,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// (pg_constraint.conislocal false; coninhcount is derived from
             /// the current parents). Definition format 11, flag bit 7.
             inherited: bool = false,
+            /// An EXCLUDE constraint that is a PRIMARY KEY ('p') or UNIQUE
+            /// ('u') constraint WITHOUT OVERLAPS (PostgreSQL 18; tableddl
+            /// lane): its last column is the period (operator `&&`), the
+            /// others `=`. Change log: bit 4 / 5 of the first operator byte.
+            period: u8 = 0,
 
             pub fn keyColumns(self: *const Constraint) []const ColumnNumber {
                 return self.columns[0..self.column_count];

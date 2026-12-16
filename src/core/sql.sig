@@ -20495,6 +20495,7 @@ pub fn Database(comptime config: Config) type {
 
             /// pg_class.relam (0: btree; B11 wave 7 adds gin and the rest).
             fn accessMethod(self: *const IndexEntry) u32 {
+                if (self.exclusion()) return index_catalog.methodOid(.gist, false);
                 const index = self.index orelse return 0;
                 if (!index.hash and index.method == 0) return 0;
                 return index_catalog.methodOid(@enumFromInt(index.method), index.hash);
@@ -20502,7 +20503,14 @@ pub fn Database(comptime config: Config) type {
 
             /// The access method and operator class of key `position`.
             fn method(self: *const IndexEntry) index_catalog.Method {
+                if (self.exclusion()) return .gist;
                 return if (self.index) |index| @enumFromInt(index.method) else .btree;
+            }
+
+            /// An EXCLUDE (or WITHOUT OVERLAPS) constraint's index.
+            fn exclusion(self: *const IndexEntry) bool {
+                const constraint = self.constraint orelse return false;
+                return constraint.kind == .exclusion;
             }
 
             fn opclass(self: *const IndexEntry, position: usize) index_catalog.Opclass {
@@ -20556,9 +20564,12 @@ pub fn Database(comptime config: Config) type {
                     const position = step - 1;
                     if (position < table.constraint_count) {
                         const constraint = &table.constraints[position];
-                        if (constraint.kind != .unique) continue;
+                        if (constraint.kind != .unique and constraint.kind != .exclusion) continue;
                         const oid = index_catalog.uniqueIndexOid(constraint.oid);
                         if (oid == 0) continue;
+                        // An EXCLUDE constraint's gist index; a WITHOUT
+                        // OVERLAPS key's is unique (tableddl lane).
+                        if (constraint.kind == .exclusion) return .{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint, .primary = constraint.period == 'p', .unique = constraint.period != 0 };
                         return .{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint };
                     }
                     const secondary = position - table.constraint_count;
@@ -20694,7 +20705,7 @@ pub fn Database(comptime config: Config) type {
             const width = entry.width();
             try sink.add(&.{
                 intCell(entry.oid), intCell(table.oid), intCell(@intCast(width)), intCell(@intCast(entry.keys.len)),
-                boolCell(entry.unique), boolCell(entry.nullsNotDistinct()), boolCell(entry.primary), boolCell(false),
+                boolCell(entry.unique), boolCell(entry.nullsNotDistinct()), boolCell(entry.primary), boolCell(entry.exclusion()),
                 boolCell(!entry.deferrable()), boolCell(self.namedSetting(table.oid, rel_settings.cluster_key, entry.name)), boolCell(true), boolCell(false),
                 boolCell(true), boolCell(true), boolCell(self.namedSetting(table.oid, rel_settings.replica_index_key, entry.name)),
                 try vectorCell(.smallint, keys[0..width], &key_cell), try vectorCell(.oid, collations[0..entry.keys.len], &collation_cell),
@@ -20807,7 +20818,7 @@ pub fn Database(comptime config: Config) type {
             }
             text.ident(table.name.slice());
             text.add(" USING ");
-            text.ident(if (index) |secondary| index_catalog.methodName(@enumFromInt(secondary.method), secondary.hash) else "btree");
+            text.ident(if (index) |secondary| index_catalog.methodName(@enumFromInt(secondary.method), secondary.hash) else if (entry.exclusion()) "gist" else "btree");
             text.add(" (");
             var expressions = if (index) |secondary| secondary.expressions.slice() else &.{};
             for (keys, 0..) |column, position| {
@@ -21127,13 +21138,14 @@ pub fn Database(comptime config: Config) type {
         /// noinline: its operator-vector texts stay out of the catalog
         /// fill frames (the 4 MiB stack gate's fillSchemaViewRows chain).
         noinline fn constraintRow(self: *const Self, sink: *X.RowSink, table: *const S.Table, oid: u32, name: []const u8, constraint: ?*const S.Constraint, kind: S.ConstraintKind, snapshot: Snapshot, pool: *A.Pool) Error!void {
-            const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => 'x' };
+            const period: u8 = if (constraint) |item| (if (kind == .exclusion) item.period else 0) else 0;
+            const label: u8 = switch (kind) { .check => 'c', .unique => 'u', .primary => 'p', .foreign => 'f', .exclusion => if (period != 0) period else 'x' };
             const deferrable = if (constraint) |item| item.deferrable else false;
             const deferred = if (constraint) |item| item.initially_deferred else false;
             const validated = if (constraint) |item| !item.not_valid and !item.not_enforced else true;
             const enforced = if (constraint) |item| !item.not_enforced else true;
             const foreign = if (kind == .foreign) constraint else null;
-            const index = if (kind == .primary) S.primaryIndexOid(table) else if (foreign) |item| self.referencedConstraintIndex(item, snapshot) else if (kind == .unique) index_catalog.uniqueIndexOid(constraint.?.oid) else 0;
+            const index = if (kind == .primary) S.primaryIndexOid(table) else if (foreign) |item| self.referencedConstraintIndex(item, snapshot) else if (kind == .unique or kind == .exclusion) index_catalog.uniqueIndexOid(constraint.?.oid) else 0;
             var key_buffer: [config.columns]S.ColumnNumber = undefined;
             const keys: []const S.ColumnNumber = switch (kind) {
                 .primary => primaryColumns(table, &key_buffer),
@@ -21162,7 +21174,7 @@ pub fn Database(comptime config: Config) type {
                 .{ .pg_internal_char = if (foreign) |item| foreignActionCode(item.on_update)[0] else ' ' },
                 .{ .pg_internal_char = if (foreign) |item| foreignActionCode(item.on_delete)[0] else ' ' },
                 .{ .pg_internal_char = if (foreign) |item| (if (item.match_full) 'f' else 's') else ' ' },
-                boolCell(local), intCell(inherited_count), boolCell(no_inherit), boolCell(false),
+                boolCell(local), intCell(inherited_count), boolCell(no_inherit), boolCell(period != 0),
                 try attnumArray(keys), if (foreign) |item| try attnumArray(item.refColumns()) else .null_value,
                 if (foreign) |item| try self.equalityOperators(table, item, .pf, snapshot, &pf) else .null_value,
                 if (foreign) |item| try self.equalityOperators(table, item, .pp, snapshot, &pp) else .null_value,
@@ -22001,9 +22013,27 @@ pub fn Database(comptime config: Config) type {
                         text.add(foreignActionText(item.on_delete));
                     }
                 },
-                // The original exclusion definition does not retain the
-                // chosen access method, so it cannot be reconstructed yet.
-                .exclusion => return error.UnsupportedStatement,
+                // WITHOUT OVERLAPS keys (tableddl lane); other EXCLUDE
+                // constraints as gist ones (the access method is not kept).
+                .exclusion => {
+                    const item = constraint.?;
+                    if (item.period != 0) {
+                        text.add(if (item.period == 'p') "PRIMARY KEY (" else "UNIQUE (");
+                        for (item.keyColumns(), 0..) |column, position| {
+                            if (position != 0) text.add(", ");
+                            text.ident(table.columns[column].name.slice());
+                        }
+                        text.add(" WITHOUT OVERLAPS)");
+                    } else {
+                        text.add("EXCLUDE USING gist (");
+                        for (item.keyColumns(), item.operators[0..item.column_count], 0..) |column, operator, position| {
+                            if (position != 0) text.add(", ");
+                            text.ident(table.columns[column].name.slice());
+                            text.add(if (operator == .overlap) " WITH &&" else " WITH =");
+                        }
+                        text.add(")");
+                    }
+                },
             }
             if (constraint) |item| {
                 if (item.deferrable) text.add(" DEFERRABLE");
@@ -23427,9 +23457,14 @@ pub fn Database(comptime config: Config) type {
                 // An added EXCLUDE constraint over the existing rows.
                 for (table.constraints[0..table.constraint_count], 0..) |*constraint, position| {
                     if (constraint.kind != .exclusion or !alter.check_constraint[position]) continue;
+                    if (constraint.period != 0) {
+                        const period = constraint.columns[constraint.column_count - 1];
+                        if (range_eval_module.RangeEval(config, E).emptyValue(&cells[period]))
+                            return self.raiseWith(error.CheckViolation).message("empty WITHOUT OVERLAPS value found in column \"{s}\" in relation \"{s}\"", .{ table.columns[period].name.slice(), table.name.slice() }).raise();
+                    }
                     switch (try exclusionCheck(table, constraint, cells, @intCast(row), snap)) {
                         .free, .wait => {},
-                        .taken => return error.ExclusionViolation,
+                        .taken => |other| return self.exclusionCreateViolation(table, constraint, cells, other),
                     }
                 }
                 // An added FOREIGN KEY: every existing row must reference a row.
@@ -23880,10 +23915,23 @@ pub fn Database(comptime config: Config) type {
 
         /// check_exclusion_or_unique_constraint's 23P01.
         noinline fn exclusionViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, existing: u32) Error {
-            _ = self.raiseWith(error.ExclusionViolation).message("conflicting key value violates exclusion constraint \"{s}\"", .{constraint.name.slice()});
+            return self.exclusionReport(table, constraint, cells, existing, false);
+        }
+
+        /// ADD CONSTRAINT over existing rows (check_exclusion_constraint
+        /// while building the index).
+        noinline fn exclusionCreateViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, existing: u32) Error {
+            return self.exclusionReport(table, constraint, cells, existing, true);
+        }
+
+        fn exclusionReport(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, existing: u32, creating: bool) Error {
+            if (creating)
+                _ = self.raiseWith(error.ExclusionViolation).message("could not create exclusion constraint \"{s}\"", .{constraint.name.slice()})
+            else
+                _ = self.raiseWith(error.ExclusionViolation).message("conflicting key value violates exclusion constraint \"{s}\"", .{constraint.name.slice()});
             self.messages.put(.detail, "Key ");
             self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
-            self.messages.append(.detail, " conflicts with existing key (");
+            self.messages.append(.detail, if (creating) " conflicts with key (" else " conflicts with existing key (");
             for (constraint.keyColumns(), 0..) |column, index| {
                 if (index != 0) self.messages.append(.detail, ", ");
                 self.messages.appendPrint(.detail, "{f}", .{messages.ident(table.columns[column].name.slice())});
@@ -24048,6 +24096,13 @@ pub fn Database(comptime config: Config) type {
             for (table.constraints[0..table.constraint_count]) |*constraint| {
                 if (constraint.kind != .exclusion) continue;
                 if (old) |previous| if (!S.keyChanged(constraint, previous, cells)) continue;
+                // WITHOUT OVERLAPS keys refuse an empty period (PostgreSQL
+                // ExecWithoutOverlapsNotEmpty, 23514; tableddl lane).
+                if (constraint.period != 0) {
+                    const period = constraint.columns[constraint.column_count - 1];
+                    if (range_eval_module.RangeEval(config, E).emptyValue(&cells[period]))
+                        return self.raiseWith(error.CheckViolation).message("empty WITHOUT OVERLAPS value found in column \"{s}\" in relation \"{s}\"", .{ table.columns[period].name.slice(), table.name.slice() }).raise();
+                }
                 if (constraint.deferrable) {
                     self.txs[slot].deferred_checks = true;
                     continue;

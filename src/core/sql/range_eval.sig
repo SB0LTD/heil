@@ -48,6 +48,11 @@ pub fn RangeEval(comptime config: types.Config, comptime E: type) type {
             };
         }
 
+        /// An empty range value (WITHOUT OVERLAPS keys refuse it).
+        pub fn emptyValue(cell: *const V.Cell) bool {
+            return cell.* == .range and R.decode(cell.range.slice()).empty;
+        }
+
         /// A boolean range operator over non-NULL operands; @> and <@ take
         /// an element on the non-range side.
         pub fn predicate(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!bool {

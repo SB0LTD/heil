@@ -935,7 +935,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         try writer.int(u8, @intFromEnum(constraint.on_delete));
                         try writer.int(u8, @intFromEnum(constraint.on_update));
                     },
-                    .exclusion => for (constraint.operators[0..constraint.column_count]) |operator| try writer.int(u8, @intFromEnum(operator)),
+                    .exclusion => for (constraint.operators[0..constraint.column_count], 0..) |operator, position| {
+                        const period: u8 = if (position != 0) 0 else switch (constraint.period) { 'p' => 0x10, 'u' => 0x20, else => 0 };
+                        try writer.int(u8, @intFromEnum(operator) | period);
+                    },
                     else => {},
                 }
             }
@@ -2550,8 +2553,14 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     },
                     .exclusion => {
                         if (constraint.column_count == 0 or text_len != 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
-                        for (constraint.operators[0..constraint.column_count]) |*operator| {
-                            const code = try reader.int(u8);
+                        for (constraint.operators[0..constraint.column_count], 0..) |*operator, position| {
+                            var code = try reader.int(u8);
+                            // WITHOUT OVERLAPS keys (tableddl lane).
+                            if (position == 0 and code & 0x30 != 0) {
+                                if (code & 0x30 == 0x30 or constraint.column_count < 2) return error.InvalidChangeRecord;
+                                constraint.period = if (code & 0x10 != 0) 'p' else 'u';
+                                code &= 0x0f;
+                            }
                             if (code < 1 or code > 2) return error.InvalidChangeRecord;
                             operator.* = @enumFromInt(code);
                         }

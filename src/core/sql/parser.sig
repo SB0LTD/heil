@@ -3510,7 +3510,21 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.lparen);
             while (true) {
                 if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                // FOREIGN KEY (..., PERIOD column) (PostgreSQL 18).
+                if (out.kind == .foreign and out.columns.len != 0 and self.rawWord("period")) {
+                    try self.advance();
+                    out.period = true;
+                    try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                    break;
+                }
                 try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                // PRIMARY KEY / UNIQUE (..., column WITHOUT OVERLAPS).
+                if ((out.kind == .primary or out.kind == .unique) and self.rawWord("without") and wordIs(self.source, try self.peek(), "overlaps")) {
+                    try self.advance();
+                    try self.advance();
+                    out.without_overlaps = true;
+                    break;
+                }
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);

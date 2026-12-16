@@ -20316,6 +20316,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 var name2: [256]u8 = undefined;
                 var name2_len: usize = 0;
+                if (definition.without_overlaps) try bindWithoutOverlaps(context, definition, out, &entry);
                 switch (definition.kind) {
                     .check => {
                         const text = definition.expression.slice(context.source);
@@ -20351,7 +20352,9 @@ pub fn Binder(comptime config: types.Config) type {
                     .primary => {
                         if (definition.deferrable) return error.UnsupportedStatement;
                         for (entry.keyColumns()) |column| out.columns[column].not_null = true;
-                        if (entry.column_count == 1) {
+                        if (entry.period != 0) {
+                            for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                        } else if (entry.column_count == 1) {
                             for (columns, 0..) |*column, index| if (column.primary_key and index != entry.columns[0]) return error.InvalidTableDefinition;
                             out.columns[entry.columns[0]].primary_key = true;
                             if (definition.name == null and !retain_single_primary) continue;
@@ -20396,6 +20399,32 @@ pub fn Binder(comptime config: types.Config) type {
                 out.constraints[out.constraint_count.*] = entry;
                 out.constraint_count.* += 1;
             }
+        }
+
+        /// PRIMARY KEY / UNIQUE (..., period WITHOUT OVERLAPS) (PostgreSQL
+        /// 18; tableddl lane): an exclusion constraint with `=` on the
+        /// leading columns and `&&` on the period, kept as the key kind.
+        fn bindWithoutOverlaps(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint) Error!void {
+            if (entry.column_count < 2) return fail(context, error.Syntax).message("constraint using WITHOUT OVERLAPS needs at least two columns", .{}).raise();
+            for (entry.keyColumns(), 0..) |column, position| {
+                const ty = types.typeOfData(out.columns[column].data_type);
+                const last = position + 1 == entry.column_count;
+                const gist_class = IC.defaultClass(.gist, false, ty);
+                if (last) {
+                    if (!types.isRange(ty) and gist_class != 10082) return fail(context, error.TypeMismatch).message("column \"{s}\" in WITHOUT OVERLAPS is not a range or multirange type", .{out.columns[column].name.slice()}).raise();
+                    entry.operators[position] = .overlap;
+                } else {
+                    if (gist_class == 0) {
+                        var type_name_buffer: [64]u8 = undefined;
+                        return fail(context, error.UndefinedObject).message("data type {s} has no default operator class for access method \"gist\"", .{typeNameText(ty, &type_name_buffer)})
+                            .hint("You must specify an operator class for the index or define a default operator class for the data type.", .{}).raise();
+                    }
+                    entry.operators[position] = .equal;
+                }
+            }
+            if (definition.nulls_not_distinct) return error.UnsupportedStatement;
+            entry.period = if (definition.kind == .primary) 'p' else 'u';
+            entry.kind = .exclusion;
         }
 
         fn inheritedCheck(out: *const TableDraft, name: []const u8) ?*S.Constraint {
