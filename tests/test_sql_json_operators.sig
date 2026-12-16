@@ -319,6 +319,17 @@ fn regressionLane() !void {
     try fails("SELECT i FROM jsonb_populate_record(NULL::jdrec, '{\"i\": null}') q", error.NotNullViolation, "domain jdom_nn does not allow null values", null, null);
     try fails("SELECT a FROM jsonb_populate_record(NULL::jdrec, '{\"i\": 1, \"a\": [1, 2, 3, 4]}') q", error.CheckViolation, "value for domain jdom_a3 violates check constraint \"jdom_a3_check\"", null, null);
     try rejects("DROP DOMAIN jdom_nn", error.DependentObjects);
+    // jsonb_populate_record_valid: field errors caught softly.
+    try db.execute("CREATE TYPE jvc2 AS (a char(2))", &result);
+    try db.execute("CREATE TYPE jvia AS (a int[])", &result);
+    try row("SELECT jsonb_populate_record_valid(NULL::jvc2, '{\"a\": \"aaa\"}')::text AS value", "false", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jvc2, '{\"a\": \"aa\"}')::text AS value", "true", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jvia, '{\"a\": 43.2}')::text AS value", "false", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jvia, '{\"a\": [[1], [2, 3]]}')::text AS value", "false", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jdrec, '{\"i\": null}')::text AS value", "false", .text);
+    try row("SELECT jsonb_populate_record_valid(NULL::jdrec, '{\"i\": 1}')::text AS value", "true", .text);
+    try db.execute("DROP TYPE jvc2", &result);
+    try db.execute("DROP TYPE jvia", &result);
     // `AS (column definition list)` with no alias.
     try row("SELECT x::text || coalesce(y::text, '-') AS value FROM json_populate_record(null::record, '{\"x\": 776}') AS (x int, y int)", "776-", .text);
     try row("SELECT count(*)::text AS value FROM jsonb_populate_recordset(null::record, '[]') AS (x int, y int)", "0", .text);

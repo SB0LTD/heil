@@ -19,6 +19,7 @@ const value_module = @import("value.sig");
 const jsonb = @import("jsonb.sig");
 const strings = @import("functions_string.sig");
 const catalog_objects = @import("catalog_objects.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -29,6 +30,9 @@ pub const SetFn = enum(u8) {
     jsonb_to_record, jsonb_to_recordset, json_to_record, json_to_recordset,
     jsonb_populate_record, jsonb_populate_recordset, json_populate_record, json_populate_recordset,
     string_to_table,
+    /// jsonb_populate_record_valid(anyelement, jsonb) -> boolean: whether
+    /// populate_record succeeds, its field errors caught softly.
+    jsonb_populate_record_valid,
     _,
 };
 
@@ -39,6 +43,7 @@ const names = [_][]const u8{
     "jsonb_to_record",      "jsonb_to_recordset",        "json_to_record",      "json_to_recordset",
     "jsonb_populate_record", "jsonb_populate_recordset", "json_populate_record", "json_populate_recordset",
     "string_to_table",
+    "jsonb_populate_record_valid",
 };
 
 pub fn lookup(name: []const u8) ?SetFn {
@@ -80,7 +85,7 @@ pub fn shape(f: SetFn) Shape {
 pub fn binary(f: SetFn) bool {
     return switch (f) {
         .jsonb_array_elements, .jsonb_array_elements_text, .jsonb_each, .jsonb_each_text, .jsonb_object_keys,
-        .jsonb_to_record, .jsonb_to_recordset, .jsonb_populate_record, .jsonb_populate_recordset => true,
+        .jsonb_to_record, .jsonb_to_recordset, .jsonb_populate_record, .jsonb_populate_recordset, .jsonb_populate_record_valid => true,
         else => false,
     };
 }
@@ -93,7 +98,7 @@ pub fn asText(f: SetFn) bool {
 /// Returns a set (proretset): to_record and populate_record return one row.
 pub fn returnsSet(f: SetFn) bool {
     return switch (f) {
-        .jsonb_to_record, .json_to_record, .jsonb_populate_record, .json_populate_record => false,
+        .jsonb_to_record, .json_to_record, .jsonb_populate_record, .json_populate_record, .jsonb_populate_record_valid => false,
         else => true,
     };
 }
@@ -104,7 +109,8 @@ pub fn valueType(f: SetFn) ast.Type {
     return if (binary(f)) .jsonb else .json;
 }
 
-/// pg_proc rows (catalog.sig): OIDs of PostgreSQL 18.
+/// pg_proc OIDs of PostgreSQL 18 (the functions before
+/// jsonb_populate_record_valid).
 pub const proc_oids = [_]u32{ 3219, 3465, 3255, 3256, 3208, 3932, 3258, 3259, 3931, 3957, 3490, 3491, 3204, 3205, 3209, 3475, 3960, 3961, 6160 };
 
 pub fn Rows(comptime config: types.Config, comptime E: type) type {
@@ -242,6 +248,16 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 }
             };
             var result: V.Cell = .null_value;
+            if (f == .jsonb_populate_record_valid) {
+                // Soft errors (populate_record_field's escontext): data
+                // exceptions and domain violations make it false.
+                compositeValues(ctx, call, f, Capture{ .context = &result, .row = Capture.keep }) catch |err| {
+                    if (messages.softInputState(err) == null) return err;
+                    if (ctx.session.report) |report| if (report.describes(err)) report.reset();
+                    return .{ .boolean = false };
+                };
+                return .{ .boolean = true };
+            }
             try compositeValues(ctx, call, f, Capture{ .context = &result, .row = Capture.keep });
             return result;
         }

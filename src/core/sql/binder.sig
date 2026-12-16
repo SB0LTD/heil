@@ -3446,7 +3446,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const second_ty = context.node(second).ty;
                     if (second_ty != .unknown and !value.castable(second_ty, document, .implicit)) return error.UndefinedFunction;
                     context.node(n.b).next = try convert(context, second, document, -1, .implicit);
-                    n.ty = .record;
+                    n.ty = if (f == .jsonb_populate_record_valid) .boolean else .record;
                     n.typmod = base.typmod;
                     // A domain over a composite type: the result is the
                     // domain (populate_record's anyelement), checked.
