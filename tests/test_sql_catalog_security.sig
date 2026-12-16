@@ -2316,7 +2316,48 @@ fn objectDescriptions() !void {
     try run("DROP SCHEMA od_s CASCADE");
 }
 
+/// Policies whose expressions read a view (the view's rows as its owner
+/// sees them), and recursion through a view back to the policy's table.
+fn viewPolicies() !void {
+    try run("CREATE TABLE vp_allowed (name TEXT)");
+    try run("INSERT INTO vp_allowed VALUES ('one'), ('three')");
+    try run("CREATE VIEW vp_names AS SELECT name FROM vp_allowed");
+    try run("CREATE TABLE vp_data (id INTEGER, name TEXT)");
+    try run("INSERT INTO vp_data VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("CREATE ROLE vp_reader");
+    try run("GRANT SELECT ON vp_data, vp_names TO vp_reader");
+    try run("ALTER TABLE vp_data ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY vp_p ON vp_data USING (name IN (SELECT name FROM vp_names))");
+    try as("vp_reader");
+    try expect("SELECT id FROM vp_data ORDER BY id", "1;3");
+    // The view reads its table with its owner's privileges.
+    try fails("SELECT name FROM vp_allowed", error.InsufficientPrivilege);
+    try as("ramsql");
+    try same(try query(&replica, "SELECT count(*) FROM pg_policy WHERE polname = 'vp_p'"), "1");
+    // A view over the policy's own table makes the policy recursive when
+    // its owner is subject to row security (a superuser owner bypasses it).
+    try run("CREATE VIEW vp_loop AS SELECT name FROM vp_data");
+    try run("CREATE ROLE vp_owner");
+    try run("GRANT SELECT ON vp_data, vp_names TO vp_owner");
+    try run("ALTER VIEW vp_loop OWNER TO vp_owner");
+    try run("CREATE POLICY vp_q ON vp_data USING (name IN (SELECT name FROM vp_loop))");
+    try run("GRANT SELECT ON vp_loop TO vp_reader");
+    try as("vp_reader");
+    try failsMessage("SELECT id FROM vp_data", error.InvalidObjectDefinition, "infinite recursion detected in policy for relation \"vp_data\"");
+    try as("ramsql");
+    try run("DROP POLICY vp_q ON vp_data");
+    try run("DROP VIEW vp_loop");
+    try run("DROP OWNED BY vp_owner");
+    try run("DROP ROLE vp_owner");
+    try run("DROP POLICY vp_p ON vp_data");
+    try run("DROP TABLE vp_data");
+    try run("DROP VIEW vp_names");
+    try run("DROP TABLE vp_allowed");
+    try run("DROP ROLE vp_reader");
+}
+
 pub fn main() !void {
+    try viewPolicies();
     try objectDescriptions();
     try grantedMemberships();
     try relationFileNodes();

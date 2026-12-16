@@ -905,6 +905,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// An INSERT / UPDATE / DELETE target may be a view (B11 wave 4:
             /// its INSTEAD OF triggers run the statement over its columns).
             view_target: bool = false,
+            /// A policy expression's subqueries may read views: CREATE
+            /// POLICY only types them (the view's stored columns); the
+            /// query that applies the policy expands them.
+            policy_views: bool = false,
             /// Declared parameter types of an EXECUTEd SQL prepared
             /// statement ($n nodes; their values are in the session).
             params: ?*const Parameters = null,
@@ -7314,6 +7318,7 @@ pub fn Binder(comptime config: types.Config) type {
             var sub = context.*;
             sub.column_reads = null;
             sub.source = text;
+            sub.policy_views = true;
             const id = try P.parseExpression(text, context.pool);
             const scope = tableScope(&sub, table);
             try typeExpr(&sub, &scope, id);
@@ -9887,6 +9892,7 @@ pub fn Binder(comptime config: types.Config) type {
             switch (context.tables[index].relkind) {
                 // A partitioned table holds no rows of its own (FROM ONLY).
                 'r', 'm', 'p' => {},
+                'v' => if (!context.policy_views) return error.UnsupportedStatement,
                 else => return error.UnsupportedStatement,
             }
             if (context.require_populated and !context.tables[index].populated) return error.ObjectNotInPrerequisiteState;
