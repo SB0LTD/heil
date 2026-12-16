@@ -1,0 +1,2309 @@
+//! Shared SQL configuration, errors, command tags and cell values (Layer 0).
+//! Sub-files of `sql.sig` import each other relatively; nothing outside the
+//! `sql` module imports this file directly.
+const std = @import("std");
+const numeric = @import("numeric.sig");
+const temporal = @import("temporal.sig");
+const jsonb = @import("jsonb.sig");
+const character = @import("character.sig");
+const uuid = @import("uuid.sig");
+const time_of_day = @import("time_of_day.sig");
+const bit_string = @import("bit_string.sig");
+const array_module = @import("array.sig");
+const range_module = @import("range.sig");
+const network = @import("network.sig");
+const geometric = @import("geometric.sig");
+const jsonpath_module = @import("jsonpath.sig");
+const text_search = @import("text_search.sig");
+
+pub const Config = struct {
+    /// Count the steps of point reads (primary-key lookups, version visits,
+    /// hash probes) in Storage.path_stats, for contracts that keep the
+    /// point-read path proven. Off in production builds: no code at all.
+    path_stats: bool = false,
+    /// Caller supplies row/version/index buffers and query reference workspace.
+    /// Stored-row capacity then comes from those buffers, not rows_per_table.
+    /// Cells/results/schema/transaction capacities remain separately budgeted.
+    external_storage: bool = false,
+    /// Place dense row values in a separate caller-owned external span.
+    split_external_versions: bool = false,
+    /// Pack committed CSNs and pending transaction references into shared
+    /// words in split external version headers. The logical WAL is identical.
+    compact_external_version_stamps: bool = false,
+    /// Experimental integer/OID/DATE banks in split external storage.
+    /// Mixed banks serialize table DDL and reject copy-on-write ALTER.
+    integral_external_versions: bool = false,
+    /// Query cells are a separately bound caller-owned runtime budget.
+    external_workspace: bool = false,
+    /// Result rows are bound independently by each serialized caller/session.
+    external_results: bool = false,
+    /// Optional caller-backed committed integral scan projection. Old snapshots
+    /// and own writes retain MVCC row scans. Currently external storage only.
+    /// TableBudget.omit_compact_scan leaves an individual table on MVCC scans.
+    compact_integral_scans: bool = false,
+    /// Optional conservative 256-bit presence summary per 64-row scan block
+    /// and column. Borrowed external backing; exact comparisons remain required.
+    block_presence_filters: bool = false,
+    /// With block_presence_filters: the value hull [low, high] of every
+    /// 1,024-slot zone per projected column, so comparisons skip (or accept
+    /// without reading) whole zones. Borrowed external backing; hulls never
+    /// narrow until the projection is rebuilt (docs/SQL_ZONE_MAPS.md).
+    block_zone_maps: bool = true,
+    /// Opt-in exact aggregate-before-unique-key-join execution. Unsupported
+    /// expressions, visibility or caller-workspace budgets retain ordinary SQL.
+    factorized_aggregates: bool = false,
+    /// Caller-arena typed COUNT/SUM/AVG channels for committed integral GROUP
+    /// BY. Unsupported expressions, visibility and budgets retain ordinary SQL.
+    typed_grouped_aggregates: bool = false,
+    /// Precontract a unique-key dimension to group IDs before combining one
+    /// dimension label with one integral fact key in caller-owned group state.
+    dimension_group_ids: bool = false,
+    /// Typed grouped COUNT(DISTINCT fact integer) over unique dimension chains.
+    /// Exact membership bitmaps borrow the query arena and remain per snapshot.
+    dimension_distinct_groups: bool = false,
+    /// Optional exact committed GROUP BY synopses per supported column. This
+    /// budgets metadata groups, not SQL results: overflow retains scan paths.
+    summary_groups: usize = 0,
+    /// Exact summaries of committed fact tables that readers build on first
+    /// use and keep until the table's commit sequence moves
+    /// (docs/SQL_FACT_SUMMARIES.md): how many summaries, and how many key
+    /// dictionaries, stay in static storage. 0 compiles the feature out.
+    /// Needs `summary_groups`, compact integral scans and at most 64 columns.
+    fact_summaries: usize = 0,
+    /// Static bytes of each retained summary and of each key dictionary.
+    fact_summary_bytes: usize = 32 << 20,
+    fact_dictionary_bytes: usize = 12 << 20,
+    /// The fewest fact rows worth summarising.
+    fact_summary_rows: usize = 65536,
+    /// Speculative ordered hash probes on a proven dense integer primary-key
+    /// domain. Budget exhaustion restarts the ordinary scan; 0 disables it.
+    ordered_probe_rows: usize = 8192,
+    /// Minimum row-directory span for synchronized PostgreSQL heap scans.
+    /// This tunes locality without limiting the size or results of a scan.
+    synchronized_scan_rows: usize = 16384,
+    tables: usize = 4,
+    columns: usize = 8,
+    /// Bounded SELECT output width. Zero matches the stored table width.
+    projection_columns: usize = 0,
+    rows_per_table: usize = 128,
+    name_bytes: usize = 32,
+    text_bytes: usize = 128,
+    /// Maximum boolean leaf predicates (comparison, IS, IN, BETWEEN, LIKE)
+    /// in one WHERE clause; more raise PredicateCapacity (54000).
+    predicates: usize = 8,
+    /// MySQL-style ordering by default; PostgreSQL uses false (ASC NULLS LAST).
+    nulls_first_ascending: bool = true,
+    /// What an unqualified INTEGER means outside the PostgreSQL dialect (MySQL
+    /// and TDS sessions) and in legacy_alpha replay. On the PostgreSQL path
+    /// INTEGER/INT/INT4 is always int4; BIGINT/INT8 is always int8.
+    integer_bits: u8 = 64,
+    /// Row-version arena slots per table. 0 selects 2 x rows_per_table; an
+    /// explicit value must exceed rows_per_table.
+    versions_per_table: usize = 0,
+    /// Write-set entries per transaction (row versions, row marks and catalog
+    /// versions it created or marked). 0 selects 2 x rows_per_table (at least
+    /// 64); RAMSQL sets 4096. Exceeding it is WriteSetCapacity (53200) with
+    /// the statement rolled back.
+    tx_writes: usize = 0,
+    /// Write sets are a caller-bound runtime budget (capacity lane, B12
+    /// wave 7): Database.bindWriteSets carves `entries` per transaction slot
+    /// from caller memory (writeSetBytes counts it), so a server sizes them
+    /// from its startup options instead of tx_writes. Until bound every
+    /// write is WriteSetCapacity (53200). tx_writes still sizes replay's
+    /// large-object page overlay.
+    external_write_sets: bool = false,
+    /// Statement-scoped expression node pool inside Database.workspace.
+    expr_nodes: usize = 512,
+    /// Maximum parser nesting depth.
+    expr_depth: usize = 64,
+    /// Concurrent transaction slots (RAMSQL: clients + 2). Exhaustion is
+    /// TransactionCapacity (53200).
+    transactions: usize = 8,
+    /// User savepoints per transaction; one more slot is reserved for the
+    /// running statement's subtransaction.
+    savepoints: usize = 32,
+    /// FOR UPDATE / FOR SHARE row-lock entries shared by all transactions;
+    /// exhaustion is LockCapacity (53200).
+    row_locks: usize = 256,
+    /// FOR SHARE holders per locked row.
+    share_holders: usize = 8,
+    /// Sequence catalog capacity (cat_sequences; sequences arrive with FEAT-007).
+    sequences: usize = 16,
+    /// NUMERIC coefficient capacity in decimal digits (1..76). Results that
+    /// need more significant digits raise NumericCapacity (54000).
+    numeric_digits: usize = 64,
+    /// JSONB nesting depth; deeper documents raise StatementTooComplex (54001).
+    json_depth: usize = 64,
+    /// Query workspace row slots (design §4.9): sorts, groups, joins, CTEs,
+    /// derived tables and set operations of one statement share
+    /// work_rows x 2 x columns cells. 0 selects rows_per_table. Exhaustion is
+    /// WorkspaceCapacity (54000) before anything is published.
+    work_rows: usize = 0,
+    /// Rows one statement can return (Result.rows). 0 selects rows_per_table.
+    result_rows: usize = 0,
+    /// FROM items (tables, derived tables, CTE references) per query block.
+    relations: usize = 4,
+    /// Query blocks per statement (subqueries, CTE bodies, set-operation
+    /// branches); more raise StatementTooComplex (54001).
+    subqueries: usize = 16,
+    /// Common table expressions per statement (StatementTooComplex beyond).
+    ctes: usize = 4,
+    /// COPY FROM: longest data row (text/CSV line or binary tuple) a codec
+    /// carries across CopyData messages; longer rows are TextCapacity (54000).
+    copy_line_bytes: usize = 8192,
+    /// Table-level constraints per table beyond NOT NULL and a single-column
+    /// PRIMARY KEY: CHECK, UNIQUE and composite PRIMARY KEY. More raise
+    /// ColumnCapacity (54000) and change nothing.
+    table_constraints: usize = 8,
+    /// User schemas (CREATE SCHEMA) beyond pg_catalog, public and
+    /// information_schema. More raise TableCapacity (54000).
+    schemas: usize = 4,
+    /// Secondary indexes per table (CREATE INDEX). More raise IndexCapacity
+    /// (54000) and change nothing.
+    table_indexes: usize = 4,
+    /// Entries one secondary index can hold: every row version of its table
+    /// (pending and dead ones until reclaimed). 0 selects the version arena
+    /// capacity (versions_per_table) with inline storage. External storage
+    /// must leave it 0 and size index storage at runtime (external_indexes,
+    /// Backing.index_slots). A write past it, after reclamation, is IndexCapacity
+    /// (54000) with the statement rolled back. Entries live inline in the
+    /// table: table_indexes x 2 x index_entries u32 per table (power of two).
+    index_entries: usize = 0,
+    /// Ordered (btree) secondary indexes (B11 wave 5): entries per B+tree
+    /// node (even, 8..1024). A node is 4 + 4 x fanout u32 words; an
+    /// index's node arena holds the worst case (every non-root node half
+    /// full) for its entry capacity, so a write that fits the entries never
+    /// runs out of nodes.
+    index_fanout: usize = 32,
+    /// Tree height limit of an ordered index; 0 derives one that every
+    /// addressable entry count fits. A smaller limit caps the entries at
+    /// 2 x (fanout / 2)^depth - 1 per index: more raise IndexCapacity (54000).
+    index_depth: usize = 0,
+    /// Bytes of an ordered index entry's key and INCLUDE values (fixed-width
+    /// values count their width, text-like values their bytes); PostgreSQL's
+    /// btree tuple limit by default. A larger entry is IndexCapacity (54000).
+    index_key_bytes: usize = 2704,
+    /// Statement text plus the view, inheritance and partition expansions
+    /// it reads, copied into the statement workspace. A statement that reads
+    /// a view, an inheritance parent or a partitioned table and needs more
+    /// is TextCapacity (54000).
+    expansion_bytes: usize = 4096,
+    /// SET CONSTRAINTS name lists remembered per transaction (names beyond
+    /// it are TableCapacity, 54000).
+    constraint_modes: usize = 8,
+    /// external_storage only: secondary indexes per table whose entry
+    /// hashes Database.bindMemory/bindMemoryFor carve from the caller's
+    /// region (backingBytes/backingBytesFor count them), at most
+    /// table_indexes. Each takes key_index-sized storage, pow2(2 x the
+    /// table's runtime versions) u32, so its entries cover every version
+    /// (no cap below the version arena). 0 binds none: CREATE INDEX is
+    /// IndexCapacity (54000) and memory plans are unchanged. bindStorage
+    /// callers bind hash runs through Backing.index_slots and may admit scan
+    /// fallback with Backing.scan_index_limit. A smaller
+    /// TableBudget.secondary_hashes trades hash allocation for scans of the
+    /// MVCC version arena.
+    external_indexes: usize = 0,
+    /// Tx-session lane (session.sig). Every limit below is SessionCapacity
+    /// (54000) when exceeded, with nothing changed.
+    /// Declared parameters of one SQL prepared statement (PREPARE).
+    statement_parameters: usize = 100,
+    /// SQL prepared statements per session and the text bytes of each
+    /// (LIM-21, B12 wave 7 wire lane: the protocol's default frame), and
+    /// the bytes all of one session's texts share.
+    prepared_statements: usize = 64,
+    prepared_bytes: usize = 65536,
+    prepared_text_bytes: usize = 65536,
+    /// Open cursors of all sessions, and the materialized rows they share
+    /// (inline in the Database; 0 selects result_rows).
+    cursors: usize = 4,
+    cursor_rows: usize = 64,
+    /// Cursor rows, their rowids and value bytes are a caller-bound runtime
+    /// budget (capacity lane, B12 wave 7, LIM-14): Database.bindCursorMemory
+    /// carves them (cursorBytes counts them), so a server sizes the shared
+    /// cursor pool from its startup options instead of cursor_rows. Until
+    /// bound every DECLARE is SessionCapacity (54000).
+    external_cursors: bool = false,
+    /// Placeholder (`prefix.name`) settings per session, and the bytes of
+    /// an engine setting name or value (search_path, placeholders).
+    custom_settings: usize = 32,
+    setting_bytes: usize = 64,
+    /// Bytes of one session's placeholder and no-op parameter names and
+    /// values (LIM-19, B12 wave 7 wire lane; JWT claims GUCs): shared by
+    /// its saved settings, reclaimed between transactions.
+    setting_text_bytes: usize = 8192,
+    /// Bytes of search_path's text (LIM-19).
+    search_path_bytes: usize = 512,
+    /// Savepoint levels of one transaction that can change engine
+    /// settings (each keeps the level's starting values).
+    setting_snapshots: usize = 4,
+    /// Schemas the search path resolves (ddl-dml, wave 4). The resolver
+    /// holds at least `schemas + 1` (every user schema and public), so every
+    /// existing schema search_path lists is searched (B12 wave 7, LIM-40).
+    search_path_schemas: usize = 8,
+    /// Elements of one CREATE SCHEMA statement (ddl-alter, wave 5; more
+    /// is 54000).
+    schema_elements: usize = 16,
+    /// Objects one DROP statement names (B12 wave 7, ddl-compat; more is
+    /// 54001), and the bytes of one item's DROP command.
+    drop_list_items: usize = 64,
+    drop_item_bytes: usize = 2048,
+    /// Relations a CREATE VIEW names unqualified that resolve outside
+    /// public: the stored text qualifies them (ddl-alter; more is 54000).
+    view_qualifiers: usize = 16,
+    /// LISTEN channels per session (also its pending LISTEN/UNLISTEN
+    /// actions), listening sessions, committed notifications not yet read
+    /// by every listener, uncommitted NOTIFY entries of all transactions
+    /// and the payload bytes of one notification.
+    listen_channels: usize = 8,
+    listeners: usize = 8,
+    notify_queue: usize = 32,
+    notify_pending: usize = 16,
+    notify_payload_bytes: usize = 256,
+    /// Advisory-lock keys held or awaited at once (all sessions).
+    advisory_locks: usize = 32,
+    /// Fair shares of the database-wide pools (capacity lane, B12 wave 7,
+    /// RB-15): row locks (per transaction), advisory locks and cursors
+    /// with their rows (per session). Once no more than pool / this many
+    /// entries are free, a holder that already has that many gets the
+    /// pool's capacity error (53200 row locks, 54000 advisory locks and
+    /// cursors) instead of taking the rest, so one client cannot deny the
+    /// others. A single client still reaches about (1 - 1/N) of a pool.
+    /// 0 (the default for embedded, single-client callers) disables the
+    /// reserve; RAMSQL serves many clients and sets 4.
+    pool_reserve_divisor: usize = 0,
+    /// SERIALIZABLE transaction records (active, and committed ones that
+    /// overlap an active one); 0 selects 2 x transactions.
+    serializable_transactions: usize = 0,
+    // Routines, triggers and rules (B11 wave 3, routine_catalog.sig).
+    /// Function and procedure versions (CREATE [OR REPLACE] FUNCTION /
+    /// PROCEDURE); more are TableCapacity (54000).
+    routines: usize = 8,
+    /// Trigger versions (CREATE TRIGGER); more are TableCapacity (54000).
+    triggers: usize = 8,
+    /// Rewrite-rule versions (CREATE RULE); more are TableCapacity (54000).
+    rules: usize = 4,
+    /// User cast versions (CREATE CAST, B11 wave 5 composite lane); more
+    /// are TableCapacity (54000).
+    casts: usize = 4,
+    /// Arguments per routine and CALL (more are ColumnCapacity, 54000).
+    routine_args: usize = 8,
+    /// Explicit EXECUTE grantees per routine, excluding the owner and PUBLIC.
+    routine_acl_entries: u8 = 16,
+    /// A routine body, trigger WHEN condition or rule qualification
+    /// (decoded text); longer ones are TextCapacity (54000).
+    routine_bytes: usize = 1024,
+    /// Nested routine calls and trigger firings (functions calling
+    /// functions, triggers fired by routines); deeper is 54001.
+    routine_depth: usize = 16,
+    /// PL/pgSQL variables per routine frame (parameters, DECLAREd
+    /// variables, FOUND, loop variables, TG_*); more are ColumnCapacity.
+    routine_variables: usize = 24,
+    /// Row shapes (field names and types) of PL/pgSQL `record` variables
+    /// one routine frame holds at once (B11 wave 5, composite lane); more
+    /// are ColumnCapacity (54000).
+    routine_records: usize = 4,
+    /// SQL/JSON path (B11 json-agg lane): parsed nodes of one jsonpath
+    /// (more is StatementTooComplex, 54001) and the items one evaluation
+    /// holds at once for predicate operands and subscripts (more is
+    /// ProgramLimitExceeded, 54000).
+    jsonpath_nodes: usize = 128,
+    jsonpath_items: usize = 128,
+    /// Catalog object versions (catalog_objects.sig): roles, memberships,
+    /// table grants, table owners/RLS flags, policies, comments, foreign-data
+    /// wrappers, servers and publications, including uncommitted and dead
+    /// versions until reclaimed. More raise TableCapacity (54000).
+    catalog_objects: usize = 32,
+    /// Inline text of one catalog object (a comment, or a policy's USING
+    /// plus WITH CHECK canonical text). Longer is TextCapacity (54000).
+    object_text_bytes: usize = 256,
+    /// Roles one policy names (TO ...). More raise ProgramLimitExceeded (54000).
+    policy_roles: usize = 4,
+    /// Instructions of one compiled regular expression (regex.sig, B11
+    /// text): bounds expand into copies; a larger program is
+    /// ProgramLimitExceeded (54000). Bracket sets and their non-ASCII
+    /// ranges are sized from it.
+    regex_states: usize = 512,
+    /// Statements running inside an executing statement at once (B11 wave
+    /// 4, nested.sig): the SQL of trigger functions and of functions called
+    /// from expressions, and rule actions. Deeper is StackDepthExceeded
+    /// (54001). Each one keeps the suspended statement's node pool, plans
+    /// and expansion text in the free query workspace (WorkspaceCapacity,
+    /// 54000, when they do not fit).
+    nested_statements: usize = 8,
+    /// SQL/XML (B11 wave 5 xml lane, xml_tree.sig / xpath.sig / xml_eval.sig):
+    /// nodes of one parsed XML document (elements, attributes, text,
+    /// comments, processing instructions, namespace declarations and the
+    /// namespace-axis nodes XPath materializes), the nodes and syntax depth
+    /// of one compiled XPath expression, and the scratch bytes one XML
+    /// operation uses at once (decoded values, node sets, XPath strings,
+    /// serialized results and table-mapping output). Going over any of
+    /// them is ProgramLimitExceeded (54000). The Database keeps
+    /// xml_nodes x node + xpath_nodes x expression + xml_bytes bytes.
+    xml_nodes: usize = 1024,
+    xpath_nodes: usize = 256,
+    xpath_depth: usize = 64,
+    xml_bytes: usize = 65536,
+    /// Nesting of record values (B11 wave 6, records lane): a record whose
+    /// field is a record counts 2. Deeper is StatementTooComplex (54001).
+    record_depth: usize = 8,
+    /// Client messages (B11 wave 6, messages lane, messages.sig): bytes of
+    /// the running statement's error description (message, DETAIL, HINT,
+    /// CONTEXT and object names together) and of one notice being built;
+    /// the notices a session queues per statement and their text bytes.
+    /// Text past these is cut at a UTF-8 boundary and notices past the
+    /// queue are dropped: a diagnostic never fails a statement.
+    message_bytes: usize = 2048,
+    notices: usize = 16,
+    notice_bytes: usize = 4096,
+    /// Temporary relations (B11 wave 5, F531): tables, views and sequences
+    /// one session's pg_temp_N schema holds at once (more are
+    /// SessionCapacity, 54000), and the sessions holding such a schema at
+    /// once (one more is SessionCapacity). They share the table and
+    /// sequence slots with permanent relations.
+    temp_relations: usize = 8,
+    temp_sessions: usize = 8,
+    /// Index-key programs (B11 wave 6 planner, index_key.sig): ops of one
+    /// ordered index's compiled expression elements and the expression
+    /// elements one program covers. An index whose expressions need more
+    /// keeps them out of its order (the planner does not use them); no
+    /// statement fails.
+    index_key_ops: usize = 16,
+    index_key_expressions: usize = 2,
+    /// Out-of-line values (B12 wave 7, value-heap lane; docs/SQL_VALUE_HEAP.md):
+    /// the largest single text, json, jsonb or bytea value a caller may
+    /// allow through Database.bindValueMemory (PostgreSQL's 1 GB). Text
+    /// longer than text_bytes lives out of line; without bound value memory
+    /// it stays TextCapacity (54000) as before.
+    max_value_bytes: usize = 1 << 30,
+};
+
+pub fn workRows(comptime config: Config) usize {
+    return if (config.work_rows == 0) config.rows_per_table else config.work_rows;
+}
+
+pub fn projectionColumns(comptime config: Config) usize {
+    if (config.projection_columns == 0) return config.columns;
+    if (config.projection_columns < config.columns or config.projection_columns > 255)
+        @compileError("projection_columns must cover stored columns and fit the SQL column index");
+    return config.projection_columns;
+}
+
+pub fn resultRows(comptime config: Config) usize {
+    return if (config.result_rows == 0) config.rows_per_table else config.result_rows;
+}
+
+pub const Error = error{
+    Syntax,
+    UnsupportedStatement,
+    TableCapacity,
+    ColumnCapacity,
+    RowCapacity,
+    NameCapacity,
+    TextCapacity,
+    PredicateCapacity,
+    TableExists,
+    TableNotFound,
+    ColumnNotFound,
+    DuplicateColumn,
+    TypeMismatch,
+    NotNullViolation,
+    PrimaryKeyViolation,
+    IntegerOverflow,
+    /// SQLSTATE 54001: node pool or parser depth exhausted.
+    StatementTooComplex,
+    /// SQLSTATE 53200: no reclaimable row version or directory slot remains.
+    VersionCapacity,
+    /// SQLSTATE 53200: a change record does not fit its caller-owned buffer.
+    TransactionLogCapacity,
+    /// Unknown change-record version or a legacy SQL record outside the alpha grammar.
+    UnsupportedLogVersion,
+    /// Truncated, corrupt or structurally invalid change record.
+    InvalidChangeRecord,
+    /// A change record names an unknown OID, a conflicting rowid or exceeds capacity.
+    ChangeRecordConflict,
+    /// SQLSTATE 42883: no operator or function matches the argument types.
+    UndefinedFunction,
+    /// SQLSTATE 42725: an operator over untyped literals is ambiguous.
+    AmbiguousFunction,
+    /// SQLSTATE 42846: no cast exists between the two types.
+    CannotCoerce,
+    /// SQLSTATE 22P02: text is not valid input for the target type.
+    InvalidTextRepresentation,
+    InvalidName,
+    /// SQLSTATE 22012.
+    DivisionByZero,
+    /// SQLSTATE2201F: square root/power domain error.
+    InvalidArgumentForPowerFunction,
+    /// SQLSTATE 22025: invalid LIKE escape string or reached trailing escape.
+    InvalidEscapeSequence,
+    /// SQLSTATE 22021: bytes that are not valid UTF-8 (pg_verifymbstr).
+    CharacterNotInRepertoire,
+    /// SQLSTATE 22011: negative substring length.
+    SubstringError,
+    /// SQLSTATE 2201E: logarithm of zero or a negative number.
+    InvalidArgumentForLogarithm,
+    /// SQLSTATE 54000: a requested character or value exceeds a fixed limit
+    /// (chr of 0, a surrogate or a code point above U+10FFFF).
+    ProgramLimitExceeded,
+    /// SQLSTATE 42P02: a $n placeholder reached the engine unbound.
+    UndefinedParameter,
+    /// SQLSTATE 42P10: invalid ORDER BY reference or window-frame variable.
+    InvalidColumnReference,
+    /// Not an error for subtransaction purposes: the statement met a lock held
+    /// by a live transaction and is parked (design §4.4/§4.5). Resume it by
+    /// re-delivering the same statement.
+    WouldBlock,
+    /// SQLSTATE 40001: interim same-row conflict (unused once locks wait).
+    SerializationFailure,
+    /// SQLSTATE 40P01.
+    DeadlockDetected,
+    /// SQLSTATE 55P03: NOWAIT or lock_timeout.
+    LockNotAvailable,
+    /// SQLSTATE 57014: cancel request or statement_timeout.
+    QueryCanceled,
+    /// SQLSTATE 25P04: session termination at the transaction deadline.
+    TransactionTimeout,
+    /// SQLSTATE 53200: the transaction table is full.
+    TransactionCapacity,
+    /// SQLSTATE 53200: a transaction's write set (Config.tx_writes) is full.
+    WriteSetCapacity,
+    /// SQLSTATE 53200: the row-lock table or a lock's share holders are full.
+    LockCapacity,
+    /// SQLSTATE 53200: a catalog relation has no free version or row.
+    CatalogCapacity,
+    /// SQLSTATE 53200: too many savepoints in one transaction.
+    SavepointCapacity,
+    /// SQLSTATE 3B001.
+    SavepointNotFound,
+    /// SQLSTATE 25P01: SAVEPOINT/RELEASE/ROLLBACK TO outside a block.
+    NoActiveTransaction,
+    /// SQLSTATE 25006: the caller does not permit writes (storage unavailable).
+    ReadOnlyTransaction,
+    /// SQLSTATE 42704: unrecognized configuration parameter.
+    UndefinedSetting,
+    /// SQLSTATE 58P01: the requested tablespace has no location.
+    UndefinedFile,
+    /// SQLSTATE 58030: an operating-system file transfer failed.
+    FileAccessFailure,
+    /// SQLSTATE 22023: invalid value for a configuration parameter.
+    InvalidSettingValue,
+    /// SQLSTATE 22003: a NUMERIC, REAL/DOUBLE or SMALLINT value is out of range.
+    NumericValueOutOfRange,
+    /// SQLSTATE 54000: a NUMERIC result needs more than Config.numeric_digits
+    /// significant digits or a larger display scale (capacity limit).
+    NumericCapacity,
+    /// SQLSTATE 22023: invalid type modifier or function argument.
+    InvalidParameterValue,
+    /// SQLSTATE 22007: text is not a valid date/time/interval.
+    InvalidDatetimeFormat,
+    /// SQLSTATE 22008: a date/time field or value is out of range.
+    DatetimeFieldOverflow,
+    /// SQLSTATE 22015: an input interval field is out of range.
+    IntervalFieldOverflow,
+    /// SQLSTATE 22P05: \u0000 in JSONB.
+    UntranslatableCharacter,
+    /// SQLSTATE 0A000: the statement needs a wall clock and none is available.
+    ClockUnavailable,
+    /// SQLSTATE 54000: the statement's query workspace (Config.work_rows) is full.
+    WorkspaceCapacity,
+    /// SQLSTATE 42803: an ungrouped column or misplaced aggregate.
+    GroupingError,
+    /// SQLSTATE 42P20: misplaced or nested window function.
+    WindowingError,
+    /// SQLSTATE 22013: negative window frame offset.
+    InvalidWindowFrameOffset,
+    /// SQLSTATE 22014: NTILE bucket count must be positive.
+    InvalidArgumentForNtile,
+    InvalidArgumentForNthValue,
+    /// SQLSTATE 22004: NULL window frame offset.
+    NullWindowFrameOffset,
+    /// SQLSTATE 42702: an unqualified column name matches several relations.
+    AmbiguousColumn,
+    /// SQLSTATE 21000: a scalar subquery returned more than one row.
+    CardinalityViolation,
+    /// SQLSTATE 2201W: LIMIT is negative.
+    InvalidRowCountInLimit,
+    /// SQLSTATE 2201X: OFFSET is negative.
+    InvalidRowCountInResultOffset,
+    /// SQLSTATE 428C9: a value assigned to a GENERATED ALWAYS column.
+    GeneratedAlways,
+    /// SQLSTATE 42P17: invalid generated-column definition.
+    InvalidObjectDefinition,
+    /// SQLSTATE 2200H: nextval reached the sequence bound without CYCLE.
+    SequenceLimit,
+    /// SQLSTATE 55000: currval/lastval before nextval in this session.
+    SequenceNotReady,
+    /// SQLSTATE 42809: the relation is not of the expected kind.
+    WrongObjectType,
+    /// SQLSTATE 2BP01: an identity column owns the sequence.
+    DependentObjects,
+    /// SQLSTATE 42704: a named constraint (ON CONFLICT ON CONSTRAINT) does not exist.
+    UndefinedObject,
+    /// SQLSTATE 22P04: malformed COPY data (field count, quoting, header,
+    /// binary signature).
+    BadCopyFormat,
+    /// SQLSTATE 22P03: a binary COPY field has the wrong length or layout.
+    InvalidBinaryRepresentation,
+    /// SQLSTATE 54000: the configured statement work budget was exhausted.
+    QueryWorkLimit,
+    /// SQLSTATE 22001: a value is longer than its declared length
+    /// (VARCHAR(n)/CHAR(n) assignment or input).
+    StringDataRightTruncation,
+    /// SQLSTATE 22009: a time zone displacement beyond +-15:59:59.
+    InvalidTimeZoneDisplacement,
+    /// SQLSTATE 22026: a BIT(n) value does not have exactly n bits.
+    StringDataLengthMismatch,
+    /// SQLSTATE 23514: a row fails a CHECK constraint.
+    CheckViolation,
+    /// SQLSTATE 42710: a constraint or schema name is already in use.
+    DuplicateObject,
+    /// SQLSTATE 42P16: invalid table definition (several primary keys).
+    InvalidTableDefinition,
+    /// SQLSTATE 3F000: a schema name does not exist.
+    UndefinedSchema,
+    /// SQLSTATE 42P06: CREATE SCHEMA of an existing name.
+    DuplicateSchema,
+    /// SQLSTATE 42P18: the type of an expression (an empty ARRAY[]) cannot
+    /// be determined.
+    IndeterminateDatatype,
+    /// SQLSTATE 2202E: mismatched array dimensions or subscripts.
+    ArraySubscriptError,
+    /// SQLSTATE 22000: invalid data (array_append to a multi-dimensional array).
+    DataException,
+    /// SQLSTATE 2200N: text is not well-formed XML content.
+    InvalidXmlContent,
+    /// SQLSTATE 2200M: text is not a well-formed XML document.
+    InvalidXmlDocument,
+    /// SQLSTATE 2200L: XMLSERIALIZE(DOCUMENT ...) of a value that is not one.
+    NotAnXmlDocument,
+    /// SQLSTATE 23503: a row violates a FOREIGN KEY constraint.
+    ForeignKeyViolation,
+    /// SQLSTATE 23P01: a row conflicts with an EXCLUDE constraint.
+    ExclusionViolation,
+    /// SQLSTATE 54000: a table's secondary indexes (Config.table_indexes)
+    /// or a secondary index's entries (Config.index_entries) are full, or an
+    /// ordered index reached its depth (index_depth) or entry size
+    /// (index_key_bytes) limit.
+    IndexCapacity,
+    /// SQLSTATE 42830: a FOREIGN KEY whose referenced columns are not a
+    /// primary key or unique constraint of the referenced table.
+    InvalidForeignKey,
+    /// SQLSTATE 55000: a materialized view that has not been populated.
+    ObjectNotInPrerequisiteState,
+    RestrictedNonSystemView,
+    RestrictedNonSystemForeignTable,
+    /// SQLSTATE 2202H: invalid TABLESAMPLE argument (B11).
+    InvalidTablesampleArgument,
+    /// SQLSTATE 2202G: NULL TABLESAMPLE REPEATABLE seed (B11).
+    InvalidTablesampleRepeat,
+    /// SQLSTATE 25001: a transaction mode set after the first query or in
+    /// a subtransaction.
+    ActiveSqlTransaction,
+    /// SQLSTATE 26000: no such SQL prepared statement.
+    StatementNotFound,
+    /// SQLSTATE 34000: no such cursor.
+    PortalNotFound,
+    /// SQLSTATE 42P05: the prepared statement name is taken.
+    DuplicateStatement,
+    /// SQLSTATE 42P03: the cursor name is taken.
+    DuplicatePortal,
+    /// SQLSTATE 54000: a tx-session capacity (cursors, prepared statements,
+    /// settings, LISTEN, NOTIFY queue, advisory locks, SERIALIZABLE records).
+    SessionCapacity,
+    // Routines, triggers and rules (B11 wave 3).
+    /// SQLSTATE 42723: a function or procedure with this signature exists.
+    DuplicateFunction,
+    /// SQLSTATE 42P13: invalid function definition (return type, body).
+    InvalidFunctionDefinition,
+    /// SQLSTATE P0001: PL/pgSQL RAISE EXCEPTION.
+    RaiseException,
+    /// SQLSTATE P0002: SELECT ... INTO STRICT found no row.
+    NoDataFound,
+    /// SQLSTATE P0003: SELECT ... INTO STRICT found more than one row.
+    TooManyRows,
+    /// SQLSTATE 2F005: control reached the end of a function without RETURN.
+    FunctionExecutedNoReturn,
+    /// SQLSTATE 20000: CASE statement without a matching branch or ELSE.
+    CaseNotFound,
+    /// SQLSTATE 54001: routine or trigger nesting beyond Config.routine_depth.
+    StackDepthExceeded,
+    /// SQLSTATE 22004: NULL assigned to a NOT NULL PL/pgSQL variable.
+    NullValueNotAllowed,
+    /// SQLSTATE 22005: assignment to a CONSTANT PL/pgSQL variable.
+    ErrorInAssignment,
+    // SQL/JSON path errors (B11 json-agg lane, jsonpath_exec.c).
+    /// SQLSTATE 22039: an array accessor or .size() on a non-array (strict).
+    SqlJsonArrayNotFound,
+    /// SQLSTATE 2203A: a missing key or a member accessor on a non-object (strict).
+    SqlJsonMemberNotFound,
+    /// SQLSTATE 2203C: a wildcard member accessor on a non-object (strict).
+    SqlJsonObjectNotFound,
+    /// SQLSTATE 22033: an invalid or out-of-bounds array subscript.
+    InvalidSqlJsonSubscript,
+    /// SQLSTATE 22038: an operand that is not a single numeric item, or a
+    /// jsonb_path_match result that is not a single boolean.
+    SingletonSqlJsonItemRequired,
+    /// SQLSTATE 22036: an item method over a value of the wrong type.
+    NonNumericSqlJsonItem,
+    /// SQLSTATE 2203B: a unary operator over a non-numeric item.
+    SqlJsonNumberNotFound,
+    /// SQLSTATE 2203F: a JSON_TABLE column needs a scalar.
+    SqlJsonScalarRequired,
+    /// SQLSTATE 2203G: a SQL/JSON item cannot be cast to the column type.
+    SqlJsonItemCannotBeCast,
+    /// SQLSTATE 22034: a column path returned more than one item.
+    MoreThanOneSqlJsonItem,
+    /// SQLSTATE 22035: a column path returned no item (ERROR ON EMPTY).
+    NoSqlJsonItem,
+    /// SQLSTATE 42501: missing privilege, ownership or role attribute, or a
+    /// new row violating a row-level security policy (B11 wave 3).
+    InsufficientPrivilege,
+    /// SQLSTATE 42939: a reserved role name (public, none, pg_*).
+    ReservedName,
+    /// SQLSTATE 55006: the object is in use (DROP ROLE of the current user).
+    ObjectInUse,
+    /// SQLSTATE 0LP01: a role grant that would make a role its own member.
+    InvalidGrantOperation,
+    /// SQLSTATE 42P21: two different explicit collations (COLLATE) meet in
+    /// one expression (B11 text).
+    CollationMismatch,
+    /// SQLSTATE 2201B: a malformed regular expression (B11 text).
+    InvalidRegularExpression,
+    /// SQLSTATE 2200C: more than two escape-double-quote separators in a
+    /// SIMILAR TO pattern (B11 text).
+    InvalidEscapeCharacterUse,
+    // Routines (B11 wave 4, routines-sig lane).
+    /// SQLSTATE P0004: a PL/pgSQL ASSERT whose condition is false or NULL.
+    AssertFailure,
+    /// SQLSTATE 0Z002: GET STACKED DIAGNOSTICS outside an exception handler.
+    StackedDiagnosticsAccessedWithoutActiveHandler,
+    /// SQLSTATE 2D000: COMMIT / ROLLBACK inside a procedure where it is
+    /// not allowed (a transaction block, or below a function call).
+    InvalidTransactionTermination,
+    /// SQLSTATE 2200T: XMLPI target "xml" or content with "?>" (B11 wave 4).
+    InvalidXmlProcessingInstruction,
+    /// SQLSTATE 2200S: XMLCOMMENT text with "--" or a trailing "-".
+    InvalidXmlComment,
+    /// SQLSTATE 27000: an UPDATE or DELETE target row was already changed
+    /// by a statement its own triggers or functions ran (B11 wave 4).
+    TriggeredDataChangeViolation,
+    /// SQLSTATE 44000: a new row of an auto-updatable view violates its
+    /// WITH CHECK OPTION (B11 wave 4).
+    WithCheckOptionViolation,
+    /// SQLSTATE 23001: a key an ON DELETE / ON UPDATE RESTRICT foreign key
+    /// still references when the statement ends (ddl-dml, wave 4).
+    RestrictViolation,
+    /// SQLSTATE 22030: a duplicate key where JSON object keys must be
+    /// unique (wave 4 text-json).
+    DuplicateJsonObjectKeyValue,
+    /// SQLSTATE 2200F: an empty string where one is not allowed
+    /// (array_to_tsvector lexemes; wave 4 text-json).
+    ZeroLengthCharacterString,
+    /// SQLSTATE 24000: WHERE CURRENT OF names a cursor that is not on a
+    /// row, not a simply updatable scan of the table, or held from a
+    /// previous transaction (B11 wave 5).
+    InvalidCursorState,
+    /// SQLSTATE 10608: an invalid or failing XPath expression (B11 wave 5
+    /// xml: libxml2's compile and evaluation errors).
+    InvalidArgumentForXquery,
+    /// SQLSTATE XX000: an internal error PostgreSQL raises without a code
+    /// (an XPath namespace with an empty name cannot be registered; B11
+    /// wave 5 xml).
+    InternalError,
+    /// SQLSTATE 42611: an invalid column definition, such as USING on a
+    /// generated column's ALTER COLUMN TYPE (ddl-alter, wave 5).
+    InvalidColumnDefinition,
+    /// SQLSTATE 42P15: a CREATE SCHEMA element names another schema
+    /// (ddl-alter, wave 5).
+    InvalidSchemaDefinition,
+    /// SQLSTATE 2201G: width_bucket count, bounds or NaN operands (wave 5
+    /// text-json-time).
+    InvalidArgumentForWidthBucket,
+    /// SQLSTATE 42712: a JSON_TABLE column or path name used twice.
+    DuplicateAlias,
+    /// SQLSTATE 22031: a jsonpath datetime method's input is not a string
+    /// or matches no datetime format.
+    InvalidArgumentForSqlJsonDatetimeFunction,
+    /// SQLSTATE 42P22: conflicting implicit collations reach a comparison
+    /// or a ctype function (B11 wave 6, collations).
+    IndeterminateCollation,
+    /// SQLSTATE 3D000: a database name that does not exist (GRANT ON
+    /// DATABASE, has_database_privilege; privileges lane, wave 6).
+    DatabaseNotFound,
+    /// SQLSTATE 42P09: a whole-row reference names two FROM items (B11
+    /// wave 6, records lane).
+    AmbiguousAlias,
+    /// SQLSTATE 55P04: an enum label this transaction added to an enum
+    /// type created before it (domains lane, B11 wave 6).
+    UnsafeNewEnumValueUsage,
+    /// A PL/pgSQL RAISE of a SQLSTATE no engine error has (B11 wave 6,
+    /// routines lane): the code is the database's raisedState().
+    RaisedCondition,
+    /// SQLSTATE 42P11: a statement that cannot be opened as a cursor (an
+    /// INSERT / UPDATE / DELETE without RETURNING; B11 wave 6).
+    InvalidCursorDefinition,
+    /// SQLSTATE XX000: a value the change-log replay decoder would reject
+    /// or read back differently; the statement fails instead of writing an
+    /// unreplayable record (B12 wave 7, safety lane, RB-02).
+    UnreplayableValue,
+    /// SQLSTATE 42P19: an ill-formed WITH RECURSIVE query (parse_cte.c's
+    /// checkWellFormedRecursion; B12 wave 7, RB-26).
+    InvalidRecursion,
+    /// SQLSTATE 53200: the value heap holds no room for an out-of-line value
+    /// after collection (B12 wave 7, value-heap lane).
+    ValueHeapCapacity,
+};
+
+/// Caller-owned execution accounting and interrupt polling. This is independent
+/// of clocks/platforms: the caller's poll hook can enforce deadlines or cancel.
+/// A hook must not execute SQL or mutate database storage. It may only inspect
+/// time/interrupt state and return a terminal error. Checks never run during
+/// rollback or durable publication, so cleanup/publication stay infallible.
+pub const ExecutionControl = struct {
+    context: ?*anyopaque = null,
+    poll: ?*const fn (?*anyopaque) Error!void = null,
+    max_work: u64 = 0,
+    used: u64 = 0,
+    poll_interval: u32 = 256,
+    until_poll: u32 = 0,
+
+    pub fn reset(self: *ExecutionControl, limit: u64) void {
+        self.max_work = limit;
+        self.used = 0;
+        self.until_poll = 0;
+    }
+
+    pub fn checkpoint(self: *ExecutionControl) Error!void {
+        if (self.max_work != 0 and self.used >= self.max_work) return error.QueryWorkLimit;
+        if (self.used != 0xffffffffffffffff) self.used += 1;
+        if (self.until_poll == 0) {
+            if (self.poll) |poll| try poll(self.context);
+            self.until_poll = @max(self.poll_interval, 1);
+        }
+        self.until_poll -= 1;
+    }
+
+    /// Equivalent to count checkpoint calls, including exact work-limit and
+    /// callback positions. Jump only over the interval with no observable poll.
+    pub fn advance(self:*ExecutionControl,count:usize) Error!void {
+        var remaining=count;
+        while(remaining!=0) {
+            if(self.until_poll==0) {
+                try self.checkpoint();remaining-=1;continue;
+            }
+            var steps=@min(remaining,@as(usize,self.until_poll));
+            if(self.max_work!=0) {
+                if(self.used>=self.max_work) return error.QueryWorkLimit;
+                steps=@intCast(@min(@as(u64,@intCast(steps)),self.max_work-self.used));
+            }
+            self.used+|=@intCast(steps);
+            self.until_poll-=@intCast(steps);remaining-=steps;
+        }
+    }
+};
+
+/// Session dialect. It changes only assignment coercion (MySQL/TDS BIT
+/// clients send booleans as integer 0/1) and what an unqualified INTEGER
+/// means (Config.integer_bits outside PostgreSQL). Expression typing is the
+/// same in every dialect.
+pub const Dialect = enum { postgres, mysql, tds };
+
+/// Stored column / result types. `integer` is int8 (BIGINT) and
+/// `integer32` int4 (INTEGER); the others are named after PostgreSQL.
+/// The unnamed values are array types: the element's ordinal with
+/// array_bit set (arrayData/elementData); there are no arrays of arrays.
+pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, numeric, real, double, name, oid, date, timestamp, timestamptz, interval, json, jsonb, varchar, bpchar, uuid, bytea, time, timetz, bit, varbit, money, pg_lsn, xid8, int4range, int8range, numrange, daterange, tsrange, tstzrange, inet, cidr, macaddr, point, box, xml, jsonpath, regtype, tsvector, tsquery, mysql_bigint_unsigned, pg_internal_char, aclitem, xid, regproc,
+    // B11 wave-4 types-ext: the void pseudo-type (function results only).
+    void,
+    macaddr8,
+    lseg, line, path, polygon, circle,
+    int4multirange, int8multirange, nummultirange, datemultirange, tsmultirange, tstzmultirange,
+    // B11 wave 5 (composite lane): composite (row) values. The typmod holds
+    // the composite type's OID, or -1 for an anonymous record.
+    record,
+    // B11 wave 6 (domains lane): enum values. The typmod holds the enum
+    // type's OID.
+    enum_value,
+    // B11 wave 6 (routines lane): refcursor, a portal name stored as text.
+    refcursor, _ };
+
+/// Bound expression type. `unknown` is an untyped string or NULL literal
+/// that has not been resolved by context yet. Unnamed values are array
+/// types, encoded like DataType's (arrayType/elementType).
+pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, boolean, text, name, oid, date, timestamp, timestamptz, interval, json, jsonb, varchar, bpchar, uuid, bytea, time, timetz, bit, varbit, money, pg_lsn, xid8, int4range, int8range, numrange, daterange, tsrange, tstzrange, inet, cidr, macaddr, point, box, xml, jsonpath, regtype, tsvector, tsquery, mysql_bigint_unsigned, pg_internal_char, aclitem, xid, regproc,
+    void,
+    macaddr8,
+    lseg, line, path, polygon, circle,
+    int4multirange, int8multirange, nummultirange, datemultirange, tsmultirange, tstzmultirange,
+    record,
+    // B11 wave 6 (domains lane): enum values (typmod: the enum type's OID).
+    enum_value,
+    refcursor, _ };
+
+/// Array types set this bit over the element type's ordinal.
+pub const array_bit: u8 = 0x80;
+/// pg_type `record` (RECORDOID): anonymous composite values.
+pub const record_oid: u32 = 2249;
+/// pg_type `anyenum`: the identity enum values carry where no enum type
+/// names them (change records; domains lane).
+pub const anyenum_oid: u32 = 3500;
+
+/// An enum value (domains lane, B11 wave 6): its enum type and the
+/// label's immutable sort key (catalog_objects enum labels). Values of one
+/// type order by key; the label text comes from the catalog.
+pub const EnumValue = struct { type_oid: u32 = 0, key: u64 = 0 };
+
+/// An enum type's value type or its array type.
+pub fn enumType(ty: Type) bool {
+    return ty == .enum_value or elementType(ty) == .enum_value;
+}
+
+/// The type OID a record type and typmod report: the composite type's
+/// OID, or `record` for an anonymous record (composite lane, B11 wave 5).
+pub fn recordTypeOid(typmod: i32) u32 {
+    return if (typmod > 0) @intCast(typmod) else record_oid;
+}
+
+/// The value type of a routine parameter or result type OID: a built-in
+/// type, or an allocated OID taken as a composite type (record with the OID
+/// as its typmod; composite lane). Null for anything else.
+pub const OidType = struct { ty: Type, typmod: i32 };
+pub fn oidType(oid: u32, typmod: i32) ?OidType {
+    if (typeFromOid(oid)) |data_type| return .{ .ty = typeOfData(data_type), .typmod = typmod };
+    if (oid >= 16384 and oid <= 0x7fffffff) return .{ .ty = .record, .typmod = @intCast(oid) };
+    return null;
+}
+const data_type_count = @typeInfo(DataType).@"enum".field_names.len;
+const type_count = @typeInfo(Type).@"enum".field_names.len;
+
+// NULL-only catalog output for pg_attribute.attmissingval. Keep this
+// pseudo-type out of the concrete type registry and the array encodings.
+pub const catalog_anyarray: Type = @enumFromInt(127);
+const catalog_anyarray_data: DataType = @enumFromInt(127);
+pub const catalog_anyarray_oid: u32 = 2277;
+
+// The anonymous record (2249) of a SEARCH BREADTH FIRST sequence column is
+// the composite lane's record value (Type.record, typmod -1, a record cell;
+// B11 wave 5). The record[] pseudo-type (2287) of DEPTH FIRST sequences and
+// CYCLE paths (T133, proc-tx) is its PostgreSQL text form in a text cell:
+// no table or view column has it (42P16) and, like catalog_anyarray, it
+// stays out of the registry and the array encodings.
+pub const record_type: Type = .record;
+pub const record_array_type: Type = @enumFromInt(125);
+const record_array_data: DataType = @enumFromInt(125);
+pub const record_array_oid: u32 = 2287;
+
+/// record[] (a pseudo-type no table column can have; its text form has no
+/// record operators). Composite values are ordinary `record` values.
+pub fn pseudoRecord(ty: Type) bool {
+    return ty == record_array_type;
+}
+
+/// A column type no table may have: record[] (the pseudo-type, or an array
+/// of anonymous records), or an anonymous record (42P16, "column has
+/// pseudo-type record" / "record[]").
+pub fn pseudoColumn(ty: Type, typmod: i32) bool {
+    return ty == record_array_type or ((ty == .record or recordArray(ty)) and typmod <= 0);
+}
+
+/// The array type of a named element type (null for an array).
+pub fn arrayData(element: DataType) ?DataType {
+    const raw = @intFromEnum(element);
+    // record[] (B11 wave 6, records lane): arrays of composite values; the
+    // typmod holds the element's composite type OID.
+    if (element == .mysql_bigint_unsigned or element == .void or raw >= data_type_count) return null;
+    return @enumFromInt(raw | array_bit);
+}
+
+/// The element type of an array type (null for a scalar type).
+pub fn elementData(data_type: DataType) ?DataType {
+    const raw = @intFromEnum(data_type);
+    if (raw < array_bit or raw & ~array_bit >= data_type_count) return null;
+    const element: DataType = @enumFromInt(raw & ~array_bit);
+    return if (element == .mysql_bigint_unsigned or element == .void) null else element;
+}
+
+pub fn arrayType(element: Type) ?Type {
+    const raw = @intFromEnum(element);
+    if (element == .unknown or element == .mysql_bigint_unsigned or element == .void or raw >= type_count) return null;
+    return @enumFromInt(raw | array_bit);
+}
+
+pub fn elementType(ty: Type) ?Type {
+    const raw = @intFromEnum(ty);
+    if (raw < array_bit or raw & ~array_bit >= type_count or raw & ~array_bit == 0) return null;
+    const element: Type = @enumFromInt(raw & ~array_bit);
+    return if (element == .mysql_bigint_unsigned or element == .void) null else element;
+}
+
+pub fn isArray(ty: Type) bool {
+    return elementType(ty) != null;
+}
+
+/// An array of composite values (records lane): its typmod is the element
+/// composite type's OID, -1 for record[].
+pub fn recordArray(ty: Type) bool {
+    return elementType(ty) == .record;
+}
+
+/// Types of the B11 wave-4 types-ext lane without a btree or hash
+/// operator class: ORDER BY, GROUP BY and DISTINCT over them are 42883.
+pub fn unorderable(ty: Type) bool {
+    return switch (ty) {
+        .void, .lseg, .line, .path, .polygon, .circle => true,
+        else => false,
+    };
+}
+
+/// The subtype of a built-in range type (null otherwise).
+pub fn rangeSubtype(ty: Type) ?Type {
+    return switch (ty) {
+        .int4range => .int4,
+        .int8range => .int8,
+        .numrange => .numeric,
+        .daterange => .date,
+        .tsrange => .timestamp,
+        .tstzrange => .timestamptz,
+        else => null,
+    };
+}
+
+/// The range type over a subtype stored as `subtype` (one per subtype).
+pub fn rangeOfData(subtype: DataType) ?DataType {
+    return switch (subtype) {
+        .integer32 => .int4range,
+        .integer => .int8range,
+        .numeric => .numrange,
+        .date => .daterange,
+        .timestamp => .tsrange,
+        .timestamptz => .tstzrange,
+        else => null,
+    };
+}
+
+pub fn isRange(ty: Type) bool {
+    return rangeSubtype(ty) != null;
+}
+
+pub fn dataTypeOf(ty: Type) DataType {
+    return switch (ty) {
+        catalog_anyarray => catalog_anyarray_data,
+        record_array_type => record_array_data,
+        .int2 => .smallint,
+        .int4 => .integer32,
+        .int8 => .integer,
+        .numeric => .numeric,
+        .mysql_bigint_unsigned => .mysql_bigint_unsigned,
+        .float4 => .real,
+        .float8 => .double,
+        .boolean => .boolean,
+        .text, .unknown => .text,
+        .name => .name,
+        .oid => .oid,
+        .xid => .xid,
+        .date => .date,
+        .timestamp => .timestamp,
+        .timestamptz => .timestamptz,
+        .interval => .interval,
+        .json => .json,
+        .jsonb => .jsonb,
+        .varchar => .varchar,
+        .bpchar => .bpchar,
+        .uuid => .uuid,
+        .bytea => .bytea,
+        .time => .time,
+        .timetz => .timetz,
+        .bit => .bit,
+        .varbit => .varbit,
+        .money => .money,
+        .pg_lsn => .pg_lsn,
+        .xid8 => .xid8,
+        .int4range => .int4range,
+        .int8range => .int8range,
+        .numrange => .numrange,
+        .daterange => .daterange,
+        .tsrange => .tsrange,
+        .tstzrange => .tstzrange,
+        .inet => .inet,
+        .cidr => .cidr,
+        .macaddr => .macaddr,
+        .point => .point,
+        .box => .box,
+        .xml => .xml,
+        .jsonpath => .jsonpath,
+        .regtype => .regtype,
+        .regproc => .regproc,
+        .tsvector => .tsvector,
+        .tsquery => .tsquery,
+        .pg_internal_char => .pg_internal_char,
+        .aclitem => .aclitem,
+        .void => .void,
+        .macaddr8 => .macaddr8,
+        .lseg => .lseg,
+        .line => .line,
+        .path => .path,
+        .polygon => .polygon,
+        .circle => .circle,
+        .int4multirange => .int4multirange,
+        .int8multirange => .int8multirange,
+        .nummultirange => .nummultirange,
+        .datemultirange => .datemultirange,
+        .tsmultirange => .tsmultirange,
+        .tstzmultirange => .tstzmultirange,
+        .record => .record,
+        .enum_value => .enum_value,
+        .refcursor => .refcursor,
+        _ => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
+    };
+}
+
+pub fn typeOfData(data_type: DataType) Type {
+    return switch (data_type) {
+        catalog_anyarray_data => catalog_anyarray,
+        record_array_data => record_array_type,
+        .smallint => .int2,
+        .integer32 => .int4,
+        .integer => .int8,
+        .numeric => .numeric,
+        .mysql_bigint_unsigned => .mysql_bigint_unsigned,
+        .real => .float4,
+        .double => .float8,
+        .boolean => .boolean,
+        .text => .text,
+        .name => .name,
+        .oid => .oid,
+        .xid => .xid,
+        .date => .date,
+        .timestamp => .timestamp,
+        .timestamptz => .timestamptz,
+        .interval => .interval,
+        .json => .json,
+        .jsonb => .jsonb,
+        .varchar => .varchar,
+        .bpchar => .bpchar,
+        .uuid => .uuid,
+        .bytea => .bytea,
+        .time => .time,
+        .timetz => .timetz,
+        .bit => .bit,
+        .varbit => .varbit,
+        .money => .money,
+        .pg_lsn => .pg_lsn,
+        .xid8 => .xid8,
+        .int4range => .int4range,
+        .int8range => .int8range,
+        .numrange => .numrange,
+        .daterange => .daterange,
+        .tsrange => .tsrange,
+        .tstzrange => .tstzrange,
+        .inet => .inet,
+        .cidr => .cidr,
+        .macaddr => .macaddr,
+        .point => .point,
+        .box => .box,
+        .xml => .xml,
+        .jsonpath => .jsonpath,
+        .regtype => .regtype,
+        .regproc => .regproc,
+        .tsvector => .tsvector,
+        .tsquery => .tsquery,
+        .pg_internal_char => .pg_internal_char,
+        .aclitem => .aclitem,
+        .void => .void,
+        .macaddr8 => .macaddr8,
+        .lseg => .lseg,
+        .line => .line,
+        .path => .path,
+        .polygon => .polygon,
+        .circle => .circle,
+        .int4multirange => .int4multirange,
+        .int8multirange => .int8multirange,
+        .nummultirange => .nummultirange,
+        .datemultirange => .datemultirange,
+        .tsmultirange => .tsmultirange,
+        .tstzmultirange => .tstzmultirange,
+        .record => .record,
+        .enum_value => .enum_value,
+        .refcursor => .refcursor,
+        _ => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
+    };
+}
+
+/// Static type table (pg_type subset): OID, typname, typlen, typcategory,
+/// array type OID (arrays are reported for catalog fidelity only).
+/// PostgreSQL type ABI metadata. Alignment does not describe the Cell layout.
+pub const pg_name_bytes = 64;
+pub const TypeInfo = struct { oid: u32, name: []const u8, len: i16, category: u8, array: u32, alignment: u8 = 'i' };
+
+/// Catalog identity of a projected nominal type, separate from its value
+/// representation. A zero OID denotes ordinary built-in metadata.
+pub const NominalColumnType = struct {
+    oid: u32 = 0,
+    len: i16 = 0,
+    /// regclass / regtype / regnamespace: an OID value that prints as the
+    /// object's name; vector: an int2vector / oidvector array (catalog
+    /// lane, B11 wave 6).
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure } = .scalar,
+};
+
+/// The durable typmod constraints shared by table and composite definitions.
+/// An array's typmod belongs to its element type.
+pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32) bool {
+    return switch (elementData(data_type) orelse data_type) {
+        .mysql_bigint_unsigned => typmod == -1 and config.numeric_digits >= 20,
+        .numeric => typmod == -1 or blk: {
+            const decoded = numeric.Ops(config.numeric_digits).decodeTypmod(typmod) orelse break :blk false;
+            break :blk decoded.precision >= 1 and decoded.precision <= config.numeric_digits and decoded.scale >= -1000 and decoded.scale <= 1000;
+        },
+        .timestamp, .timestamptz, .time, .timetz => typmod >= -1 and typmod <= 6,
+        // INTERVAL fields / precision (wave 5).
+        .interval => @import("interval_text.sig").validTypmod(typmod),
+        .varchar, .bpchar => character.validTypmod(typmod),
+        .bit, .varbit => bit_string.validTypmod(typmod),
+        // A composite column's typmod is its type's OID (composite lane);
+        // so is an enum column's (domains lane).
+        .record, .enum_value => typmod > 0,
+        else => typmod == -1,
+    };
+}
+
+pub fn typeInfo(data_type: DataType) TypeInfo {
+    if (elementData(data_type)) |element| {
+        const base = baseInfo(element);
+        return .{ .oid = base.array, .name = array_names[@intFromEnum(element)], .len = -1, .category = 'A', .array = 0, .alignment = if (base.alignment == 'd') 'd' else 'i' };
+    }
+    return baseInfo(data_type);
+}
+
+/// typname of each named type's array type: `_` + the element typname.
+const array_names = blk: {
+    const fields = @typeInfo(DataType).@"enum".field_names;
+    var names: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |field, index| names[index] = "_" ++ baseInfo(@field(DataType, field)).name;
+    break :blk names;
+};
+
+/// SQL spelling of each named type's array type (`integer[]`).
+const array_sql_names = blk: {
+    const fields = @typeInfo(DataType).@"enum".field_names;
+    var names: [fields.len][]const u8 = undefined;
+    for (fields, 0..) |field, index| names[index] = baseSqlName(@field(DataType, field)) ++ "[]";
+    break :blk names;
+};
+
+fn baseInfo(data_type: DataType) TypeInfo {
+    return switch (data_type) {
+        catalog_anyarray_data => .{ .oid = catalog_anyarray_oid, .name = "anyarray", .len = -1, .category = 'P', .array = 0, .alignment = 'd' },
+        record_array_data => .{ .oid = record_array_oid, .name = "_record", .len = -1, .category = 'P', .array = 0, .alignment = 'd' },
+        .aclitem => .{ .oid = 1033, .name = "aclitem", .len = 16, .category = 'U', .array = 1034, .alignment = 'd' },
+        .pg_internal_char => .{ .oid = 18, .name = "char", .len = 1, .category = 'Z', .array = 1002, .alignment = 'c' },
+        .boolean => .{ .oid = 16, .name = "bool", .len = 1, .category = 'B', .array = 1000, .alignment = 'c' },
+        .name => .{ .oid = 19, .name = "name", .len = pg_name_bytes, .category = 'S', .array = 1003, .alignment = 'c' },
+        .integer => .{ .oid = 20, .name = "int8", .len = 8, .category = 'N', .array = 1016, .alignment = 'd' },
+        .smallint => .{ .oid = 21, .name = "int2", .len = 2, .category = 'N', .array = 1005, .alignment = 's' },
+        .integer32 => .{ .oid = 23, .name = "int4", .len = 4, .category = 'N', .array = 1007 },
+        .text => .{ .oid = 25, .name = "text", .len = -1, .category = 'S', .array = 1009 },
+        .xid => .{ .oid = 28, .name = "xid", .len = 4, .category = 'U', .array = 1011 },
+        .oid => .{ .oid = 26, .name = "oid", .len = 4, .category = 'N', .array = 1028 },
+        .json => .{ .oid = 114, .name = "json", .len = -1, .category = 'U', .array = 199 },
+        .real => .{ .oid = 700, .name = "float4", .len = 4, .category = 'N', .array = 1021 },
+        .double => .{ .oid = 701, .name = "float8", .len = 8, .category = 'N', .array = 1022, .alignment = 'd' },
+        .date => .{ .oid = 1082, .name = "date", .len = 4, .category = 'D', .array = 1182 },
+        .timestamp => .{ .oid = 1114, .name = "timestamp", .len = 8, .category = 'D', .array = 1115, .alignment = 'd' },
+        .timestamptz => .{ .oid = 1184, .name = "timestamptz", .len = 8, .category = 'D', .array = 1185, .alignment = 'd' },
+        .interval => .{ .oid = 1186, .name = "interval", .len = 16, .category = 'T', .array = 1187, .alignment = 'd' },
+        .numeric => .{ .oid = 1700, .name = "numeric", .len = -1, .category = 'N', .array = 1231 },
+        // PostgreSQL wire and catalog columns expose the exact NUMERIC
+        // representation. The change log encodes the unsigned type separately.
+        .mysql_bigint_unsigned => .{ .oid = 1700, .name = "numeric", .len = -1, .category = 'N', .array = 0 },
+        .jsonb => .{ .oid = 3802, .name = "jsonb", .len = -1, .category = 'U', .array = 3807 },
+        .bpchar => .{ .oid = 1042, .name = "bpchar", .len = -1, .category = 'S', .array = 1014 },
+        .varchar => .{ .oid = 1043, .name = "varchar", .len = -1, .category = 'S', .array = 1015 },
+        .uuid => .{ .oid = 2950, .name = "uuid", .len = 16, .category = 'U', .array = 2951, .alignment = 'c' },
+        .bytea => .{ .oid = 17, .name = "bytea", .len = -1, .category = 'U', .array = 1001 },
+        .time => .{ .oid = 1083, .name = "time", .len = 8, .category = 'D', .array = 1183, .alignment = 'd' },
+        .timetz => .{ .oid = 1266, .name = "timetz", .len = 12, .category = 'D', .array = 1270, .alignment = 'd' },
+        .bit => .{ .oid = 1560, .name = "bit", .len = -1, .category = 'V', .array = 1561 },
+        .varbit => .{ .oid = 1562, .name = "varbit", .len = -1, .category = 'V', .array = 1563 },
+        .money => .{ .oid = 790, .name = "money", .len = 8, .category = 'N', .array = 791, .alignment = 'd' },
+        .pg_lsn => .{ .oid = 3220, .name = "pg_lsn", .len = 8, .category = 'U', .array = 3221, .alignment = 'd' },
+        .xid8 => .{ .oid = 5069, .name = "xid8", .len = 8, .category = 'U', .array = 271, .alignment = 'd' },
+        .int4range => .{ .oid = 3904, .name = "int4range", .len = -1, .category = 'R', .array = 3905 },
+        .int8range => .{ .oid = 3926, .name = "int8range", .len = -1, .category = 'R', .array = 3927, .alignment = 'd' },
+        .numrange => .{ .oid = 3906, .name = "numrange", .len = -1, .category = 'R', .array = 3907 },
+        .daterange => .{ .oid = 3912, .name = "daterange", .len = -1, .category = 'R', .array = 3913 },
+        .tsrange => .{ .oid = 3908, .name = "tsrange", .len = -1, .category = 'R', .array = 3909, .alignment = 'd' },
+        .tstzrange => .{ .oid = 3910, .name = "tstzrange", .len = -1, .category = 'R', .array = 3911, .alignment = 'd' },
+        .inet => .{ .oid = 869, .name = "inet", .len = -1, .category = 'I', .array = 1041 },
+        .cidr => .{ .oid = 650, .name = "cidr", .len = -1, .category = 'I', .array = 651 },
+        .macaddr => .{ .oid = 829, .name = "macaddr", .len = 6, .category = 'U', .array = 1040 },
+        .point => .{ .oid = 600, .name = "point", .len = 16, .category = 'G', .array = 1017, .alignment = 'd' },
+        .box => .{ .oid = 603, .name = "box", .len = 32, .category = 'G', .array = 1020, .alignment = 'd' },
+        .xml => .{ .oid = 142, .name = "xml", .len = -1, .category = 'U', .array = 143 },
+        .jsonpath => .{ .oid = 4072, .name = "jsonpath", .len = -1, .category = 'U', .array = 4073 },
+        .regproc => .{ .oid = 24, .name = "regproc", .len = 4, .category = 'N', .array = 1008 },
+        .regtype => .{ .oid = 2206, .name = "regtype", .len = 4, .category = 'N', .array = 2211 },
+        .tsvector => .{ .oid = 3614, .name = "tsvector", .len = -1, .category = 'U', .array = 3643 },
+        .tsquery => .{ .oid = 3615, .name = "tsquery", .len = -1, .category = 'U', .array = 3645 },
+        .void => .{ .oid = 2278, .name = "void", .len = 4, .category = 'P', .array = 0 },
+        .macaddr8 => .{ .oid = 774, .name = "macaddr8", .len = 8, .category = 'U', .array = 775 },
+        .lseg => .{ .oid = 601, .name = "lseg", .len = 32, .category = 'G', .array = 1018, .alignment = 'd' },
+        .line => .{ .oid = 628, .name = "line", .len = 24, .category = 'G', .array = 629, .alignment = 'd' },
+        .path => .{ .oid = 602, .name = "path", .len = -1, .category = 'G', .array = 1019, .alignment = 'd' },
+        .polygon => .{ .oid = 604, .name = "polygon", .len = -1, .category = 'G', .array = 1027, .alignment = 'd' },
+        .circle => .{ .oid = 718, .name = "circle", .len = 24, .category = 'G', .array = 719, .alignment = 'd' },
+        .int4multirange => .{ .oid = 4451, .name = "int4multirange", .len = -1, .category = 'R', .array = 6150 },
+        .int8multirange => .{ .oid = 4536, .name = "int8multirange", .len = -1, .category = 'R', .array = 6157, .alignment = 'd' },
+        .nummultirange => .{ .oid = 4532, .name = "nummultirange", .len = -1, .category = 'R', .array = 6151 },
+        .datemultirange => .{ .oid = 4535, .name = "datemultirange", .len = -1, .category = 'R', .array = 6155 },
+        .tsmultirange => .{ .oid = 4533, .name = "tsmultirange", .len = -1, .category = 'R', .array = 6152, .alignment = 'd' },
+        .tstzmultirange => .{ .oid = 4534, .name = "tstzmultirange", .len = -1, .category = 'R', .array = 6153, .alignment = 'd' },
+        .record => .{ .oid = record_oid, .name = "record", .len = -1, .category = 'P', .array = record_array_oid, .alignment = 'd' },
+        // Enum values (domains lane): a pseudo identity; their enum type's
+        // OID is the typmod. Arrays of them have none either.
+        .enum_value => .{ .oid = anyenum_oid, .name = "anyenum", .len = 4, .category = 'E', .array = 0 },
+        .refcursor => .{ .oid = 1790, .name = "refcursor", .len = -1, .category = 'U', .array = 2201 },
+        _ => .{ .oid = 0, .name = "", .len = -1, .category = 'A', .array = 0 },
+    };
+}
+
+/// PostgreSQL type OIDs carried by change records and descriptions.
+pub fn typeOid(data_type: DataType) u32 {
+    return typeInfo(data_type).oid;
+}
+
+/// PostgreSQL's default storage policy for catalog output.
+pub fn typeStorage(data_type: DataType) u8 {
+    return switch (data_type) {
+        .numeric, .mysql_bigint_unsigned, .cidr, .inet => 'm',
+        .tsquery => 'p',
+        else => if (typeInfo(data_type).len < 0) 'x' else 'p',
+    };
+}
+
+/// BIGINT UNSIGNED deliberately reuses the exact Numeric cell format.
+/// A zero-scale finite value in the u64 range is its canonical representation.
+pub fn mysqlUnsignedValue(value: *const numeric.Numeric) ?u64 {
+    if (value.special != .finite or value.negative or value.dscale != 0) return null;
+    const magnitude = value.coef();
+    if (magnitude > 18446744073709551615) return null;
+    return @intCast(magnitude);
+}
+
+/// SQL spelling of a type (format_type with no typmod, regtype output,
+/// information_schema.columns.data_type).
+pub fn sqlTypeName(data_type: DataType) []const u8 {
+    if (elementData(data_type)) |element| return array_sql_names[@intFromEnum(element)];
+    return baseSqlName(data_type);
+}
+
+fn baseSqlName(data_type: DataType) []const u8 {
+    return switch (data_type) {
+        record_array_data => "record[]",
+        .integer => "bigint",
+        .integer32 => "integer",
+        .smallint => "smallint",
+        .boolean => "boolean",
+        .text => "text",
+        .numeric, .mysql_bigint_unsigned => "numeric",
+        .real => "real",
+        .double => "double precision",
+        .name => "name",
+        .oid => "oid",
+        .xid => "xid",
+        .date => "date",
+        .timestamp => "timestamp without time zone",
+        .timestamptz => "timestamp with time zone",
+        .interval => "interval",
+        .json => "json",
+        .jsonb => "jsonb",
+        .varchar => "character varying",
+        .bpchar => "character",
+        .uuid => "uuid",
+        .bytea => "bytea",
+        .time => "time without time zone",
+        .timetz => "time with time zone",
+        .bit => "bit",
+        .varbit => "bit varying",
+        .money => "money",
+        .pg_lsn => "pg_lsn",
+        .xid8 => "xid8",
+        .int4range => "int4range",
+        .int8range => "int8range",
+        .numrange => "numrange",
+        .daterange => "daterange",
+        .tsrange => "tsrange",
+        .tstzrange => "tstzrange",
+        .inet => "inet",
+        .cidr => "cidr",
+        .macaddr => "macaddr",
+        .point => "point",
+        .box => "box",
+        .xml => "xml",
+        .jsonpath => "jsonpath",
+        .regtype => "regtype",
+        .regproc => "regproc",
+        .tsvector => "tsvector",
+        .tsquery => "tsquery",
+        .aclitem => "aclitem",
+        .pg_internal_char => "\"char\"",
+        .void => "void",
+        .macaddr8 => "macaddr8",
+        .lseg => "lseg",
+        .line => "line",
+        .path => "path",
+        .polygon => "polygon",
+        .circle => "circle",
+        .int4multirange => "int4multirange",
+        .int8multirange => "int8multirange",
+        .nummultirange => "nummultirange",
+        .datemultirange => "datemultirange",
+        .tsmultirange => "tsmultirange",
+        .tstzmultirange => "tstzmultirange",
+        .record => "record",
+        .enum_value => "anyenum",
+        .refcursor => "refcursor",
+        _ => "",
+    };
+}
+
+/// pg_type.typinput (input function name).
+pub fn typeInputName(data_type: DataType) []const u8 {
+    return switch (data_type) {
+        .integer => "int8in",
+        .integer32 => "int4in",
+        .smallint => "int2in",
+        .boolean => "boolin",
+        .text => "textin",
+        .numeric, .mysql_bigint_unsigned => "numeric_in",
+        .real => "float4in",
+        .double => "float8in",
+        .name => "namein",
+        .oid => "oidin",
+        .xid => "xidin",
+        .date => "date_in",
+        .timestamp => "timestamp_in",
+        .timestamptz => "timestamptz_in",
+        .interval => "interval_in",
+        .json => "json_in",
+        .jsonb => "jsonb_in",
+        .varchar => "varcharin",
+        .bpchar => "bpcharin",
+        .uuid => "uuid_in",
+        .bytea => "byteain",
+        .time => "time_in",
+        .timetz => "timetz_in",
+        .bit => "bit_in",
+        .varbit => "varbit_in",
+        .money => "cash_in",
+        .pg_lsn => "pg_lsn_in",
+        .xid8 => "xid8in",
+        .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange => "range_in",
+        .inet => "inet_in",
+        .cidr => "cidr_in",
+        .macaddr => "macaddr_in",
+        .point => "point_in",
+        .box => "box_in",
+        .xml => "xml_in",
+        .jsonpath => "jsonpath_in",
+        .regtype => "regtypein",
+        .regproc => "regprocin",
+        .tsvector => "tsvectorin",
+        .tsquery => "tsqueryin",
+        .aclitem => "aclitemin",
+        .pg_internal_char => "charin",
+        .void => "void_in",
+        .macaddr8 => "macaddr8_in",
+        .lseg => "lseg_in",
+        .line => "line_in",
+        .path => "path_in",
+        .polygon => "poly_in",
+        .circle => "circle_in",
+        .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => "multirange_in",
+        .record => "record_in",
+        .enum_value => "enum_in",
+        .refcursor => "textin",
+        _ => "array_in",
+    };
+}
+
+/// regtype input: type names and aliases, optionally pg_catalog-qualified
+/// or quoted, any typmod suffix ignored. null when unknown.
+pub fn typeByName(input: []const u8) ?DataType {
+    var trimmed = input;
+    while (trimmed.len != 0 and (trimmed[trimmed.len - 1] == ' ' or trimmed[trimmed.len - 1] == '\t')) trimmed = trimmed[0 .. trimmed.len - 1];
+    // `element[]` (any number of bracket pairs: arrays have no dimension type).
+    if (trimmed.len > 2 and trimmed[trimmed.len - 1] == ']') {
+        var end = trimmed.len;
+        while (end > 0 and trimmed[end - 1] == ']') {
+            var open = end - 1;
+            while (open > 0 and trimmed[open - 1] != '[') open -= 1;
+            if (open == 0) return null;
+            for (trimmed[open .. end - 1]) |byte| if (!digit(byte)) return null;
+            end = open - 1;
+            while (end > 0 and trimmed[end - 1] == ' ') end -= 1;
+        }
+        const element = scalarByName(trimmed[0..end]) orelse return null;
+        return arrayData(element);
+    }
+    return scalarByName(trimmed);
+}
+
+/// An already decoded PostgreSQL catalog identifier. Qualified lookups use
+/// pg_type names, including `_int2`, without SQL aliases such as `smallint`.
+pub fn typeByCatalogName(name: []const u8) ?DataType {
+    const array = name.len > 0 and name[0] == '_';
+    const base = if (array) name[1..] else name;
+    inline for (@typeInfo(DataType).@"enum".field_names) |field| {
+        const data_type = @field(DataType, field);
+        if (data_type != .mysql_bigint_unsigned and data_type != .enum_value and same(base, typeInfo(data_type).name)) {
+            return if (array) arrayData(data_type) else data_type;
+        }
+    }
+    return null;
+}
+
+fn scalarByName(input: []const u8) ?DataType {
+    var text = input;
+    while (text.len != 0 and (text[0] == ' ' or text[0] == '\t')) text = text[1..];
+    while (text.len != 0 and (text[text.len - 1] == ' ' or text[text.len - 1] == '\t')) text = text[0 .. text.len - 1];
+    const catalog_qualified = text.len > 11 and keyword(text[0..11], "pg_catalog.");
+    if (catalog_qualified) text = text[11..];
+    var buffer: [40]u8 = undefined;
+    var length: usize = 0;
+    var quoted = false;
+    if (text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"') {
+        quoted = true;
+        text = text[1 .. text.len - 1];
+    }
+    if ((quoted and same(text, "char")) or (catalog_qualified and !quoted and keyword(text, "char"))) return .pg_internal_char;
+    for (text) |byte| {
+        if (byte == '(' and !quoted) break;
+        if (length == buffer.len) return null;
+        buffer[length] = if (quoted) byte else lower(byte);
+        length += 1;
+    }
+    while (length != 0 and buffer[length - 1] == ' ') length -= 1;
+    const name = buffer[0..length];
+    const aliases = [_]struct { name: []const u8, data_type: DataType }{
+        .{ .name = "integer", .data_type = .integer32 },     .{ .name = "int", .data_type = .integer32 },
+        .{ .name = "bigint", .data_type = .integer },        .{ .name = "smallint", .data_type = .smallint },
+        .{ .name = "boolean", .data_type = .boolean },       .{ .name = "real", .data_type = .real },
+        .{ .name = "double precision", .data_type = .double }, .{ .name = "decimal", .data_type = .numeric },
+        .{ .name = "timestamp without time zone", .data_type = .timestamp }, .{ .name = "timestamp with time zone", .data_type = .timestamptz },
+        .{ .name = "character varying", .data_type = .varchar }, .{ .name = "char varying", .data_type = .varchar },
+        .{ .name = "character", .data_type = .bpchar },      .{ .name = "char", .data_type = .bpchar },
+        .{ .name = "time without time zone", .data_type = .time }, .{ .name = "time with time zone", .data_type = .timetz },
+        .{ .name = "bit varying", .data_type = .varbit },
+    };
+    for (aliases) |alias| if (same(name, alias.name)) return alias.data_type;
+    inline for (@typeInfo(DataType).@"enum".field_names) |field| {
+        const data_type = @field(DataType, field);
+        // anyenum is a pseudo-type, not a cast target (domains lane).
+        if (data_type == .enum_value) continue;
+        if (same(name, typeInfo(data_type).name)) return data_type;
+        // `_element`: the array type's typname.
+        if (name.len > 1 and name[0] == '_' and same(name[1..], typeInfo(data_type).name)) return arrayData(data_type);
+    }
+    return null;
+}
+
+/// regtypeout: the SQL name of a type OID ("-" for 0), including the
+/// pseudo/catalog types an expression can report without a DataType.
+pub fn regtypeName(oid: u32) ?[]const u8 {
+    switch (oid) {
+        0 => return "-",
+        705 => return "unknown",
+        2205 => return "regclass",
+        catalog_anyarray_oid => return "anyarray",
+        record_oid => return "record",
+        record_array_oid => return "record[]",
+        4089 => return "regnamespace",
+        2202 => return "regprocedure",
+        // Catalog-only types (B11 wave 6, catalog lane).
+        22 => return "int2vector",
+        27 => return "tid",
+        29 => return "cid",
+        30 => return "oidvector",
+        194 => return "pg_node_tree",
+        1006 => return "int2vector[]",
+        1010 => return "tid[]",
+        1012 => return "cid[]",
+        1013 => return "oidvector[]",
+        2210 => return "regclass[]",
+        4090 => return "regnamespace[]",
+        2207 => return "regprocedure[]",
+        else => {},
+    }
+    const data_type = typeFromOid(oid) orelse return null;
+    return sqlTypeName(data_type);
+}
+
+/// regtypein: a numeric OID, "-" (0) or a type name (42704 when unknown).
+pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOfRange }!u32 {
+    if (input.len != 0 and input.len <= 10) {
+        var value: u64 = 0;
+        for (input) |byte| {
+            if (!digit(byte)) break;
+            value = value * 10 + (byte - '0');
+        } else {
+            if (value > 0xffffffff) return error.NumericValueOutOfRange;
+            return @intCast(value);
+        }
+    }
+    if (input.len == 1 and input[0] == '-') return 0;
+    if (keyword(input, "unknown")) return 705;
+    if (keyword(input, "regclass")) return 2205;
+    if (keyword(input, "anyarray")) return catalog_anyarray_oid;
+    if (keyword(input, "regnamespace")) return 4089;
+    if (keyword(input, "regprocedure")) return 2202;
+    const data_type = typeByName(input) orelse return error.UndefinedObject;
+    return typeOid(data_type);
+}
+
+pub fn typeFromOid(oid: u32) ?DataType {
+    inline for (@typeInfo(DataType).@"enum".field_names) |field| {
+        if (typeInfo(@field(DataType, field)).oid == oid) return @field(DataType, field);
+    }
+    inline for (@typeInfo(DataType).@"enum".field_names) |field| {
+        if (oid != 0 and baseInfo(@field(DataType, field)).array == oid) return arrayData(@field(DataType, field));
+    }
+    return null;
+}
+
+/// How a column gets a value it is not assigned (design §4.11).
+pub const DefaultKind = enum(u8) { none = 0, default = 1, identity_always = 2, identity_by_default = 3, generated = 4, mysql_auto_increment = 5 };
+
+/// Statement kind of a completed (or described) statement.
+pub const CommandTag = enum { none, select, insert, update, delete, create_table, drop_table, begin, commit, rollback, savepoint, release, set, show, reset, create_sequence, drop_sequence, copy, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_index, drop_index, create_view, drop_view, create_materialized_view, drop_materialized_view, refresh_materialized_view, merge, set_constraints, create_table_as, lock_table, declare_cursor, fetch, move, close_cursor, prepare, deallocate, listen, notify, unlisten, create_function, drop_function, create_procedure, drop_procedure, call, do_block, create_trigger, drop_trigger, create_rule, drop_rule,
+    // Catalog objects (B11 wave 3).
+    create_role, alter_role, drop_role, grant, revoke, grant_role, revoke_role, create_policy, alter_policy, drop_policy, comment,
+    alter_default_privileges,
+    create_foreign_data_wrapper, drop_foreign_data_wrapper, create_server, drop_server, create_publication, drop_publication, create_extension, explain, create_domain, drop_domain, vacuum, analyze, create_type, drop_type, create_statistics, alter_statistics, drop_statistics, alter_schema, alter_large_object,
+    prepare_transaction, commit_prepared, rollback_prepared, alter_function, alter_procedure,
+    // B11 wave 5 (composite lane).
+    create_cast, drop_cast,
+    // B11 wave 6 (collations lane).
+    create_collation, alter_collation, drop_collation,
+    // B11 wave 6 (privileges lane): ALTER VIEW / MATERIALIZED VIEW OWNER TO,
+    // DROP OWNED, REASSIGN OWNED.
+    alter_view, alter_materialized_view, drop_owned, reassign_owned,
+    // B11 wave 6 (records lane).
+    alter_type,
+    // B11 wave 6 (domains lane).
+    alter_domain,
+    // B12 wave 7 (wire lane): DISCARD ALL / TEMP / PLANS / SEQUENCES.
+    discard_all, discard_temp, discard_plans, discard_sequences,
+    // B12 wave 7 (ddl-compat lane): REINDEX, CLUSTER, CHECKPOINT.
+    reindex, cluster, checkpoint,
+    // B11 wave 7 (functions lane).
+    drop_extension };
+
+pub fn lower(byte: u8) u8 {
+    return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
+}
+
+pub fn letter(byte: u8) bool {
+    return (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or byte == '_';
+}
+
+pub fn digit(byte: u8) bool {
+    return byte >= '0' and byte <= '9';
+}
+
+pub fn same(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| if (left != right) return false;
+    return true;
+}
+
+pub fn keyword(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| if (lower(left) != lower(right)) return false;
+    return true;
+}
+
+pub fn bytesOrder(a: []const u8, b: []const u8) i8 {
+    const count = @min(a.len, b.len);
+    for (0..count) |index| {
+        if (a[index] < b[index]) return -1;
+        if (a[index] > b[index]) return 1;
+    }
+    return if (a.len < b.len) -1 else if (a.len > b.len) 1 else 0;
+}
+
+/// Caller-owned bytes for values that outgrow a cell during query execution.
+/// References into this region remain valid until its owning scope resets it.
+pub const ValueBytes = struct {
+    bytes: []u8 = &.{},
+    used: usize = 0,
+
+    pub fn available(self: *const ValueBytes) []u8 {
+        return self.bytes[self.used..];
+    }
+
+    pub fn copy(self: *ValueBytes, value: []const u8) Error![]const u8 {
+        if (value.len > self.bytes.len - self.used) return error.WorkspaceCapacity;
+        const out = self.available()[0..value.len];
+        @memcpy(out, value);
+        self.used += out.len;
+        return out;
+    }
+};
+
+/// Budget for an ordered snapshot of the catalog's large-object ACLs.
+/// A grant can split into two entries, names can double their quote bytes,
+/// and array_out may escape the ACL item again. Include sort keys and the
+/// owner default arrays. Other operators share this ordinary byte workspace.
+pub fn catalogValueBytes(comptime config: Config) usize {
+    const escaped_item = 8 * @as(usize, @min(config.name_bytes, pg_name_bytes - 1)) + 24;
+    return (config.catalog_objects + 1) * (8 * escaped_item + 64);
+}
+
+pub fn Values(comptime config: Config) type {
+    return struct {
+        pub const Name = struct {
+            bytes: [config.name_bytes]u8 = @splat(0),
+            len: usize = 0,
+
+            pub fn slice(self: *const Name) []const u8 {
+                return self.bytes[0..self.len];
+            }
+        };
+
+        pub const Text = struct {
+            pub const inline_capacity = config.text_bytes;
+            bytes: [config.text_bytes]u8 = @splat(0),
+            len: usize = 0,
+
+            /// Large read-only payloads use the initial bytes for a pointer.
+            /// The length carries the discriminator, preserving the cell size.
+            pub fn indirect(self: *const Text) bool {
+                return self.len > config.text_bytes;
+            }
+
+            pub fn slice(self: *const Text) []const u8 {
+                if (comptime config.text_bytes >= @sizeOf(usize)) {
+                    if (self.indirect()) {
+                        const address = std.mem.readInt(usize, self.bytes[0..@sizeOf(usize)], .little);
+                        const ptr: [*]const u8 = @ptrFromInt(address);
+                        return ptr[0..self.len];
+                    }
+                }
+                return self.bytes[0..self.len];
+            }
+
+            /// Small payloads remain self-contained. A large payload's
+            /// owner must keep the bytes stable for the lifetime of the cell.
+            pub fn fromValueBytes(value: []const u8) Text {
+                var out: Text = .{ .len = value.len };
+                if (value.len <= config.text_bytes) {
+                    @memcpy(out.bytes[0..value.len], value);
+                } else if (comptime config.text_bytes >= @sizeOf(usize)) {
+                    std.mem.writeInt(usize, out.bytes[0..@sizeOf(usize)], @intFromPtr(value.ptr), .little);
+                } else unreachable;
+                return out;
+            }
+        };
+
+        pub fn largeBytes(value: *const Cell) ?[]const u8 {
+            return switch (value.*) {
+                // xml: wide SQL/XML results (B11 wave 5 xml lane).
+                .text, .array, .bpchar, .xml => |*text| if (text.indirect()) text.slice() else null,
+                else => null,
+            };
+        }
+
+        /// The bytes of any out-of-line (indirect) text-like value: the
+        /// value heap, statement scratch or a result's value bytes hold them.
+        pub fn outOfLine(value: *const Cell) ?[]const u8 {
+            switch (value.*) {
+                inline else => |*payload| if (@TypeOf(payload.*) == Text) {
+                    if (payload.indirect()) return payload.slice();
+                },
+            }
+            return null;
+        }
+
+        /// `value` with its payload bytes at `bytes` (same kind and length).
+        pub fn relocated(value: *const Cell, bytes: []const u8) Cell {
+            var out = value.*;
+            switch (out) {
+                inline else => |*payload| if (@TypeOf(payload.*) == Text) {
+                    payload.* = Text.fromValueBytes(bytes);
+                },
+            }
+            return out;
+        }
+
+        /// Kinds a table stores out of line (value tag 51 carries them).
+        pub fn storableOutOfLine(value: *const Cell) bool {
+            return switch (value.*) {
+                .text, .jsonb, .bpchar, .bytea, .xml => true,
+                else => false,
+            };
+        }
+
+        pub fn largeCell(value: *const Cell, bytes: []const u8) Cell {
+            const text = Text.fromValueBytes(bytes);
+            return switch (value.*) {
+                .text => .{ .text = text },
+                .array => .{ .array = text },
+                .bpchar => .{ .bpchar = text },
+                .xml => .{ .xml = text },
+                else => unreachable,
+            };
+        }
+
+        /// BIT and BIT VARYING values (bit_string.sig).
+        pub const BitString = bit_string.Bits(config.text_bytes);
+
+        /// smallint/int4/int8/oid are `integer`; text/name/json are `text`;
+        /// `jsonb` holds the canonical binary (jsonb.sig) in a Text.
+        /// varchar is `text`; `bpchar` (CHAR(n)) holds its padded bytes and
+        /// compares/hashes without trailing spaces.
+        pub const CellTag = enum { null_value, integer, boolean, text, float4, float8, numeric, date, timestamp, timestamptz, interval, jsonb, bpchar, uuid, bytea, time, timetz, bits, money, pg_lsn, xid8, array, range, inet, macaddr, point, box, xml, regtype, tsvector, tsquery, pg_internal_char, regproc,
+            // B11 wave-4 types-ext.
+            macaddr8, geo, multirange,
+            // B11 wave 5 (composite lane): record.sig layout.
+            record,
+            // B11 wave 6 (domains lane): enum values.
+            enum_value };
+
+        pub const Cell = union(CellTag) {
+            null_value: void,
+            integer: i64,
+            boolean: bool,
+            text: Text,
+            float4: f32,
+            float8: f64,
+            numeric: numeric.Numeric,
+            date: i32,
+            timestamp: i64,
+            timestamptz: i64,
+            interval: temporal.Interval,
+            jsonb: Text,
+            bpchar: Text,
+            uuid: uuid.Uuid,
+            /// BYTEA raw bytes (not text).
+            bytea: Text,
+            /// TIME: microseconds since midnight (0 through 24:00:00).
+            time: i64,
+            timetz: time_of_day.TimeTz,
+            /// BIT and BIT VARYING.
+            bits: BitString,
+            /// MONEY: cents (money.sig).
+            money: i64,
+            /// pg_lsn: a 64-bit WAL position (catalog_ids.sig).
+            pg_lsn: u64,
+            /// xid8: a 64-bit full transaction id (catalog_ids.sig).
+            xid8: u64,
+            /// Arrays of every element type (array.sig layout).
+            array: Text,
+            /// Built-in ranges (range.sig layout).
+            range: Text,
+            /// inet and cidr (network.sig; `cidr` marks a cidr value).
+            inet: network.Inet,
+            macaddr: network.Mac,
+            point: geometric.Point,
+            box: geometric.Box,
+            /// XML: the stored (validated) text.
+            xml: Text,
+            /// regtype (pg_typeof): a type OID that prints as the type name.
+            regtype: u32,
+            /// tsvector / tsquery: their canonical output text
+            /// (text_search.sig).
+            tsvector: Text,
+            tsquery: Text,
+            pg_internal_char: u8,
+            regproc: u32,
+            /// macaddr8: eight bytes (network.sig).
+            macaddr8: network.Mac8,
+            /// lseg, line, path, polygon and circle (geometry.sig layout).
+            geo: Text,
+            /// Built-in multiranges (multirange.sig layout).
+            multirange: Text,
+            /// Composite (row) values (record.sig layout).
+            record: Text,
+            /// Enum values: type and label sort key (domains lane).
+            enum_value: EnumValue,
+        };
+
+        /// Range values of these cells (range.sig).
+        pub const Ranges = range_module.Ranges(@This());
+
+        /// Array values of these cells (array.sig).
+        pub const Arrays = array_module.Arrays(@This());
+
+        /// Multirange values of these cells (multirange.sig).
+        pub const Multiranges = @import("multirange.sig").Multiranges(@This());
+
+        /// Composite values of these cells (record.sig).
+        /// Every element of an array of records has no record or record[]
+        /// field (records lane).
+        fn flatElements(bytes: []const u8) Error!void {
+            var reader = Arrays.Reader.init(bytes);
+            var element: Cell = undefined;
+            while (reader.next(&element)) {
+                if (element != .record) continue;
+                var fields = Records.Reader.init(element.record.slice());
+                var item: Records.Field = .{};
+                while (fields.next(&item)) {
+                    if (item.data_type == .record or elementData(item.data_type) == .record) return error.UnsupportedStatement;
+                }
+            }
+        }
+
+        pub const Records = @import("record.sig").Records(@This());
+        /// Nesting of record values (records lane).
+        pub const record_depth = config.record_depth;
+
+        pub const Row = struct {
+            cells: [config.columns]Cell = @splat(.null_value),
+        };
+
+        pub const Column = struct {
+            name: Name = .{},
+            data_type: DataType = .integer,
+            /// PostgreSQL atttypmod: NUMERIC(p,s) ((p << 16) | s) + 4,
+            /// TIMESTAMP[TZ](p) p, VARCHAR(n)/CHAR(n) n + 4; -1 when absent.
+            typmod: i32 = -1,
+            not_null: bool = false,
+            primary_key: bool = false,
+            /// DEFAULT, identity (owned sequence) or GENERATED ... STORED.
+            default_kind: DefaultKind = .none,
+            /// Catalog identity for a DEFAULT or generation expression.
+            default_oid: u32 = 0,
+            /// Source text of the DEFAULT or generation expression.
+            expression: Text = .{},
+            /// GENERATED ALWAYS AS (expr) VIRTUAL (default_kind generated):
+            /// catalogs report 'v'. The immutable expression is evaluated
+            /// when a row is written, so reads equal evaluation on read.
+            virtual: bool = false,
+            /// Definition format 8 (ddl-alter, wave 5): the column's
+            /// pg_collation OID (0: its type's default), the name of its NOT
+            /// NULL constraint when not `<table>_<column>_not_null` as the
+            /// current names spell it, and a domain type OID (0: none).
+            collation: u32 = 0,
+            not_null_name: Name = .{},
+            domain: u32 = 0,
+        };
+
+        pub fn cellTag(data_type: DataType) CellTag {
+            return switch (data_type) {
+                .integer, .integer32, .smallint, .oid, .xid => .integer,
+                .boolean => .boolean,
+                .text, .name, .json, .varchar, .jsonpath, .aclitem, .refcursor => .text,
+                .real => .float4,
+                .double => .float8,
+                .numeric, .mysql_bigint_unsigned => .numeric,
+                .date => .date,
+                .timestamp => .timestamp,
+                .timestamptz => .timestamptz,
+                .interval => .interval,
+                .jsonb => .jsonb,
+                .bpchar => .bpchar,
+                .uuid => .uuid,
+                .bytea => .bytea,
+                .time => .time,
+                .timetz => .timetz,
+                .bit, .varbit => .bits,
+                .money => .money,
+                .pg_lsn => .pg_lsn,
+                .xid8 => .xid8,
+                .int4range, .int8range, .numrange, .daterange, .tsrange, .tstzrange => .range,
+                .inet, .cidr => .inet,
+                .macaddr => .macaddr,
+                .point => .point,
+                .box => .box,
+                .xml => .xml,
+                .regtype => .regtype,
+                .regproc => .regproc,
+                .tsvector => .tsvector,
+                .tsquery => .tsquery,
+                .pg_internal_char => .pg_internal_char,
+                // void values are the empty text (void_out).
+                .void => .text,
+                .macaddr8 => .macaddr8,
+                .lseg, .line, .path, .polygon, .circle => .geo,
+                .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => .multirange,
+                .record => .record,
+                .enum_value => .enum_value,
+                _ => .array,
+            };
+        }
+
+        /// NULL sorts first for ASC, last for DESC. Values have strict schema
+        /// types (the binder inserts every implicit cast), so both sides carry
+        /// the same tag; different tags order by tag.
+        pub fn compare(left: *const Cell, right: *const Cell) i8 {
+            if (left.* == .null_value) return if (right.* == .null_value) 0 else -1;
+            if (right.* == .null_value) return 1;
+            const lt = @intFromEnum(@as(CellTag, left.*));
+            const rt = @intFromEnum(@as(CellTag, right.*));
+            if (lt != rt) return if (lt < rt) -1 else 1;
+            return switch (left.*) {
+                .null_value => 0,
+                .integer => |value| order(i64, value, right.integer),
+                .boolean => |value| if (value == right.boolean) 0 else if (value) 1 else -1,
+                .text => |*value| bytesOrder(value.slice(), right.text.slice()),
+                .float4 => |value| floatOrder(f32, value, right.float4),
+                .float8 => |value| floatOrder(f64, value, right.float8),
+                .numeric => |*value| numeric.compareValues(value, &right.numeric),
+                .date => |value| order(i32, value, right.date),
+                .timestamp => |value| order(i64, value, right.timestamp),
+                .timestamptz => |value| order(i64, value, right.timestamptz),
+                .interval => |value| temporal.compareInterval(value, right.interval),
+                .jsonb => |*value| J.compare(value.slice(), right.jsonb.slice()),
+                .bpchar => |*value| bytesOrder(character.trimmed(value.slice()), character.trimmed(right.bpchar.slice())),
+                .uuid => |*value| bytesOrder(value, &right.uuid),
+                .bytea => |*value| bytesOrder(value.slice(), right.bytea.slice()),
+                .time => |value| order(i64, value, right.time),
+                .timetz => |value| time_of_day.compareTimeTz(value, right.timetz),
+                .bits => |*value| BitString.compare(value, &right.bits),
+                .money => |value| order(i64, value, right.money),
+                .pg_lsn => |value| order(u64, value, right.pg_lsn),
+                .xid8 => |value| order(u64, value, right.xid8),
+                .array => |*value| Arrays.compare(value.slice(), right.array.slice()),
+                .range => |*value| Ranges.compare(value.slice(), right.range.slice()),
+                .inet => |*value| network.compare(value, &right.inet),
+                .macaddr => |*value| bytesOrder(value, &right.macaddr),
+                .macaddr8 => |*value| bytesOrder(value, &right.macaddr8),
+                // No ordering operators (42883); bytes keep internal equality.
+                .geo => |*value| bytesOrder(value.slice(), right.geo.slice()),
+                .multirange => |*value| Multiranges.compare(value.slice(), right.multirange.slice()),
+                .record => |*value| Records.compare(value.slice(), right.record.slice()),
+                // One enum type's labels order by their sort key.
+                .enum_value => |label| if (label.type_oid != right.enum_value.type_oid) order(u32, label.type_oid, right.enum_value.type_oid) else order(u64, label.key, right.enum_value.key),
+                .point => |value| geometric.comparePoints(value, right.point),
+                .box => |value| geometric.compareBoxes(value, right.box),
+                .xml => |*value| bytesOrder(value.slice(), right.xml.slice()),
+                // regtype sorts with oid's operators (binary coercible).
+                .regtype => |value| order(u32, value, right.regtype),
+                .regproc => |value| order(u32, value, right.regproc),
+                // tsvector_cmp and tsquery_cmp (B11 wave 7, U-30).
+                .tsvector => |*value| text_search.compareVectors(value.slice(), right.tsvector.slice()),
+                .tsquery => |*value| text_search.TextSearch(config.text_bytes, config.expr_depth).compareQueries(value.slice(), right.tsquery.slice()),
+                .pg_internal_char => |value| order(u8, value, right.pg_internal_char),
+            };
+        }
+
+        const J = jsonb.Jsonb(config.text_bytes, config.json_depth, config.numeric_digits);
+
+        fn order(comptime T: type, a: T, b: T) i8 {
+            return if (a < b) -1 else if (a > b) 1 else 0;
+        }
+
+        fn floatOrder(comptime T: type, a: T, b: T) i8 {
+            const a_nan = a != a;
+            const b_nan = b != b;
+            if (a_nan or b_nan) return if (a_nan and b_nan) 0 else if (a_nan) 1 else -1;
+            return order(T, a, b);
+        }
+
+        fn mix(code: *u64, bits_in: u64) void {
+            var bits = bits_in;
+            for (0..8) |_| {
+                code.* = (code.* ^ @as(u8, @truncate(bits))) *% 1099511628211;
+                bits >>= 8;
+            }
+        }
+
+        /// Consistent with compare: equal values hash equally.
+        fn wordHash(bits: u64, tag: u64) usize {
+            var code = bits ^ (tag *% 0x9e3779b97f4a7c15);
+            // Full 64-bit avalanche; unlike bytewise FNV this has no serial
+            // dependency chain proportional to the fixed key's byte width.
+            code ^= code >> 33;
+            code *%= 0xff51afd7ed558ccd;
+            code ^= code >> 33;
+            code *%= 0xc4ceb9fe1a85ec53;
+            code ^= code >> 33;
+            return @truncate(code);
+        }
+
+        pub fn hash(value: *const Cell) usize {
+            var code: u64 = 14695981039346656037;
+            const tag: u64 = @intFromEnum(@as(CellTag, value.*));
+            // Fixed-width keys do not need a serial byte-at-a-time FNV chain.
+            // Include the type domain, then avalanche the normalized word below.
+            // Variable/composite representations retain their canonical hashing.
+            switch (value.*) {
+                .integer => |integer| return wordHash(@bitCast(integer), tag),
+                .pg_internal_char => |byte| return wordHash(byte, tag),
+                .text, .bytea, .xml, .tsvector => |*text| {
+                    mix(&code, tag);
+                    for (text.slice()) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                // tsquery equality ignores operand weights and prefixes.
+                .tsquery => |*text| {
+                    mix(&code, tag);
+                    var bytes: text_search.QueryKeyBytes = .{ .text = text.slice() };
+                    while (bytes.next()) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                .boolean => |boolean| return wordHash(@intFromBool(boolean), tag),
+                .float4 => |float| return wordHash(@bitCast(normalFloat(@floatCast(float))), tag),
+                .float8 => |float| return wordHash(@bitCast(normalFloat(float)), tag),
+                .numeric => |*number| {
+                    mix(&code, tag);
+                    for (numeric.numeric_hash(number)) |limb| mix(&code, limb);
+                },
+                .date => |days| return wordHash(@bitCast(@as(i64, days)), tag),
+                .timestamp, .timestamptz, .time, .money => |us| return wordHash(@bitCast(us), tag),
+                .pg_lsn, .xid8 => |word| return wordHash(word, tag),
+                .regtype, .regproc => |oid| return wordHash(oid, tag),
+                .array => |*items| return wordHash(Arrays.hash(items.slice()), tag),
+                .range => |*span| return wordHash(Ranges.hash(span.slice()), tag),
+                // network_cmp ignores the cidr flag; so does the hash.
+                .inet => |*address| {
+                    mix(&code, tag);
+                    mix(&code, @as(u64, address.family) << 8 | address.bits);
+                    for (address.address) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                .macaddr => |*bytes| {
+                    mix(&code, tag);
+                    for (bytes) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                .macaddr8 => |*bytes| {
+                    mix(&code, tag);
+                    for (bytes) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                .geo => |*bytes| {
+                    mix(&code, tag);
+                    for (bytes.slice()) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                .multirange => |*set| return wordHash(Multiranges.hash(set.slice()), tag),
+                .record => |*fields| return wordHash(Records.hash(fields.slice()), tag),
+                .enum_value => |label| return wordHash(label.key ^ (@as(u64, label.type_oid) *% 0x9e3779b97f4a7c15), tag),
+                .point => |point| {
+                    mix(&code, tag);
+                    mix(&code, @bitCast(normalFloat(point.x)));
+                    mix(&code, @bitCast(normalFloat(point.y)));
+                },
+                .box => |box| {
+                    mix(&code, tag);
+                    for ([_]f64{ box.high.x, box.high.y, box.low.x, box.low.y }) |coordinate| mix(&code, @bitCast(normalFloat(coordinate)));
+                },
+                .timetz => |time| {
+                    mix(&code, tag);
+                    mix(&code, @bitCast(time.us));
+                    mix(&code, @as(u32, @bitCast(time.zone)));
+                },
+                .bits => |*bits| {
+                    mix(&code, tag);
+                    mix(&code, bits.len);
+                    for (bits.slice()) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                .interval => |span| {
+                    mix(&code, tag);
+                    const total = temporal.intervalSpan(span);
+                    mix(&code, @truncate(@as(u128, @bitCast(total))));
+                    mix(&code, @truncate(@as(u128, @bitCast(total)) >> 64));
+                },
+                .jsonb => |*document| {
+                    mix(&code, tag);
+                    J.hash(document.slice(), 0, &code);
+                },
+                .bpchar => |*text| {
+                    mix(&code, tag);
+                    for (character.trimmed(text.slice())) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                .uuid => |*bytes| {
+                    mix(&code, tag);
+                    for (bytes) |byte| code = (code ^ byte) *% 1099511628211;
+                },
+                .null_value => unreachable,
+            }
+            // Mix low bits before the power-of-two table mask.
+            code ^= code >> 33;
+            code *%= 0xff51afd7ed558ccd;
+            code ^= code >> 33;
+            return @truncate(code);
+        }
+
+        fn normalFloat(value: f64) f64 {
+            if (value != value) return @bitCast(@as(u64, 0x7ff8000000000000));
+            return if (value == 0) 0 else value;
+        }
+
+        /// Stored-value checks: NOT NULL, exact type tag and integer ranges.
+        pub fn validate(column: *const Column, value: *const Cell) Error!void {
+            // Values outside the value heap's ownership own their bytes inline.
+            if (largeBytes(value) != null) return error.TextCapacity;
+            return validateValue(column, value);
+        }
+
+        /// validate() for a value that may be out of line (a table row the
+        /// Database moves into its value heap before storing it).
+        pub fn validateValue(column: *const Column, value: *const Cell) Error!void {
+            if (outOfLine(value) != null and !storableOutOfLine(value)) return error.TextCapacity;
+            if (value.* == .null_value) {
+                if (column.not_null) return error.NotNullViolation;
+                return;
+            }
+            if (@as(CellTag, value.*) != cellTag(column.data_type)) return error.TypeMismatch;
+            if (value.* == .inet and value.inet.cidr != (column.data_type == .cidr)) return error.TypeMismatch;
+            if (value.* == .range) {
+                const subtype = typeOfData(Ranges.subtypeOf(value.range.slice()));
+                if (rangeSubtype(typeOfData(column.data_type)) != subtype) return error.TypeMismatch;
+                return;
+            }
+            if (value.* == .array) {
+                // The element type and every element's own checks (CHAR(n),
+                // VARCHAR(n) and BIT(n) lengths apply to elements).
+                const element = elementData(column.data_type) orelse return error.TypeMismatch;
+                if (Arrays.elementType(value.array.slice()) != element) return error.TypeMismatch;
+                const member: Column = .{ .data_type = element, .typmod = column.typmod };
+                var reader = Arrays.Reader.init(value.array.slice());
+                var cell: Cell = undefined;
+                while (reader.next(&cell)) try validate(&member, &cell);
+                return;
+            }
+            if (value.* == .record) {
+                // A composite column (B11 wave 5): the value's type and
+                // every field's own checks (CHAR(n), VARCHAR(n), BIT(n)).
+                if (column.typmod > 0 and Records.typeOf(value.record.slice()) != recordTypeOid(column.typmod)) return error.TypeMismatch;
+                var reader = Records.Reader.init(value.record.slice());
+                var item: Records.Field = .{};
+                while (reader.next(&item)) {
+                    // An array of records inside a record holds flat records
+                    // (records lane: what the change log carries; 0A000).
+                    if (item.cell == .array and elementData(item.data_type) == .record) try flatElements(item.cell.array.slice());
+                    const member: Column = .{ .data_type = item.data_type, .typmod = item.typmod };
+                    try validate(&member, &item.cell);
+                }
+                return;
+            }
+            switch (column.data_type) {
+                .mysql_bigint_unsigned => if (mysqlUnsignedValue(&value.numeric) == null) return error.IntegerOverflow,
+                .varchar => {
+                    try character.validateText(value.text.slice());
+                    if (!character.fits(value.text.slice(), column.typmod)) return error.StringDataRightTruncation;
+                },
+                .bpchar => {
+                    try character.validateBpchar(value.bpchar.slice());
+                    if (!character.fitsBpchar(value.bpchar.slice(), column.typmod)) return error.StringDataRightTruncation;
+                },
+                .bit, .varbit => {
+                    _ = try bit_string.coercedLength(value.bits.len, column.typmod, column.data_type == .bit, .implicit);
+                },
+                // A stored jsonpath is its own canonical text (B11).
+                .jsonpath => if (!jsonpath_module.Engine(config).validStored(value.text.slice())) return error.InvalidTextRepresentation,
+                else => {},
+            }
+            if (value.* == .integer) {
+                const integer = value.integer;
+                switch (column.data_type) {
+                    .integer32 => if (integer < -2147483648 or integer > 2147483647) return error.IntegerOverflow,
+                    .smallint => if (integer < -32768 or integer > 32767) return error.NumericValueOutOfRange,
+                    .oid, .xid => if (integer < 0 or integer > 4294967295) return error.NumericValueOutOfRange,
+                    else => {},
+                }
+            }
+        }
+    };
+}
+
+/// Query blocks a statement may be written in: twice Config.subqueries.
+/// Config.subqueries bounds the plans a statement binds to; identical
+/// uncorrelated subqueries share one plan, so more blocks can be written
+/// than plans exist, and a parsed block is a fraction of a plan's size.
+pub fn queryBlocks(comptime config: Config) usize {
+    return 2 * config.subqueries;
+}
+
+/// A capacity a statement can meet (SQLSTATE 54000 / 54001). The place
+/// that refuses records which one (the parser and the binder in the
+/// parsed statement, Ast.Pool.limit; the executor in its workspace,
+/// Work.limit) and the database words the refusal from it: what was
+/// exceeded, by how much room, and which option raises it
+/// (Database.limitFailure, docs/SQL_CAPACITY.md). `none`: not recorded;
+/// the refusal is then worded from its error alone.
+pub const Limit = enum(u8) {
+    none,
+    /// Config.expr_nodes: expression nodes of one statement (every
+    /// operand, operator, list member and VALUES cell is one).
+    expr_nodes,
+    /// Config.expr_depth: nesting of expressions and of the parser.
+    expr_depth,
+    /// Twice Config.subqueries: query blocks as written.
+    query_blocks,
+    /// Config.subqueries: bound query blocks (plans).
+    plans,
+    /// Config.ctes: WITH queries of one statement.
+    ctes,
+    /// Config.relations: FROM items of one query block.
+    relations,
+    /// Config.columns: columns of a table, and every list sized like
+    /// one (GROUP BY, ORDER BY, DISTINCT ON, PARTITION BY, USING,
+    /// column lists, aggregates and windows of one block).
+    columns,
+    /// Config.projection_columns: output columns of one query block.
+    projection_columns,
+    /// Config.tables: tables, and lists of table names.
+    tables,
+    /// Config.table_constraints: constraints of one table.
+    table_constraints,
+    /// Config.statement_parameters: declared parameters of PREPARE.
+    statement_parameters,
+    /// Config.predicates: leaf predicates of one WHERE.
+    predicates,
+    /// Config.columns x Config.subqueries: window definitions.
+    windows,
+    /// 64 GROUP BY keys (fixed).
+    group_keys,
+    /// Grouping sets of one GROUP BY (fixed).
+    grouping_sets,
+    /// work_rows: cells of the query workspace (row values, group
+    /// states, sort keys).
+    work_cells,
+    /// work_rows: references of the query workspace (row handles, join
+    /// tuples, hash tables, sort orders).
+    work_refs,
+    /// result_rows: rows of one result.
+    result_rows,
+    /// work_rows: the rows a single-table query matched, all held until
+    /// they are ordered and returned (Work.limit_count of them fit).
+    matched_rows,
+    /// work_rows: something an operator names (Work.fit) fits the
+    /// workspace in no form it can take.
+    work_fit,
+    /// work_rows: a correlated subquery that fits no memo read its tables
+    /// whole for Work.limit_count outer rows.
+    work_rescans,
+    /// A list with no option of its own (Ast.Pool.limit_what names it,
+    /// limit_max is its size).
+    fixed,
+};
+
+/// What a stage of the executor was holding when the query workspace
+/// refused it room (Work.holding): the innermost stage's answer stands.
+pub const Held = enum(u8) {
+    none,
+    /// The rows of one FROM item.
+    rows,
+    join,
+    groups,
+    order,
+    /// The rows a query block returns.
+    output,
+    windows,
+    set_operation,
+    with_query,
+    subquery,
+
+    pub fn text(self: Held) []const u8 {
+        return switch (self) {
+            .none => "",
+            .rows => " to hold the rows of a FROM item",
+            .join => " to hold the rows of a join",
+            .groups => " to hold the groups of a GROUP BY or DISTINCT",
+            .order => " to sort its rows",
+            .output => " to hold a query block's rows",
+            .windows => " to hold the rows of a window",
+            .set_operation => " to hold the rows of a set operation",
+            .with_query => " to hold the rows of a WITH query",
+            .subquery => " to hold the rows of a subquery",
+        };
+    }
+};

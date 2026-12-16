@@ -57,6 +57,26 @@ zpm run
 
 ---
 
+## Linux loopback socket redirection
+
+The optional pure-Sig probe redirects TCP traffic between processes in one
+dedicated cgroup v2. Both endpoints must be in that cgroup before opening
+sockets. The probe is scoped to the selected service port, the loopback
+address and its network namespace.
+
+Build the Linux probe with Sig 0.6.7 and run it from a process with permission
+to attach BPF programs to the dedicated cgroup.
+
+```sh
+sig build tcp-loopback-probe -Doptimize=ReleaseFast
+sig-out/bin/tcp-loopback-probe "$CGROUP_PATH" "$SERVICE_PORT" duplex
+```
+
+After the probe prints `ready`, start the listener and clients in that
+cgroup. Keep the probe's stdin open while the participants use the transport.
+Stop both endpoints before closing the probe's stdin. Supported modes are
+`duplex` and `replies`. RamSQL's verified scope is same-host plaintext PostgreSQL.
+
 ## Commands
 
 | Command | Alias | Description |
@@ -156,6 +176,13 @@ delegate to `sig build` regardless of which naming a project uses.
 
 ---
 
+## Database server building blocks
+
+The allocator-free SQL engine, shared transaction store, PostgreSQL/MySQL/TDS
+sessions and native TCP reactor primitives are documented in
+[Database server building blocks](docs/database-server.md). Run
+`sig build test-db test-sql -Doptimize=ReleaseSafe` for executable contracts.
+
 ## QUIC Transport
 
 The [multi-peer infrastructure](docs/mesh-infrastructure.md) adds bounded signed
@@ -215,8 +242,10 @@ zpm module library. They are organized by the four-layer hierarchy above.
 | Package | Description |
 |---------|-------------|
 | `@zpm/core` | Core data types, storage, and logic |
+| `@zpm/sql` | Allocator-free in-memory SQL with bounded caller-owned storage; see [SQL contracts](docs/sql.md) |
 | `@zpm/math` | Sin/cos approximations, lerp, interpolation, pure math |
 | `@zpm/json` | Minimal JSON parser |
+| `@zpm/opentype` | TrueType/OpenType reader: glyphs, metrics, outlines to any path, kerning, style, family names |
 | `@zpm/ai-core` | Caller-owned arenas, tensor bounds, deadline scheduling, device interfaces, and copy-on-write pages |
 | `@zpm/model-observability` | Fixed-capacity model/device tracing, replay cursors, and latency histograms |
 | `@zpm/multimodal-now` | Confidence/freshness fusion with bounded compute budgets |
@@ -364,6 +393,22 @@ checkpoint (the Base checkpoint ships an empty speaker table).
 | `@zpm/layout` | Layout analysis |
 | `@zpm/text-analyze` | Text detection over image buffers |
 | `@zpm/elementor-document` | Structured document model |
+
+### Layer 1 — Media / YouTube
+
+A pure-Sig YouTube client: InnerTube session + BotGuard proof-of-origin, stream
+manifest parsing, native signature/`n`-parameter descrambling executed on the
+BotGuard JavaScript VM (no external runtime), SABR/UMP delivery, and a chunked
+CDN downloader. No yt-dlp, no Python, no Node.
+
+| Package | Description |
+|---------|-------------|
+| `@zpm/youtube` | InnerTube session, player/manifest parsing, audio/video download |
+| `@zpm/youtube/botguard` | Proof-of-origin (PO) token minter + embedded pure-Sig JavaScript VM |
+| `@zpm/youtube/cipher` | Signature cipher extraction from `base.js` |
+| `@zpm/youtube/player_transform` | Native `n`-param + signature transforms run on the jsvm |
+| `@zpm/youtube/sabr` | SABR/UMP server-driven delivery (protobuf `VideoPlaybackAbrRequest`) |
+| `@zpm/youtube/mp4_verify` | MP4 track/codec sniff for download verification |
 
 ### Layer 0 — Language Server (LSP)
 

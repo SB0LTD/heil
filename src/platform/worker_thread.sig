@@ -1,0 +1,471 @@
+//! Joined OS workers with caller-owned control blocks. No language heap.
+//! Backends:
+//! - Windows: CreateThread (the OS owns the stack reservation), WaitOnAddress.
+//! - Linux without libc: std.Thread maps its stack and TLS directly; futex.
+//! - libc (Linux with libc, macOS): pthread_create on a stack this control
+//!   block maps itself, with a PROT_NONE guard below it, so libc sets up its
+//!   own thread-local storage and thread descriptor. Nothing here allocates;
+//!   libc's internal thread bookkeeping is libc's own.
+//! - Wait/wake: futex on Linux in both link modes (a kernel interface on our
+//!   own word, independent of libc). macOS has no public futex: waits park on
+//!   one of a fixed table of pthread mutex/condition-variable buckets chosen
+//!   by address (POSIX API only; __ulock_wait is private, and
+//!   os_sync_wait_on_address needs macOS 14.4).
+const std = @import("std");
+const builtin = @import("builtin");
+pub const affinity = @import("worker_affinity.sig");
+/// libc-linked targets start workers with pthreads.
+const posix_threads = builtin.link_libc and (builtin.os.tag == .linux or builtin.os.tag == .macos);
+pub const available = builtin.os.tag == .windows or builtin.os.tag == .linux or builtin.os.tag == .macos;
+/// The thread and wait backend of this build (contracts print it).
+pub const backend: []const u8 = switch (builtin.os.tag) {
+    .windows => "windows-thread+wait-on-address",
+    .linux => if (builtin.link_libc) "pthread+futex" else "linux-thread+futex",
+    .macos => "pthread+condvar-buckets",
+    else => "none",
+};
+const Win = struct {
+    extern "kernel32" fn CreateThread(?*anyopaque, usize, *const fn (?*anyopaque) callconv(.winapi) u32, ?*anyopaque, u32, ?*u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn WaitForSingleObject(*anyopaque, u32) callconv(.winapi) u32;
+    extern "kernel32" fn CloseHandle(*anyopaque) callconv(.winapi) c_int;
+    extern "ntdll" fn RtlAcquireSRWLockExclusive(*usize) callconv(.winapi) void;
+    extern "ntdll" fn RtlTryAcquireSRWLockExclusive(*usize) callconv(.winapi) u8;
+    extern "ntdll" fn RtlReleaseSRWLockExclusive(*usize) callconv(.winapi) void;
+    extern "ntdll" fn RtlAcquireSRWLockShared(*usize) callconv(.winapi) void;
+    extern "ntdll" fn RtlTryAcquireSRWLockShared(*usize) callconv(.winapi) u8;
+    extern "ntdll" fn RtlReleaseSRWLockShared(*usize) callconv(.winapi) void;
+    extern "ntdll" fn RtlWaitOnAddress(*const anyopaque, *const anyopaque, usize, *const i64) callconv(.winapi) i32;
+    extern "ntdll" fn RtlWakeAddressAll(*const anyopaque) callconv(.winapi) void;
+    extern "kernel32" fn SwitchToThread() callconv(.winapi) c_int;
+};
+pub const Entry = *const fn (?*anyopaque) void;
+/// Worker stack size. Debug frames are far larger than optimized ones: no
+/// slot reuse, and every by-value aggregate gets its own stack copy. One
+/// RAMSQL dispatch frame alone exceeded 4 MiB in Debug. So Debug workers
+/// match the executable's default 16 MiB main stack, and optimized builds
+/// keep 4 MiB. Both are reservations that the OS commits as pages are touched.
+/// Callers that budget memory per worker should count this.
+pub const stack_bytes: usize = if (builtin.mode == .debug) 16 * 1024 * 1024 else 4 * 1024 * 1024;
+/// Inaccessible pages below a pthread worker's stack (a multiple of every
+/// page size in use: 4 KiB and Apple silicon's 16 KiB).
+pub const guard_bytes: usize = 64 * 1024;
+pub const Error = error{ UnsupportedPlatform, AlreadyStarted, ThreadCreationFailed, ThreadJoinFailed };
+const Stack = []align(std.heap.page_size_min) u8;
+
+/// Must remain at a stable address until join returns. The context must also
+/// outlive join. No detach operation: ownership never escapes the caller.
+pub const Thread = struct {
+    handle: if (builtin.os.tag == .windows) ?*anyopaque else if (posix_threads) ?std.c.pthread_t else ?std.Thread = null,
+    /// pthread workers: the guard plus stack mapping, unmapped after join.
+    stack: if (posix_threads) ?Stack else void = if (posix_threads) null else {},
+    entry: Entry = undefined,
+    context: ?*anyopaque = null,
+
+    fn run(self: *Thread) void { self.entry(self.context); }
+    fn windowsEntry(raw: ?*anyopaque) callconv(.winapi) u32 {
+        const self: *Thread = @ptrCast(@alignCast(raw.?));
+        self.run();
+        return 0;
+    }
+    fn posixEntry(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+        const self: *Thread = @ptrCast(@alignCast(raw.?));
+        self.run();
+        return null;
+    }
+    pub fn start(self: *Thread, entry: Entry, context: ?*anyopaque) Error!void {
+        if (!available) return error.UnsupportedPlatform;
+        if (self.handle != null) return error.AlreadyStarted;
+        self.entry = entry;
+        self.context = context;
+        if (builtin.os.tag == .windows) {
+            // STACK_SIZE_PARAM_IS_A_RESERVATION; commit grows through OS faults.
+            self.handle = Win.CreateThread(null, stack_bytes, &windowsEntry, self, 0x10000, null) orelse return error.ThreadCreationFailed;
+        } else if (posix_threads) {
+            try self.startPosix();
+        } else if (builtin.os.tag == .linux) {
+            self.handle = std.Thread.spawn(.{ .stack_size = stack_bytes }, run, .{self}) catch return error.ThreadCreationFailed;
+        }
+    }
+    /// pthread_create on a stack this control block maps: reserved pages
+    /// (committed as touched), the lowest `guard_bytes` inaccessible. libc
+    /// places its thread descriptor and static TLS at the stack's top.
+    fn startPosix(self: *Thread) Error!void {
+        if (comptime !posix_threads) unreachable;
+        const mapping = std.posix.mmap(null, guard_bytes + stack_bytes, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch
+            return error.ThreadCreationFailed;
+        errdefer std.posix.munmap(mapping);
+        if (std.c.mprotect(@ptrCast(mapping.ptr), guard_bytes, .{}) != 0) return error.ThreadCreationFailed;
+        var attr: std.c.pthread_attr_t = undefined;
+        if (std.c.pthread_attr_init(&attr) != .SUCCESS) return error.ThreadCreationFailed;
+        defer _ = std.c.pthread_attr_destroy(&attr);
+        if (std.c.pthread_attr_setstack(&attr, @ptrCast(mapping.ptr + guard_bytes), stack_bytes) != .SUCCESS) return error.ThreadCreationFailed;
+        var thread: std.c.pthread_t = undefined;
+        if (std.c.pthread_create(&thread, &attr, &posixEntry, self) != .SUCCESS) return error.ThreadCreationFailed;
+        self.handle = thread;
+        self.stack = mapping;
+    }
+    /// A failed native wait retains ownership. Never close a live thread handle.
+    pub fn join(self: *Thread) Error!void {
+        if (self.handle) |handle| {
+            if (builtin.os.tag == .windows) {
+                if (Win.WaitForSingleObject(handle, 0xffffffff) != 0) return error.ThreadJoinFailed;
+                if (Win.CloseHandle(handle) == 0) return error.ThreadJoinFailed;
+            } else if (posix_threads) {
+                if (std.c.pthread_join(handle, null) != .SUCCESS) return error.ThreadJoinFailed;
+                // The thread has ended: its stack is ours again.
+                if (self.stack) |mapping| std.posix.munmap(mapping);
+                self.stack = null;
+            } else if (builtin.os.tag == .linux) handle.join();
+            self.handle = null;
+        }
+    }
+};
+
+/// macOS waits: a fixed table of pthread mutex/condition-variable buckets,
+/// chosen by the word's address. A waiter announces itself in `waiters`,
+/// then checks the word under the bucket's mutex and sleeps on its
+/// condition variable; a waker changes the word first, then broadcasts to
+/// the bucket only when it has waiters. Both sides touch `waiters` with
+/// sequentially consistent read-modify-writes, so either the waker sees the
+/// waiter (and its broadcast, taken under the mutex, reaches the sleeper) or
+/// the waiter sees the changed word. Unrelated words sharing a bucket only
+/// cause spurious wakeups, which every caller tolerates. Static storage with
+/// the POSIX static initializers: nothing to set up or free.
+const Park = struct {
+    const Bucket = struct {
+        mutex: std.c.pthread_mutex_t = .{},
+        cond: std.c.pthread_cond_t = .{},
+        waiters: std.atomic.Value(u32) = .init(0),
+    };
+    const bucket_count = 64;
+    var buckets: [bucket_count]Bucket = @splat(.{});
+    /// Public API of <pthread.h> on every macOS release (a relative timeout,
+    /// so a wall-clock step cannot stretch the wait).
+    extern "c" fn pthread_cond_timedwait_relative_np(cond: *std.c.pthread_cond_t, mutex: *std.c.pthread_mutex_t, relative: *const std.c.timespec) c_int;
+
+    fn of(word: *const anyopaque) *Bucket {
+        const address = @intFromPtr(word);
+        return &buckets[((address >> 2) ^ (address >> 8) ^ (address >> 14)) % bucket_count];
+    }
+    fn wait(word: *const std.atomic.Value(u32), expected: u32, timeout_ms: u32) void {
+        const bucket = of(word);
+        _ = bucket.waiters.fetchAdd(1, .seq_cst);
+        defer _ = bucket.waiters.fetchSub(1, .seq_cst);
+        _ = std.c.pthread_mutex_lock(&bucket.mutex);
+        defer _ = std.c.pthread_mutex_unlock(&bucket.mutex);
+        if (word.load(.seq_cst) != expected) return;
+        const relative: std.c.timespec = .{ .sec = @intCast(timeout_ms / 1000), .nsec = @intCast((timeout_ms % 1000) * 1000000) };
+        _ = pthread_cond_timedwait_relative_np(&bucket.cond, &bucket.mutex, &relative);
+    }
+    fn wake(word: *const std.atomic.Value(u32)) void {
+        const bucket = of(word);
+        if (bucket.waiters.fetchAdd(0, .seq_cst) == 0) return;
+        _ = std.c.pthread_mutex_lock(&bucket.mutex);
+        _ = std.c.pthread_cond_broadcast(&bucket.cond);
+        _ = std.c.pthread_mutex_unlock(&bucket.mutex);
+    }
+};
+
+/// Bounded relative wait; callers must re-check their predicate in a loop.
+/// The compare-and-sleep operation prevents a notification before sleep from
+/// being lost. Spurious wakeups, interrupts and timeouts are all permitted.
+pub fn waitForChange(word: *const std.atomic.Value(u32), expected: u32, timeout_ms: u32) void {
+    if (word.load(.acquire) != expected or timeout_ms == 0) return;
+    if (builtin.os.tag == .windows) {
+        const timeout = -@as(i64, timeout_ms) * 10000;
+        _ = Win.RtlWaitOnAddress(word, &expected, @sizeOf(u32), &timeout);
+    } else if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const timeout: linux.timespec = .{ .sec = @intCast(timeout_ms / 1000), .nsec = @intCast((timeout_ms % 1000) * 1000000) };
+        _ = linux.futex_4arg(word, .{ .cmd = .WAIT, .private = true }, expected, &timeout);
+    } else if (builtin.os.tag == .macos) {
+        Park.wait(word, expected, timeout_ms);
+    } else std.atomic.spinLoopHint();
+}
+
+pub fn wakeAll(word: *const std.atomic.Value(u32)) void {
+    if (builtin.os.tag == .windows) Win.RtlWakeAddressAll(word)
+    else if (builtin.os.tag == .linux) {
+        _ = std.os.linux.futex_3arg(word, .{ .cmd = .WAKE, .private = true }, 0x7fffffff);
+    } else if (builtin.os.tag == .macos) Park.wake(word);
+}
+
+/// Offer the rest of this time slice to another runnable thread.
+pub fn yieldProcessor() void {
+    if (builtin.os.tag == .windows) {
+        _ = Win.SwitchToThread();
+    } else if (builtin.os.tag == .linux) {
+        _ = std.os.linux.sched_yield();
+    } else if (builtin.os.tag == .macos) {
+        _ = std.c.sched_yield();
+    } else std.atomic.spinLoopHint();
+}
+
+/// Publication epoch. Read the epoch, check the predicate, then wait using that
+/// epoch. Publish data before notify; the predicate itself still needs ownership
+/// or atomic access. Counter wrap does not replace a predicate check.
+pub const Signal = struct {
+    epoch: std.atomic.Value(u32) = .init(0),
+    pub fn notify(self: *Signal) void { _ = self.epoch.fetchAdd(1, .release); wakeAll(&self.epoch); }
+    pub fn wait(self: *Signal, expected: u32, timeout_ms: u32) void { waitForChange(&self.epoch, expected, timeout_ms); }
+};
+
+/// Non-recursive mutex. Linux states: 0 free, 1 held without known waiters,
+/// 2 contended. All contended acquisitions preserve state 2 until unlock.
+pub const Mutex = struct {
+    native: if (builtin.os.tag == .windows) usize else std.atomic.Value(u32) = if (builtin.os.tag == .windows) 0 else .init(0),
+    pub fn tryLock(self: *Mutex) bool {
+        if (builtin.os.tag == .windows) return Win.RtlTryAcquireSRWLockExclusive(&self.native) != 0;
+        return self.native.cmpxchgStrong(0, 1, .acquire, .monotonic) == null;
+    }
+    pub fn lock(self: *Mutex) void {
+        if (builtin.os.tag == .windows) { Win.RtlAcquireSRWLockExclusive(&self.native); return; }
+        if (self.native.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) return;
+        while (self.native.swap(2, .acquire) != 0) waitForChange(&self.native, 2, 1000);
+    }
+    pub fn unlock(self: *Mutex) void {
+        if (builtin.os.tag == .windows) { Win.RtlReleaseSRWLockExclusive(&self.native); return; }
+        if (self.native.swap(0, .release) == 2) wakeAll(&self.native);
+    }
+};
+
+/// Caller-owned reader/writer gate. Linux writer intent prevents a stream of
+/// new readers from indefinitely bypassing a queued writer. Windows uses SRW.
+/// No recursive acquisition, upgrades, movable live state or heap allocation.
+pub const RwLock=struct {
+    native:usize=0,
+    state:std.atomic.Value(u32)=.init(0),
+    writers:std.atomic.Value(u32)=.init(0),
+    /// Linux: readers parked in lockRead (for yieldWrite).
+    readers_waiting:std.atomic.Value(u32)=.init(0),
+    signal:Signal=.{},
+    const exclusive:u32=0x80000000;
+
+    /// Cooperative yield for a long exclusive holder (RB-12): when readers
+    /// are queued, release the write lock, let them in, then take it back.
+    /// The caller must keep every other writer out meanwhile (it holds a
+    /// separate mutex that writers take before this lock), and must be at a
+    /// point where the protected data is consistent for readers. Returns
+    /// whether the lock was released. Windows SRW locks expose no waiter
+    /// count: the lock is released and retaken around one scheduler yield.
+    pub fn yieldWrite(self:*RwLock) bool {
+        if(builtin.os.tag==.windows) {
+            Win.RtlReleaseSRWLockExclusive(&self.native);
+            _=Win.SwitchToThread();
+            Win.RtlAcquireSRWLockExclusive(&self.native);
+            return true;
+        }
+        if(self.readers_waiting.load(.seq_cst)==0) return false;
+        self.unlockWrite();
+        // Queued readers decrement readers_waiting once they hold the lock.
+        // Bounded: a reader that never runs cannot stall the writer.
+        var spins:usize=0;
+        while(self.readers_waiting.load(.seq_cst)!=0 and spins<4096) : (spins+=1) {
+            if(spins%64==63) yieldProcessor() else std.atomic.spinLoopHint();
+        }
+        self.lockWrite();
+        return true;
+    }
+    pub fn tryLockRead(self:*RwLock) bool {
+        if(builtin.os.tag==.windows) return Win.RtlTryAcquireSRWLockShared(&self.native)!=0;
+        if(self.writers.load(.acquire)!=0) return false;
+        const current=self.state.load(.monotonic);
+        if(current>=exclusive-1) return false;
+        return self.state.cmpxchgStrong(current,current+1,.acquire,.monotonic)==null;
+    }
+    pub fn lockRead(self:*RwLock) void {
+        if(builtin.os.tag==.windows) {Win.RtlAcquireSRWLockShared(&self.native);return;}
+        if(self.tryLockRead()) return;
+        _=self.readers_waiting.fetchAdd(1,.seq_cst);
+        defer _=self.readers_waiting.fetchSub(1,.seq_cst);
+        while(true) {
+            const epoch=self.signal.epoch.load(.acquire);
+            if(self.tryLockRead()) return;
+            if(self.writers.load(.acquire)==0 and self.state.load(.acquire)<exclusive-1) continue;
+            self.signal.wait(epoch,100);
+        }
+    }
+    pub fn unlockRead(self:*RwLock) void {
+        if(builtin.os.tag==.windows) {Win.RtlReleaseSRWLockShared(&self.native);return;}
+        const previous=self.state.fetchSub(1,.seq_cst);
+        if(previous==0 or previous>=exclusive) @panic("invalid shared lock ownership");
+        // With sequentially consistent intent and state operations, either this
+        // sees an announced writer or that writer checks state after the release.
+        if(previous==1 and self.writers.load(.seq_cst)!=0) self.signal.notify();
+    }
+    pub fn tryLockWrite(self:*RwLock) bool {
+        if(builtin.os.tag==.windows) return Win.RtlTryAcquireSRWLockExclusive(&self.native)!=0;
+        if(self.writers.load(.acquire)!=0) return false;
+        return self.state.cmpxchgStrong(0,exclusive,.acquire,.monotonic)==null;
+    }
+    pub fn lockWrite(self:*RwLock) void {
+        if(builtin.os.tag==.windows) {Win.RtlAcquireSRWLockExclusive(&self.native);return;}
+        if(self.writers.fetchAdd(1,.seq_cst)==std.math.maxInt(u32)) @panic("writer count overflow");
+        while(true) {
+            const epoch=self.signal.epoch.load(.acquire);
+            if(self.state.cmpxchgStrong(0,exclusive,.seq_cst,.seq_cst)==null) {
+                _=self.writers.fetchSub(1,.release);return;
+            }
+            self.signal.wait(epoch,100);
+        }
+    }
+    pub fn unlockWrite(self:*RwLock) void {
+        if(builtin.os.tag==.windows) {Win.RtlReleaseSRWLockExclusive(&self.native);return;}
+        if(self.state.swap(0,.release)!=exclusive) @panic("invalid exclusive lock ownership");
+        self.signal.notify();
+    }
+};
+
+/// One writer per slot, with room for a 128-byte coherency line (including
+/// Apple Silicon). Distinct workers never modify the same cache line.
+const WorkerFlag = struct {
+    value: std.atomic.Value(u32) align(128) = .init(0),
+};
+
+/// Distributed reader indicators for a fixed set of caller-owned workers.
+/// Each live reader has a unique slot; only its owner may acquire/release it.
+/// No recursion, upgrades, moving live state or heap allocation. Writers are
+/// serialized internally and announce intent before draining the reader slots.
+///
+/// Ordinary reads modify only their own slot, never a shared reader counter.
+/// The entry store and writer-intent/slot checks are sequentially consistent:
+/// a reader that sees no writer after publishing its slot cannot be missed by
+/// that writer's drain. An acquire/release-only store-buffering handshake would
+/// allow both sides to miss each other on weakly ordered machines.
+pub fn ReaderSlotGate(comptime capacity: usize) type {
+    if (capacity == 0) @compileError("reader slot gate needs at least one slot");
+    return struct {
+        const Self = @This();
+        slots: [capacity]WorkerFlag = @splat(.{}),
+        reader_count: usize = capacity,
+        writers: std.atomic.Value(u32) align(128) = .init(0),
+        writer_mutex: Mutex = .{},
+        readers_waiting: std.atomic.Value(u32) = .init(0),
+        signal: Signal = .{},
+
+        /// Initialize before any owner starts. Unused slots need not be scanned.
+        pub fn init(reader_count: usize) Self {
+            std.debug.assert(reader_count != 0 and reader_count <= capacity);
+            return .{ .reader_count = reader_count };
+        }
+
+        pub fn tryLockRead(self: *Self, slot: usize) bool {
+            std.debug.assert(slot < self.reader_count);
+            const indicator = &self.slots[slot].value;
+            std.debug.assert(indicator.load(.monotonic) == 0);
+            if (self.writers.load(.seq_cst) != 0) return false;
+            indicator.store(1, .seq_cst);
+            if (self.writers.load(.seq_cst) == 0) return true;
+            self.unlockRead(slot);
+            return false;
+        }
+
+        pub fn lockRead(self: *Self, slot: usize) void {
+            if (self.tryLockRead(slot)) return;
+            _ = self.readers_waiting.fetchAdd(1, .seq_cst);
+            defer _ = self.readers_waiting.fetchSub(1, .seq_cst);
+            while (true) {
+                const epoch = self.signal.epoch.load(.acquire);
+                if (self.tryLockRead(slot)) return;
+                self.signal.wait(epoch, 100);
+            }
+        }
+
+        pub fn unlockRead(self: *Self, slot: usize) void {
+            std.debug.assert(slot < self.reader_count);
+            const indicator = &self.slots[slot].value;
+            std.debug.assert(indicator.load(.monotonic) == 1);
+            indicator.store(0, .seq_cst);
+            // SC pairs the clear/check with the writer's intent/scan. Either
+            // the writer observes this release, or this owner wakes its drain.
+            // In the usual reader-only case there is no epoch RMW or OS wake.
+            if (self.writers.load(.seq_cst) != 0) self.signal.notify();
+        }
+
+        fn drained(self: *Self) bool {
+            for (self.slots[0..self.reader_count]) |*slot| {
+                if (slot.value.load(.seq_cst) != 0) return false;
+            }
+            return true;
+        }
+
+        pub fn tryLockWrite(self: *Self) bool {
+            if (!self.writer_mutex.tryLock()) return false;
+            if (self.writers.cmpxchgStrong(0, 1, .seq_cst, .seq_cst) != null) {
+                self.writer_mutex.unlock();
+                return false;
+            }
+            if (self.drained()) return true;
+            self.unlockWrite();
+            return false;
+        }
+
+        pub fn lockWrite(self: *Self) void {
+            if (self.writers.fetchAdd(1, .seq_cst) == std.math.maxInt(u32)) @panic("writer count overflow");
+            self.writer_mutex.lock();
+            while (true) {
+                const epoch = self.signal.epoch.load(.acquire);
+                if (self.drained()) return;
+                self.signal.wait(epoch, 100);
+            }
+        }
+
+        pub fn unlockWrite(self: *Self) void {
+            if (self.writers.fetchSub(1, .seq_cst) == 0) @panic("invalid exclusive slot gate ownership");
+            self.writer_mutex.unlock();
+            self.signal.notify();
+        }
+
+        /// Same cooperative contract as RwLock.yieldWrite: the caller keeps
+        /// other writers out using a separate mutex and publishes consistent
+        /// data before yielding. Slow/unrunnable readers cannot stall it.
+        pub fn yieldWrite(self: *Self) bool {
+            if (self.readers_waiting.load(.seq_cst) == 0) return false;
+            self.unlockWrite();
+            var spins: usize = 0;
+            while (self.readers_waiting.load(.seq_cst) != 0 and spins < 4096) : (spins += 1) {
+                if (spins % 64 == 63) yieldProcessor() else std.atomic.spinLoopHint();
+            }
+            self.lockWrite();
+            return true;
+        }
+    };
+}
+
+/// Per-worker execution indicators for cold-path scheduling observations.
+/// Only the owning worker enters/leaves its unique slot (no nesting). Counting
+/// scans the slots, so the hot path has no shared RMW. The count is a scheduling
+/// hint, not a linearizable snapshot or an exclusion/reclamation primitive;
+/// workers can arrive/leave during the scan, just as after a shared count load.
+pub fn WorkerActivity(comptime capacity: usize) type {
+    if (capacity == 0) @compileError("worker activity needs at least one slot");
+    return struct {
+        const Self = @This();
+        slots: [capacity]WorkerFlag = @splat(.{}),
+        worker_count: usize = capacity,
+
+        pub fn init(worker_count: usize) Self {
+            std.debug.assert(worker_count != 0 and worker_count <= capacity);
+            return .{ .worker_count = worker_count };
+        }
+        pub fn enter(self: *Self, slot: usize) void {
+            std.debug.assert(slot < self.worker_count);
+            std.debug.assert(self.slots[slot].value.load(.monotonic) == 0);
+            self.slots[slot].value.store(1, .release);
+        }
+        pub fn leave(self: *Self, slot: usize) void {
+            std.debug.assert(slot < self.worker_count);
+            std.debug.assert(self.slots[slot].value.load(.monotonic) == 1);
+            self.slots[slot].value.store(0, .release);
+        }
+        pub fn count(self: *const Self) u32 {
+            var running: u32 = 0;
+            for (self.slots[0..self.worker_count]) |*slot| running += slot.value.load(.acquire);
+            return running;
+        }
+        pub fn countOpaque(raw: *const anyopaque) u32 {
+            const self: *const Self = @ptrCast(@alignCast(raw));
+            return self.count();
+        }
+    };
+}

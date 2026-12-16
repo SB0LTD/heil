@@ -1,4 +1,4 @@
-// Winsock transport + entropy for the TLS client (Windows).
+// Native socket transport + entropy for the TLS client.
 // Layer 1: platform glue for the tls_client module.
 //
 // Provides:
@@ -8,14 +8,17 @@
 //     giving the X25519 client key and ClientHello.random real randomness
 //     (forward secrecy). Call once before handshakes.
 //
-// This is the only Windows-specific file in the TLS stack; everything else is
-// pure computation. A different OS would provide its own transport with the
-// same tls.Transport shape.
+// connectHost/available describe the Windows resolver convenience API. Linux
+// consumers can supply an already-connected fd or their own tls.Transport;
+// buffered reads/writes, close and OS entropy are native on both hosts.
 
 const w32 = @import("win32");
 const tls = @import("tls.sig");
+const builtin = @import("builtin");
+const std = @import("std");
 
-pub const Error = tls.Error;
+pub const Error = if (builtin.os.tag == .windows) tls.Error else tls.Error || error{UnsupportedPlatform};
+pub const available = builtin.os.tag == .windows;
 
 /// A live TCP socket bound to the tls.Transport interface.
 ///
@@ -27,6 +30,7 @@ pub const Error = tls.Error;
 /// Socket is stored inline in a pinned owner (wss.WssClient), so `ctx = self`
 /// in the vtable stays valid.
 pub const Socket = struct {
+    /// Native Winsock handle on Windows, widened connected descriptor on Linux.
     fd: w32.SOCKET = w32.INVALID_SOCKET,
     rbuf: [16384]u8 = undefined,
     r_off: usize = 0,
@@ -38,8 +42,12 @@ pub const Socket = struct {
 
     pub fn close(self: *Socket) void {
         if (self.fd != w32.INVALID_SOCKET) {
-            _ = w32.shutdown(self.fd, w32.SD_BOTH);
-            _ = w32.closesocket(self.fd);
+            if (builtin.os.tag == .windows) {
+                _ = w32.shutdown(self.fd, w32.SD_BOTH);
+                _ = w32.closesocket(self.fd);
+            } else if (builtin.os.tag == .linux) {
+                if (std.math.cast(std.os.linux.fd_t, self.fd)) |fd| _ = std.os.linux.close(fd);
+            }
             self.fd = w32.INVALID_SOCKET;
         }
     }
@@ -53,8 +61,7 @@ pub const Socket = struct {
         const self: *Socket = @ptrCast(@alignCast(ctx));
         if (buf.len == 0) return 0;
         if (self.r_off >= self.r_len) {
-            const got = w32.recv(self.fd, &self.rbuf, @intCast(self.rbuf.len), 0);
-            if (got < 0) return tls.Error.Io;
+            const got = try readSocket(self.fd, &self.rbuf);
             if (got == 0) return 0; // peer closed → EOF
             self.r_off = 0;
             self.r_len = @intCast(got);
@@ -70,14 +77,54 @@ pub const Socket = struct {
         const self: *Socket = @ptrCast(@alignCast(ctx));
         var off: usize = 0;
         while (off < data.len) {
-            const n = w32.send(self.fd, data[off..].ptr, @intCast(data.len - off), 0);
-            if (n <= 0) return tls.Error.Io;
-            off += @intCast(n);
+            const n = try writeSocket(self.fd, data[off..]);
+            if (n == 0) return tls.Error.Io;
+            off += n;
         }
     }
 };
 
 var g_wsa_started: bool = false;
+
+fn readSocket(fd: w32.SOCKET, output: []u8) tls.Error!usize {
+    if (builtin.os.tag == .windows) {
+        const n = w32.recv(fd, output.ptr, @intCast(@min(output.len, 0x7fffffff)), 0);
+        if (n < 0) return error.Io;
+        return @intCast(n);
+    }
+    if (builtin.os.tag == .linux) {
+        const native_fd = std.math.cast(std.os.linux.fd_t, fd) orelse return error.Io;
+        while (true) {
+            const rc = std.os.linux.recvfrom(native_fd, output.ptr, output.len, 0, null, null);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return rc,
+                .INTR => continue,
+                else => return error.Io,
+            }
+        }
+    }
+    return error.Io;
+}
+
+fn writeSocket(fd: w32.SOCKET, input: []const u8) tls.Error!usize {
+    if (builtin.os.tag == .windows) {
+        const n = w32.send(fd, input.ptr, @intCast(@min(input.len, 0x7fffffff)), 0);
+        if (n < 0) return error.Io;
+        return @intCast(n);
+    }
+    if (builtin.os.tag == .linux) {
+        const native_fd = std.math.cast(std.os.linux.fd_t, fd) orelse return error.Io;
+        while (true) {
+            const rc = std.os.linux.sendto(native_fd, input.ptr, input.len, std.os.linux.MSG.NOSIGNAL, null, 0);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return rc,
+                .INTR => continue,
+                else => return error.Io,
+            }
+        }
+    }
+    return error.Io;
+}
 
 fn ensureWsa() void {
     if (g_wsa_started) return;
@@ -89,6 +136,9 @@ fn ensureWsa() void {
 /// Resolve `host` and open a blocking TCP connection to host:port.
 /// `host` must be null-terminated-able (we copy into a small buffer).
 pub fn connectHost(host: []const u8, port: u16) Error!Socket {
+    // Only this convenience adapter is Windows-specific. TLS over an injected
+    // Transport and OS entropy remain available to native Linux consumers.
+    if (!available) return error.UnsupportedPlatform;
     ensureWsa();
 
     // Null-terminate host and port for getaddrinfo.
@@ -130,13 +180,29 @@ pub fn connectHost(host: []const u8, port: u16) Error!Socket {
     return Error.Io;
 }
 
-/// Seed the TLS entropy from the OS CSPRNG. Call once at startup (and it is
-/// cheap to call again). Without this, the TLS client uses fixed dev bytes.
+/// Seed the TLS entropy from the OS CSPRNG for the next handshake. Call it
+/// right before every handshake: each one consumes the pool, and without a
+/// fresh seed the handshake fails with error.NoEntropy.
 pub fn fillEntropy() void {
     var e: [64]u8 = undefined;
+    if (builtin.os.tag == .linux) {
+        var done: usize = 0;
+        while (done < e.len) {
+            const rc = std.os.linux.getrandom(e[done..].ptr, e.len - done, 0);
+            switch (std.os.linux.errno(rc)) {
+                .INTR => continue,
+                .SUCCESS => { if (rc == 0 or rc > e.len - done) @panic("TLS OS entropy unavailable"); done += rc; },
+                else => @panic("TLS OS entropy unavailable"),
+            }
+        }
+        tls.setEntropy(&e);
+        return;
+    }
+    if (!available) @panic("TLS OS entropy backend unavailable");
     // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002; alg handle may be null then.
     const status = w32.BCryptGenRandom(null, &e, 64, 0x00000002);
-    if (status == 0) tls.setEntropy(&e);
+    if (status != 0) @panic("TLS OS entropy unavailable");
+    tls.setEntropy(&e);
 }
 
 fn fmtPort(buf: *[8]u8, port: u16) usize {
@@ -154,4 +220,80 @@ fn fmtPort(buf: *[8]u8, port: u16) usize {
     var i: usize = 0;
     while (i < tl) : (i += 1) buf[i] = tmp[tl - 1 - i];
     return tl;
+}
+
+test "TLS host adapter keeps unsupported sockets explicit and native entropy available" {
+    if (builtin.os.tag != .windows) try std.testing.expectError(error.UnsupportedPlatform, connectHost("localhost", 443));
+    if (builtin.os.tag == .windows or builtin.os.tag == .linux) fillEntropy();
+    var closed: Socket = .{};
+    closed.close();
+    try std.testing.expectEqual(w32.INVALID_SOCKET, closed.fd);
+    const io = closed.transport();
+    try std.testing.expectEqual(@as(usize, 0), try io.readFn(io.ctx, &.{}));
+    try io.writeFn(io.ctx, &.{});
+}
+
+test "TLS transport buffers native Linux socket IO without a Winsock shim" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var pair: [2]i32 = undefined;
+    if (std.os.linux.errno(std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM, 0, &pair)) != .SUCCESS) return error.SocketPairFailed;
+    var left: Socket = .{ .fd = @intCast(pair[0]) };
+    var right: Socket = .{ .fd = @intCast(pair[1]) };
+    defer left.close();
+    defer right.close();
+    try expectSocketExchange(&left, &right);
+    const io = left.transport();
+    try std.testing.expectError(error.Io, io.writeFn(io.ctx, "closed"));
+
+    var oversized: Socket = .{ .fd = w32.INVALID_SOCKET - 1 };
+    const invalid = oversized.transport();
+    var byte: [1]u8 = undefined;
+    try std.testing.expectError(error.Io, invalid.readFn(invalid.ctx, &byte));
+    try std.testing.expectError(error.Io, invalid.writeFn(invalid.ctx, "invalid"));
+    oversized.close();
+    try std.testing.expectEqual(w32.INVALID_SOCKET, oversized.fd);
+}
+
+test "TLS transport buffers a native Windows loopback TCP exchange" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    ensureWsa();
+    const listener = w32.socket(w32.AF_INET, w32.SOCK_STREAM, w32.IPPROTO_TCP);
+    try std.testing.expect(listener != w32.INVALID_SOCKET);
+    defer _ = w32.closesocket(listener);
+    var addr: w32.sockaddr_in = .{ .sin_addr = 0x0100007f };
+    var addr_len: c_int = @sizeOf(w32.sockaddr_in);
+    try std.testing.expectEqual(@as(c_int, 0), w32.bind(listener, &addr, addr_len));
+    try std.testing.expectEqual(@as(c_int, 0), w32.listen(listener, 1));
+    try std.testing.expectEqual(@as(c_int, 0), w32.getsockname(listener, &addr, &addr_len));
+    try std.testing.expect(addr.sin_port != 0);
+    var left = try connectHost("127.0.0.1", w32.ntohs(addr.sin_port));
+    defer left.close();
+    var right: Socket = .{ .fd = w32.accept(listener, null, null) };
+    try std.testing.expect(right.fd != w32.INVALID_SOCKET);
+    defer right.close();
+    try expectSocketExchange(&left, &right);
+}
+
+fn expectSocketExchange(left: *Socket, right: *Socket) !void {
+    const a = left.transport();
+    const b = right.transport();
+    try a.writeFn(a.ctx, "record-header-and-body");
+    try expectSocketBytes(b, "record");
+    try expectSocketBytes(b, "-header-and-body");
+    try b.writeFn(b.ctx, "reply");
+    try expectSocketBytes(a, "reply");
+    right.close();
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try a.readFn(a.ctx, &byte));
+}
+
+fn expectSocketBytes(io: tls.Transport, comptime expected: []const u8) !void {
+    var received: [expected.len]u8 = undefined;
+    var count: usize = 0;
+    while (count < received.len) {
+        const read = try io.readFn(io.ctx, received[count..]);
+        if (read == 0) return error.UnexpectedEof;
+        count += read;
+    }
+    try std.testing.expectEqualSlices(u8, expected, &received);
 }

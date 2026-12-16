@@ -1,0 +1,1905 @@
+//! Statement syntax trees (Layer 0, design §4.1).
+//! Identifiers and string literals are spans into the caller's source and are
+//! only valid for the statement. Expression nodes live in a statement-scoped,
+//! caller-owned pool (Database.workspace); exhausting it or exceeding
+//! Config.expr_depth raises StatementTooComplex (SQLSTATE 54001). The binder
+//! annotates nodes in place (types, column indices, coerced literals).
+const types = @import("types.sig");
+const lexer = @import("lexer.sig");
+const sequence = @import("sequence.sig");
+const catalog_objects = @import("catalog_objects.sig");
+const collation = @import("collation.sig");
+const Error = types.Error;
+
+/// Absent child / end of a sibling list.
+pub const none: u16 = 0xffff;
+
+pub const Span = struct {
+    start: usize = 0,
+    len: usize = 0,
+
+    pub fn slice(self: Span, source: []const u8) []const u8 {
+        return source[self.start..][0..self.len];
+    }
+};
+
+/// An identifier as written. Unquoted names fold to lower case; quoted
+/// names keep their case and collapse doubled delimiters.
+pub const Ident = struct {
+    span: Span = .{},
+    quoted: bool = false,
+    /// Decoded length (quoted) or raw length.
+    len: usize = 0,
+};
+
+/// Bound expression type (types.Type). Declared column and cast targets use
+/// the same enum (never `unknown`) plus a typmod.
+pub const Type = types.Type;
+pub const TypeName = types.Type;
+
+/// `arrow` ->, `arrow_text` ->>, `path` #>, `path_text` #>>, `contains` @>,
+/// `contained` <@, `exists` ?.
+pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, neg, pos, arrow, arrow_text, path, path_text, contains, contained, exists, is_distinct, is_not_distinct,
+    // Integer bitwise operators (B11): & | # << >> and prefix ~.
+    bit_and, bit_or, bit_xor, shift_left, shift_right, bit_not,
+    // Array/range overlap && (B11 advanced types).
+    overlap,
+    // Range &< &> -|-.
+    over_left, over_right, adjacent,
+    // Network <<= and >>=.
+    within_eq, contains_eq,
+    // Geometric <-> (distance) and ~= (same as).
+    distance, same,
+    // JSONB #- ?| ?& and SQL/JSON path @? @@ (B11 json-agg lane); the
+    // binder rewrites them into calls of the *_op functions.
+    delete_path, exists_any, exists_all, path_exists, path_match,
+    // POSIX regular expression match (B11 text): ~ ~* !~ !~* with the
+    // node's `insensitive` / `negated`. A `.like` node with this op is
+    // SIMILAR TO (its pattern converted by similar_to_escape).
+    regex_match,
+    // Full text search @@ (tsvector @@ tsquery, either order).
+    text_match,
+    // record_image_eq ... record_image_ge: *= *<> *< *<= *> *>= (B11 wave
+    // 6, records lane).
+    image_eq, image_ne, image_lt, image_le, image_gt, image_ge };
+
+pub const DateAddPart = enum { days, weeks, months, quarters, years };
+
+/// Built-in functions bound by name.
+pub const Func = enum { none, grouping, window_call, to_char, now, transaction_timestamp, statement_timestamp, clock_timestamp, current_timestamp, current_date, jsonb_typeof, jsonb_array_length, nextval, currval, setval, lastval, identity_next, lo_create, lo_creat, lo_unlink, lo_from_bytea, lo_get, lo_truncate, lo_truncate64, lo_import, lo_export, current_database, current_schema, to_regtype, to_regclass, format_type, pg_get_expr, regclass_in, regtype_in, regclass_out, regtype_out, round, abs, ceil, floor, trunc, sign, sqrt, greatest, least,
+    // String functions (B11, functions_string.sig).
+    lower, upper, initcap, char_length, octet_length, bit_length, substring, btrim, ltrim, rtrim, strpos, replace, left, right, repeat, reverse, lpad, rpad, split_part, starts_with, ascii, chr, translate, concat, concat_ws, overlay, to_hex,
+    // Mathematical functions (B11, numeric_math.sig).
+    power, ln, log, log10, exp, mod, div, pi, degrees, radians, cbrt, sin, cos, tan, cot, asin, acos, atan, atan2, gcd, lcm, scale, min_scale, trim_scale,
+    // Date/time functions (B11, functions_temporal.sig); *_tz are the STABLE
+    // timestamptz (session time zone) overloads chosen by the binder.
+    extract, extract_tz, date_part, date_part_tz, date_trunc, date_trunc_tz, date_bin, age, age_tz, justify_days, justify_hours, justify_interval, make_date, make_timestamp, isfinite, tds_dateadd, tds_isnull,
+    // (a, b) OVERLAPS (c, d); overlaps_tz includes session-dependent zone arithmetic or coercion.
+    overlaps, overlaps_tz,
+    // Internal: the (Y, X) input of a two-argument aggregate, NULL when either is.
+    aggregate_pair,
+    // Formatting input functions (B11, functions_format.sig); STABLE.
+    to_date, to_number, to_timestamp,
+    // Unicode normalization (B11, functions_unicode.sig).
+    normalize, is_normalized,
+    // Arrays (B11 advanced types, array_eval.sig). array_constructor is
+    // ARRAY[...] (arguments are elements or sub-arrays); array_subscript is
+    // base[...]... with its subscript layout in `integer` (array_eval.sig);
+    // array_any is `a op ANY/ALL (array)` encoded like in_subquery (op,
+    // negated for ALL).
+    array_constructor, array_subquery, array_subscript, array_any, array_length, cardinality, array_ndims, array_dims, array_lower, array_upper,
+    array_append, array_prepend, array_cat, array_to_string,
+    // Ranges (B11 advanced types, range_eval.sig): int4range(...) and the
+    // other constructors (result type in the node), lower/upper of a range,
+    // and the bound predicates.
+    range_constructor, range_lower, range_upper, isempty, lower_inc, upper_inc, lower_inf, upper_inf,
+    // Network address functions (B11 advanced types, network.sig).
+    inet_host, masklen, inet_family, inet_network, broadcast, netmask,
+    // Geometric functions (B11 advanced types, geometric.sig).
+    point_constructor, box_constructor, area, center, width, height,
+    // XML (B11 advanced types, xml.sig): XMLPARSE / XMLSERIALIZE (node
+    // `integer` 1 for DOCUMENT; XMLSERIALIZE's target in cast_type/typmod)
+    // and the well-formedness predicates.
+    xmlparse, xmlserialize, xml_is_well_formed, xml_is_well_formed_document, xml_is_well_formed_content,
+    // Session functions (tx-session lane, Database session hook; volatile).
+    current_setting, set_config, pg_try_advisory_lock, pg_try_advisory_lock_shared, pg_try_advisory_xact_lock, pg_try_advisory_xact_lock_shared,
+    pg_advisory_unlock, pg_advisory_unlock_shared, pg_backend_pid, pg_is_in_recovery,
+    // Routines (B11 wave 3, routine_catalog.sig): a call of a user function
+    // (`integer` its routine slot; arguments `b` -> next, converted to the
+    // parameter types) and a bound routine variable (`relation` 0 a
+    // parameter / PL/pgSQL variable `integer`, 1 NEW.`column`, 2
+    // OLD.`column`), read from the evaluation frame.
+    routine, routine_param,
+    // Internal (B11 json-agg lane): the inputs of an aggregate with ORDER BY
+    // keys or several arguments: `b` -> next lists the value arguments, then
+    // the sort keys; `integer` is an AggregateInput layout. Exec reads its
+    // members directly; evaluating it as a value is 0A000.
+    aggregate_input,
+    // JSONB modification, conversion and SQL/JSON path functions (B11
+    // json-agg lane, json_eval.sig); *_op are the operator forms
+    // (jsonb - x, #-, ?|, ?&, @?, @@), named ?column?.
+    jsonb_set, jsonb_set_lax, jsonb_insert, jsonb_delete_path, jsonb_strip_nulls, jsonb_pretty, to_json, to_jsonb,
+    jsonb_path_exists, jsonb_path_match, jsonb_path_query_array, jsonb_path_query_first, jsonb_exists_any, jsonb_exists_all,
+    jsonb_minus_op, jsonb_delete_path_op, jsonb_exists_any_op, jsonb_exists_all_op, jsonb_path_exists_op, jsonb_path_match_op,
+    // JSON_TABLE in FROM (B11 json-agg lane): the table node (`a` context
+    // item, `c` row path, `b` -> next PASSING values then columns,
+    // `integer` bit 0 ERROR ON ERROR), a PASSING value (`name` AS, `b`
+    // value) and a column (`name`, type in cast_type/typmod, `a` PATH, `b`
+    // / `c` DEFAULT ON EMPTY / ON ERROR, `integer` a JsonTableColumn).
+    // Exec reads them; evaluating one as a value is 0A000.
+    json_table, json_table_passing, json_table_column,
+    // Catalog objects (B11 wave 3, catalog_objects.sig): comments and the
+    // current / session role (STABLE).
+    obj_description, col_description, shobj_description, current_user, session_user,
+    // Discovery (B11 text lane): pg_typeof (the argument's type OID in
+    // `integer`, set by the binder) and pg_get_serial_sequence.
+    pg_typeof, pg_get_serial_sequence, pg_table_is_visible, pg_get_indexdef, pg_get_constraintdef, pg_get_triggerdef, pg_get_ruledef, pg_get_viewdef, pg_partition_ancestors,
+    to_regnamespace, regnamespace_in, regnamespace_out, pg_get_statisticsobjdef_columns, pg_relation_is_publishable, pg_get_partkeydef,
+    // Regular expressions (B11 text lane, regex.sig).
+    regexp_like, similar_to_escape,
+    // Full text search (B11 text lane, text_search.sig): the first argument
+    // is the regconfig name.
+    to_tsvector, to_tsquery, plainto_tsquery, phraseto_tsquery, mysql_ifnull, mysql_date_add, mysql_last_insert_id, sind, cosd, acldefault, pg_encoding_to_char, current_schemas, array_remove, to_regproc,
+    quote_ident, quote_literal, pg_get_userbyid, pg_tablespace_location,
+    pg_get_function_arguments, pg_get_function_identity_arguments, pg_get_function_result, pg_get_function_sqlbody,
+    // void-returning session functions (B11 wave-4 types-ext, Database
+    // session hook; volatile).
+    pg_notify, pg_advisory_lock, pg_advisory_lock_shared, pg_advisory_xact_lock, pg_advisory_xact_lock_shared, pg_advisory_unlock_all,
+    // Arrays (B11 wave-4 types-ext, array_eval.sig): the remaining
+    // array_userfuncs.c functions, width_bucket(anycompatible,
+    // anycompatiblearray) and the element / slice assignment of UPDATE
+    // SET a[...] = v (array_set: `b` the base, the new value, then the
+    // subscripts; its layout in `integer` as for array_subscript).
+    array_position, array_positions, array_replace, trim_array, array_fill, array_reverse, array_sort, array_sample, array_shuffle,
+    string_to_array, array_width_bucket, array_set,
+    // Types-ext operators and functions (B11 wave 4, types_ext_eval.sig):
+    // ext_op is an operator call (`integer` the Op, the operands in `b`),
+    // named ?column?; then the network and macaddr8 functions.
+    ext_op, inet_abbrev, set_masklen, hostmask, inet_merge, inet_same_family, macaddr8_set7bit, to_macaddr8, to_macaddr, mac_trunc,
+    // Geometric functions over the B11 wave-4 types (`integer` a GeoFn).
+    geo_call,
+    // Multiranges (B11 wave 4): the int4multirange(...) family (result
+    // type in the node), multirange(anyrange), range_merge, and the range
+    // accessors over a multirange (`integer` a MultirangeFn).
+    multirange_constructor, multirange_of, range_merge, mr_call,
+    // SQL/XML publishing (B11 wave 4, xml_publish.sig): XMLELEMENT (`b` an
+    // xml_name, then xml_attribute nodes, `integer` their count, then the
+    // content), XMLFOREST (xml_attribute nodes), XMLCONCAT, XMLCOMMENT,
+    // XMLPI (xml_name, optional content) and XMLROOT (`integer`: bit 0
+    // a version argument, bits 1-2 standalone 0 absent / 1 yes / 2 no /
+    // 3 no value). xml_name carries an identifier in `name`; an
+    // xml_attribute its name and value (`b`). Neither is a value.
+    xmlelement, xmlforest, xmlconcat, xmlcomment, xmlpi, xmlroot, xml_name, xml_attribute,
+    // Regular-expression functions (wave 4 text-json lane, regex_eval.sig):
+    // substring_regex is substring(text, text) and substring_similar
+    // substring(text, text, text) (SIMILAR ... ESCAPE). regexp_matches and
+    // regexp_split_to_table return sets (FROM items or one target).
+    regexp_match, regexp_matches, regexp_replace, regexp_split_to_array, regexp_split_to_table, regexp_count, regexp_instr, regexp_substr,
+    substring_regex, substring_similar,
+    // jsonb_path_query (and jsonb_path_query_tz): the items of a path as a
+    // set (wave 4 text-json; json_eval.sig rows).
+    jsonb_path_query,
+    // JSON_EXISTS / JSON_VALUE / JSON_QUERY (wave 4 text-json): `a` the
+    // context item, `b` -> next PASSING values (json_table_passing), `c`
+    // a json_table_column describing the path, RETURNING type, wrapper,
+    // quotes and ON EMPTY / ON ERROR; `integer` 0 EXISTS, 1 VALUE, 2 QUERY.
+    json_query_function,
+    // expr IS [NOT] JSON [VALUE|ARRAY|OBJECT|SCALAR] [WITH|WITHOUT UNIQUE
+    // [KEYS]] (wave 4 text-json): `b` the operand, `integer` bits 0-1 the
+    // item type (value, array, object, scalar), bit 2 WITH UNIQUE KEYS,
+    // bit 3 NOT.
+    is_json,
+    // JSON_OBJECT / JSON_ARRAY / JSON_SCALAR / JSON_SERIALIZE (wave 4
+    // text-json): `b` -> next the arguments (object: key, value pairs);
+    // `integer` bits 0-1 the form (0 object, 1 array, 2 scalar, 3
+    // serialize), bit 2 ABSENT ON NULL, bit 3 WITH UNIQUE KEYS; the
+    // RETURNING type in cast_type / typmod.
+    json_constructor,
+    // tsvector / tsquery utilities (wave 4 text-json, text_search.sig):
+    // length(tsvector), strip, setweight (2 or 3 arguments),
+    // tsvector_to_array, array_to_tsvector, ts_delete (text or text[]),
+    // ts_filter and numnode.
+    tsvector_length, ts_strip, ts_setweight, tsvector_to_array, array_to_tsvector, ts_delete, ts_filter, ts_numnode,
+    // SQL/XML (B11 wave 5 xml lane, xml_eval.sig): xml_call is an XmlFn
+    // (`integer`) with its arguments in `b`: xpath, xpath_exists,
+    // XMLEXISTS, IS DOCUMENT and the table mapping functions. XMLTABLE in
+    // FROM: the table node (`a` the PASSING document, `c` the row path,
+    // `b` -> next the namespaces then the columns), an XMLNAMESPACES entry
+    // (`name` its prefix, `integer` 1 for DEFAULT, `b` the URI) and a
+    // column (`name`, type in cast_type / typmod, `a` PATH, `b` DEFAULT,
+    // `integer` an XmlTableColumn). Exec reads the table's members.
+    xml_call, xmltable, xmltable_namespace, xmltable_column,
+    // pg_function_is_visible(oid) and version() (B11 wave 5 catalog lane).
+    pg_function_is_visible, version,
+    // row_to_json(record [, pretty]) (B11 wave 5, composite lane).
+    row_to_json,
+    // Set-returning built-ins in a select list (ProjectSet, B11 wave 5
+    // composite lane): generate_series (`integer`: 0 integer, 1 numeric,
+    // 2 timestamp series), unnest and generate_subscripts.
+    srf_series, srf_unnest, srf_subscripts,
+    // information_schema._pg_expandarray(anyarray) -> setof (x, n).
+    srf_expandarray,
+    // Access privilege inquiry (privileges lane, B11 wave 5): an optional
+    // user, the object, has_column_privilege's column, then the privilege
+    // text; bit i of `integer` marks argument i as an OID or a number.
+    has_table_privilege, has_column_privilege, has_any_column_privilege, has_schema_privilege,
+    has_sequence_privilege, has_type_privilege, pg_has_role,
+    // Wave 5 (text-json-time): width_bucket(operand, low, high, count), the
+    // hyperbolic functions and the remaining degree-based trigonometry.
+    width_bucket, sinh, cosh, tanh, asinh, acosh, atanh, tand, cotd, asind, acosd, atand, atan2d, factorial,
+    // SQL niladic datetime functions (F051-07/08); the node typmod is the
+    // optional precision, as for CURRENT_TIMESTAMP(p).
+    localtime, localtimestamp, current_time,
+    // JSON_TABLE NESTED [PATH] 'path' [AS name] COLUMNS (...) (T827): `c`
+    // the path, `b` the member list, `name` the optional path name; and a
+    // path name marker (the row path's AS name) for the uniqueness check.
+    json_table_nested, json_table_path_name,
+    // querytree(tsquery): the query without its ! parts (wave 5).
+    ts_querytree,
+    // COLLATION FOR (expr) / pg_collation_for (B11 wave 6, collations):
+    // `integer` holds the argument's collation OID (0: none, -1: a type
+    // without collations, 42804 when it runs).
+    pg_collation_for,
+    // casefold(text) (PostgreSQL 18; B11 wave 6): lower() under the
+    // libc provider, so it follows the input collation's ctype.
+    casefold,
+    // The rest of the family (privileges lane, B11 wave 6).
+    has_database_privilege, has_function_privilege, has_language_privilege, has_foreign_data_wrapper_privilege,
+    has_server_privilege, has_tablespace_privilege, has_parameter_privilege, has_largeobject_privilege,
+    // Temporary schemas (B11 wave 5, F531; Database session hook).
+    pg_my_temp_schema, pg_is_other_temp_schema,
+    // pg_type_is_visible(oid) and pg_get_functiondef(oid) (B11 wave 6,
+    // catalog lane).
+    pg_type_is_visible, pg_get_functiondef,
+    // json[b]_build_object / json[b]_build_array(VARIADIC "any") (B11
+    // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
+    json_build_object, jsonb_build_object, json_build_array, jsonb_build_array,
+    // regprocedure input and output, to_regprocedure (B11 wave 6).
+    to_regprocedure, regprocedure_in, regprocedure_out,
+    // Backend signals (B12 wave 7, ddl-compat; activity.sig).
+    pg_cancel_backend, pg_terminate_backend,
+    // Built-ins of B11 wave 7 (functions lane, functions_builtin.sig): md5,
+    // sha*, encode, decode, format, make_interval, random, gen_random_uuid,
+    // ... `integer` holds a functions_builtin.Fn (bits 0-7) and flags; the
+    // member is the function's pg_proc.provolatile.
+    builtin_immutable, builtin_stable, builtin_volatile,
+    // JSON set-returning functions and string_to_table (B11 wave 7,
+    // functions lane, json_sets.sig): `integer` holds a json_sets.SetFn.
+    json_set_call,
+    // A long chain of binary operators of one precedence (planner lane,
+    // Ast.chain_run): `a + b - c ...` past chain_run operands is cut into
+    // runs of chain_step terms. Each run is an ordinary left-deep tree of
+    // binary nodes; the
+    // second and later ones start from a chain_carry leaf, the value of
+    // the run before. `chain` holds the runs as its arguments (`b`, then
+    // `next`) and is the value of the last: evaluated in a loop, with the
+    // operands in written order and every operator applied as written, so
+    // an expression's depth counts nesting and not the length of a chain.
+    chain, chain_carry };
+
+/// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
+/// its own path on the stack); deeper is 54001.
+pub const json_table_nesting: usize = 8;
+
+/// xml_call variants (xml_eval.sig).
+pub const XmlFn = enum(u8) {
+    xpath, xpath_exists, xmlexists, is_document,
+    table_to_xml, query_to_xml, cursor_to_xml, table_to_xmlschema, query_to_xmlschema, cursor_to_xmlschema,
+    table_to_xml_and_xmlschema, query_to_xml_and_xmlschema, schema_to_xml, schema_to_xmlschema, schema_to_xml_and_xmlschema,
+    database_to_xml, database_to_xmlschema, database_to_xml_and_xmlschema,
+};
+
+/// XMLTABLE column flags (Node.integer of an xmltable_column).
+pub const XmlTableColumn = struct {
+    ordinality: bool = false,
+    not_null: bool = false,
+    /// NULL or NOT NULL was written (a second one is 42601).
+    nullability: bool = false,
+
+    pub fn encode(self: XmlTableColumn) i64 {
+        return @as(i64, @intFromBool(self.ordinality)) | @as(i64, @intFromBool(self.not_null)) << 1 | @as(i64, @intFromBool(self.nullability)) << 2;
+    }
+
+    pub fn decode(raw: i64) XmlTableColumn {
+        return .{ .ordinality = raw & 1 != 0, .not_null = raw & 2 != 0, .nullability = raw & 4 != 0 };
+    }
+};
+
+
+/// mr_call variants: the range accessors applied to a multirange's span.
+pub const MultirangeFn = enum(u8) { lower, upper, isempty, lower_inc, upper_inc, lower_inf, upper_inf };
+
+/// geo_call variants (types_ext_eval.sig), chosen by name and arguments.
+pub const GeoFn = enum(u8) { area, center, length, npoints, radius, diameter, isclosed, isopen, pclose, popen, slope, diagonal, bound_box, box, circle, line, lseg, path, polygon, point, ishorizontal, isvertical, isparallel, isperp, pt_contained_circle, pt_contained_poly };
+
+/// JSON_TABLE column flags (Node.integer of a json_table_column).
+pub const JsonTableColumn = struct {
+    pub const Kind = enum(u2) { regular = 0, ordinality = 1, exists = 2 };
+    /// ON EMPTY / ON ERROR behaviors (0: not written).
+    pub const Behavior = enum(u4) { unspecified = 0, null_value = 1, error_value = 2, empty_array = 3, empty_object = 4, default_value = 5, true_value = 6, false_value = 7, unknown = 8 };
+    pub const Wrapper = enum(u2) { unspecified = 0, without = 1, unconditional = 2, conditional = 3 };
+    pub const Quotes = enum(u2) { unspecified = 0, keep = 1, omit = 2 };
+    kind: Kind = .regular,
+    format_json: bool = false,
+    wrapper: Wrapper = .unspecified,
+    quotes: Quotes = .unspecified,
+    on_empty: Behavior = .unspecified,
+    on_error: Behavior = .unspecified,
+
+    pub fn encode(self: JsonTableColumn) i64 {
+        return @as(i64, @intFromEnum(self.kind)) | (@as(i64, @intFromBool(self.format_json)) << 2) | (@as(i64, @intFromEnum(self.wrapper)) << 3) |
+            (@as(i64, @intFromEnum(self.quotes)) << 5) | (@as(i64, @intFromEnum(self.on_empty)) << 8) | (@as(i64, @intFromEnum(self.on_error)) << 12);
+    }
+
+    pub fn decode(raw: i64) JsonTableColumn {
+        const word: u64 = @bitCast(raw);
+        return .{
+            .kind = @enumFromInt(@as(u2, @truncate(word & 3))),
+            .format_json = (word >> 2) & 1 != 0,
+            .wrapper = @enumFromInt(@as(u2, @truncate((word >> 3) & 3))),
+            .quotes = @enumFromInt(@as(u2, @truncate((word >> 5) & 3))),
+            .on_empty = behavior(word >> 8),
+            .on_error = behavior(word >> 12),
+        };
+    }
+
+    fn behavior(word: u64) Behavior {
+        const code: u4 = @truncate(word & 15);
+        return if (code > 8) .unspecified else @enumFromInt(code);
+    }
+};
+
+/// The JSONB / SQL/JSON path functions of json_eval.sig.
+pub fn jsonFunction(func: Func) bool {
+    return @intFromEnum(func) >= @intFromEnum(Func.jsonb_set) and @intFromEnum(func) <= @intFromEnum(Func.jsonb_path_match_op);
+}
+
+/// Conservative proof for repeated evaluation during an operator retry. Every
+/// argument is checked separately by the pool walk, so wrapping a sequence,
+/// clock or subquery in a pure function never makes its effects repeatable.
+pub fn canRepeatFunction(func: Func) bool {
+    return switch (func) {
+        .grouping, .window_call, .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .greatest, .least => true,
+        // A chain repeats when its operands do (they are its arguments).
+        .chain, .chain_carry => true,
+        // STABLE wave-7 built-ins repeat within a statement.
+        .builtin_stable => true,
+        else => immutableBuiltin(func) or func == .concat or func == .concat_ws or
+            func == .extract_tz or func == .date_part_tz or func == .date_trunc_tz or func == .overlaps_tz or
+            func == .to_date or func == .to_number or func == .to_timestamp,
+    };
+}
+
+/// PostgreSQL immutability is stronger than retry safety. Catalogue lookups
+/// and clocks depend on session/database state even with constant arguments.
+pub fn immutableFunction(func: Func) bool {
+    return switch (func) {
+        .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .greatest, .least, .jsonb_typeof, .jsonb_array_length => true,
+        else => immutableBuiltin(func),
+    };
+}
+
+/// IMMUTABLE B11 builtins (pg_proc provolatile 'i'). concat/concat_ws are
+/// STABLE: they use type output functions.
+pub fn immutableBuiltin(func: Func) bool {
+    return switch (func) {
+        .quote_ident, .quote_literal => true,
+        // A chain is as immutable as its operators and operands, which
+        // are its arguments and are judged one by one.
+        .chain, .chain_carry => true,
+        .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+        .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
+        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
+        .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
+        .extract, .date_part, .date_trunc, .date_bin, .age, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => true,
+        .overlaps, .aggregate_pair, .normalize, .is_normalized, .mysql_date_add => true,
+        .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
+        .array_append, .array_prepend, .array_cat, .array_remove => true,
+        .array_position, .array_positions, .array_replace, .trim_array, .array_fill, .array_reverse, .array_sort, .string_to_array, .array_width_bucket, .array_set => true,
+        .ext_op, .inet_abbrev, .set_masklen, .hostmask, .inet_merge, .inet_same_family, .macaddr8_set7bit, .to_macaddr8, .to_macaddr, .mac_trunc, .geo_call => true,
+        .multirange_constructor, .multirange_of, .range_merge, .mr_call => true,
+        .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => true,
+        .inet_host, .masklen, .inet_family, .inet_network, .broadcast, .netmask => true,
+        .point_constructor, .box_constructor, .area, .center, .width, .height => true,
+        .xmlparse, .xmlserialize, .xml_is_well_formed_document, .xml_is_well_formed_content => true,
+        // to_json / to_jsonb are STABLE (timestamptz output).
+        .to_json, .to_jsonb => false,
+        .regexp_like, .similar_to_escape => true,
+        .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
+        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
+        .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => true,
+        .builtin_immutable => true,
+        else => jsonFunction(func),
+    };
+}
+
+pub fn strictFunction(func: Func) bool {
+    return switch (func) {
+        .quote_ident, .quote_literal => true,
+        .to_char, .round, .abs, .ceil, .floor, .trunc, .sign, .sqrt, .jsonb_typeof, .jsonb_array_length,
+        .nextval, .currval, .setval, .lastval, .identity_next, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export,
+        .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp,
+        .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
+        .to_regtype, .to_regclass, .to_regproc, .pg_get_expr, .acldefault, .pg_get_userbyid, .pg_tablespace_location,
+        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef,
+        .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
+        .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
+        .to_regprocedure, .regprocedure_in, .regprocedure_out => true,
+        .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+        .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .overlay, .to_hex => true,
+        .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
+        .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => true,
+        .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => true,
+        .to_date, .to_number, .to_timestamp, .aggregate_pair, .normalize, .is_normalized => true,
+        .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper => true,
+        .trim_array, .array_reverse, .array_sort, .array_sample, .array_shuffle => true,
+        .ext_op, .inet_abbrev, .set_masklen, .hostmask, .inet_merge, .inet_same_family, .macaddr8_set7bit, .to_macaddr8, .to_macaddr, .mac_trunc, .geo_call => true,
+        .multirange_of, .range_merge, .mr_call => true,
+        .xmlcomment, .xmlpi => true,
+        .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => true,
+        .inet_host, .masklen, .inet_family, .inet_network, .broadcast, .netmask => true,
+        .point_constructor, .box_constructor, .area, .center, .width, .height => true,
+        .xml_is_well_formed, .xml_is_well_formed_document, .xml_is_well_formed_content => true,
+        // jsonb_set_lax reads NULL arguments itself.
+        .jsonb_set_lax => false,
+        .pg_get_serial_sequence, .pg_table_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_partition_ancestors, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => true,
+        .pg_function_is_visible, .pg_type_is_visible => true,
+        .regexp_like, .similar_to_escape => true,
+        .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
+        .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => true,
+        .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => true,
+        else => jsonFunction(func),
+    };
+}
+
+/// Set-returning built-ins (wave 4 text-json): bound only as a FROM item
+/// or inside one target of a select list.
+pub fn setFunction(func: Func) bool {
+    return func == .regexp_matches or func == .regexp_split_to_table or func == .jsonb_path_query or func == .json_set_call;
+}
+
+/// A set-returning call a select list expands (ProjectSet): the built-ins,
+/// and user set-returning routines (`boolean`).
+pub fn selectSetCall(n: *const Node) bool {
+    if (n.kind != .function) return false;
+    return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or (n.func == .routine and n.boolean);
+}
+
+/// Cast typmods marking `::regclass` / `::regtype` (OID-valued casts).
+pub const regclass_typmod: i32 = -2;
+pub const regtype_typmod: i32 = -3;
+/// Wire metadata for MySQL DATE_ADD returning its fixed date string.
+pub const mysql_date_text_typmod: i32 = -4;
+pub const regnamespace_typmod: i32 = -5;
+/// Result metadata for MySQL's scale-zero unsigned integer SUM.
+pub const mysql_unsigned_sum_typmod: i32 = -7;
+/// Contextual MySQL CAST(... AS SIGNED/UNSIGNED), distinct from assignment.
+pub const mysql_integer_cast_typmod: i32 = -6;
+/// Catalog columns whose wire identity differs from their value storage
+/// (B11 wave 6, catalog lane): int2vector / oidvector are int2[] / oid[]
+/// arrays with lower bound 0 that print space-separated; pg_node_tree is
+/// text.
+pub const int2vector_typmod: i32 = -8;
+pub const oidvector_typmod: i32 = -9;
+pub const pg_node_tree_typmod: i32 = -10;
+/// `::regprocedure` (B11 wave 6): an OID that prints as `name(argtypes)`.
+pub const regprocedure_typmod: i32 = -11;
+
+/// Node.reg: an OID-valued expression known to be a regclass / regtype.
+pub const Reg = enum(u8) { none, regclass, regtype, regnamespace, regprocedure };
+
+pub fn regKind(typmod: i32) Reg {
+    return switch (typmod) { regclass_typmod => .regclass, regtype_typmod => .regtype, regnamespace_typmod => .regnamespace, regprocedure_typmod => .regprocedure, else => .none };
+}
+
+pub const Test = enum { is_null, is_not_null, is_true, is_not_true, is_false, is_not_false, is_unknown, is_not_unknown };
+
+/// Aggregate functions (design §4.9). `count_star` is COUNT(*).
+pub const Agg = enum { none, count, count_star, sum, avg, min, max, bool_and, bool_or,
+    // Statistical (B11, aggregates_stat.sig): one-argument variance family and
+    // two-argument (Y, X) float8 regression aggregates; integer bitwise folds.
+    stddev_pop, stddev_samp, var_pop, var_samp, corr, covar_pop, covar_samp, regr_count, regr_sxx, regr_syy,
+    regr_sxy, regr_avgx, regr_avgy, regr_slope, regr_intercept, regr_r2, bit_and, bit_or, bit_xor,
+    // Collection, JSON and ordered-set aggregates (B11 json-agg lane,
+    // aggregates_collect.sig). They read every input of a group (sorted by
+    // their ORDER BY / WITHIN GROUP keys) and so run only on the sorted
+    // grouping operator; the other operators reject them with 0A000.
+    array_agg, string_agg, json_agg, jsonb_agg, json_object_agg, jsonb_object_agg,
+    percentile_cont, percentile_disc, mode, hypothetical_rank, hypothetical_dense_rank, hypothetical_percent_rank, hypothetical_cume_dist,
+    // Multirange aggregates (B11 wave 4): collecting, not ordered-set.
+    range_agg, range_intersect_agg,
+    // XMLAGG (B11 wave 4): collecting.
+    xmlagg,
+    // ANY_VALUE (T626, wave 5): the first non-null input, any type; a
+    // fixed-size transition like min/max, not collecting.
+    any_value };
+
+/// Aggregates that need their group's whole input (Exec.collectAggregate).
+pub fn collectingAggregate(agg: Agg) bool {
+    return @intFromEnum(agg) >= @intFromEnum(Agg.array_agg) and agg != .any_value;
+}
+
+/// Ordered-set and hypothetical-set aggregates (WITHIN GROUP).
+pub fn orderedSetAggregate(agg: Agg) bool {
+    return @intFromEnum(agg) >= @intFromEnum(Agg.percentile_cont) and @intFromEnum(agg) <= @intFromEnum(Agg.hypothetical_cume_dist);
+}
+
+/// Two-argument (Y, X) aggregates; their argument is an aggregate_pair node.
+pub fn pairAggregate(agg: Agg) bool {
+    return switch (agg) {
+        .corr, .covar_pop, .covar_samp, .regr_count, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => true,
+        else => false,
+    };
+}
+
+/// `ptr.* = .{}` for a struct whose defaults are mostly `undefined` arrays:
+/// stores every field's default except those that are `undefined` (any
+/// value refines `undefined`), recursing into struct fields, so neither
+/// the whole default image is copied nor every byte written. Sized by the
+/// defined fields, not by the configured capacities. (mem_init.sig does
+/// the zero-filling variants; this module's files may not import it.)
+pub inline fn initDefined(comptime T: type, ptr: *T) void {
+    storeDefined(T, comptime defaultValue(T), ptr);
+}
+
+fn defaultValue(comptime T: type) T {
+    const value: T = .{};
+    return value;
+}
+
+fn storeDefined(comptime F: type, comptime value: F, ptr: *F) void {
+    if (comptime undefinedValue(F, value)) return;
+    switch (@typeInfo(F)) {
+        .@"struct" => |info| if (info.layout != .@"packed") {
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, Field, attrs| {
+                if (attrs.@"comptime") continue;
+                storeDefined(Field, @field(value, name), &@field(ptr.*, name));
+            }
+            return;
+        },
+        else => {},
+    }
+    ptr.* = value;
+}
+
+/// A type whose identity is the interned comptime value it captures.
+fn ValueProbe(comptime F: type, comptime value: F) type {
+    return struct {
+        const captured = value;
+    };
+}
+
+/// Whether `value` is `undefined` as a whole, decided without reading it.
+fn undefinedValue(comptime F: type, comptime value: F) bool {
+    return ValueProbe(F, value) == ValueProbe(F, undefined);
+}
+
+/// Relation slot of the grouped row (keys then aggregates) after grouping.
+pub fn groupRelation(comptime config: types.Config) u8 {
+    return @intCast(config.relations);
+}
+
+pub const NodeKind = enum {
+    null_literal,
+    bool_literal,
+    int_literal,
+    text_literal,
+    decimal_literal,
+    column,
+    /// A bootstrap catalog's hidden tableoid. Its OID is in `integer`,
+    /// and `relation` and `level` locate the row required to expose it.
+    catalog_tableoid,
+    param,
+    unary,
+    binary,
+    and_op,
+    or_op,
+    not_op,
+    test_op,
+    between,
+    in_list,
+    like,
+    case_expr,
+    when_arm,
+    coalesce,
+    nullif,
+    cast,
+    function,
+    /// `a` AT TIME ZONE `b`.
+    at_zone,
+    /// Aggregate call: argument `a` (none for COUNT(*)), FILTER `c`.
+    /// Replaced by a grouped-row column during binding.
+    aggregate,
+    /// `(SELECT ...)`; `integer` is the query (parser) / plan (binder) index.
+    scalar_subquery,
+    /// EXISTS (SELECT ...).
+    exists_subquery,
+    /// `a` [NOT] IN (SELECT ...), or `a op ANY/SOME/ALL (SELECT ...)`.
+    /// IN is equality ANY. ALL is NOT ANY with the opposite comparison.
+    in_subquery,
+    /// One INSERT VALUES row: items `b` -> next; rows are linked by `next`.
+    values_row,
+    /// The DEFAULT keyword as an INSERT VALUES item or SET value.
+    default_value,
+    /// Structural ROW(...) / (x,y), only in qualified predicate contexts.
+    /// Members are `b` -> next; this is not a scalar record value type.
+    row_constructor,
+    /// Bound field-pair comparisons in `b` -> next, with the row operator `op`.
+    /// With `a` present and `b` absent, strict comparison to a bare NULL record:
+    /// `a` retains binding dependencies but is never evaluated at runtime.
+    /// Its `integer` is the deferred-validation source owner: 0 = statement,
+    /// -1 = excluded (DDL default or unreachable subtree), positive =
+    /// 1 + table*columns + column.
+    row_compare,
+    /// Bound flat IN candidates: row_compare nodes in `b` -> next.
+    /// Each owns a separate left expression, as PostgreSQL's OR expansion does.
+    row_in,
+    /// A function-call argument in named notation (`name => a`, `name :=
+    /// a`) or marked VARIADIC (`integer` 1; `name` empty when positional).
+    /// Only user routine calls accept it; binding unwraps it (B11 wave 4).
+    named_argument,
+    /// `(a).name` or `(a).*` on a composite value (B11 wave 5, composite
+    /// lane): `a` is the record, `name` the field (`star` for `.*`, which
+    /// only a select list expands). Binding sets `integer` to the field's
+    /// 0-based index and `ty` / `typmod` to its type.
+    field_select,
+};
+
+/// Children by kind: unary/not/test/cast `a`; binary/and/or/nullif `a`,`b`;
+/// between `a` BETWEEN `b` AND `c`; in_list `a` IN (`b` -> next ...);
+/// like `a` LIKE `b` [ESCAPE `c`]; case_expr operand `a` (or none), arms `b` -> next,
+/// ELSE `c`; when_arm condition `a`, result `b`; coalesce/function args `b`
+/// -> next. row_constructor/row_compare/row_in own a `b` -> next list.
+pub const Node = struct {
+    /// OVER specification in the statement's caller-owned window pool.
+    window: u16 = none,
+    kind: NodeKind = .null_literal,
+    op: Op = .add,
+    test_kind: Test = .is_null,
+    negated: bool = false,
+    /// BETWEEN SYMMETRIC; consumed by binding into ordinary comparisons.
+    symmetric: bool = false,
+    insensitive: bool = false,
+    /// Constant subtree (no column reference); set by the binder.
+    constant: bool = false,
+    /// Numeric strict call with a syntactic NULL argument. Keep its children
+    /// for semantic/constant validation; do not execute or lower them.
+    planned_null: bool = false,
+    /// Binder-validated DATE literal: integer stores its exact day count.
+    date_bound: bool = false,
+    /// A bound, root-projection domain cast. `integer` holds the CHECK bound.
+    domain_cast: bool = false,
+    /// A root literal cast whose decoded text labels were validated by binding.
+    enum_cast: bool = false,
+    /// A root flat ROW cast. `integer` holds the declared field count.
+    flat_record_cast: bool = false,
+    domain_not_null: bool = false,
+    domain_comparison: catalog_objects.DomainComparison = .none,
+    ty: Type = .unknown,
+    cast_type: TypeName = .int4,
+    /// Cast target typmod (-1 none).
+    typmod: i32 = -1,
+    func: Func = .none,
+    depth: u16 = 1,
+    a: u16 = none,
+    b: u16 = none,
+    c: u16 = none,
+    next: u16 = none,
+    name: Ident = .{},
+    qualifier: Ident = .{},
+    /// Text payload, or the source digits of a parsed integer literal.
+    text: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    integer: i64 = 0,
+    boolean: bool = false,
+    /// Bound column index (column nodes).
+    column: u16 = 0,
+    /// Bound FROM item of a column (groupRelation for grouped-row columns).
+    relation: u8 = 0,
+    /// Enclosing query levels up to the column's scope (correlation).
+    level: u8 = 0,
+    /// DISTINCT inside an aggregate call.
+    distinct: bool = false,
+    /// `f(*)`, or `t.*` / `*` in a target list.
+    star: bool = false,
+    agg: Agg = .none,
+    reg: Reg = .none,
+    /// Aggregate ORDER BY (inside the call) or WITHIN GROUP (ORDER BY ...)
+    /// keys: an index into Pool.windows whose `order` keys hold them (B11).
+    order: u16 = none,
+    within_group: bool = false,
+    /// Collation (collation.sig): a COLLATE clause on this node
+    /// (`collate_clause`: a built-in OID, or a Pool.collation_names slot
+    /// while `collation_state` is pending) or the binder's derivation from
+    /// its inputs (an OID with its strength).
+    collation: u32 = 0,
+    collate_clause: bool = false,
+    collation_state: collation.State = .none,
+    /// The ctype of the collation the node's inputs derive (PostgreSQL's
+    /// inputcollid): what upper / lower / initcap, ILIKE and regular
+    /// expressions follow, or indeterminate (42P22 when one runs).
+    input_ctype: collation.Ctype = .utf8,
+    /// The user type naming this expression's value (domains lane, B11
+    /// wave 6): a domain or a domain's array type, for a column of one or
+    /// a cast to one (0: the value type's own). pg_typeof reports it.
+    nominal: u32 = 0,
+    /// `nominal` is a domain's array type (`domain[]`): results report
+    /// it as the column type (a domain itself reports its base type).
+    nominal_array: bool = false,
+};
+
+/// A COLLATE clause of a column definition or ALTER COLUMN TYPE (wave 6
+/// collations): state none (no clause), explicit (a built-in OID in
+/// `value`), pending (a Pool.collation_names slot) or unsupported.
+pub const CollateClause = struct { state: collation.State = .none, value: u32 = 0 };
+
+/// A collation name a COLLATE clause wrote that the binder resolves
+/// through the catalog (user collations). `inner` is the slot of a COLLATE
+/// clause this one wraps (`x COLLATE a COLLATE b`): it is resolved first, as
+/// PostgreSQL checks every clause; `builtin` / `unsupported` stand for a
+/// built-in outer clause over such an inner one.
+pub const CollationName = struct {
+    schema: Ident = .{},
+    name: Ident = .{},
+    inner: u32 = no_inner_collation,
+    builtin: u32 = 0,
+    unsupported: bool = false,
+};
+pub const no_inner_collation: u32 = 0xffff_ffff;
+
+/// Collation names one statement may write (54001 beyond).
+pub const collation_name_capacity: usize = 16;
+
+/// The member layout of an aggregate_input node (its `integer`): value
+/// argument count in bits 0..4 (a hypothetical-set aggregate has as many
+/// direct arguments as keys, up to 24; B12 wave 7, RB-31), sort key count
+/// in bits 5..12, then per key two bits at 13 + 2 * index: DESC and NULLS
+/// FIRST.
+pub const AggregateInput = struct {
+    values: usize = 1,
+    keys: usize = 0,
+    descending: u64 = 0,
+    nulls_first: u64 = 0,
+
+    pub fn encode(self: *const AggregateInput) i64 {
+        var word: u64 = @as(u64, @intCast(self.values & 31)) | (@as(u64, @intCast(self.keys & 0xff)) << 5);
+        for (0..@min(self.keys, 24)) |index| {
+            word |= ((self.descending >> @intCast(index)) & 1) << @intCast(13 + 2 * index);
+            word |= ((self.nulls_first >> @intCast(index)) & 1) << @intCast(14 + 2 * index);
+        }
+        return @bitCast(word);
+    }
+
+    pub fn decode(raw: i64) AggregateInput {
+        const word: u64 = @bitCast(raw);
+        var out: AggregateInput = .{ .values = @intCast(word & 31), .keys = @intCast((word >> 5) & 0xff) };
+        if (out.keys > 24) out.keys = 24;
+        for (0..out.keys) |index| {
+            out.descending |= ((word >> @intCast(13 + 2 * index)) & 1) << @intCast(index);
+            out.nulls_first |= ((word >> @intCast(14 + 2 * index)) & 1) << @intCast(index);
+        }
+        return out;
+    }
+};
+
+/// Catalog qualifiers one statement may write (`catalog.schema.name`).
+pub const catalog_ref_capacity: usize = 8;
+
+/// The schema part of a `schema.table.column` reference (B11 wave 5): a
+/// column node keeps it in `text` (otherwise unused by column nodes), the
+/// quoted flag in the top bit of `len`.
+pub fn setColumnSchema(node: *Node, schema: Ident) void {
+    node.text = .{ .start = schema.span.start, .end = schema.span.start + schema.span.len, .len = schema.len | (if (schema.quoted) schema_quoted_bit else 0) };
+}
+
+const schema_quoted_bit: usize = @as(usize, 1) << (@bitSizeOf(usize) - 1);
+
+pub fn columnSchema(node: *const Node) ?Ident {
+    if (node.kind != .column or node.text.end <= node.text.start) return null;
+    return .{ .span = .{ .start = node.text.start, .len = node.text.end - node.text.start }, .quoted = node.text.len & schema_quoted_bit != 0, .len = node.text.len & ~schema_quoted_bit };
+}
+/// Constraints one CREATE DOMAIN may declare (domains lane, B11 wave 6;
+/// 54001 beyond).
+pub const domain_constraints: usize = 16;
+
+pub fn Ast(comptime config: types.Config) type {
+    return struct {
+        /// What a syntax error was found at (scan.l / gram.y messages).
+        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+
+        /// Operands a chain of AND, of OR, or of binary operators of one
+        /// precedence may have and still parse as the left-deep tree it
+        /// always was (parser.sig Balance and Runs). A longer chain is
+        /// regrouped (AND, OR) or cut into runs of chain_step terms (the
+        /// others), and then nests a few levels deep however long it is:
+        /// every walker's recursion stays within expr_depth, and depth
+        /// counts nesting, not the length of a chain.
+        pub const chain_run: usize = @max(3, @min(32, config.expr_depth / 2));
+        pub const chain_step: usize = @min(8, chain_run);
+
+        pub const Pool = struct {
+            windows:[config.columns*config.subqueries]Window=undefined,
+            window_len:usize=0,
+            nodes: [config.expr_nodes]Node = undefined,
+            len: usize = 0,
+            /// Query blocks of the statement (top query, subqueries, CTE
+            /// bodies, set-operation branches).
+            /// A statement may be written in twice as many blocks as it
+            /// may hold plans (types.queryBlocks): identical subqueries
+            /// share a plan, and a parsed block is the smaller of the two.
+            queries: [types.queryBlocks(config)]Select = undefined,
+            query_len: usize = 0,
+            /// The WITH queries of every block of the statement. Twice
+            /// Config.ctes: a block whose entries were not read one after
+            /// the other (a WITH list inside one of their bodies) has them
+            /// copied to the end as one run. `cte_at[i]` is the length
+            /// this list had when block i was created, and `query_seen`
+            /// the blocks created since the list was last cut back: when
+            /// a caller drops the blocks of a nested parse (query_len set
+            /// back), their entries go with them at the next use.
+            ctes: [2 * config.ctes]Cte = undefined,
+            cte_len: usize = 0,
+            cte_at: [2 * config.subqueries]u16 = undefined,
+            query_seen: usize = 0,
+            /// Which capacity refused the statement, for the message that
+            /// names it (types.Limit; set by the parser and the binder).
+            limit: types.Limit = .none,
+            /// The error that limit was refused with: a later refusal of
+            /// another kind is not worded from it.
+            limit_error: Error = error.InternalError,
+            /// For Limit.fixed: what the list holds (a literal) and how
+            /// many.
+            limit_what: []const u8 = "",
+            limit_max: usize = 0,
+            /// The statement needs the general query engine (joins,
+            /// grouping, DISTINCT, OFFSET, subqueries, CTEs, set operations).
+            complex: bool = false,
+            /// Strict NULL record comparisons need a post-binding constant pass.
+            discarded_row_constants: bool = false,
+            planned_nulls: bool = false,
+            /// Catalog qualifiers of `catalog.schema.name` (F651, B11 wave
+            /// 5), checked against the session's database before binding.
+            catalog_refs: [catalog_ref_capacity]Ident = undefined,
+            catalog_ref_len: usize = 0,
+            /// The first identifier the lexer clipped to NAMEDATALEN - 1
+            /// bytes, as written (the 42622 notice).
+            truncated: ?Span = null,
+            /// Collation names of COLLATE clauses the binder resolves
+            /// (wave 6 collations).
+            collation_names: [collation_name_capacity]CollationName = undefined,
+            collation_name_len: usize = 0,
+            /// Where the last parse failed with a syntax error (B11 wave 6,
+            /// messages lane): the offending token's bytes (its delimiters
+            /// included) and what failed there.
+            syntax_start: usize = 0,
+            syntax_end: usize = 0,
+            syntax_kind: SyntaxKind = .none,
+
+            pub fn reset(self: *Pool) void {
+                self.syntax_kind = .none;
+                self.window_len=0;
+                self.truncated = null;
+                self.len = 0;
+                self.query_len = 0;
+                self.cte_len = 0;
+                self.query_seen = 0;
+                self.limit = .none;
+                self.complex = false;
+                self.discarded_row_constants = false;
+                self.planned_nulls = false;
+                self.catalog_ref_len = 0;
+                self.collation_name_len = 0;
+            }
+
+            /// Records a collation name; its slot (54001 past the capacity).
+            pub fn addCollationName(self: *Pool, name: CollationName) Error!u32 {
+                if (self.collation_name_len == collation_name_capacity) return self.overList("collation names", collation_name_capacity);
+                self.collation_names[self.collation_name_len] = name;
+                self.collation_name_len += 1;
+                return @intCast(self.collation_name_len - 1);
+            }
+
+            /// Records a catalog qualifier (54001 past the capacity).
+            pub fn addCatalog(self: *Pool, ident: Ident) Error!void {
+                if (self.catalog_ref_len == catalog_ref_capacity) return self.overList("names qualified by a database", catalog_ref_capacity);
+                self.catalog_refs[self.catalog_ref_len] = ident;
+                self.catalog_ref_len += 1;
+            }
+
+            /// A new default query block, initialized in place (blocks are
+            /// large; they are never copied while parsing).
+            fn syncCtes(self: *Pool) void {
+                if (self.query_len < self.query_seen) {
+                    self.cte_len = self.cte_at[self.query_len];
+                    self.query_seen = self.query_len;
+                }
+            }
+
+            /// Appends one WITH query to the statement's list.
+            pub fn newCte(self: *Pool, cte: *const Cte) Error!u16 {
+                self.syncCtes();
+                if (self.cte_len == self.ctes.len) {
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
+                    return error.StatementTooComplex;
+                }
+                self.ctes[self.cte_len] = cte.*;
+                self.cte_len += 1;
+                return @intCast(self.cte_len - 1);
+            }
+
+            /// The entries `slots`, in that order, as one run of the list:
+            /// where they are when they follow each other, else copied to
+            /// its end.
+            pub fn cteRun(self: *Pool, slots: []const u16) Error![]Cte {
+                if (slots.len == 0) return &.{};
+                var adjacent = true;
+                for (slots[1..], slots[0 .. slots.len - 1]) |slot, previous| adjacent = adjacent and slot == previous + 1;
+                if (adjacent) return self.ctes[slots[0]..][0..slots.len];
+                if (self.ctes.len - self.cte_len < slots.len) {
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
+                    return error.StatementTooComplex;
+                }
+                const at = self.cte_len;
+                for (slots) |slot| {
+                    self.ctes[self.cte_len] = self.ctes[slot];
+                    self.cte_len += 1;
+                }
+                return self.ctes[at..][0..slots.len];
+            }
+
+            /// `first` then `second` as one run at the end of the list.
+            pub fn cteJoin(self: *Pool, first: []const Cte, second: []const Cte) Error![]Cte {
+                const total = first.len + second.len;
+                if (self.ctes.len - self.cte_len < total) {
+                    self.limit = .ctes;
+                    self.limit_error = error.StatementTooComplex;
+                    return error.StatementTooComplex;
+                }
+                const at = self.cte_len;
+                for (first) |cte| {
+                    self.ctes[self.cte_len] = cte;
+                    self.cte_len += 1;
+                }
+                for (second) |cte| {
+                    self.ctes[self.cte_len] = cte;
+                    self.cte_len += 1;
+                }
+                return self.ctes[at..][0..total];
+            }
+
+            pub fn newQuery(self: *Pool) Error!u16 {
+                if (self.query_len == self.queries.len) {
+                    self.limit = .query_blocks;
+                    self.limit_error = error.StatementTooComplex;
+                    return error.StatementTooComplex;
+                }
+                // `.{}` copied the block's whole default image (tens of KiB
+                // with the production relations, columns and CTEs) per
+                // block; its arrays default to undefined and are written
+                // before they are read, so only the defined defaults go in.
+                initDefined(Select, &self.queries[self.query_len]);
+                self.syncCtes();
+                self.cte_at[self.query_len] = @intCast(self.cte_len);
+                self.query_len += 1;
+                self.query_seen = self.query_len;
+                return @intCast(self.query_len - 1);
+            }
+
+            /// 54001, with the limit that was met recorded for its message.
+            fn over(self: *Pool, limit: types.Limit) Error {
+                self.limit = limit;
+                self.limit_error = error.StatementTooComplex;
+                return error.StatementTooComplex;
+            }
+
+            /// 54001 from a list with no option of its own.
+            fn overList(self: *Pool, comptime what: []const u8, max: usize) Error {
+                self.limit_what = what;
+                self.limit_max = max;
+                return self.over(.fixed);
+            }
+
+            /// Adds a node whose depth is one more than its deepest child.
+            pub fn add(self: *Pool, node: Node) Error!u16 {
+                if (self.len == config.expr_nodes or self.len >= none) return self.over(.expr_nodes);
+                var copy = node;
+                var depth: u16 = 0;
+                for ([_]u16{ node.a, node.b, node.c }) |child| {
+                    if (child != none) depth = @max(depth, self.nodes[child].depth);
+                }
+                copy.depth = depth + 1;
+                if (copy.depth > config.expr_depth) return self.over(.expr_depth);
+                self.nodes[self.len] = copy;
+                self.len += 1;
+                return @intCast(self.len - 1);
+            }
+
+            /// Links list members; the list's depth covers every member.
+            pub fn raise(self: *Pool, owner: u16, member: u16) Error!void {
+                const depth = self.nodes[member].depth + 1;
+                if (depth > config.expr_depth) return self.over(.expr_depth);
+                if (depth > self.nodes[owner].depth) self.nodes[owner].depth = depth;
+            }
+        };
+
+        pub const ColumnDef = struct {
+            name: Ident = .{},
+            type_name: TypeName = .int4,
+            typmod: i32 = -1,
+            not_null: bool = false,
+            primary_key: bool = false,
+            default_kind: types.DefaultKind = .none,
+            /// DEFAULT / GENERATED ... AS (expr) source text.
+            expression: Span = .{},
+            /// Identity sequence options.
+            sequence: sequence.Options = .{},
+            /// SERIAL family: the owned sequence's AS type OID (0: none).
+            serial: u32 = 0,
+            /// GENERATED ALWAYS AS (expr) VIRTUAL (or without STORED).
+            virtual: bool = false,
+            /// A user type name (`type_name` .record until binding resolves
+            /// it to a composite type; B11 wave 5, composite lane).
+            user_type: Ident = .{},
+            user_type_schema: Ident = .{},
+            /// `user_type[]`: an array of the user type (domains lane).
+            user_array: bool = false,
+            /// COLLATE clause (ddl-alter, wave 5; user collations wave 6).
+            collation: CollateClause = .{},
+            /// CONSTRAINT name NOT NULL (ddl-alter): the constraint's name.
+            not_null_name: ?Ident = null,
+        };
+
+        /// ALTER SEQUENCE [IF EXISTS] name options (RESTART included).
+        pub const AlterSequence = struct {
+            if_exists: bool = false,
+            name: TableRef = .{},
+            options: sequence.Options = .{},
+            owned_by: ?SequenceOwner = null,
+        };
+
+        pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null };
+
+        pub const ConstraintKind = enum { check, unique, primary, foreign, exclusion };
+
+        /// FOREIGN KEY ON DELETE / ON UPDATE actions.
+        pub const ForeignAction = enum(u8) { no_action = 0, restrict = 1, cascade = 2, set_null = 3, set_default = 4 };
+
+        /// A CHECK, UNIQUE or PRIMARY KEY constraint as written, at column
+        /// or table level. Column-level UNIQUE / PRIMARY KEY list their own
+        /// column. `expression` is the CHECK source text and `node` its parsed
+        /// root (statement pool) for naming.
+        pub const ConstraintDef = struct {
+            name: ?Ident = null,
+            kind: ConstraintKind = .check,
+            expression: Span = .{},
+            node: u16 = none,
+            columns: [config.columns]Ident = undefined,
+            column_count: usize = 0,
+            nulls_not_distinct: bool = false,
+            deferrable: bool = false,
+            initially_deferred: bool = false,
+            /// FOREIGN KEY: REFERENCES table [(columns)] and actions.
+            ref_table: TableRef = .{},
+            ref_columns: [config.columns]Ident = undefined,
+            ref_count: usize = 0,
+            on_delete: ForeignAction = .no_action,
+            on_update: ForeignAction = .no_action,
+            /// MATCH FULL: a foreign key whose columns are all NULL or all
+            /// non-NULL (MATCH SIMPLE is the default).
+            match_full: bool = false,
+            /// EXCLUDE: operator per element (1 `=`, 2 `&&`).
+            operators: [config.columns]u8 = undefined,
+            /// NOT VALID (ddl-dml, wave 4): ALTER TABLE ADD skips the
+            /// existing rows of a CHECK or FOREIGN KEY constraint.
+            not_valid: bool = false,
+            /// NOT ENFORCED (PostgreSQL 18): a CHECK or FOREIGN KEY never
+            /// checked.
+            not_enforced: bool = false,
+        };
+
+        /// LIKE source [INCLUDING | EXCLUDING option ...] inside CREATE TABLE:
+        /// `position` is the column index its columns take.
+        pub const Like = struct {
+            table: TableRef = .{},
+            position: usize = 0,
+            defaults: bool = false,
+            constraints: bool = false,
+            indexes: bool = false,
+            identity: bool = false,
+            generated: bool = false,
+        };
+
+        pub const PartitionStrategy = enum { none, range, list };
+
+        /// FOR VALUES FROM (...) TO (...) | IN (...) | DEFAULT: expression
+        /// nodes (MINVALUE / MAXVALUE are `minvalue` / `maxvalue` flags).
+        pub const PartitionBound = struct {
+            kind: enum { none, range, list, default } = .none,
+            values: [4]u16 = @splat(none),
+            count: usize = 0,
+            minvalue: bool = false,
+            maxvalue: bool = false,
+        };
+
+        pub const CreateTable = struct {
+            if_not_exists: bool = false,
+            invalid_definition: bool = false,
+            schema: ?Ident = null,
+            name: Ident = .{},
+            columns: [config.columns]ColumnDef = undefined,
+            count: usize = 0,
+            constraints: [config.table_constraints]ConstraintDef = undefined,
+            constraint_count: usize = 0,
+            /// CREATE [LOCAL | GLOBAL] TEMP / TEMPORARY (B11 wave 5): a
+            /// relation of the session's pg_temp_N schema.
+            temporary: bool = false,
+            like: ?Like = null,
+            inherits: ?TableRef = null,
+            partition_by: PartitionStrategy = .none,
+            partition_key: Ident = .{},
+            /// PARTITION OF parent FOR VALUES ...
+            partition_of: ?TableRef = null,
+            bound: PartitionBound = .{},
+            /// CREATE TABLE ... AS query [WITH [NO] DATA]: Pool.queries index.
+            as_query: u16 = none,
+            as_columns: [config.columns]Ident = undefined,
+            as_column_count: usize = 0,
+            with_data: bool = true,
+            /// GLOBAL TEMP (PostgreSQL's deprecation WARNING, then LOCAL).
+            global_temp: bool = false,
+            /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).
+            on_commit: ?OnCommit = null,
+        };
+
+        /// A temporary table's ON COMMIT action (F531).
+        pub const OnCommit = enum(u8) { preserve_rows = 0, delete_rows = 1, drop = 2 };
+
+        /// CREATE [UNIQUE] INDEX [IF NOT EXISTS] [name] ON table [USING m]
+        /// (element [ASC|DESC] [NULLS FIRST|LAST], ...) [INCLUDE (columns)]
+        /// [NULLS [NOT] DISTINCT] [WHERE predicate]. An element is a column
+        /// (`column`) or an expression (`expression` source span).
+        pub const IndexElement = struct { column: ?Ident = null, expression: Span = .{}, node: u16 = none, descending: bool = false, nulls_first: ?bool = null,
+            /// The element's operator class name (B11 wave 7, functions lane).
+            opclass: ?Ident = null };
+        pub const CreateIndex = struct {
+            unique: bool = false,
+            /// CREATE INDEX CONCURRENTLY (ddl-dml, wave 4): never inside a
+            /// transaction block (25001).
+            concurrently: bool = false,
+            if_not_exists: bool = false,
+            name: ?Ident = null,
+            table: TableRef = .{},
+            elements: [config.columns]IndexElement = undefined,
+            count: usize = 0,
+            includes: [config.columns]Ident = undefined,
+            include_count: usize = 0,
+            nulls_not_distinct: bool = false,
+            predicate: Span = .{},
+            predicate_node: u16 = none,
+            /// USING hash (B11 wave 5); btree otherwise.
+            hash: bool = false,
+            /// USING gin / gist / brin / spgist (B11 wave 7, functions lane:
+            /// an index_catalog.Method; 0 btree or hash).
+            method: u8 = 0,
+        };
+
+        /// CREATE [OR REPLACE] [TEMP] VIEW / CREATE MATERIALIZED VIEW name
+        /// [(columns)] AS query [WITH [NO] DATA].
+        pub const CreateView = struct {
+            materialized: bool = false,
+            replace: bool = false,
+            if_not_exists: bool = false,
+            name: TableRef = .{},
+            columns: [config.columns]Ident = undefined,
+            column_count: usize = 0,
+            query: u16 = none,
+            text: Span = .{},
+            with_data: bool = true,
+            /// WITH [LOCAL | CASCADED] CHECK OPTION or WITH (check_option =
+            /// ...) (B11 wave 5): 0 none, 1 LOCAL, 2 CASCADED.
+            check_option: u8 = 0,
+            /// CREATE [OR REPLACE] TEMP VIEW (F531).
+            temporary: bool = false,
+            /// WITH (security_barrier, security_invoker ...) (B11 wave 6).
+            view_options: ViewOptions = .{},
+        };
+
+        /// MERGE INTO target [AS alias] USING source ON condition WHEN ...
+        pub const MergeAction = enum { update, delete, insert, nothing };
+        pub const MergeWhen = struct {
+            matched: bool = true,
+            /// WHEN NOT MATCHED BY SOURCE.
+            by_source: bool = false,
+            condition: u16 = none,
+            action: MergeAction = .nothing,
+            assignments: [config.columns]Assignment = undefined,
+            count: usize = 0,
+            columns: [config.columns]Ident = undefined,
+            column_count: usize = 0,
+            /// INSERT VALUES row (a values_row node) or none (DEFAULT VALUES).
+            values: u16 = none,
+        };
+        /// WHEN clauses per MERGE (more are StatementTooComplex, 54001).
+        pub const merge_clauses: usize = 8;
+        pub const Merge = struct {
+            table: TableRef = .{},
+            /// USING items (a FROM-list query block, SELECT *).
+            source: u16 = none,
+            on: u16 = none,
+            whens: [merge_clauses]MergeWhen = undefined,
+            when_count: usize = 0,
+        };
+
+        /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the
+        /// stored definition parsed into the statement pool by the facade.
+        pub const Refresh = struct { name: TableRef = .{}, with_data: bool = true, query: u16 = none, concurrently: bool = false };
+
+        /// SET CONSTRAINTS { ALL | name [, ...] } { DEFERRED | IMMEDIATE }.
+        pub const SetConstraints = struct {
+            all: bool = false,
+            names: [8]Ident = undefined,
+            count: usize = 0,
+            deferred: bool = false,
+        };
+
+        pub const CreateSequence = struct {
+            if_not_exists: bool = false,
+            name: TableRef = .{},
+            options: sequence.Options = .{},
+            /// CREATE TEMP SEQUENCE (F531).
+            temporary: bool = false,
+        };
+
+        pub const Drop = struct { name: Ident, if_exists: bool = false, schema: ?Ident = null, cascade: bool = false, concurrently: bool = false };
+
+        /// CREATE SCHEMA [IF NOT EXISTS] name.
+        pub const CreateSchema = struct {
+            name: Ident = .{},
+            if_not_exists: bool = false,
+            /// AUTHORIZATION role (ddl-dml, wave 4): a role name, or 1
+            /// CURRENT_USER / CURRENT_ROLE, 2 SESSION_USER.
+            owner: ?Ident = null,
+            owner_special: u8 = 0,
+            named: bool = true,
+            /// Schema elements (ddl-alter, wave 5): the text after the name
+            /// and AUTHORIZATION clause, run by the engine.
+            elements: Span = .{},
+        };
+
+        /// DROP SCHEMA [IF EXISTS] name [CASCADE | RESTRICT].
+        pub const DropSchema = struct { name: Ident = .{}, if_exists: bool = false, cascade: bool = false };
+
+        pub const Target = struct {
+            expr: u16 = none,
+            star: bool = false,
+            alias: ?Ident = null,
+            expression_end: usize = 0,
+        };
+
+        /// RETURNING or T-SQL OUTPUT target list (count 0: none).
+        pub const Returning = struct {
+            targets: [config.columns]Target = undefined,
+            count: usize = 0,
+            output: bool = false,
+        };
+
+        pub const InsertSource = enum { values, query, default_values };
+
+        /// ON CONFLICT [(columns) | ON CONSTRAINT name] DO NOTHING |
+        /// DO UPDATE SET ... [WHERE ...].
+        pub const OnConflict = struct {
+            columns: [config.columns]Ident = undefined,
+            column_count: usize = 0,
+            constraint: ?Ident = null,
+            action: ConflictAction = .nothing,
+            assignments: [config.columns]Assignment = undefined,
+            count: usize = 0,
+            where: u16 = none,
+            /// Expression elements of the inference target (B11 wave 6:
+            /// `ON CONFLICT (lower(email))` infers a unique expression index).
+            expressions: [config.columns]u16 = undefined,
+            expression_count: usize = 0,
+            /// `ON CONFLICT (target) WHERE index_predicate` (B11 wave 7,
+            /// functions lane): infers a partial unique index it implies.
+            index_where: u16 = none,
+        };
+
+        pub const Insert = struct {
+            schema: ?Ident = null,
+            table: Ident = .{},
+            alias: ?Ident = null,
+            explicit_columns: bool = false,
+            columns: [config.columns]Ident = undefined,
+            column_count: usize = 0,
+            source: InsertSource = .values,
+            /// First values_row node (VALUES rows linked by `next`).
+            rows: u16 = none,
+            row_count: usize = 0,
+            /// INSERT ... SELECT: index into Pool.queries.
+            query: u16 = none,
+            overriding: Overriding = .none,
+            replace: bool = false,
+            conflict: ?OnConflict = null,
+            returning: Returning = .{},
+            /// `WITH ... INSERT` (B12 wave 7): the query block holding the
+            /// WITH list, or none. An INSERT ... SELECT's query takes them.
+            with: u16 = none,
+        };
+
+        pub const OrderKey = struct {
+            expr: u16 = none,
+            descending: bool = false,
+            nulls_first: ?bool = null,
+        };
+
+        pub const WindowKind=enum {aggregate,rank,dense_rank,row_number,lag,lead,percent_rank,cume_dist,ntile,first_value,last_value,nth_value};
+        pub const Frame=enum {default,rows_prefix,full,rows,groups,range};
+        pub const BoundKind=enum {unbounded_preceding,preceding,current_row,following,unbounded_following};
+        pub const FrameBound=struct {kind:BoundKind=.current_row,offset:u16=none};
+        pub const Exclusion=enum {no_others,current_row,group,ties};
+        pub const Window=struct {
+            definition:?Ident=null,base:?Ident=null,direct:bool=false,framed:bool=false,next:u16=none,
+            partition_typed:bool=false,order_typed:bool=false,bounds_typed:bool=false,
+            partition_origin:[config.columns]u16=undefined,order_origin:[config.columns]u16=undefined,
+            partition:[config.columns]u16=undefined,partition_count:usize=0,
+            order:[config.columns]OrderKey=undefined,order_count:usize=0,
+            frame:Frame=.default,
+            start:FrameBound=.{.kind=.unbounded_preceding},end:FrameBound=.{},
+            exclude:Exclusion=.no_others,
+        };
+
+        pub const TableRef = struct {
+            schema: ?Ident = null,
+            name: Ident = .{},
+            alias: ?Ident = null,
+        };
+
+        /// One FROM item: a table or CTE name, or a derived table
+        /// (`query` != none), joined to the items before it.
+        pub const FromItem = struct {
+            /// pg_catalog / information_schema / public qualifier.
+            schema: ?Ident = null,
+            name: Ident = .{},
+            alias: ?Ident = null,
+            query: u16 = none,
+            join: JoinKind = .first,
+            /// A separate FROM operand, rather than SQL CROSS JOIN.
+            comma_separated: bool = false,
+            on: u16 = none,
+            using: [config.columns]Ident = undefined,
+            using_count: usize = 0,
+            /// FROM ONLY name: no inheritance children.
+            only: bool = false,
+            /// A derived table expanded from a stored view definition.
+            view: bool = false,
+            view_table: u16 = none,
+            /// The table a row-security expansion reads (privileges lane,
+            /// wave 6): the statement's column reads of the item are that
+            /// table's, its policy quals' are not checked.
+            secured_table: u16 = none,
+            // Query composition (B11). NATURAL join: USING over every common
+            // column name of the two operands.
+            natural: bool = false,
+            /// LATERAL derived table: it sees the FROM items before it.
+            lateral: bool = false,
+            /// This item starts a parenthesized right join operand that ends
+            /// at item `group_end`; `join`/`on` join that whole group.
+            group_end: u16 = none,
+            /// `AS alias (c1, c2, ...)`: column nodes linked by `next`.
+            column_aliases: u16 = none,
+            /// Table function call (function node) in FROM, WITH ORDINALITY.
+            function: u16 = none,
+            ordinality: bool = false,
+            /// TABLESAMPLE method (0 none, 1 BERNOULLI, 2 SYSTEM), its
+            /// percentage argument and REPEATABLE seed expressions.
+            sample_method: u8 = 0,
+            sample_percent: u16 = none,
+            sample_seed: u16 = none,
+            /// `JOIN ... USING (columns) AS alias` (F404, B11 wave 5): the
+            /// range variable naming the join's merged columns.
+            using_alias: ?Ident = null,
+        };
+
+        pub const Cte = struct {
+            name: Ident = .{},
+            columns: [config.columns]Ident = undefined,
+            column_count: usize = 0,
+            query: u16 = none,
+            // Query composition (B11).
+            /// [NOT] MATERIALIZED as written (0 default, 1 MATERIALIZED,
+            /// 2 NOT MATERIALIZED). Results are identical: the engine always
+            /// materializes, and PostgreSQL never inlines volatile bodies.
+            materialized: u8 = 0,
+            /// Data-modifying body (INSERT/UPDATE/DELETE ... RETURNING):
+            /// statement kind and the source offset of its first keyword.
+            dml: DmlKind = .none,
+            dml_start: usize = 0,
+            /// SEARCH {DEPTH|BREADTH} FIRST BY columns SET name.
+            search: SearchClause = .{},
+            /// CYCLE columns SET mark [TO value DEFAULT value] USING path.
+            cycle: CycleClause = .{},
+        };
+
+        pub const DmlKind = enum { none, insert, update, delete };
+
+        pub const SearchClause = struct {
+            present: bool = false,
+            breadth: bool = false,
+            /// Column nodes (names only) linked by `next`.
+            columns: u16 = none,
+            set: Ident = .{},
+        };
+
+        pub const CycleClause = struct {
+            present: bool = false,
+            columns: u16 = none,
+            mark: Ident = .{},
+            /// TO / DEFAULT values (none: boolean true / false).
+            mark_value: u16 = none,
+            mark_default: u16 = none,
+            path: Ident = .{},
+        };
+
+        /// A query block: a SELECT core, or a set operation over the
+        /// blocks `left` and `right` (set_op != none). ORDER BY, LIMIT and
+        /// OFFSET apply to the block's result.
+        pub const Select = struct {
+            targets: [types.projectionColumns(config)]Target = undefined,
+            count: usize = 0,
+            /// The single FROM table of a simple statement.
+            from: ?TableRef = null,
+            items: [config.relations]FromItem = undefined,
+            item_count: usize = 0,
+            where: u16 = none,
+            distinct: bool = false,
+            distinct_on: [config.columns]u16 = undefined,
+            distinct_on_count: usize = 0,
+            group: [config.columns]u16 = undefined,
+            group_count: usize = 0,
+            rollup:bool=false,
+            having: u16 = none,
+            window_defs:u16=none,
+            order: [config.columns]OrderKey = undefined,
+            order_count: usize = 0,
+            /// No LIMIT (or LIMIT ALL) is maxInt(u64).
+            limit: u64 = 0xffffffffffffffff,
+            offset: u64 = 0,
+            limit_present:bool=false,
+            offset_present:bool=false,
+            negative_limit: bool = false,
+            negative_offset: bool = false,
+            lock: Locking = .{},
+            set_op: SetOp = .none,
+            set_all: bool = false,
+            left: u16 = none,
+            right: u16 = none,
+            /// The block's WITH queries: a run of the statement's list
+            /// (Pool.ctes), in the order written. A block holds no slots
+            /// of its own (they were Config.ctes entries in every block).
+            ctes: []Cte = &.{},
+            cte_count: usize = 0,
+            recursive: bool = false,
+            // Query composition (B11).
+            /// GROUPING SETS / CUBE / composite ROLLUP: int_literal nodes
+            /// linked by `next`, each a bit mask over `group` positions.
+            grouping_sets: u16 = none,
+            /// GROUP BY DISTINCT: duplicate grouping sets are removed.
+            group_distinct: bool = false,
+            /// LIMIT / OFFSET / FETCH count expressions (none: the constant
+            /// `limit` / `offset` fields apply).
+            limit_expr: u16 = none,
+            offset_expr: u16 = none,
+            /// FETCH FIRST n ROWS WITH TIES.
+            with_ties: bool = false,
+            /// Standalone VALUES block: values_row nodes linked by `next`.
+            values: u16 = none,
+        };
+
+        pub const Assignment = struct {
+            column: Ident = .{},
+            value: u16 = none,
+        };
+
+        pub const Update = struct {
+            /// UPDATE ONLY: no inheritance children.
+            only: bool = false,
+            schema: ?Ident = null,
+            table: Ident = .{},
+            assignments: [config.columns]Assignment = undefined,
+            count: usize = 0,
+            where: u16 = none,
+            returning: Returning = .{},
+            alias: ?Ident = null,
+            /// UPDATE ... FROM items: a query block (index into Pool.queries)
+            /// holding only the FROM list, or none.
+            from: u16 = none,
+            /// WHERE CURRENT OF cursor (E121-06, B11 wave 5).
+            current_of: ?Ident = null,
+            /// Row-security quals AND-ed into WHERE (privileges lane, wave
+            /// 6): their columns need no SELECT.
+            security: u16 = none,
+            /// `WITH ... UPDATE` (B12 wave 7): the query block holding the
+            /// WITH list (CTEs visible to FROM and subqueries), or none.
+            with: u16 = none,
+        };
+
+        pub const Delete = struct {
+            only: bool = false,
+            schema: ?Ident = null,
+            table: Ident = .{},
+            where: u16 = none,
+            returning: Returning = .{},
+            alias: ?Ident = null,
+            /// DELETE ... USING items (a FROM-list query block), or none.
+            using: u16 = none,
+            /// WHERE CURRENT OF cursor (E121-07, B11 wave 5).
+            current_of: ?Ident = null,
+            /// Row-security quals AND-ed into WHERE (privileges lane, wave 6).
+            security: u16 = none,
+            /// `WITH ... DELETE` (B12 wave 7), as Update.with.
+            with: u16 = none,
+        };
+
+        /// COPY t [(columns)] FROM STDIN | COPY t [(columns)] | (query) TO
+        /// STDOUT, with options. `query` is the raw text of `(query)`.
+        pub const Copy = struct {
+            table: TableRef = .{},
+            explicit_columns: bool = false,
+            columns: [config.columns]Ident = undefined,
+            column_count: usize = 0,
+            query: ?Span = null,
+            direction: CopyDirection = .from,
+            options: CopyOptions = .{},
+            force_quote_all: bool = false,
+            force_quote_columns: [config.columns]types.Values(config).Name = undefined,
+            force_quote_count: usize = 0,
+        };
+
+        /// TRUNCATE [TABLE] [ONLY] name [, ...] [RESTART | CONTINUE IDENTITY]
+        /// [CASCADE | RESTRICT].
+        pub const Truncate = struct {
+            tables: [config.tables]TableRef = undefined,
+            count: usize = 0,
+            restart_identity: bool = false,
+            /// TRUNCATE ONLY name: no inheritance children (ddl-dml, wave 4).
+            only: [config.tables]bool = @splat(false),
+            /// CASCADE: tables referencing a truncated table are truncated.
+            cascade: bool = false,
+        };
+
+        /// One ALTER TABLE action. Column-level CHECK / UNIQUE of an ADD
+        /// COLUMN follow it as add_constraint actions.
+        pub const AlterAction = union(enum) {
+            add_column: struct { column: ColumnDef, if_not_exists: bool = false },
+            drop_column: struct { name: Ident, if_exists: bool = false, cascade: bool = false },
+            rename_column: struct { from: Ident, to: Ident },
+            set_default: struct { column: Ident, expression: Span },
+            drop_default: Ident,
+            add_identity: struct {
+                column: Ident,
+                always: bool,
+                name: ?TableRef = null,
+                options: sequence.Options = .{},
+            },
+            set_not_null: Ident,
+            drop_not_null: Ident,
+            legacy_attribute_options: Ident,
+            add_constraint: ConstraintDef,
+            drop_constraint: struct { name: Ident, if_exists: bool = false },
+            rename_table: Ident,
+            // ddl-dml (wave 4): ALTER TABLE parent ATTACH / DETACH PARTITION.
+            attach_partition: struct { table: TableRef, bound: PartitionBound },
+            detach_partition: struct { table: TableRef, concurrently: bool = false },
+            rename_constraint: struct { from: Ident, to: Ident },
+            validate_constraint: Ident,
+            // ALTER [COLUMN] c DROP IDENTITY / DROP EXPRESSION [IF EXISTS],
+            // SET GENERATED { ALWAYS | BY DEFAULT }, RESTART [[WITH] n].
+            drop_identity: struct { column: Ident, if_exists: bool = false },
+            drop_expression: struct { column: Ident, if_exists: bool = false },
+            set_generated: struct { column: Ident, always: bool },
+            restart_identity: struct { column: Ident, value: ?i64 = null },
+            /// ALTER CONSTRAINT name [NOT] ENFORCED.
+            alter_enforced: struct { name: Ident, enforced: bool },
+            /// ALTER [COLUMN] c [SET DATA] TYPE t [COLLATE n] [USING expr]
+            /// (ddl-alter, wave 5). `collation` is the COLLATE clause;
+            /// `using` is the expression's source span.
+            alter_type: struct { column: Ident, type_name: TypeName, typmod: i32 = -1, collation: CollateClause = .{}, using: Span = .{}, user_type: Ident = .{}, user_type_schema: Ident = .{}, user_array: bool = false },
+            /// ALTER [COLUMN] c SET STATISTICS n / SET STORAGE s / SET
+            /// COMPRESSION m (ddl-alter): checked, nothing is stored.
+            column_option: struct { column: Ident, option: ColumnOption, value: i64 = 0 },
+            /// ALTER CONSTRAINT name [[NOT] DEFERRABLE] [INITIALLY
+            /// {DEFERRED | IMMEDIATE}] (ddl-alter): 0 unset, 1 no, 2 yes.
+            alter_deferrable: struct { name: Ident, deferrable: u8 = 0, deferred: u8 = 0 },
+            /// ALTER VIEW / ALTER TABLE ... SET SCHEMA s (B11 wave 6; views only).
+            set_schema: Ident,
+            /// ALTER VIEW ... SET / RESET (view options) (B11 wave 6).
+            view_options: ViewOptions,
+        };
+
+        /// SET STORAGE / SET COMPRESSION / SET STATISTICS (ddl-alter).
+        pub const ColumnOption = enum(u8) { statistics, storage_plain, storage_external, storage_extended, storage_main, storage_default, compression_pglz, compression_lz4, compression_default };
+
+        /// View options of ALTER VIEW SET / RESET: bits 1 check_option, 2
+        /// security_barrier, 4 security_invoker; SET gives their values.
+        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false };
+
+        /// ALTER TABLE [IF EXISTS] [ONLY] name action [, ...] | RENAME ...
+        pub const AlterTable = struct {
+            if_exists: bool = false,
+            /// ALTER VIEW (B11 wave 6): the relation must be a view.
+            view: bool = false,
+            table: TableRef = .{},
+            actions: [config.columns]AlterAction = undefined,
+            count: usize = 0,
+            /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
+            only: bool = false,
+        };
+
+        pub const Statement = union(enum) {
+            create_table: CreateTable,
+            drop_table: Drop,
+            create_sequence: CreateSequence,
+            drop_sequence: Drop,
+            insert: Insert,
+            /// A simple single-table SELECT: index into Pool.queries.
+            select: u16,
+            /// A query for the general engine: index into Pool.queries.
+            query: u16,
+            update: Update,
+            delete: Delete,
+            control: Control,
+            copy: Copy,
+            truncate: Truncate,
+            alter_table: AlterTable,
+            alter_sequence: AlterSequence,
+            create_schema: CreateSchema,
+            drop_schema: DropSchema,
+            create_index: CreateIndex,
+            drop_index: Drop,
+            create_view: CreateView,
+            /// DROP VIEW / DROP MATERIALIZED VIEW (`materialized`).
+            drop_view: struct { drop: Drop, materialized: bool },
+            refresh_view: Refresh,
+            merge: Merge,
+            set_constraints: SetConstraints,
+            /// Session and transaction-scoped commands executed by the
+            /// engine (tx-session lane, session.sig): LOCK TABLE, cursors,
+            /// SQL prepared statements, LISTEN/NOTIFY/UNLISTEN.
+            session: SessionCommand,
+            /// Roles, grants, policies, comments, foreign servers and
+            /// publications (catalog_objects.sig, B11 wave 3).
+            catalog_object: catalog_objects.Statement,
+        };
+
+        /// `body`: byte offset of the inner statement (DECLARE's query,
+        /// PREPARE's statement) in the source; it is re-parsed at run time.
+        pub const SessionCommand = union(enum) {
+            lock_table: struct { tables: [config.tables]TableRef = undefined, only: [config.tables]bool = undefined, count: usize = 0, mode: TableLockMode = .access_exclusive, nowait: bool = false },
+            declare: struct { name: Ident, scroll: ?bool = null, hold: bool = false, binary: bool = false, body: usize = 0 },
+            fetch: struct { name: Ident, direction: FetchDirection = .forward, count: i64 = 1, all: bool = false, move: bool = false },
+            close: struct { name: Ident = .{}, all: bool = false },
+            prepare: struct { name: Ident, types: [config.statement_parameters]TypeName = undefined, typmods: [config.statement_parameters]i32 = undefined, count: usize = 0, body: usize = 0 },
+            execute: struct { name: Ident, args: u16 = none, count: usize = 0 },
+            deallocate: struct { name: Ident = .{}, all: bool = false },
+            listen: Ident,
+            unlisten: struct { name: Ident = .{}, all: bool = false },
+            notify: struct { channel: Ident, payload: ?lexer.Quoted = null },
+            /// DISCARD { ALL | TEMP | PLANS | SEQUENCES } (U-12, wave 7 wire lane).
+            discard: DiscardTarget,
+        };
+    };
+}
+
+pub const DiscardTarget = enum { all, temp, plans, sequences };
+
+pub const CopyDirection = enum { from, to };
+pub const CopyFormat = enum { text, csv, binary };
+pub const CopyHeader = enum { off, on, match };
+
+/// A decoded COPY option string (DELIMITER, NULL, QUOTE, ESCAPE). `len` is
+/// the decoded length even when it exceeds `bytes` (validation rejects it).
+pub const CopyText = struct {
+    set: bool = false,
+    bytes: [64]u8 = @splat(0),
+    len: usize = 0,
+
+    pub fn slice(self: *const CopyText) []const u8 {
+        return self.bytes[0..@min(self.len, self.bytes.len)];
+    }
+};
+
+/// COPY options as written; Database.copyInfo validates them and fills the
+/// PostgreSQL defaults (text: tab and \N; csv: comma, empty NULL, `"`).
+pub const CopyOptions = struct {
+    format: CopyFormat = .text,
+    format_set: bool = false,
+    delimiter: CopyText = .{},
+    null_string: CopyText = .{},
+    quote: CopyText = .{},
+    escape: CopyText = .{},
+    header: CopyHeader = .off,
+    header_set: bool = false,
+    freeze_set: bool = false,
+    encoding_set: bool = false,
+};
+
+pub const Overriding = enum { none, system, user };
+
+pub const ConflictAction = enum { none, nothing, update };
+
+pub const JoinKind = enum { first, cross, inner, left, right, full };
+pub const SetOp = enum { none, @"union", intersect, except };
+
+/// SELECT ... FOR {UPDATE|NO KEY UPDATE|SHARE|KEY SHARE} [OF name [, ...]]
+/// [NOWAIT|SKIP LOCKED]. `of` is the first OF name; `of_other` the first
+/// OF name spelled differently (single-table locking: 42P01 when bound).
+pub const LockStrength = enum { none, update, share, key_share, no_key_update };
+pub const LockWait = enum { block, nowait, skip_locked };
+pub const Locking = struct {
+    strength: LockStrength = .none,
+    wait: LockWait = .block,
+    of: Ident = .{},
+    of_set: bool = false,
+    of_other: Ident = .{},
+    of_other_set: bool = false,
+    /// Every locking clause (B12 wave 7, ddl-compat): a clause without OF
+    /// sets `all_strength` / `all_wait`; each OF name keeps its clause's
+    /// strength and wait. PostgreSQL applies the strongest strength and
+    /// the strongest wait policy (NOWAIT > SKIP LOCKED > block) a relation
+    /// is named with. The general query engine reads these.
+    all_strength: LockStrength = .none,
+    all_wait: LockWait = .block,
+    name_count: u8 = 0,
+    names: [lock_names]Ident = undefined,
+    name_strength: [lock_names]LockStrength = undefined,
+    name_wait: [lock_names]LockWait = undefined,
+    clauses: u8 = 0,
+};
+
+/// OF names across a block's locking clauses (54001 beyond).
+pub const lock_names = 8;
+
+/// PostgreSQL's LCS_asString: the clause's words in messages.
+pub fn lockWords(strength: LockStrength) []const u8 {
+    return switch (strength) {
+        .none, .update => "FOR UPDATE",
+        .no_key_update => "FOR NO KEY UPDATE",
+        .share => "FOR SHARE",
+        .key_share => "FOR KEY SHARE",
+    };
+}
+
+/// The stronger of two row-lock strengths (PostgreSQL LockClauseStrength order).
+pub fn strongerLock(a: LockStrength, b: LockStrength) LockStrength {
+    const rank = struct {
+        fn of(s: LockStrength) u8 {
+            return switch (s) {
+                .none => 0,
+                .key_share => 1,
+                .share => 2,
+                .no_key_update => 3,
+                .update => 4,
+            };
+        }
+    };
+    return if (rank.of(b) > rank.of(a)) b else a;
+}
+
+/// The stronger wait policy (PostgreSQL: LockWaitBlock < LockWaitSkip < LockWaitError).
+pub fn strongerWait(a: LockWait, b: LockWait) LockWait {
+    const rank = struct {
+        fn of(w: LockWait) u8 {
+            return switch (w) {
+                .block => 0,
+                .skip_locked => 1,
+                .nowait => 2,
+            };
+        }
+    };
+    return if (rank.of(b) > rank.of(a)) b else a;
+}
+
+pub const Isolation = enum { default, read_uncommitted, read_committed, repeatable_read, serializable };
+
+/// Transaction modes of BEGIN / START TRANSACTION / SET TRANSACTION / SET
+/// SESSION CHARACTERISTICS AS TRANSACTION (null: not given).
+/// Interval qualifier fields, coarsest first.
+pub const IntervalField = enum(u8) { none, year, month, day, hour, minute, second };
+
+pub const Characteristics = struct {
+    isolation: Isolation = .default,
+    read_only: ?bool = null,
+    deferrable: ?bool = null,
+};
+
+/// A configuration parameter name: an identifier, or the special SQL forms
+/// TIME ZONE, XML OPTION and TRANSACTION ISOLATION LEVEL.
+pub const SettingName = struct {
+    ident: Ident = .{},
+    special: enum { none, time_zone, xml_option, transaction_isolation, session_authorization, schema } = .none,
+};
+
+/// SET value: DEFAULT, LOCAL (TIME ZONE LOCAL), a word, a string literal or
+/// a (signed) number. `span` is the raw word/number; `quoted` the string.
+pub const SettingValue = struct {
+    kind: enum { default, word, string, number, interval } = .default,
+    /// SET TIME ZONE INTERVAL 'text' [fields] (F761, B11 wave 5): the
+    /// qualifier's last field (IntervalField; none without one).
+    interval_field: IntervalField = .none,
+    span: Span = .{},
+    // Sign of a numeric token, separate from whitespace or comments.
+    number_sign: u8 = 0,
+    integer: bool = false,
+    quoted: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    /// A comma list (`SET search_path TO a, b`): its raw source bytes
+    /// [list_start, list_end); 0 when the value is a single item.
+    list_start: usize = 0,
+    list_end: usize = 0,
+};
+
+/// Transaction control and session commands; executed by the store, never
+/// by a single statement.
+pub const PreparedTransactionAction = enum { prepare, commit, rollback };
+
+/// VACUUM / ANALYZE / REINDEX / CLUSTER / CHECKPOINT (B12 wave 7,
+/// ddl-compat): options, targets and ANALYZE column lists.
+pub const maintenance_targets = 8;
+pub const maintenance_columns = 16;
+pub const MaintenanceOperation = enum { vacuum, analyze, reindex, cluster, checkpoint };
+pub const ReindexKind = enum { none, index, table, schema, database, system };
+pub const MaintenanceTarget = struct {
+    schema: ?Ident = null,
+    name: Ident = .{},
+    only: bool = false,
+    column_start: u8 = 0,
+    column_count: u8 = 0,
+};
+pub const Maintenance = struct {
+    operation: MaintenanceOperation,
+    full: bool = false,
+    /// VACUUM ... ANALYZE.
+    analyze: bool = false,
+    verbose: bool = false,
+    concurrently: bool = false,
+    reindex: ReindexKind = .none,
+    /// REINDEX DATABASE / SYSTEM name, when given.
+    database: ?Ident = null,
+    /// CLUSTER table USING index.
+    using: ?Ident = null,
+    /// An option PostgreSQL does not know (42601 with its position).
+    bad_option: ?Span = null,
+    /// A column list without ANALYZE (VACUUM; 42601).
+    columns_without_analyze: bool = false,
+    target_count: u8 = 0,
+    targets: [maintenance_targets]MaintenanceTarget = undefined,
+    column_count: u8 = 0,
+    columns: [maintenance_columns]Ident = undefined,
+};
+
+pub const Control = union(enum) {
+    maintenance: Maintenance,
+    begin: Characteristics,
+    commit: void,
+    rollback: void,
+    prepared_transaction: struct { action: PreparedTransactionAction, gid: lexer.Quoted },
+    savepoint: Ident,
+    release: Ident,
+    rollback_to: Ident,
+    set: struct { local: bool, name: SettingName, value: SettingValue },
+    set_transaction: Characteristics,
+    show: SettingName,
+    /// null = RESET ALL.
+    reset: ?SettingName,
+    set_session_characteristics: Characteristics,
+    /// COMMIT / ROLLBACK AND CHAIN (T261, B11 wave 5): the next
+    /// transaction starts at once with the same characteristics.
+    commit_chain: void,
+    rollback_chain: void,
+};
+
+/// LOCK TABLE modes (PostgreSQL's eight, weakest first).
+pub const TableLockMode = enum { access_share, row_share, row_exclusive, share_update_exclusive, share, share_row_exclusive, exclusive, access_exclusive };
+
+/// FETCH / MOVE direction; `count` is the row count or position.
+pub const FetchDirection = enum { forward, backward, absolute, relative };

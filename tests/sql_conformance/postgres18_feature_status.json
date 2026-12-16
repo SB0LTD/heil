@@ -1,0 +1,7232 @@
+{
+ "schema": 1,
+ "source": "postgres18_features.json (PostgreSQL REL_18_3 sql_features.txt)",
+ "oracle": "native PostgreSQL 18.7; probes recorded by verify_feature_oracle.py",
+ "method": "Status comes from executing tests/sql_conformance/features/*.sql through ZPM's PostgreSQL wire session in-process (contract-sql-features) and comparing canonical results with the native recording. Parents aggregate their in-scope subfeatures.",
+ "totals": {
+  "records": 755,
+  "in_scope": 453,
+  "closed": 453,
+  "partial": 0,
+  "open": 0,
+  "not_applicable": 302
+ },
+ "probes": {
+  "total": 434,
+  "passed": 434
+ },
+ "features": {
+  "B011": {
+   "name": "Embedded Ada",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B012": {
+   "name": "Embedded C",
+   "applicability": "out_of_scope",
+   "reason": "Embedded C is the ECPG client precompiler; it reaches the engine through the wire protocol.",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": ""
+  },
+  "B013": {
+   "name": "Embedded COBOL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B014": {
+   "name": "Embedded Fortran",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B015": {
+   "name": "Embedded MUMPS",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B016": {
+   "name": "Embedded Pascal",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B017": {
+   "name": "Embedded PL/I",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B021": {
+   "name": "Direct SQL",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "B021.direct_sql"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "bindings"
+  },
+  "B030": {
+   "name": "Enhanced dynamic SQL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B031": {
+   "name": "Basic dynamic SQL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B032": {
+   "name": "Extended dynamic SQL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B033": {
+   "name": "Untyped SQL-invoked function arguments",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B034": {
+   "name": "Dynamic specification of cursor attributes",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B035": {
+   "name": "Non-extended descriptor names",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B036": {
+   "name": "Describe input statement",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B041": {
+   "name": "Extensions to embedded SQL exception declarations",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B051": {
+   "name": "Enhanced execution rights",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B111": {
+   "name": "Module language Ada",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B112": {
+   "name": "Module language C",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B113": {
+   "name": "Module language COBOL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B114": {
+   "name": "Module language Fortran",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B115": {
+   "name": "Module language MUMPS",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B116": {
+   "name": "Module language Pascal",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B117": {
+   "name": "Module language PL/I",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B121": {
+   "name": "Routine language Ada",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B122": {
+   "name": "Routine language C",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B123": {
+   "name": "Routine language COBOL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B124": {
+   "name": "Routine language Fortran",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B125": {
+   "name": "Routine language MUMPS",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B126": {
+   "name": "Routine language Pascal",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B127": {
+   "name": "Routine language PL/I",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B128": {
+   "name": "Routine language SQL",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "B128.routine_language_sql"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "bindings"
+  },
+  "B200": {
+   "name": "Polymorphic table functions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B201": {
+   "name": "More than one PTF generic table parameter",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B202": {
+   "name": "PTF copartitioning",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B203": {
+   "name": "More than one copartition specification",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B204": {
+   "name": "PRUNE WHEN EMPTY",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B205": {
+   "name": "Pass-through columns",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B206": {
+   "name": "PTF descriptor parameters",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B207": {
+   "name": "Cross products of partitionings",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B208": {
+   "name": "PTF component procedure interface",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B209": {
+   "name": "PTF extended names",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B211": {
+   "name": "Module language Ada: VARCHAR and NUMERIC support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "B221": {
+   "name": "Routine language Ada: VARCHAR and NUMERIC support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "E011": {
+   "name": "Numeric data types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E011-01.int",
+    "E011-02.float",
+    "E011-03.numeric",
+    "E011-04.arith",
+    "E011-05.cmp",
+    "E011-06.implicit"
+   ],
+   "note": "6/6 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "E011-01": {
+   "name": "Numeric data types: INTEGER and SMALLINT data types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E011-01.int"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "E011-02": {
+   "name": "Numeric data types: REAL, DOUBLE PRECISION, and FLOAT data types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E011-02.float"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "E011-03": {
+   "name": "Numeric data types: DECIMAL and NUMERIC data types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E011-03.numeric"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "E011-04": {
+   "name": "Numeric data types: Arithmetic operators",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E011-04.arith"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "E011-05": {
+   "name": "Numeric data types: Numeric comparison",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E011-05.cmp"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "E011-06": {
+   "name": "Numeric data types: Implicit casting among the numeric data types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E011-06.implicit"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "E021": {
+   "name": "Character data types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-01.char",
+    "E021-02.varchar",
+    "E021-03.literals",
+    "E021-04.char_length",
+    "E021-05.octet_length",
+    "E021-06.substring",
+    "E021-07.concat",
+    "E021-08.upper_lower",
+    "E021-09.trim",
+    "E021-10.implicit",
+    "E021-11.position",
+    "E021-12.compare"
+   ],
+   "note": "12/12 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-01": {
+   "name": "Character string types: CHARACTER data type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-01.char"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-02": {
+   "name": "Character string types: CHARACTER VARYING data type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-02.varchar"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-03": {
+   "name": "Character string types: Character literals",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-03.literals"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-04": {
+   "name": "Character string types: CHARACTER_LENGTH function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-04.char_length"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-05": {
+   "name": "Character string types: OCTET_LENGTH function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-05.octet_length"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-06": {
+   "name": "Character string types: SUBSTRING function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-06.substring"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-07": {
+   "name": "Character string types: Character concatenation",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-07.concat"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-08": {
+   "name": "Character string types: UPPER and LOWER functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-08.upper_lower"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-09": {
+   "name": "Character string types: TRIM function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-09.trim"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-10": {
+   "name": "Character string types: Implicit casting among the character string types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-10.implicit"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-11": {
+   "name": "Character string types: POSITION function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-11.position"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E021-12": {
+   "name": "Character string types: Character comparison",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E021-12.compare"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "E031": {
+   "name": "Identifiers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E031-01.delimited",
+    "E031-02.lower",
+    "E031-03.underscore"
+   ],
+   "note": "3/3 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "E031-01": {
+   "name": "Identifiers: Delimited identifiers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E031-01.delimited"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "E031-02": {
+   "name": "Identifiers: Lower case identifiers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E031-02.lower"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "E031-03": {
+   "name": "Identifiers: Trailing underscore",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E031-03.underscore"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "E051": {
+   "name": "Basic query specification",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-01.distinct",
+    "E051-02.group_by",
+    "E051-04.group_by_hidden",
+    "E051-05.rename",
+    "E051-06.having",
+    "E051-07.qualified_star",
+    "E051-08.correlation",
+    "E051-09.rename_from"
+   ],
+   "note": "8/8 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E051-01": {
+   "name": "Basic query specification: SELECT DISTINCT",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-01.distinct"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E051-02": {
+   "name": "Basic query specification: GROUP BY clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-02.group_by"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E051-04": {
+   "name": "Basic query specification: GROUP BY can contain columns not in <select list>",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-04.group_by_hidden"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E051-05": {
+   "name": "Basic query specification: Select list items can be renamed",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-05.rename"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E051-06": {
+   "name": "Basic query specification: HAVING clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-06.having"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E051-07": {
+   "name": "Basic query specification: Qualified * in select list",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-07.qualified_star"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E051-08": {
+   "name": "Basic query specification: Correlation names in the FROM clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-08.correlation"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E051-09": {
+   "name": "Basic query specification: Rename columns in the FROM clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E051-09.rename_from"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061": {
+   "name": "Basic predicates and search conditions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-01.comparison",
+    "E061-02.between",
+    "E061-03.in_list",
+    "E061-04.like",
+    "E061-05.like_escape",
+    "E061-06.null",
+    "E061-07.quantified",
+    "E061-08.exists",
+    "E061-09.subquery_cmp",
+    "E061-11.subquery_in",
+    "E061-12.subquery_quantified",
+    "E061-13.correlated",
+    "E061-14.search"
+   ],
+   "note": "13/13 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-01": {
+   "name": "Basic predicates and search conditions: Comparison predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-01.comparison"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-02": {
+   "name": "Basic predicates and search conditions: BETWEEN predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-02.between"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-03": {
+   "name": "Basic predicates and search conditions: IN predicate with list of values",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-03.in_list"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-04": {
+   "name": "Basic predicates and search conditions: LIKE predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-04.like"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-05": {
+   "name": "Basic predicates and search conditions: LIKE predicate ESCAPE clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-05.like_escape"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-06": {
+   "name": "Basic predicates and search conditions: NULL predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-06.null"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-07": {
+   "name": "Basic predicates and search conditions: Quantified comparison predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-07.quantified"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-08": {
+   "name": "Basic predicates and search conditions: EXISTS predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-08.exists"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-09": {
+   "name": "Basic predicates and search conditions: Subqueries in comparison predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-09.subquery_cmp"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-11": {
+   "name": "Basic predicates and search conditions: Subqueries in IN predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-11.subquery_in"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-12": {
+   "name": "Basic predicates and search conditions: Subqueries in quantified comparison predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-12.subquery_quantified"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-13": {
+   "name": "Basic predicates and search conditions: Correlated subqueries",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-13.correlated"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E061-14": {
+   "name": "Basic predicates and search conditions: Search condition",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E061-14.search"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E071": {
+   "name": "Basic query expressions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E071-01.union",
+    "E071-02.union_all",
+    "E071-03.except",
+    "E071-05.mixed_types",
+    "E071-06.in_subqueries"
+   ],
+   "note": "5/5 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E071-01": {
+   "name": "Basic query expressions: UNION DISTINCT table operator",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E071-01.union"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E071-02": {
+   "name": "Basic query expressions: UNION ALL table operator",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E071-02.union_all"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E071-03": {
+   "name": "Basic query expressions: EXCEPT DISTINCT table operator",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E071-03.except"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E071-05": {
+   "name": "Basic query expressions: Columns combined via table operators need not have exactly the same data type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E071-05.mixed_types"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E071-06": {
+   "name": "Basic query expressions: Table operators in subqueries",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E071-06.in_subqueries"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E081": {
+   "name": "Basic Privileges",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-01.select_priv",
+    "E081-02.delete_priv",
+    "E081-03.insert_priv",
+    "E081-04.update_priv",
+    "E081-05.update_column_priv",
+    "E081-06.references_priv",
+    "E081-07.references_column_priv",
+    "E081-08.grant_option",
+    "E081-09.usage_priv",
+    "E081-10.execute_priv"
+   ],
+   "note": "10/10 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-01": {
+   "name": "Basic Privileges: SELECT privilege",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-01.select_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-02": {
+   "name": "Basic Privileges: DELETE privilege",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-02.delete_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-03": {
+   "name": "Basic Privileges: INSERT privilege at the table level",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-03.insert_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-04": {
+   "name": "Basic Privileges: UPDATE privilege at the table level",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-04.update_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-05": {
+   "name": "Basic Privileges: UPDATE privilege at the column level",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-05.update_column_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-06": {
+   "name": "Basic Privileges: REFERENCES privilege at the table level",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-06.references_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-07": {
+   "name": "Basic Privileges: REFERENCES privilege at the column level",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-07.references_column_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-08": {
+   "name": "Basic Privileges: WITH GRANT OPTION",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-08.grant_option"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-09": {
+   "name": "Basic Privileges: USAGE privilege",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-09.usage_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E081-10": {
+   "name": "Basic Privileges: EXECUTE privilege",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E081-10.execute_priv"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "E091": {
+   "name": "Set functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E091-01.avg",
+    "E091-02.count",
+    "E091-03.max",
+    "E091-04.min",
+    "E091-05.sum",
+    "E091-06.all",
+    "E091-07.distinct"
+   ],
+   "note": "7/7 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "E091-01": {
+   "name": "Set functions: AVG",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E091-01.avg"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "E091-02": {
+   "name": "Set functions: COUNT",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E091-02.count"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "E091-03": {
+   "name": "Set functions: MAX",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E091-03.max"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "E091-04": {
+   "name": "Set functions: MIN",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E091-04.min"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "E091-05": {
+   "name": "Set functions: SUM",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E091-05.sum"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "E091-06": {
+   "name": "Set functions: ALL quantifier",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E091-06.all"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "E091-07": {
+   "name": "Set functions: DISTINCT quantifier",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E091-07.distinct"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "E101": {
+   "name": "Basic data manipulation",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E101-01.insert",
+    "E101-03.update",
+    "E101-04.delete"
+   ],
+   "note": "3/3 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E101-01": {
+   "name": "Basic data manipulation: INSERT statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E101-01.insert"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E101-03": {
+   "name": "Basic data manipulation: Searched UPDATE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E101-03.update"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E101-04": {
+   "name": "Basic data manipulation: Searched DELETE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E101-04.delete"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E111": {
+   "name": "Single row SELECT statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E111.single_row"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E121": {
+   "name": "Basic cursor support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-01.declare",
+    "E121-02.order_hidden",
+    "E121-03.order_expr",
+    "E121-04.open",
+    "E121-06.positioned_update",
+    "E121-07.positioned_delete",
+    "E121-08.close",
+    "E121-10.fetch_next",
+    "E121-17.with_hold"
+   ],
+   "note": "9/9 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-01": {
+   "name": "Basic cursor support: DECLARE CURSOR",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-01.declare"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-02": {
+   "name": "Basic cursor support: ORDER BY columns need not be in select list",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-02.order_hidden"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-03": {
+   "name": "Basic cursor support: Value expressions in ORDER BY clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-03.order_expr"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-04": {
+   "name": "Basic cursor support: OPEN statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-04.open"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-06": {
+   "name": "Basic cursor support: Positioned UPDATE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-06.positioned_update"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-07": {
+   "name": "Basic cursor support: Positioned DELETE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-07.positioned_delete"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-08": {
+   "name": "Basic cursor support: CLOSE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-08.close"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-10": {
+   "name": "Basic cursor support: FETCH statement implicit NEXT",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-10.fetch_next"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E121-17": {
+   "name": "Basic cursor support: WITH HOLD cursors",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E121-17.with_hold"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "E131": {
+   "name": "Null value support (nulls in lieu of values)",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E131.nulls"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "E141": {
+   "name": "Basic integrity constraints",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-01.not_null",
+    "E141-02.unique_not_null",
+    "E141-03.primary_key",
+    "E141-04.foreign_key",
+    "E141-06.check",
+    "E141-07.defaults",
+    "E141-08.pk_not_null",
+    "E141-10.fk_any_order"
+   ],
+   "note": "8/8 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E141-01": {
+   "name": "Basic integrity constraints: NOT NULL constraints",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-01.not_null"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E141-02": {
+   "name": "Basic integrity constraints: UNIQUE constraints of NOT NULL columns",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-02.unique_not_null"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E141-03": {
+   "name": "Basic integrity constraints: PRIMARY KEY constraints",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-03.primary_key"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E141-04": {
+   "name": "Basic integrity constraints: Basic FOREIGN KEY constraint with the NO ACTION default for both referential delete action and referential update action",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-04.foreign_key"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E141-06": {
+   "name": "Basic integrity constraints: CHECK constraints",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-06.check"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E141-07": {
+   "name": "Basic integrity constraints: Column defaults",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-07.defaults"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E141-08": {
+   "name": "Basic integrity constraints: NOT NULL inferred on PRIMARY KEY",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-08.pk_not_null"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E141-10": {
+   "name": "Basic integrity constraints: Names in a foreign key can be specified in any order",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E141-10.fk_any_order"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E151": {
+   "name": "Transaction support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E151-01.commit",
+    "E151-02.rollback"
+   ],
+   "note": "2/2 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "E151-01": {
+   "name": "Transaction support: COMMIT statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E151-01.commit"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "E151-02": {
+   "name": "Transaction support: ROLLBACK statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E151-02.rollback"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "E152": {
+   "name": "Basic SET TRANSACTION statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E152-01.serializable",
+    "E152-02.read_only"
+   ],
+   "note": "2/2 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "E152-01": {
+   "name": "Basic SET TRANSACTION statement: SET TRANSACTION statement: ISOLATION LEVEL SERIALIZABLE clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E152-01.serializable"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "E152-02": {
+   "name": "Basic SET TRANSACTION statement: SET TRANSACTION statement: READ ONLY and READ WRITE clauses",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E152-02.read_only"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "E153": {
+   "name": "Updatable queries with subqueries",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E153.updatable_subquery"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "E161": {
+   "name": "SQL comments using leading double minus",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E161.dash_comments"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "E171": {
+   "name": "SQLSTATE support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "E171.sqlstate"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "E182": {
+   "name": "Host language binding",
+   "applicability": "out_of_scope",
+   "reason": "Host language binding is provided by client libraries and precompilers, not the engine.",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": ""
+  },
+  "F021": {
+   "name": "Basic information schema",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F021-01.columns",
+    "F021-01.identity_columns",
+    "F021-02.tables",
+    "F021-03.views",
+    "F021-04.table_constraints",
+    "F021-05.referential_constraints",
+    "F021-06.check_constraints"
+   ],
+   "note": "7/7 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F021-01": {
+   "name": "Basic information schema: COLUMNS view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F021-01.columns",
+    "F021-01.identity_columns"
+   ],
+   "note": "2/2 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F021-02": {
+   "name": "Basic information schema: TABLES view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F021-02.tables"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F021-03": {
+   "name": "Basic information schema: VIEWS view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F021-03.views"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F021-04": {
+   "name": "Basic information schema: TABLE_CONSTRAINTS view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F021-04.table_constraints"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F021-05": {
+   "name": "Basic information schema: REFERENTIAL_CONSTRAINTS view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F021-05.referential_constraints"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F021-06": {
+   "name": "Basic information schema: CHECK_CONSTRAINTS view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F021-06.check_constraints"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F031": {
+   "name": "Basic schema manipulation",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F031-01.create_table",
+    "F031-02.create_view",
+    "F031-03.grant",
+    "F031-04.add_column",
+    "F031-13.drop_table_restrict",
+    "F031-16.drop_view_restrict",
+    "F031-19.revoke_restrict"
+   ],
+   "note": "7/7 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F031-01": {
+   "name": "Basic schema manipulation: CREATE TABLE statement to create persistent base tables",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F031-01.create_table"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F031-02": {
+   "name": "Basic schema manipulation: CREATE VIEW statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F031-02.create_view"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F031-03": {
+   "name": "Basic schema manipulation: GRANT statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F031-03.grant"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F031-04": {
+   "name": "Basic schema manipulation: ALTER TABLE statement: ADD COLUMN clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F031-04.add_column"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F031-13": {
+   "name": "Basic schema manipulation: DROP TABLE statement: RESTRICT clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F031-13.drop_table_restrict"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F031-16": {
+   "name": "Basic schema manipulation: DROP VIEW statement: RESTRICT clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F031-16.drop_view_restrict"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F031-19": {
+   "name": "Basic schema manipulation: REVOKE statement: RESTRICT clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F031-19.revoke_restrict"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F032": {
+   "name": "CASCADE drop behavior",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F032.cascade"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F033": {
+   "name": "ALTER TABLE statement: DROP COLUMN clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F033.drop_column"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F034": {
+   "name": "Extended REVOKE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F034.extended_revoke"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F035": {
+   "name": "REVOKE with CASCADE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F035.revoke_cascade"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F036": {
+   "name": "REVOKE statement performed by non-owner",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F036.revoke_non_owner"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F037": {
+   "name": "REVOKE statement: GRANT OPTION FOR clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F037.grant_option_for"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F038": {
+   "name": "REVOKE of a WITH GRANT OPTION privilege",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F038.revoke_grantable"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F041": {
+   "name": "Basic joined table",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F041-01.inner",
+    "F041-02.inner_keyword",
+    "F041-03.left",
+    "F041-04.right",
+    "F041-05.nested_outer",
+    "F041-07.outer_inner_mix",
+    "F041-08.all_comparisons"
+   ],
+   "note": "7/7 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F041-01": {
+   "name": "Basic joined table: Inner join (but not necessarily the INNER keyword)",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F041-01.inner"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F041-02": {
+   "name": "Basic joined table: INNER keyword",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F041-02.inner_keyword"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F041-03": {
+   "name": "Basic joined table: LEFT OUTER JOIN",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F041-03.left"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F041-04": {
+   "name": "Basic joined table: RIGHT OUTER JOIN",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F041-04.right"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F041-05": {
+   "name": "Basic joined table: Outer joins can be nested",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F041-05.nested_outer"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F041-07": {
+   "name": "Basic joined table: The inner table in a left or right outer join can also be used in an inner join",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F041-07.outer_inner_mix"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F041-08": {
+   "name": "Basic joined table: All comparison operators are supported (rather than just =)",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F041-08.all_comparisons"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F051": {
+   "name": "Basic date and time",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-01.date",
+    "F051-02.time",
+    "F051-03.timestamp",
+    "F051-04.compare",
+    "F051-05.cast",
+    "F051-06.current_date",
+    "F051-07.localtime",
+    "F051-08.localtimestamp"
+   ],
+   "note": "8/8 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F051-01": {
+   "name": "Basic date and time: DATE data type (including support of DATE literal)",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-01.date"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F051-02": {
+   "name": "Basic date and time: TIME data type (including support of TIME literal) with fractional seconds precision of at least 0",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-02.time"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F051-03": {
+   "name": "Basic date and time: TIMESTAMP data type (including support of TIMESTAMP literal) with fractional seconds precision of at least 0 and 6",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-03.timestamp"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F051-04": {
+   "name": "Basic date and time: Comparison predicate on DATE, TIME, and TIMESTAMP data types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-04.compare"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F051-05": {
+   "name": "Basic date and time: Explicit CAST between datetime types and character string types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-05.cast"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F051-06": {
+   "name": "Basic date and time: CURRENT_DATE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-06.current_date"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F051-07": {
+   "name": "Basic date and time: LOCALTIME",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-07.localtime"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F051-08": {
+   "name": "Basic date and time: LOCALTIMESTAMP",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F051-08.localtimestamp"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F052": {
+   "name": "Intervals and datetime arithmetic",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F052.intervals"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F053": {
+   "name": "OVERLAPS predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F053.overlaps"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F054": {
+   "name": "TIMESTAMP in DATE type precedence list",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F081": {
+   "name": "UNION and EXCEPT in views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F081.union_views"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F111": {
+   "name": "Isolation levels other than SERIALIZABLE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F111.isolation_levels"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "F112": {
+   "name": "Isolation level READ UNCOMMITTED",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F112.read_uncommitted"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "F113": {
+   "name": "Isolation level READ COMMITTED",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F113.read_committed"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "F114": {
+   "name": "Isolation level REPEATABLE READ",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F114.repeatable_read"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "F120": {
+   "name": "Get diagnostics statement",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F121": {
+   "name": "Basic diagnostics management",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F122": {
+   "name": "Enhanced diagnostics management",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F123": {
+   "name": "All diagnostics",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F124": {
+   "name": "SET TRANSACTION statement: DIAGNOSTICS SIZE clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F131": {
+   "name": "Grouped operations",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F131-01.grouped_view_clauses",
+    "F131-02.grouped_view_join",
+    "F131-03.grouped_view_aggregate",
+    "F131-04.grouped_view_subquery",
+    "F131-05.grouped_view_single_row"
+   ],
+   "note": "5/5 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F131-01": {
+   "name": "Grouped operations: WHERE, GROUP BY, and HAVING clauses supported in queries with grouped views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F131-01.grouped_view_clauses"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F131-02": {
+   "name": "Grouped operations: Multiple tables supported in queries with grouped views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F131-02.grouped_view_join"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F131-03": {
+   "name": "Grouped operations: Set functions supported in queries with grouped views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F131-03.grouped_view_aggregate"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F131-04": {
+   "name": "Grouped operations: Subqueries with GROUP BY and HAVING clauses and grouped views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F131-04.grouped_view_subquery"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F131-05": {
+   "name": "Grouped operations: Single row SELECT with GROUP BY and HAVING clauses and grouped views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F131-05.grouped_view_single_row"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F171": {
+   "name": "Multiple schemas per user",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F171.schemas"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F181": {
+   "name": "Multiple module support",
+   "applicability": "out_of_scope",
+   "reason": "Multiple module support concerns SQL module/ECPG compilation units, not the engine.",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": ""
+  },
+  "F191": {
+   "name": "Referential delete actions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F191.delete_actions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F200": {
+   "name": "TRUNCATE TABLE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F200.truncate"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F201": {
+   "name": "CAST function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F201.cast"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "F202": {
+   "name": "TRUNCATE TABLE: identity column restart option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F202.truncate_restart"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F221": {
+   "name": "Explicit defaults",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F221.explicit_defaults"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F222": {
+   "name": "INSERT statement: DEFAULT VALUES clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F222.default_values"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F231": {
+   "name": "Privilege tables",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F231.privilege_tables"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F251": {
+   "name": "Domain support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F251.domains"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F261": {
+   "name": "CASE expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F261-01.simple_case",
+    "F261-02.searched_case",
+    "F261-03.nullif",
+    "F261-04.coalesce"
+   ],
+   "note": "4/4 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F261-01": {
+   "name": "CASE expression: Simple CASE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F261-01.simple_case"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F261-02": {
+   "name": "CASE expression: Searched CASE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F261-02.searched_case"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F261-03": {
+   "name": "CASE expression: NULLIF",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F261-03.nullif"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F261-04": {
+   "name": "CASE expression: COALESCE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F261-04.coalesce"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F262": {
+   "name": "Extended CASE expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F262.extended_case"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F263": {
+   "name": "Comma-separated predicates in simple CASE expression",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F271": {
+   "name": "Compound character literals",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F271.compound_literals"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "F281": {
+   "name": "LIKE enhancements",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F281.like_enhancements"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "F291": {
+   "name": "UNIQUE predicate",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F292": {
+   "name": "UNIQUE null treatment",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F292.unique_nulls"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F301": {
+   "name": "CORRESPONDING in query expressions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F302": {
+   "name": "INTERSECT table operator",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F302.intersect"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F303": {
+   "name": "INTERSECT DISTINCT table operator",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F303.intersect_distinct"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F304": {
+   "name": "EXCEPT ALL table operator",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F304.except_all"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F305": {
+   "name": "INTERSECT ALL table operator",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F305.intersect_all"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F311": {
+   "name": "Schema definition statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F311-01.create_schema",
+    "F311-02.schema_table",
+    "F311-03.schema_view",
+    "F311-04.check_option",
+    "F311-05.schema_grant"
+   ],
+   "note": "5/5 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F311-01": {
+   "name": "Schema definition statement: CREATE SCHEMA",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F311-01.create_schema"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F311-02": {
+   "name": "Schema definition statement: CREATE TABLE for persistent base tables",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F311-02.schema_table"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F311-03": {
+   "name": "Schema definition statement: CREATE VIEW",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F311-03.schema_view"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F311-04": {
+   "name": "Schema definition statement: CREATE VIEW: WITH CHECK OPTION",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F311-04.check_option"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F311-05": {
+   "name": "Schema definition statement: GRANT statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F311-05.schema_grant"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F312": {
+   "name": "MERGE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F312.merge"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F313": {
+   "name": "Enhanced MERGE statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F313.enhanced_merge"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F314": {
+   "name": "MERGE statement with DELETE branch",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F314.merge_delete"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F321": {
+   "name": "User authorization",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F321.user_authorization"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F341": {
+   "name": "Usage tables",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F341.usage_tables"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F361": {
+   "name": "Subprogram support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F361.subprograms"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "F381": {
+   "name": "Extended schema manipulation",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F381.extended_schema"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F382": {
+   "name": "Alter column data type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F382.alter_type"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F383": {
+   "name": "Set column not null clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F383.set_not_null"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F384": {
+   "name": "Drop identity property clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F384.drop_identity"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F385": {
+   "name": "Drop column generation expression clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F385.drop_expression"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F386": {
+   "name": "Set identity column generation clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F386.set_generation"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F387": {
+   "name": "ALTER TABLE statement: ALTER COLUMN clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F387.alter_column"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F388": {
+   "name": "ALTER TABLE statement: ADD/DROP CONSTRAINT clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F388.add_drop_constraint"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F391": {
+   "name": "Long identifiers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F391.long_identifiers"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "F392": {
+   "name": "Unicode escapes in identifiers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F392.unicode_identifiers"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "F393": {
+   "name": "Unicode escapes in literals",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F393.unicode_literals"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "F394": {
+   "name": "Optional normal form specification",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F394.normal_form"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "F401": {
+   "name": "Extended joined table",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F401.extended_join"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F402": {
+   "name": "Named column joins for LOBs, arrays, and multisets",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F402.join_arrays"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F403": {
+   "name": "Partitioned join tables",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F404": {
+   "name": "Range variable for common column names",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F404.join_using_alias"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F405": {
+   "name": "NATURAL JOIN",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F405.natural"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F406": {
+   "name": "FULL OUTER JOIN",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F406.full_outer"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F407": {
+   "name": "CROSS JOIN",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F407.cross"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F411": {
+   "name": "Time zone specification",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F411.time_zone"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F421": {
+   "name": "National character",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F421.national_character"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "F431": {
+   "name": "Read-only scrollable cursors",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F431.scroll_cursor"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F432": {
+   "name": "FETCH with explicit NEXT",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F432.fetch_next"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F433": {
+   "name": "FETCH FIRST",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F433.fetch_first"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F434": {
+   "name": "FETCH LAST",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F434.fetch_last"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F435": {
+   "name": "FETCH PRIOR",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F435.fetch_prior"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F436": {
+   "name": "FETCH ABSOLUTE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F436.fetch_absolute"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F437": {
+   "name": "FETCH RELATIVE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F437.fetch_relative"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F438": {
+   "name": "Scrollable cursors",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F438.scrollable"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F441": {
+   "name": "Extended set function support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F441.extended_set_functions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F442": {
+   "name": "Mixed column references in set functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F442.mixed_columns_set_functions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F451": {
+   "name": "Character set definition",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F461": {
+   "name": "Named character sets",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F471": {
+   "name": "Scalar subquery values",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F471.scalar_subquery"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F481": {
+   "name": "Expanded NULL predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F481.expanded_null"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F491": {
+   "name": "Constraint management",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F491.constraint_management"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F492": {
+   "name": "Optional table constraint enforcement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F492.not_enforced"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F501": {
+   "name": "Features and conformance views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F501-01.sql_features",
+    "F501-02.sql_sizing"
+   ],
+   "note": "2/2 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F501-01": {
+   "name": "Features and conformance views: SQL_FEATURES view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F501-01.sql_features"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F501-02": {
+   "name": "Features and conformance views: SQL_SIZING view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F501-02.sql_sizing"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F502": {
+   "name": "Enhanced documentation tables",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F502.documentation_tables"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F521": {
+   "name": "Assertions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F531": {
+   "name": "Temporary tables",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F531.temporary_tables"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F555": {
+   "name": "Enhanced seconds precision",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F555.seconds_precision"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "datetime"
+  },
+  "F561": {
+   "name": "Full value expressions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F561.full_value_expressions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F571": {
+   "name": "Truth value tests",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F571.truth_tests"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F591": {
+   "name": "Derived tables",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F591.derived_tables"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F611": {
+   "name": "Indicator data types",
+   "applicability": "out_of_scope",
+   "reason": "Indicator data types belong to embedded SQL host variables (ECPG).",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": ""
+  },
+  "F641": {
+   "name": "Row and table constructors",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F641.row_constructors"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F651": {
+   "name": "Catalog name qualifiers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F651.catalog_qualifier"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F661": {
+   "name": "Simple tables",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F661.simple_tables"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F671": {
+   "name": "Subqueries in CHECK constraints",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F672": {
+   "name": "Retrospective CHECK constraints",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F672.retrospective_check"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F673": {
+   "name": "Reads SQL-data routine invocations in CHECK constraints",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F690": {
+   "name": "Collation support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F690.collation"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F692": {
+   "name": "Extended collation support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F692.extended_collation"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F693": {
+   "name": "SQL-session and client module collations",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F695": {
+   "name": "Translation support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F696": {
+   "name": "Additional translation documentation",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F701": {
+   "name": "Referential update actions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F701.update_actions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F711": {
+   "name": "ALTER domain",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F711.alter_domain"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "F721": {
+   "name": "Deferrable constraints",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F731": {
+   "name": "INSERT column privileges",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F731.insert_column_privileges"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "F741": {
+   "name": "Referential MATCH types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F751": {
+   "name": "View CHECK enhancements",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F751.view_check_enhancements"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F761": {
+   "name": "Session management",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F761.session_management"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "F762": {
+   "name": "CURRENT_CATALOG",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F762.current_catalog"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F763": {
+   "name": "CURRENT_SCHEMA",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F763.current_schema"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "F771": {
+   "name": "Connection management",
+   "applicability": "out_of_scope",
+   "reason": "CONNECT / SET CONNECTION / DISCONNECT are embedded SQL client statements (ECPG).",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": ""
+  },
+  "F781": {
+   "name": "Self-referencing operations",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F781.self_reference"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "F791": {
+   "name": "Insensitive cursors",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F791.insensitive_cursor"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "cursors"
+  },
+  "F801": {
+   "name": "Full set function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F801.full_set_function"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "F812": {
+   "name": "Basic flagging",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F813": {
+   "name": "Extended flagging",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F821": {
+   "name": "Local table references",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F831": {
+   "name": "Full cursor update",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F832": {
+   "name": "Updatable scrollable cursors",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F833": {
+   "name": "Updatable ordered cursors",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F841": {
+   "name": "LIKE_REGEX predicate",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F842": {
+   "name": "OCCURRENCES_REGEX function",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F843": {
+   "name": "POSITION_REGEX function",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F844": {
+   "name": "SUBSTRING_REGEX function",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F845": {
+   "name": "TRANSLATE_REGEX function",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F846": {
+   "name": "Octet support in regular expression operators",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F847": {
+   "name": "Non-constant regular expressions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F850": {
+   "name": "Top-level ORDER BY in query expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F850.order_by_query_expression"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F851": {
+   "name": "ORDER BY in subqueries",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F851.order_by_subquery"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F852": {
+   "name": "Top-level ORDER BY in views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F852.order_by_view"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F855": {
+   "name": "Nested ORDER BY in query expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F855.nested_order_by"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F856": {
+   "name": "Nested FETCH FIRST in query expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F856.nested_fetch_first"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F857": {
+   "name": "Top-level FETCH FIRST in query expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F857.top_fetch_first"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F858": {
+   "name": "FETCH FIRST in subqueries",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F858.fetch_first_subquery"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F859": {
+   "name": "Top-level FETCH FIRST in views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F859.fetch_first_view"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F860": {
+   "name": "Dynamic FETCH FIRST row count",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F860.dynamic_fetch_first"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F861": {
+   "name": "Top-level OFFSET in query expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F861.top_offset"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F862": {
+   "name": "OFFSET in subqueries",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F862.offset_subquery"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F863": {
+   "name": "Nested OFFSET in query expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F863.nested_offset"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F864": {
+   "name": "Top-level OFFSET in views",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F864.offset_view"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F865": {
+   "name": "Dynamic offset row count in OFFSET",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F865.dynamic_offset"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F866": {
+   "name": "FETCH FIRST clause: PERCENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "F867": {
+   "name": "FETCH FIRST clause: WITH TIES option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F867.with_ties"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F868": {
+   "name": "ORDER BY in grouped table",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F868.order_by_grouped"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "F869": {
+   "name": "SQL implementation info population",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "F869.implementation_info"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "R010": {
+   "name": "Row pattern recognition: FROM clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "R020": {
+   "name": "Row pattern recognition: WINDOW clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "R030": {
+   "name": "Row pattern recognition: full aggregate support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S011": {
+   "name": "Distinct data types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S011-01": {
+   "name": "Distinct data types: USER_DEFINED_TYPES view",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S023": {
+   "name": "Basic structured types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S024": {
+   "name": "Enhanced structured types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S025": {
+   "name": "Final structured types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S026": {
+   "name": "Self-referencing structured types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S027": {
+   "name": "Create method by specific method name",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S028": {
+   "name": "Permutable UDT options list",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S041": {
+   "name": "Basic reference types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S043": {
+   "name": "Enhanced reference types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S051": {
+   "name": "Create table of type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S071": {
+   "name": "SQL paths in function and type name resolution",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S071.sql_paths"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "S081": {
+   "name": "Subtables",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S090": {
+   "name": "Minimal array support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S090.minimal_arrays"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S091": {
+   "name": "Basic array support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S092": {
+   "name": "Arrays of user-defined types",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S092.arrays_udt"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S093": {
+   "name": "Arrays of distinct types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S094": {
+   "name": "Arrays of reference types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S095": {
+   "name": "Array constructors by query",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S095.array_by_query"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S096": {
+   "name": "Optional array bounds",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S096.optional_bounds"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S097": {
+   "name": "Array element assignment",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S098": {
+   "name": "ARRAY_AGG",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S098.array_agg"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S099": {
+   "name": "Array expressions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S099.array_expressions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S111": {
+   "name": "ONLY in query expressions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S111.only"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "S151": {
+   "name": "Type predicate",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S161": {
+   "name": "Subtype treatment",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S162": {
+   "name": "Subtype treatment for references",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S201": {
+   "name": "SQL-invoked routines on arrays",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S201.routines_on_arrays"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S202": {
+   "name": "SQL-invoked routines on multisets",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S203": {
+   "name": "Array parameters",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S203.array_parameters"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S204": {
+   "name": "Array as result type of functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S204.array_results"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S211": {
+   "name": "User-defined cast functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S211.user_cast"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "S231": {
+   "name": "Structured type locators",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S232": {
+   "name": "Array locators",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S233": {
+   "name": "Multiset locators",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S241": {
+   "name": "Transform functions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S242": {
+   "name": "Alter transform statement",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S251": {
+   "name": "User-defined orderings",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S261": {
+   "name": "Specific type method",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S271": {
+   "name": "Basic multiset support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S272": {
+   "name": "Multisets of user-defined types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S274": {
+   "name": "Multisets of reference types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S275": {
+   "name": "Advanced multiset support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S281": {
+   "name": "Nested collection types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S291": {
+   "name": "Unique constraint on entire row",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S301": {
+   "name": "Enhanced UNNEST",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S301.enhanced_unnest"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "S401": {
+   "name": "Distinct types based on array types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S402": {
+   "name": "Distinct types based on multiset types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S403": {
+   "name": "ARRAY_MAX_CARDINALITY",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "S404": {
+   "name": "TRIM_ARRAY",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "S404.trim_array"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "arrays"
+  },
+  "T011": {
+   "name": "Timestamp in Information Schema",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T021": {
+   "name": "BINARY and VARBINARY data types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T022": {
+   "name": "Advanced support for BINARY and VARBINARY data types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T023": {
+   "name": "Compound binary literals",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T024": {
+   "name": "Spaces in binary literals",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T031": {
+   "name": "BOOLEAN data type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T031.boolean"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "T039": {
+   "name": "CLOB locator: non-holdable",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T040": {
+   "name": "Concatenation of CLOBs",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T041": {
+   "name": "Basic LOB data type support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T042": {
+   "name": "Extended LOB data type support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T043": {
+   "name": "Multiplier T",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T044": {
+   "name": "Multiplier P",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T045": {
+   "name": "BLOB data type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T046": {
+   "name": "CLOB data type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T047": {
+   "name": "POSITION, OCTET_LENGTH, TRIM, and SUBSTRING for BLOBs",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T048": {
+   "name": "Concatenation of BLOBs",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T049": {
+   "name": "BLOB locator: non-holdable",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T050": {
+   "name": "POSITION, CHAR_LENGTH, OCTET_LENGTH, LOWER, TRIM, UPPER, and SUBSTRING for CLOBs",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T051": {
+   "name": "Row types",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T053": {
+   "name": "Explicit aliases for all-fields reference",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T054": {
+   "name": "GREATEST and LEAST",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T054.greatest_least"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "numeric"
+  },
+  "T055": {
+   "name": "String padding functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T055.padding"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "T056": {
+   "name": "Multi-character TRIM functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T056.multichar_trim"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "T061": {
+   "name": "UCS support",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T061.ucs"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "T062": {
+   "name": "Character length units",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T071": {
+   "name": "BIGINT data type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T071.bigint"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "T076": {
+   "name": "DECFLOAT data type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T081": {
+   "name": "Optional string types maximum length",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T081.optional_length"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "types"
+  },
+  "T101": {
+   "name": "Enhanced nullability determination",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T111": {
+   "name": "Updatable joins, unions, and columns",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T121": {
+   "name": "WITH (excluding RECURSIVE) in query expression",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T121.with"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T122": {
+   "name": "WITH (excluding RECURSIVE) in subquery",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T122.with_subquery"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T131": {
+   "name": "Recursive query",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T131.recursive"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T132": {
+   "name": "Recursive query in subquery",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T132.recursive_subquery"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T133": {
+   "name": "Enhanced cycle mark values",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T133.cycle_marks"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T141": {
+   "name": "SIMILAR predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T141.similar"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "T151": {
+   "name": "DISTINCT predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T151.distinct_predicate"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T152": {
+   "name": "DISTINCT predicate with negation",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T152.not_distinct"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T171": {
+   "name": "LIKE clause in table definition",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T171.like_table"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "T172": {
+   "name": "AS subquery clause in table definition",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T172.create_table_as"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "T173": {
+   "name": "Extended LIKE clause in table definition",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T173.extended_like"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "T174": {
+   "name": "Identity columns",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T174.identity"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "T175": {
+   "name": "Generated columns",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T176": {
+   "name": "Sequence generator support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T177": {
+   "name": "Sequence generator support: simple restart option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T177.sequence_restart"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "T178": {
+   "name": "Identity columns: simple restart option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T178.identity_restart"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "ddl"
+  },
+  "T180": {
+   "name": "System-versioned tables",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T181": {
+   "name": "Application-time period tables",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T191": {
+   "name": "Referential action RESTRICT",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T191.restrict"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "T200": {
+   "name": "Trigger DDL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T201": {
+   "name": "Comparable data types for referential constraints",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T201.comparable_fk_types"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "T211": {
+   "name": "Basic trigger capability",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T212": {
+   "name": "Enhanced trigger capability",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T212.statement_triggers"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "triggers"
+  },
+  "T213": {
+   "name": "INSTEAD OF triggers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T213.instead_of"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "triggers"
+  },
+  "T214": {
+   "name": "BEFORE triggers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T214.before"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "triggers"
+  },
+  "T215": {
+   "name": "AFTER triggers",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T215.after"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "triggers"
+  },
+  "T216": {
+   "name": "Ability to require true search condition before trigger is invoked",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T216.when"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "triggers"
+  },
+  "T217": {
+   "name": "TRIGGER privilege",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T217.trigger_privilege"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "triggers"
+  },
+  "T218": {
+   "name": "Multiple triggers for the same event executed in the order created",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T231": {
+   "name": "Sensitive cursors",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T241": {
+   "name": "START TRANSACTION statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T241.start_transaction"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "T251": {
+   "name": "SET TRANSACTION statement: LOCAL option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T261": {
+   "name": "Chained transactions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T261.chained"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "T262": {
+   "name": "Multiple server transactions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T271": {
+   "name": "Savepoints",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T271.savepoints"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "T272": {
+   "name": "Enhanced savepoint management",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T281": {
+   "name": "SELECT privilege with column granularity",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T281.column_select_privilege"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "T285": {
+   "name": "Enhanced derived column names",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T285.derived_column_names"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T301": {
+   "name": "Functional dependencies",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T312": {
+   "name": "OVERLAY function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T312.overlay"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "T321": {
+   "name": "Basic SQL-invoked routines",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [
+    "T321-01.user_functions",
+    "T321-02.procedures",
+    "T321-03.invocation",
+    "T321-04.call",
+    "T321-05.return",
+    "T321-06.routines_view",
+    "T321-07.parameters_view"
+   ],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T321-01": {
+   "name": "Basic SQL-invoked routines: User-defined functions with no overloading",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T321-01.user_functions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T321-02": {
+   "name": "Basic SQL-invoked routines: User-defined stored procedures with no overloading",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T321-02.procedures"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T321-03": {
+   "name": "Basic SQL-invoked routines: Function invocation",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T321-03.invocation"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T321-04": {
+   "name": "Basic SQL-invoked routines: CALL statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T321-04.call"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T321-05": {
+   "name": "Basic SQL-invoked routines: RETURN statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T321-05.return"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T321-06": {
+   "name": "Basic SQL-invoked routines: ROUTINES view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T321-06.routines_view"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "T321-07": {
+   "name": "Basic SQL-invoked routines: PARAMETERS view",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T321-07.parameters_view"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "catalog"
+  },
+  "T322": {
+   "name": "Declared data type attributes",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T323": {
+   "name": "Explicit security for external routines",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T323.external_security"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T324": {
+   "name": "Explicit security for SQL routines",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T325": {
+   "name": "Qualified SQL parameter references",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T325.qualified_params"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T326": {
+   "name": "Table functions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T331": {
+   "name": "Basic roles",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T331.roles"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "T332": {
+   "name": "Extended roles",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T332.extended_roles"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "privileges"
+  },
+  "T341": {
+   "name": "Overloading of SQL-invoked functions and SQL-invoked procedures",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T341.overloading"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T351": {
+   "name": "Bracketed comments",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T351.bracketed_comments"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "T431": {
+   "name": "Extended grouping capabilities",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T431.grouping"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "T432": {
+   "name": "Nested and concatenated GROUPING SETS",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T432.nested_grouping_sets"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "T433": {
+   "name": "Multi-argument GROUPING function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T433.multi_arg_grouping"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "T434": {
+   "name": "GROUP BY DISTINCT",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T434.group_by_distinct"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "T441": {
+   "name": "ABS and MOD functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T441.abs_mod"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "numeric"
+  },
+  "T461": {
+   "name": "Symmetric BETWEEN predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T461.symmetric_between"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T471": {
+   "name": "Result sets return value",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T472": {
+   "name": "DESCRIBE CURSOR",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T491": {
+   "name": "LATERAL derived table",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T491.lateral"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T495": {
+   "name": "Combined data change and retrieval",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T501": {
+   "name": "Enhanced EXISTS predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T501.enhanced_exists"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T502": {
+   "name": "Period predicates",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T511": {
+   "name": "Transaction counts",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T521": {
+   "name": "Named arguments in CALL statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T521.named_call_args"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T522": {
+   "name": "Default values for IN parameters of SQL-invoked procedures",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T523": {
+   "name": "Default values for INOUT parameters of SQL-invoked procedures",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T523.inout_defaults"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T524": {
+   "name": "Named arguments in routine invocations other than a CALL statement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T524.named_function_args"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T525": {
+   "name": "Default values for parameters of SQL-invoked functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T525.function_defaults"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T551": {
+   "name": "Optional key words for default syntax",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T551.optional_keywords"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "T561": {
+   "name": "Holdable locators",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T571": {
+   "name": "Array-returning external SQL-invoked functions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T572": {
+   "name": "Multiset-returning external SQL-invoked functions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T581": {
+   "name": "Regular expression substring function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T581.regex_substring"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "text"
+  },
+  "T591": {
+   "name": "UNIQUE constraints of possibly null columns",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T591.unique_nullable"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "constraints_dml"
+  },
+  "T601": {
+   "name": "Local cursor references",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T611": {
+   "name": "Elementary OLAP operations",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T611.elementary_olap"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "windows"
+  },
+  "T612": {
+   "name": "Advanced OLAP operations",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T612.advanced_olap"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "windows"
+  },
+  "T613": {
+   "name": "Sampling",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T613.sampling"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T614": {
+   "name": "NTILE function",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T614.ntile"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "windows"
+  },
+  "T615": {
+   "name": "LEAD and LAG functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T615.lead_lag"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "windows"
+  },
+  "T616": {
+   "name": "Null treatment option for LEAD and LAG functions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T617": {
+   "name": "FIRST_VALUE and LAST_VALUE functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T617.first_last_value"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "windows"
+  },
+  "T618": {
+   "name": "NTH_VALUE function",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T619": {
+   "name": "Nested window functions",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T620": {
+   "name": "WINDOW clause: GROUPS option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T620.groups_frame"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "windows"
+  },
+  "T621": {
+   "name": "Enhanced numeric functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T621.numeric_functions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "numeric"
+  },
+  "T622": {
+   "name": "Trigonometric functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T622.trig"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "numeric"
+  },
+  "T623": {
+   "name": "General logarithm functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T623.general_log"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "numeric"
+  },
+  "T624": {
+   "name": "Common logarithm functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T624.common_log"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "numeric"
+  },
+  "T625": {
+   "name": "LISTAGG",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T626": {
+   "name": "ANY_VALUE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T626.any_value"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "grouping"
+  },
+  "T627": {
+   "name": "Window framed COUNT DISTINCT",
+   "applicability": "out_of_scope",
+   "reason": "Native PostgreSQL 18.7 rejects DISTINCT in window aggregates with 0A000 although sql_features.txt lists T627; probe T627.window_count_distinct records the rejection.",
+   "status": "not_applicable",
+   "evidence": [
+    "T627.window_count_distinct"
+   ],
+   "note": ""
+  },
+  "T631": {
+   "name": "IN predicate with one list element",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T631.in_one_element"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "query"
+  },
+  "T641": {
+   "name": "Multiple column assignment",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T651": {
+   "name": "SQL-schema statements in SQL routines",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T651.schema_statements_sql_routines"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T652": {
+   "name": "SQL-dynamic statements in SQL routines",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T653": {
+   "name": "SQL-schema statements in external routines",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T653.schema_statements_external"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T654": {
+   "name": "SQL-dynamic statements in external routines",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T655": {
+   "name": "Cyclically dependent routines",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T655.cyclic_routines"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "routines"
+  },
+  "T661": {
+   "name": "Non-decimal integer literals",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T661.non_decimal_literals"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "T662": {
+   "name": "Underscores in numeric literals",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T662.underscores"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "lexical"
+  },
+  "T670": {
+   "name": "Schema and data statement mixing",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T670.mixed_statements"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "transactions"
+  },
+  "T801": {
+   "name": "JSON data type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T802": {
+   "name": "Enhanced JSON data type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T803": {
+   "name": "String-based JSON",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T803.json_type"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T811": {
+   "name": "Basic SQL/JSON constructor functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T811.json_constructors"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T812": {
+   "name": "SQL/JSON: JSON_OBJECTAGG",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T812.json_objectagg"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T813": {
+   "name": "SQL/JSON: JSON_ARRAYAGG with ORDER BY",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T813.json_arrayagg_order"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T814": {
+   "name": "Colon in JSON_OBJECT or JSON_OBJECTAGG",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T814.json_colon"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T821": {
+   "name": "Basic SQL/JSON query operators",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T821.json_query_operators"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T822": {
+   "name": "SQL/JSON: IS JSON WITH UNIQUE KEYS predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T822.is_json_unique"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T823": {
+   "name": "SQL/JSON: PASSING clause",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T823.passing"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T824": {
+   "name": "JSON_TABLE: specific PLAN clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T825": {
+   "name": "SQL/JSON: ON EMPTY and ON ERROR clauses",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T825.on_empty_on_error"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T826": {
+   "name": "General value expression in ON ERROR or ON EMPTY clauses",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T826.on_error_expressions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T827": {
+   "name": "JSON_TABLE: sibling NESTED COLUMNS clauses",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T827.json_table_nested"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T828": {
+   "name": "JSON_QUERY",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T828.json_query"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T829": {
+   "name": "JSON_QUERY: array wrapper options",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T829.array_wrapper"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T830": {
+   "name": "Enforcing unique keys in SQL/JSON constructor functions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T830.constructor_unique_keys"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T831": {
+   "name": "SQL/JSON path language: strict mode",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T831.strict_mode"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T832": {
+   "name": "SQL/JSON path language: item method",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T832.item_methods"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T833": {
+   "name": "SQL/JSON path language: multiple subscripts",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T833.multiple_subscripts"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T834": {
+   "name": "SQL/JSON path language: wildcard member accessor",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T834.wildcard_member"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T835": {
+   "name": "SQL/JSON path language: filter expressions",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T835.filter_expressions"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T836": {
+   "name": "SQL/JSON path language: starts with predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T836.starts_with"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T837": {
+   "name": "SQL/JSON path language: regex_like predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T837.like_regex"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T838": {
+   "name": "JSON_TABLE: PLAN DEFAULT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T839": {
+   "name": "Formatted cast of datetimes to/from character strings",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T840": {
+   "name": "Hex integer literals in SQL/JSON path language",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T840.path_hex_literals"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T851": {
+   "name": "SQL/JSON: optional keywords for default syntax",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T851.json_optional_keywords"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T860": {
+   "name": "SQL/JSON simplified accessor: column reference only",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T861": {
+   "name": "SQL/JSON simplified accessor: case-sensitive JSON member accessor",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T862": {
+   "name": "SQL/JSON simplified accessor: wildcard member accessor",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T863": {
+   "name": "SQL/JSON simplified accessor: single-quoted string literal as member accessor",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T864": {
+   "name": "SQL/JSON simplified accessor",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T865": {
+   "name": "SQL/JSON item method: bigint()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T865.bigint_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T866": {
+   "name": "SQL/JSON item method: boolean()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T866.boolean_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T867": {
+   "name": "SQL/JSON item method: date()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T867.date_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T868": {
+   "name": "SQL/JSON item method: decimal()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T868.decimal_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T869": {
+   "name": "SQL/JSON item method: decimal() with precision and scale",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T869.decimal_precision"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T870": {
+   "name": "SQL/JSON item method: integer()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T870.integer_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T871": {
+   "name": "SQL/JSON item method: number()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T871.number_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T872": {
+   "name": "SQL/JSON item method: string()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T872.string_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T873": {
+   "name": "SQL/JSON item method: time()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T873.time_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T874": {
+   "name": "SQL/JSON item method: time_tz()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T874.time_tz_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T875": {
+   "name": "SQL/JSON item method: time precision",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T875.time_precision"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T876": {
+   "name": "SQL/JSON item method: timestamp()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T876.timestamp_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T877": {
+   "name": "SQL/JSON item method: timestamp_tz()",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T877.timestamp_tz_method"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T878": {
+   "name": "SQL/JSON item method: timestamp precision",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T878.timestamp_precision"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T879": {
+   "name": "JSON in equality operations",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T879.json_equality"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T880": {
+   "name": "JSON in grouping operations",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "T880.json_grouping"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "json"
+  },
+  "T881": {
+   "name": "JSON in ordering operations",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "T882": {
+   "name": "JSON in multiset element grouping operations",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M001": {
+   "name": "Datalinks",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M002": {
+   "name": "Datalinks via SQL/CLI",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M003": {
+   "name": "Datalinks via Embedded SQL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M004": {
+   "name": "Foreign data support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M005": {
+   "name": "Foreign schema support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M006": {
+   "name": "GetSQLString routine",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M007": {
+   "name": "TransmitRequest",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M009": {
+   "name": "GetOpts and GetStatistics routines",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M010": {
+   "name": "Foreign-data wrapper support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M011": {
+   "name": "Datalinks via Ada",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M012": {
+   "name": "Datalinks via C",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M013": {
+   "name": "Datalinks via COBOL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M014": {
+   "name": "Datalinks via Fortran",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M015": {
+   "name": "Datalinks via M",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M016": {
+   "name": "Datalinks via Pascal",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M017": {
+   "name": "Datalinks via PL/I",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M018": {
+   "name": "Foreign-data wrapper interface routines in Ada",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M019": {
+   "name": "Foreign-data wrapper interface routines in C",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M020": {
+   "name": "Foreign-data wrapper interface routines in COBOL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M021": {
+   "name": "Foreign-data wrapper interface routines in Fortran",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M022": {
+   "name": "Foreign-data wrapper interface routines in MUMPS",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M023": {
+   "name": "Foreign-data wrapper interface routines in Pascal",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M024": {
+   "name": "Foreign-data wrapper interface routines in PL/I",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M030": {
+   "name": "SQL-server foreign data support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "M031": {
+   "name": "Foreign-data wrapper general routines",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X010": {
+   "name": "XML type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X010.xml_type"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X011": {
+   "name": "Arrays of XML type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X011.xml_arrays"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X012": {
+   "name": "Multisets of XML type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X013": {
+   "name": "Distinct types of XML type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X014": {
+   "name": "Attributes of XML type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X014.xml_attributes"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X015": {
+   "name": "Fields of XML type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X016": {
+   "name": "Persistent XML values",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X016.persistent_xml"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X020": {
+   "name": "XMLConcat",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X020.xmlconcat"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X025": {
+   "name": "XMLCast",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X030": {
+   "name": "XMLDocument",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X031": {
+   "name": "XMLElement",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X031.xmlelement"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X032": {
+   "name": "XMLForest",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X032.xmlforest"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X034": {
+   "name": "XMLAgg",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X034.xmlagg"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X035": {
+   "name": "XMLAgg: ORDER BY option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X035.xmlagg_order"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X036": {
+   "name": "XMLComment",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X036.xmlcomment"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X037": {
+   "name": "XMLPI",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X037.xmlpi"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X038": {
+   "name": "XMLText",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X038.xmltext"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X040": {
+   "name": "Basic table mapping",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X040.table_mapping"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X041": {
+   "name": "Basic table mapping: null absent",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X041.table_mapping_null_absent"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X042": {
+   "name": "Basic table mapping: null as nil",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X042.table_mapping_null_nil"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X043": {
+   "name": "Basic table mapping: table as forest",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X043.table_mapping_forest"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X044": {
+   "name": "Basic table mapping: table as element",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X044.table_mapping_element"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X045": {
+   "name": "Basic table mapping: with target namespace",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X045.table_mapping_namespace"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X046": {
+   "name": "Basic table mapping: data mapping",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X046.table_mapping_data"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X047": {
+   "name": "Basic table mapping: metadata mapping",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X047.table_mapping_metadata"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X048": {
+   "name": "Basic table mapping: base64 encoding of binary strings",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X048.table_mapping_base64"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X049": {
+   "name": "Basic table mapping: hex encoding of binary strings",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X049.table_mapping_hex"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X050": {
+   "name": "Advanced table mapping",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X050.advanced_mapping"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X051": {
+   "name": "Advanced table mapping: null absent",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X051.advanced_null_absent"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X052": {
+   "name": "Advanced table mapping: null as nil",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X052.advanced_null_nil"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X053": {
+   "name": "Advanced table mapping: table as forest",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X053.advanced_forest"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X054": {
+   "name": "Advanced table mapping: table as element",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X054.advanced_element"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X055": {
+   "name": "Advanced table mapping: with target namespace",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X055.advanced_namespace"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X056": {
+   "name": "Advanced table mapping: data mapping",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X056.advanced_data"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X057": {
+   "name": "Advanced table mapping: metadata mapping",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X057.advanced_metadata"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X058": {
+   "name": "Advanced table mapping: base64 encoding of binary strings",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X058.advanced_base64"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X059": {
+   "name": "Advanced table mapping: hex encoding of binary strings",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X059.advanced_hex"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X060": {
+   "name": "XMLParse: character string input and CONTENT option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X060.xmlparse_content"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X061": {
+   "name": "XMLParse: character string input and DOCUMENT option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X061.xmlparse_document"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X065": {
+   "name": "XMLParse: binary string input and CONTENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X066": {
+   "name": "XMLParse: binary string input and DOCUMENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X068": {
+   "name": "XMLSerialize: BOM",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X069": {
+   "name": "XMLSerialize: INDENT",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X069.xmlserialize_indent"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X070": {
+   "name": "XMLSerialize: character string serialization and CONTENT option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X070.xmlserialize_content"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X071": {
+   "name": "XMLSerialize: character string serialization and DOCUMENT option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X071.xmlserialize_document"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X072": {
+   "name": "XMLSerialize: character string serialization",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X072.xmlserialize"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X073": {
+   "name": "XMLSerialize: binary string serialization and CONTENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X074": {
+   "name": "XMLSerialize: binary string serialization and DOCUMENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X075": {
+   "name": "XMLSerialize: binary string serialization",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X076": {
+   "name": "XMLSerialize: VERSION",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X077": {
+   "name": "XMLSerialize: explicit ENCODING option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X078": {
+   "name": "XMLSerialize: explicit XML declaration",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X080": {
+   "name": "Namespaces in XML publishing",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X081": {
+   "name": "Query-level XML namespace declarations",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X082": {
+   "name": "XML namespace declarations in DML",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X083": {
+   "name": "XML namespace declarations in DDL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X084": {
+   "name": "XML namespace declarations in compound statements",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X085": {
+   "name": "Predefined namespace prefixes",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X086": {
+   "name": "XML namespace declarations in XMLTable",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X090": {
+   "name": "XML document predicate",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X090.document_predicate"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X091": {
+   "name": "XML content predicate",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X096": {
+   "name": "XMLExists",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X100": {
+   "name": "Host language support for XML: CONTENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X101": {
+   "name": "Host language support for XML: DOCUMENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X110": {
+   "name": "Host language support for XML: VARCHAR mapping",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X111": {
+   "name": "Host language support for XML: CLOB mapping",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X112": {
+   "name": "Host language support for XML: BLOB mapping",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X113": {
+   "name": "Host language support for XML: STRIP WHITESPACE option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X114": {
+   "name": "Host language support for XML: PRESERVE WHITESPACE option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X120": {
+   "name": "XML parameters in SQL routines",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X120.xml_params_sql_routines"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X121": {
+   "name": "XML parameters in external routines",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X121.xml_params_external"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X131": {
+   "name": "Query-level XMLBINARY clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X132": {
+   "name": "XMLBINARY clause in DML",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X133": {
+   "name": "XMLBINARY clause in DDL",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X134": {
+   "name": "XMLBINARY clause in compound statements",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X135": {
+   "name": "XMLBINARY clause in subqueries",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X141": {
+   "name": "IS VALID predicate: data-driven case",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X142": {
+   "name": "IS VALID predicate: ACCORDING TO clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X143": {
+   "name": "IS VALID predicate: ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X144": {
+   "name": "IS VALID predicate: schema location",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X145": {
+   "name": "IS VALID predicate outside check constraints",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X151": {
+   "name": "IS VALID predicate: with DOCUMENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X152": {
+   "name": "IS VALID predicate: with CONTENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X153": {
+   "name": "IS VALID predicate: with SEQUENCE option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X155": {
+   "name": "IS VALID predicate: NAMESPACE without ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X157": {
+   "name": "IS VALID predicate: NO NAMESPACE with ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X160": {
+   "name": "Basic Information Schema for registered XML schemas",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X161": {
+   "name": "Advanced Information Schema for registered XML schemas",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X170": {
+   "name": "XML null handling options",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X171": {
+   "name": "NIL ON NO CONTENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X181": {
+   "name": "XML(DOCUMENT(UNTYPED)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X182": {
+   "name": "XML(DOCUMENT(ANY)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X190": {
+   "name": "XML(SEQUENCE) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X191": {
+   "name": "XML(DOCUMENT(XMLSCHEMA)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X192": {
+   "name": "XML(CONTENT(XMLSCHEMA)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X200": {
+   "name": "XMLQuery",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X201": {
+   "name": "XMLQuery: RETURNING CONTENT",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X202": {
+   "name": "XMLQuery: RETURNING SEQUENCE",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X203": {
+   "name": "XMLQuery: passing a context item",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X204": {
+   "name": "XMLQuery: initializing an XQuery variable",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X205": {
+   "name": "XMLQuery: EMPTY ON EMPTY option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X206": {
+   "name": "XMLQuery: NULL ON EMPTY option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X211": {
+   "name": "XML 1.1 support",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X221": {
+   "name": "XML passing mechanism BY VALUE",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X221.passing_by_value"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X222": {
+   "name": "XML passing mechanism BY REF",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X231": {
+   "name": "XML(CONTENT(UNTYPED)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X232": {
+   "name": "XML(CONTENT(ANY)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X241": {
+   "name": "RETURNING CONTENT in XML publishing",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X242": {
+   "name": "RETURNING SEQUENCE in XML publishing",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X251": {
+   "name": "Persistent XML values of XML(DOCUMENT(UNTYPED)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X252": {
+   "name": "Persistent XML values of XML(DOCUMENT(ANY)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X253": {
+   "name": "Persistent XML values of XML(CONTENT(UNTYPED)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X254": {
+   "name": "Persistent XML values of XML(CONTENT(ANY)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X255": {
+   "name": "Persistent XML values of XML(SEQUENCE) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X256": {
+   "name": "Persistent XML values of XML(DOCUMENT(XMLSCHEMA)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X257": {
+   "name": "Persistent XML values of XML(CONTENT(XMLSCHEMA)) type",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X260": {
+   "name": "XML type: ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X261": {
+   "name": "XML type: NAMESPACE without ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X263": {
+   "name": "XML type: NO NAMESPACE with ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X264": {
+   "name": "XML type: schema location",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X271": {
+   "name": "XMLValidate: data-driven case",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X272": {
+   "name": "XMLValidate: ACCORDING TO clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X273": {
+   "name": "XMLValidate: ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X274": {
+   "name": "XMLValidate: schema location",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X281": {
+   "name": "XMLValidate with DOCUMENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X282": {
+   "name": "XMLValidate with CONTENT option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X283": {
+   "name": "XMLValidate with SEQUENCE option",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X284": {
+   "name": "XMLValidate: NAMESPACE without ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X286": {
+   "name": "XMLValidate: NO NAMESPACE with ELEMENT clause",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X300": {
+   "name": "XMLTable",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X301": {
+   "name": "XMLTable: derived column list option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X301.xmltable_columns"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X302": {
+   "name": "XMLTable: ordinality column option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X302.xmltable_ordinality"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X303": {
+   "name": "XMLTable: column default option",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X303.xmltable_default"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X304": {
+   "name": "XMLTable: passing a context item",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X304.xmltable_context"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X305": {
+   "name": "XMLTable: initializing an XQuery variable",
+   "applicability": "out_of_scope",
+   "status": "not_applicable",
+   "evidence": [],
+   "note": "PostgreSQL 18 does not support it (sql_features.txt)."
+  },
+  "X400": {
+   "name": "Name and identifier mapping",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X400.name_mapping"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  },
+  "X410": {
+   "name": "Alter column data type: XML type",
+   "applicability": "in_scope",
+   "status": "closed",
+   "evidence": [
+    "X410.alter_xml_type"
+   ],
+   "note": "1/1 probes match native PostgreSQL 18.7.",
+   "area": "xml"
+  }
+ },
+ "probe_results": {
+  "pass": [
+   "B021.direct_sql",
+   "B128.routine_language_sql",
+   "E011-01.int",
+   "E011-02.float",
+   "E011-03.numeric",
+   "E011-04.arith",
+   "E011-05.cmp",
+   "E011-06.implicit",
+   "E021-01.char",
+   "E021-02.varchar",
+   "E021-03.literals",
+   "E021-04.char_length",
+   "E021-05.octet_length",
+   "E021-06.substring",
+   "E021-07.concat",
+   "E021-08.upper_lower",
+   "E021-09.trim",
+   "E021-10.implicit",
+   "E021-11.position",
+   "E021-12.compare",
+   "E031-01.delimited",
+   "E031-02.lower",
+   "E031-03.underscore",
+   "E051-01.distinct",
+   "E051-02.group_by",
+   "E051-04.group_by_hidden",
+   "E051-05.rename",
+   "E051-06.having",
+   "E051-07.qualified_star",
+   "E051-08.correlation",
+   "E051-09.rename_from",
+   "E061-01.comparison",
+   "E061-02.between",
+   "E061-03.in_list",
+   "E061-04.like",
+   "E061-05.like_escape",
+   "E061-06.null",
+   "E061-07.quantified",
+   "E061-08.exists",
+   "E061-09.subquery_cmp",
+   "E061-11.subquery_in",
+   "E061-12.subquery_quantified",
+   "E061-13.correlated",
+   "E061-14.search",
+   "E071-01.union",
+   "E071-02.union_all",
+   "E071-03.except",
+   "E071-05.mixed_types",
+   "E071-06.in_subqueries",
+   "E081-01.select_priv",
+   "E081-02.delete_priv",
+   "E081-03.insert_priv",
+   "E081-04.update_priv",
+   "E081-05.update_column_priv",
+   "E081-06.references_priv",
+   "E081-07.references_column_priv",
+   "E081-08.grant_option",
+   "E081-09.usage_priv",
+   "E081-10.execute_priv",
+   "E091-01.avg",
+   "E091-02.count",
+   "E091-03.max",
+   "E091-04.min",
+   "E091-05.sum",
+   "E091-06.all",
+   "E091-07.distinct",
+   "E101-01.insert",
+   "E101-03.update",
+   "E101-04.delete",
+   "E111.single_row",
+   "E121-01.declare",
+   "E121-02.order_hidden",
+   "E121-03.order_expr",
+   "E121-04.open",
+   "E121-06.positioned_update",
+   "E121-07.positioned_delete",
+   "E121-08.close",
+   "E121-10.fetch_next",
+   "E121-17.with_hold",
+   "E131.nulls",
+   "E141-01.not_null",
+   "E141-02.unique_not_null",
+   "E141-03.primary_key",
+   "E141-04.foreign_key",
+   "E141-06.check",
+   "E141-07.defaults",
+   "E141-08.pk_not_null",
+   "E141-10.fk_any_order",
+   "E151-01.commit",
+   "E151-02.rollback",
+   "E152-01.serializable",
+   "E152-02.read_only",
+   "E153.updatable_subquery",
+   "E161.dash_comments",
+   "E171.sqlstate",
+   "F021-01.columns",
+   "F021-01.identity_columns",
+   "F021-02.tables",
+   "F021-03.views",
+   "F021-04.table_constraints",
+   "F021-05.referential_constraints",
+   "F021-06.check_constraints",
+   "F031-01.create_table",
+   "F031-02.create_view",
+   "F031-03.grant",
+   "F031-04.add_column",
+   "F031-13.drop_table_restrict",
+   "F031-16.drop_view_restrict",
+   "F031-19.revoke_restrict",
+   "F032.cascade",
+   "F033.drop_column",
+   "F034.extended_revoke",
+   "F035.revoke_cascade",
+   "F036.revoke_non_owner",
+   "F037.grant_option_for",
+   "F038.revoke_grantable",
+   "F041-01.inner",
+   "F041-02.inner_keyword",
+   "F041-03.left",
+   "F041-04.right",
+   "F041-05.nested_outer",
+   "F041-07.outer_inner_mix",
+   "F041-08.all_comparisons",
+   "F051-01.date",
+   "F051-02.time",
+   "F051-03.timestamp",
+   "F051-04.compare",
+   "F051-05.cast",
+   "F051-06.current_date",
+   "F051-07.localtime",
+   "F051-08.localtimestamp",
+   "F052.intervals",
+   "F053.overlaps",
+   "F081.union_views",
+   "F111.isolation_levels",
+   "F112.read_uncommitted",
+   "F113.read_committed",
+   "F114.repeatable_read",
+   "F131-01.grouped_view_clauses",
+   "F131-02.grouped_view_join",
+   "F131-03.grouped_view_aggregate",
+   "F131-04.grouped_view_subquery",
+   "F131-05.grouped_view_single_row",
+   "F171.schemas",
+   "F191.delete_actions",
+   "F200.truncate",
+   "F201.cast",
+   "F202.truncate_restart",
+   "F221.explicit_defaults",
+   "F222.default_values",
+   "F231.privilege_tables",
+   "F251.domains",
+   "F261-01.simple_case",
+   "F261-02.searched_case",
+   "F261-03.nullif",
+   "F261-04.coalesce",
+   "F262.extended_case",
+   "F271.compound_literals",
+   "F281.like_enhancements",
+   "F292.unique_nulls",
+   "F302.intersect",
+   "F303.intersect_distinct",
+   "F304.except_all",
+   "F305.intersect_all",
+   "F311-01.create_schema",
+   "F311-02.schema_table",
+   "F311-03.schema_view",
+   "F311-04.check_option",
+   "F311-05.schema_grant",
+   "F312.merge",
+   "F313.enhanced_merge",
+   "F314.merge_delete",
+   "F321.user_authorization",
+   "F341.usage_tables",
+   "F361.subprograms",
+   "F381.extended_schema",
+   "F382.alter_type",
+   "F383.set_not_null",
+   "F384.drop_identity",
+   "F385.drop_expression",
+   "F386.set_generation",
+   "F387.alter_column",
+   "F388.add_drop_constraint",
+   "F391.long_identifiers",
+   "F392.unicode_identifiers",
+   "F393.unicode_literals",
+   "F394.normal_form",
+   "F401.extended_join",
+   "F402.join_arrays",
+   "F404.join_using_alias",
+   "F405.natural",
+   "F406.full_outer",
+   "F407.cross",
+   "F411.time_zone",
+   "F421.national_character",
+   "F431.scroll_cursor",
+   "F432.fetch_next",
+   "F433.fetch_first",
+   "F434.fetch_last",
+   "F435.fetch_prior",
+   "F436.fetch_absolute",
+   "F437.fetch_relative",
+   "F438.scrollable",
+   "F441.extended_set_functions",
+   "F442.mixed_columns_set_functions",
+   "F471.scalar_subquery",
+   "F481.expanded_null",
+   "F491.constraint_management",
+   "F492.not_enforced",
+   "F501-01.sql_features",
+   "F501-02.sql_sizing",
+   "F502.documentation_tables",
+   "F531.temporary_tables",
+   "F555.seconds_precision",
+   "F561.full_value_expressions",
+   "F571.truth_tests",
+   "F591.derived_tables",
+   "F641.row_constructors",
+   "F651.catalog_qualifier",
+   "F661.simple_tables",
+   "F672.retrospective_check",
+   "F690.collation",
+   "F692.extended_collation",
+   "F701.update_actions",
+   "F711.alter_domain",
+   "F731.insert_column_privileges",
+   "F751.view_check_enhancements",
+   "F761.session_management",
+   "F762.current_catalog",
+   "F763.current_schema",
+   "F781.self_reference",
+   "F791.insensitive_cursor",
+   "F801.full_set_function",
+   "F850.order_by_query_expression",
+   "F851.order_by_subquery",
+   "F852.order_by_view",
+   "F855.nested_order_by",
+   "F856.nested_fetch_first",
+   "F857.top_fetch_first",
+   "F858.fetch_first_subquery",
+   "F859.fetch_first_view",
+   "F860.dynamic_fetch_first",
+   "F861.top_offset",
+   "F862.offset_subquery",
+   "F863.nested_offset",
+   "F864.offset_view",
+   "F865.dynamic_offset",
+   "F867.with_ties",
+   "F868.order_by_grouped",
+   "F869.implementation_info",
+   "S071.sql_paths",
+   "S090.minimal_arrays",
+   "S092.arrays_udt",
+   "S095.array_by_query",
+   "S096.optional_bounds",
+   "S098.array_agg",
+   "S099.array_expressions",
+   "S111.only",
+   "S201.routines_on_arrays",
+   "S203.array_parameters",
+   "S204.array_results",
+   "S211.user_cast",
+   "S301.enhanced_unnest",
+   "S404.trim_array",
+   "T031.boolean",
+   "T054.greatest_least",
+   "T055.padding",
+   "T056.multichar_trim",
+   "T061.ucs",
+   "T071.bigint",
+   "T081.optional_length",
+   "T121.with",
+   "T122.with_subquery",
+   "T131.recursive",
+   "T132.recursive_subquery",
+   "T133.cycle_marks",
+   "T141.similar",
+   "T151.distinct_predicate",
+   "T152.not_distinct",
+   "T171.like_table",
+   "T172.create_table_as",
+   "T173.extended_like",
+   "T174.identity",
+   "T177.sequence_restart",
+   "T178.identity_restart",
+   "T191.restrict",
+   "T201.comparable_fk_types",
+   "T212.statement_triggers",
+   "T213.instead_of",
+   "T214.before",
+   "T215.after",
+   "T216.when",
+   "T217.trigger_privilege",
+   "T241.start_transaction",
+   "T261.chained",
+   "T271.savepoints",
+   "T281.column_select_privilege",
+   "T285.derived_column_names",
+   "T312.overlay",
+   "T321-01.user_functions",
+   "T321-02.procedures",
+   "T321-03.invocation",
+   "T321-04.call",
+   "T321-05.return",
+   "T321-06.routines_view",
+   "T321-07.parameters_view",
+   "T323.external_security",
+   "T325.qualified_params",
+   "T331.roles",
+   "T332.extended_roles",
+   "T341.overloading",
+   "T351.bracketed_comments",
+   "T431.grouping",
+   "T432.nested_grouping_sets",
+   "T433.multi_arg_grouping",
+   "T434.group_by_distinct",
+   "T441.abs_mod",
+   "T461.symmetric_between",
+   "T491.lateral",
+   "T501.enhanced_exists",
+   "T521.named_call_args",
+   "T523.inout_defaults",
+   "T524.named_function_args",
+   "T525.function_defaults",
+   "T551.optional_keywords",
+   "T581.regex_substring",
+   "T591.unique_nullable",
+   "T611.elementary_olap",
+   "T612.advanced_olap",
+   "T613.sampling",
+   "T614.ntile",
+   "T615.lead_lag",
+   "T617.first_last_value",
+   "T620.groups_frame",
+   "T621.numeric_functions",
+   "T622.trig",
+   "T623.general_log",
+   "T624.common_log",
+   "T626.any_value",
+   "T627.window_count_distinct",
+   "T631.in_one_element",
+   "T651.schema_statements_sql_routines",
+   "T653.schema_statements_external",
+   "T655.cyclic_routines",
+   "T661.non_decimal_literals",
+   "T662.underscores",
+   "T670.mixed_statements",
+   "T803.json_type",
+   "T811.json_constructors",
+   "T812.json_objectagg",
+   "T813.json_arrayagg_order",
+   "T814.json_colon",
+   "T821.json_query_operators",
+   "T822.is_json_unique",
+   "T823.passing",
+   "T825.on_empty_on_error",
+   "T826.on_error_expressions",
+   "T827.json_table_nested",
+   "T828.json_query",
+   "T829.array_wrapper",
+   "T830.constructor_unique_keys",
+   "T831.strict_mode",
+   "T832.item_methods",
+   "T833.multiple_subscripts",
+   "T834.wildcard_member",
+   "T835.filter_expressions",
+   "T836.starts_with",
+   "T837.like_regex",
+   "T840.path_hex_literals",
+   "T851.json_optional_keywords",
+   "T865.bigint_method",
+   "T866.boolean_method",
+   "T867.date_method",
+   "T868.decimal_method",
+   "T869.decimal_precision",
+   "T870.integer_method",
+   "T871.number_method",
+   "T872.string_method",
+   "T873.time_method",
+   "T874.time_tz_method",
+   "T875.time_precision",
+   "T876.timestamp_method",
+   "T877.timestamp_tz_method",
+   "T878.timestamp_precision",
+   "T879.json_equality",
+   "T880.json_grouping",
+   "X010.xml_type",
+   "X011.xml_arrays",
+   "X014.xml_attributes",
+   "X016.persistent_xml",
+   "X020.xmlconcat",
+   "X031.xmlelement",
+   "X032.xmlforest",
+   "X034.xmlagg",
+   "X035.xmlagg_order",
+   "X036.xmlcomment",
+   "X037.xmlpi",
+   "X038.xmltext",
+   "X040.table_mapping",
+   "X041.table_mapping_null_absent",
+   "X042.table_mapping_null_nil",
+   "X043.table_mapping_forest",
+   "X044.table_mapping_element",
+   "X045.table_mapping_namespace",
+   "X046.table_mapping_data",
+   "X047.table_mapping_metadata",
+   "X048.table_mapping_base64",
+   "X049.table_mapping_hex",
+   "X050.advanced_mapping",
+   "X051.advanced_null_absent",
+   "X052.advanced_null_nil",
+   "X053.advanced_forest",
+   "X054.advanced_element",
+   "X055.advanced_namespace",
+   "X056.advanced_data",
+   "X057.advanced_metadata",
+   "X058.advanced_base64",
+   "X059.advanced_hex",
+   "X060.xmlparse_content",
+   "X061.xmlparse_document",
+   "X069.xmlserialize_indent",
+   "X070.xmlserialize_content",
+   "X071.xmlserialize_document",
+   "X072.xmlserialize",
+   "X090.document_predicate",
+   "X120.xml_params_sql_routines",
+   "X121.xml_params_external",
+   "X221.passing_by_value",
+   "X301.xmltable_columns",
+   "X302.xmltable_ordinality",
+   "X303.xmltable_default",
+   "X304.xmltable_context",
+   "X400.name_mapping",
+   "X410.alter_xml_type"
+  ],
+  "fail": []
+ }
+}

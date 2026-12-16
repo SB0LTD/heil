@@ -22,6 +22,27 @@ sig build zpm -Doptimize=ReleaseFast
 
 ## Running Tests
 
+PRs and pushes to `main` use a Linux smoke job. It exercises PostgreSQL wire
+behavior, durable files and logs, the generated SB0 fixture, and the real ZPM
+CLI and child process. The job also picks one of six short SQL or platform
+contracts using the tested commit SHA and records it in the run summary.
+
+**Rotating qualification** runs one broader lane nightly on the default branch.
+Over 19 scheduled runs in a complete shuffled cycle, it visits all 15
+OS/shard combinations, both PostgreSQL oracles, the macOS stack contract,
+and the full Linux source suite. Rerunning a job selects the same lane.
+If GitHub drops a scheduled event before creating a run, the next run takes the
+next slot. Review any failed or cancelled lane in Actions.
+
+Dispatch the full workflows on the candidate branch when full qualification
+is needed. The database coverage job still requires receipts from every
+platform and shard in that mode.
+
+```sh
+gh workflow run ci.yml --ref <branch>
+gh workflow run database-platforms.yml --ref <branch>
+```
+
 ```bash
 # CLI + pkg module tests (from zpm/cli/)
 cd zpm/cli
@@ -54,6 +75,27 @@ individual files into a consumer's `Lib` directory or silently locate a sibling
 checkout. Nexus additionally accepts the explicit `-Dzpm-root=../zpm` override.
 
 ## Code Style
+
+The Linux CI graph includes SABR, manifest/player transforms, TLS and disarmed
+GPU contracts. CI uses the latest stable Sig release. Reproduce those targets
+with the same release:
+
+```bash
+sig build test-sabr-loop test-manifest-sabr test-tls-client test-tts-gpu --keep-going
+```
+
+Source-level test wrappers keep relative imports inside the `src/` module root.
+Keep host calls behind comptime platform selection: a runtime `armed` flag does
+not stop the compiler from analyzing Windows calls on Linux. The Linux VM uses
+native clocks/entropy and an explicit UTC calendar profile; Windows retains its
+OS local timezone. The TLS hostname resolver and GPU loader remain Windows
+convenience backends. Linux TLS consumers inject an already-connected socket fd
+or a `Transport`; unsupported hostname resolution returns `UnsupportedPlatform`.
+
+The checked-in SB0 contract fixture hashes the exact source JSON bytes. Its
+input is pinned to LF by `.gitattributes`; regenerate it with
+`python tools/generate_sb0_contract.py tools/testdata/sample_contract.json tools/testdata/sample_contract.sig`
+and verify it using the same command with `--check`.
 
 zpm follows strict conventions:
 

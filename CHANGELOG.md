@@ -1,8 +1,140 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-04
+
+A minor release: everything that landed on main since 0.4.1, more than 1,500
+commits. zpm now carries the SQL engine behind RAMSQL, GPU drivers and
+compilers for NVIDIA, Adreno and AMD hardware, hardware video, a DOS PC, a
+PS5 runtime and GPU forwarding into virtual machines, all in Sig without
+allocators.
 
 ### Added
+- **`opentype`: a TrueType/OpenType font reader** (`src/font/opentype.sig`),
+  moved from Galaxy so any host can read fonts with it:
+  - what Galaxy's reader already did: cmap 4 and 12, hmtx metrics, glyf
+    outlines (simple and composite), GPOS pair kerning. The outline goes to
+    any path the caller has;
+  - new: a face's style (OS/2 weight, italic or oblique), its family name,
+    any table by tag, and the face of a family closest to a wanted style;
+  - fixed: a table directory that runs past the end of the file is refused
+    (it used to be read past the end).
+- **SQL (`@zpm/sql`, `src/core/sql/`)**: the allocator-free engine RAMSQL
+  serves over its PostgreSQL, MySQL and TDS listeners:
+  - schemas, privileges and CONNECT at login;
+  - subqueries in DML and nested query shapes;
+  - foreign keys including MATCH FULL;
+  - domains;
+  - `information_schema` and `pg_catalog` as PostgreSQL 18 defines them;
+  - SCRAM-PLUS checked against the TLS endpoint certificate;
+  - bounded wide results, and replay contracts across the database platforms.
+- **Graphics API (`src/gfxapi/`)**: a Mesa-compatible OpenGL and EGL driver in
+  Sig:
+  - the GLSL ES front end to KIR, with program binaries;
+  - EGL 1.5 with Wayland and GBM (`libgbm.so.1`, for Xwayland's glamor);
+  - block-linear render targets;
+  - native fences on the RTX;
+  - DXBC for Direct3D 11.
+- **Vulkan (`src/vk/`)**: Galaxy's Vulkan ICD over `gpu.Device` and the SPIR-V
+  front end:
+  - queries, 8-bit indices, cube arrays, anisotropic samplers;
+  - external memory, DRM format modifiers and fd semaphores;
+  - Wayland swapchains.
+- **GPUs (`src/gpu/`, `src/nvidia/`, `src/adreno/`, `src/amdgpu/`)**:
+  - one device interface for every GPU, its CPU reference and an interpreter;
+  - the RTX (Blackwell, sm_120) as a `gpu.Device`, with its 3D engine,
+    Blackwell's depth and colour layouts, and an emulator to test against;
+  - Adreno's ir3 compiler and emulator;
+  - AMD gfx803 and gfx10 assemblers, decoders and emulators.
+- **Video (`src/va/`)**: a VA-API driver in Sig:
+  - NVDEC decode of H.264, HEVC, VP9 and AV1;
+  - NVENC encode of H.264, HEVC and AV1, set up as NVIDIA's own driver does
+    on GB206;
+  - VP8 and VP9 on the compute engine;
+  - an encoder for apps that hold their own pictures.
+- **DOS (`src/dos/`, `dosrun`)**: a PC in Sig to run DOS programs:
+  - the 386 core with protected mode and the x87;
+  - the chipset;
+  - a Sound Blaster 16 with OPL3;
+  - a Microsoft mouse driver (int 33h).
+- **PS5 (`src/ps5/`, `src/ps5gfx/`)**:
+  - a loader and runtime with a first libkernel;
+  - event queues, the display library and the GPU command queue;
+  - a graphics library that writes gfx10 packets, with its renderer.
+- **Virtual machines (`src/hyperv/`, `src/dxg/`, `src/vhost/`)**:
+  - Hyper-V VMBus and its GPU paravirtualisation;
+  - forwarding the host GPU over `/dev/dxg` into a VM (vhost, fwd, gpud).
+- **Models (`src/core/lfm3_*`)**:
+  - LFM3 and LFM3-Audio (hearing and speaking) on the CPU, on the RTX and
+    through KIR on any GPU;
+  - caller-owned caches, with failed calls undone.
+- **TLS (`src/core/crypto/tls/`)**: an allocator-free TLS server and stream
+  driver, ALPN negotiation, and test vectors checked against OpenSSL.
+- Solana platform support, and Android platform pieces.
+
+### Changed
+- Builds and CI follow Sig 0.6.5. Debug worker threads get the 16 MiB
+  main-thread stack.
+
+## 0.4.1 — 2026-10-11
+
+### Added
+- **`@zpm/youtube` live integrity-token minting in the download session.** The
+  download path now mints a real content-bound + session-bound PO token on a
+  fresh visitor session (no pinned relay, no cold-start). `session.establishIntegrityToken`
+  uses the WAA **Create** flow (`challenge.fetchCreate` + `integrity.getToken` →
+  `jnn-pa.googleapis.com` GenerateIT), the only challenge/endpoint pair whose VM
+  snapshot populates getMinter AND whose response the server exchanges for a
+  non-null integrity token. `GenerateIT` returns `["<token>",43200,100]` and the
+  download logs `VM minted PO tokens (player=content-bound, GVS=session-bound)`.
+- **SABR attestation plumbing** toward adaptive-audio delivery: SabrContextUpdate
+  decode + echo (`sabr/ump.sig`, `sabr/request.sig` StreamerContext field 5,
+  `sabr/stream.sig`), a bounded `STREAM_PROTECTION_STATUS==2` pending-retry, the
+  session-bound GVS token in the SABR body, and SABR part-type counters for
+  diagnosis. (Adaptive-audio-over-SABR for fully protected videos is still
+  gated at ATTESTATION_PENDING; the muxed itag-18 path remains the working
+  fallback. See the project progress notes.)
+
+### Fixed
+- **`session.parseHomepageChallenge`** now hex-unescapes the homepage BotGuard
+  challenge (`\x22`/`\x7b`/`\x7d` → `"{}`), which the 2026 homepage uses; the old
+  literal-quote scan silently found no challenge.
+
+## 0.4.0 — 2026-10-11
+
+### Added
+- **`@zpm/youtube` native n-parameter + signature descrambling on the BotGuard
+  jsvm (`player_transform.sig`).** Replaces the old pattern-matcher stub with a
+  bounded, allocation-free extractor that lifts the player's indexed string
+  table and the real `n`/signature transform functions — plus their lexical
+  dependencies (the `typeof` guard constant, helper objects, referenced global
+  functions) — and executes them on the shared BotGuard JavaScript VM. No
+  external runtime (no Deno/Node/QuickJS). The approach keys on the player's
+  string-table structure rather than brittle function-body patterns, so it
+  survives minifier renames; it fails closed on the player's own
+  `enhanced_except`/identity sentinels. `nsig.sig` is now a thin delegate
+  (`MAX_NSIG_LEN` 64 → 256; never silently truncates). Verified against a live
+  2026 `base.js` with 9 `n` vectors + the signature transform.
+- **`@zpm/youtube` pure-Sig SABR/UMP/protobuf streaming client** (`sabr/`,
+  `core/protobuf.sig`): a `VideoPlaybackAbrRequest` encoder (initialization +
+  selected FormatIDs, buffered ranges, PO token, playback cookie), a UMP
+  response parser, and the SABR delivery loop over the session cookie jar — the
+  modern server-driven delivery path, implemented without yt-dlp or any external
+  tool.
+- **`@zpm/youtube` download client hardening.** iOS-first audio routing for
+  unprotected videos (direct, transform-free URLs), with a one-shot fallback to
+  the WEB/MWEB + nsig path when a protected video's iOS URL is rejected by GVS
+  (the ~1 MB preview then HTTP 403). GVS-aware CDN requests: per-client stream
+  User-Agent and conditional web `Origin`/`Referer` headers.
+  `@zpm/youtube/mp4_verify` sniffs MP4 track/codec counts to verify downloaded
+  media.
+- **Session-bound GVS PO token for WEB/MWEB adaptive formats.** The CDN
+  (`&pot=`) token for the web clients is now minted bound to the session's
+  `visitorData` (not the video id), matching YouTube's GVS requirement for
+  adaptive audio/video; the `/player` request keeps its content-bound token.
+  This enables adaptive downloads wherever the live integrity-token mint
+  succeeds. Where the mint is server-gated (anonymous/datacenter IPs return a
+  null integrity token) the audio path now skips the guaranteed-403 adaptive
+  retries and goes straight to the PO-exempt muxed itag-18 stream.
 - **Custom CUDA kernels in `@zpm/matmul` (cuda backend).** The runtime dynamic
   loader now binds the driver-API module/launch entry points
   (`cuModuleLoadData`, `cuModuleGetFunction`, `cuLaunchKernel`,
@@ -60,7 +192,15 @@
   plus the `Tj`/`TJ`/`'`/`"` text-showing operators, with string-escape and
   kerning-gap handling and `/Contents` reference resolution.
 
+### Changed
+- **`@zpm/youtube/cipher`** now tracks the player generation and grew its
+  player.js buffer (2 MB → 4 MB) so the ~2.6 MB 2026 `base.js` is no longer
+  truncated before the cipher/nsig functions.
+
 ### Fixed
+- **`@zpm/youtube/sabr`** golden `VideoPlaybackAbrRequest` test and the
+  `stream.sig` module import (`youtube_net`) so the SABR tests build and pass
+  under the zpm test runner.
 - **`@zpm/pdf-render` page detection** (`pdf_render/parser.sig`): `parsePages`
   matched only the spaced `/Type /Page` form followed by a newline/space/`>`,
   so it found zero pages in files that emit the tight `/Type/Page` syntax (the

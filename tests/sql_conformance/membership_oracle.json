@@ -1,0 +1,24 @@
+{
+  "target": "PostgreSQL 18.3",
+  "qualification": "flat_constructor_in_lists_only",
+  "matrix_queries": 2916,
+  "extra_probes": 42,
+  "failures": [],
+  "unsupported_examples": [],
+  "excluded_dimensions": [
+    "record projection/storage",
+    "nested record values",
+    "row IN subqueries/ANY/ALL",
+    "schema replay",
+    "work/cancellation budgets"
+  ],
+  "oracle_version": [
+    [
+      "PostgreSQL 18.3 (Ubuntu 18.3-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit"
+    ]
+  ],
+  "matrix_fnv64": "34f61bb6e004f407",
+  "hash_encoding": "UTF-8 with LF newlines",
+  "contract_sha256": "8881ac4bcb54d2eab15d7152c84f1059615dac3a14cc8812734d912e21721501",
+  "oracle_script_sha256": "65e92ccdf2dc688d7a2136ee076b8b6417eaa304577ca1708ff85aa8d8336578"
+}

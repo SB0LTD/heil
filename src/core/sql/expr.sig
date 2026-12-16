@@ -1,0 +1,2534 @@
+//! Expression evaluation over bound nodes (Layer 0, design Ã‚Â§4.1).
+//!
+//! Three-valued logic: AND/OR/NOT, IS [NOT] TRUE/FALSE/UNKNOWN/NULL, IN,
+//! BETWEEN and LIKE follow PostgreSQL's NULL rules; WHERE keeps a row only
+//! when its predicate is TRUE. Integer arithmetic is checked: int4/int8
+//! overflow is IntegerOverflow (22003), division or modulo by zero is
+//! DivisionByZero (22012), and text input to integer/boolean casts follows
+//! int4in/int8in/boolin (22P02 on invalid input). Recursion follows the bound
+//! tree, whose depth the parser limits to Config.expr_depth.
+const types = @import("types.sig");
+const lexer = @import("lexer.sig");
+const interval_text = @import("interval_text.sig");
+const catalog = @import("catalog.sig");
+const ast = @import("ast.sig");
+const messages = @import("messages.sig");
+const stack_guard = @import("stack_guard.sig");
+const value_module = @import("value.sig");
+const temporal = @import("temporal.sig");
+const time_of_day = @import("time_of_day.sig");
+const datetime_format = @import("datetime_format.sig");
+const float_text = @import("float_text.sig");
+const bytea_module = @import("bytea.sig");
+const functions_builtin = @import("functions_builtin.sig");
+const builtins = @import("functions_eval.sig");
+const stats = @import("aggregates_stat.sig");
+const array_eval = @import("array_eval.sig");
+const types_ext_eval = @import("types_ext_eval.sig");
+const range_eval = @import("range_eval.sig");
+const network = @import("network.sig");
+const geometric = @import("geometric.sig");
+const xml_module = @import("xml.sig");
+const xml_eval = @import("xml_eval.sig");
+const json_eval = @import("json_eval.sig");
+const regex_eval = @import("regex_eval.sig");
+const regex = @import("regex.sig");
+const unicode_case = @import("unicode_case.sig");
+const flat_record = @import("flat_record.sig");
+const Error = types.Error;
+const none = ast.none;
+
+fn space(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n' or byte == 0x0b or byte == 0x0c;
+}
+
+fn trim(text: []const u8) []const u8 {
+    var start: usize = 0;
+    var end = text.len;
+    while (start < end and space(text[start])) start += 1;
+    while (end > start and space(text[end - 1])) end -= 1;
+    return text[start..end];
+}
+
+fn digitValue(byte: u8) ?u8 {
+    if (byte >= '0' and byte <= '9') return byte - '0';
+    if (byte >= 'a' and byte <= 'f') return byte - 'a' + 10;
+    if (byte >= 'A' and byte <= 'F') return byte - 'A' + 10;
+    return null;
+}
+
+/// PostgreSQL int4in/int8in: surrounding whitespace, an optional sign,
+/// decimal or 0x/0o/0b digits with single underscores between digits.
+pub fn parseInteger(input: []const u8, ty: ast.Type) Error!i64 {
+    const text = trim(input);
+    var index: usize = 0;
+    var negative = false;
+    if (index < text.len and (text[index] == '+' or text[index] == '-')) {
+        negative = text[index] == '-';
+        index += 1;
+    }
+    var base: u64 = 10;
+    if (index + 1 < text.len and text[index] == '0') {
+        const marker = types.lower(text[index + 1]);
+        if (marker == 'x' or marker == 'o' or marker == 'b') {
+            base = if (marker == 'x') 16 else if (marker == 'o') 8 else 2;
+            index += 2;
+        }
+    }
+    var magnitude: u64 = 0;
+    var digits: usize = 0;
+    var overflow = false;
+    var previous_underscore = false;
+    while (index < text.len) : (index += 1) {
+        const byte = text[index];
+        if (byte == '_') {
+            if (previous_underscore or (digits == 0 and base == 10)) return error.InvalidTextRepresentation;
+            previous_underscore = true;
+            continue;
+        }
+        const value: u64 = digitValue(byte) orelse return error.InvalidTextRepresentation;
+        if (value >= base) return error.InvalidTextRepresentation;
+        previous_underscore = false;
+        digits += 1;
+        if (magnitude > (18446744073709551615 - value) / base) overflow = true else magnitude = magnitude * base + value;
+    }
+    if (digits == 0 or previous_underscore) return error.InvalidTextRepresentation;
+    const limit: u64 = if (ty == .int4) 2147483648 else 9223372036854775808;
+    if (overflow or magnitude > limit or (!negative and magnitude == limit)) return error.IntegerOverflow;
+    if (negative) return if (magnitude == 9223372036854775808) -9223372036854775808 else -@as(i64, @intCast(magnitude));
+    return @intCast(magnitude);
+}
+
+fn prefixOf(text: []const u8, word: []const u8) bool {
+    if (text.len == 0 or text.len > word.len) return false;
+    for (text, word[0..text.len]) |a, b| if (types.lower(a) != b) return false;
+    return true;
+}
+
+/// PostgreSQL boolin: unique prefixes of true/false/yes/no, on/off (two
+/// characters at least), 1 and 0, case-insensitive, whitespace trimmed.
+pub fn parseBoolean(input: []const u8) Error!bool {
+    const text = trim(input);
+    if (text.len == 0) return error.InvalidTextRepresentation;
+    switch (types.lower(text[0])) {
+        't' => if (prefixOf(text, "true")) return true,
+        'f' => if (prefixOf(text, "false")) return false,
+        'y' => if (prefixOf(text, "yes")) return true,
+        'n' => if (prefixOf(text, "no")) return false,
+        'o' => if (text.len >= 2) {
+            if (prefixOf(text, "on")) return true;
+            if (prefixOf(text, "off")) return false;
+        },
+        '1' => if (text.len == 1) return true,
+        '0' => if (text.len == 1) return false,
+        else => {},
+    }
+    return error.InvalidTextRepresentation;
+}
+
+pub fn checkRange(value: i64, ty: ast.Type) Error!i64 {
+    if (ty == .int4 and (value < -2147483648 or value > 2147483647)) return error.IntegerOverflow;
+    if (ty == .int2 and (value < -32768 or value > 32767)) return error.NumericValueOutOfRange;
+    return value;
+}
+
+pub fn arithmetic(op: ast.Op, ty: ast.Type, left: i64, right: i64) Error!i64 {
+    const value: i64 = switch (op) {
+        .add => blk: {
+            const sum = @addWithOverflow(left, right);
+            if (sum[1] != 0) return error.IntegerOverflow;
+            break :blk sum[0];
+        },
+        .sub => blk: {
+            const difference = @subWithOverflow(left, right);
+            if (difference[1] != 0) return error.IntegerOverflow;
+            break :blk difference[0];
+        },
+        .mul => blk: {
+            const product = @mulWithOverflow(left, right);
+            if (product[1] != 0) return error.IntegerOverflow;
+            break :blk product[0];
+        },
+        .div => blk: {
+            if (right == 0) return error.DivisionByZero;
+            if (right == -1) {
+                if (left == -9223372036854775808) return error.IntegerOverflow;
+                break :blk -left;
+            }
+            break :blk @divTrunc(left, right);
+        },
+        .mod => blk: {
+            if (right == 0) return error.DivisionByZero;
+            if (right == -1) break :blk 0;
+            break :blk @rem(left, right);
+        },
+        else => unreachable,
+    };
+    return checkRange(value, ty);
+}
+
+/// int2/int4/int8 bitwise operators. Shift counts are masked to the
+/// operand width as on x86-64/AArch64 PostgreSQL builds (C shifts of the
+/// promoted int, then truncation for int2); bits shifted out are lost.
+pub fn bitwise(op: ast.Op, ty: ast.Type, left: i64, right: i64) i64 {
+    return switch (op) {
+        .bit_and => left & right,
+        .bit_or => left | right,
+        .bit_xor => left ^ right,
+        .shift_left, .shift_right => if (ty == .int8) blk: {
+            const count: u6 = @intCast(right & 63);
+            break :blk if (op == .shift_left) left << count else left >> count;
+        } else blk: {
+            const count: u5 = @intCast(right & 31);
+            const narrow: i32 = @intCast(left);
+            const shifted: i32 = if (op == .shift_left) narrow << count else narrow >> count;
+            break :blk if (ty == .int2) @as(i16, @truncate(shifted)) else shifted;
+        },
+        else => unreachable,
+    };
+}
+
+fn utf8Length(byte: u8) usize {
+    if (byte < 0xc0) return 1;
+    if (byte < 0xe0) return 2;
+    if (byte < 0xf0) return 3;
+    return 4;
+}
+
+/// LIKE/ILIKE with PostgreSQL's default backslash escape.
+pub fn like(text: []const u8, pattern: []const u8, insensitive: bool) Error!bool {
+    return likeEscape(text, pattern, "\\", insensitive);
+}
+
+pub fn validateLikeEscape(escape: []const u8) Error!void {
+    if (escape.len == 0) return;
+    if (escape.len > 4) return error.InvalidEscapeSequence;
+    // This input is exactly one scalar, not an arbitrary UTF-8 buffer.
+    // Validate its lead/length before decoding so malformed input cannot reach
+    // a decoder assertion. Scalar decoding also works on native SB0 backends
+    // without the whole-buffer validator's vector reduction.
+    const unicode = @import("std").unicode;
+    const width = unicode.utf8ByteSequenceLength(escape[0]) catch return error.InvalidEscapeSequence;
+    if (width != escape.len) return error.InvalidEscapeSequence;
+    _ = unicode.utf8Decode(escape) catch return error.InvalidEscapeSequence;
+}
+
+fn escapeAt(pattern: []const u8, at: usize, escape: []const u8) bool {
+    return escape.len != 0 and escape.len <= pattern.len - at and @import("std").mem.eql(u8, pattern[at..][0..escape.len], escape);
+}
+
+/// Empty disables escaping; otherwise escape is exactly one UTF-8 character.
+/// Matching uses constant scratch and scans the original pattern directly.
+pub fn likeEscape(text: []const u8, pattern: []const u8, escape: []const u8, insensitive: bool) Error!bool {
+    try validateLikeEscape(escape);
+    return likeMatch(text, pattern, escape, insensitive, false, null);
+}
+
+/// `ascii`: ILIKE under the C ctype of a "C", "POSIX" or ucs_basic
+/// collation (B11 wave 6): lower() leaves non-ASCII characters alone.
+fn likeMatch(text: []const u8, pattern: []const u8, escape: []const u8, insensitive: bool, ascii: bool, control: ?*types.ExecutionControl) Error!bool {
+    var t: usize = 0;
+    var p: usize = 0;
+    var star_p: ?usize = null;
+    var star_t: usize = 0;
+    while (t < text.len) {
+        if (control) |active| try active.checkpoint();
+        if (p < pattern.len) {
+            const escaped = escapeAt(pattern, p, escape);
+            const byte = pattern[p];
+            if (!escaped and byte == '%') {
+                p += 1;
+                // Collapse wildcard runs. A following trailing escape is an
+                // error even when these underscores consumed the remaining text.
+                while (p < pattern.len and !escapeAt(pattern, p, escape)) {
+                    if (control) |active| try active.checkpoint();
+                    if (pattern[p] == '%') { p += 1; continue; }
+                    if (pattern[p] != '_') break;
+                    if (t == text.len) return false;
+                    t += @min(utf8Length(text[t]), text.len - t);
+                    p += 1;
+                }
+                if (p == pattern.len) return true;
+                if (escapeAt(pattern, p, escape) and p + escape.len == pattern.len) return error.InvalidEscapeSequence;
+                star_p = p;
+                star_t = t;
+                continue;
+            }
+            if (!escaped and byte == '_') {
+                t += @min(utf8Length(text[t]), text.len - t);
+                p += 1;
+                continue;
+            }
+            const literal_at = p + (if (escaped) escape.len else 0);
+            if (literal_at == pattern.len) return error.InvalidEscapeSequence;
+            const literal_width = @min(utf8Length(pattern[literal_at]), pattern.len - literal_at);
+            const text_width = @min(utf8Length(text[t]), text.len - t);
+            // ILIKE compares lower() of both sides (C.UTF-8 towlower, one
+            // character for one, so per character is the same).
+            const matched = if (insensitive and literal_width == 1 and text_width == 1)
+                types.lower(pattern[literal_at]) == types.lower(text[t])
+            else if (insensitive and ascii)
+                text_width == literal_width and @import("std").mem.eql(u8, pattern[literal_at..][0..literal_width], text[t..][0..text_width])
+            else if (insensitive)
+                unicode_case.toLower(regex.decode(pattern, literal_at).cp) == unicode_case.toLower(regex.decode(text, t).cp)
+            else text_width == literal_width and @import("std").mem.eql(u8, pattern[literal_at..][0..literal_width], text[t..][0..text_width]);
+            if (matched) {
+                p = literal_at + literal_width;
+                t += text_width;
+                continue;
+            }
+        }
+        const resume_at = star_p orelse return false;
+        if (star_t == text.len) return false;
+        star_t += @min(utf8Length(text[star_t]), text.len - star_t);
+        t = star_t;
+        p = resume_at;
+    }
+    // Reaching the end of text does not examine a later trailing escape.
+    while (p < pattern.len and pattern[p] == '%' and !escapeAt(pattern, p, escape)) {
+        if (control) |active| try active.checkpoint();
+        p += 1;
+    }
+    return p == pattern.len;
+}
+
+pub fn Eval(comptime config: types.Config) type {
+    const V = types.Values(config);
+    const Ast = ast.Ast(config);
+    const Io = value_module.Io(config);
+    const J = Io.Documents;
+    return struct {
+        pub const Row = [config.columns]V.Cell;
+        pub const Session = value_module.Session;
+
+
+        /// Evaluates a subquery node (scalar value, or a boolean/NULL for
+        /// EXISTS and IN) for the general query engine.
+        pub const Hook = struct {
+            ptr: *anyopaque,
+            run: *const fn (ptr: *anyopaque, ctx: *const Context, id: u16) Error!V.Cell,
+        };
+
+        pub const Context = struct {
+            source: []const u8,
+            pool: *const Ast.Pool,
+            /// Single-table row (simple SELECT and DML): relation 0.
+            row: ?*const Row = null,
+            grouping_mask:u64=0,
+            session: *const Session = &value_module.default_session,
+            /// General engine: one row per FROM item plus the grouped row
+            /// (ast.groupRelation); null is a NULL-extended row.
+            tuple: [config.relations + 1]?[*]const V.Cell = @splat(null),
+            /// Enclosing block's context (correlated columns, `level` > 0).
+            outer: ?*const Context = null,
+            hook: ?*const Hook = null,
+            /// Routine frame (B11 wave 3) read by routine_param nodes; the
+            /// innermost context with one wins, else Session.routine_frame.
+            frame: ?*const Frame = null,
+            /// The current value of each set-returning call of the select
+            /// list (ProjectSet; B11 wave 5 composite lane): Exec.projectSets.
+            set_values: []const SetValue = &.{},
+            /// The value a chain has reached, read by the chain_carry leaf
+            /// its next run starts from (evalChain).
+            carry: ?*const V.Cell = null,
+        };
+
+        /// A set-returning call node and its value for the current row.
+        pub const SetValue = struct { node: u16, value: *const V.Cell };
+
+        /// Values of a running routine: parameters / PL/pgSQL variables and
+        /// the NEW and OLD rows of a trigger (null: a NULL record).
+        pub const Frame = struct {
+            cells: [*]const V.Cell,
+            count: usize = 0,
+            new: ?*const Row = null,
+            old: ?*const Row = null,
+        };
+
+        fn routineFrame(ctx: *const Context) ?*const Frame {
+            var current: ?*const Context = ctx;
+            while (current) |entry| : (current = entry.outer) {
+                if (entry.frame) |frame| return frame;
+            }
+            const shared = ctx.session.routine_frame orelse return null;
+            return @ptrCast(@alignCast(shared));
+        }
+
+        fn routineValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const frame = routineFrame(ctx) orelse return error.UnsupportedStatement;
+            switch (n.relation) {
+                0 => {
+                    if (n.integer < 0 or n.integer >= frame.count) return error.UnsupportedStatement;
+                    return frame.cells[@intCast(n.integer)];
+                },
+                1 => return if (frame.new) |row| row[n.column] else .null_value,
+                else => return if (frame.old) |row| row[n.column] else .null_value,
+            }
+        }
+
+        /// A user function call through the session's routine hook; every
+        /// argument is evaluated once, left to right.
+        fn routineCall(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            try stack_guard.check();
+            const hook = ctx.session.routines orelse return error.UnsupportedStatement;
+            var args: [config.routine_args]V.Cell = undefined;
+            var count: usize = 0;
+            // Inputs taking their DEFAULT (B11 wave 4), evaluated by the hook.
+            var defaulted: u64 = 0;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == args.len or count == 64) return error.ColumnCapacity;
+                if (node(ctx, item).kind == .default_value) {
+                    defaulted |= @as(u64, 1) << @intCast(count);
+                    args[count] = .null_value;
+                } else args[count] = try eval(ctx, item);
+                count += 1;
+            }
+            var out: V.Cell = .null_value;
+            if (n.c != none) {
+                // An inlined SQL body (B11 wave 4): its plan runs as a
+                // correlated scalar subquery over the arguments' frame.
+                const prepare = hook.prepare orelse return error.UnsupportedStatement;
+                if (!try prepare(hook.ptr, @intCast(n.integer), &args, count, defaulted)) return .null_value;
+                // Without a subquery runner (the row paths of INSERT /
+                // UPDATE / DELETE) the body runs as nested statements under
+                // the same snapshot rules (B11 wave 4).
+                const run = ctx.hook orelse {
+                    try hook.call(hook.ptr, @intCast(n.integer), &args, count, &out);
+                    return out;
+                };
+                const frame: Frame = .{ .cells = &args, .count = count };
+                var inner = ctx.*;
+                inner.frame = &frame;
+                return run.run(run.ptr, &inner, n.c);
+            }
+            if (defaulted != 0) {
+                const call = hook.call_defaults orelse return error.UnsupportedStatement;
+                try call(hook.ptr, @intCast(n.integer), &args, count, defaulted, &out);
+            } else try hook.call(hook.ptr, @intCast(n.integer), &args, count, &out);
+            return out;
+        }
+
+        const null_cell: V.Cell = .null_value;
+
+        inline fn columnOwner(ctx: *const Context, n: *const ast.Node) *const Context {
+            var owner = ctx;
+            var level = n.level;
+            while (level != 0) : (level -= 1) owner = owner.outer.?;
+            return owner;
+        }
+
+        pub fn columnRef(ctx: *const Context, n: *const ast.Node) *const V.Cell {
+            const owner = columnOwner(ctx, n);
+            if (owner.row) |row| if (n.relation == 0) return &row[n.column];
+            const base = owner.tuple[n.relation] orelse return &null_cell;
+            return &base[n.column];
+        }
+
+        pub fn textCell(bytes: []const u8) Error!V.Cell {
+            if (bytes.len > config.text_bytes) return error.TextCapacity;
+            var text: V.Text = .{ .len = bytes.len };
+            @memcpy(text.bytes[0..bytes.len], bytes);
+            return .{ .text = text };
+        }
+
+        /// Definitions usually fit inline. Wider definitions use only the
+        /// caller's value region and retain its ordinary exhaustion semantics.
+        pub fn renderCatalogDefinition(ptr: *anyopaque, definition: *const fn (*anyopaque, u32, bool, []u8) Error!?usize, oid: u32, pretty: bool, values: ?*types.ValueBytes) Error!V.Cell {
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (definition(ptr, oid, pretty, &buffer) catch |err| {
+                if (err != error.TextCapacity) return err;
+                const region = values orelse return err;
+                const available = region.available();
+                const used = (definition(ptr, oid, pretty, available) catch |wide_err|
+                    return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                region.used += used;
+                return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+            }) orelse return .null_value;
+            return textCell(buffer[0..length]);
+        }
+
+        fn digitsCell(value: i64) Error!V.Cell {
+            var buffer: [24]u8 = undefined;
+            var index: usize = buffer.len;
+            var magnitude: u64 = if (value < 0) @as(u64, @bitCast(-%value)) else @intCast(value);
+            while (true) {
+                index -= 1;
+                buffer[index] = @intCast('0' + magnitude % 10);
+                magnitude /= 10;
+                if (magnitude == 0) break;
+            }
+            if (value < 0) {
+                index -= 1;
+                buffer[index] = '-';
+            }
+            return textCell(buffer[index..]);
+        }
+
+        /// A user type's name through the catalog hook (its own frame).
+        noinline fn userTypeName(ctx: *const Context, oid: u32) Error!?V.Cell {
+            const hook = ctx.session.sequences orelse return null;
+            const name = hook.type_name orelse return null;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (try name(hook.ptr, oid, &buffer)) orelse return null;
+            return try textCell(buffer[0..length]);
+        }
+
+        /// format_type(oid, typmod): the SQL spelling with NUMERIC(p,s) and
+        /// TIMESTAMP[TZ](p) modifiers; `???` for an unknown OID.
+        fn formatType(oid: i64, modifier: ?i64, quote_all: bool) Error!V.Cell {
+            const data_type = if (oid >= 0 and oid <= 0xffffffff) types.typeFromOid(@intCast(oid)) else null;
+            const known = data_type orelse return textCell("???");
+            if (types.elementData(known)) |element| {
+                // An array: its element type (with the typmod) and `[]`.
+                var inner = try formatType(types.typeOid(element), modifier, quote_all);
+                if (inner.text.len + 2 > config.text_bytes) return error.TextCapacity;
+                @memcpy(inner.text.bytes[inner.text.len..][0..2], "[]");
+                inner.text.len += 2;
+                return inner;
+            }
+            var buffer: [64]u8 = undefined;
+            var at: usize = 0;
+            const typmod = modifier orelse -1;
+            const append = struct {
+                fn f(out: *[64]u8, position: *usize, bytes: []const u8) void {
+                    @memcpy(out[position.*..][0..bytes.len], bytes);
+                    position.* += bytes.len;
+                }
+            }.f;
+            const number = struct {
+                fn f(out: *[64]u8, position: *usize, value: i64) void {
+                    var digits: [24]u8 = undefined;
+                    var index: usize = digits.len;
+                    if (value < 0) {
+                        out[position.*] = '-';
+                        position.* += 1;
+                    }
+                    var magnitude: u64 = @abs(value);
+                    while (true) {
+                        index -= 1;
+                        digits[index] = @intCast('0' + magnitude % 10);
+                        magnitude /= 10;
+                        if (magnitude == 0) break;
+                    }
+                    append(out, position, digits[index..]);
+                }
+            }.f;
+            switch (known) {
+                .numeric => if (typmod >= 4) {
+                    const packed_value = typmod - 4;
+                    append(&buffer, &at, "numeric(");
+                    number(&buffer, &at, (packed_value >> 16) & 0xffff);
+                    append(&buffer, &at, ",");
+                    // An 11-bit signed scale (B12 wave 7, RB-25).
+                    number(&buffer, &at, ((packed_value & 0x7ff) ^ 1024) - 1024);
+                    append(&buffer, &at, ")");
+                    return textCell(buffer[0..at]);
+                },
+                .timestamp, .timestamptz => if (typmod >= 0) {
+                    append(&buffer, &at, "timestamp(");
+                    number(&buffer, &at, typmod);
+                    append(&buffer, &at, if (known == .timestamp) ") without time zone" else ") with time zone");
+                    return textCell(buffer[0..at]);
+                },
+                .time, .timetz => if (typmod >= 0) {
+                    append(&buffer, &at, "time(");
+                    number(&buffer, &at, typmod);
+                    append(&buffer, &at, if (known == .time) ") without time zone" else ") with time zone");
+                    return textCell(buffer[0..at]);
+                },
+                .interval => if (typmod >= 0) {
+                    // intervaltypmodout: "interval year to month", "interval(3)".
+                    append(&buffer, &at, "interval");
+                    var qualifier: [32]u8 = undefined;
+                    append(&buffer, &at, interval_text.typmodText(@intCast(typmod), &qualifier));
+                    return textCell(buffer[0..at]);
+                },
+                .bit, .varbit => if (typmod > 0) {
+                    append(&buffer, &at, if (known == .bit) "bit(" else "bit varying(");
+                    number(&buffer, &at, typmod);
+                    append(&buffer, &at, ")");
+                    return textCell(buffer[0..at]);
+                },
+                .varchar, .bpchar => if (typmod > 4) {
+                    append(&buffer, &at, if (known == .varchar) "character varying(" else "character(");
+                    number(&buffer, &at, typmod - 4);
+                    append(&buffer, &at, ")");
+                    return textCell(buffer[0..at]);
+                },
+                else => {},
+            }
+            // The SQL-standard spellings are grammar productions. Other
+            // built-ins use their catalog names, including forced quoting.
+            const catalog_name = switch (known) {
+                .boolean, .smallint, .integer32, .integer, .real, .double, .numeric, .interval, .time, .timetz,
+                .timestamp, .timestamptz, .varbit, .varchar, .json, .pg_internal_char => false,
+                .bit, .bpchar => modifier != null,
+                else => true,
+            };
+            if (!catalog_name) return textCell(types.sqlTypeName(known));
+            const name = types.typeInfo(known).name;
+            if (!quote_all and known != .bit) return textCell(name);
+            append(&buffer, &at, "\"");
+            append(&buffer, &at, name);
+            append(&buffer, &at, "\"");
+            return textCell(buffer[0..at]);
+        }
+
+        fn aclDefault(ctx: *const Context, kind: u8, owner: u32) Error!V.Cell {
+            const Acl = @import("catalog_acl.sig").Acl(V);
+            const privileges = switch (kind) {
+                'c' => return Acl.empty(),
+                'd' => "CTc",
+                'f' => "X",
+                'T', 'l' => "U",
+                'n' => "UC",
+                'r' => "arwdDxt",
+                's' => "rwU",
+                't' => "C",
+                'F', 'S' => "U",
+                'L' => "rw",
+                'p' => "sA",
+                else => return error.UnsupportedStatement,
+            };
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const get_name = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [64]u8 = undefined;
+            const used = try get_name(hook.ptr, .role_name, owner, 0, 0, &buffer);
+            const name = if (used) |len| buffer[0..len] else @import("std").fmt.bufPrint(&buffer, "{d}", .{owner}) catch unreachable;
+            const public: ?[]const u8 = switch (kind) {
+                'd' => "Tc",
+                'f', 'T', 'l' => privileges,
+                else => null,
+            };
+            return Acl.catalogDefaults(name, privileges, public, ctx.session.value_bytes);
+        }
+
+        /// Discovery functions and regclass/regtype conversions (design Ã‚Â§4.10).
+        fn currentSchemas(ctx: *const Context, implicit: bool) Error!V.Cell {
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const read = hook.schema_path orelse return error.UnsupportedStatement;
+            var names: [value_module.schema_path_names][]const u8 = undefined;
+            const count = read(hook.ptr, implicit, &names);
+            var result: V.Text = .{};
+            var writer = try V.Arrays.Writer.begin(&result, &.{
+                .element = .name, .ndim = if (count == 0) 0 else 1,
+                .dims = .{ @intCast(count), 0, 0, 0, 0, 0 },
+            });
+            for (names[0..count]) |name| {
+                const cell = try textCell(name);
+                try writer.append(&cell);
+            }
+            return .{ .array = result };
+        }
+
+        // PostgreSQL encoding IDs describe names independently of conversion support.
+        const encoding_names = [_][]const u8{
+            "SQL_ASCII", "EUC_JP", "EUC_CN", "EUC_KR", "EUC_TW", "EUC_JIS_2004", "UTF8", "MULE_INTERNAL",
+            "LATIN1", "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10",
+            "WIN1256", "WIN1258", "WIN866", "WIN874", "KOI8R", "WIN1251", "WIN1252",
+            "ISO_8859_5", "ISO_8859_6", "ISO_8859_7", "ISO_8859_8", "WIN1250",
+            "WIN1253", "WIN1254", "WIN1255", "WIN1257", "KOI8U", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB", "SHIFT_JIS_2004",
+        };
+
+        fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            switch (n.func) {
+                .current_database => return textCell(ctx.session.database),
+                .version => return switch (ctx.session.postgres_version_num) {
+                    160000 => textCell(catalog.pg16_version_text),
+                    180007 => textCell(catalog.version_text),
+                    else => error.InvalidParameterValue,
+                },
+                // The first schema of the search path (ddl-dml, wave 4).
+                .current_schema => {
+                    const hook = ctx.session.sequences orelse return if (ctx.session.public_schema_on_path) textCell("public") else .null_value;
+                    const read = hook.schema_path orelse return if (ctx.session.public_schema_on_path) textCell("public") else .null_value;
+                    var names: [value_module.schema_path_names][]const u8 = undefined;
+                    return if (read(hook.ptr, false, &names) == 0) .null_value else textCell(names[0]);
+                },
+                else => {},
+            }
+            const first = try eval(ctx, n.b);
+            if (first == .null_value) return .null_value;
+            switch (n.func) {
+                .current_schemas => return currentSchemas(ctx, first.boolean),
+                .pg_encoding_to_char => {
+                    const id = first.integer;
+                    return textCell(if (id >= 0 and id < encoding_names.len) encoding_names[@intCast(id)] else "");
+                },
+                .acldefault => {
+                    const owner = try eval(ctx, node(ctx, n.b).next);
+                    if (owner == .null_value) return .null_value;
+                    return aclDefault(ctx, first.pg_internal_char, @intCast(owner.integer));
+                },
+                .pg_get_userbyid => {
+                    const role: u32 = @intCast(first.integer);
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const get_name = hook.catalog_text orelse return error.UnsupportedStatement;
+                    var buffer: [64]u8 = undefined;
+                    if (try get_name(hook.ptr, .role_name, role, 0, 0, &buffer)) |used| {
+                        return textCell(buffer[0..used]);
+                    }
+                    const unknown = @import("std").fmt.bufPrint(&buffer, "unknown (OID={d})", .{role}) catch unreachable;
+                    return textCell(unknown);
+                },
+                .pg_tablespace_location => return switch (first.integer) {
+                    0, catalog.default_tablespace, catalog.global_tablespace => textCell(""),
+                    else => error.UndefinedFile,
+                },
+                .pg_table_is_visible => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const visible = hook.relation_visible orelse return error.UnsupportedStatement;
+                    return if (visible(hook.ptr, @intCast(first.integer))) |found| boolCell(found) else .null_value;
+                },
+                .pg_function_is_visible => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const visible = hook.function_visible orelse return error.UnsupportedStatement;
+                    return if (visible(hook.ptr, @intCast(first.integer))) |found| boolCell(found) else .null_value;
+                },
+                .pg_type_is_visible => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const visible = hook.type_visible orelse return error.UnsupportedStatement;
+                    return if (visible(hook.ptr, @intCast(first.integer & 0xffff_ffff))) |found| boolCell(found) else .null_value;
+                },
+                .to_regtype, .regtype_in => {
+                    if (types.typeByName(first.text.slice())) |data_type| return .{ .integer = types.typeOid(data_type) };
+                    // A user type (composite lane).
+                    if (ctx.session.sequences) |hook| if (hook.type_oid) |lookup| {
+                        const found = lookup(hook.ptr, first.text.slice()) catch |err| {
+                            if (n.func == .to_regtype) return .null_value;
+                            return err;
+                        };
+                        if (found) |oid| return .{ .integer = oid };
+                    };
+                    if (n.func == .to_regtype) return .null_value;
+                    return error.UndefinedObject;
+                },
+                .to_regproc => {
+                    const oid = (try value_module.routineOid(ctx.session, first.text.slice(), false)) orelse return .null_value;
+                    return .{ .regproc = oid };
+                },
+                .to_regclass, .regclass_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const oid = try hook.call(hook.ptr, .regclass, first.text.slice(), 0, 0, n.func == .regclass_in);
+                    if (oid < 0) return .null_value;
+                    return .{ .integer = oid };
+                },
+                .to_regnamespace, .regnamespace_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.namespace_lookup orelse return error.UnsupportedStatement;
+                    const oid = try lookup(hook.ptr, first.text.slice(), n.func == .regnamespace_in) orelse return .null_value;
+                    return .{ .integer = oid };
+                },
+                .regtype_out => {
+                    const data_type = if (first.integer >= 0 and first.integer <= 0xffffffff) types.typeFromOid(@intCast(first.integer)) else null;
+                    if (data_type != null) return formatType(first.integer, null, ctx.session.quote_all_identifiers);
+                    if (first.integer >= 0 and first.integer <= 0xffffffff) if (ctx.session.sequences) |hook| if (hook.type_name) |name| {
+                        var buffer: [config.text_bytes]u8 = undefined;
+                        if (try name(hook.ptr, @intCast(first.integer), &buffer)) |length| return textCell(buffer[0..length]);
+                    };
+                    return digitsCell(first.integer);
+                },
+                .regclass_out => {
+                    if (first.integer == 0) return textCell("-");
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    if (first.integer >= 0 and first.integer <= 0xffffffff) {
+                        const oid: u32 = @intCast(first.integer);
+                        if (hook.relation_display_name) |display_name| {
+                            var buffer: [config.text_bytes]u8 = undefined;
+                            if (try display_name(hook.ptr, oid, &buffer)) |length| return textCell(buffer[0..length]);
+                        } else {
+                            var buffer: [64]u8 = undefined;
+                            if (hook.relation_name(hook.ptr, oid, &buffer)) |length| return textCell(buffer[0..length]);
+                        }
+                    }
+                    return digitsCell(first.integer);
+                },
+                .to_regprocedure, .regprocedure_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.procedure_lookup orelse return error.UnsupportedStatement;
+                    const oid = try lookup(hook.ptr, first.text.slice(), n.func == .regprocedure_in) orelse return .null_value;
+                    return .{ .integer = oid };
+                },
+                .regprocedure_out => {
+                    if (first.integer == 0) return textCell("-");
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const name = hook.procedure_name orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
+                    const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    return textCell(buffer[0..length]);
+                },
+                .regnamespace_out => {
+                    if (first.integer == 0) return textCell("-");
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const name = hook.namespace_name orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    return textCell(buffer[0..length]);
+                },
+                .format_type => {
+                    const second = try eval(ctx, ctx.pool.nodes[n.b].next);
+                    // A user type, a table's row type (records lane) or a
+                    // catalog type by name (B11 wave 6, catalog lane).
+                    if (first.integer >= 0 and first.integer <= 0xffffffff and types.typeFromOid(@intCast(first.integer)) == null) {
+                        const oid: u32 = @intCast(first.integer);
+                        if (try userTypeName(ctx, oid)) |cell| return cell;
+                        if (types.regtypeName(oid)) |name| if (oid != 0) return textCell(name);
+                    }
+                    return formatType(first.integer, if (second == .null_value) null else second.integer, ctx.session.quote_all_identifiers);
+                },
+                .pg_get_expr => return nodeTreeExpression(ctx, n, first),
+                .pg_get_indexdef => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const definition = hook.index_definition orelse return error.UnsupportedStatement;
+                    const second = node(ctx, n.b).next;
+                    var column: i32 = 0;
+                    var pretty = false;
+                    if (second != none) {
+                        const column_value = try eval(ctx, second);
+                        const pretty_value = try eval(ctx, node(ctx, second).next);
+                        if (column_value == .null_value or pretty_value == .null_value) return .null_value;
+                        column = @intCast(column_value.integer);
+                        pretty = pretty_value.boolean;
+                    }
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    const oid: u32 = @intCast(first.integer);
+                    const length = (definition(hook.ptr, oid, column, pretty, &buffer) catch |err| {
+                        // Wider than a text cell: the statement's value
+                        // region, 54000 only beyond it.
+                        if (err != error.TextCapacity) return err;
+                        const region = ctx.session.value_bytes orelse return err;
+                        const available = region.available();
+                        const used = (definition(hook.ptr, oid, column, pretty, available) catch |wide_err|
+                            return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                        region.used += used;
+                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                    }) orelse return .null_value;
+                    return textCell(buffer[0..length]);
+                },
+                .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const definition = (switch (n.func) {
+                        .pg_get_triggerdef => hook.trigger_definition,
+                        .pg_get_ruledef => hook.rule_definition,
+                        .pg_get_viewdef => hook.view_definition,
+                        else => hook.constraint_definition,
+                    }) orelse return error.UnsupportedStatement;
+                    const second = node(ctx, n.b).next;
+                    const pretty = if (second == none) V.Cell{ .boolean = false } else try eval(ctx, second);
+                    if (pretty == .null_value) return .null_value;
+                    return renderCatalogDefinition(hook.ptr, definition, @intCast(first.integer), pretty.boolean, ctx.session.value_bytes);
+                },
+                .pg_get_statisticsobjdef_columns, .pg_get_partkeydef => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const render = if (n.func == .pg_get_partkeydef) hook.partition_key_definition else hook.statistics_columns;
+                    const definition = render orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    const length = try definition(hook.ptr, @intCast(first.integer), &buffer) orelse return .null_value;
+                    return textCell(buffer[0..length]);
+                },
+                .pg_relation_is_publishable => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const publishable = hook.relation_publishable orelse return error.UnsupportedStatement;
+                    return .{ .boolean = publishable(hook.ptr, @intCast(first.integer)) orelse return .null_value };
+                },
+                else => unreachable,
+            }
+        }
+
+        /// Comments and role names through the session's catalog hook (B11
+        /// wave 3). obj_description(oid) matches any catalog; the two-argument
+        /// forms name the catalog (pg_class, pg_namespace, ...). Strict.
+        fn objectText(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const found = switch (n.func) {
+                .current_user, .session_user => try text_fn(hook.ptr, .role_name, if (n.func == .current_user) ctx.session.role else ctx.session.session_role, 0, 0, &buffer),
+                else => blk: {
+                    const first = try eval(ctx, n.b);
+                    if (first == .null_value) return .null_value;
+                    if (first.integer < 0 or first.integer > 0xffffffff) return .null_value;
+                    const object: u32 = @intCast(first.integer);
+                    const second_id = node(ctx, n.b).next;
+                    if (second_id == none) break :blk try text_fn(hook.ptr, .description, object, 0, 0, &buffer);
+                    const second = try eval(ctx, second_id);
+                    if (second == .null_value) return .null_value;
+                    switch (n.func) {
+                        .col_description => {
+                            if (second.integer < 0 or second.integer > 0x7fffffff) return .null_value;
+                            break :blk try text_fn(hook.ptr, .description, object, 1259, @intCast(second.integer), &buffer);
+                        },
+                        else => {
+                            const classoid = catalogClass(second.text.slice()) orelse return .null_value;
+                            break :blk try text_fn(hook.ptr, if (n.func == .shobj_description) .shared_description else .description, object, classoid, 0, &buffer);
+                        },
+                    }
+                },
+            };
+            const length = found orelse return .null_value;
+            return textCell(buffer[0..length]);
+        }
+
+        /// has_*_privilege / pg_has_role through the session's catalog hook
+        /// (privileges lane). Strict: a NULL argument gives NULL.
+        fn privilegeInquiry(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const check = hook.privilege orelse return error.UnsupportedStatement;
+            var cells: [4]V.Cell = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none and count < cells.len) : (item = node(ctx, item).next) {
+                cells[count] = try eval(ctx, item);
+                if (cells[count] == .null_value) return .null_value;
+                count += 1;
+            }
+            const base: usize = if (n.func == .has_column_privilege) 3 else 2;
+            if (count < base) return error.UndefinedFunction;
+            const first: usize = count - base;
+            const subject = struct {
+                fn of(cell: *const V.Cell, numeric: bool) value_module.PrivilegeSubject {
+                    return if (numeric) .{ .oid = cell.integer } else .{ .name = cell.text.slice() };
+                }
+            };
+            const numbers: u64 = @bitCast(n.integer);
+            var request: value_module.PrivilegeRequest = .{
+                .inquiry = switch (n.func) {
+                    .has_table_privilege => .table,
+                    .has_column_privilege => .column,
+                    .has_any_column_privilege => .any_column,
+                    .has_schema_privilege => .schema,
+                    .has_sequence_privilege => .sequence,
+                    .has_type_privilege => .type_usage,
+                    .has_database_privilege => .database,
+                    .has_function_privilege => .function,
+                    .has_language_privilege => .language,
+                    .has_foreign_data_wrapper_privilege => .foreign_data_wrapper,
+                    .has_server_privilege => .server,
+                    .has_tablespace_privilege => .tablespace,
+                    .has_parameter_privilege => .parameter,
+                    .has_largeobject_privilege => .large_object,
+                    else => .role,
+                },
+                .object = subject.of(&cells[first], numbers & (@as(u64, 1) << @intCast(first)) != 0),
+                .privileges = cells[count - 1].text.slice(),
+            };
+            if (first == 1) request.user = subject.of(&cells[0], numbers & 1 != 0);
+            if (n.func == .has_column_privilege) request.column = subject.of(&cells[first + 1], numbers & (@as(u64, 1) << @intCast(first + 1)) != 0);
+            const verdict = (try check(hook.ptr, &request)) orelse return .null_value;
+            return .{ .boolean = verdict };
+        }
+
+        /// The catalog OID named by obj_description's second argument.
+        fn catalogClass(name: []const u8) ?u32 {
+            const names = [_][]const u8{ "pg_class", "pg_namespace", "pg_authid", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_publication", "pg_policy", "pg_largeobject", "pg_collation" };
+            const oids = [_]u32{ 1259, 2615, 1260, 2328, 1417, 6104, 3256, 2613, 3456 };
+            for (names, oids) |known, oid| if (types.same(known, name)) return oid;
+            return null;
+        }
+
+        /// nextval/currval/setval/lastval and identity defaults through the
+        /// session's sequence hook (strict: a NULL argument gives NULL).
+        fn mysqlDateAdd(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const base = try eval(ctx, n.b);
+            const amount = try eval(ctx, node(ctx, n.b).next);
+            if (base == .null_value or amount == .null_value) return .null_value;
+            const days = switch (base) {
+                .date => base.date,
+                .text, .bpchar => blk: {
+                    const text = if (base == .text) base.text.slice() else base.bpchar.slice();
+                    if (text.len != 10 or text[4] != '-' or text[7] != '-') return error.UnsupportedStatement;
+                    for (text, 0..) |byte, index| {
+                        if (index != 4 and index != 7 and (byte < '0' or byte > '9')) return error.UnsupportedStatement;
+                    }
+                    if (types.same(text[0..4], "0000")) return error.UnsupportedStatement;
+                    break :blk temporal.parseDate(text) catch return .null_value;
+                },
+                else => unreachable,
+            };
+            const earliest = temporal.dateOf(1, 1, 1);
+            const latest = temporal.dateOf(9999, 12, 31);
+            if (days < earliest or days > latest) return error.UnsupportedStatement;
+            const result = if (n.integer == 0)
+                temporal.datePlusDays(days, amount.integer) catch return .null_value
+            else blk: {
+                if (amount.integer < -120000 or amount.integer > 120000) return .null_value;
+                const stamp = try temporal.dateToTimestamp(days);
+                const shifted = temporal.timestampPlus(stamp, .{ .months = @intCast(amount.integer), .days = 0, .us = 0 }) catch return .null_value;
+                break :blk @as(i32, @intCast(@divFloor(shifted, temporal.usecs_per_day)));
+            };
+            if (result < earliest) return error.UnsupportedStatement;
+            if (result > latest) return .null_value;
+            if (n.ty == .date) return .{ .date = result };
+            var buffer: [10]u8 = undefined;
+            return Io.parse(.bpchar, -1, temporal.formatDate(result, &buffer), ctx.session);
+        }
+
+        fn sequenceValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            switch (n.func) {
+                .lastval => return .{ .integer = try hook.call(hook.ptr, .lastval, "", 0, 0, false) },
+                .identity_next => return .{ .integer = try hook.call(hook.ptr, .identity, "", @intCast(n.integer), n.column, false) },
+                else => {},
+            }
+            const name_cell = try eval(ctx, n.b);
+            if (name_cell == .null_value) return .null_value;
+            // A regclass argument (OID) names the sequence directly.
+            var oid: u32 = 0;
+            var name: []const u8 = "";
+            if (name_cell == .integer) {
+                if (name_cell.integer <= 0 or name_cell.integer > 0xffffffff) return error.TableNotFound;
+                oid = @intCast(name_cell.integer);
+            } else name = name_cell.text.slice();
+            if (n.func == .setval) {
+                const second = ctx.pool.nodes[n.b].next;
+                const amount = try eval(ctx, second);
+                if (amount == .null_value) return .null_value;
+                var called = true;
+                const third = ctx.pool.nodes[second].next;
+                if (third != ast.none) {
+                    const flag = try eval(ctx, third);
+                    if (flag == .null_value) return .null_value;
+                    called = flag.boolean;
+                }
+                return .{ .integer = try hook.call(hook.ptr, .setval, name, oid, amount.integer, called) };
+            }
+            return .{ .integer = try hook.call(hook.ptr, if (n.func == .nextval) .nextval else .currval, name, oid, 0, false) };
+        }
+
+        /// Session functions through the Database's session hook
+        /// (tx-session lane). current_setting and the advisory functions
+        /// are strict; set_config's NULL value resets the setting.
+        fn sessionFunction(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+            var args: [3]V.Cell = @splat(.null_value);
+            var count: usize = 0;
+            var item = n.b;
+            while (item != ast.none and count < args.len) : (item = ctx.pool.nodes[item].next) {
+                args[count] = try eval(ctx, item);
+                count += 1;
+            }
+            var out: V.Text = .{};
+            switch (n.func) {
+                .pg_is_in_recovery => {
+                    const reply = try hook.call(hook.ptr, .recovery_status, "", "", 0, 0, 0, &out.bytes);
+                    return .{ .boolean = reply.integer != 0 };
+                },
+                .pg_backend_pid => {
+                    const reply = try hook.call(hook.ptr, .backend_pid, "", "", 0, 0, 0, &out.bytes);
+                    return .{ .integer = reply.integer };
+                },
+                .pg_cancel_backend, .pg_terminate_backend => {
+                    if (args[0] == .null_value or (count == 2 and args[1] == .null_value)) return .null_value;
+                    // PostgreSQL: "timeout" must not be negative (22003).
+                    if (count == 2 and args[1].integer < 0) {
+                        if (ctx.session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("\"timeout\" must not be negative", .{});
+                        return error.NumericValueOutOfRange;
+                    }
+                    const reply = try hook.call(hook.ptr, if (n.func == .pg_cancel_backend) .cancel_backend else .terminate_backend, "", "", args[0].integer, 0, 0, &out.bytes);
+                    return .{ .boolean = reply.integer != 0 };
+                },
+                .pg_my_temp_schema => {
+                    const reply = try hook.call(hook.ptr, .my_temp_schema, "", "", 0, 0, 0, &out.bytes);
+                    return .{ .integer = reply.integer };
+                },
+                .pg_is_other_temp_schema => {
+                    if (args[0] == .null_value) return .null_value;
+                    const reply = try hook.call(hook.ptr, .other_temp_schema, "", "", args[0].integer, 0, 0, &out.bytes);
+                    return .{ .boolean = reply.integer != 0 };
+                },
+                .current_setting => {
+                    if (args[0] == .null_value or (count == 2 and args[1] == .null_value)) return .null_value;
+                    const missing_ok = count == 2 and args[1].boolean;
+                    const reply = try hook.call(hook.ptr, .current_setting, args[0].text.slice(), "", 0, 0, if (missing_ok) 1 else 0, &out.bytes);
+                    if (reply.null_value) return .null_value;
+                    out.len = reply.len;
+                    return .{ .text = out };
+                },
+                .set_config => {
+                    if (args[0] == .null_value) return error.InvalidParameterValue;
+                    const local = args[2] != .null_value and args[2].boolean;
+                    var flags: u8 = if (local) 1 else 0;
+                    if (args[1] == .null_value) flags |= 2;
+                    const value = if (args[1] == .null_value) "" else args[1].text.slice();
+                    const reply = try hook.call(hook.ptr, .set_config, args[0].text.slice(), value, 0, 0, flags, &out.bytes);
+                    if (reply.null_value) return .null_value;
+                    out.len = reply.len;
+                    return .{ .text = out };
+                },
+                // void results (B11 wave 4): the empty text of void_out.
+                .pg_notify => {
+                    if (args[0] == .null_value) return error.InvalidParameterValue;
+                    const payload = if (args[1] == .null_value) "" else args[1].text.slice();
+                    _ = try hook.call(hook.ptr, .notify, args[0].text.slice(), payload, 0, 0, 0, &out.bytes);
+                    return .{ .text = .{} };
+                },
+                .pg_advisory_unlock_all => {
+                    _ = try hook.call(hook.ptr, .advisory_unlock_all, "", "", 0, 0, 0, &out.bytes);
+                    return .{ .text = .{} };
+                },
+                else => {},
+            }
+            for (args[0..count]) |arg| if (arg == .null_value) return .null_value;
+            var flags: u8 = 0;
+            switch (n.func) {
+                .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock_shared, .pg_advisory_lock_shared, .pg_advisory_xact_lock_shared => flags |= 1,
+                else => {},
+            }
+            switch (n.func) {
+                .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared => flags |= 2,
+                else => {},
+            }
+            if (count == 2) flags |= 4;
+            const kind: value_module.SessionCall = switch (n.func) {
+                .pg_advisory_unlock, .pg_advisory_unlock_shared => .advisory_unlock,
+                .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared => .advisory_lock,
+                else => .advisory_try_lock,
+            };
+            const second: i64 = if (count == 2) args[1].integer else 0;
+            const reply = try hook.call(hook.ptr, kind, "", "", args[0].integer, second, flags, &out.bytes);
+            if (kind == .advisory_lock) return .{ .text = .{} };
+            return .{ .boolean = reply.integer != 0 };
+        }
+
+        pub fn literalText(source: []const u8, quoted: lexer.Quoted) V.Text {
+            // A literal longer than a cell (value-heap lane) is a view of
+            // its statement text: its value when it is raw, else its raw
+            // bytes, which only diagnostics read (literalValue decodes it).
+            if (quoted.len > config.text_bytes) return V.Text.fromValueBytes(source[quoted.start..quoted.end]);
+            var text: V.Text = .{ .len = quoted.len };
+            lexer.decodeQuoted(source, quoted, &text.bytes);
+            return text;
+        }
+
+        /// Whether a literal is longer than a cell (value-heap lane).
+        pub fn longLiteral(quoted: lexer.Quoted) bool {
+            return quoted.len > config.text_bytes;
+        }
+
+        /// A literal's value. One longer than a cell is out of line: raw
+        /// bytes (no doubled quote, escape or continuation) point into the
+        /// statement text, others are decoded into the statement value
+        /// region (value-heap lane).
+        pub fn literalValue(ctx: *const Context, quoted: lexer.Quoted) Error!V.Text {
+            if (quoted.len <= config.text_bytes) return literalText(ctx.source, quoted);
+            if (quoted.end - quoted.start == quoted.len) return V.Text.fromValueBytes(ctx.source[quoted.start..quoted.end]);
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const available = region.available();
+            if (available.len < quoted.len) return error.WorkspaceCapacity;
+            lexer.decodeQuoted(ctx.source, quoted, available[0..quoted.len]);
+            region.used += quoted.len;
+            return V.Text.fromValueBytes(available[0..quoted.len]);
+        }
+
+        pub fn appendCell(text: *V.Text, cell: *const V.Cell, verbose: bool, session: *const Session) Error!void {
+            return Io.appendCell(text, cell, verbose, session);
+        }
+
+        pub fn toText(cell: *const V.Cell, verbose: bool, session: *const Session) Error!V.Cell {
+            return Io.toText(cell, verbose, session);
+        }
+
+        /// CoerceToDomain of a cast's result through the Database (domains
+        /// lane). Without it, only a version-1 domain (`boolean`: its fields
+        /// hold its constraint) checks inline. Out of evalCompound's frame,
+        /// which sits under deep wide-cell call chains.
+        noinline fn coerceToDomain(ctx: *const Context, n: *const ast.Node, converted: *const V.Cell) Error!void {
+            if (ctx.session.domains != null and n.nominal != 0) return value_module.checkDomain(ctx.session, n.nominal, converted);
+            if (!n.boolean) return error.UnsupportedStatement;
+            if (converted.* == .null_value) {
+                if (n.domain_not_null) return error.NotNullViolation;
+            } else if (!n.domain_comparison.accepts(converted.integer, n.integer)) return error.CheckViolation;
+        }
+
+        /// Explicit or assignment cast of a value of type `from`.
+        pub fn cast(cell: V.Cell, from: ast.Type, to: ast.Type, typmod: i32, session: *const Session) Error!V.Cell {
+            return Io.cast(cell, from, to, typmod, session);
+        }
+
+        fn node(ctx: *const Context, id: u16) *const ast.Node {
+            return &ctx.pool.nodes[id];
+        }
+
+        /// Comparison of binder-compatible operands, also used by sublink folds.
+        pub fn compareOp(op: ast.Op, left: *const V.Cell, right: *const V.Cell) ?bool {
+            if (op == .is_distinct or op == .is_not_distinct) {
+                const left_null = left.* == .null_value;
+                const right_null = right.* == .null_value;
+                const equal = if (left_null or right_null) left_null and right_null else V.compare(left, right) == 0;
+                return if (op == .is_not_distinct) equal else !equal;
+            }
+            if (left.* == .null_value or right.* == .null_value) return null;
+            const order = V.compare(left, right);
+            return switch (op) {
+                .eq => order == 0,
+                .ne => order != 0,
+                .lt => order < 0,
+                .le => order <= 0,
+                .gt => order > 0,
+                .ge => order >= 0,
+                else => unreachable,
+            };
+        }
+
+        fn operandRef(ctx: *const Context, id: u16, scratch: *V.Cell) Error!*const V.Cell {
+            const n = node(ctx, id);
+            if (n.kind == .column) return columnRef(ctx, n);
+            scratch.* = try eval(ctx, id);
+            return scratch;
+        }
+
+        /// Same evaluation/checkpoint contract as eval, borrowing a stable row
+        /// column or placing a computed value in caller-owned scratch.
+        pub fn evalRef(ctx:*const Context,id:u16,scratch:*V.Cell) Error!*const V.Cell {
+            const n=node(ctx,id);
+            if(n.kind==.column) {
+                try ctx.session.checkpoint();
+                return columnRef(ctx,n);
+            }
+            scratch.*=try eval(ctx,id);
+            return scratch;
+        }
+
+        fn boolCell(value: ?bool) V.Cell {
+            return if (value) |b| .{ .boolean = b } else .null_value;
+        }
+
+        fn nullConstant(ctx: *const Context, id: u16) bool {
+            const n = node(ctx, id);
+            return n.kind == .null_literal or (n.kind == .cast and nullConstant(ctx, n.a));
+        }
+
+        fn rowTruth(ctx: *const Context, n: *const ast.Node) Error!?bool {
+            if (n.a != none) return null; // Strict comparison to a NULL record.
+            var unknown = false;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) {
+                try ctx.session.checkpoint();
+                const pair = node(ctx, item);
+                // PostgreSQL folds a strict equality against a literal NULL
+                // without evaluating the other operand, even when volatile.
+                if ((n.op == .eq or n.op == .ne) and (nullConstant(ctx, pair.a) or nullConstant(ctx, pair.b))) {
+                    unknown = true;
+                    continue;
+                }
+                var left_value: V.Cell = undefined; var right_value: V.Cell = undefined;
+                const left = try operandRef(ctx, pair.a, &left_value);
+                const right = try operandRef(ctx, pair.b, &right_value);
+                switch (n.op) {
+                    .is_distinct, .is_not_distinct => {
+                        if (compareOp(.is_distinct, left, right).?) return n.op == .is_distinct;
+                    },
+                    .eq, .ne => {
+                        if (compareOp(.eq, left, right)) |equal| {
+                            if (!equal) return n.op == .ne;
+                        } else unknown = true;
+                    },
+                    .lt, .le, .gt, .ge => {
+                        if (left.* == .null_value or right.* == .null_value) return null;
+                        const order = V.compare(left, right);
+                        if (order != 0) return if (n.op == .lt or n.op == .le) order < 0 else order > 0;
+                    },
+                    else => unreachable,
+                }
+            }
+            if (unknown) return null;
+            return switch (n.op) { .eq, .le, .ge, .is_not_distinct => true, .ne, .lt, .gt, .is_distinct => false, else => unreachable };
+        }
+
+        /// Evaluates a boolean-typed expression to TRUE, FALSE or NULL.
+        pub fn truth(ctx: *const Context, id: u16) Error!?bool {
+            const n = node(ctx, id);
+            switch (n.kind) {
+                .row_compare => return rowTruth(ctx, n),
+                .row_in => {
+                    var unknown = false;
+                    var item = n.b;
+                    while (item != none) : (item = node(ctx, item).next) {
+                        try ctx.session.checkpoint();
+                        if (try truth(ctx, item)) |matched| {
+                            if (matched) return !n.negated;
+                        } else unknown = true;
+                    }
+                    return if (unknown) null else n.negated;
+                },
+                .and_op => {
+                    const left = try truth(ctx, n.a);
+                    if (left == false) return false;
+                    const right = try truth(ctx, n.b);
+                    if (right == false) return false;
+                    if (left == null or right == null) return null;
+                    return true;
+                },
+                .or_op => {
+                    const left = try truth(ctx, n.a);
+                    if (left == true) return true;
+                    const right = try truth(ctx, n.b);
+                    if (right == true) return true;
+                    if (left == null or right == null) return null;
+                    return false;
+                },
+                .not_op => {
+                    const value = try truth(ctx, n.a);
+                    return if (value) |b| !b else null;
+                },
+                .test_op => {
+                    if (n.test_kind == .is_null or n.test_kind == .is_not_null) {
+                        const arg = node(ctx, n.a);
+                        if (arg.kind == .row_constructor) {
+                            var item = arg.b;
+                            while (item != none) : (item = node(ctx, item).next) {
+                                var scratch: V.Cell = undefined;
+                                const field = try evalRef(ctx, item, &scratch);
+                                if ((field.* == .null_value) != (n.test_kind == .is_null)) return false;
+                            }
+                            return true;
+                        }
+                        const value = try eval(ctx, n.a);
+                        // A composite value is NULL when every field is
+                        // and NOT NULL when none is (ExecEvalRowNull).
+                        if (value == .record) return V.Records.nullTest(value.record.slice(), n.test_kind == .is_null);
+                        return (value == .null_value) == (n.test_kind == .is_null);
+                    }
+                    const value = try truth(ctx, n.a);
+                    return switch (n.test_kind) {
+                        .is_true => value == true,
+                        .is_not_true => value != true,
+                        .is_false => value == false,
+                        .is_not_false => value != false,
+                        .is_unknown => value == null,
+                        .is_not_unknown => value != null,
+                        .is_null, .is_not_null => unreachable,
+                    };
+                },
+                .binary => {
+                    switch (n.op) {
+                        // record_image_* (records lane): binary images.
+                        .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => {
+                            const left = try eval(ctx, n.a);
+                            const right = try eval(ctx, n.b);
+                            if (left == .null_value or right == .null_value) return null;
+                            if (left != .record or right != .record) return error.TypeMismatch;
+                            const a = left.record.slice();
+                            const b = right.record.slice();
+                            if (n.op == .image_eq or n.op == .image_ne) return try V.Records.imageEqual(a, b) == (n.op == .image_eq);
+                            const order = try V.Records.imageCompare(a, b);
+                            return switch (n.op) {
+                                .image_lt => order < 0,
+                                .image_le => order <= 0,
+                                .image_gt => order > 0,
+                                else => order >= 0,
+                            };
+                        },
+                        else => {},
+                    }
+                    if (n.op == .text_match) {
+                        const left = try eval(ctx, n.a);
+                        const right = try eval(ctx, n.b);
+                        if (left == .null_value or right == .null_value) return null;
+                        if (n.integer == 1 or n.integer == 2) return try textMatchText(ctx, &left, &right, n.integer == 2);
+                        const vector = if (left == .tsvector) left.tsvector.slice() else right.tsvector.slice();
+                        const query = if (left == .tsquery) left.tsquery.slice() else right.tsquery.slice();
+                        return try Io.TextSearch.matches(vector, query, ctx.session.control);
+                    }
+                    if (n.op == .regex_match) {
+                        const subject = try eval(ctx, n.a);
+                        const pattern = try eval(ctx, n.b);
+                        if (subject == .null_value or pattern == .null_value) return null;
+                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        // bpchar ~ text reads the padded value (bpcharregexeq).
+                        const bytes = if (subject == .bpchar) subject.bpchar.slice() else subject.text.slice();
+                        return try regexMatch(ctx, bytes, pattern.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c }) != n.negated;
+                    }
+                    if (n.op == .eq or n.op == .ne or n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge or n.op == .is_distinct or n.op == .is_not_distinct) {
+                        // Column operands compare in place, without a cell copy.
+                        var left_value: V.Cell = undefined;
+                        var right_value: V.Cell = undefined;
+                        const left = try operandRef(ctx, n.a, &left_value);
+                        const right = try operandRef(ctx, n.b, &right_value);
+                        // Conflicting implicit collations (B11 wave 6): 42P22
+                        // when two values meet (texteq is strict).
+                        if (n.input_ctype == .indeterminate and left.* != .null_value and right.* != .null_value) return error.IndeterminateCollation;
+                        // record_eq / record_cmp check the column counts and
+                        // types of two record values (42804; records lane).
+                        if (left.* == .record and right.* == .record) try V.Records.comparable(left.record.slice(), right.record.slice());
+                        return compareOp(n.op, left, right);
+                    }
+                    if (n.op == .contains or n.op == .contained or n.op == .exists or n.op == .overlap or n.op == .over_left or n.op == .over_right or n.op == .adjacent or n.op == .within_eq or n.op == .contains_eq or n.op == .same or
+                        ((n.op == .shift_left or n.op == .shift_right) and n.ty == .boolean))
+                    {
+                        const left = try eval(ctx, n.a);
+                        const right = try eval(ctx, n.b);
+                        if (left == .null_value or right == .null_value) return null;
+                        if (left == .range or right == .range) return try range_eval.RangeEval(config, @This()).predicate(n.op, &left, &right);
+                        if (left == .point or left == .box) return switch (n.op) {
+                            .same => if (left == .point) geometric.samePoint(left.point, right.point) else geometric.sameBox(left.box, right.box),
+                            .contains => geometric.containsPoint(left.box, right.point),
+                            .contained => geometric.containsPoint(right.box, left.point),
+                            else => geometric.overlaps(left.box, right.box),
+                        };
+                        if (left == .inet) return switch (n.op) {
+                            .shift_left => network.within(&left.inet, &right.inet, false),
+                            .within_eq => network.within(&left.inet, &right.inet, true),
+                            .shift_right => network.within(&right.inet, &left.inet, false),
+                            .contains_eq => network.within(&right.inet, &left.inet, true),
+                            else => network.overlaps(&left.inet, &right.inet),
+                        };
+                        if (left == .array) return try array_eval.ArrayEval(config, @This()).containment(n.op, &left, &right, ctx.session);
+                        return switch (n.op) {
+                            .contains => J.contains(left.jsonb.slice(), right.jsonb.slice()),
+                            .contained => J.contains(right.jsonb.slice(), left.jsonb.slice()),
+                            else => J.exists(left.jsonb.slice(), right.text.slice()),
+                        };
+                    }
+                },
+                .between => {
+                    // a BETWEEN b AND c is a >= b AND a <= c (PostgreSQL
+                    // expands it); NOT BETWEEN is its 3VL negation.
+                    const value = try eval(ctx, n.a);
+                    const low = try eval(ctx, n.b);
+                    if (n.input_ctype == .indeterminate and value != .null_value and low != .null_value) return error.IndeterminateCollation;
+                    const first = compareOp(.ge, &value, &low);
+                    var result: ?bool = false;
+                    if (first != false) {
+                        const high = try eval(ctx, n.c);
+                        const second = compareOp(.le, &value, &high);
+                        result = if (second == false) false else if (first == null or second == null) null else true;
+                    }
+                    return if (n.negated) (if (result) |b| !b else null) else result;
+                },
+                .in_list => {
+                    // Every list element is evaluated (PostgreSQL builds the array first).
+                    const value = try eval(ctx, n.a);
+                    var found = false;
+                    var saw_null = value == .null_value;
+                    var item = n.b;
+                    while (item != none) : (item = node(ctx, item).next) {
+                        const candidate = try eval(ctx, item);
+                        if (n.input_ctype == .indeterminate and value != .null_value and candidate != .null_value) return error.IndeterminateCollation;
+                        if (compareOp(.eq, &value, &candidate)) |equal| {
+                            if (equal) found = true;
+                        } else saw_null = true;
+                    }
+                    const result: ?bool = if (found) true else if (saw_null) null else false;
+                    return if (n.negated) (if (result) |b| !b else null) else result;
+                },
+                .like => {
+                    const value = try eval(ctx, n.a);
+                    const pattern = try eval(ctx, n.b);
+                    var escape: V.Cell = .null_value;
+                    if (n.c != none) escape = try eval(ctx, n.c);
+                    // like_escape(pattern, escape) is strict independently of
+                    // the outer LIKE operator, after evaluating both arguments.
+                    if (pattern == .null_value or (n.c != none and escape == .null_value)) return null;
+                    if (n.op == .regex_match) {
+                        // SIMILAR TO: textregexeq(value, similar_to_escape(pattern, escape)).
+                        var converted: [3 * config.text_bytes + 23]u8 = undefined;
+                        const re = try regex.similarToRegex(pattern.text.slice(), if (n.c == none) null else escape.text.slice(), &converted);
+                        if (value == .null_value) return null;
+                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
+                        return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c }) != n.negated;
+                    }
+                    const escape_text: []const u8 = if (n.c == none) "\\" else escape.text.slice();
+                    try validateLikeEscape(escape_text);
+                    if (value == .null_value) return null;
+                    if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                    // bpchar LIKE text matches the padded value (bpcharlike).
+                    const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
+                    const matched = try likeMatch(subject, pattern.text.slice(), escape_text, n.insensitive, n.input_ctype == .c, ctx.session.control);
+                    return matched != n.negated;
+                },
+                else => {},
+            }
+            const value = try eval(ctx, id);
+            return switch (value) {
+                .null_value => null,
+                .boolean => |b| b,
+                else => unreachable,
+            };
+        }
+
+        /// length(tsvector), strip, setweight, tsvector_to_array,
+        /// array_to_tsvector, ts_delete, ts_filter and numnode.
+        fn textSearchUtility(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            var args: [3]V.Cell = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) {
+                if (count == args.len) return error.UndefinedFunction;
+                args[count] = try eval(ctx, item);
+                if (args[count] == .null_value) return .null_value;
+                count += 1;
+            }
+            var out: TS.Out = .{};
+            const A = V.Arrays;
+            var list: [config.text_bytes / 2 + 2]?[]const u8 = undefined;
+            switch (n.func) {
+                .tsvector_length => return .{ .integer = @intCast(try TS.lexemeCount(args[0].tsvector.slice())) },
+                .ts_numnode => return .{ .integer = @intCast(try TS.queryItemCount(args[0].tsquery.slice())) },
+                .ts_querytree => {
+                    try TS.queryTree(args[0].tsquery.slice(), &out);
+                    return textCell(out.slice());
+                },
+                .ts_strip => try TS.editVector(args[0].tsvector.slice(), .strip, &out),
+                .ts_setweight => {
+                    const weight = try TS.weightCode(args[1].pg_internal_char);
+                    var only: ?[]const ?[]const u8 = null;
+                    if (count == 3) {
+                        const total = A.textSlices(args[2].array.slice(), &list);
+                        if (total > list.len) return error.ProgramLimitExceeded;
+                        only = list[0..total];
+                    }
+                    try TS.editVector(args[0].tsvector.slice(), .{ .setweight = .{ .weight = weight, .only = only } }, &out);
+                },
+                .ts_delete => {
+                    var single: [1]?[]const u8 = undefined;
+                    var victims: []const ?[]const u8 = undefined;
+                    if (args[1] == .array) {
+                        const total = A.textSlices(args[1].array.slice(), &list);
+                        if (total > list.len) return error.ProgramLimitExceeded;
+                        victims = list[0..total];
+                    } else {
+                        single[0] = args[1].text.slice();
+                        victims = &single;
+                    }
+                    try TS.editVector(args[0].tsvector.slice(), .{ .delete = victims }, &out);
+                },
+                .ts_filter => {
+                    var mask: u4 = 0;
+                    var reader = A.Reader.init(args[1].array.slice());
+                    var element: V.Cell = undefined;
+                    while (reader.next(&element)) {
+                        if (element == .null_value) return error.NullValueNotAllowed;
+                        mask |= @as(u4, 1) << @intCast(try TS.weightCode(element.pg_internal_char));
+                    }
+                    try TS.editVector(args[0].tsvector.slice(), .{ .filter = mask }, &out);
+                },
+                .array_to_tsvector => {
+                    const total = A.textSlices(args[0].array.slice(), &list);
+                    if (total > list.len) return error.ProgramLimitExceeded;
+                    try TS.vectorOfLexemes(list[0..total], &out);
+                },
+                .tsvector_to_array => {
+                    var vector: TS.Vector = .{};
+                    const total = try TS.lexemes(args[0].tsvector.slice(), &vector);
+                    var result: V.Text = .{};
+                    var writer = try A.Writer.begin(&result, &.{ .element = .text, .ndim = if (total == 0) 0 else 1, .dims = .{ @intCast(total), 0, 0, 0, 0, 0 } });
+                    for (0..total) |index| {
+                        const cell = try textCell(TS.lexemeAt(&vector, index));
+                        try writer.append(&cell);
+                    }
+                    return .{ .array = result };
+                },
+                else => return error.UnsupportedStatement,
+            }
+            return .{ .tsvector = (try textCell(out.slice())).text };
+        }
+
+        fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {
+            return if (ctx.session.text_search_config == 0) .simple else .english;
+        }
+
+        /// ts_match_tq / ts_match_tt: to_tsvector(text) @@ query, the query
+        /// plainto_tsquery(text) for text @@ text (default configuration).
+        fn textMatchText(ctx: *const Context, left: *const V.Cell, right: *const V.Cell, plain: bool) Error!bool {
+            const TS = Io.TextSearch;
+            const ts_config = defaultTextSearch(ctx);
+            var vector: TS.Out = .{};
+            try TS.toVector(left.text.slice(), ts_config, &vector, ctx.session.control);
+            if (!plain) return TS.matches(vector.slice(), right.tsquery.slice(), ctx.session.control);
+            var query: TS.Out = .{};
+            try TS.toQuery(right.text.slice(), .plain, ts_config, &query);
+            return TS.matches(vector.slice(), query.slice(), ctx.session.control);
+        }
+
+        /// Compiles `pattern` (an ARE under `flags`) and searches `subject`;
+        /// every text position of the simulation is a checkpoint.
+        fn regexMatch(ctx: *const Context, subject: []const u8, pattern: []const u8, flags: regex.Flags) Error!bool {
+            var program: regex.Matcher(config.regex_states, config.text_bytes) = .{};
+            try program.compile(pattern, flags, config.expr_depth);
+            return program.search(subject, ctx.session.control);
+        }
+
+        fn clockValue(ctx: *const Context, func: ast.Func, typmod: i32) Error!V.Cell {
+            const session = ctx.session;
+            const value: ?i64 = switch (func) {
+                .now, .transaction_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => session.transaction_us,
+                .statement_timestamp => session.statement_us,
+                .clock_timestamp => if (session.clock) |clock| clock() else null,
+                else => unreachable,
+            };
+            const us = value orelse return error.ClockUnavailable;
+            if (func == .current_date) return .{ .date = temporal.timestampToDate(temporal.toLocal(&session.zone, us)) };
+            // GetSQLLocalTime / GetSQLLocalTimestamp / GetSQLCurrentTime:
+            // the transaction start in the session zone, rounded to p.
+            const local = temporal.toLocal(&session.zone, us);
+            switch (func) {
+                .localtimestamp => return .{ .timestamp = temporal.roundTimestamp(local, typmod) },
+                .localtime => return .{ .time = time_of_day.round(time_of_day.ofTimestamp(local), typmod) },
+                .current_time => {
+                    const east = @divFloor(local - us, temporal.usecs_per_second);
+                    return .{ .timetz = .{ .us = time_of_day.round(time_of_day.ofTimestamp(local), typmod), .zone = @intCast(-east) } };
+                },
+                .current_timestamp => return .{ .timestamptz = temporal.roundTimestamp(us, typmod) },
+                else => {},
+            }
+            return .{ .timestamptz = us };
+        }
+
+        fn jsonResult(ctx: *const Context, bytes: []const u8, at: ?usize, as_text: bool) Error!V.Cell {
+            const position = at orelse return .null_value;
+            if (as_text) {
+                var text: V.Text = .{};
+                var out: J.Text = .{ .bytes = &text.bytes };
+                if (J.renderText(bytes, position, &out)) |present| {
+                    if (!present) return .null_value;
+                    text.len = out.len;
+                    return .{ .text = text };
+                } else |err| if (err != error.TextCapacity) return err;
+                return jsonTextOutOfLine(ctx, bytes, position);
+            }
+            // A sub-document longer than a cell is out of line (value-heap lane).
+            const size = @import("jsonb.sig").sizeAt(bytes, position);
+            if (size > config.text_bytes) return .{ .jsonb = try Io.textIn(bytes[position..][0..size], ctx.session) };
+            var text: V.Text = .{};
+            text.len = J.copyValue(bytes, position, &text.bytes).len;
+            return .{ .jsonb = text };
+        }
+
+        /// ->> / #>> text longer than a cell (value-heap lane).
+        noinline fn jsonTextOutOfLine(ctx: *const Context, bytes: []const u8, position: usize) Error!V.Cell {
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            var out: J.Text = .{ .bytes = region.available() };
+            const present = J.renderText(bytes, position, &out) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+            if (!present) return .null_value;
+            if (out.len > outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (out.len <= config.text_bytes) return textCell(out.bytes[0..out.len]);
+            region.used += out.len;
+            return .{ .text = V.Text.fromValueBytes(out.bytes[0..out.len]) };
+        }
+
+        // Keep the wide operator and function temporaries out of scalar reads.
+        fn evalBinary(ctx: *const Context, n: *const ast.Node, id: u16) Error!V.Cell {
+            return switch (n.op) {
+                .add, .sub, .mul, .div, .mod => evalArithmetic(ctx, n),
+                else => evalBinaryGeneral(ctx, n, id),
+            };
+        }
+
+        fn evalArithmetic(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+                    // Preserve left-to-right evaluation, including a right
+                    // expression when the left is NULL. Borrow stable row
+                    // columns instead of copying the full tagged payload.
+                    var left_value: V.Cell = undefined;
+                    var right_value: V.Cell = undefined;
+                    const left = try evalRef(ctx, n.a, &left_value);
+                    const right = try evalRef(ctx, n.b, &right_value);
+                    if (left.* == .null_value or right.* == .null_value) return .null_value;
+                    if (left.* == .integer and right.* == .integer and value_module.integral(n.ty))
+                        return .{ .integer = try arithmetic(n.op, n.ty, left.integer, right.integer) };
+                    if (n.ty == .interval and (n.op == .mul or n.op == .div)) {
+                        const span = if (left.* == .interval) left.interval else right.interval;
+                        const factor = if (left.* == .interval) right.float8 else left.float8;
+                        return .{ .interval = if (n.op == .mul) try stats.intervalMultiply(span, factor) else try stats.intervalDivide(span, factor) };
+                    }
+                    return Io.arithmetic(n.op, left, right, n.ty, ctx.session);
+
+        }
+
+        fn evalBinaryGeneral(ctx: *const Context, n: *const ast.Node, id: u16) Error!V.Cell {
+            switch (n.op) {
+                .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct, .contains, .contained, .exists, .overlap, .over_left, .over_right, .adjacent, .within_eq, .contains_eq, .same, .regex_match, .text_match => return boolCell(try truth(ctx, id)),
+                .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => return boolCell(try truth(ctx, id)),
+                .distance => {
+                    const left = try eval(ctx, n.a);
+                    const right = try eval(ctx, n.b);
+                    if (left == .null_value or right == .null_value) return .null_value;
+                    return .{ .float8 = geometric.distance(left.point, right.point) };
+                },
+                .concat => {
+                    const left = try eval(ctx, n.a);
+                    const right = try eval(ctx, n.b);
+                    if (types.isArray(n.ty)) {
+                        // array_cat / array_append / array_prepend are not strict.
+                        const left_array = types.isArray(node(ctx, n.a).ty);
+                        const right_array = types.isArray(node(ctx, n.b).ty);
+                        const kind: array_eval.ArrayEval(config, @This()).Concat = if (left_array and right_array) .cat else if (left_array) .append else .prepend;
+                        return array_eval.ArrayEval(config, @This()).concat(kind, &left, &right, n.ty);
+                    }
+                    if (left == .null_value or right == .null_value) return .null_value;
+                    if (n.ty == .tsvector) {
+                        var out: Io.TextSearch.Out = .{};
+                        try Io.TextSearch.concatVectors(left.tsvector.slice(), right.tsvector.slice(), &out);
+                        return .{ .tsvector = (try textCell(out.slice())).text };
+                    }
+                    if (n.ty == .jsonb) {
+                        var out: J.Buffer = .{};
+                        try J.concatControlled(left.jsonb.slice(), right.jsonb.slice(), &out, ctx.session.control);
+                        var value: V.Text = .{};
+                        @memcpy(value.bytes[0..out.len], out.bytes[0..out.len]);
+                        value.len = out.len;
+                        return .{ .jsonb = value };
+                    }
+                    if (n.ty == .bytea) {
+                        if (left.bytea.len + right.bytea.len > config.text_bytes) return concatOutOfLine(ctx, &left, &right, true);
+                        var bytes: V.Text = .{};
+                        bytes.len = try bytea_module.concat(left.bytea.slice(), right.bytea.slice(), &bytes.bytes);
+                        return .{ .bytea = bytes };
+                    }
+                    if (V.outOfLine(&left) != null or V.outOfLine(&right) != null) return concatOutOfLine(ctx, &left, &right, false);
+                    var text: V.Text = .{};
+                    // anytextcat/textanycat cast booleans to 'true'/'false' (measured on PG18).
+                    appendCell(&text, &left, true, ctx.session) catch |err| return if (err == error.TextCapacity) concatOutOfLine(ctx, &left, &right, false) else err;
+                    appendCell(&text, &right, true, ctx.session) catch |err| return if (err == error.TextCapacity) concatOutOfLine(ctx, &left, &right, false) else err;
+                    return .{ .text = text };
+                },
+                .bit_and, .bit_or, .bit_xor, .shift_left, .shift_right => {
+                    // Range << and >> are boolean predicates.
+                    if (n.ty == .boolean) return boolCell(try truth(ctx, id));
+                    const left = try eval(ctx, n.a);
+                    const right = try eval(ctx, n.b);
+                    if (left == .null_value or right == .null_value) return .null_value;
+                    return .{ .integer = bitwise(n.op, n.ty, left.integer, right.integer) };
+                },
+                .add, .sub, .mul, .div, .mod => unreachable,
+                .arrow, .arrow_text => {
+                    const left = try eval(ctx, n.a);
+                    const right = try eval(ctx, n.b);
+                    if (left == .null_value or right == .null_value) return .null_value;
+                    if (node(ctx, n.a).ty == .json) {
+                        var out: J.Buffer = .{};
+                        const selector: J.JsonSelector = if (right == .integer) .{ .index = right.integer } else .{ .field = right.text.slice() };
+                        if (!try J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control)) return .null_value;
+                        var value: V.Text = .{};
+                        @memcpy(value.bytes[0..out.len], out.bytes[0..out.len]);
+                        value.len = out.len;
+                        return .{ .text = value };
+                    }
+                    const bytes = left.jsonb.slice();
+                    const at = if (right == .integer) J.element(bytes, right.integer) else J.field(bytes, right.text.slice());
+                    return jsonResult(ctx, bytes, at, n.op == .arrow_text);
+                },
+                .path, .path_text => {
+                    const left = try eval(ctx, n.a);
+                    const right = try eval(ctx, n.b);
+                    if (left == .null_value or right == .null_value) return .null_value;
+                    if (node(ctx, n.a).ty == .json) {
+                        var out: J.Buffer = .{};
+                        if (!try J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control)) return .null_value;
+                        var value: V.Text = .{};
+                        @memcpy(value.bytes[0..out.len], out.bytes[0..out.len]);
+                        value.len = out.len;
+                        return .{ .text = value };
+                    }
+                    const bytes = left.jsonb.slice();
+                    return jsonResult(ctx, bytes, try J.path(bytes, right.text.slice()), n.op == .path_text);
+                },
+                else => unreachable,
+            }
+        }
+
+        /// pg_get_expr: pg_node_tree values reference their definition; the
+        /// engine deparses it (B11 wave 6, catalog lane). Plain text is
+        /// returned, or deparsed again when pretty. noinline keeps its text
+        /// buffer out of catalogValue's frame.
+        noinline fn nodeTreeExpression(ctx: *const Context, n: *const ast.Node, first: V.Cell) Error!V.Cell {
+            const second = node(ctx, n.b).next;
+            const third = if (second == none) none else node(ctx, second).next;
+            var pretty = false;
+            if (third != none) {
+                const flag = try eval(ctx, third);
+                if (flag == .null_value) return .null_value;
+                pretty = flag.boolean;
+            }
+            const relation = try eval(ctx, second);
+            if (relation == .null_value) return .null_value;
+            const hook = ctx.session.sequences orelse return first;
+            const render = hook.expression_text orelse return first;
+            const target: u32 = @intCast(relation.integer & 0xffff_ffff);
+            const text = first.text.slice();
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (render(hook.ptr, target, text, pretty, &buffer) catch |err| {
+                if (err != error.TextCapacity) return err;
+                const region = ctx.session.value_bytes orelse return err;
+                const available = region.available();
+                const used = (render(hook.ptr, target, text, pretty, available) catch |wide_err|
+                    return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return first;
+                region.used += used;
+                return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+            }) orelse return first;
+            return textCell(buffer[0..length]);
+        }
+
+        /// `||` whose result outgrows a cell (value-heap lane): the text
+        /// outputs (or bytea bytes) of both operands, out of line in the
+        /// statement value region.
+        noinline fn concatOutOfLine(ctx: *const Context, left: *const V.Cell, right: *const V.Cell, bytes: bool) Error!V.Cell {
+            const region = Io.spillRegion(ctx.session) orelse return error.TextCapacity;
+            const available = region.available();
+            var used: usize = 0;
+            // Operand bytes live below the region's used mark: never in `available`.
+            for ([_]*const V.Cell{ left, right }) |cell| {
+                if (bytes) {
+                    const part = cell.bytea.slice();
+                    if (part.len > available.len - used) return error.WorkspaceCapacity;
+                    @memcpy(available[used..][0..part.len], part);
+                    used += part.len;
+                } else {
+                    const part = Io.format(cell, true, ctx.session, available[used..]) catch |err| return if (err == error.TextCapacity) error.WorkspaceCapacity else err;
+                    used += part.len;
+                }
+            }
+            if (used > outOfLineLimit(ctx.session)) return error.ProgramLimitExceeded;
+            if (used <= config.text_bytes) {
+                var text: V.Text = .{ .len = used };
+                @memcpy(text.bytes[0..used], available[0..used]);
+                return if (bytes) .{ .bytea = text } else .{ .text = text };
+            }
+            region.used += used;
+            const text = V.Text.fromValueBytes(available[0..used]);
+            return if (bytes) .{ .bytea = text } else .{ .text = text };
+        }
+
+        /// The longest out-of-line value a statement may build.
+        fn outOfLineLimit(session: *const Session) usize {
+            if (session.max_value_bytes == 0) return config.max_value_bytes;
+            return @min(config.max_value_bytes, session.max_value_bytes);
+        }
+
+        /// json_build_object / json_build_array (json: `{"k" : v, ...}`,
+        /// `[v, ...]`) and their jsonb forms. NULL values are JSON null;
+        /// a NULL key is 22004.
+        noinline fn jsonBuild(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const JB = @import("json_build.sig").JsonBuild(config);
+            const object = n.func == .json_build_object or n.func == .jsonb_build_object;
+            const jsonb_result = n.func == .jsonb_build_object or n.func == .jsonb_build_array;
+            var buffer: [JB.buffer_bytes]u8 = undefined;
+            var out: @import("json_build.sig").Out = .{ .bytes = &buffer };
+            try out.byte(if (object) '{' else '[');
+            var item = n.b;
+            var position: usize = 0;
+            while (item != none) : ({
+                item = node(ctx, item).next;
+                position += 1;
+            }) {
+                const cell = try eval(ctx, item);
+                const key = object and position % 2 == 0;
+                if (position != 0) try out.append(if (object and !key) " : " else ", ");
+                if (key and cell == .null_value) return error.NullValueNotAllowed;
+                try JB.append(&out, &cell, node(ctx, item).ty, key, jsonb_result, ctx.session);
+            }
+            try out.byte(if (object) '}' else ']');
+            return if (jsonb_result) JB.jsonbOf(&out, ctx.session) else JB.jsonOf(&out);
+        }
+
+        fn functionCatalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const first = try eval(ctx, n.b);
+            if (first == .null_value) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const get_text = hook.catalog_text orelse return error.UnsupportedStatement;
+            const kind: value_module.CatalogText = switch (n.func) {
+                .pg_get_function_arguments => .function_arguments,
+                .pg_get_function_identity_arguments => .function_identity_arguments,
+                .pg_get_function_result => .function_result,
+                .pg_get_functiondef => .function_definition,
+                else => .function_sqlbody,
+            };
+            const oid = @import("std").math.cast(u32, first.integer) orelse return error.NumericValueOutOfRange;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const used = (get_text(hook.ptr, kind, oid, 0, 0, &buffer) catch |err| {
+                // A definition wider than a cell goes to the value region.
+                if (err != error.TextCapacity) return err;
+                const region = ctx.session.value_bytes orelse return err;
+                const available = region.available();
+                const wide = (get_text(hook.ptr, kind, oid, 0, 0, available) catch |wide_err|
+                    return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                region.used += wide;
+                return .{ .text = V.Text.fromValueBytes(available[0..wide]) };
+            }) orelse return .null_value;
+            return textCell(buffer[0..used]);
+        }
+
+        fn evalLargeObjectFile(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const hooks = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const transfer = hooks.large_object_file orelse return error.UnsupportedStatement;
+            const next = node(ctx, n.b).next;
+            const function: u32 = if (n.func == .lo_export) 765 else if (next == ast.none) 764 else 767;
+            try transfer.authorize(hooks.ptr, function);
+            const first = try eval(ctx, n.b);
+            if (first == .null_value) return .null_value;
+            if (n.func == .lo_import and next == ast.none)
+                return .{ .integer = try transfer.call(hooks.ptr, .import_file, 0, first.text.slice()) };
+            const second = try eval(ctx, next);
+            if (second == .null_value) return .null_value;
+            const oid = @import("std").math.cast(u32, if (n.func == .lo_import) second.integer else first.integer) orelse
+                return error.NumericValueOutOfRange;
+            return .{ .integer = if (n.func == .lo_import)
+                try transfer.call(hooks.ptr, .import_file, oid, first.text.slice())
+            else
+                try transfer.call(hooks.ptr, .export_file, oid, second.text.slice()) };
+        }
+
+        fn evalLargeObject(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            switch (n.func) {
+                .lo_truncate, .lo_truncate64 => {
+                    const descriptor = try eval(ctx, n.b);
+                    const length = try eval(ctx, node(ctx, n.b).next);
+                    if (descriptor == .null_value or length == .null_value) return .null_value;
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const call = hook.large_object_truncate orelse return error.UnsupportedStatement;
+                    return .{ .integer = try call(hook.ptr, @intCast(descriptor.integer), length.integer) };
+                },
+                .lo_from_bytea, .lo_get => {
+                    const a = try eval(ctx, n.b);
+                    if (a == .null_value) return .null_value;
+                    const oid = @import("std").math.cast(u32, a.integer) orelse return error.NumericValueOutOfRange;
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const call = hook.large_object_data orelse return error.UnsupportedStatement;
+                    const b = node(ctx, n.b).next;
+                    if (n.func == .lo_from_bytea) {
+                        const data = try eval(ctx, b);
+                        if (data == .null_value) return .null_value;
+                        return .{ .integer = @intCast(try call(hook.ptr, .create, oid, 0, data.bytea.slice(), &.{}, null)) };
+                    }
+                    var offset: i64 = 0;
+                    var requested: ?usize = null;
+                    if (b != ast.none) {
+                        const start = try eval(ctx, b);
+                        const length = try eval(ctx, node(ctx, b).next);
+                        if (start == .null_value or length == .null_value) return .null_value;
+                        offset = start.integer;
+                        if (length.integer < 0) return error.InvalidParameterValue;
+                        requested = @intCast(length.integer);
+                    }
+                    var result: V.Cell = .{ .bytea = .{} };
+                    result.bytea.len = try call(hook.ptr, .read, oid, offset, &.{}, &result.bytea.bytes, requested);
+                    return result;
+                },
+                .lo_create, .lo_creat, .lo_unlink => {
+                    const arg = try eval(ctx, n.b);
+                    if (arg == .null_value) return .null_value;
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const call = hook.large_object orelse return error.UnsupportedStatement;
+                    const oid = if (n.func == .lo_creat) 0 else @import("std").math.cast(u32, arg.integer) orelse return error.NumericValueOutOfRange;
+                    return .{ .integer = try call(hook.ptr, n.func != .lo_unlink, oid) };
+                },
+                else => unreachable,
+            }
+        }
+
+        fn evalFunction(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            switch (n.func) {
+                .mysql_date_add => return mysqlDateAdd(ctx, n),
+                .mysql_last_insert_id => return .{ .numeric = Io.Numerics.fromInt(@intCast(ctx.session.mysql_last_insert_id)) },
+                .grouping => {
+                    var value:i64=0;var item=n.b;
+                    while(item!=none):(item=node(ctx,item).next) {
+                        const shift:u6=@intCast(n.integer-1-node(ctx,item).integer);
+                        value=value*2+@as(i64,@intCast((ctx.grouping_mask>>shift)&1));
+                    }
+                    return .{.integer=value};
+                },
+                .window_call => unreachable,
+                .greatest, .least => {
+                    var best: V.Cell = .null_value;
+                    var item = n.b;
+                    while (item != none) : (item = node(ctx, item).next) {
+                        const candidate = try eval(ctx, item);
+                        if (candidate == .null_value) continue;
+                        if (best == .null_value) { best = candidate; continue; }
+                        if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                        const order = V.compare(&candidate, &best);
+                        if ((n.func == .greatest and order > 0) or (n.func == .least and order < 0)) best = candidate;
+                    }
+                    return best;
+                },
+                .to_char => {
+                    const argument=try eval(ctx,n.b);const format=try eval(ctx,node(ctx,n.b).next);
+                    if(argument==.null_value or format==.null_value or format.text.len==0) return .null_value;
+                    const us=if(argument==.timestamp) argument.timestamp else argument.timestamptz;
+                    if(!temporal.finiteTimestamp(us)) return .null_value;
+                    const local=if(argument==.timestamptz) temporal.toLocal(&ctx.session.zone,us) else us;
+                    var text:V.Text=.{};
+                    text.len=try datetime_format.format(local,format.text.slice(),&text.bytes);
+                    return .{.text=text};
+                },
+                .abs, .ceil, .floor, .trunc, .sign, .sqrt => {
+                    if(n.planned_null) return .null_value;
+                    const argument=try eval(ctx,n.b);
+                    const scale_id=node(ctx,n.b).next;
+                    const scale:V.Cell=if(scale_id==none) .{.integer=0} else try eval(ctx,scale_id);
+                    if(argument==.null_value or scale==.null_value) return .null_value;
+                    if(n.ty==.numeric) return .{.numeric=switch(n.func){
+                        .abs=>Io.Numerics.absolute(&argument.numeric),.sign=>Io.Numerics.signum(&argument.numeric),
+                        .sqrt=>Io.Numerics.sqrt(&argument.numeric) catch |err| return negativeRoot(ctx, err),
+                        .ceil,.floor=>try Io.Numerics.directedInteger(&argument.numeric,n.func==.ceil),
+                        .trunc=>try Io.Numerics.trunc(&argument.numeric,@intCast(scale.integer)),else=>unreachable}};
+                    if(n.ty==.float4) return .{.float4=@abs(argument.float4)};
+                    if(n.ty==.float8) return .{.float8=switch(n.func){
+                        .sqrt=>blk:{if(argument.float8<0) return negativeRoot(ctx, error.InvalidArgumentForPowerFunction);break :blk @sqrt(argument.float8);},
+                        .abs=>@abs(argument.float8),.ceil=>@ceil(argument.float8),.floor=>@floor(argument.float8),.trunc=>@trunc(argument.float8),
+                        .sign=>if(argument.float8>0) @as(f64,1) else if(argument.float8<0) -1 else 0,else=>unreachable}};
+                    if(argument.integer==(-0x7fffffffffffffff-1)) return error.IntegerOverflow;
+                    return .{.integer=try checkRange(if(argument.integer<0) -argument.integer else argument.integer,n.ty)};
+                },
+                .round => {
+                    const argument = try eval(ctx, n.b);
+                    const scale_id = node(ctx, n.b).next;
+                    const scale: V.Cell = if (scale_id == none) .{ .integer = 0 } else try eval(ctx, scale_id);
+                    if (argument == .null_value or scale == .null_value) return .null_value;
+                    if (n.ty == .float8) return .{ .float8 = float_text.rint(argument.float8) };
+                    return .{ .numeric = try Io.Numerics.round(&argument.numeric, @intCast(scale.integer)) };
+                },
+                .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => return clockValue(ctx, n.func, n.typmod),
+                .jsonb_typeof, .jsonb_array_length => {
+                    const argument = try eval(ctx, n.b);
+                    if (argument == .null_value) return .null_value;
+                    const bytes = argument.jsonb.slice();
+                    if (n.func == .jsonb_array_length) return .{ .integer = try J.arrayLength(bytes) };
+                    var text: V.Text = .{};
+                    const name = J.typeName(bytes);
+                    @memcpy(text.bytes[0..name.len], name);
+                    text.len = name.len;
+                    return .{ .text = text };
+                },
+                .nextval, .currval, .setval, .lastval, .identity_next => return sequenceValue(ctx, n),
+                .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
+                .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
+                .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
+                .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
+                .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
+                .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
+                .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
+                .has_parameter_privilege, .has_largeobject_privilege => return privilegeInquiry(ctx, n),
+                .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => {
+                    const TS = Io.TextSearch;
+                    // One argument: default_text_search_config.
+                    const default_config = n.integer == 1;
+                    const config_cell = if (default_config) V.Cell{ .text = .{} } else try eval(ctx, n.b);
+                    const input = try eval(ctx, if (default_config) n.b else ctx.pool.nodes[n.b].next);
+                    if (config_cell == .null_value or input == .null_value) return .null_value;
+                    const ts_config = if (default_config) defaultTextSearch(ctx) else try TS.configByName(config_cell.text.slice());
+                    var out: TS.Out = .{};
+                    const text = input.text.slice();
+                    switch (n.func) {
+                        .to_tsvector => {
+                            try TS.toVector(text, ts_config, &out, ctx.session.control);
+                            return .{ .tsvector = (try textCell(out.slice())).text };
+                        },
+                        .to_tsquery => try TS.toQuery(text, .to, ts_config, &out),
+                        .plainto_tsquery => try TS.toQuery(text, .plain, ts_config, &out),
+                        else => try TS.toQuery(text, .phrase, ts_config, &out),
+                    }
+                    return .{ .tsquery = (try textCell(out.slice())).text };
+                },
+                .regexp_like => {
+                    const subject = try eval(ctx, n.b);
+                    const pattern = try eval(ctx, ctx.pool.nodes[n.b].next);
+                    const options_id = ctx.pool.nodes[ctx.pool.nodes[n.b].next].next;
+                    const options = if (options_id != none) try eval(ctx, options_id) else V.Cell{ .text = .{} };
+                    if (subject == .null_value or pattern == .null_value or options == .null_value) return .null_value;
+                    if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
+                    const parsed = try regex.parseOptions(options.text.slice(), .{ .ascii = n.input_ctype == .c });
+                    if (parsed.global) return error.InvalidParameterValue;
+                    return .{ .boolean = try regexMatch(ctx, subject.text.slice(), pattern.text.slice(), parsed.flags) };
+                },
+                .similar_to_escape => {
+                    const pattern = try eval(ctx, n.b);
+                    const escape_id = ctx.pool.nodes[n.b].next;
+                    const escape = if (escape_id != none) try eval(ctx, escape_id) else V.Cell.null_value;
+                    if (pattern == .null_value or (escape_id != none and escape == .null_value)) return .null_value;
+                    var converted: [3 * config.text_bytes + 23]u8 = undefined;
+                    return textCell(try regex.similarToRegex(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted));
+                },
+                .pg_typeof => {
+                    // The argument is evaluated (its errors surface); its
+                    // bound type is the result.
+                    _ = try eval(ctx, n.b);
+                    return .{ .regtype = @intCast(n.integer) };
+                },
+                .pg_collation_for => {
+                    // Not strict: the argument is evaluated, then its type
+                    // must have collations (42804); no collation is NULL.
+                    _ = try eval(ctx, n.b);
+                    if (n.integer < 0) return error.TypeMismatch;
+                    if (n.integer == 0) return .null_value;
+                    var buffer: [2 * 64 + 4 + 2 * 64]u8 = undefined;
+                    const hook = ctx.session.engine orelse return error.UnsupportedStatement;
+                    const reply = try hook.call(hook.ptr, .collation_name, "", "", n.integer, 0, 0, &buffer);
+                    if (reply.null_value) return .null_value;
+                    return textCell(buffer[0..reply.len]);
+                },
+                .pg_get_serial_sequence => {
+                    const table = try eval(ctx, n.b);
+                    const column = try eval(ctx, ctx.pool.nodes[n.b].next);
+                    if (table == .null_value or column == .null_value) return .null_value;
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.serial_sequence orelse return error.UnsupportedStatement;
+                    var buffer: [value_module.serial_name_bytes]u8 = undefined;
+                    const length = (try lookup(hook.ptr, table.text.slice(), column.text.slice(), &buffer)) orelse return .null_value;
+                    return textCell(buffer[0..length]);
+                },
+                .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+                .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
+                .overlay, .to_hex => return builtins.Builtins(config, @This()).call(ctx, n),
+                .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
+                .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return builtins.Builtins(config, @This()).call(ctx, n),
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_timestamp, .isfinite => return builtins.Builtins(config, @This()).call(ctx, n),
+                .tds_dateadd => {
+                    const number = try eval(ctx, n.b);
+                    const date = try eval(ctx, node(ctx, n.b).next);
+                    if (number == .null_value or date == .null_value) return .null_value;
+                    const amount = number.integer;
+                    if (amount < -2147483648 or amount > 2147483647) return error.IntegerOverflow;
+                    const first = temporal.dateOf(1, 1, 1);
+                    const last = temporal.dateOf(9999, 12, 31);
+                    if (date.date < first or date.date > last) return error.DatetimeFieldOverflow;
+                    const part: ast.DateAddPart = @enumFromInt(n.integer);
+                    const result = switch (part) {
+                        .days, .weeks => try temporal.datePlusDays(date.date, amount * (if (part == .weeks) @as(i64, 7) else 1)),
+                        .months, .quarters, .years => blk: {
+                            const months = amount * switch (part) { .months => @as(i64, 1), .quarters => 3, .years => 12, else => unreachable };
+                            if (months <= -120000 or months >= 120000) return error.DatetimeFieldOverflow;
+                            const timestamp = try temporal.dateToTimestamp(date.date);
+                            break :blk temporal.timestampToDate(try temporal.timestampPlus(timestamp, .{ .months = @intCast(months) }));
+                        },
+                    };
+                    if (result < first or result > last) return error.DatetimeFieldOverflow;
+                    return .{ .date = result };
+                },
+                .tds_isnull => {
+                    const value = try eval(ctx, n.b);
+                    return if (value == .null_value) eval(ctx, node(ctx, n.b).next) else value;
+                },
+                .overlaps, .overlaps_tz => return builtins.Builtins(config, @This()).call(ctx, n),
+                .to_date, .to_number, .to_timestamp => return builtins.Builtins(config, @This()).call(ctx, n),
+                .normalize, .is_normalized => return builtins.Builtins(config, @This()).call(ctx, n),
+                .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
+                .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove => return array_eval.ArrayEval(config, @This()).call(ctx, n),
+                .array_position, .array_positions, .array_replace, .trim_array, .array_fill, .array_reverse, .array_sort, .array_sample, .array_shuffle,
+                .string_to_array, .array_width_bucket, .array_set => return array_eval.ArrayEval(config, @This()).call(ctx, n),
+                .ext_op, .inet_abbrev, .set_masklen, .hostmask, .inet_merge, .inet_same_family, .macaddr8_set7bit, .to_macaddr8, .to_macaddr, .mac_trunc, .geo_call => return types_ext_eval.TypesExt(config, @This()).call(ctx, n),
+                .multirange_constructor, .multirange_of, .range_merge, .mr_call => return types_ext_eval.TypesExt(config, @This()).call(ctx, n),
+                .xmlelement, .xmlforest, .xmlconcat, .xmlcomment, .xmlpi, .xmlroot => return types_ext_eval.TypesExt(config, @This()).xmlCall(ctx, n),
+                .xml_name, .xml_attribute => return error.UnsupportedStatement,
+                .chain, .chain_carry => unreachable,
+                // SQL/XML XPath, IS DOCUMENT and table mapping (B11 wave 5).
+                .xml_call => return xml_eval.XmlEval(config, @This()).call(ctx, n),
+                .xmltable, .xmltable_namespace, .xmltable_column => return error.UnsupportedStatement,
+                .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match, .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op, .jsonb_path_exists_op, .jsonb_path_match_op => return json_eval.JsonEval(config, @This()).call(ctx, n),
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => return jsonBuild(ctx, n),
+                .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
+                // A set-returning call reads the value exec is expanding.
+                // Set-returning calls are expanded by Exec.projectSets.
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .json_set_call => return error.UnsupportedStatement,
+                .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
+                .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
+                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),
+                // B11 wave 7 (functions lane): md5, encode, format, random, ...
+                .builtin_immutable, .builtin_stable, .builtin_volatile => return functions_builtin.Eval(config, @This()).call(ctx, n),
+                .is_json => {
+                    // ExecEvalJsonIsPredicate: invalid text is false; jsonb
+                    // keys are always unique.
+                    const operand = try eval(ctx, n.b);
+                    if (operand == .null_value) return .null_value;
+                    // jsonb tags: 5 array, 6 object.
+                    var tag: u8 = undefined;
+                    var unique = true;
+                    if (operand == .jsonb) {
+                        tag = operand.jsonb.slice()[0];
+                    } else {
+                        const bytes = if (operand == .bpchar) operand.bpchar.slice() else operand.text.slice();
+                        const inspected = J.inspectJson(bytes, ctx.session.control) catch |err| switch (err) {
+                            error.InvalidTextRepresentation => return .{ .boolean = n.integer & 8 != 0 },
+                            else => return err,
+                        };
+                        tag = @intFromEnum(inspected.tag);
+                        unique = inspected.unique;
+                    }
+                    const kind_ok = switch (n.integer & 3) {
+                        0 => true,
+                        1 => tag == 5,
+                        2 => tag == 6,
+                        else => tag != 5 and tag != 6,
+                    };
+                    const holds = kind_ok and (n.integer & 4 == 0 or unique);
+                    return .{ .boolean = holds != (n.integer & 8 != 0) };
+                },
+                .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => return range_eval.RangeEval(config, @This()).call(ctx, n),
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend => return sessionFunction(ctx, n),
+                .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => return sessionFunction(ctx, n),
+                .xmlparse, .xmlserialize, .xml_is_well_formed, .xml_is_well_formed_document, .xml_is_well_formed_content => {
+                    const argument = try eval(ctx, n.b);
+                    if (argument == .null_value) return .null_value;
+                    // Bit 0: DOCUMENT; bit 1: XMLSERIALIZE ... INDENT.
+                    const document = n.integer & 1 != 0;
+                    switch (n.func) {
+                        .xmlparse => {
+                            const bytes = argument.text.slice();
+                            if (document and !xml_module.validDocument(bytes)) return error.InvalidXmlDocument;
+                            if (!document and !xml_module.validContent(bytes)) return error.InvalidXmlContent;
+                            return .{ .xml = argument.text };
+                        },
+                        .xmlserialize => {
+                            if (document and !xml_module.validDocument(argument.xml.slice())) return error.NotAnXmlDocument;
+                            // The text, then an implicit length coercion
+                            // (22001 rather than truncation).
+                            const serialized = if (n.integer & 2 != 0) try xml_eval.XmlEval(config, @This()).indent(ctx, argument.xml.slice(), document) else V.Cell{ .text = argument.xml };
+                            return Io.applyTypmod(try cast(serialized, .text, n.cast_type, -1, ctx.session), n.cast_type, n.typmod);
+                        },
+                        // xml_is_well_formed follows xmloption (B11 wave 5).
+                        .xml_is_well_formed => return .{ .boolean = if (ctx.session.xml_document) xml_module.validDocument(argument.text.slice()) else xml_module.validContent(argument.text.slice()) },
+                        .xml_is_well_formed_content => return .{ .boolean = xml_module.validContent(argument.text.slice()) },
+                        else => return .{ .boolean = xml_module.validDocument(argument.text.slice()) },
+                    }
+                },
+                .point_constructor, .box_constructor, .area, .center, .width, .height => {
+                    if (n.planned_null) return .null_value;
+                    const first = try eval(ctx, n.b);
+                    const second_id = node(ctx, n.b).next;
+                    const second: V.Cell = if (second_id == none) .null_value else try eval(ctx, second_id);
+                    if (first == .null_value or (second_id != none and second == .null_value)) return .null_value;
+                    return switch (n.func) {
+                        .point_constructor => .{ .point = .{ .x = first.float8, .y = second.float8 } },
+                        .box_constructor => .{ .box = geometric.fromCorners(first.point, second.point) },
+                        .area => .{ .float8 = geometric.area(first.box) },
+                        .width => .{ .float8 = geometric.width(first.box) },
+                        .height => .{ .float8 = geometric.height(first.box) },
+                        else => .{ .point = geometric.center(first.box) },
+                    };
+                },
+                .inet_host, .masklen, .inet_family, .inet_network, .broadcast, .netmask => {
+                    const argument = try eval(ctx, n.b);
+                    if (argument == .null_value) return .null_value;
+                    const address = &argument.inet;
+                    return switch (n.func) {
+                        .inet_host => blk: {
+                            var full = address.*;
+                            full.bits = full.maxBits();
+                            var buffer: [64]u8 = undefined;
+                            const shown = network.format(&full, false, &buffer);
+                            if (shown.len > config.text_bytes) return error.TextCapacity;
+                            var text: V.Text = .{ .len = shown.len };
+                            @memcpy(text.bytes[0..shown.len], shown);
+                            break :blk V.Cell{ .text = text };
+                        },
+                        .masklen => .{ .integer = address.bits },
+                        .inet_family => .{ .integer = address.family },
+                        .inet_network => .{ .inet = network.network(address) },
+                        .broadcast => .{ .inet = network.broadcast(address) },
+                        else => .{ .inet = network.netmask(address) },
+                    };
+                },
+                .aggregate_pair => {
+                    // Both inputs are evaluated; NULL skips the row (strict).
+                    const y = try eval(ctx, n.b);
+                    const x = try eval(ctx, node(ctx, n.b).next);
+                    if (y == .null_value or x == .null_value) return .null_value;
+                    if (comptime config.text_bytes < 16) {
+                        return error.WorkspaceCapacity;
+                    } else {
+                        var pair: V.Text = .{ .len = 16 };
+                        // Little-endian bytes through u64: the native SB0
+                        // compiler rejects array/float @bitCast.
+                        const y_bits: u64 = @bitCast(y.float8);
+                        const x_bits: u64 = @bitCast(x.float8);
+                        for (0..8) |i| {
+                            pair.bytes[i] = @truncate(y_bits >> @intCast(i * 8));
+                            pair.bytes[8 + i] = @truncate(x_bits >> @intCast(i * 8));
+                        }
+                        return .{ .text = pair };
+                    }
+                },
+                .routine, .routine_param => unreachable,
+                // Exec.collectAggregate / jsonTableRows read their members (B11).
+                .aggregate_input, .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.UnsupportedStatement,
+                .none, .mysql_ifnull => unreachable,
+            }
+        }
+
+        // Thin dispatch keeps common values, arithmetic and routine calls
+        // out of unrelated wide-cell branches, including in Debug builds.
+        pub fn eval(ctx: *const Context, id: u16) Error!V.Cell {
+            try stack_guard.check();
+            try ctx.session.checkpoint();
+            const n = node(ctx, id);
+            return switch (n.kind) {
+                .null_literal => .null_value,
+                .bool_literal => .{ .boolean = n.boolean },
+                .int_literal => .{ .integer = n.integer },
+                .column => columnRef(ctx, n).*,
+                .binary => evalBinary(ctx, n, id),
+                .function => evalCallable(ctx, n),
+                else => evalCompound(ctx, n, id),
+            };
+        }
+
+        /// A long chain of binary operators (ast.Func.chain): its runs in
+        /// order, each starting from the value of the one before. A loop,
+        /// so the chain's length costs no stack.
+        fn evalChain(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            var value = try eval(ctx, n.b);
+            var local = ctx.*;
+            local.carry = &value;
+            var run = node(ctx, n.b).next;
+            while (run != none) : (run = node(ctx, run).next) {
+                const next = try eval(&local, run);
+                value = next;
+            }
+            return value;
+        }
+
+        fn evalCallable(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            if (n.func == .chain) return evalChain(ctx, n);
+            if (n.func == .chain_carry) return (ctx.carry orelse return error.InternalError).*;
+            // A set-returning call of the select list reads the current row.
+            for (ctx.set_values) |slot| {
+                if (&ctx.pool.nodes[slot.node] == n) return slot.value.*;
+            }
+            switch (n.func) {
+                    // Routine frames already own their parameters/records.
+                    // Keep these reads and calls out of the scalar dispatcher's
+                    // unrelated wide-cell temporaries on a bounded stack.
+                    // A select-list set-returning call reads the row's value.
+                    .routine => return if (n.boolean) error.UnsupportedStatement else routineCall(ctx, n),
+                    .routine_param => return routineValue(ctx, n),
+                    .lo_import, .lo_export => return evalLargeObjectFile(ctx, n),
+                    .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n),
+                    else => {},
+            }
+            // Functions evaluated outside evalFunction (other modules and the
+            // catalog, session, sequence and text-search helpers) are called
+            // from here through one call site, not through evalFunction:
+            // their arguments recurse through eval and their hooks run below
+            // it, and Debug gives evalFunction a slot for the result of every
+            // call in its arms (about 77 KiB), which would sit between two
+            // stack checks past stack_guard's Debug margin (RB-01). One call
+            // site keeps this frame small too. evalFunction keeps the same
+            // arms, so its switch stays total.
+            const evaluate: *const fn (*const Context, *const ast.Node) Error!V.Cell = switch (n.func) {
+                .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
+                .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
+                .overlay, .to_hex, .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
+                .gcd, .lcm, .scale, .min_scale, .trim_scale, .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial,
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date,
+                .make_timestamp, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
+                .builtin_immutable, .builtin_stable, .builtin_volatile => &functions_builtin.Eval(config, @This()).call,
+                .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
+                .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove, .array_position, .array_positions, .array_replace, .trim_array, .array_fill,
+                .array_reverse, .array_sort, .array_sample, .array_shuffle, .string_to_array, .array_width_bucket, .array_set => &array_eval.ArrayEval(config, @This()).call,
+                .ext_op, .inet_abbrev, .set_masklen, .hostmask, .inet_merge, .inet_same_family, .macaddr8_set7bit, .to_macaddr8, .to_macaddr, .mac_trunc, .geo_call,
+                .multirange_constructor, .multirange_of, .range_merge, .mr_call => &types_ext_eval.TypesExt(config, @This()).call,
+                .xmlelement, .xmlforest, .xmlconcat, .xmlcomment, .xmlpi, .xmlroot => &types_ext_eval.TypesExt(config, @This()).xmlCall,
+                .xml_call => &xml_eval.XmlEval(config, @This()).call,
+                .jsonb_set, .jsonb_set_lax, .jsonb_insert, .jsonb_delete_path, .jsonb_strip_nulls, .jsonb_pretty, .to_json, .to_jsonb, .row_to_json, .jsonb_path_exists, .jsonb_path_match,
+                .jsonb_path_query_array, .jsonb_path_query_first, .jsonb_exists_any, .jsonb_exists_all, .jsonb_minus_op, .jsonb_delete_path_op, .jsonb_exists_any_op, .jsonb_exists_all_op,
+                .jsonb_path_exists_op, .jsonb_path_match_op => &json_eval.JsonEval(config, @This()).call,
+                .json_query_function => &json_eval.JsonEval(config, @This()).queryFunction,
+                .json_constructor => &json_eval.JsonEval(config, @This()).constructor,
+                .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => &regex_eval.RegexEval(config, @This()).call,
+                .range_constructor, .range_lower, .range_upper, .isempty, .lower_inc, .upper_inc, .lower_inf, .upper_inf => &range_eval.RangeEval(config, @This()).call,
+                .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
+                .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
+                .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out,
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
+                .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
+                .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
+                .mysql_date_add => &mysqlDateAdd,
+                .nextval, .currval, .setval, .lastval, .identity_next => &sequenceValue,
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => &functionCatalogValue,
+                .obj_description, .col_description, .shobj_description, .current_user, .session_user => &objectText,
+                .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
+                .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,
+                .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
+                .has_parameter_privilege, .has_largeobject_privilege => &privilegeInquiry,
+                .json_build_object, .jsonb_build_object, .json_build_array, .jsonb_build_array => &jsonBuild,
+                else => &evalFunction,
+            };
+            return evaluate(ctx, n);
+        }
+
+        /// A bound row constructor's record (B11 wave 5, composite lane):
+        /// a composite type's fields carry their declared typmods (the
+        /// binder's field casts); an untyped field is text.
+        fn evalRecord(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            if (n.ty != .record) return error.UnsupportedStatement;
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.recordTypeOid(n.typmod));
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) {
+                const field = node(ctx, item);
+                const cell = try eval(ctx, item);
+                // A record field keeps its composite type (records lane).
+                const typmod: i32 = if (field.ty == .record) field.typmod else switch (field.kind) {
+                    .cast, .column => field.typmod,
+                    else => -1,
+                };
+                try builder.append(types.dataTypeOf(field.ty), typmod, &cell);
+            }
+            return .{ .record = out };
+        }
+
+        /// A typed literal its type's input function rejects at run time
+        /// (messages lane).
+        noinline fn literalInputFailure(ctx: *const Context, err: Error, ty: ast.Type, text: *const V.Text) Error {
+            const report = ctx.session.report orelse return err;
+            messages.describeInput(report, err, ty, text.slice());
+            return err;
+        }
+
+        /// dsqrt / numeric_sqrt of a negative number (messages lane).
+        noinline fn negativeRoot(ctx: *const Context, err: Error) Error {
+            if (err != error.InvalidArgumentForPowerFunction) return err;
+            const report = ctx.session.report orelse return err;
+            _ = report.begin(err).message("cannot take square root of a negative number", .{});
+            return err;
+        }
+
+        fn evalCompound(ctx: *const Context, n: *const ast.Node, id: u16) Error!V.Cell {
+            switch (n.kind) {
+                .null_literal, .bool_literal, .int_literal => unreachable,
+                .text_literal => {
+                    if(n.ty==.date and n.date_bound) return .{.date=@intCast(n.integer)};
+                    const text = try literalValue(ctx, n.text);
+                    return switch (n.ty) {
+                        .unknown, .text => .{ .text = text },
+                        else => Io.parse(n.ty, n.typmod, text.slice(), ctx.session) catch |err| return literalInputFailure(ctx, err, n.ty, &text),
+                    };
+                },
+                .decimal_literal => {
+                    if (n.ty == .float4 or n.ty == .float8 or n.ty == .mysql_bigint_unsigned)
+                        return Io.parse(n.ty, -1, n.name.span.slice(ctx.source), ctx.session);
+                    const number = try Io.parse(.numeric, -1, n.name.span.slice(ctx.source), ctx.session);
+                    return if (n.ty == .numeric or n.ty == .unknown) number else Io.cast(number, .numeric, n.ty, -1, ctx.session);
+                },
+                .column => unreachable,
+                .catalog_tableoid => return if (columnOwner(ctx, n).tuple[n.relation] != null) .{ .integer = n.integer } else .null_value,
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    const hook = ctx.hook orelse return error.UnsupportedStatement;
+                    return hook.run(hook.ptr, ctx, id);
+                },
+                .aggregate => unreachable,
+                .values_row, .default_value => return error.Syntax,
+                .row_constructor => return evalRecord(ctx, n),
+                .field_select => {
+                    const base = try eval(ctx, n.a);
+                    if (base == .null_value) return .null_value;
+                    if (base != .record) return error.TypeMismatch;
+                    const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse return error.ColumnNotFound;
+                    return field.cell;
+                },
+                .row_compare, .row_in => return boolCell(try truth(ctx, id)),
+                // Unwrapped by binding (only user routine calls accept one).
+                .named_argument => return error.UnsupportedStatement,
+                .and_op, .or_op, .not_op, .test_op, .between, .in_list, .like => return boolCell(try truth(ctx, id)),
+                .unary => {
+                    const value = try eval(ctx, n.a);
+                    if (value == .null_value) return .null_value;
+                    if (n.op == .pos) return value;
+                    if (n.op == .bit_not) return .{ .integer = try checkRange(~value.integer, n.ty) };
+                    return Io.negate(&value, n.ty);
+                },
+                .binary => unreachable,
+                .case_expr => {
+                    var operand: V.Cell = .null_value;
+                    if (n.a != none) operand = try eval(ctx, n.a);
+                    var arm = n.b;
+                    while (arm != none) : (arm = node(ctx, arm).next) {
+                        const entry = node(ctx, arm);
+                        const hit = if (n.a == none) (try truth(ctx, entry.a)) == true else blk: {
+                            const candidate = try eval(ctx, entry.a);
+                            // The arm's comparison collation (B11 wave 6).
+                            if (entry.input_ctype == .indeterminate and operand != .null_value and candidate != .null_value) return error.IndeterminateCollation;
+                            break :blk compareOp(.eq, &operand, &candidate) == true;
+                        };
+                        if (hit) return eval(ctx, entry.b);
+                    }
+                    return if (n.c != none) eval(ctx, n.c) else .null_value;
+                },
+                .coalesce => {
+                    var item = n.b;
+                    while (item != none) : (item = node(ctx, item).next) {
+                        const value = try eval(ctx, item);
+                        if (value != .null_value) return value;
+                    }
+                    return .null_value;
+                },
+                .nullif => {
+                    if (n.ty != node(ctx, n.a).ty) {
+                        // The binder inserted a comparison-only cast. Retain
+                        // its original operand, evaluating volatile values once.
+                        const conversion = node(ctx, n.a);
+                        @import("std").debug.assert(conversion.kind == .cast);
+                        try ctx.session.checkpoint();
+                        const original = try eval(ctx, conversion.a);
+                        const left = try cast(original, n.ty, conversion.cast_type, conversion.typmod, ctx.session);
+                        const right = try eval(ctx, n.b);
+                        if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return error.IndeterminateCollation;
+                        if (compareOp(.eq, &left, &right) == true) return .null_value;
+                        return original;
+                    }
+                    const left = try eval(ctx, n.a);
+                    const right = try eval(ctx, n.b);
+                    if (n.input_ctype == .indeterminate and left != .null_value and right != .null_value) return error.IndeterminateCollation;
+                    if (compareOp(.eq, &left, &right) == true) return .null_value;
+                    return left;
+                },
+                .cast => {
+                    if (n.flat_record_cast) {
+                        const row = node(ctx, n.a);
+                        if (row.kind == .null_literal) return .null_value;
+                        var record: V.Text = .{};
+                        record.len = try flat_record.begin(&record.bytes, @intCast(n.integer));
+                        var field = row.b;
+                        while (field != none) : (field = node(ctx, field).next) {
+                            const cell = try eval(ctx, field);
+                            try flat_record.append(config, &record.bytes, &record.len, types.dataTypeOf(node(ctx, field).ty), &cell);
+                        }
+                        return .{ .bytea = record };
+                    }
+                    if(n.cast_type==.date and n.date_bound) {
+                        // The binder already parsed this literal child. Keep
+                        // its observable evaluation checkpoint, then borrow
+                        // the exact day count without repeating conversion.
+                        try ctx.session.checkpoint();return .{.date=@intCast(n.integer)};
+                    }
+                    const value = try eval(ctx, n.a);
+                    if (n.typmod == ast.mysql_integer_cast_typmod) return Io.mysqlIntegerCast(value, n.cast_type);
+                    var converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
+                    // int2vector / oidvector to an array (B11 wave 6).
+                    const source_typmod = node(ctx, n.a).typmod;
+                    if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
+                        @import("array.sig").markVector(&converted.array.bytes, false);
+                    if (n.domain_cast) try coerceToDomain(ctx, n, &converted);
+                    return converted;
+                },
+                .at_zone => {
+                    const value = try eval(ctx, n.a);
+                    if (value == .null_value) return .null_value;
+                    // AT LOCAL / timezone(x): no zone operand.
+                    if (n.b == none) return Io.atLocal(&value, ctx.session);
+                    const zone = try eval(ctx, n.b);
+                    if (zone == .null_value) return .null_value;
+                    if (zone == .interval) return Io.atZoneInterval(&value, zone.interval, ctx.session);
+                    return Io.atZone(&value, zone.text.slice(), ctx.session);
+                },
+                .function => unreachable,
+                // $n of an EXECUTEd SQL prepared statement (tx-session lane).
+                .param => {
+                    const raw = ctx.session.params orelse return error.UndefinedParameter;
+                    const values: *const [config.statement_parameters]V.Cell = @ptrCast(@alignCast(raw));
+                    if (n.integer < 1 or n.integer > config.statement_parameters) return error.UndefinedParameter;
+                    return values[@intCast(n.integer - 1)];
+                },
+                .when_arm => unreachable,
+            }
+        }
+    };
+}

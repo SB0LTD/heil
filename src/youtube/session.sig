@@ -1,9 +1,8 @@
 // @zpm/youtube/session — Browser-like YouTube Session (Layer 1)
 //
-// Establishes a genuine, cookied YouTube visitor session in pure Sig — the
-// missing piece that lets BotGuard's GenerateIT issue a NON-null integrity
-// token (a headless Create->GenerateIT replay, even in real Chrome, returns
-// [null,ttl,null,fallback]; the token is gated on a real visitor session).
+// Establishes a cookied visitor session and exchanges native BotGuard proofs.
+// A non-null Create integrity token alone does not guarantee playback access;
+// homepage proofs are preferred and SABR reports the server's protection verdict.
 //
 // Flow (mirrors what a browser does on first load of youtube.com):
 //   1. GET https://www.youtube.com/  with a Chrome UA and a fresh cookie jar.
@@ -22,6 +21,7 @@
 const http = @import("net.sig");
 const challenge = @import("botguard/challenge.sig");
 const integrity = @import("botguard/integrity.sig");
+const profiling = @import("download_profile.sig");
 
 extern "kernel32" fn GetStdHandle(u32) ?*anyopaque;
 extern "kernel32" fn WriteFile(?*anyopaque, [*]const u8, u32, ?*u32, ?*anyopaque) c_int;
@@ -50,6 +50,10 @@ pub const Session = struct {
     mweb_client_version: [32]u8 = undefined,
     mweb_client_version_len: usize = 0,
     signature_timestamp: u32 = 0,
+    player_url: [512]u8 = undefined,
+    player_url_len: usize = 0,
+    event_id: [256]u8 = undefined,
+    event_id_len: usize = 0,
     bootstrapped: bool = false,
 
     pub fn init() Session {
@@ -61,6 +65,9 @@ pub const Session = struct {
     }
     pub fn clientVersion(self: *const Session) []const u8 {
         return self.client_version[0..self.client_version_len];
+    }
+    pub fn playerUrl(self: *const Session) []const u8 {
+        return self.player_url[0..self.player_url_len];
     }
 };
 
@@ -105,7 +112,15 @@ pub fn bootstrap(sess: *Session, chal: *challenge.Challenge) bool {
     // Extract visitorData + client version from ytcfg.
     extractVisitorData(resp.body, sess);
     extractClientVersion(resp.body, sess);
+    extractPlayerUrl(resp.body, sess);
     sess.signature_timestamp = findJsonUint(resp.body, "\"STS\"") orelse 0;
+    sess.event_id_len = 0;
+    if (findStrVal(resp.body, "\"EVENT_ID\"")) |event| {
+        if (event.len <= sess.event_id.len) {
+            @memcpy(sess.event_id[0..event.len], event);
+            sess.event_id_len = event.len;
+        }
+    }
     print("  [session] visitorData="); printNum(sess.visitor_data_len);
     print(" clientVersion='"); print(sess.clientVersion()); print("'\n");
 
@@ -170,6 +185,13 @@ fn extractClientVersion(body: []const u8, sess: *Session) void {
     }
 }
 
+fn extractPlayerUrl(body: []const u8, sess: *Session) void {
+    if (findStrVal(body, "\"PLAYER_JS_URL\"")) |url| {
+        const n = jsonUnescape(url, &sess.player_url);
+        if (n > 0 and n < sess.player_url.len) sess.player_url_len = n;
+    }
+}
+
 fn findJsonUint(body: []const u8, key: []const u8) ?u32 {
     var i = (findStr(body, key) orelse return null) + key.len;
     while (i < body.len and (body[i] == ' ' or body[i] == '\t' or body[i] == '\r' or body[i] == '\n')) : (i += 1) {}
@@ -203,11 +225,54 @@ fn writeUint(out: []u8, n: u32) usize {
 /// We locate `bgChallenge` anywhere in the HTML (it may appear unescaped in the
 /// ytInitialData/ytcfg region) and extract the fields with the same helpers
 /// challenge.sig uses for att/get.
+var homepage_region_buf: [262144]u8 = undefined;
+
+/// Decode a `\xNN` / `\uNNNN` hex-escaped segment into `out`, leaving other
+/// bytes as-is. The homepage embeds the bgChallenge JSON with its quotes and
+/// braces hex-escaped (`\x22`, `\x7b`, `\x7d`), so the plain `"key"` scans below
+/// only match once this is normalized back to real JSON punctuation.
+fn hexUnescapeRegion(src: []const u8, out: []u8) usize {
+    var i: usize = 0;
+    var o: usize = 0;
+    while (i < src.len and o < out.len) {
+        if (src[i] == '\\' and i + 1 < src.len and (src[i + 1] == 'x') and i + 3 < src.len) {
+            const hi = hexNibV(src[i + 2]);
+            const lo = hexNibV(src[i + 3]);
+            if (hi < 16 and lo < 16) { out[o] = (hi << 4) | lo; o += 1; i += 4; continue; }
+        }
+        if (src[i] == '\\' and i + 1 < src.len and src[i + 1] == 'u' and i + 5 < src.len) {
+            const h0 = hexNibV(src[i + 2]); const h1 = hexNibV(src[i + 3]);
+            const h2 = hexNibV(src[i + 4]); const h3 = hexNibV(src[i + 5]);
+            if (h0 < 16 and h1 < 16 and h2 < 16 and h3 < 16) {
+                const cp: u16 = (@as(u16, h0) << 12) | (@as(u16, h1) << 8) | (@as(u16, h2) << 4) | @as(u16, h3);
+                if (cp < 0x80) { out[o] = @intCast(cp); o += 1; i += 6; continue; }
+            }
+        }
+        out[o] = src[i]; o += 1; i += 1;
+    }
+    return o;
+}
+
+fn hexNibV(c: u8) u8 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
+    return 255;
+}
+
 fn parseHomepageChallenge(body: []const u8, chal: *challenge.Challenge) bool {
     // Find a "bgChallenge" region. Search from there so keys resolve to the
     // challenge's own values.
     const bg_pos = findStr(body, "bgChallenge") orelse return false;
-    const region = body[bg_pos..@min(bg_pos + 200000, body.len)];
+    const raw_region = body[bg_pos..@min(bg_pos + 200000, body.len)];
+
+    // The homepage hex-escapes the challenge JSON (\x22 for ", \x7b/\x7d for
+    // {}). Normalize it so the "key" scans match; fall back to the raw bytes
+    // when the region is already plain JSON (older/variant homepages).
+    const region = if (findStr(raw_region, "\\x22") != null) blk: {
+        const n = hexUnescapeRegion(raw_region, homepage_region_buf[0..]);
+        break :blk homepage_region_buf[0..n];
+    } else raw_region;
 
     // program (base64) — may be escaped (\u0026 etc are rare in base64).
     if (findStrVal(region, "\"program\"")) |prog| {
@@ -327,6 +392,13 @@ const jsvm = @import("botguard/jsvm/root.sig");
 const WEB_API_KEY: []const u8 = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 const YT_REQUEST_KEY: []const u8 = "O43z0dpjhgX20SCx4KAo";
 const WAA_API_KEY: []const u8 = "AIzaSyDyT5W0Jh49F30Pqqtyfdf7pDLFKLJoAnw";
+// GenerateIT is a native RPC, independent of the browser client used for
+// homepage/player acquisition. Do not claim Chrome or send its client hints
+// for the Sig HTTP/TLS implementation.
+const INTEGRITY_USER_AGENT = "SB0-Sig-YouTube/1.0";
+// Optional synchronous diagnostic observer; slices are borrowed for the call.
+// Callbacks must not reenter the session/VM API.
+pub var debug_integrity_capture: ?*const fn (*const Session, *const challenge.Challenge, []const u8, []const u8) void = null;
 
 // Result of establishing a session-bound integrity token.
 pub const IntegrityResult = struct {
@@ -468,30 +540,39 @@ pub fn generateITInSession(sess: *Session, bg_response: []const u8, out: *Integr
     const p2 = "\"]";
     @memcpy(git_body_buf[blen .. blen + p2.len], p2); blen += p2.len;
 
-    // Headers mirror what YouTube's OWN web player sends to the first-party
-    // GenerateIT endpoint (captured via CDP): the WAA api key as X-Goog-Api-Key,
-    // json+protobuf content type, sec-ch-ua client hints, Origin/Referer, and the
-    // visitor id. Cookies are carried by the jar. This first-party endpoint
-    // (www.youtube.com/api/jnn/v1/GenerateIT) returns a NON-null token for a
-    // genuine session, unlike the jnn-pa.googleapis.com RPC used headless.
     var hdr_buf: [4096]u8 = undefined;
     var hp: usize = 0;
     hp = appendS(&hdr_buf, hp, "Content-Type: application/json+protobuf\r\nX-Goog-Api-Key: ");
     hp = appendS(&hdr_buf, hp, WAA_API_KEY);
-    hp = appendS(&hdr_buf, hp, "\r\nOrigin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\n");
-    hp = appendS(&hdr_buf, hp, "sec-ch-ua: \"Google Chrome\";v=\"131\", \"Not_A Brand\";v=\"8\", \"Chromium\";v=\"131\"\r\nsec-ch-ua-mobile: ?0\r\nsec-ch-ua-platform: \"Windows\"\r\n");
+    hp = appendS(&hdr_buf, hp, "\r\nx-user-agent: grpc-web-javascript/0.1\r\nOrigin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\n");
     hp = appendS(&hdr_buf, hp, visitorHeader(sess));
 
-    const resp = http.post("www.youtube.com", "/api/jnn/v1/GenerateIT", hdr_buf[0..hp], git_body_buf[0..blen], &sess.jar);
-    print("  [session] GenerateIT status="); printNum(resp.status);
+    const resp = http.request(.post, "www.youtube.com", 443, "/api/jnn/v1/GenerateIT", hdr_buf[0..hp], git_body_buf[0..blen], &sess.jar, INTEGRITY_USER_AGENT);
+    print("  [session] GenerateIT(yt) status="); printNum(resp.status);
     print(" bytes="); printNum(resp.body.len); print("\n");
     if (resp.body.len > 0) {
-        print("  [session] GenerateIT raw: ");
+        print("  [session] GenerateIT(yt) raw: ");
         print(resp.body[0..@min(resp.body.len, 400)]);
         print("\n");
     }
-    if (!resp.ok or resp.body.len == 0) return false;
-    const parsed = integrity.parseResponse(resp.body);
+    if (resp.ok and resp.body.len > 0 and storeGenerateIT(resp.body, out)) return true;
+    // The first-party exchange is preferred for homepage challenges. Keep the
+    // WAA exchange as a bounded fallback for Create challenges.
+    const waa_hdr = "Content-Type: application/json+protobuf\r\nX-Goog-Api-Key: " ++ WAA_API_KEY ++ "\r\nx-user-agent: grpc-web-javascript/0.1\r\nOrigin: https://www.youtube.com\r\nReferer: https://www.youtube.com/\r\n";
+    var waa_hdr_buf: [1024]u8 = undefined;
+    var wp: usize = 0;
+    wp = appendS(&waa_hdr_buf, wp, waa_hdr);
+    wp = appendS(&waa_hdr_buf, wp, visitorHeader(sess));
+    const resp_a = http.request(.post, "jnn-pa.googleapis.com", 443, "/$rpc/google.internal.waa.v1.Waa/GenerateIT", waa_hdr_buf[0..wp], git_body_buf[0..blen], &sess.jar, INTEGRITY_USER_AGENT);
+    print("  [session] GenerateIT(waa) status="); printNum(resp_a.status);
+    print(" bytes="); printNum(resp_a.body.len); print("\n");
+    return resp_a.ok and storeGenerateIT(resp_a.body, out);
+}
+
+/// Parse a GenerateIT response and store a valid primary token into `out`.
+/// Returns true only when element 0 is a non-null token (fallback alone fails).
+fn storeGenerateIT(body: []const u8, out: *IntegrityResult) bool {
+    const parsed = integrity.parseResponse(body);
     fallback_len = parsed.fallback_len;
     if (fallback_len > 0) @memcpy(fallback_buf[0..fallback_len], parsed.fallback_token[0..fallback_len]);
     out.ttl_secs = parsed.ttl_secs;
@@ -524,6 +605,7 @@ pub fn prepareMobileClient(sess: *Session) bool {
     @memcpy(sess.mweb_client_version[0..version.len], version);
     sess.mweb_client_version_len = version.len;
     if (findJsonUint(resp.body, "\"STS\"")) |sts| sess.signature_timestamp = sts;
+    extractPlayerUrl(resp.body, sess);
     extractVisitorData(resp.body, sess);
     print("  [session] mobile clientVersion='"); print(version); print("'\n");
     return sess.visitor_data_len > 0;
@@ -581,26 +663,31 @@ pub fn playerInSession(sess: *Session, video_id: []const u8, client: WebClient, 
 /// Returns an IntegrityResult; .valid && integrity_token_len>0 means a REAL
 /// (non-null) token was issued.
 pub fn establishIntegrityToken(sess: *Session, chal: *challenge.Challenge, out: *IntegrityResult) bool {
+    return establishIntegrityTokenProfiled(sess, chal, out, null);
+}
+pub fn establishIntegrityTokenProfiled(sess: *Session, chal: *challenge.Challenge, out: *IntegrityResult, profile: ?*profiling.Profile) bool {
     out.* = .{};
     if (!sess.bootstrapped) {
         if (!bootstrap(sess, chal)) return false;
     }
+    _ = jsvm.env.setYoutubeEventId(sess.event_id[0..sess.event_id_len]);
+    // Homepage challenges issue playback-capable proofs. A generic Create
+    // primary token alone does not prove that SABR will accept its attestation.
+    if (chal.program_len > 0 and executeChallenge(sess, chal, out, profile)) return true;
+    out.* = .{};
 
-    // ALWAYS fetch the challenge via the WAA **Create** RPC for the integrity /
-    // minter path — even if the homepage embedded a `window.ytAtN` challenge.
-    // The homepage/att/get challenges are ENGAGEMENT_TYPE_UNBOUND: their snapshot
-    // never populates webPoSignalOutput[0] (getMinter), so they can only yield a
-    // cold-start token that YouTube rejects (HTTP 403) for this video. Only the
-    // Create flow's snapshot populates getMinter → a mintable content-bound PO
-    // token. create-test proves fetchCreate → VM → GenerateIT → minter works.
-    // (We overwrite any embedded challenge so program/script come from Create.)
+    // A fresh generic Create challenge can still provide a primary integrity
+    // token when the homepage challenge cannot be executed. Playback acceptance
+    // remains a separate SABR server verdict.
     chal.* = challenge.Challenge.init();
     if (!challenge.fetchCreate(chal)) {
         print("  [session] Create challenge fetch failed\n");
         return false;
     }
+    return executeChallenge(sess, chal, out, profile);
+}
 
-    // Fetch the VM script if only a URL was provided.
+fn executeChallenge(sess: *Session, chal: *challenge.Challenge, out: *IntegrityResult, profile: ?*profiling.Profile) bool {
     if (chal.script_len == 0 and chal.interpreter_url_len > 0) {
         print("  [session] fetching interpreter script ...\n");
         if (!challenge.fetchScript(chal)) {
@@ -608,11 +695,13 @@ pub fn establishIntegrityToken(sess: *Session, chal: *challenge.Challenge, out: 
             return false;
         }
     }
-    print("  [session] script="); printNum(chal.script_len); print(" bytes\n");
+    print("  [session] BotGuard challenge program="); printNum(chal.program_len);
+    print(" script="); printNum(chal.script_len); print(" bytes\n");
 
     // Run the BotGuard VM to produce the botguardResponse (this also populates
     // the minter chain in webPoSignalOutput[0]).
     var bg_len: usize = 0;
+    const vm_started = profiling.clock(profile);
     const ok = jsvm.execute(
         chal.script[0..chal.script_len],
         chal.program[0..chal.program_len],
@@ -620,16 +709,28 @@ pub fn establishIntegrityToken(sess: *Session, chal: *challenge.Challenge, out: 
         &bg_response_buf,
         &bg_len,
     );
+    profiling.add(profile, "vm_ns", vm_started);
     print("  [session] VM response="); printNum(bg_len);
     print(" ok="); print(if (ok) "1" else "0"); print("\n");
-    if (!ok or bg_len == 0) return false;
+    if (!ok or bg_len == 0) {
+        if (debug_integrity_capture) |capture| capture(sess, chal, "", "");
+        return false;
+    }
 
     const signal = jsvm.bg_webpo_signal;
     out.minter_ready = (signal.tag == .object or signal.tag == .array) and
         jsvm.objects.getArrayElement(signal.data.obj_idx, 0).tag == .function;
 
-    // Exchange for a session-bound integrity token.
-    return generateITInSession(sess, bg_response_buf[0..bg_len], out);
+    // Exchange within the originating session, trying the first-party endpoint
+    // before the WAA fallback. Minter readiness and primary validity are distinct.
+    const exchange_started = profiling.clock(profile);
+    defer profiling.add(profile, "exchange_ns", exchange_started);
+    const exchanged = generateITInSession(sess, bg_response_buf[0..bg_len], out);
+    // Capture failed exchanges too; otherwise the fallback hides the challenge
+    // that caused a fresh-session consistency failure. Empty token means failure.
+    if (debug_integrity_capture) |capture| capture(sess, chal, bg_response_buf[0..bg_len], if (exchanged) out.integrity_token[0..out.integrity_token_len] else "");
+    if (!exchanged) print("  [session] GenerateIT returned no primary token\n");
+    return exchanged;
 }
 
 fn appendS(buf: anytype, pos: usize, s: []const u8) usize {

@@ -97,6 +97,374 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     const test_all = try ctx.addStep("test", "Run all ZPM unit and compliance tests", &noopStep);
 
     // Core modules.
+    _ = try ctx.addModule("sql", "src/core/sql.sig");
+    _ = try ctx.addModule("db_store", "src/db/store.sig");
+    // Contracts may import this public module; register it before those steps.
+    _ = try ctx.addModule("math", "src/core/math.sig");
+    _ = try ctx.addModule("worker_thread", "src/platform/worker_thread.sig");
+    const test_sql = try ctx.addStep("test-sql", "Execute bounded in-memory SQL contracts", &noopStep);
+    try ctx.addDependency(test_all, test_sql);
+    _ = try addContract(ctx, test_sql, "contract-sql", "tests/test_sql.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-index", "tests/test_sql_index.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-storage", "tests/test_sql_storage.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-large-object-pages", "tests/test_sql_large_object_pages.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-change-log", "tests/test_sql_change_log.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-base-snapshot", "tests/test_sql_base_snapshot.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-two-phase", "tests/test_sql_two_phase.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-expr", "tests/test_sql_expr.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-distinct", "tests/test_sql_distinct.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-minmax", "tests/test_sql_minmax.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-quantified", "tests/test_sql_quantified.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-row-predicates", "tests/test_sql_row_predicates.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-row-membership", "tests/test_sql_row_membership.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-row-null-candidates", "tests/test_sql_row_null_candidates.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-between", "tests/test_sql_between.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-like-escape", "tests/test_sql_like_escape.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-like-scalar-validation", "tests/test_sql_like_scalar_validation.sig", &.{importEntry("expr", "src/core/sql/expr.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-expression-sources", "tests/test_sql_expression_sources.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-generated-restrictions", "tests/test_sql_generated_restrictions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-nullif-types", "tests/test_sql_nullif_types.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-mvcc", "tests/test_sql_mvcc.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-types", "tests/test_sql_types.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-types-core", "tests/test_sql_types_core.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-types-advanced", "tests/test_sql_types_advanced.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-types-ext", "tests/test_sql_types_ext.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-xml", "tests/test_sql_xml.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-json-operators", "tests/test_sql_json_operators.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-json-canonical", "tests/test_sql_json_canonical.sig", &.{importEntry("jsonb", "src/core/sql/jsonb.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-query", "tests/test_sql_query.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-dml", "tests/test_sql_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-catalog", "tests/test_sql_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-pg-table-visibility", "tests/test_pg_table_visibility.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-pg-query-boundaries", "tests/test_pg_query_boundaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-external", "tests/test_sql_external.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B12 wave 7 capacity lane: runtime write sets, snapshot-interval
+    // reclamation, per-session pool quotas and Config capacities.
+    _ = try addContract(ctx, test_sql, "contract-sql-capacity", "tests/test_sql_capacity.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-split-versions", "tests/test_sql_split_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-integral-versions", "tests/test_sql_integral_versions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-compact-version-stamps", "tests/test_sql_compact_version_stamps.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-external-hash-load", "tests/test_sql_external_hash_load.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-stream-group", "tests/test_sql_stream_group.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-stream-prefix", "tests/test_sql_stream_prefix.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-joined-projection", "tests/test_sql_join_projection.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-factor-algebra", "tests/test_sql_factor_algebra.sig", &.{});
+    _ = try addContract(ctx, test_sql, "contract-sql-factor-join", "tests/test_sql_factor_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-factor-cte", "tests/test_sql_factor_cte.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-block-presence", "tests/test_sql_block_presence.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-zone-maps", "tests/test_sql_zone_maps.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-linear-predicates", "tests/test_sql_linear_predicates.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-wide-dense", "tests/test_sql_wide_dense.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-typed-multi-group", "tests/test_sql_typed_multi_group.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-dimension-group-ids", "tests/test_sql_dimension_group_ids.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-to-char", "tests/test_sql_to_char.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-windows", "tests/test_sql_windows.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-window-frames", "tests/test_sql_window_frames.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-window-offsets", "tests/test_sql_window_offsets.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-window-ranking", "tests/test_sql_window_ranking.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-window-values", "tests/test_sql_window_values.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-conditional-ddl", "tests/test_sql_conditional_ddl.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-numeric-functions", "tests/test_sql_numeric_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-numeric-digit-count", "tests/test_numeric_digit_count.sig", &.{importEntry("numeric", "src/core/sql/numeric.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-functions-core", "tests/test_sql_functions_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B12 wave 7 functions lane: built-ins, JSON set-returning functions,
+    // extensions, index kinds and full-text ranking.
+    _ = try addContract(ctx, test_sql, "contract-sql-functions", "tests/test_sql_functions.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-integer-square-root", "tests/test_integer_square_root.sig", &.{});
+    _ = try addContract(ctx, test_sql, "contract-sql-square-root", "tests/test_sql_square_root.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-planner-demand", "tests/test_sql_planner_demand.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-aggregate-demand", "tests/test_sql_aggregate_demand.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-math-composition", "tests/test_sql_math_composition.sig", &.{importEntry("sql", "src/core/sql.sig"),importEntry("math", "src/core/math.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-named-windows", "tests/test_sql_named_windows.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-datetime-format", "tests/test_datetime_format.sig", &.{importEntry("datetime_format", "src/core/sql/datetime_format.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-dimension-distinct", "tests/test_sql_dimension_distinct.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-projected-filter", "tests/test_sql_projected_filter.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-projected-cache", "tests/test_sql_projected_cache.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-work-control", "tests/test_sql_work_control.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-integer-topk", "tests/test_sql_integer_topk.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-layout-order", "tests/test_sql_layout_order.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-summary", "tests/test_sql_summary.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-dense-group", "tests/test_sql_dense_group.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-rollup", "tests/test_sql_rollup.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-grouping-rollup", "tests/test_sql_grouping_rollup.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-query-composition", "tests/test_sql_query_composition.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-ordered-probes", "tests/test_sql_ordered_probes.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-parameterized-lookup", "tests/test_sql_parameterized_lookup.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-pk-path", "tests/test_sql_pk_path.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-compact-scan", "tests/test_sql_compact_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-narrow-scan", "tests/test_sql_narrow_scan.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-fact-summaries", "tests/test_sql_fact_summaries.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-radix-join", "tests/test_sql_radix_join.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-top-n", "tests/test_sql_top_n.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-scan-budget", "tests/test_sql_scan_budget.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-runtime-workspace", "tests/test_sql_runtime_workspace.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-ddl-core", "tests/test_sql_ddl_core.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-schema-objects", "tests/test_sql_schema_objects.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-ddl-dml", "tests/test_sql_ddl_dml.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-ddl-alter", "tests/test_sql_ddl_alter.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-value-heap", "tests/test_sql_value_heap.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-ddl-compat", "tests/test_sql_ddl_compat.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B11 wave 6 (collations lane): CREATE / ALTER / DROP COLLATION, COLLATE
+    // and collation derivation, checked against native PostgreSQL 18.7.
+    _ = try addContract(ctx, test_sql, "contract-sql-collations", "tests/test_sql_collations.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-index-external", "tests/test_sql_index_external.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-btree", "tests/test_sql_btree.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-planner", "tests/test_sql_planner.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-routines", "tests/test_sql_routines.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-routines-sig", "tests/test_sql_routines_sig.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-nested-stmts", "tests/test_sql_nested_stmts.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-routines-trig", "tests/test_sql_routines_trig.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-json-agg", "tests/test_sql_json_agg.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-catalog-security", "tests/test_sql_catalog_security.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-text", "tests/test_sql_text.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("pg_types", "src/db/pg_types.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-text-json", "tests/test_sql_text_json.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-text-json-time", "tests/test_sql_text_json_time.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try ctx.addModule("packed_integer", "src/core/packed_integer.sig");
+    const test_packed = try ctx.addStep("test-packed-integer", "Execute immutable packed integer column contracts", &noopStep);
+    try ctx.addDependency(test_all, test_packed);
+    _ = try addContract(ctx, test_packed, "contract-packed-integer", "tests/test_packed_integer.sig", &.{importEntry("packed_integer", "src/core/packed_integer.sig")});
+    _ = try ctx.addModule("database_registry", "src/db/database_registry.sig");
+    const pg_module = try ctx.addModule("postgres", "src/db/postgres.sig");
+    try wire(ctx, pg_module, "scram", "src/db/scram.sig");
+    try wire(ctx, pg_module, "sql", "src/core/sql.sig");
+    _ = try ctx.addModule("mysql", "src/db/mysql.sig");
+    _ = try ctx.addModule("tds", "src/db/tds.sig");
+    _ = try ctx.addModule("tcp_server", "src/platform/tcp_server.sig");
+    _ = try ctx.addModule("pg_client", "src/db/pg_client.sig");
+    const test_pg_client = try ctx.addStep("test-pg-client", "Execute the PostgreSQL frontend contract against a scripted backend", &noopStep);
+    try ctx.addDependency(test_all, test_pg_client);
+    _ = try addContract(ctx, test_pg_client, "contract-pg-client", "tests/test_pg_client.sig", &.{importEntry("pg_client", "src/db/pg_client.sig")});
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/tcp_loopback_probe.sig",
+        .output_name = "tcp-loopback-probe",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .imports = &.{importEntry("tcp_loopback", "src/platform/tcp_loopback_linux.sig")},
+        .compiler_path = "",
+    });
+    _ = try ctx.addModule("page_region", "src/platform/page_region.sig");
+    // Explicit opt-in: this fixture touches about 1.2 GB and checks 100M values
+    // twice. Do not silently add its resource cost to the ordinary test graph.
+    const test_packed_large = try ctx.addStep("test-packed-integer-100m", "Qualify 100M real packed values, with and without NULLs", &noopStep);
+    _ = try addContract(ctx, test_packed_large, "contract-packed-integer-100m", "tests/test_packed_integer_100m.sig", &.{importEntry("packed_integer", "src/core/packed_integer.sig"), importEntry("page_region", "src/platform/page_region.sig")});
+    // B12 wave 7 (safety lane): stack depth, replayable values, single
+    // evaluation, sequence CACHE and the audit's wrong-result findings.
+    _ = try addContract(ctx, test_sql, "contract-sql-safety", "tests/test_sql_safety.sig", &.{ importEntry("sql", "src/core/sql.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"), importEntry("pg_types", "src/db/pg_types.sig") });
+    _ = try ctx.addModule("resource_budget", "src/core/resource_budget.sig");
+    const test_resources = try ctx.addStep("test-resource-budget", "Execute machine-budget arithmetic and owned grant contracts", &noopStep);
+    try ctx.addDependency(test_all, test_resources);
+    _ = try addContract(ctx, test_resources, "contract-resource-budget", "tests/test_resource_budget.sig", &.{
+        importEntry("resource_budget", "src/core/resource_budget.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    const test_workers = try ctx.addStep("test-workers", "Execute native joined worker and synchronization contracts", &noopStep);
+    try ctx.addDependency(test_all, test_workers);
+    _ = try addContract(ctx, test_workers, "contract-worker-thread", "tests/test_worker_thread.sig", &.{importEntry("worker_thread", "src/platform/worker_thread.sig")});
+    _ = try addContract(ctx, test_workers, "contract-rwlock", "tests/test_rwlock.sig", &.{importEntry("worker_thread", "src/platform/worker_thread.sig")});
+    _ = try addContract(ctx, test_workers, "contract-reader-slots", "tests/test_reader_slots.sig", &.{importEntry("worker_thread", "src/platform/worker_thread.sig")});
+    const lane_pool_module = try ctx.addModule("lane_pool", "src/platform/lane_pool.sig");
+    try ctx.addImport(lane_pool_module, "worker_thread", "src/platform/worker_thread.sig");
+    _ = try addContract(ctx, test_workers, "contract-lane-pool", "tests/test_lane_pool.sig", &.{
+        importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    const test_parallel=try ctx.addStep("test-parallel-read","Execute independent SQL read contexts over shared storage",&noopStep);
+    try ctx.addDependency(test_all,test_parallel);
+    _=try addContract(ctx,test_parallel,"contract-parallel-read","tests/test_sql_parallel_read.sig",&.{
+        importEntry("sql","src/core/sql.sig"),importEntry("worker_thread","src/platform/worker_thread.sig"),importEntry("db_store","src/db/store.sig")});
+    _ = try addContract(ctx, test_parallel, "contract-sql-scan-lanes", "tests/test_sql_scan_lanes.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-parallel-scan", "tests/test_sql_parallel_scan.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-filtered-dimensions", "tests/test_sql_filtered_dimensions.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-star-groups", "tests/test_sql_star_groups.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    // Integration (bench/integration): the planner lane's stored-order filter
+    // scan keeps its order when the scan lane splits it across lanes.
+    _ = try addContract(ctx, test_parallel, "contract-sql-integration-order", "tests/test_sql_integration_order.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("lane_pool", "src/platform/lane_pool.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig") });
+    _ = try addContract(ctx, test_parallel, "contract-sql-read-messages", "tests/test_sql_read_messages.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+    });
+    _ = try addContract(ctx, test_parallel, "contract-detached-temporal-zone", "tests/test_sql_detached_temporal_zone.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),
+    });
+    const test_db = try ctx.addStep("test-db", "Execute database wire, transaction and TCP contracts", &noopStep);
+    try ctx.addDependency(test_all, test_db);
+    _ = try addContract(ctx, test_db, "contract-db-registry", "tests/test_db_registry.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("database_registry", "src/db/database_registry.sig"),
+    });
+    _ = try addContract(ctx, test_db, "contract-pg-settings", "tests/test_db_pg_settings.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+    });
+    _ = try addContract(ctx, test_db, "contract-snapshot-envelope", "tests/test_snapshot_envelope.sig", &.{
+        importEntry("db_file", "src/platform/db_file.sig"), importEntry("snapshot_envelope", "src/db/snapshot_envelope.sig"),
+    });
+    _ = try addContract(ctx, test_db, "contract-native-store-checkpoint", "tests/test_native_store_checkpoint.sig", &.{
+        importEntry("db_file", "src/platform/db_file.sig"), importEntry("durable_log", "src/db/durable_log.sig"),
+        importEntry("snapshot_envelope", "src/db/snapshot_envelope.sig"), importEntry("sql", "src/core/sql.sig"),
+        importEntry("db_store", "src/db/store.sig"), importEntry("checkpoint_manifest", "src/db/checkpoint_manifest.sig"),
+    });
+    if (builtin.os.tag == .linux) {
+        _ = try addContract(ctx, test_db, "contract-tcp-completion", "tests/test_tcp_completion.sig", &.{
+            importEntry("tcp_server", "src/platform/tcp_server.sig"), importEntry("tcp_completion", "src/platform/tcp_completion.sig"),
+        });
+    }
+    _ = try ctx.addModule("wall_clock", "src/platform/wall_clock.sig");
+    inline for (.{ "postgres", "mysql", "tds", "db_store", "tcp_server", "scram", "durable_log", "db_file", "entropy", "db_stream", "pg_stream", "wall_clock", "pg_copy", "pg_explain", "page_region" }) |name| {
+        _ = try addContract(ctx, test_db, "contract-" ++ name, "tests/test_" ++ name ++ ".sig", &.{
+            importEntry("sql", "src/core/sql.sig"),                   importEntry("db_store", "src/db/store.sig"),
+            importEntry("scram", "src/db/scram.sig"),                 importEntry("durable_log", "src/db/durable_log.sig"),
+            importEntry("db_file", "src/platform/db_file.sig"),       importEntry("entropy", "src/platform/entropy.sig"),
+            importEntry("stream_server", "src/db/stream_server.sig"), importEntry("postgres", "src/db/postgres.sig"),
+            importEntry("mysql", "src/db/mysql.sig"),                 importEntry("tds", "src/db/tds.sig"),
+            importEntry("tcp_server", "src/platform/tcp_server.sig"), importEntry("wall_clock", "src/platform/wall_clock.sig"),
+            importEntry("page_region", "src/platform/page_region.sig"),
+        });
+    }
+    // Server lane (B12 wave 7): group commit, row-lock capacity, detached
+    // session-function routing, gate yield and durable-log torn tails.
+    _ = try addContract(ctx, test_db, "contract-sql-server", "tests/test_sql_server.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("durable_log", "src/db/durable_log.sig"), importEntry("worker_thread", "src/platform/worker_thread.sig"),
+    });
+    _ = try addContract(ctx, test_sql, "contract-sql-tx-session", "tests/test_sql_tx_session.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 5 proc-tx lane: COMMIT / ROLLBACK inside procedures and DO
+    // blocks, SEARCH / CYCLE values (docs/SQL_PROC_TX.md).
+    _ = try addContract(ctx, test_sql, "contract-sql-proc-tx", "tests/test_sql_proc_tx.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 5 dml-temp lane: DML subqueries, query shapes, cursors,
+    // AND CHAIN and WITH CHECK OPTION (docs/SQL_DML_TEMP.md).
+    _ = try addContract(ctx, test_sql, "contract-sql-dml-temp", "tests/test_sql_dml_temp.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 5 temp lane: temporary relations (F531) and DML gaps
+    // (docs/SQL_TEMP.md).
+    _ = try addContract(ctx, test_sql, "contract-sql-temp", "tests/test_sql_temp.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    _ = try addContract(ctx, test_db, "contract-pg-domain", "tests/test_pg_domain.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    _ = try addContract(ctx, test_db, "contract-pg-enum", "tests/test_pg_enum.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    _ = try addContract(ctx, test_sql, "contract-sql-composite-catalog", "tests/test_sql_composite_catalog.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B11 wave 6 domains lane: domains, enums and arrays of them as column types.
+    _ = try addContract(ctx, test_db, "contract-sql-domains", "tests/test_sql_domains.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 6 domain-routines lane: domain and enum types in routine
+    // signatures and PL/pgSQL (S211).
+    _ = try addContract(ctx, test_db, "contract-sql-domain-routines", "tests/test_sql_domain_routines.sig", &.{
+        importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 5 composite lane: composite values, user casts, ProjectSet.
+    _ = try addContract(ctx, test_sql, "contract-sql-composite", "tests/test_sql_composite.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // B11 wave 6 records lane: table row types, nested records, arrays of
+    // composite values, record operators, ALTER TYPE on composites.
+    _ = try addContract(ctx, test_sql, "contract-sql-records", "tests/test_sql_records.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Privileges lane (B11 wave 5): programs recorded from native PostgreSQL 18.7.
+    _ = try addContract(ctx, test_sql, "contract-sql-privileges", "tests/test_sql_privileges.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // Messages lane (B11 wave 6): ErrorResponse / NoticeResponse fields
+    // recorded from native PostgreSQL 18.7, checked as wire bytes.
+    _ = try addContract(ctx, test_sql, "contract-sql-messages", "tests/test_sql_messages.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // Generated SQL-standard feature probes (tests/sql_conformance/generate_feature_contract.py):
+    // fails only when a probe the committed scoreboard records as passing regresses.
+    // information_schema and CURRENT_CATALOG / CURRENT_SCHEMA (B11 wave 5,
+    // catalog lane): native PostgreSQL 18.7 recordings plus snapshots, replay
+    // and capacity.
+    _ = try addContract(ctx, test_sql, "contract-sql-catalog-views", "tests/test_sql_catalog_views.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // Client introspection and ruleutils-faithful deparse (B11 wave 6,
+    // catalog lane): native PostgreSQL 18.7 recordings of the deparse
+    // functions, index catalogs and real drivers' catalog queries.
+    _ = try addContract(ctx, test_sql, "contract-sql-introspection", "tests/test_sql_introspection.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B11 wave 6 routines lane: PL/pgSQL cursors and loops, routine
+    // leftovers, rules and views (docs/SQL_ROUTINES.md, "Wave 6").
+    _ = try addContract(ctx, test_sql, "contract-sql-plpgsql", "tests/test_sql_plpgsql.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B12 wave 7 wire lane: drivers and poolers over the PostgreSQL wire.
+    _ = try addContract(ctx, test_sql, "contract-sql-wire", "tests/test_sql_wire.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // pg_get_sequence_data (PostgreSQL 18; pg_dump 18's sequence query) and
+    // client_encoding's unsupported-conversion error, against native 18.7.
+    _ = try addContract(ctx, test_sql, "contract-sql-sequence-data", "tests/test_sql_sequence_data.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    _ = try addContract(ctx, test_sql, "contract-sql-features", "tests/test_sql_features.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+    });
+    // B12 wave 7 executor lane: hash joins, hashed IN, subquery memos and
+    // index lists equal the nested loop and native PostgreSQL 18.7.
+    _ = try addContract(ctx, test_sql, "contract-sql-executor", "tests/test_sql_executor.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: decorrelated and key-memoized correlated blocks equal
+    // the written form and native PostgreSQL 16, and cost near-linear work.
+    _ = try addContract(ctx, test_sql, "contract-sql-decorrelate", "tests/test_sql_decorrelate.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: equivalent spellings of one query return the same rows
+    // for the same work on the same access path, at two table sizes.
+    _ = try addContract(ctx, test_sql, "contract-sql-equivalent-forms", "tests/test_sql_equivalent_forms.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-limits", "tests/test_sql_limits.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    _ = try addContract(ctx, test_sql, "contract-sql-chains", "tests/test_sql_chains.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Planner lane: the in-process cost probe (work units and time per
+    // query shape at two table sizes); not part of `test`.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/sql_planner_bench.sig",
+        .output_name = "sql-planner-bench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
+    });
+    // B12 wave 7: in-place default initialisation (src/core/mem_init.sig)
+    // equals `.{}` for the database, store, read context and sessions.
+    _ = try addContract(ctx, test_sql, "contract-init-in-place", "tests/test_init_in_place.sig", &.{
+        importEntry("sql", "src/core/sql.sig"),       importEntry("db_store", "src/db/store.sig"),
+        importEntry("postgres", "src/db/postgres.sig"), importEntry("scram", "src/db/scram.sig"),
+        importEntry("mysql", "src/db/mysql.sig"),     importEntry("tds", "src/db/tds.sig"),
+    });
+    _ = try ctx.addModule("resource_observation", "src/core/resource_observation.sig");
+    const machine_resources=try ctx.addModule("machine_resources", "src/platform/machine_resources.sig");
+    try wire(ctx,machine_resources,"resource_observation","src/core/resource_observation.sig");
+    try wire(ctx,machine_resources,"resource_budget","src/core/resource_budget.sig");
+    const budgeted_region=try ctx.addModule("budgeted_region","src/platform/budgeted_region.sig");
+    try wire(ctx,budgeted_region,"page_region","src/platform/page_region.sig");
+    try wire(ctx,budgeted_region,"resource_budget","src/core/resource_budget.sig");
+    const test_machine=try ctx.addStep("test-machine-resources","Execute native resource observation and constrained-scope contracts",&noopStep);
+    try ctx.addDependency(test_all,test_machine);
+    _=try addContract(ctx,test_machine,"contract-machine-resources","tests/test_machine_resources.sig",&.{
+        importEntry("resource_observation","src/core/resource_observation.sig"),importEntry("resource_budget","src/core/resource_budget.sig"),
+        importEntry("machine_resources","src/platform/machine_resources.sig")});
+    _=try addContract(ctx,test_machine,"contract-budgeted-region","tests/test_budgeted_region.sig",&.{
+        importEntry("resource_budget","src/core/resource_budget.sig"),importEntry("page_region","src/platform/page_region.sig"),
+        importEntry("budgeted_region","src/platform/budgeted_region.sig")});
     _ = try ctx.addModule("solana_le", "src/solana/le.sig");
     _ = try ctx.addModule("solana_base58", "src/solana/base58.sig");
     _ = try ctx.addModule("solana_client","src/solana/client.sig");
@@ -202,7 +570,6 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_game, "contract-receipt-verifier", "tests/test_receipt_verifier.sig", &.{
         importEntry("receipt_verifier", "src/game/receipt_verifier.sig"),
     });
-    _ = try ctx.addModule("math", "src/core/math.sig");
     _ = try ctx.addModule("sig_math", "src/core/sig_math.sig");
     const synth_voice = try ctx.addModule("synth_voice", "src/core/synth_voice.sig");
     try wire(ctx, synth_voice, "math", "src/core/math.sig");
@@ -300,6 +667,9 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addTest(ctx, test_all, "test-text-analyze", "src/image/text_analyze.sig", &.{
         importEntry("image", "src/image/image.sig"),
     });
+    // ── Fonts (Layer 0: pure computation) ──
+    _ = try ctx.addModule("opentype", "src/font/opentype.sig");
+    _ = try addTest(ctx, test_all, "test-font-opentype", "src/font/opentype.sig", &.{});
     _ = try ctx.addModule("elementor_document", "src/elementor/document.sig");
     _ = try addTest(ctx, test_all, "test-elementor-document", "src/elementor/document.sig", &.{});
 
@@ -410,6 +780,27 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addTest(ctx, test_all, "test-http-socket-ext", "src/net/http/socket_ext.sig", &.{ importEntry("tls_client", "src/core/crypto/tls/client.sig"), importEntry("win32", win32_path) });
     _ = try addTest(ctx, test_all, "test-http-client", "src/net/http/client.sig", &.{ importEntry("tls_client", "src/core/crypto/tls/client.sig"), importEntry("win32", win32_path) });
     _ = try addTest(ctx, test_all, "test-http-noalloc", "src/net/http/no_alloc_test.sig", &.{});
+
+    // ── SABR streaming client (protobuf/UMP/request/player-fields/loop) ──
+    // Core protobuf codec is Layer-0 pure; the SABR youtube modules import it by
+    // relative path (../../core/protobuf.sig) and have no name-based imports, so
+    // their test steps take an empty import list.
+    _ = try addTest(ctx, test_all, "test-protobuf", "src/core/protobuf.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-sabr-ump", "src/youtube/sabr/ump.sig", &.{
+        importEntry("protobuf", "src/core/protobuf.sig"),
+    });
+    _ = try addTest(ctx, test_all, "test-sabr-request", "src/youtube/sabr/request.sig", &.{
+        importEntry("protobuf", "src/core/protobuf.sig"),
+    });
+    _ = try addTest(ctx, test_all, "test-sabr-player-fields", "src/youtube/sabr/player_fields.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-sabr-loop", "src/youtube_sabr_test.sig", &.{
+        importEntry("protobuf", "src/core/protobuf.sig"),
+        importEntry("youtube_net", "src/youtube/net.sig"),
+        importEntry("zpm_http", "src/net/http/client.sig"),
+        importEntry("tls_client", "src/core/crypto/tls/client.sig"),
+        importEntry("win32", win32_path),
+    });
+    _ = try addTest(ctx, test_all, "test-manifest-sabr", "src/youtube_manifest_test.sig", &.{});
     const jsonl = try ctx.addModule("jsonl", "src/core/jsonl.sig");
     try wire(ctx, jsonl, "json", "src/core/json.sig");
     try wire(ctx, jsonl, "sig_mem", "src/core/sig_mem.sig");
@@ -462,6 +853,7 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try wire(ctx, cognitive_receipt, "multimodal_now", "src/core/multimodal_now.sig");
     try wire(ctx, cognitive_receipt, "sig_testing", "src/core/sig_testing.sig");
     const core = try ctx.addModule("core", "src/core/root.sig");
+    try wire(ctx, core, "sql", "src/core/sql.sig");
     try wire(ctx, core, "sig_mem", "src/core/sig_mem.sig");
     inline for (.{ "sig_text", "safetensors", "ephemeral_scene", "now_voice_output", "device_control", "english_phonemes" }) |name|
         try wire(ctx, core, name, "src/core/" ++ name ++ ".sig");
@@ -496,6 +888,11 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     });
     // WAV (PCM16 RIFF/WAVE) container writer — pure, std-only.
     _ = try addTest(ctx, test_all, "test-wav", "src/core/wav.sig", &.{});
+    // AAC-LC encoder, and the live path it feeds: FLV bodies, an RTMP
+    // publisher (tools/livepush.sig drives all three against a server).
+    _ = try addTest(ctx, test_all, "test-aac", "src/core/aac.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-flv", "src/live/flv.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-rtmp", "src/live/rtmp.sig", &.{importEntry("flv", "src/live/flv.sig")});
     // Phoneme → PCM16 narrator synthesizer (source-filter TTS voice).
     const tts_voice = try ctx.addModule("tts_voice", "src/core/tts_voice.sig");
     try wire(ctx, tts_voice, "math", "src/core/math.sig");
@@ -886,6 +1283,766 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
             importEntry("sig_process", process_source),
         },
     });
+
+    // ── Unicode text (UAX #29 characters, UAX #15 NFC/NFD, case mapping) ──
+    _ = try ctx.addModule("unicode", "src/core/unicode/unicode.sig");
+    const test_unicode = try ctx.addStep("test-unicode", "Execute Unicode character, normalization and case contracts", &noopStep);
+    try ctx.addDependency(test_all, test_unicode);
+    _ = try addTest(ctx, test_unicode, "test-unicode-text", "src/core/unicode/unicode.sig", &.{});
+
+    // ── LFM3 (LFM3-Audio-2B text backbone): short-conv + GQA hybrid on CPU ──
+    _ = try ctx.addModule("unicode_class", "src/core/unicode_class.sig");
+    const lfm3_plan = try ctx.addModule("lfm3_plan", "src/core/lfm3_plan.sig");
+    try wire(ctx, lfm3_plan, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_plan, "sig_math", "src/core/sig_math.sig");
+    try wire(ctx, lfm3_plan, "sig_mem", "src/core/sig_mem.sig");
+    const lfm3_executor = try ctx.addModule("lfm3_executor", "src/core/lfm3_executor.sig");
+    try wire(ctx, lfm3_executor, "sig_math", "src/core/sig_math.sig");
+    try wire(ctx, lfm3_executor, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_executor, "lfm3_plan", "src/core/lfm3_plan.sig");
+    try wire(ctx, lfm3_executor, "quantized_linear", "src/core/quantized_linear.sig");
+    try wire(ctx, lfm3_executor, "transformer_ops", "src/core/transformer_ops.sig");
+    const lfm3_tokenizer = try ctx.addModule("lfm3_tokenizer", "src/core/lfm3_tokenizer.sig");
+    try wire(ctx, lfm3_tokenizer, "sig_mem", "src/core/sig_mem.sig");
+    try wire(ctx, lfm3_tokenizer, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_tokenizer, "tokenizer", "src/core/tokenizer.sig");
+    try wire(ctx, lfm3_tokenizer, "unicode_class", "src/core/unicode_class.sig");
+    const test_lfm3 = try ctx.addStep("test-lfm3", "Execute LFM3 schedule, conv-state, tokenizer and executor contracts", &noopStep);
+    try ctx.addDependency(test_all, test_lfm3);
+    _ = try addTest(ctx, test_lfm3, "test-unicode-class", "src/core/unicode_class.sig", &.{});
+    _ = try addContract(ctx, test_lfm3, "contract-lfm3", "tests/test_lfm3.sig", &.{
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+        importEntry("lfm3_tokenizer", "src/core/lfm3_tokenizer.sig"),
+        importEntry("tokenizer_index", "src/core/tokenizer_index.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+    });
+
+    // ── d1 (Liquid AI's decision models, System One) on the LFM3 backbone ──
+    const d1_system_one = try ctx.addModule("d1_system_one", "src/core/d1_system_one.sig");
+    try wire(ctx, d1_system_one, "gguf", "src/core/gguf.sig");
+    try wire(ctx, d1_system_one, "lfm3_plan", "src/core/lfm3_plan.sig");
+    try wire(ctx, d1_system_one, "lfm3_executor", "src/core/lfm3_executor.sig");
+    try wire(ctx, d1_system_one, "quantized_linear", "src/core/quantized_linear.sig");
+    try wire(ctx, d1_system_one, "json_pull", "src/core/json_pull.sig");
+    const test_d1 = try ctx.addStep("test-d1", "Execute d1's prompt, option codes, request and answer contracts", &noopStep);
+    try ctx.addDependency(test_all, test_d1);
+    _ = try addTest(ctx, test_d1, "test-d1-system-one", "src/core/d1_system_one.sig", &.{
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("json_pull", "src/core/json_pull.sig"),
+    });
+
+    // ── LFM3-Audio: hearing (mel, encoder) and speaking (MaskGIT codes, codec) ──
+    _ = try ctx.addModule("lfm3_audio_mel", "src/core/lfm3_audio_mel.sig");
+    const lfm3_audio_ops = try ctx.addModule("lfm3_audio_ops", "src/core/lfm3_audio_ops.sig");
+    try wire(ctx, lfm3_audio_ops, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_audio_ops, "quantized_linear", "src/core/quantized_linear.sig");
+    try wire(ctx, lfm3_audio_ops, "lfm3_executor", "src/core/lfm3_executor.sig");
+    try wire(ctx, lfm3_audio_ops, "lfm3_plan", "src/core/lfm3_plan.sig");
+    const lfm3_audio_encoder = try ctx.addModule("lfm3_audio_encoder", "src/core/lfm3_audio_encoder.sig");
+    try wire(ctx, lfm3_audio_encoder, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_audio_encoder, "lfm3_audio_ops", "src/core/lfm3_audio_ops.sig");
+    const lfm3_audio_gen = try ctx.addModule("lfm3_audio_gen", "src/core/lfm3_audio_gen.sig");
+    try wire(ctx, lfm3_audio_gen, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_audio_gen, "lfm3_audio_ops", "src/core/lfm3_audio_ops.sig");
+    const test_lfm3_audio = try ctx.addStep("test-lfm3-audio", "Execute LFM3-Audio front end, encoder and speech generation contracts", &noopStep);
+    try ctx.addDependency(test_all, test_lfm3_audio);
+    _ = try addTest(ctx, test_lfm3_audio, "test-lfm3-audio-mel", "src/core/lfm3_audio_mel.sig", &.{});
+    _ = try addTest(ctx, test_lfm3_audio, "test-lfm3-audio-ops", "src/core/lfm3_audio_ops.sig", &.{
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+    });
+    _ = try addTest(ctx, test_lfm3_audio, "test-lfm3-audio-gen", "src/core/lfm3_audio_gen.sig", &.{
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_audio_ops", "src/core/lfm3_audio_ops.sig"),
+    });
+    _ = try addContract(ctx, test_lfm3_audio, "contract-lfm3-audio", "tests/test_lfm3_audio.sig", &.{
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("lfm3_audio_ops", "src/core/lfm3_audio_ops.sig"),
+        importEntry("lfm3_audio_encoder", "src/core/lfm3_audio_encoder.sig"),
+        importEntry("lfm3_audio_gen", "src/core/lfm3_audio_gen.sig"),
+    });
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/lfm3_run.sig",
+        .output_name = "lfm3-run",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gguf", "src/core/gguf.sig"),
+            importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+            importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+            importEntry("lfm3_tokenizer", "src/core/lfm3_tokenizer.sig"),
+            importEntry("tokenizer_index", "src/core/tokenizer_index.sig"),
+            importEntry("worker_thread", "src/platform/worker_thread.sig"),
+            importEntry("sig_process", process_source),
+            importEntry("lfm3_audio_mel", "src/core/lfm3_audio_mel.sig"),
+            importEntry("lfm3_audio_ops", "src/core/lfm3_audio_ops.sig"),
+            importEntry("lfm3_audio_encoder", "src/core/lfm3_audio_encoder.sig"),
+            importEntry("lfm3_audio_gen", "src/core/lfm3_audio_gen.sig"),
+        },
+    });
+
+    // ── Adreno a7xx compute: ir3 ISA and assembler, command streams,
+    //    emulator, bring-up tests (one module, files import each other) ──
+    _ = try ctx.addModule("adreno", "src/adreno/adreno.sig");
+    const test_adreno = try ctx.addStep("test-adreno", "Execute the ir3 ISA vectors, the assembler, the emulator and the A7xx compute self-tests", &noopStep);
+    try ctx.addDependency(test_all, test_adreno);
+    _ = try addTest(ctx, test_adreno, "test-adreno-module", "src/adreno/adreno.sig", &.{});
+    // ── NVIDIA sm_120 (Blackwell GeForce) compute: the SASS instruction set
+    //    and an assembler for kernels (one module, files import each other) ──
+    _ = try ctx.addModule("nvidia", "src/nvidia/nvidia.sig");
+    const test_nvidia = try ctx.addStep("test-nvidia", "Encode ptxas's sm_120 vectors and assemble its kernels from their listings", &noopStep);
+    try ctx.addDependency(test_all, test_nvidia);
+    _ = try addTest(ctx, test_nvidia, "test-nvidia-module", "src/nvidia/nvidia.sig", &.{});
+    // ── NVIDIA GPUs through WSL's /dev/dxg (dxgkrnl): the calls, NVIDIA's
+    //    private data, a Gpu and an nvidia Device over it ──
+    const dxg_module = try ctx.addModule("dxg", "src/dxg/dxg.sig");
+    try wire(ctx, dxg_module, "nvidia", "src/nvidia/nvidia.sig");
+    const test_dxg = try ctx.addStep("test-dxg", "Check dxgkrnl's argument layouts and NVIDIA's private data for /dev/dxg", &noopStep);
+    try ctx.addDependency(test_all, test_dxg);
+    _ = try addTest(ctx, test_dxg, "test-dxg-module", "src/dxg/dxg.sig", &.{
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+    });
+    // ── vhost-user device backends (QEMU's virtio devices served here) ──
+    _ = try ctx.addModule("vhost", "src/vhost/vhost.sig");
+    const test_vhost = try ctx.addStep("test-vhost", "Check the vhost-user protocol's layouts and guest memory lookups", &noopStep);
+    try ctx.addDependency(test_all, test_vhost);
+    _ = try addTest(ctx, test_vhost, "test-vhost-module", "src/vhost/vhost.sig", &.{});
+    // ── AMD GCN3/GCN4 (gfx803, Polaris) compute: the ISA, a kernel assembler,
+    //    the kernel descriptor and dispatch registers, a wave64 emulator ──
+    _ = try ctx.addModule("amdgpu", "src/amdgpu/amdgpu.sig");
+    const test_amdgpu = try ctx.addStep("test-amdgpu", "Execute LLVM's gfx803 vectors and kernels, the descriptor, and the wave64 emulator's copy and matmul", &noopStep);
+    try ctx.addDependency(test_all, test_amdgpu);
+    _ = try addTest(ctx, test_amdgpu, "test-amdgpu-module", "src/amdgpu/amdgpu.sig", &.{});
+    // ── PlayStation 5 programs as programs: the names their linker uses
+    //    (NIDs), their kernel's system call ABI as data, and a loader that
+    //    reads their files and binds them ──
+    _ = try ctx.addModule("ps5", "src/ps5/ps5.sig");
+    const test_ps5 = try ctx.addStep("test-ps5", "Hash published names to their NIDs; check the PS5 kernel ABI's structures and conversions; load, link and run PS5 files made in memory", &noopStep);
+    try ctx.addDependency(test_all, test_ps5);
+    _ = try addTest(ctx, test_ps5, "test-ps5-module", "src/ps5/ps5.sig", &.{});
+
+    // ── GPU-neutral compute: KIR, devices, the interpreter and EmuDevice
+    //    (one module; the backends' files join it) ──
+    const gpu_module = try ctx.addModule("gpu", "src/gpu/gpu.sig");
+    // (kir_sm120, device.compile's sm_120 backend, assembles with nvidia;
+    // the Adreno backend's files, kir_ir3 and adreno_device, use adreno)
+    try wire(ctx, gpu_module, "nvidia", "src/nvidia/nvidia.sig");
+    try wire(ctx, gpu_module, "adreno", "src/adreno/adreno.sig");
+    // (kir_gcn4 and amd_device: the AMD backend, with amdgpu)
+    try wire(ctx, gpu_module, "amdgpu", "src/amdgpu/amdgpu.sig");
+    const test_gpu = try ctx.addStep("test-gpu", "Execute KIR's verifier, interpreter, exact fdiv/fsqrt expansions and EmuDevice", &noopStep);
+    try ctx.addDependency(test_all, test_gpu);
+    _ = try addTest(ctx, test_gpu, "test-gpu-module", "src/gpu/gpu.sig", &.{
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    _ = try addTest(ctx, test_gpu, "test-gpu-ops", "tests/test_gpu_ops.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    _ = try addTest(ctx, test_gpu, "test-gpu-flow", "tests/test_gpu_flow.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    _ = try addTest(ctx, test_gpu, "test-gpu-exact", "tests/test_gpu_exact.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    _ = try addTest(ctx, test_gpu, "test-gpu-emu", "tests/test_gpu_emu.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    // ── gfxapi: Galaxy's GPU driver for apps (OpenGL ES over KIR and gpu.Device,
+    //    Galaxy's render node), on the CPU, KIR's interpreter and the emulated Adreno ──
+    const gfxapi_module = try ctx.addModule("gfxapi", "src/gfxapi/gfxapi.sig");
+    try wire(ctx, gfxapi_module, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, gfxapi_module, "adreno", "src/adreno/adreno.sig");
+    try wire(ctx, gfxapi_module, "nvidia", "src/nvidia/nvidia.sig");
+    const test_gfxapi = try ctx.addStep("test-gfxapi", "Execute the app GPU driver's engine, GLES core, C ABI and render-node client on the CPU and emulated GPUs", &noopStep);
+    try ctx.addDependency(test_all, test_gfxapi);
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-module", "src/gfxapi/gfxapi.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-libgles", "src/gfxapi/libgles.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-gpu", "tests/test_gfxapi.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-draw", "tests/test_gfxapi_draw.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("va_tiling", "src/va/tiling.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-glsl", "tests/test_gfxapi_glsl.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-tex", "tests/test_gfxapi_tex.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-targets", "tests/test_gfxapi_targets.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-deriv", "tests/test_gfxapi_deriv.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-mip", "tests/test_gfxapi_mip.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-xfer", "tests/test_gfxapi_xfer.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-raster", "tests/test_gfxapi_raster.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    // (skipped without GFXAPI_WR_RES: Firefox's gfx/wr/webrender/res)
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-webrender", "tests/test_gfxapi_webrender.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    // The VA driver's GPU conversion for CPU readers (a KIR kernel over
+    // gfxapi's blocklinear address math), on EmuDevice and the emulated RTX.
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-va-convert", "src/va/gpu_convert.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    // The VA driver's VP8 and VP9 encoders: their kernels on KIR's
+    // interpreter and the emulated RTX, byte for byte against the CPU's.
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-va-vpx", "src/va/vpx_gpu.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-egl", "tests/test_gfxapi_egl.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("va_tiling", "src/va/tiling.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    // EGL on X11 through a fake X server (PutImage, DRI3 and Present)
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-x11", "tests/test_gfxapi_x11.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    _ = try addTest(ctx, test_gfxapi, "test-gfxapi-lib", "src/gfxapi/libgalaxy_gl.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    // ── ps5gfx: a PS5 game's draws on gfxapi's engine: the GPU's state
+    //    registers read as a draw, a shader's machine code recompiled to KIR,
+    //    on the CPU (KIR's interpreter) in the tests ──
+    const ps5gfx_module = try ctx.addModule("ps5gfx", "src/ps5gfx/ps5gfx.sig");
+    try wire(ctx, ps5gfx_module, "ps5", "src/ps5/ps5.sig");
+    try wire(ctx, ps5gfx_module, "amdgpu", "src/amdgpu/amdgpu.sig");
+    try wire(ctx, ps5gfx_module, "gfxapi", "src/gfxapi/gfxapi.sig");
+    try wire(ctx, ps5gfx_module, "gpu", "src/gpu/gpu.sig");
+    const test_ps5gfx = try ctx.addStep("test-ps5gfx", "Read a PS5 draw's state from its registers, recompile gfx10 shaders to KIR and draw with them on the CPU engine", &noopStep);
+    try ctx.addDependency(test_all, test_ps5gfx);
+    _ = try addTest(ctx, test_ps5gfx, "test-ps5gfx-module", "src/ps5gfx/ps5gfx.sig", &.{
+        importEntry("ps5", "src/ps5/ps5.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    // ── wininput: Windows' input models (raw input; the game controllers'
+    //    XInput and HID) that a user32, xinput and hid.dll answer from ──
+    const test_wininput = try ctx.addStep("test-wininput", "Windows input models: raw input, XInput and HID layouts and rules", &noopStep);
+    try ctx.addDependency(test_all, test_wininput);
+    _ = try addTest(ctx, test_wininput, "test-wininput-module", "src/wininput/wininput.sig", &.{
+        importEntry("hid", "src/hid/hid.sig"),
+    });
+    // ── hid: HID report descriptors and game controllers (HID, Xbox 360 and
+    //    GIP pads), for kernels' USB drivers and Windows' hid.dll/xinput ──
+    const test_hid = try ctx.addStep("test-hid", "HID descriptors and game controllers: fields, reports, pads", &noopStep);
+    try ctx.addDependency(test_all, test_hid);
+    _ = try addTest(ctx, test_hid, "test-hid-module", "src/hid/hid.sig", &.{});
+    // ── hlsl: the HLSL compiler (HLSL to DXBC, as d3dcompiler_47 does), its
+    //    own tests, and the oracle comparison with Microsoft's compiler
+    //    (Windows hosts only: skipped elsewhere) ──
+    const test_hlsl = try ctx.addStep("test-hlsl", "Compile HLSL to DXBC: the compiler's tests, and (on Windows) signatures, reflection and pixels against Microsoft's compiler", &noopStep);
+    try ctx.addDependency(test_all, test_hlsl);
+    _ = try addTest(ctx, test_hlsl, "test-hlsl-module", "src/hlsl/hlsl.sig", &.{});
+    _ = try addTest(ctx, test_hlsl, "test-hlsl-oracle", "tests/test_hlsl_oracle.sig", &.{
+        importEntry("hlsl", "src/hlsl/hlsl.sig"),
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    // ── va: Galaxy's VA-API driver for the RTX's video decoder (NVDEC,
+    //    H.264), on the host against a fake render node and decoder. Its
+    //    files import each other by path: no modules to register. ──
+    const test_va = try ctx.addStep("test-va", "Execute Galaxy's VA-API driver (NVDEC H.264) against a fake render node and decoder", &noopStep);
+    try ctx.addDependency(test_all, test_va);
+    _ = try addTest(ctx, test_va, "test-va-module", "src/va/va.sig", &.{});
+    _ = try addTest(ctx, test_va, "test-va-lib", "src/va/libgalaxy_va.sig", &.{});
+    // ── vk: Galaxy's Vulkan driver (src/vk) and its SPIR-V front end
+    //    (src/spirv), on KIR's interpreter and the emulated RTX ──
+    const spirv_module = try ctx.addModule("spirv", "src/spirv/spirv.sig");
+    try wire(ctx, spirv_module, "gpu", "src/gpu/gpu.sig");
+    const test_vk = try ctx.addStep("test-vk", "Execute the Vulkan driver and its SPIR-V front end on KIR's interpreter and the emulated RTX", &noopStep);
+    try ctx.addDependency(test_all, test_vk);
+    _ = try addTest(ctx, test_vk, "test-spirv", "tests/test_spirv.sig", &.{
+        importEntry("spirv", "src/spirv/spirv.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    const vk_module = try ctx.addModule("vk", "src/vk/vk.sig");
+    try wire(ctx, vk_module, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, vk_module, "spirv", "src/spirv/spirv.sig");
+    try wire(ctx, vk_module, "gfxapi", "src/gfxapi/gfxapi.sig");
+    _ = try addTest(ctx, test_vk, "test-vk-module", "src/vk/vk.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("spirv", "src/spirv/spirv.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    _ = try addTest(ctx, test_vk, "test-vk-icd", "tests/test_vk.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("vk", "src/vk/vk.sig"),
+        importEntry("spirv", "src/spirv/spirv.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    _ = try addTest(ctx, test_vk, "test-vk-wsi", "tests/test_vk_wsi.sig", &.{
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("vk", "src/vk/vk.sig"),
+        importEntry("spirv", "src/spirv/spirv.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    _ = try addTest(ctx, test_vk, "test-vk-lib", "src/vk/libgalaxy_vk.sig", &.{
+        importEntry("vk", "src/vk/vk.sig"),
+        importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        importEntry("spirv", "src/spirv/spirv.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+    // LFM3's layer kernels on sm_120, in the emulated RTX against lfm3_executor.
+    _ = try addTest(ctx, test_nvidia, "test-lfm3-nv-ops", "src/core/lfm3_nv_ops.sig", &.{
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("sig_math", "src/core/sig_math.sig"),
+        importEntry("sig_mem", "src/core/sig_mem.sig"),
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("transformer_ops", "src/core/transformer_ops.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+    });
+    // LFM3's quantized matrix and quantization kernels on sm_120, in the
+    // emulated RTX against quantized_linear, to the bit.
+    _ = try addTest(ctx, test_nvidia, "test-lfm3-nv-matrix", "src/core/lfm3_nv_matrix.sig", &.{
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+    });
+    // LFM3's forward pass on the RTX: the backend over an nvidia Device,
+    // against lfm3_executor on the emulated RTX.
+    const lfm3_nv_matrix = try ctx.addModule("lfm3_nv_matrix", "src/core/lfm3_nv_matrix.sig");
+    try wire(ctx, lfm3_nv_matrix, "nvidia", "src/nvidia/nvidia.sig");
+    try wire(ctx, lfm3_nv_matrix, "quantized_linear", "src/core/quantized_linear.sig");
+    const lfm3_nv_ops = try ctx.addModule("lfm3_nv_ops", "src/core/lfm3_nv_ops.sig");
+    try wire(ctx, lfm3_nv_ops, "nvidia", "src/nvidia/nvidia.sig");
+    try wire(ctx, lfm3_nv_ops, "lfm3_executor", "src/core/lfm3_executor.sig");
+    const lfm3_nv = try ctx.addModule("lfm3_nv", "src/core/lfm3_nv.sig");
+    try wire(ctx, lfm3_nv, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_nv, "lfm3_plan", "src/core/lfm3_plan.sig");
+    try wire(ctx, lfm3_nv, "lfm3_executor", "src/core/lfm3_executor.sig");
+    try wire(ctx, lfm3_nv, "quantized_linear", "src/core/quantized_linear.sig");
+    try wire(ctx, lfm3_nv, "nvidia", "src/nvidia/nvidia.sig");
+    try wire(ctx, lfm3_nv, "lfm3_nv_matrix", "src/core/lfm3_nv_matrix.sig");
+    try wire(ctx, lfm3_nv, "lfm3_nv_ops", "src/core/lfm3_nv_ops.sig");
+    _ = try addTest(ctx, test_nvidia, "test-lfm3-nv", "tests/test_lfm3_nv.sig", &.{
+        importEntry("sig_math", "src/core/sig_math.sig"),
+        importEntry("sig_mem", "src/core/sig_mem.sig"),
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("transformer_ops", "src/core/transformer_ops.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("lfm3_nv_matrix", "src/core/lfm3_nv_matrix.sig"),
+        importEntry("lfm3_nv_ops", "src/core/lfm3_nv_ops.sig"),
+        importEntry("lfm3_nv", "src/core/lfm3_nv.sig"),
+    });
+    // LFM3 on the Adreno: the kernels (each against quantized_linear and the
+    // executor's arithmetic) and the backend against lfm3_executor.
+    const lfm3_gpu_kernels = try ctx.addModule("lfm3_gpu_kernels", "src/core/lfm3_gpu_kernels.sig");
+    try wire(ctx, lfm3_gpu_kernels, "adreno", "src/adreno/adreno.sig");
+    try wire(ctx, lfm3_gpu_kernels, "quantized_linear", "src/core/quantized_linear.sig");
+    const lfm3_gpu = try ctx.addModule("lfm3_gpu", "src/core/lfm3_gpu.sig");
+    try wire(ctx, lfm3_gpu, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_gpu, "lfm3_plan", "src/core/lfm3_plan.sig");
+    try wire(ctx, lfm3_gpu, "lfm3_executor", "src/core/lfm3_executor.sig");
+    try wire(ctx, lfm3_gpu, "quantized_linear", "src/core/quantized_linear.sig");
+    try wire(ctx, lfm3_gpu, "adreno", "src/adreno/adreno.sig");
+    try wire(ctx, lfm3_gpu, "lfm3_gpu_kernels", "src/core/lfm3_gpu_kernels.sig");
+    _ = try addTest(ctx, test_adreno, "test-lfm3-gpu-kernels", "src/core/lfm3_gpu_kernels.sig", &.{
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+    });
+    _ = try addTest(ctx, test_adreno, "test-lfm3-gpu", "tests/test_lfm3_gpu.sig", &.{
+        importEntry("sig_math", "src/core/sig_math.sig"),
+        importEntry("sig_mem", "src/core/sig_mem.sig"),
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("transformer_ops", "src/core/transformer_ops.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+        importEntry("lfm3_gpu_kernels", "src/core/lfm3_gpu_kernels.sig"),
+        importEntry("lfm3_gpu", "src/core/lfm3_gpu.sig"),
+    });
+    // (the GPU backends' tests import lfm3_nv_matrix and lfm3_gpu_kernels,
+    // so they come after those modules are added: an import registers its
+    // name first, and addModule then refuses the duplicate)
+    // kir_sm120 and nvidia_device: KIR on the emulated RTX against the
+    // interpreter, and against lfm3_nv_matrix's hand-written Q4_K kernel.
+    _ = try addTest(ctx, test_gpu, "test-gpu-sm120", "src/gpu/nvidia_device.sig", &.{
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+        importEntry("lfm3_nv_matrix", "src/core/lfm3_nv_matrix.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+    });
+    // The Adreno backend: every KIR op through ir3_emu against the
+    // interpreter, and KIR rewrites of lfm3_gpu_kernels' kernels.
+    const test_gpu_ir3 = try ctx.addStep("test-gpu-ir3", "Compile KIR for the Adreno and run it in ir3_emu against kir_interp and the hand-written kernels", &noopStep);
+    try ctx.addDependency(test_all, test_gpu_ir3);
+    _ = try addTest(ctx, test_gpu_ir3, "test-gpu-ir3-kernels", "tests/test_kir_ir3.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("lfm3_gpu_kernels", "src/core/lfm3_gpu_kernels.sig"),
+    });
+    // The GPU self-test: every KIR op on a gpu.Device against the
+    // interpreter, on the reference device (several caps), the emulated RTX
+    // and the emulated Adreno, and a broken device reported, not a crash.
+    const test_gpu_selftest = try ctx.addStep("test-gpu-selftest", "Run the GPU self-test (KIR on a Device against the interpreter) on EmuDevice, the emulated RTX and the emulated Adreno", &noopStep);
+    try ctx.addDependency(test_all, test_gpu_selftest);
+    _ = try addTest(ctx, test_gpu_selftest, "test-gpu-selftest-run", "tests/test_gpu_selftest.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+    });
+    // LFM3 on any GPU: the KIR kernels (each against quantized_linear and the
+    // executor's arithmetic, on the interpreter) and the forward pass over a
+    // gpu.Device against lfm3_executor.
+    const lfm3_kir = try ctx.addModule("lfm3_kir", "src/core/lfm3_kir.sig");
+    try wire(ctx, lfm3_kir, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, lfm3_kir, "quantized_linear", "src/core/quantized_linear.sig");
+    const lfm3_any = try ctx.addModule("lfm3_any", "src/core/lfm3_any.sig");
+    try wire(ctx, lfm3_any, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_any, "lfm3_plan", "src/core/lfm3_plan.sig");
+    try wire(ctx, lfm3_any, "lfm3_executor", "src/core/lfm3_executor.sig");
+    try wire(ctx, lfm3_any, "quantized_linear", "src/core/quantized_linear.sig");
+    try wire(ctx, lfm3_any, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, lfm3_any, "lfm3_kir", "src/core/lfm3_kir.sig");
+    const lfm3_any_audio = try ctx.addModule("lfm3_any_audio", "src/core/lfm3_any_audio.sig");
+    try wire(ctx, lfm3_any_audio, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_any_audio, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, lfm3_any_audio, "lfm3_audio_gen", "src/core/lfm3_audio_gen.sig");
+    try wire(ctx, lfm3_any_audio, "lfm3_audio_ops", "src/core/lfm3_audio_ops.sig");
+    try wire(ctx, lfm3_any_audio, "lfm3_kir", "src/core/lfm3_kir.sig");
+    try wire(ctx, lfm3_any_audio, "lfm3_any", "src/core/lfm3_any.sig");
+    const test_lfm3_any = try ctx.addStep("test-lfm3-any", "Execute LFM3's KIR kernels and its any-GPU forward pass against the CPU", &noopStep);
+    try ctx.addDependency(test_all, test_lfm3_any);
+    _ = try addTest(ctx, test_lfm3_any, "test-lfm3-kir", "src/core/lfm3_kir.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("sig_math", "src/core/sig_math.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+    });
+    _ = try addTest(ctx, test_lfm3_any, "test-lfm3-any-forward", "tests/test_lfm3_any.sig", &.{
+        importEntry("sig_math", "src/core/sig_math.sig"),
+        importEntry("sig_mem", "src/core/sig_mem.sig"),
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("transformer_ops", "src/core/transformer_ops.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("lfm3_kir", "src/core/lfm3_kir.sig"),
+        importEntry("lfm3_any", "src/core/lfm3_any.sig"),
+        importEntry("lfm3_audio_ops", "src/core/lfm3_audio_ops.sig"),
+        importEntry("lfm3_audio_gen", "src/core/lfm3_audio_gen.sig"),
+        importEntry("lfm3_any_audio", "src/core/lfm3_any_audio.sig"),
+    });
+    // d1's host runner (its `emu` mode runs d1's passes through lfm3_any on
+    // the emulated GPU: after the modules it names).
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/d1_run.sig",
+        .output_name = "d1-run",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gguf", "src/core/gguf.sig"),
+            importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+            importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+            importEntry("lfm3_tokenizer", "src/core/lfm3_tokenizer.sig"),
+            importEntry("tokenizer_index", "src/core/tokenizer_index.sig"),
+            importEntry("worker_thread", "src/platform/worker_thread.sig"),
+            importEntry("sig_process", process_source),
+            importEntry("d1_system_one", "src/core/d1_system_one.sig"),
+            importEntry("gpu", "src/gpu/gpu.sig"),
+            importEntry("lfm3_any", "src/core/lfm3_any.sig"),
+            importEntry("page_region", "src/platform/page_region.sig"),
+        },
+    });
+    // brainbench: LFM3's brain on the real GPU behind /dev/dxg (WSL), its
+    // weights in VRAM without a CPU view: checked against the CPU, prompt
+    // reading and decode timed, a step and a prompt chunk profiled.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/brainbench.sig",
+        .output_name = "brainbench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gguf", "src/core/gguf.sig"),
+            importEntry("gpu", "src/gpu/gpu.sig"),
+            importEntry("dxg", "src/dxg/dxg.sig"),
+            importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+            importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+            importEntry("lfm3_any", "src/core/lfm3_any.sig"),
+        },
+    });
+    // drawbench: a Direct3D 6 game's frame through gfxapi's engine on the
+    // real GPU behind /dev/dxg (WSL), the 3D engine on: each draw's cost on
+    // the CPU and the GPU, and the frame's readback.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/drawbench.sig",
+        .output_name = "drawbench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gpu", "src/gpu/gpu.sig"),
+            importEntry("dxg", "src/dxg/dxg.sig"),
+            importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+        },
+    });
+    // mrtfault: a G-buffer pass's draw (five targets, one of floats, a
+    // float depth image, many triangles) through gfxapi's engine on the
+    // real GPU behind /dev/dxg (WSL), the emulated RTX or the CPU: a fault
+    // the emulator does not show, found and named.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/mrtfault.sig",
+        .output_name = "mrtfault",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gpu", "src/gpu/gpu.sig"),
+            importEntry("dxg", "src/dxg/dxg.sig"),
+            importEntry("gfxapi", "src/gfxapi/gfxapi.sig"),
+            importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        },
+    });
+    // voicebench: LFM3-Audio's depthformer on the real GPU behind /dev/dxg
+    // (WSL), its weights in VRAM without a CPU view, timed and profiled.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/voicebench.sig",
+        .output_name = "voicebench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gguf", "src/core/gguf.sig"),
+            importEntry("gpu", "src/gpu/gpu.sig"),
+            importEntry("dxg", "src/dxg/dxg.sig"),
+            importEntry("lfm3_audio_gen", "src/core/lfm3_audio_gen.sig"),
+            importEntry("lfm3_any", "src/core/lfm3_any.sig"),
+            importEntry("lfm3_any_audio", "src/core/lfm3_any_audio.sig"),
+        },
+    });
+    // LFM3-Audio's hearing encoder on any GPU (lfm3_any_hear, its kernels in
+    // lfm3_kir_hear) against lfm3_audio_encoder; the new kernels on the
+    // emulated RTX and Adreno against the interpreter.
+    const lfm3_kir_hear = try ctx.addModule("lfm3_kir_hear", "src/core/lfm3_kir_hear.sig");
+    try wire(ctx, lfm3_kir_hear, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, lfm3_kir_hear, "lfm3_kir", "src/core/lfm3_kir.sig");
+    const lfm3_any_hear = try ctx.addModule("lfm3_any_hear", "src/core/lfm3_any_hear.sig");
+    try wire(ctx, lfm3_any_hear, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_any_hear, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, lfm3_any_hear, "lfm3_audio_encoder", "src/core/lfm3_audio_encoder.sig");
+    try wire(ctx, lfm3_any_hear, "lfm3_audio_ops", "src/core/lfm3_audio_ops.sig");
+    try wire(ctx, lfm3_any_hear, "lfm3_kir", "src/core/lfm3_kir.sig");
+    try wire(ctx, lfm3_any_hear, "lfm3_kir_hear", "src/core/lfm3_kir_hear.sig");
+    try wire(ctx, lfm3_any_hear, "lfm3_any", "src/core/lfm3_any.sig");
+    const test_lfm3_hear = try ctx.addStep("test-lfm3-hear", "Execute LFM3-Audio's hearing encoder on any GPU against the CPU's", &noopStep);
+    try ctx.addDependency(test_all, test_lfm3_hear);
+    _ = try addTest(ctx, test_lfm3_hear, "test-lfm3-hear-encoder", "tests/test_lfm3_hear.sig", &.{
+        importEntry("sig_math", "src/core/sig_math.sig"),
+        importEntry("sig_mem", "src/core/sig_mem.sig"),
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("transformer_ops", "src/core/transformer_ops.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("lfm3_kir", "src/core/lfm3_kir.sig"),
+        importEntry("lfm3_any", "src/core/lfm3_any.sig"),
+        importEntry("lfm3_audio_ops", "src/core/lfm3_audio_ops.sig"),
+        importEntry("lfm3_audio_mel", "src/core/lfm3_audio_mel.sig"),
+        importEntry("lfm3_audio_encoder", "src/core/lfm3_audio_encoder.sig"),
+        importEntry("lfm3_kir_hear", "src/core/lfm3_kir_hear.sig"),
+        importEntry("lfm3_any_hear", "src/core/lfm3_any_hear.sig"),
+    });
+
+    // LFM3-Audio's speech codec on any GPU (up to its polar spectrum): its
+    // KIR kernels and the codec over a gpu.Device against lfm3_audio_gen.
+    const lfm3_kir_codec = try ctx.addModule("lfm3_kir_codec", "src/core/lfm3_kir_codec.sig");
+    try wire(ctx, lfm3_kir_codec, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, lfm3_kir_codec, "lfm3_kir", "src/core/lfm3_kir.sig");
+    const lfm3_any_codec = try ctx.addModule("lfm3_any_codec", "src/core/lfm3_any_codec.sig");
+    try wire(ctx, lfm3_any_codec, "gguf", "src/core/gguf.sig");
+    try wire(ctx, lfm3_any_codec, "gpu", "src/gpu/gpu.sig");
+    try wire(ctx, lfm3_any_codec, "lfm3_audio_gen", "src/core/lfm3_audio_gen.sig");
+    try wire(ctx, lfm3_any_codec, "lfm3_audio_ops", "src/core/lfm3_audio_ops.sig");
+    try wire(ctx, lfm3_any_codec, "lfm3_kir", "src/core/lfm3_kir.sig");
+    try wire(ctx, lfm3_any_codec, "lfm3_kir_codec", "src/core/lfm3_kir_codec.sig");
+    try wire(ctx, lfm3_any_codec, "lfm3_any", "src/core/lfm3_any.sig");
+    const test_lfm3_codec = try ctx.addStep("test-lfm3-codec", "Execute LFM3-Audio's codec kernels and its any-GPU codec against the CPU", &noopStep);
+    try ctx.addDependency(test_all, test_lfm3_codec);
+    _ = try addTest(ctx, test_lfm3_codec, "test-lfm3-codec-run", "tests/test_lfm3_codec.sig", &.{
+        importEntry("sig_math", "src/core/sig_math.sig"),
+        importEntry("sig_mem", "src/core/sig_mem.sig"),
+        importEntry("gguf", "src/core/gguf.sig"),
+        importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+        importEntry("quantized_linear", "src/core/quantized_linear.sig"),
+        importEntry("transformer_ops", "src/core/transformer_ops.sig"),
+        importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("lfm3_kir", "src/core/lfm3_kir.sig"),
+        importEntry("lfm3_any", "src/core/lfm3_any.sig"),
+        importEntry("lfm3_audio_ops", "src/core/lfm3_audio_ops.sig"),
+        importEntry("lfm3_audio_gen", "src/core/lfm3_audio_gen.sig"),
+        importEntry("lfm3_kir_codec", "src/core/lfm3_kir_codec.sig"),
+        importEntry("lfm3_any_codec", "src/core/lfm3_any_codec.sig"),
+    });
+    // speechbench: LFM3-Audio speaking a line on the real GPU behind
+    // /dev/dxg (WSL), against the CPU frame by frame, each side's speech
+    // to a WAV.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/speechbench.sig",
+        .output_name = "speechbench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{
+            importEntry("gguf", "src/core/gguf.sig"),
+            importEntry("gpu", "src/gpu/gpu.sig"),
+            importEntry("dxg", "src/dxg/dxg.sig"),
+            importEntry("lfm3_plan", "src/core/lfm3_plan.sig"),
+            importEntry("lfm3_executor", "src/core/lfm3_executor.sig"),
+            importEntry("lfm3_any", "src/core/lfm3_any.sig"),
+            importEntry("lfm3_any_audio", "src/core/lfm3_any_audio.sig"),
+            importEntry("lfm3_any_codec", "src/core/lfm3_any_codec.sig"),
+            importEntry("lfm3_audio_gen", "src/core/lfm3_audio_gen.sig"),
+            importEntry("lfm3_tokenizer", "src/core/lfm3_tokenizer.sig"),
+            importEntry("tokenizer_index", "src/core/tokenizer_index.sig"),
+        },
+    });
+    // The AMD backend: every KIR op through gcn3_emu against the interpreter.
+    const test_gpu_gcn4 = try ctx.addStep("test-gpu-gcn4", "Compile KIR for GCN 4 (gfx803) and run it in gcn3_emu against kir_interp", &noopStep);
+    try ctx.addDependency(test_all, test_gpu_gcn4);
+    _ = try addTest(ctx, test_gpu_gcn4, "test-gpu-gcn4-kernels", "tests/test_kir_gcn4.sig", &.{
+        importEntry("gpu", "src/gpu/gpu.sig"),
+        importEntry("nvidia", "src/nvidia/nvidia.sig"),
+        importEntry("adreno", "src/adreno/adreno.sig"),
+        importEntry("amdgpu", "src/amdgpu/amdgpu.sig"),
+    });
+
     const tts_gpu = try ctx.addModule("tts_gpu", "src/tts/gpu.sig");
     try wire(ctx, tts_gpu, "tts_model_container", "src/tts/model_container.sig");
     try wire(ctx, tts_gpu, "quantized_linear", "src/core/quantized_linear.sig");
@@ -1114,6 +2271,17 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // Net module tests — each module tested individually with its own imports resolved
     _ = try addTest(ctx, test_all, "test-net-checksum", "src/net/checksum.sig", &.{});
     _ = try addTest(ctx, test_all, "test-net-ethernet", "src/net/ethernet.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-net-i219", "src/net/i219.sig", &.{});
+
+    // Hyper-V guest support: VMBus and the synthetic devices over it (each
+    // file imports vmbus.sig beside it)
+    _ = try addTest(ctx, test_all, "test-hyperv-vmbus", "src/hyperv/vmbus.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-hyperv-keyboard", "src/hyperv/keyboard.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-hyperv-mouse", "src/hyperv/mouse.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-hyperv-storage", "src/hyperv/storage.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-hyperv-network", "src/hyperv/network.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-hyperv-gpu", "src/hyperv/gpu.sig", &.{});
+    _ = try addTest(ctx, test_all, "test-hyperv-pci", "src/hyperv/pci.sig", &.{});
     _ = try addTest(ctx, test_all, "test-net-ipv4", "src/net/ipv4.sig", &.{
         importEntry("net_checksum", "src/net/checksum.sig"),
     });
@@ -1132,6 +2300,16 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addTest(ctx, test_all, "test-net-tcp", "src/net/tcp.sig", &.{
         importEntry("net_checksum", "src/net/checksum.sig"),
         importEntry("net_ipv4", "src/net/ipv4.sig"),
+    });
+    _ = try addTest(ctx, test_all, "test-net-dns", "src/net/dns.sig", &.{
+        importEntry("net_udp", "src/net/udp.sig"),
+        importEntry("net_ipv4", "src/net/ipv4.sig"),
+    });
+    _ = try addTest(ctx, test_all, "test-net-dhcp", "src/net/dhcp.sig", &.{
+        importEntry("net_ethernet", "src/net/ethernet.sig"),
+        importEntry("net_ipv4", "src/net/ipv4.sig"),
+        importEntry("net_udp", "src/net/udp.sig"),
+        importEntry("net_checksum", "src/net/checksum.sig"),
     });
     const window = try ctx.addModule("window", "src/platform/window.sig");
     try wire(ctx, window, "win32", win32_path);

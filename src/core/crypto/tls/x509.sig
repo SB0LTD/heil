@@ -9,8 +9,12 @@
 //   • issuer_raw / subject_raw — the RDNSequence DER (compared for chain links)
 //   • not_before / not_after   — validity as Unix seconds
 //   • SPKI             — subject public key (RSA n/e or EC point) + its algorithm
-//   • SAN dNSNames     — for hostname verification
+//   • SAN dNSNames and iPAddresses — for hostname verification
 //   • basicConstraints — is_ca + path_len (for intermediate/root checks)
+//   • keyUsage / extKeyUsage — keyCertSign on issuers, serverAuth on the leaf
+//   • nameConstraints  — the raw NameConstraints DER (checked by x509_verify)
+//   • unknown_critical — a critical extension this parser does not understand
+//                        (path validation MUST then reject the certificate)
 //
 //   Certificate ::= SEQUENCE {
 //     tbsCertificate       TBSCertificate,
@@ -21,6 +25,7 @@
 //     subject, subjectPublicKeyInfo, ...optional..., [3] extensions }
 
 const asn1 = @import("asn1.sig");
+const endpoint_sha2 = @import("std").crypto.hash.sha2;
 
 pub const Error = asn1.Error || error{
     Malformed,
@@ -29,7 +34,7 @@ pub const Error = asn1.Error || error{
     TooManyNames,
 };
 
-pub const MAX_SAN_NAMES: usize = 96;
+pub const MAX_SAN_NAMES: usize = 24;
 pub const MAX_NAME_LEN: usize = 256;
 
 /// Public-key algorithm of the certificate's subject key.
@@ -66,10 +71,35 @@ pub const Cert = struct {
 
     is_ca: bool = false,
     has_basic_constraints: bool = false,
+    /// basicConstraints pathLenConstraint (null = absent, no limit).
+    path_len: ?u8 = null,
+
+    /// keyUsage bits as they appear in the BIT STRING, bit 0 (digitalSignature)
+    /// first: KU_KEY_CERT_SIGN etc. Only meaningful when has_key_usage.
+    key_usage: u16 = 0,
+    has_key_usage: bool = false,
+
+    /// extendedKeyUsage: present at all, and which purposes it lists.
+    has_eku: bool = false,
+    eku_server_auth: bool = false,
+    eku_any: bool = false,
+
+    /// NameConstraints value DER (SEQUENCE { [0] permitted, [1] excluded }),
+    /// empty when the extension is absent.
+    name_constraints: []const u8 = &.{},
+
+    /// A critical extension we do not process was present (RFC 5280 §4.2:
+    /// such a certificate MUST be rejected). Also set when a critical
+    /// extension we do understand could not be decoded.
+    unknown_critical: bool = false,
 
     // SAN dNSNames (each a slice into the DER).
     san: [MAX_SAN_NAMES][]const u8 = [_][]const u8{&.{}} ** MAX_SAN_NAMES,
     san_count: usize = 0,
+    /// The whole SubjectAltName extension (GeneralNames DER): hostnames are
+    /// matched against all of it, however many names a certificate lists
+    /// (CDN certificates carry dozens; `san` keeps only the first few).
+    san_raw: []const u8 = &.{},
 };
 
 // ── OIDs (DER content bytes, i.e. the V of the OID TLV) ─────────────────
@@ -84,6 +114,26 @@ const OID_ECDSA_SHA256 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02 }
 const OID_ECDSA_SHA384 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03 };
 const OID_BASIC_CONSTRAINTS = [_]u8{ 0x55, 0x1d, 0x13 };
 const OID_SAN = [_]u8{ 0x55, 0x1d, 0x11 };
+const OID_KEY_USAGE = [_]u8{ 0x55, 0x1d, 0x0f };
+const OID_EXT_KEY_USAGE = [_]u8{ 0x55, 0x1d, 0x25 };
+const OID_NAME_CONSTRAINTS = [_]u8{ 0x55, 0x1d, 0x1e };
+// Extensions that may legitimately be critical and need no action from a TLS
+// client without policy processing: subjectKeyIdentifier, authorityKeyIdentifier,
+// certificatePolicies, policyConstraints, inhibitAnyPolicy. (Policy checks are
+// not part of the web PKI's TLS-server profile; browsers ignore them too.)
+const OID_SKI = [_]u8{ 0x55, 0x1d, 0x0e };
+const OID_AKI = [_]u8{ 0x55, 0x1d, 0x23 };
+const OID_CERT_POLICIES = [_]u8{ 0x55, 0x1d, 0x20 };
+const OID_POLICY_CONSTRAINTS = [_]u8{ 0x55, 0x1d, 0x24 };
+const OID_INHIBIT_ANY_POLICY = [_]u8{ 0x55, 0x1d, 0x36 };
+// extKeyUsage purposes.
+const OID_KP_SERVER_AUTH = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01 };
+const OID_ANY_EKU = [_]u8{ 0x55, 0x1d, 0x25, 0x00 };
+
+/// keyUsage bit numbers (RFC 5280 §4.2.1.3) as masks over Cert.key_usage.
+pub const KU_DIGITAL_SIGNATURE: u16 = 1 << 0;
+pub const KU_KEY_CERT_SIGN: u16 = 1 << 5;
+pub const KU_CRL_SIGN: u16 = 1 << 6;
 
 fn sigAlgFromOid(el: asn1.Element) SigAlg {
     if (asn1.oidEquals(el, &OID_SHA256_RSA)) return .rsa_pkcs1_sha256;
@@ -92,6 +142,28 @@ fn sigAlgFromOid(el: asn1.Element) SigAlg {
     if (asn1.oidEquals(el, &OID_ECDSA_SHA256)) return .ecdsa_sha256;
     if (asn1.oidEquals(el, &OID_ECDSA_SHA384)) return .ecdsa_sha384;
     return .unsupported;
+}
+
+/// Hash the exact certificate DER using its signature hash for RFC 5929.
+pub fn serverEndpointDigest(der: []const u8, out: *[64]u8) Error![]const u8 {
+    var cursor = asn1.Cursor.init(der);
+    if ((try cursor.expect(asn1.TAG_SEQUENCE)).raw.len != der.len) return error.Malformed;
+    const cert = try parse(der);
+    switch (cert.sig_alg) {
+        .rsa_pkcs1_sha256, .ecdsa_sha256 => {
+            endpoint_sha2.Sha256.hash(der, out[0..32], .{});
+            return out[0..32];
+        },
+        .rsa_pkcs1_sha384, .ecdsa_sha384 => {
+            endpoint_sha2.Sha384.hash(der, out[0..48], .{});
+            return out[0..48];
+        },
+        .rsa_pkcs1_sha512 => {
+            endpoint_sha2.Sha512.hash(der, out, .{});
+            return out;
+        },
+        .unsupported => return error.UnsupportedSigAlg,
+    }
 }
 
 /// Parse a DER-encoded certificate.
@@ -208,32 +280,93 @@ fn parseExtensions(ext_wrap: asn1.Element, cert: *Cert) Error!void {
         const ext = try exts.expect(asn1.TAG_SEQUENCE);
         var e = asn1.intoSequence(ext);
         const oid = try e.expect(asn1.TAG_OID);
-        // Optional critical BOOLEAN, then the OCTET STRING value.
+        // Optional critical BOOLEAN (DEFAULT FALSE), then the OCTET STRING value.
+        var critical = false;
         var val_el = try e.next();
         if (val_el.tag == asn1.TAG_BOOLEAN) {
+            critical = val_el.data.len == 1 and val_el.data[0] != 0;
             val_el = try e.next();
         }
-        if (val_el.tag != asn1.TAG_OCTET_STRING) continue;
+        if (val_el.tag != asn1.TAG_OCTET_STRING) {
+            if (critical) cert.unknown_critical = true;
+            continue;
+        }
 
+        // Parsing stays lenient (the trust store must keep loading); a
+        // critical extension we cannot decode is flagged for the verifier.
         if (asn1.oidEquals(oid, &OID_BASIC_CONSTRAINTS)) {
-            parseBasicConstraints(val_el.data, cert);
+            parseBasicConstraints(val_el.data, cert) catch {
+                if (critical) cert.unknown_critical = true;
+            };
         } else if (asn1.oidEquals(oid, &OID_SAN)) {
             try parseSan(val_el.data, cert);
+        } else if (asn1.oidEquals(oid, &OID_KEY_USAGE)) {
+            parseKeyUsage(val_el.data, cert) catch {
+                if (critical) cert.unknown_critical = true;
+            };
+        } else if (asn1.oidEquals(oid, &OID_EXT_KEY_USAGE)) {
+            parseExtKeyUsage(val_el.data, cert) catch {
+                if (critical) cert.unknown_critical = true;
+            };
+        } else if (asn1.oidEquals(oid, &OID_NAME_CONSTRAINTS)) {
+            cert.name_constraints = val_el.data;
+        } else if (critical and !(asn1.oidEquals(oid, &OID_SKI) or
+            asn1.oidEquals(oid, &OID_AKI) or
+            asn1.oidEquals(oid, &OID_CERT_POLICIES) or
+            asn1.oidEquals(oid, &OID_POLICY_CONSTRAINTS) or
+            asn1.oidEquals(oid, &OID_INHIBIT_ANY_POLICY)))
+        {
+            cert.unknown_critical = true;
         }
     }
 }
 
-fn parseBasicConstraints(inner: []const u8, cert: *Cert) void {
+fn parseBasicConstraints(inner: []const u8, cert: *Cert) Error!void {
     cert.has_basic_constraints = true;
     // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLen INTEGER OPTIONAL }
     var c = asn1.Cursor.init(inner);
-    const seq = c.expect(asn1.TAG_SEQUENCE) catch return;
+    const seq = try c.expect(asn1.TAG_SEQUENCE);
     var b = asn1.intoSequence(seq);
     if (b.peekTag()) |tag| {
         if (tag == asn1.TAG_BOOLEAN) {
-            const boolean = b.next() catch return;
+            const boolean = try b.next();
             if (boolean.data.len == 1 and boolean.data[0] != 0) cert.is_ca = true;
         }
+    }
+    if (b.peekTag()) |tag| {
+        if (tag == asn1.TAG_INTEGER) {
+            const v = try asn1.integerAsU64(try b.next());
+            cert.path_len = @intCast(@min(v, 255));
+        }
+    }
+}
+
+fn parseKeyUsage(inner: []const u8, cert: *Cert) Error!void {
+    // KeyUsage ::= BIT STRING; bit 0 is the MSB of the first content octet.
+    var c = asn1.Cursor.init(inner);
+    const bits = try asn1.bitStringBytes(try c.expect(asn1.TAG_BIT_STRING));
+    var ku: u16 = 0;
+    var i: usize = 0;
+    while (i < 9) : (i += 1) {
+        const byte = i / 8;
+        if (byte >= bits.len) break;
+        const shift: u3 = @intCast(7 - (i % 8));
+        if ((bits[byte] >> shift) & 1 != 0) ku |= @as(u16, 1) << @intCast(i);
+    }
+    cert.key_usage = ku;
+    cert.has_key_usage = true;
+}
+
+fn parseExtKeyUsage(inner: []const u8, cert: *Cert) Error!void {
+    // ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId (OID)
+    var c = asn1.Cursor.init(inner);
+    const seq = try c.expect(asn1.TAG_SEQUENCE);
+    var k = asn1.intoSequence(seq);
+    cert.has_eku = true;
+    while (!k.atEnd()) {
+        const oid = try k.expect(asn1.TAG_OID);
+        if (asn1.oidEquals(oid, &OID_KP_SERVER_AUTH)) cert.eku_server_auth = true;
+        if (asn1.oidEquals(oid, &OID_ANY_EKU)) cert.eku_any = true;
     }
 }
 
@@ -241,6 +374,7 @@ fn parseSan(inner: []const u8, cert: *Cert) Error!void {
     // GeneralNames ::= SEQUENCE OF GeneralName; dNSName is [2] IA5String (0x82).
     var c = asn1.Cursor.init(inner);
     const seq = try c.expect(asn1.TAG_SEQUENCE);
+    cert.san_raw = inner;
     var g = asn1.intoSequence(seq);
     while (!g.atEnd()) {
         const name = try g.next();
@@ -310,13 +444,122 @@ pub fn hostnameMatches(pattern: []const u8, host: []const u8) bool {
     return eqlIgnoreCase(pattern, host);
 }
 
-/// Does any SAN dNSName match `host`?
+/// Does the certificate name `host`? A DNS name matches a SAN dNSName; an
+/// IPv4 or IPv6 address literal matches a SAN iPAddress of the same bytes
+/// (RFC 6125 §6.2.1, RFC 5280 §4.2.1.6) and never a dNSName.
 pub fn certMatchesHost(cert: *const Cert, host: []const u8) bool {
+    var ipb: [16]u8 = undefined;
+    if (ipAddressBytes(host, &ipb)) |ip| {
+        if (cert.san_raw.len == 0) return false;
+        var c = asn1.Cursor.init(cert.san_raw);
+        const seq = c.expect(asn1.TAG_SEQUENCE) catch return false;
+        var g = asn1.intoSequence(seq);
+        while (!g.atEnd()) {
+            const name = g.next() catch return false;
+            if (name.tag == asn1.contextPrimitive(7) and bytesEqual(name.data, ip)) return true;
+        }
+        return false;
+    }
+    if (cert.san_raw.len > 0) {
+        var c = asn1.Cursor.init(cert.san_raw);
+        const seq = c.expect(asn1.TAG_SEQUENCE) catch return false;
+        var g = asn1.intoSequence(seq);
+        while (!g.atEnd()) {
+            const name = g.next() catch return false;
+            if (name.tag == asn1.contextPrimitive(2) and hostnameMatches(name.data, host)) return true;
+        }
+        return false;
+    }
     var i: usize = 0;
     while (i < cert.san_count) : (i += 1) {
         if (hostnameMatches(cert.san[i], host)) return true;
     }
     return false;
+}
+
+/// An IPv4 address literal (four decimal parts) or an IPv6 one (hex groups,
+/// one "::" at most): its 4 or 16 bytes, in `out`. Null: not an address.
+pub fn ipAddressBytes(s: []const u8, out: *[16]u8) ?[]const u8 {
+    if (indexOfByte(s, ':') == null) {
+        var parts: usize = 0;
+        var v: u32 = 0;
+        var digits: usize = 0;
+        for (s) |c| {
+            if (c >= '0' and c <= '9') {
+                v = v * 10 + (c - '0');
+                digits += 1;
+                if (v > 255 or digits > 3) return null;
+            } else if (c == '.' and digits > 0 and parts < 3) {
+                out[parts] = @intCast(v);
+                parts += 1;
+                v = 0;
+                digits = 0;
+            } else return null;
+        }
+        if (parts != 3 or digits == 0) return null;
+        out[3] = @intCast(v);
+        return out[0..4];
+    }
+    var groups: [8]u16 = undefined;
+    var n: usize = 0;
+    var gap: ?usize = null;
+    var i: usize = 0;
+    if (s.len >= 2 and s[0] == ':' and s[1] == ':') {
+        gap = 0;
+        i = 2;
+    }
+    while (i < s.len) {
+        var g: u32 = 0;
+        var k: usize = 0;
+        while (i < s.len and k < 4) : (i += 1) {
+            const d = hexDigit(s[i]) orelse break;
+            g = g * 16 + d;
+            k += 1;
+        }
+        if (k == 0 or n == 8) return null;
+        groups[n] = @intCast(g);
+        n += 1;
+        if (i == s.len) break;
+        if (s[i] != ':') return null;
+        i += 1;
+        if (i < s.len and s[i] == ':') {
+            if (gap != null) return null;
+            gap = n;
+            i += 1;
+        } else if (i == s.len) return null;
+    }
+    if (gap) |at| {
+        if (n == 8) return null;
+        var full = [_]u16{0} ** 8;
+        var j: usize = 0;
+        while (j < at) : (j += 1) full[j] = groups[j];
+        const tail = n - at;
+        j = 0;
+        while (j < tail) : (j += 1) full[8 - tail + j] = groups[at + j];
+        groups = full;
+    } else if (n != 8) return null;
+    for (groups, 0..) |g, k| {
+        out[2 * k] = @intCast(g >> 8);
+        out[2 * k + 1] = @truncate(g);
+    }
+    return out[0..16];
+}
+
+fn hexDigit(c: u8) ?u32 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+fn bytesEqual(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x != y) return false;
+    }
+    return true;
 }
 
 fn indexOfByte(s: []const u8, b: u8) ?usize {
@@ -357,6 +600,34 @@ test "x509: hostname wildcard matching" {
     try testing.expect(!hostnameMatches("*.binance.com", "binance.com")); // needs a label
     try testing.expect(!hostnameMatches("*.binance.com", "a.b.binance.com")); // one label only
     try testing.expect(hostnameMatches("STREAM.BINANCE.COM", "stream.binance.com"));
+}
+
+test "x509: IP address literals" {
+    var b: [16]u8 = undefined;
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, ipAddressBytes("1.1.1.1", &b).?);
+    try testing.expectEqualSlices(u8, &.{ 192, 168, 0, 255 }, ipAddressBytes("192.168.0.255", &b).?);
+    const v6 = ipAddressBytes("2606:4700:4700::1111", &b).?;
+    try testing.expectEqualSlices(u8, &.{ 0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 }, v6);
+    try testing.expectEqualSlices(u8, &(.{0} ** 15 ++ .{1}), ipAddressBytes("::1", &b).?);
+    try testing.expect(ipAddressBytes("one.one.one.one", &b) == null);
+    try testing.expect(ipAddressBytes("1.2.3", &b) == null);
+    try testing.expect(ipAddressBytes("1.2.3.4.5", &b) == null);
+    try testing.expect(ipAddressBytes("256.1.1.1", &b) == null);
+    try testing.expect(ipAddressBytes("1::2::3", &b) == null);
+    try testing.expect(ipAddressBytes("1:2:3:4:5:6:7:8:9", &b) == null);
+    try testing.expect(ipAddressBytes("", &b) == null);
+}
+
+test "x509: an address matches an iPAddress name, never a dNSName" {
+    // GeneralNames { dNSName "a.test", dNSName "1.1.1.1", iPAddress 1.0.0.1 }
+    const raw = [_]u8{ 0x30, 0x17, 0x82, 0x06, 'a', '.', 't', 'e', 's', 't', 0x82, 0x07, '1', '.', '1', '.', '1', '.', '1', 0x87, 0x04, 1, 0, 0, 1 };
+    const cert = Cert{ .san_raw = &raw };
+    try testing.expect(certMatchesHost(&cert, "a.test"));
+    try testing.expect(certMatchesHost(&cert, "1.0.0.1"));
+    try testing.expect(!certMatchesHost(&cert, "1.1.1.1")); // (a dNSName that looks like one)
+    try testing.expect(!certMatchesHost(&cert, "::1"));
+    const none = Cert{};
+    try testing.expect(!certMatchesHost(&none, "1.0.0.1"));
 }
 
 test "x509: UTCTime to unix seconds" {
@@ -407,4 +678,12 @@ test "x509: parse a real Binance leaf certificate" {
     // The signature bits and TBS were captured.
     try testing.expect(cert.signature.len >= 128);
     try testing.expect(cert.tbs_raw.len > 100);
+}
+
+test "x509: TLS endpoint hashes the full DER with the certificate signature hash" {
+    const fixture = @import("testvec.sig").binance_leaf_der;
+    var output: [64]u8 = undefined;
+    const expected = [_]u8{ 0xb4, 0xfc, 0x8d, 0x3d, 0xab, 0xbe, 0x3e, 0x3b, 0xa7, 0x86, 0x50, 0xb8, 0x92, 0x3b, 0x52, 0x62, 0x7c, 0xfe, 0x48, 0xa9, 0x1f, 0x28, 0xf2, 0x45, 0xab, 0xcc, 0xde, 0xf7, 0x68, 0x0c, 0x44, 0xbb };
+    try testing.expectEqualSlices(u8, &expected, try serverEndpointDigest(&fixture, &output));
+    try testing.expectError(error.Malformed, serverEndpointDigest(&(fixture ++ [_]u8{0}), &output));
 }
