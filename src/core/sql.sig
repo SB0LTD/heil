@@ -11571,7 +11571,11 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const parsed = try P.parseDomainAt(source, create.body.start, create.body.start + create.body.len, pool);
+            const parsed = P.parseDomainAt(source, create.body.start, create.body.start + create.body.len, pool) catch |err| {
+                // gram.y / DefineDomain's 42601 messages (tableddl lane).
+                if (err == error.Syntax) self.syntaxFailure(source);
+                return err;
+            };
             const definition = &parsed;
             // COLLATE: a built-in, or a user collation resolved while the
             // parse's collation names are in the pool (42704 for none).
@@ -11599,11 +11603,14 @@ pub fn Database(comptime config: Config) type {
             } else {
                 const index = (try self.userTypeIndex(source, definition.user_type, definition.user_type_schema, snap)) orelse {
                     const name = identName(source, definition.user_type);
-                    if (definition.user_type_schema.len == 0 and types.keyword(name.slice(), "record")) return error.TypeMismatch;
+                    // DefineDomain: pseudo-types are no base type (42804).
+                    if (definition.user_type_schema.len == 0) for ([_][]const u8{ "record", "anyelement", "anyarray", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange", "void", "trigger", "event_trigger", "internal", "cstring", "language_handler", "fdw_handler", "table_am_handler", "index_am_handler", "tsm_handler", "unknown" }) |pseudo| {
+                        if (types.keyword(name.slice(), pseudo)) return self.raiseWith(error.TypeMismatch).message("\"{s}\" is not a valid base type for a domain", .{pseudo}).position(definition.type_at).raise();
+                    };
                     // A table's row type: PostgreSQL takes it; domains over
                     // one stay open here (0A000, not 42704).
                     if (try self.rowTypeNamed(source, definition.user_type_schema, name.slice(), snap)) return error.UnsupportedStatement;
-                    return error.UndefinedObject;
+                    return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).position(definition.type_at).raise();
                 };
                 const base = &self.catalog_objects.items[index];
                 if (base.xmax.epoch != 0 and !snap.own(base.xmax)) return error.SerializationFailure;
@@ -11638,7 +11645,11 @@ pub fn Database(comptime config: Config) type {
             if (definition.collation.state != .none) {
                 // Collations need a collatable base (42804); "default" is
                 // the base type's (typcollation 100, stored as 0).
-                if (!collation.collatable(object.domain.base)) return error.TypeMismatch;
+                if (!collation.collatable(object.domain.base)) {
+                    var type_name: [128]u8 = undefined;
+                    const used = self.castTypeText(object.domain.base_oid, &type_name);
+                    return self.raiseWith(error.TypeMismatch).message("collations are not supported by type {s}", .{type_name[0..used]}).position(definition.type_at).raise();
+                }
                 object.domain.collation = if (collation_oid == collation.default_oid) 0 else collation_oid;
             }
             // NULL / NOT NULL as DefineDomain: NULL after NOT NULL (or NOT
@@ -11803,8 +11814,8 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);
             var index = self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) orelse {
                 // Another kind of type is 42809; no type at all 42704.
-                if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return error.WrongObjectType;
-                return error.UndefinedObject;
+                if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return self.raiseWith(error.WrongObjectType).message("{s} is not a domain", .{wanted.slice()}).raise();
+                return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{wanted.slice()}).raise();
             };
             const current = &self.catalog_objects.items[index];
             if (current.xmax.epoch != 0 or current.xmax_csn > snap.csn) return error.SerializationFailure;
@@ -11889,8 +11900,11 @@ pub fn Database(comptime config: Config) type {
                 .drop_constraint => |dropped| {
                     const name = objectName(source, dropped.name);
                     const position = self.domainConstraintIndex(oid, name.slice(), snap) orelse {
-                        if (dropped.if_exists) return;
-                        return error.UndefinedObject;
+                        if (dropped.if_exists) {
+                            self.notice(.notice).message("constraint \"{s}\" of domain \"{s}\" does not exist, skipping", .{ name.slice(), wanted.slice() }).send();
+                            return;
+                        }
+                        return self.raiseWith(error.UndefinedObject).message("constraint \"{s}\" of domain \"{s}\" does not exist", .{ name.slice(), wanted.slice() }).raise();
                     };
                     const not_null = self.catalog_objects.items[position].flags & CO.domain_constraint_not_null != 0;
                     try self.reserveWrites(slot, if (not_null) 3 else 1);
@@ -11902,7 +11916,8 @@ pub fn Database(comptime config: Config) type {
                 },
                 .validate_constraint => |ident| {
                     const name = objectName(source, ident);
-                    const position = self.domainConstraintIndex(oid, name.slice(), snap) orelse return error.UndefinedObject;
+                    const position = self.domainConstraintIndex(oid, name.slice(), snap) orelse
+                        return self.raiseWith(error.UndefinedObject).message("constraint \"{s}\" of domain \"{s}\" does not exist", .{ name.slice(), wanted.slice() }).raise();
                     var row = self.catalog_objects.items[position];
                     if (row.flags & CO.domain_constraint_not_valid == 0) return;
                     const text: ?[]const u8 = if (row.flags & CO.domain_constraint_not_null != 0) null else row.textSlice();

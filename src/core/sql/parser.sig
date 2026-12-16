@@ -897,6 +897,9 @@ pub fn Parser(comptime config: types.Config) type {
             default: ?ast.Span = null,
             constraints: [ast.domain_constraints]DomainConstraintAt = undefined,
             count: usize = 0,
+            /// Statement offset of the base type's name (DefineDomain's
+            /// error positions).
+            type_at: usize = 0,
         };
 
         /// CREATE DOMAIN's body spanning source[start..end] (the catalog
@@ -907,6 +910,7 @@ pub fn Parser(comptime config: types.Config) type {
             try self.advance();
             var out: DomainAt = .{};
             _ = try self.takeWord("AS");
+            out.type_at = self.tokenStart();
             if (typeWord(self.current) or try self.catalogTypeAhead()) {
                 out.spec = try self.typeName();
                 // regclass and the other OID aliases stay outside domains.
@@ -918,8 +922,12 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.isSymbol(.lparen)) return error.Syntax;
                 out.user_array = try self.userArraySuffix();
             }
+            // DefineDomain's NULL / NOT NULL bookkeeping (42601 messages).
+            var null_defined = false;
+            var not_null = false;
             while (self.current.kind != .end) {
                 var name: ?ast.Ident = null;
+                const constraint_at = self.tokenStart();
                 if (try self.takeWord("CONSTRAINT")) name = try self.identifier();
                 if (name == null and try self.takeRaw("collate")) {
                     // PostgreSQL: multiple COLLATE clauses (42601).
@@ -929,9 +937,10 @@ pub fn Parser(comptime config: types.Config) type {
                     out.collation = value;
                     continue;
                 }
-                if (try self.takeWord("DEFAULT")) {
+                if (self.isWord("DEFAULT")) {
                     // PostgreSQL: multiple default expressions (42601).
-                    if (out.default != null) return error.Syntax;
+                    if (out.default != null) return self.syntaxMessage(constraint_at, "multiple default expressions", .{});
+                    try self.advance();
                     const first = self.tokenStart();
                     self.b_expr = true;
                     defer self.b_expr = false;
@@ -943,16 +952,36 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeWord("NOT")) {
                     try self.expectWord("NULL");
                     constraint.kind = .not_null;
+                    if (null_defined and !not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
+                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
+                        return self.syntaxMessage(constraint_at, "not-null constraints for domains cannot be marked NO INHERIT", .{});
+                    null_defined = true;
+                    not_null = true;
                 } else if (try self.takeWord("NULL")) {
                     constraint.kind = .nullable;
+                    if (null_defined and not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
+                    null_defined = true;
                 } else if (try self.takeRaw("check")) {
                     try self.expectSymbol(.lparen);
                     const first = self.tokenStart();
                     _ = try self.expression();
                     constraint.expression = try self.storedSpan(first);
                     try self.expectSymbol(.rparen);
-                    // PostgreSQL: NO INHERIT on a domain CHECK is 42P17.
-                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) return error.InvalidObjectDefinition;
+                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
+                        return self.syntaxMessage(constraint_at, "check constraints for domains cannot be marked NO INHERIT", .{});
+                    // DEFERRABLE / INITIALLY ...: at the attribute.
+                    if (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))
+                        return self.syntaxMessage(self.tokenStart(), "specifying constraint deferrability not supported for domains", .{});
+                } else if (self.rawWord("unique")) {
+                    return self.syntaxMessage(constraint_at, "unique constraints not possible for domains", .{});
+                } else if (self.rawWord("primary")) {
+                    return self.syntaxMessage(constraint_at, "primary key constraints not possible for domains", .{});
+                } else if (self.rawWord("references") or self.rawWord("foreign")) {
+                    return self.syntaxMessage(constraint_at, "foreign key constraints not possible for domains", .{});
+                } else if (self.rawWord("exclude")) {
+                    return self.syntaxMessage(constraint_at, "exclusion constraints not possible for domains", .{});
+                } else if (self.rawWord("generated")) {
+                    return self.syntaxMessage(constraint_at, "specifying GENERATED not supported for domains", .{});
                 } else return error.Syntax;
                 if (out.count == out.constraints.len) return self.overList("constraints in one CREATE DOMAIN", out.constraints.len, error.StatementTooComplex);
                 out.constraints[out.count] = constraint;
