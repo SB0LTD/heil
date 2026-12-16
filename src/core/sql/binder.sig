@@ -10785,7 +10785,22 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = if (targets.indirect) targets.count else out.count;
             if (p.count != wanted) return insertCountError(context, columns, wanted, p.count, none);
             for (0..p.count) |position| if (p.tys[position] == .unknown) {
-                try castColumn(context, root, position, types.typeOfData(entry.columns[out.mapping[position]].data_type));
+                if (!targets.indirect) {
+                    try castColumn(context, root, position, types.typeOfData(entry.columns[out.mapping[position]].data_type));
+                    continue;
+                }
+                // A subscripted or field target: the type it assigns (a
+                // typed read of the target over NULL of its column).
+                const definition = &entry.columns[targets.columns[position]];
+                const template = targets.templates[position];
+                var ty = types.typeOfData(definition.data_type);
+                if (template != none) {
+                    const probe = try cloneWithBase(context, template, try nullOfColumn(context, definition));
+                    const empty: Scope = .{};
+                    try typeExpr(context, &empty, probe);
+                    ty = context.node(probe).ty;
+                }
+                if (ty != .record and ty != .unknown) try castColumn(context, root, position, ty);
             };
             try resolveUnknown(context, root);
             if (targets.indirect) {

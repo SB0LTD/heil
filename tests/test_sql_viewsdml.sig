@@ -372,6 +372,14 @@ fn updateForms() !void {
     try failsAt("INSERT INTO uf (a, b, a) VALUES (1, 2, 3)", "column \"a\" specified more than once", 23);
     try run("CREATE TABLE uf_arr (f1 int, f2 int[])");
     try failsAt("INSERT INTO uf_arr (f2[1], f2[2]) VALUES (1, DEFAULT)", "cannot set an array element to DEFAULT", 28);
+    try run("CREATE TYPE uf_pair AS (if1 int, if2 text[])");
+    try run("CREATE TABLE uf_ind (f3 uf_pair, f2 int[])");
+    try run("INSERT INTO uf_ind (f3.if1, f3.if2) SELECT 3, '{baz,quux}'");
+    try run("INSERT INTO uf_ind (f3.if2[1], f3.if2[2]) SELECT 'bear', 'beer'");
+    try run("INSERT INTO uf_ind (f2[1], f2[2]) SELECT '7', 8");
+    try expect("SELECT f3, f2 FROM uf_ind", "(3,\"{baz,quux}\")|NULL;(,\"{bear,beer}\")|NULL;NULL|{7,8}");
+    try run("DROP TABLE uf_ind");
+    try run("DROP TYPE uf_pair");
     try run("DROP TABLE uf_arr");
     try run("DROP TABLE uf CASCADE");
 }
