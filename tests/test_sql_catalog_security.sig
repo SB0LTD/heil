@@ -2118,7 +2118,112 @@ fn regTypes() !void {
     try failsMessage("SELECT regnamespace('foo.bar')", error.InvalidName, "invalid name syntax");
 }
 
+/// Event triggers (event_trigger.c): the catalog, the event_trigger
+/// return type, CREATE's checks in PostgreSQL's order, firing around DDL
+/// (top level, nested in a function, a DROP list once), the enable modes
+/// with session_replication_role, and ALTER / COMMENT / DROP.
+fn eventTriggers() !void {
+    try run("CREATE TABLE evt_log (ev TEXT, tag TEXT)");
+    try run("CREATE FUNCTION evt_log_fn() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO evt_log VALUES (tg_event, tg_tag); END $$");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start EXECUTE PROCEDURE pg_backend_pid()", error.InvalidObjectDefinition, "function pg_backend_pid must return type event_trigger");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start EXECUTE PROCEDURE evt_missing()", error.UndefinedFunction, "function evt_missing() does not exist");
+    try failsMessage("SELECT evt_log_fn()", error.UnsupportedStatement, "trigger functions can only be called as triggers");
+    try failsMessage("CREATE FUNCTION evt_arg(a TEXT) RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN END $$", error.InvalidFunctionDefinition, "event trigger functions cannot have declared arguments");
+    try failsMessage("CREATE FUNCTION evt_sql() RETURNS event_trigger LANGUAGE sql AS $$ SELECT 1 $$", error.InvalidFunctionDefinition, "SQL functions cannot return type event_trigger");
+    try failsMessage("CREATE FUNCTION evt_sql() RETURNS trigger LANGUAGE sql AS $$ SELECT 1 $$", error.InvalidFunctionDefinition, "SQL functions cannot return type trigger");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON elephant_bootstrap EXECUTE PROCEDURE evt_log_fn()", error.Syntax, "unrecognized event name \"elephant_bootstrap\"");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN food IN ('sandwich') EXECUTE PROCEDURE evt_log_fn()", error.Syntax, "unrecognized filter variable \"food\"");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN tag IN ('create table', 'create skunkcabbage') EXECUTE PROCEDURE evt_log_fn()", error.Syntax, "filter value \"create skunkcabbage\" not recognized for filter variable \"tag\"");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN tag IN ('DROP EVENT TRIGGER') EXECUTE PROCEDURE evt_log_fn()", error.UnsupportedStatement, "event triggers are not supported for DROP EVENT TRIGGER");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN tag IN ('CREATE ROLE') EXECUTE PROCEDURE evt_log_fn()", error.UnsupportedStatement, "event triggers are not supported for CREATE ROLE");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON table_rewrite WHEN tag IN ('CREATE TABLE') EXECUTE PROCEDURE evt_log_fn()", error.UnsupportedStatement, "event triggers are not supported for CREATE TABLE");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON login WHEN tag IN ('CREATE TABLE') EXECUTE PROCEDURE evt_log_fn()", error.UnsupportedStatement, "tag filtering is not supported for login event triggers");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start WHEN tag IN ('create table') AND tag IN ('CREATE FUNCTION') EXECUTE PROCEDURE evt_log_fn()", error.Syntax, "filter variable \"tag\" specified more than once");
+    try fails("CREATE EVENT TRIGGER evt_bad ON ddl_command_start EXECUTE PROCEDURE evt_log_fn('argument not allowed')", error.Syntax);
+    try run("CREATE ROLE evt_user");
+    try as("evt_user");
+    try failsMessage("CREATE EVENT TRIGGER evt_bad ON ddl_command_start EXECUTE PROCEDURE evt_log_fn()", error.InsufficientPrivilege, "permission denied to create event trigger \"evt_bad\"");
+    try check(std.mem.eql(u8, db.errorReport(error.InsufficientPrivilege).?.text(.hint), "Must be superuser to create an event trigger."));
+    try as("ramsql");
+    try expect("SELECT count(*) FROM pg_event_trigger", "0");
+    try run("CREATE EVENT TRIGGER evt_start ON ddl_command_start EXECUTE PROCEDURE evt_log_fn()");
+    try run("CREATE EVENT TRIGGER evt_end ON ddl_command_end WHEN TAG IN ('create table', 'DROP TABLE', 'create function') EXECUTE FUNCTION evt_log_fn()");
+    try failsMessage("CREATE EVENT TRIGGER evt_start ON ddl_command_end EXECUTE PROCEDURE evt_log_fn()", error.DuplicateObject, "event trigger \"evt_start\" already exists");
+    try expect("SELECT evtname, evtevent, evtenabled, evttags FROM pg_event_trigger ORDER BY evtname", "evt_end|ddl_command_end|O|{\"CREATE TABLE\",\"DROP TABLE\",\"CREATE FUNCTION\"};evt_start|ddl_command_start|O|NULL");
+    try expect("SELECT count(*) FROM pg_event_trigger WHERE evtfoid = (SELECT oid FROM pg_proc WHERE proname = 'evt_log_fn')", "2");
+    try expect("SELECT prorettype = 'event_trigger'::regtype FROM pg_proc WHERE proname = 'evt_log_fn'", "t");
+    try same(try query(&replica, "SELECT evtname, evtenabled FROM pg_event_trigger ORDER BY evtname"), "evt_end|O;evt_start|O");
+    // Row statements fire nothing; DDL fires start, then end.
+    try run("INSERT INTO evt_log VALUES ('x', 'y')");
+    try run("DELETE FROM evt_log");
+    try run("CREATE TABLE evt_t1 (a INTEGER)");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|CREATE TABLE;ddl_command_end|CREATE TABLE");
+    try same(try query(&replica, "SELECT ev, tag FROM evt_log"), "ddl_command_start|CREATE TABLE;ddl_command_end|CREATE TABLE");
+    // Disabled: only the end trigger; replica role: ORIGIN ones are quiet.
+    try run("DELETE FROM evt_log");
+    try run("ALTER EVENT TRIGGER evt_start DISABLE");
+    try expect("SELECT evtenabled FROM pg_event_trigger WHERE evtname = 'evt_start'", "D");
+    try run("CREATE TABLE evt_t2 (a INTEGER)");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_end|CREATE TABLE");
+    try run("DELETE FROM evt_log");
+    try run("ALTER EVENT TRIGGER evt_start ENABLE REPLICA");
+    try run("SET session_replication_role = replica");
+    try run("CREATE TABLE evt_t3 (a INTEGER)");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|CREATE TABLE");
+    try run("RESET session_replication_role");
+    try run("DELETE FROM evt_log");
+    try run("ALTER EVENT TRIGGER evt_start ENABLE ALWAYS");
+    try run("SET event_triggers = off");
+    try run("DROP TABLE evt_t3");
+    try expect("SELECT count(*) FROM evt_log", "0");
+    try run("RESET event_triggers");
+    try run("ALTER EVENT TRIGGER evt_start ENABLE");
+    try expect("SELECT evtenabled FROM pg_event_trigger WHERE evtname = 'evt_start'", "O");
+    // A DROP list fires once; COMMENT, GRANT and a nested CREATE fire too.
+    try run("DROP TABLE evt_t1, evt_t2");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|DROP TABLE;ddl_command_end|DROP TABLE");
+    try run("DELETE FROM evt_log");
+    try run("COMMENT ON TABLE evt_log IS 'log'");
+    try run("GRANT SELECT ON evt_log TO evt_user");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|COMMENT;ddl_command_start|GRANT");
+    try run("DELETE FROM evt_log");
+    try run("CREATE FUNCTION evt_make() RETURNS INTEGER LANGUAGE plpgsql AS $$ BEGIN CREATE TABLE evt_t4 (a INTEGER); RETURN 0; END $$");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|CREATE FUNCTION;ddl_command_end|CREATE FUNCTION");
+    try run("DELETE FROM evt_log");
+    try run("SELECT evt_make()");
+    try expect("SELECT ev, tag FROM evt_log", "ddl_command_start|CREATE TABLE;ddl_command_end|CREATE TABLE");
+    try run("DROP TABLE evt_t4");
+    try run("DROP FUNCTION evt_make()");
+    // ALTER: owner (superusers only), rename, comment, drop.
+    try failsMessage("ALTER EVENT TRIGGER evt_start OWNER TO evt_user", error.InsufficientPrivilege, "permission denied to change owner of event trigger \"evt_start\"");
+    try check(std.mem.eql(u8, db.errorReport(error.InsufficientPrivilege).?.text(.hint), "The owner of an event trigger must be a superuser."));
+    try run("ALTER ROLE evt_user SUPERUSER");
+    try run("ALTER EVENT TRIGGER evt_start OWNER TO evt_user");
+    try expect("SELECT r.rolname FROM pg_event_trigger e JOIN pg_roles r ON r.oid = e.evtowner WHERE e.evtname = 'evt_start'", "evt_user");
+    try failsMessage("ALTER EVENT TRIGGER evt_start RENAME TO evt_end", error.DuplicateObject, "event trigger \"evt_end\" already exists");
+    try run("ALTER EVENT TRIGGER evt_start RENAME TO evt_first");
+    try failsMessage("DROP EVENT TRIGGER evt_start", error.UndefinedObject, "event trigger \"evt_start\" does not exist");
+    try run("DROP EVENT TRIGGER IF EXISTS evt_start");
+    try run("COMMENT ON EVENT TRIGGER evt_first IS 'first'");
+    try expect("SELECT d.description FROM pg_description d JOIN pg_event_trigger e ON e.oid = d.objoid WHERE d.classoid = 'pg_event_trigger'::regclass", "first");
+    try failsMessage("DROP ROLE evt_user", error.DependentObjects, "role \"evt_user\" cannot be dropped because some objects depend on it");
+    try check(std.mem.indexOf(u8, db.errorReport(error.DependentObjects).?.text(.detail), "owner of event trigger evt_first") != null);
+    try run("ALTER ROLE evt_user NOSUPERUSER");
+    try as("evt_user");
+    try failsMessage("DROP EVENT TRIGGER evt_end", error.InsufficientPrivilege, "must be owner of event trigger evt_end");
+    try as("ramsql");
+    try run("DROP OWNED BY evt_user");
+    try expect("SELECT evtname FROM pg_event_trigger", "evt_end");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 'pg_event_trigger'::regclass", "0");
+    try run("DROP EVENT TRIGGER evt_end");
+    try same(try query(&replica, "SELECT count(*) FROM pg_event_trigger"), "0");
+    try run("DROP ROLE evt_user");
+    try run("DROP FUNCTION evt_log_fn()");
+    try run("DROP TABLE evt_log");
+}
+
 pub fn main() !void {
+    try eventTriggers();
     try regTypes();
     try ownedViews();
     try largeObjectDefaultPrivileges();

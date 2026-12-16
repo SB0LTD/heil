@@ -1798,6 +1798,10 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         4090 => return "regnamespace[]",
         2207 => return "regprocedure[]",
         4097 => return "regrole[]",
+        // Pseudo-types of routine results.
+        2278 => return "void",
+        2279 => return "trigger",
+        3838 => return "event_trigger",
         else => {},
     }
     const data_type = typeFromOid(oid) orelse return null;
@@ -1828,6 +1832,9 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
     if (keyword(input, "regcollation")) return 4191;
     if (keyword(input, "regconfig")) return 3734;
     if (keyword(input, "regdictionary")) return 3769;
+    if (keyword(input, "void")) return 2278;
+    if (keyword(input, "trigger")) return 2279;
+    if (keyword(input, "event_trigger")) return 3838;
     const data_type = typeByName(input) orelse return error.UndefinedObject;
     return typeOid(data_type);
 }
@@ -1870,7 +1877,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B11 wave 7 (functions lane).
     drop_extension,
     // DDL-objects lane.
-    create_operator_family, alter_operator_family, drop_operator_family, create_operator_class, alter_operator_class, drop_operator_class, create_text_search_parser, alter_text_search_parser, drop_text_search_parser, create_text_search_template, alter_text_search_template, drop_text_search_template, create_text_search_dictionary, alter_text_search_dictionary, drop_text_search_dictionary, create_text_search_configuration, alter_text_search_configuration, drop_text_search_configuration, create_conversion, alter_conversion, drop_conversion, create_language, alter_language, drop_language };
+    create_operator_family, alter_operator_family, drop_operator_family, create_operator_class, alter_operator_class, drop_operator_class, create_text_search_parser, alter_text_search_parser, drop_text_search_parser, create_text_search_template, alter_text_search_template, drop_text_search_template, create_text_search_dictionary, alter_text_search_dictionary, drop_text_search_dictionary, create_text_search_configuration, alter_text_search_configuration, drop_text_search_configuration, create_conversion, alter_conversion, drop_conversion, create_language, alter_language, drop_language,
+    // Event triggers.
+    create_event_trigger, alter_event_trigger, drop_event_trigger };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;

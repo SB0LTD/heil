@@ -750,6 +750,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (try cursor.take("trigger")) {
                         if (out.retset) return error.InvalidFunctionDefinition;
                         out.return_oid = routine_catalog.trigger_oid;
+                    } else if (try cursor.take("event_trigger")) {
+                        if (out.retset) return error.InvalidFunctionDefinition;
+                        out.return_oid = routine_catalog.event_trigger_oid;
                     } else if (try cursor.take("void")) {
                         out.return_oid = routine_catalog.void_oid;
                     } else if (try cursor.take("record")) {

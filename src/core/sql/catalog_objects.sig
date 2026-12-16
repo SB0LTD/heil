@@ -63,6 +63,7 @@ const role_defaults = @import("role_defaults.sig");
 const role_password = @import("role_password.sig");
 const std = @import("std");
 const collation_module = @import("collation.sig");
+const event_trigger = @import("event_trigger.sig");
 const Error = types.Error;
 
 pub const bootstrap_role: u32 = 10;
@@ -84,6 +85,8 @@ pub const class_large_object: u32 = 2613;
 pub const class_collation: u32 = 3456;
 /// pg_rewrite (COMMENT ON RULE).
 pub const class_rewrite: u32 = 2618;
+/// pg_event_trigger (COMMENT ON EVENT TRIGGER).
+pub const class_event_trigger: u32 = event_trigger.class_oid;
 pub const large_object_privileges = priv_select | priv_update;
 /// The owner has implicit SELECT and UPDATE until an ACL is materialized.
 pub const large_object_explicit_acl: u32 = 1 << 31;
@@ -154,6 +157,10 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     ts_config = 119,
     conversion = 120,
     language = 121,
+    /// Event triggers: name, owner, the function in `grantee`, the event
+    /// and evtenabled in `flags` (event_trigger.packFlags) and the WHEN
+    /// TAG IN list in text (upper case, comma separated).
+    event_trigger = 122,
     _ };
 
 /// Kind numbers of the DDL-objects lane.
@@ -862,7 +869,8 @@ pub const CommentTarget = enum { table, view, materialized_view, sequence, index
     // B11 wave 6 (collations lane).
     collation,
     /// COMMENT ON RULE name ON table (rules lane).
-    rule };
+    rule,
+    event_trigger };
 pub const Comment = struct {
     large_object: u32 = 0,
     target: CommentTarget = .table,
@@ -1086,6 +1094,35 @@ pub const Statement = union(enum) {
     create_ddl_object: DdlObject,
     alter_ddl_object: DdlObject,
     drop_ddl_objects: DropDdlObjects,
+    /// CREATE / ALTER / DROP EVENT TRIGGER.
+    event_trigger: EventTrigger,
+};
+
+pub const EventTriggerAction = enum { create, enable, disable, owner, rename, drop };
+pub const event_filter_capacity: usize = 4;
+
+/// CREATE EVENT TRIGGER name ON event [WHEN variable IN (value, ...)
+/// [AND ...]] EXECUTE { FUNCTION | PROCEDURE } function(); ALTER EVENT
+/// TRIGGER name { ENABLE [REPLICA | ALWAYS] | DISABLE | OWNER TO role |
+/// RENAME TO name }; DROP EVENT TRIGGER [IF EXISTS] name [CASCADE |
+/// RESTRICT].
+pub const EventTrigger = struct {
+    action: EventTriggerAction = .create,
+    name: Ident = .{},
+    event: Ident = .{},
+    function: Qualified = .{},
+    /// WHEN variables in order; each value names its filter.
+    filters: [event_filter_capacity]Ident = @splat(.{}),
+    filter_count: usize = 0,
+    values: [list_capacity]lexer.Quoted = @splat(.{ .start = 0, .end = 0, .len = 0 }),
+    value_filters: [list_capacity]u8 = @splat(0),
+    value_count: usize = 0,
+    /// evtenabled for ENABLE (O, R or A).
+    enabled: u8 = 'O',
+    owner: Grantee = .{},
+    new_name: Ident = .{},
+    if_exists: bool = false,
+    cascade: bool = false,
 };
 
 /// One `key = value` of a definition list (CREATE TEXT SEARCH ...).
@@ -1141,6 +1178,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
     var p: Parser = .{ .tokens = .{ .source = source, .text_limit = text_bytes, .dialect = dialect }, .source = source, .name_bytes = name_bytes };
     try p.advance();
     if (try p.take("create")) {
+        if (dialect == .postgres and p.word("event")) return .{ .event_trigger = try p.eventTrigger(.create) };
         if (dialect == .postgres and try p.take("collation")) return .{ .create_collation = try p.createCollation() };
         if (dialect == .postgres) if (try p.createDdlObject()) |object| return .{ .create_ddl_object = object };
         if (try p.take("domain")) return .{ .create_domain = try p.createDomain() };
@@ -1189,6 +1227,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         return null;
     }
     if (try p.take("alter")) {
+        if (dialect == .postgres and p.word("event")) return .{ .event_trigger = try p.eventTrigger(.enable) };
         if (dialect == .postgres and try p.take("default")) {
             try p.expect("privileges");
             return .{ .alter_large_object_defaults = try p.largeObjectDefaults() };
@@ -1251,6 +1290,7 @@ pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime
         return .{ .reassign_owned = out };
     }
     if (try p.take("drop")) {
+        if (dialect == .postgres and p.word("event")) return .{ .event_trigger = try p.eventTrigger(.drop) };
         if (dialect == .postgres and try p.take("owned")) {
             var out: Owned = .{};
             try p.ownedRoles(&out);
@@ -1369,6 +1409,78 @@ const Parser = struct {
         try self.advance();
         try self.expect("exists");
         return true;
+    }
+
+    /// The rest of CREATE / ALTER / DROP EVENT TRIGGER (at EVENT); `kind`
+    /// is .create, .drop, or .enable for any ALTER.
+    fn eventTrigger(self: *Parser, kind: EventTriggerAction) Error!EventTrigger {
+        try self.expect("event");
+        try self.expect("trigger");
+        var out: EventTrigger = .{ .action = kind };
+        switch (kind) {
+            .create => {
+                out.name = try self.ident();
+                try self.expect("on");
+                out.event = try self.label();
+                if (try self.take("when")) while (true) {
+                    if (out.filter_count == event_filter_capacity) return error.ProgramLimitExceeded;
+                    out.filters[out.filter_count] = try self.ident();
+                    try self.expect("in");
+                    try self.expectSymbol(.lparen);
+                    while (true) {
+                        if (out.value_count == list_capacity) return error.ProgramLimitExceeded;
+                        out.values[out.value_count] = try self.string();
+                        out.value_filters[out.value_count] = @intCast(out.filter_count);
+                        out.value_count += 1;
+                        if (!try self.takeSymbol(.comma)) break;
+                    }
+                    try self.expectSymbol(.rparen);
+                    out.filter_count += 1;
+                    if (!try self.take("and")) break;
+                };
+                try self.expect("execute");
+                if (!try self.take("function")) try self.expect("procedure");
+                out.function = try self.qualified();
+                try self.expectSymbol(.lparen);
+                try self.expectSymbol(.rparen);
+            },
+            .drop => {
+                out.if_exists = try self.ifExists();
+                out.name = try self.ident();
+                out.cascade = try self.dropBehavior();
+            },
+            else => {
+                out.name = try self.ident();
+                if (try self.take("enable")) {
+                    out.action = .enable;
+                    out.enabled = if (try self.take("replica")) 'R' else if (try self.take("always")) 'A' else 'O';
+                } else if (try self.take("disable")) {
+                    out.action = .disable;
+                    out.enabled = 'D';
+                } else if (try self.take("owner")) {
+                    try self.expect("to");
+                    out.action = .owner;
+                    out.owner = try self.grantee();
+                    if (out.owner.kind == .public) return error.Syntax;
+                } else if (try self.take("rename")) {
+                    try self.expect("to");
+                    out.action = .rename;
+                    out.new_name = try self.ident();
+                } else return error.Syntax;
+            },
+        }
+        try self.finish();
+        return out;
+    }
+
+    /// ColLabel: any word, reserved or not, or a quoted identifier.
+    fn label(self: *Parser) Error!Ident {
+        const token = self.current;
+        if (token.kind != .word and token.kind != .quoted_word) return error.Syntax;
+        if (token.len > self.name_bytes) return error.NameCapacity;
+        try self.advance();
+        if (token.kind == .quoted_word) return .{ .span = .{ .start = token.start, .len = token.end - token.start }, .quoted = true, .len = token.len };
+        return .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len };
     }
 
     fn ifNotExists(self: *Parser) Error!bool {
@@ -2772,6 +2884,10 @@ const Parser = struct {
         } else if (try self.take("collation")) {
             out.target = .collation;
             out.object = try self.qualified();
+        } else if (postgres and try self.take("event")) {
+            try self.expect("trigger");
+            out.target = .event_trigger;
+            out.object = .{ .name = try self.ident() };
         } else return error.UnsupportedStatement;
         try self.expect("is");
         if (self.current.kind == .word and self.current.isWord("NULL")) {
@@ -2991,12 +3107,12 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .domain_constraint or kind == .extension or ddlKind(kind);
+        kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger;
 }
 
 /// Kinds whose objects carry a unique name.
 fn named(kind: Kind) bool {
-    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation or kind == .extension;
+    return kind == .role or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or userType(kind) or kind == .collation or kind == .extension or kind == .event_trigger;
 }
 
 fn scoped(kind: Kind) bool {
@@ -3171,7 +3287,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
-                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => a.oid == b.oid,
+                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger => a.oid == b.oid,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
@@ -3759,7 +3875,7 @@ pub fn Objects(comptime config: types.Config) type {
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or
-                (raw >= first_ddl_kind and raw <= last_ddl_kind);
+                (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -3786,6 +3902,7 @@ pub fn Objects(comptime config: types.Config) type {
                 // DDL-objects lane: keyed by OID (the rest of the version
                 // travels in op 70 only).
                 .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => o.oid >= first_oid,
+                .event_trigger => o.oid >= first_oid and o.target == 0 and o.grantee != 0 and o.sub == 0,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
@@ -3809,7 +3926,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .role_settings => o.oid == 0 and o.sub == 0,
                 .comment => o.oid == 0 and o.target != 0 and o.sub >= 0 and switch (o.grantee) {
                     class_relation => true,
-                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation, class_rewrite => o.sub == 0,
+                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation, class_rewrite, class_event_trigger => o.sub == 0,
                     else => false,
                 },
                 _ => false,
@@ -3937,6 +4054,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion => has_name and o.owner != 0 and o.target != 0 and
                     o.grant_flags & ~@as(u32, 1) == 0 and o.role_count == 0 and o.split == 0,
                 .language => has_name and o.owner != 0 and o.target == 0 and o.grant_flags & ~@as(u32, 1) == 0 and o.role_count == 0 and o.split == 0,
+                .event_trigger => has_name and o.owner != 0 and event_trigger.validFlags(o.flags) and o.grant_flags == 0 and o.role_count == 0 and o.split == 0,
                 _ => false,
             };
             if (!valid) return error.InvalidChangeRecord;
@@ -4508,6 +4626,7 @@ pub fn Objects(comptime config: types.Config) type {
                             class_server => self.liveOid(.server, target),
                             class_publication => self.liveOid(.publication, target),
                             class_policy => self.liveOid(.policy, target),
+                            class_event_trigger => self.liveOid(.event_trigger, target),
                             class_rewrite => ctx.objectRuleLive(target),
                             class_collation => collation_module.builtinIndex(target) != null or self.liveOid(.collation, target),
                             class_large_object => blk: {

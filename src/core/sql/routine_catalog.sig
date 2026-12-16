@@ -67,6 +67,8 @@ const Error = types.Error;
 
 pub const void_oid: u32 = 2278;
 pub const trigger_oid: u32 = 2279;
+/// RETURNS event_trigger (event_trigger.c).
+pub const event_trigger_oid: u32 = 3838;
 /// pg_proc.prorettype of a routine with several OUT parameters.
 pub const record_oid: u32 = 2249;
 /// The extended creation op (B11 wave 4, routines-sig lane: ops 80-84).
@@ -1294,7 +1296,7 @@ pub fn Catalog(comptime config: types.Config) type {
             out.return_oid = try reader.int(u32);
             out.return_typmod = try reader.int(i32);
             // record needs the extension (several OUT parameters).
-            if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid)) return error.InvalidChangeRecord;
+            if (out.return_oid != void_oid and out.return_oid != trigger_oid and out.return_oid != event_trigger_oid and out.return_oid != record_oid and !knownType(out.return_oid)) return error.InvalidChangeRecord;
             if (out.kind == 'p' and out.return_oid != void_oid and out.return_oid != record_oid) return error.InvalidChangeRecord;
             out.body.len = try readText(&reader, &out.body.bytes);
             // LANGUAGE internal (B11 wave 6): a known built-in symbol.

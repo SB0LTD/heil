@@ -12430,7 +12430,11 @@ pub fn Binder(comptime config: types.Config) type {
             const routine = &set.routines[chosen];
             // A procedure is CALLed (42809); trigger functions only fire (0A000).
             if (routine.kind == 'p') return error.WrongObjectType;
-            if (routine.return_oid == routine_catalog.trigger_oid) return error.UnsupportedStatement;
+            if (routine.return_oid == routine_catalog.trigger_oid or routine.return_oid == routine_catalog.event_trigger_oid) {
+                var line: [config.name_bytes + 64]u8 = undefined;
+                const text = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line 1", .{routine.name.slice()}) catch "";
+                return fail(context, error.UnsupportedStatement).message("trigger functions can only be called as triggers", .{}).field(.context, text).raise();
+            }
             const node_id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
             const from = context.table_function == node_id;
             // A record (several OUT parameters) has no scalar value here;

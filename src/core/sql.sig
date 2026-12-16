@@ -139,6 +139,7 @@ const nested_module = @import("sql/nested.sig");
 const xml_eval_module = @import("sql/xml_eval.sig");
 const value_store_module = @import("sql/value_store.sig");
 const CO = @import("sql/catalog_objects.sig");
+const ET = @import("sql/event_trigger.sig");
 const role_password = @import("sql/role_password.sig");
 const AclRules = @import("sql/acl_update.sig");
 const operator_catalog = @import("sql/operator_catalog.sig");
@@ -277,6 +278,11 @@ pub const StatementOptions = struct {
     /// middle of the statement. Null: transaction control is 2D000 (0A000
     /// for an implicit statement whose caller cannot end it).
     transaction_control: ?TransactionControl = null,
+    /// Event triggers fire before (ddl_command_start) and after
+    /// (ddl_command_end) a DDL statement; DROP of a list runs one
+    /// statement per item and fires them once for the whole list.
+    event_start: bool = true,
+    event_end: bool = true,
 };
 
 /// Ends the running statement's transaction for a COMMIT / ROLLBACK inside a
@@ -5931,7 +5937,7 @@ pub fn Database(comptime config: Config) type {
             self.statementHooks(slot, snap);
             self.routine_result = result;
             self.statement_start = start;
-            const ran = if (routine) self.routineBody(slot, source, snap, result) else self.body(slot, source, parsed, snap, result, .{ .mode = options.mode, .explain = top.explain });
+            const ran = self.eventStatement(slot, source, parsed, routine, snap, result, .{ .mode = options.mode, .explain = top.explain }, options);
             // A COMMIT / ROLLBACK inside the CALL / DO ended the transaction
             // the statement began in: it ends in the one begun last, whose
             // statement scope starts at its first write (proc-tx, wave 5).
@@ -7916,7 +7922,8 @@ pub fn Database(comptime config: Config) type {
             var remaining = list.count;
             const head = source[0..list.head_end];
             const tail = source[list.tail_start..];
-            const item_options = options;
+            var item_options = options;
+            var started = false;
             var failure: ?Error = null;
             // An object named twice is dropped once: PostgreSQL collects the
             // objects first, so `DROP TABLE t, T, t` is not an error.
@@ -7940,6 +7947,9 @@ pub fn Database(comptime config: Config) type {
                     @memcpy(self.drop_item_text[head.len..][0..item.len], item);
                     self.drop_item_text[head.len + item.len] = ' ';
                     @memcpy(self.drop_item_text[head.len + item.len + 1 ..][0..tail.len], tail);
+                    item_options.event_start = options.event_start and !started;
+                    item_options.event_end = options.event_end and remaining == 1;
+                    started = true;
                     self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
                         if (err == error.WouldBlock) {
                             self.abortStatement(slot);
@@ -9938,6 +9948,14 @@ pub fn Database(comptime config: Config) type {
                 .drop_ddl_objects => |*drop| blk: {
                     try self.dropDdlObjects(slot, source, drop, snap);
                     break :blk ddlCommand(drop.kind, .drop);
+                },
+                .event_trigger => |*trigger_statement| blk: {
+                    try self.eventTriggerStatement(slot, source, trigger_statement, snap);
+                    break :blk switch (trigger_statement.action) {
+                        .create => .create_event_trigger,
+                        .drop => .drop_event_trigger,
+                        else => .alter_event_trigger,
+                    };
                 },
                 .create_role => |*spec| blk: {
                     try self.createRole(slot, source, spec, snap);
@@ -13380,6 +13398,157 @@ pub fn Database(comptime config: Config) type {
             object.text_len = @intCast(function.len);
         }
 
+        /// CREATE / ALTER / DROP EVENT TRIGGER (event_trigger.c).
+        noinline fn eventTriggerStatement(self: *Self, slot: u16, source: []const u8, spec: *const CO.EventTrigger, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            if (spec.action == .create) return self.createEventTrigger(slot, source, spec, snap);
+            var latest = snap;
+            latest.csn = self.csn;
+            const name = objectName(source, spec.name);
+            const found = self.catalog_objects.byName(.event_trigger, 0, name.slice(), latest) orelse {
+                if (spec.action == .drop and spec.if_exists) {
+                    self.collationNotice("00000", "event trigger \"{s}\" does not exist, skipping", .{name.slice()});
+                    return;
+                }
+                return self.raiseWith(error.UndefinedObject).message("event trigger \"{s}\" does not exist", .{name.slice()}).raise();
+            };
+            const current = &self.catalog_objects.items[found];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+            var next = current.*;
+            switch (spec.action) {
+                .create => unreachable,
+                .drop => {
+                    try self.eventTriggerOwnerCheck(found, snap);
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, found, snap);
+                    try self.dropObjectsOf(slot, next.oid, snap);
+                    return;
+                },
+                .enable, .disable => {
+                    try self.eventTriggerOwnerCheck(found, snap);
+                    const event = ET.flagsEvent(current.flags) orelse return error.InvalidChangeRecord;
+                    next.flags = ET.packFlags(event, spec.enabled);
+                },
+                .owner => {
+                    const owner = try self.objectRole(source, spec.owner, latest);
+                    if (owner == current.owner) return;
+                    try self.eventTriggerOwnerCheck(found, snap);
+                    if (!self.catalog_objects.superuser(owner, latest))
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to change owner of event trigger \"{s}\"", .{name.slice()})
+                            .hint("The owner of an event trigger must be a superuser.", .{}).raise();
+                    if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+                    next.owner = owner;
+                },
+                .rename => {
+                    const new_name = objectName(source, spec.new_name);
+                    if (self.catalog_objects.byName(.event_trigger, 0, new_name.slice(), latest) != null)
+                        return self.raiseWith(error.DuplicateObject).message("event trigger \"{s}\" already exists", .{new_name.slice()}).raise();
+                    try self.eventTriggerOwnerCheck(found, snap);
+                    next.name = new_name;
+                    if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
+                },
+            }
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, found, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// object_ownercheck for an event trigger: its owner's members and
+        /// superusers.
+        fn eventTriggerOwnerCheck(self: *Self, index: usize, snap: Snapshot) Error!void {
+            const object = &self.catalog_objects.items[index];
+            if (self.privilegedRole(snap)) return;
+            if (!self.catalog_objects.memberOf(self.session.role, object.owner, true, snap))
+                return self.denied("must be owner of event trigger {s}", .{object.name.slice()});
+        }
+
+        /// CreateEventTrigger: superuser only; the event, the WHEN filters
+        /// and their tags, a unique name, then a function returning
+        /// event_trigger.
+        fn createEventTrigger(self: *Self, slot: u16, source: []const u8, spec: *const CO.EventTrigger, snap: Snapshot) Error!void {
+            const name = objectName(source, spec.name);
+            if (!self.privilegedRole(snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("permission denied to create event trigger \"{s}\"", .{name.slice()})
+                    .hint("Must be superuser to create an event trigger.", .{}).raise();
+            const event_name = objectName(source, spec.event);
+            const event = ET.eventByName(event_name.slice()) orelse
+                return self.raiseWith(error.Syntax).message("unrecognized event name \"{s}\"", .{event_name.slice()}).raise();
+            var tag_filter: ?usize = null;
+            for (spec.filters[0..spec.filter_count], 0..) |filter, index| {
+                const variable = objectName(source, filter);
+                if (!types.same(variable.slice(), "tag"))
+                    return self.raiseWith(error.Syntax).message("unrecognized filter variable \"{s}\"", .{variable.slice()}).raise();
+                if (tag_filter != null)
+                    return self.raiseWith(error.Syntax).message("filter variable \"{s}\" specified more than once", .{variable.slice()}).raise();
+                tag_filter = index;
+            }
+            var object: O.Object = .{ .kind = .event_trigger, .owner = self.session.role, .name = name };
+            if (tag_filter) |filter| {
+                if (event == .login) return self.raiseWith(error.UnsupportedStatement).message("tag filtering is not supported for login event triggers", .{}).raise();
+                var at: usize = 0;
+                for (spec.values[0..spec.value_count], spec.value_filters[0..spec.value_count]) |value, owner_filter| {
+                    if (owner_filter != filter) continue;
+                    var raw: [96]u8 = undefined;
+                    var upper: [96]u8 = undefined;
+                    const length = @min(value.len, raw.len);
+                    if (value.len <= raw.len) lexer.decodeQuoted(source, value, raw[0..length]) else @memset(raw[0..length], '?');
+                    const tag = raw[0..length];
+                    const checked = ET.checkTag(tag, &upper);
+                    const supported = checked.check == .supported and (event != .table_rewrite or ET.tableRewriteTag(upper[0..checked.len]));
+                    switch (checked.check) {
+                        .unknown => return self.raiseWith(error.Syntax).message("filter value \"{s}\" not recognized for filter variable \"{s}\"", .{ tag, "tag" }).raise(),
+                        else => if (!supported) return self.raiseWith(error.UnsupportedStatement).message("event triggers are not supported for {s}", .{tag}).raise(),
+                    }
+                    const separator = @intFromBool(at != 0);
+                    if (at + separator + checked.len > O.text_capacity) return error.TextCapacity;
+                    if (separator != 0) object.text[at] = ',';
+                    @memcpy(object.text[at + separator ..][0..checked.len], upper[0..checked.len]);
+                    at += separator + checked.len;
+                }
+                object.text_len = @intCast(at);
+            }
+            var latest = snap;
+            latest.csn = self.csn;
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            if (self.catalog_objects.byName(.event_trigger, 0, name.slice(), latest) != null)
+                return self.raiseWith(error.DuplicateObject).message("event trigger \"{s}\" already exists", .{name.slice()}).raise();
+            // LookupFuncName(funcname, 0 arguments).
+            const function_name = objectName(source, spec.function.name);
+            var display: [2 * config.name_bytes + 1]u8 = undefined;
+            var display_len: usize = 0;
+            if (spec.function.has_schema) {
+                const schema = objectName(source, spec.function.schema);
+                @memcpy(display[0..schema.len], schema.slice());
+                display[schema.len] = '.';
+                display_len = schema.len + 1;
+            }
+            @memcpy(display[display_len..][0..function_name.len], function_name.slice());
+            display_len += function_name.len;
+            const shown = display[0..display_len];
+            var path: [routine_path_capacity]u32 = undefined;
+            const path_len = try self.routineSearch(spec.function.has_schema, objectName(source, spec.function.schema), snap, &path);
+            var function: ?usize = null;
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                if (!routine.live or !routine.stamp.visible(snap) or routine.arg_count != 0 or routine.kind != 'f') continue;
+                if (!types.same(routine.name.slice(), function_name.slice()) or self.routineHidden(index, path[0..path_len], snap)) continue;
+                function = index;
+            }
+            const routine_index = function orelse {
+                // A built-in function returns an ordinary type.
+                if (!spec.function.has_schema and binder_module.builtinFunction(function_name.slice()) != .none)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("function {s} must return type {s}", .{ shown, "event_trigger" }).raise();
+                return self.raiseWith(error.UndefinedFunction).message("function {s}() does not exist", .{shown}).raise();
+            };
+            const routine = &self.objects.routines[routine_index];
+            if (routine.return_oid != ET.type_oid)
+                return self.raiseWith(error.InvalidObjectDefinition).message("function {s} must return type {s}", .{ shown, "event_trigger" }).raise();
+            object.grantee = routine.oid;
+            object.flags = ET.packFlags(event, ET.enabled_origin);
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
         /// CREATE OPERATOR FAMILY / OPERATOR CLASS / TEXT SEARCH ... /
         /// CONVERSION / LANGUAGE.
         noinline fn createDdlObject(self: *Self, slot: u16, source: []const u8, create: *const CO.DdlObject, snap: Snapshot) Error!void {
@@ -14541,7 +14710,7 @@ pub fn Database(comptime config: Config) type {
                 if (!O.visible(o, s) or o.owner != old) continue;
                 switch (o.kind) {
                     .domain, .enum_type, .composite_type, .statistics, .fdw, .server, .publication, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
-                    .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => try self.objectOwnerTo(slot, index, new_owner, s),
+                    .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger => try self.objectOwnerTo(slot, index, new_owner, s),
                     .large_object => try self.largeObjectOwnerTo(slot, index, new_owner, s),
                     else => continue,
                 }
@@ -14706,7 +14875,7 @@ pub fn Database(comptime config: Config) type {
                 switch (o.kind) {
                     .domain, .enum_type => try self.dropOwnedType(slot, index, s),
                     .composite_type, .statistics, .publication, .server => try self.dropOwnedObject(slot, index, s),
-                    .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => try self.dropOwnedObject(slot, index, s),
+                    .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger => try self.dropOwnedObject(slot, index, s),
                     // A collation after the relations: what still uses it
                     // belongs to another role (2BP01, or dropped by CASCADE).
                     .collation => try self.dropOwnedCollation(slot, index, spec.cascade, s),
@@ -16395,6 +16564,14 @@ pub fn Database(comptime config: Config) type {
                         .server => CO.class_server,
                         else => CO.class_publication,
                     };
+                    key.target = self.catalog_objects.items[index].oid;
+                },
+                .event_trigger => {
+                    const name = objectName(source, comment.object.name);
+                    const index = self.catalog_objects.byName(.event_trigger, 0, name.slice(), snap) orelse
+                        return self.raiseWith(error.UndefinedObject).message("event trigger \"{s}\" does not exist", .{name.slice()}).raise();
+                    try self.eventTriggerOwnerCheck(index, snap);
+                    key.grantee = ET.class_oid;
                     key.target = self.catalog_objects.items[index].oid;
                 },
             }
@@ -18091,7 +18268,7 @@ pub fn Database(comptime config: Config) type {
 
         fn functionTypeName(oid: u32) Error![]const u8 {
             return types.regtypeName(oid) orelse switch (oid) {
-                routine_catalog.void_oid => "void", routine_catalog.trigger_oid => "trigger", catalog_module.internal_type_oid => "internal",
+                routine_catalog.void_oid => "void", routine_catalog.trigger_oid => "trigger", routine_catalog.event_trigger_oid => "event_trigger", catalog_module.internal_type_oid => "internal",
                 else => error.UndefinedObject,
             };
         }
@@ -18728,6 +18905,36 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// polroles (oid[], 0 for PUBLIC) or pg_policies.roles (name[]).
+        /// pg_event_trigger: one row per event trigger.
+        noinline fn eventTriggerRows(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .event_trigger or !O.visible(o, snapshot)) continue;
+                const event = ET.flagsEvent(o.flags) orelse continue;
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), nameCell(ET.eventName(event)), intCell(o.owner), intCell(o.grantee),
+                    .{ .pg_internal_char = ET.flagsEnabled(o.flags) }, try eventTagsCell(o.textSlice()) });
+            }
+        }
+
+        /// evttags: the WHEN TAG IN list as text[], NULL without one.
+        fn eventTagsCell(list: []const u8) Error!Cell {
+            if (list.len == 0) return .null_value;
+            var count: usize = 1;
+            for (list) |byte| count += @intFromBool(byte == ',');
+            var out: Text = .{};
+            var layout: array_module.Shape = .{ .element = .text, .ndim = 1 };
+            layout.dims[0] = @intCast(count);
+            var writer = try V.Arrays.Writer.begin(&out, &layout);
+            var start: usize = 0;
+            while (start <= list.len) {
+                var end = start;
+                while (end < list.len and list[end] != ',') end += 1;
+                const cell = textValue(list[start..end]);
+                try writer.append(&cell);
+                start = end + 1;
+            }
+            return .{ .array = out };
+        }
+
         fn roleArray(self: *const Self, o: *const O.Object, names: bool, snap: Snapshot) Error!Cell {
             var out: Text = .{};
             var layout: array_module.Shape = .{ .element = if (names) .name else .oid, .ndim = 1 };
@@ -20711,7 +20918,10 @@ pub fn Database(comptime config: Config) type {
                 return true;
             }
             // Relation triggers and DDL event triggers have separate catalogs.
-            if (view == .pg_event_trigger) return true;
+            if (view == .pg_event_trigger) {
+                try self.eventTriggerRows(snapshot, sink);
+                return true;
+            }
             // Publication metadata does not create logical replication subscriptions.
             if (view == .pg_subscription) return true;
             // There are no security label providers.
@@ -30231,7 +30441,10 @@ pub fn Database(comptime config: Config) type {
             self.active_params = null;
             self.session.params = null;
             if (kind != null) {
+                const tag = self.eventTag(text, null);
+                if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap);
                 try self.routineBody(slot, text, snap, self.routine_result orelse return error.UnsupportedStatement);
+                if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_end, name, self.routineSnapshot(slot, false));
                 return 0;
             }
             var parsed = try P.parse(text, self.workspace.pool(), .standard);
@@ -30243,7 +30456,10 @@ pub fn Database(comptime config: Config) type {
             };
             frame.variables.node_low = 0;
             frame.variables.node_high = self.workspace.pool().len;
+            const tag = self.eventTag(text, &parsed);
+            if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap);
             const rows = try self.subStatement(slot, text, &parsed, snap, capture, read_only, staging, portal);
+            if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_end, name, self.routineSnapshot(slot, false));
             try self.deferredCheck(slot, start, true, true);
             return rows;
         }
@@ -30866,7 +31082,7 @@ pub fn Database(comptime config: Config) type {
             var latest = snap;
             latest.csn = self.csn;
             if (self.catalog_objects.roleName(owner, latest) == null) return error.SerializationFailure;
-            if (built.return_oid == tg.trigger_oid and (built.language == 0 or built.arg_count != 0 or built.out_count != 0)) return error.InvalidFunctionDefinition;
+            if (built.return_oid == tg.trigger_oid or built.return_oid == tg.event_trigger_oid) try self.triggerFunctionCheck(&built);
             try self.validateDefaults(&built);
             try self.validateSettings(&built);
             if (self.sessionState().values.check_function_bodies) try self.validateRoutine(&built, snap);
@@ -31185,7 +31401,9 @@ pub fn Database(comptime config: Config) type {
             if (plpgsql) {
                 const purpose: R.Purpose = if (definition.kind == 'p') .procedure else if (definition.return_oid == tg.trigger_oid) .trigger else .function;
                 if (purpose == .trigger) try triggerVariableNames(&frame);
-                var interpreter: Interp = .{ .host = self, .source = definition.body.slice(), .frame = &frame, .purpose = purpose, .void_result = definition.return_oid == tg.void_oid or definition.out_count != 0 or definition.retset, .retset = definition.retset };
+                const event = definition.return_oid == tg.event_trigger_oid;
+                if (event) try eventVariableNames(&frame);
+                var interpreter: Interp = .{ .host = self, .source = definition.body.slice(), .frame = &frame, .purpose = purpose, .void_result = definition.return_oid == tg.void_oid or event or definition.out_count != 0 or definition.retset, .retset = definition.retset };
                 interpreter.output_count = definition.out_count;
                 return interpreter.execute(.check);
             }
@@ -32469,6 +32687,117 @@ pub fn Database(comptime config: Config) type {
 
         /// FOUND is declared already; the TG_* variables follow it, then
         /// TG_ARGV (B11 wave 4).
+        /// A top-level statement with the event triggers its command fires
+        /// (EventTriggerDDLCommandStart / End).
+        fn eventStatement(self: *Self, slot: u16, source: []const u8, parsed: *const A.Statement, routine: bool, snap: Snapshot, result: *Result, body_options: BodyOptions, options: StatementOptions) Error!void {
+            const tag = if (options.mode == .standard and (options.event_start or options.event_end)) self.eventTag(source, if (routine) null else parsed) else null;
+            if (tag) |name| if (options.event_start and !options.@"resume") try self.fireEventTriggers(slot, .ddl_command_start, name, snap);
+            if (routine) try self.routineBody(slot, source, snap, result) else try self.body(slot, source, parsed, snap, result, body_options);
+            if (tag) |name| if (options.event_end) try self.fireEventTriggers(slot, .ddl_command_end, name, self.routineSnapshot(slot, false));
+        }
+
+        /// The command tag of a DDL statement when some event trigger
+        /// exists (no work for row statements).
+        fn eventTag(self: *const Self, source: []const u8, parsed: ?*const A.Statement) ?[]const u8 {
+            if (self.dialect != .postgres) return null;
+            if (parsed) |given| switch (given.*) {
+                .insert, .select, .query, .update, .delete, .merge, .control, .session => return null,
+                else => {},
+            };
+            const tag = ET.commandTag(source) orelse return null;
+            for (&self.catalog_objects.items) |*o| {
+                if (o.used and o.kind == .event_trigger) return tag;
+            }
+            return null;
+        }
+
+        /// A known setting's text for this session (its default unless SET).
+        fn knownSettingText(self: *Self, name: []const u8) []const u8 {
+            const state = self.sessionState();
+            if (state.values.findCustom(&state.custom_text, name)) |index| return state.customValue(&state.values.custom[index]);
+            return if (guc_catalog.find(name)) |entry| entry.default else "";
+        }
+
+        /// The event triggers of `event` matching `tag`, in name order,
+        /// as EventTriggerCommonSetup: none with event_triggers off;
+        /// session_replication_role replica fires REPLICA and ALWAYS ones,
+        /// otherwise ORIGIN and ALWAYS ones.
+        noinline fn fireEventTriggers(self: *Self, slot: u16, event: ET.Event, tag: []const u8, snap: Snapshot) Error!void {
+            _ = slot;
+            const enabled_text = self.knownSettingText("event_triggers");
+            if (enabled_text.len != 0 and (enabled_text[0] == 'f' or enabled_text[0] == 'F' or enabled_text[0] == 'n' or enabled_text[0] == 'N' or enabled_text[0] == '0' or
+                (enabled_text.len > 1 and (enabled_text[1] == 'f' or enabled_text[1] == 'F')))) return;
+            const replica = types.same(self.knownSettingText("session_replication_role"), "replica");
+            var chosen: [32]usize = undefined;
+            var count: usize = 0;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .event_trigger or !O.visible(o, snap)) continue;
+                if (ET.flagsEvent(o.flags) != event) continue;
+                const enabled = ET.flagsEnabled(o.flags);
+                if (enabled == ET.enabled_disabled) continue;
+                if (if (replica) enabled == ET.enabled_origin else enabled == ET.enabled_replica) continue;
+                if (!ET.tagsMatch(o.textSlice(), tag)) continue;
+                if (count == chosen.len) return error.ProgramLimitExceeded;
+                var at = count;
+                while (at > 0 and std.mem.order(u8, self.catalog_objects.items[chosen[at - 1]].name.slice(), o.name.slice()) == .gt) : (at -= 1) chosen[at] = chosen[at - 1];
+                chosen[at] = index;
+                count += 1;
+            }
+            if (count == 0) return;
+            const saved_outcome = self.outcome;
+            defer self.outcome = saved_outcome;
+            for (chosen[0..count]) |index| try self.callEventTrigger(self.catalog_objects.items[index].grantee, event, tag, snap);
+        }
+
+        /// Runs an event trigger's function with TG_EVENT and TG_TAG; its
+        /// statements run nested in the firing command.
+        fn callEventTrigger(self: *Self, function_oid: u32, event: ET.Event, tag: []const u8, snap: Snapshot) Error!void {
+            try stack_guard.check();
+            const function = self.objects.routineByOid(function_oid, snap) orelse return error.UndefinedFunction;
+            const routine = &self.objects.routines[function];
+            if (routine.language != 1 or routine.return_oid != tg.event_trigger_oid) return error.UnsupportedStatement;
+            try self.enterRoutine();
+            defer self.routine_depth -= 1;
+            self.routine_nested += 1;
+            defer self.routine_nested -= 1;
+            var scope: RoutineScope = .{};
+            try self.enterScope(routine, &scope);
+            defer self.leaveScope(&scope);
+            const saved_volatility = self.routine_volatility;
+            defer self.routine_volatility = saved_volatility;
+            self.routine_volatility = routine.volatility;
+            var frame: R.Frame = .{};
+            try routineParameters(&frame, &.{}, &.{}, &.{}, routine.name, true);
+            try eventVariableNames(&frame);
+            const first = frame.found + 1;
+            frame.cells[first] = textValue(ET.eventName(event));
+            frame.cells[first + 1] = textValue(tag);
+            var interpreter: Interp = .{ .host = self, .source = routine.body.slice(), .frame = &frame, .purpose = .function, .void_result = true, .routine_index = function, .routine_oid = routine.oid };
+            try interpreter.execute(.run);
+        }
+
+        /// An event trigger function's TG_EVENT and TG_TAG (after FOUND).
+        fn eventVariableNames(frame: *R.Frame) Error!void {
+            _ = try frame.declare("tg_event", .text, -1);
+            _ = try frame.declare("tg_tag", .text, -1);
+        }
+
+        /// CREATE FUNCTION ... RETURNS trigger / event_trigger: SQL
+        /// functions cannot (fmgr_sql_validator), and PL/pgSQL ones take no
+        /// declared arguments (plpgsql_compile).
+        fn triggerFunctionCheck(self: *Self, built: *const RC.Routine) Error!void {
+            const event = built.return_oid == tg.event_trigger_oid;
+            const type_name: []const u8 = if (event) "event_trigger" else "trigger";
+            if (built.language == 0)
+                return self.raiseWith(error.InvalidFunctionDefinition).message("SQL functions cannot return type {s}", .{type_name}).raise();
+            if (built.arg_count == 0 and built.out_count == 0) return;
+            var line: [config.name_bytes + 64]u8 = undefined;
+            const context = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line 1", .{built.name.slice()}) catch "";
+            if (event) return self.raiseWith(error.InvalidFunctionDefinition).message("event trigger functions cannot have declared arguments", .{}).field(.context, context).raise();
+            return self.raiseWith(error.InvalidFunctionDefinition).message("trigger functions cannot have declared arguments", .{})
+                .hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.", .{}).field(.context, context).raise();
+        }
+
         fn triggerVariableNames(frame: *R.Frame) Error!void {
             for (tg_names, tg_types) |name, ty| _ = try frame.declare(name, ty, -1);
             _ = try frame.declare("tg_argv", types.arrayType(.text).?, -1);
@@ -34287,6 +34616,7 @@ pub fn Database(comptime config: Config) type {
                     .statistics => if (o.owner == oid) self.dependentLine(&lines, "owner of statistics object {s}", .{o.name.slice()}),
                     .collation => if (o.owner == oid) self.dependentLine(&lines, "owner of collation {s}", .{o.name.slice()}),
                     .large_object => if (o.owner == oid) self.dependentLine(&lines, "owner of large object {d}", .{o.oid}),
+                    .event_trigger => if (o.owner == oid) self.dependentLine(&lines, "owner of event trigger {s}", .{o.name.slice()}),
                     else => {},
                 }
             }
