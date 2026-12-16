@@ -113,7 +113,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
     const J = Io.Documents;
     return struct {
         /// The output columns of a FROM call (excluding ORDINALITY).
-        pub const Columns = struct { tys: []const ast.Type, typmods: []const i32, names: []const V.Name, keys: []const []const u8 = &.{} };
+        pub const Columns = struct { tys: []const ast.Type, typmods: []const i32, names: []const V.Name, keys: []const []const u8 = &.{}, domains: []const u32 = &.{} };
         /// Receives each row's cells (valid during the call); false stops.
         pub const Sink = struct { context: *anyopaque, row: *const fn (*anyopaque, []const V.Cell) Error!bool };
 
@@ -417,6 +417,9 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             // composite type's field names (whatever aliases rename).
             var keys: [config.columns][]const u8 = undefined;
             for (columns.names[0..width], 0..) |*name, index| keys[index] = name.slice();
+            // Domain attributes: populate_record_field's domain_check on
+            // every field, found in the JSON or not.
+            var domains: [config.columns]u32 = @splat(0);
             if (populate) {
                 const oid: u32 = @intCast(@max(node(ctx, call.b).typmod, 0));
                 if (value_module.compositeLayout(ctx.session, oid)) |layout| {
@@ -425,10 +428,11 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     while (fields.next()) |field| : (index += 1) {
                         if (index == width) break;
                         keys[index] = field.name;
+                        domains[index] = field.domain;
                     }
                 }
             }
-            const matched: Columns = .{ .tys = columns.tys, .typmods = columns.typmods, .names = columns.names, .keys = keys[0..width] };
+            const matched: Columns = .{ .tys = columns.tys, .typmods = columns.typmods, .names = columns.names, .keys = keys[0..width], .domains = domains[0..width] };
             const set = returnsSet(f);
             if (document == .null_value) {
                 // to_record(NULL) is one row (of the base's values); a set
@@ -446,6 +450,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     if (tag != .object) return describe(ctx, error.InvalidParameterValue, "cannot call populate_composite on {s}", .{if (tag == .array) "an array" else "a scalar"});
                     try baseValues(ctx, &base, row[0..width], matched);
                     try fillBinary(ctx, bytes, 0, row[0..width], matched);
+                    try checkDomains(ctx, row[0..width], matched);
                     _ = try sink.row(sink.context, row[0..width]);
                     return;
                 }
@@ -456,6 +461,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     if (bytes[member.value] != @intFromEnum(jsonb.Tag.object)) return describe(ctx, error.InvalidParameterValue, "argument of {s} must be an array of objects", .{set_name});
                     try baseValues(ctx, &base, row[0..width], matched);
                     try fillBinary(ctx, bytes, member.value, row[0..width], matched);
+                    try checkDomains(ctx, row[0..width], matched);
                     if (!try sink.row(sink.context, row[0..width])) return;
                 }
                 return;
@@ -467,6 +473,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 if (root != .object) return describe(ctx, error.InvalidParameterValue, "cannot call populate_composite on {s}", .{if (root == .array) "an array" else "a scalar"});
                 try baseValues(ctx, &base, row[0..width], matched);
                 try fillText(ctx, text, items, row[0..width], matched);
+                try checkDomains(ctx, row[0..width], matched);
                 _ = try sink.row(sink.context, row[0..width]);
                 return;
             }
@@ -478,7 +485,17 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 const inner = try J.RawIterator.init(text[item.start..item.end], ctx.session.control, &root_inner);
                 try baseValues(ctx, &base, row[0..width], matched);
                 try fillText(ctx, text[item.start..item.end], inner, row[0..width], matched);
+                try checkDomains(ctx, row[0..width], matched);
                 if (!try sink.row(sink.context, row[0..width])) return;
+            }
+        }
+
+        /// CoerceToDomain on each domain attribute's value, in attribute
+        /// order (23502 / 23514 with the domain's messages).
+        fn checkDomains(ctx: *const E.Context, row: []const V.Cell, columns: Columns) Error!void {
+            for (columns.domains, 0..) |domain, index| {
+                if (domain == 0 or index >= row.len) continue;
+                try value_module.checkDomain(ctx.session, domain, &row[index]);
             }
         }
 

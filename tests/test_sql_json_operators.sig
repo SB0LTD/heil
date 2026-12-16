@@ -309,6 +309,19 @@ fn regressionLane() !void {
     try row("SELECT count(*)::text AS value FROM (SELECT jsonb_populate_recordset(null::jpair, '[{\"x\": 0}, {\"y\": \"q\"}]')) s", "2", .text);
     try fails("SELECT jsonb_populate_record(null::record, '{\"x\": 0}')", error.UnsupportedStatement, "could not determine row type for result of jsonb_populate_record", null, "Provide a non-null record argument, or call the function in the FROM clause using a column definition list.");
     try db.execute("DROP TYPE jpair", &result);
+    // Composite types with domain attributes: populate_record checks them.
+    try db.execute("CREATE DOMAIN jdom_nn AS int NOT NULL", &result);
+    try db.execute("CREATE DOMAIN jdom_a3 AS int[] CHECK(array_length(VALUE, 1) = 3)", &result);
+    try db.execute("CREATE TYPE jdrec AS (i jdom_nn, a jdom_a3, t text)", &result);
+    try row("SELECT i::text AS value FROM jsonb_populate_record(NULL::jdrec, '{\"i\": 12345}') q", "12345", .text);
+    try row("SELECT a::text AS value FROM json_populate_record(NULL::jdrec, '{\"i\": 1, \"a\": [1, \"2\", null]}') q", "{1,2,NULL}", .text);
+    try fails("SELECT i FROM json_populate_record(NULL::jdrec, '{\"x\": 43.2}') q", error.NotNullViolation, "domain jdom_nn does not allow null values", null, null);
+    try fails("SELECT i FROM jsonb_populate_record(NULL::jdrec, '{\"i\": null}') q", error.NotNullViolation, "domain jdom_nn does not allow null values", null, null);
+    try fails("SELECT a FROM jsonb_populate_record(NULL::jdrec, '{\"i\": 1, \"a\": [1, 2, 3, 4]}') q", error.CheckViolation, "value for domain jdom_a3 violates check constraint \"jdom_a3_check\"", null, null);
+    try rejects("DROP DOMAIN jdom_nn", error.DependentObjects);
+    try db.execute("DROP TYPE jdrec", &result);
+    try db.execute("DROP DOMAIN jdom_nn", &result);
+    try db.execute("DROP DOMAIN jdom_a3", &result);
     try fails("SELECT jsonb_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "field name must not be null", null, null);
     try fails("SELECT json_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "null value not allowed for object key", null, null);
     // #> / #>> over any text[] expression; the operators' own functions.
