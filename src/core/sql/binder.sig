@@ -15170,13 +15170,50 @@ pub fn Binder(comptime config: types.Config) type {
         /// text for JSON_SERIALIZE).
         fn bindJsonConstructor(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             if (context.dialect != .postgres) return error.UndefinedFunction;
+            // RETURNING ... FORMAT JSON ENCODING (transformJsonOutput /
+            // makeJsonEncoding).
+            const flags_word: u64 = @bitCast(n.integer);
+            if (n.integer & 384 != 0) {
+                const at: usize = @intCast(flags_word >> 32);
+                if (n.integer & 128 != 0) return fail(context, error.UnsupportedStatement).message("unsupported JSON encoding", .{}).hint("Only UTF8 JSON encoding is supported.", .{}).position(at).raise();
+                var name_buffer: [64]u8 = undefined;
+                var length: usize = 0;
+                while (at + length < context.source.len and length < name_buffer.len) : (length += 1) {
+                    const byte = context.source[at + length];
+                    if (!std.ascii.isAlphanumeric(byte) and byte != '_') break;
+                    name_buffer[length] = std.ascii.toLower(byte);
+                }
+                return fail(context, error.InvalidParameterValue).message("unrecognized JSON encoding: {s}", .{name_buffer[0..length]}).position(at).raise();
+            }
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
+                const entry = context.node(item);
+                // value FORMAT JSON [ENCODING ...] (transformJsonValueExpr).
+                if (entry.kind == .cast and entry.cast_type == .json and !entry.domain_cast and entry.integer & 1 != 0) {
+                    const word: u64 = @bitCast(entry.integer);
+                    const at: usize = @intCast(word >> 8);
+                    // The value's type as written (a cast or a constructor's
+                    // RETURNING type); other values are checked by the cast.
+                    const value_node = context.node(entry.a);
+                    const inner: ast.Type = if (value_node.kind == .cast and !value_node.domain_cast and value_node.name.len == 0)
+                        value_node.cast_type
+                    else if (value_node.kind == .function and value_node.func == .json_constructor)
+                        value_node.cast_type
+                    else
+                        .unknown;
+                    if (entry.integer & 2 != 0 and inner != .bytea) return fail(context, error.InvalidParameterValue).message("JSON ENCODING clause is only allowed for bytea input type", .{}).position(at).raise();
+                    switch (inner) {
+                        .unknown, .text, .varchar, .bpchar, .name, .json, .jsonb, .bytea => {},
+                        else => return fail(context, error.TypeMismatch).message("cannot use non-string types with explicit FORMAT JSON clause", .{}).position(at).raise(),
+                    }
+                    entry.integer = 0;
+                }
                 try typeExpr(context, scope, item);
                 if (context.node(item).ty == .unknown) try coerce(context, item, .text);
             }
+            n.integer &= 0xff;
             switch (n.cast_type) {
-                .json, .jsonb, .text, .varchar, .bpchar => {},
+                .json, .jsonb, .text, .varchar, .bpchar, .bytea => {},
                 else => return error.CannotCoerce,
             }
             if (n.integer & 16 != 0) {

@@ -824,6 +824,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (jsonb_result) return result.finishJsonb(session);
             const cell: V.Cell = .{ .text = try result.finish(session) };
             if (n.ty == .json or n.ty == .text) return cell;
+            // RETURNING bytea: the UTF8 text's bytes.
+            if (n.ty == .bytea) return .{ .bytea = cell.text };
             // RETURNING varchar(n) / char(n): an over-long result is 22001.
             return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod);
         }
@@ -896,7 +898,16 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                             const rendered = key_out.bytes[key_start..key_out.len];
                             for (keys[0..key_count]) |span| {
                                 if (session.control) |control| try control.checkpoint();
-                                if (types.same(key_out.bytes[span[0]..][0..span[1]], rendered)) return error.DuplicateJsonObjectKeyValue;
+                                if (types.same(key_out.bytes[span[0]..][0..span[1]], rendered)) {
+                                    // json_unique_check's message names the
+                                    // key (a json result; jsonb's does not).
+                                    if (session.report) |r| {
+                                        if (jsonb_result) {
+                                            _ = r.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value", .{});
+                                        } else _ = r.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value: {s}", .{rendered});
+                                    }
+                                    return error.DuplicateJsonObjectKeyValue;
+                                }
                             }
                             if (key_count == keys.len) return error.ProgramLimitExceeded;
                             keys[key_count] = .{ key_start, rendered.len };

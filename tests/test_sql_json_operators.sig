@@ -351,6 +351,18 @@ fn regressionLane() !void {
     try fails("SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int PATH '$.a' ERROR ON EMPTY)) jt", error.NoSqlJsonItem, "no SQL/JSON item found for specified path of column \"a\"", null, null);
     try fails("SELECT * FROM JSON_TABLE(jsonb '\"a\"', '$' COLUMNS (a float4 EXISTS PATH '$.a'))", error.TypeMismatch, "could not coerce ON ERROR expression (FALSE) to the RETURNING type", "invalid input syntax for type real: \"false\"", null);
     try fails("SELECT * FROM JSON_TABLE(jsonb '\"err\"', '$' COLUMNS (a int PATH '$' ERROR ON ERROR))", error.InvalidTextRepresentation, "invalid input syntax for type integer: \"err\"", null, null);
+    // JSON constructors: RETURNING bytea, encodings, FORMAT JSON values, keys.
+    try row("SELECT encode(JSON_OBJECT(RETURNING bytea), 'hex') AS value", "7b7d", .text);
+    try row("SELECT encode(JSON_ARRAY(RETURNING bytea FORMAT JSON ENCODING UTF8), 'hex') AS value", "5b5d", .text);
+    try row("SELECT encode(JSON_SERIALIZE('{ \"a\" : 1 } ' RETURNING bytea), 'hex') AS value", "7b20226122203a2031207d20", .text);
+    try fails("SELECT JSON_OBJECT(RETURNING bytea FORMAT JSON ENCODING UTF16)", error.UnsupportedStatement, "unsupported JSON encoding", null, "Only UTF8 JSON encoding is supported.");
+    try fails("SELECT JSON_ARRAY(RETURNING text FORMAT JSON ENCODING INVALID_ENCODING)", error.InvalidParameterValue, "unrecognized JSON encoding: invalid_encoding", null, null);
+    try fails("SELECT JSON_OBJECT('foo': NULL::int FORMAT JSON)", error.TypeMismatch, "cannot use non-string types with explicit FORMAT JSON clause", null, null);
+    try fails("SELECT JSON_OBJECT('foo': NULL::int FORMAT JSON ENCODING UTF8)", error.InvalidParameterValue, "JSON ENCODING clause is only allowed for bytea input type", null, null);
+    try row("SELECT JSON_OBJECT('foo': NULL::json FORMAT JSON)::text AS value", "{\"foo\" : null}", .text);
+    try fails("SELECT JSON_OBJECT(1: 1, '1': NULL WITH UNIQUE)", error.DuplicateJsonObjectKeyValue, "duplicate JSON object key value: \"1\"", null, null);
+    try fails("SELECT JSON_OBJECT(1: 1, '1': NULL WITH UNIQUE RETURNING jsonb)", error.DuplicateJsonObjectKeyValue, "duplicate JSON object key value", null, null);
+    try fails("SELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS) FROM (VALUES (1, 1), (1, NULL), (2, 2)) foo(k, v)", error.DuplicateJsonObjectKeyValue, "duplicate JSON object key value: \"1\"", null, null);
     try db.execute("DROP DOMAIN jqd0", &result);
     try db.execute("DROP DOMAIN jqnn", &result);
     try db.execute("DROP DOMAIN jqc2", &result);

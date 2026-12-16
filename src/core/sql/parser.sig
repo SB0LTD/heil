@@ -6620,12 +6620,46 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// [FORMAT JSON [ENCODING UTF8]] after a JSON value expression.
         fn jsonFormat(self: *Self) Error!bool {
-            if (!try self.takeRaw("format")) return false;
+            const info = try self.jsonFormatInfo();
+            if (info.encoding == .unsupported or info.encoding == .unrecognized) return error.Syntax;
+            return info.present;
+        }
+
+        const JsonEncoding = enum { none, utf8, unsupported, unrecognized };
+        const JsonFormatInfo = struct { present: bool = false, encoding: JsonEncoding = .none, format_at: usize = 0, encoding_at: usize = 0 };
+
+        /// [FORMAT JSON [ENCODING name]]: UTF8, or UTF16 / UTF32 (PostgreSQL
+        /// knows them and refuses them), or an unrecognized name; with the
+        /// offsets errors point at.
+        fn jsonFormatInfo(self: *Self) Error!JsonFormatInfo {
+            var info: JsonFormatInfo = .{ .format_at = self.current.start };
+            if (!try self.takeRaw("format")) return info;
             if (!try self.takeRaw("json")) return error.Syntax;
+            info.present = true;
             if (try self.takeRaw("encoding")) {
-                if (!try self.takeRaw("utf8")) return error.Syntax;
+                info.encoding_at = self.current.start;
+                if (try self.takeRaw("utf8")) {
+                    info.encoding = .utf8;
+                } else if ((try self.takeRaw("utf16")) or (try self.takeRaw("utf32"))) {
+                    info.encoding = .unsupported;
+                } else if (self.current.kind == .word) {
+                    try self.advance();
+                    info.encoding = .unrecognized;
+                } else return error.Syntax;
             }
-            return true;
+            return info;
+        }
+
+        /// A RETURNING clause's FORMAT JSON [ENCODING]: constructor flag
+        /// bits 7 (unsupported encoding) / 8 (unrecognized), the offset the
+        /// binder's error points at from bit 32.
+        fn jsonReturningFormat(self: *Self) Error!i64 {
+            const info = try self.jsonFormatInfo();
+            return switch (info.encoding) {
+                .unsupported => 128 | (@as(i64, @intCast(info.format_at)) << 32),
+                .unrecognized => 256 | (@as(i64, @intCast(info.encoding_at)) << 32),
+                else => 0,
+            };
         }
 
         /// JSON_EXISTS / JSON_VALUE / JSON_QUERY (wave 4 text-json) after
@@ -6700,8 +6734,13 @@ pub fn Parser(comptime config: types.Config) type {
         /// A constructor value [FORMAT JSON] (a FORMAT JSON value is read
         /// as json).
         fn jsonValueArgument(self: *Self) Error!u16 {
+            const start = self.current.start;
             const value_node = try self.expression();
-            if (try self.jsonFormat()) return self.pool.add(.{ .kind = .cast, .cast_type = .json, .a = value_node });
+            const info = try self.jsonFormatInfo();
+            if (info.encoding == .unsupported or info.encoding == .unrecognized) return error.Syntax;
+            // `integer`: bit 0 FORMAT JSON, bit 1 ENCODING, the value's
+            // offset from bit 8 (the binder's checks point at it).
+            if (info.present) return self.pool.add(.{ .kind = .cast, .cast_type = .json, .a = value_node, .integer = 1 | (@as(i64, @intFromBool(info.encoding != .none)) << 1) | (@as(i64, @intCast(start)) << 8) });
             return value_node;
         }
 
@@ -6814,7 +6853,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const type_spec = try self.typeName();
                 node.cast_type = type_spec.ty;
                 node.typmod = type_spec.typmod;
-                _ = try self.jsonFormat();
+                flags |= try self.jsonReturningFormat();
             }
             try self.expectSymbol(.rparen);
             node.b = list.head;

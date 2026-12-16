@@ -239,7 +239,16 @@ pub fn Collect(comptime config: types.Config) type {
                         var theirs: [JB.buffer_bytes]u8 = undefined;
                         var other: json_build.Out = .{ .bytes = &theirs };
                         try JB.append(&other, rows.at(earlier, 0), key_ty, true, jsonb, session);
-                        if (types.same(rendered.slice(), other.slice())) return error.DuplicateJsonObjectKeyValue;
+                        if (types.same(rendered.slice(), other.slice())) {
+                            // json_unique_check names the key; jsonb's
+                            // uniqueness check does not.
+                            if (session.report) |report| {
+                                if (jsonb) {
+                                    _ = report.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value", .{});
+                                } else _ = report.begin(error.DuplicateJsonObjectKeyValue).message("duplicate JSON object key value: {s}", .{rendered.slice()});
+                            }
+                            return error.DuplicateJsonObjectKeyValue;
+                        }
                     }
                 }
                 try JB.append(out, key, key_ty, true, jsonb, session);
