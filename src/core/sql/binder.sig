@@ -3735,6 +3735,7 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
                 .pg_settings_get_flags => return builtinSignature(context, n, args[0..count], &[_]T{.text}, types.arrayType(.text).?),
+                .pg_describe_object => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .text),
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);

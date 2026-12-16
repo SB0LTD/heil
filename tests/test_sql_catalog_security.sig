@@ -2286,7 +2286,38 @@ fn grantedMemberships() !void {
     try run("DROP ROLE gm_1");
 }
 
+/// pg_describe_object (getObjectDescription) over the kinds this catalog
+/// keeps; names are schema-qualified when not visible.
+fn objectDescriptions() !void {
+    try run("CREATE SCHEMA od_s");
+    try run("CREATE TABLE od_t (a INTEGER PRIMARY KEY, b TEXT)");
+    try run("CREATE TABLE od_s.od_hidden (a INTEGER)");
+    try run("CREATE VIEW od_v AS SELECT a FROM od_t");
+    try run("CREATE SEQUENCE od_seq");
+    try run("CREATE FUNCTION od_f(INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT $1'");
+    try run("CREATE PROCEDURE od_p() LANGUAGE sql AS 'SELECT 1'");
+    try run("CREATE ROLE od_role");
+    try run("ALTER TABLE od_t ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY od_pol ON od_t USING (true)");
+    try expect("SELECT pg_describe_object('pg_class'::regclass, 'od_t'::regclass, 0), pg_describe_object('pg_class'::regclass, 'od_t'::regclass, 2)", "table od_t|column b of table od_t");
+    try expect("SELECT pg_describe_object('pg_class'::regclass, 'od_s.od_hidden'::regclass, 0), pg_describe_object('pg_class'::regclass, 'od_v'::regclass, 0)", "table od_s.od_hidden|view od_v");
+    try expect("SELECT pg_describe_object('pg_class'::regclass, 'od_seq'::regclass, 0), pg_describe_object('pg_class'::regclass, 'od_t_pkey'::regclass, 0)", "sequence od_seq|index od_t_pkey");
+    try expect("SELECT pg_describe_object('pg_proc'::regclass, 'od_f'::regproc, 0), pg_describe_object('pg_proc'::regclass, 'od_p'::regproc, 0)", "function od_f(integer)|procedure od_p()");
+    try expect("SELECT pg_describe_object('pg_namespace'::regclass, 'od_s'::regnamespace, 0), pg_describe_object('pg_authid'::regclass, 'od_role'::regrole, 0)", "schema od_s|role od_role");
+    try expect("SELECT pg_describe_object(classid, objid, 0) FROM (SELECT 'pg_policy'::regclass AS classid, oid AS objid FROM pg_policy WHERE polname = 'od_pol') p", "policy od_pol on table od_t");
+    try expect("SELECT pg_describe_object('pg_class'::regclass, 0, 0), pg_describe_object(NULL, 1, 0)", "NULL|NULL");
+    try run("DROP POLICY od_pol ON od_t");
+    try run("DROP ROLE od_role");
+    try run("DROP PROCEDURE od_p()");
+    try run("DROP FUNCTION od_f(INTEGER)");
+    try run("DROP SEQUENCE od_seq");
+    try run("DROP VIEW od_v");
+    try run("DROP TABLE od_t");
+    try run("DROP SCHEMA od_s CASCADE");
+}
+
 pub fn main() !void {
+    try objectDescriptions();
     try grantedMemberships();
     try relationFileNodes();
     try settingFlags();

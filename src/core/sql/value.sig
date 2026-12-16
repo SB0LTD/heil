@@ -404,7 +404,9 @@ pub const RoutineHook = struct {
 
 pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,
     // pg_get_functiondef (B11 wave 6, catalog lane).
-    function_definition };
+    function_definition,
+    // pg_describe_object (getObjectDescription).
+    object_description };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,

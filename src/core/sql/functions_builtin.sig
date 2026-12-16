@@ -79,6 +79,8 @@ pub const Fn = enum(u8) {
     pg_xact_status, txid_status, xid8cmp,
     // pg_settings_get_flags(text) -> text[] (guc_funcs.c; guc_flags.sig).
     pg_settings_get_flags,
+    // pg_describe_object(oid, oid, integer) -> text (objectaddress.c).
+    pg_describe_object,
     _,
 };
 
@@ -127,6 +129,7 @@ const entries = [_]Entry{
     .{ .name = "pg_xact_status", .f = .pg_xact_status },       .{ .name = "txid_status", .f = .txid_status },
     .{ .name = "xid8cmp", .f = .xid8cmp },
     .{ .name = "pg_settings_get_flags", .f = .pg_settings_get_flags },
+    .{ .name = "pg_describe_object", .f = .pg_describe_object },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -152,7 +155,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
-        .pg_settings_get_flags => 's',
+        .pg_settings_get_flags, .pg_describe_object => 's',
         else => 'i',
     };
 }
@@ -677,6 +680,20 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .array = out };
         }
 
+        /// pg_describe_object(classid, objid, objsubid): the catalog's
+        /// getObjectDescription text, NULL for an unknown object.
+        fn describeObject(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 3) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            if (cells[0].integer < 0 or cells[0].integer > 0xffffffff or cells[1].integer < 0 or cells[1].integer > 0xffffffff) return .null_value;
+            var buffer: [config.text_bytes]u8 = undefined;
+            const length = (try text_fn(hook.ptr, .object_description, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) orelse return .null_value;
+            return E.textCell(buffer[0..length]);
+        }
+
         fn textOf(cell: *const V.Cell) []const u8 {
             return switch (cell.*) {
                 .bpchar => |*value| value.slice(),
@@ -745,6 +762,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
                 .getdatabaseencoding => return E.textCell("UTF8"),
                 .pg_settings_get_flags => return settingsFlags(ctx, n),
+                .pg_describe_object => return describeObject(ctx, n),
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),

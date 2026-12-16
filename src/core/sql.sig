@@ -18269,10 +18269,129 @@ pub fn Database(comptime config: Config) type {
                 .role_name => self.catalog_objects.roleName(object, snap) orelse return null,
                 .description => self.catalog_objects.description(object, classoid, sub, snap) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
+                .object_description => return self.describeObject(classoid, object, sub, snap, out),
             };
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
             return text.len;
+        }
+
+        /// getObjectDescription: `table t`, `column a of table s.t`,
+        /// `function f(integer)`, ... (names qualified when not visible);
+        /// null for an object or class this catalog does not know.
+        noinline fn describeObject(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8) Error!?usize {
+            var writer: ContextWriter = .{ .out = out };
+            var name_buffer: [2 * config.name_bytes + 256]u8 = undefined;
+            switch (classoid) {
+                CO.class_relation => {
+                    const kind: []const u8 = blk: {
+                        if (self.visibleTableSlot(oid, snap)) |slot| {
+                            const table = &self.tables[slot];
+                            if (sub > 0) {
+                                if (sub > table.column_count) return null;
+                                writer.add("column ");
+                                writer.add(table.columns[@intCast(sub - 1)].name.slice());
+                                writer.add(" of ");
+                            }
+                            break :blk if (table.relkind == 'c') "composite type" else relationKindName(table.relkind);
+                        }
+                        if (sub != 0) return null;
+                        for (&self.seqs) |*seq| if (seq.live and seq.oid == oid) break :blk "sequence";
+                        break :blk "index";
+                    };
+                    const len = (try relationDisplayName(self, oid, &name_buffer)) orelse return null;
+                    writer.add(kind);
+                    writer.add(" ");
+                    writer.add(name_buffer[0..len]);
+                },
+                1255 => {
+                    const len = (try postgresProcedureName(self, oid, &name_buffer)) orelse return null;
+                    const procedure = if (self.objects.routineByOid(oid, snap)) |index| self.objects.routines[index].kind == 'p' else false;
+                    writer.add(if (procedure) "procedure " else "function ");
+                    writer.add(name_buffer[0..len]);
+                },
+                1247 => {
+                    const len = (try postgresTypeName(self, oid, &name_buffer)) orelse return null;
+                    writer.add("type ");
+                    writer.add(name_buffer[0..len]);
+                },
+                CO.class_namespace => {
+                    const name: []const u8 = if (oid == catalog_module.public_namespace) "public" else if (oid == catalog_module.catalog_namespace) "pg_catalog" else blk: {
+                        for (&self.schemas) |*schema| {
+                            if (schema.live and schema.oid == oid and schema.dead_csn == 0) break :blk schema.name.slice();
+                        }
+                        return null;
+                    };
+                    writer.add("schema ");
+                    writer.add(name);
+                },
+                CO.class_authid => {
+                    writer.add("role ");
+                    writer.add(self.catalog_objects.roleName(oid, snap) orelse return null);
+                },
+                CO.class_large_object => {
+                    var digits: [20]u8 = undefined;
+                    writer.add("large object ");
+                    writer.add(formatUnsigned(oid, &digits));
+                },
+                CO.class_rewrite, 2620 => {
+                    const rule = classoid == CO.class_rewrite;
+                    var table_oid: u32 = 0;
+                    var found_name: []const u8 = "";
+                    if (rule) {
+                        for (&self.objects.rules) |*item| if (item.live and item.oid == oid and item.stamp.visible(snap)) {
+                            table_oid = item.table_oid;
+                            found_name = item.name.slice();
+                        };
+                    } else {
+                        for (&self.objects.triggers) |*item| if (item.live and item.oid == oid and item.stamp.visible(snap)) {
+                            table_oid = item.table_oid;
+                            found_name = item.name.slice();
+                        };
+                    }
+                    if (table_oid == 0) return null;
+                    const len = (try relationDisplayName(self, table_oid, &name_buffer)) orelse return null;
+                    writer.add(if (rule) "rule " else "trigger ");
+                    writer.add(found_name);
+                    writer.add(" on ");
+                    if (self.visibleTableSlot(table_oid, snap)) |slot| writer.add(relationKindName(self.tables[slot].relkind)) else writer.add("table");
+                    writer.add(" ");
+                    writer.add(name_buffer[0..len]);
+                },
+                else => {
+                    // Catalog objects: policies, event triggers, wrappers,
+                    // servers, publications, extensions, collations and
+                    // the DDL-objects lane.
+                    for (&self.catalog_objects.items) |*o| {
+                        if (o.oid != oid or !O.visible(o, snap)) continue;
+                        const noun: []const u8 = switch (o.kind) {
+                            .policy => if (classoid == CO.class_policy) "policy" else continue,
+                            .event_trigger => if (classoid == ET.class_oid) "event trigger" else continue,
+                            .fdw => if (classoid == CO.class_fdw) "foreign-data wrapper" else continue,
+                            .server => if (classoid == CO.class_server) "server" else continue,
+                            .publication => if (classoid == CO.class_publication) "publication" else continue,
+                            .extension => if (classoid == 3079) "extension" else continue,
+                            .collation => if (classoid == CO.class_collation) "collation" else continue,
+                            else => {
+                                if (!CO.ddlKind(o.kind) or CO.ddlClass(o.kind) != classoid) continue;
+                                writer.add(self.ddlDescription(o, &name_buffer));
+                                break;
+                            },
+                        };
+                        writer.add(noun);
+                        writer.add(" ");
+                        writer.add(o.name.slice());
+                        if (o.kind == .policy) {
+                            const len = (try relationDisplayName(self, o.target, &name_buffer)) orelse return null;
+                            writer.add(" on table ");
+                            writer.add(name_buffer[0..len]);
+                        }
+                        break;
+                    } else return null;
+                },
+            }
+            if (writer.overflow) return error.TextCapacity;
+            return writer.len;
         }
 
         fn functionTypeName(oid: u32) Error![]const u8 {
