@@ -279,6 +279,14 @@ fn viewChecks() !void {
     try expect("SELECT reloptions IS NULL FROM pg_class WHERE relname = 'vo'", "t");
     try run("CREATE VIEW vbare WITH (security_barrier) AS SELECT a FROM vt");
     try expect("SELECT reloptions FROM pg_class WHERE relname = 'vbare'", "{security_barrier=true}");
+    try run("CREATE TABLE vs (a int, b text)");
+    try run("INSERT INTO vs VALUES (1, 'one')");
+    try run("CREATE VIEW vstar (x, y) AS SELECT * FROM vs");
+    try expect("SELECT x, y FROM vstar", "1|one");
+    try run("CREATE VIEW vstar1 (x) AS SELECT * FROM vs");
+    try expect("SELECT x, b FROM vstar1", "1|one");
+    try run("ALTER TABLE vs ADD COLUMN c int");
+    try expect("SELECT * FROM vstar", "1|one");
     try run("CREATE VIEW vq WITH (security_barrier=true) AS SELECT a FROM vt");
     try run("ALTER VIEW vq SET (security_invoker=true)");
     try expect("SELECT reloptions FROM pg_class WHERE relname = 'vq'", "{security_barrier=true,security_invoker=true}");

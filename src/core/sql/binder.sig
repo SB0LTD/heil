@@ -16180,6 +16180,10 @@ pub fn Binder(comptime config: types.Config) type {
                         const view = &context.tables[item.view_table];
                         if (row_types.hasRowType(view.relkind)) rel.row_type = row_types.rowTypeOf(view.oid);
                         const child_plan = &plans.items[child];
+                        // PostgreSQL expands a stored `*` when the view is
+                        // created: columns added to its relations later are
+                        // not the view's (they follow the original ones).
+                        if (child_plan.count > view.column_count) child_plan.count = view.column_count;
                         if (child_plan.count != view.column_count) return error.InvalidColumnReference;
                         // The stored names belong to the outward relation.
                         // The inner query binds ORDER BY and GROUP BY first.
@@ -20407,12 +20411,8 @@ pub fn Binder(comptime config: types.Config) type {
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
             if (create.columns.len > plan.count) return error.Syntax;
-            if (create.columns.len != 0) {
-                const top = &context.pool.queries[create.query];
-                var star = top.set_op != .none;
-                for (top.targets[0..top.count]) |*target| star = star or target.star;
-                if (star) return error.UnsupportedStatement;
-            }
+            // A column list names the first output columns, a star's too
+            // (DefineView); the remaining ones keep their names.
             const out = (try ddlSlot(context)).create();
             // A plain view needs no more than CREATE on its namespace (a
             // populated materialized view runs its query: not plain).
