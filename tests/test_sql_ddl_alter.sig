@@ -999,6 +999,20 @@ fn foreignKeyForms() !void {
     try rejectsSaying("UPDATE self SET a = 3 WHERE a = 1", error.ForeignKeyViolation, "update or delete on table \"self\" violates foreign key constraint \"self_c_d_fkey\" on table \"self\"", "Key (a, b)=(1, 1) is still referenced from table \"self\".", "SELECT a FROM self", "1");
 }
 
+/// A table whose row type another table stores (find_composite_type_dependencies).
+fn rowTypeInUse() !void {
+    reset();
+    try run("CREATE TABLE attmp (initial int4)");
+    try run("CREATE TABLE attmp2 (tbl attmp)");
+    const probe = "SELECT count(*) FROM pg_attribute WHERE attrelid = 'attmp'::regclass AND attnum > 0";
+    try rejectsSaying("ALTER TABLE attmp ADD COLUMN b int4 DEFAULT 100", error.UnsupportedStatement, "cannot alter table \"attmp\" because column \"attmp2.tbl\" uses its row type", null, probe, "1");
+    try rejectsSaying("ALTER TABLE attmp ADD COLUMN e int GENERATED ALWAYS AS (initial) STORED", error.UnsupportedStatement, "cannot alter table \"attmp\" because column \"attmp2.tbl\" uses its row type", null, probe, "1");
+    try rejectsSaying("ALTER TABLE attmp ALTER COLUMN initial TYPE int8", error.UnsupportedStatement, "cannot alter table \"attmp\" because column \"attmp2.tbl\" uses its row type", null, probe, "1");
+    try run("CREATE TABLE at_tab1 (a int, b text)");
+    try run("CREATE TABLE at_tab3 (x int, y at_tab1[])");
+    try rejectsSaying("ALTER TABLE at_tab1 ALTER COLUMN b TYPE varchar", error.UnsupportedStatement, "cannot alter table \"at_tab1\" because column \"at_tab3.y\" uses its row type", null, "SELECT atttypid FROM pg_attribute WHERE attrelid = 'at_tab1'::regclass AND attname = 'b'", "25");
+}
+
 /// Typed tables (CREATE TABLE ... OF type; transformOfType).
 fn typedTables() !void {
     reset();
@@ -1144,6 +1158,7 @@ pub fn main() !void {
     try addComputedColumns();
     try deleteSetColumns();
     try foreignKeyForms();
+    try rowTypeInUse();
     try typedTables();
     try insertTargetBounds();
     try tableddlMessages();

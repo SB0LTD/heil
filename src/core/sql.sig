@@ -10900,7 +10900,7 @@ pub fn Database(comptime config: Config) type {
         /// dropping or retyping a column is 0A000 then (PostgreSQL refuses
         /// ALTER COLUMN TYPE and reshapes the stored values for the others);
         /// a new column may not contain the row type itself (42P16).
-        noinline fn checkRowTypeAlter(self: *const Self, slot: u16, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+        noinline fn checkRowTypeAlter(self: *Self, slot: u16, source: *const S.Table, alter: *const B.AlterTable, snap: Snapshot) Error!void {
             if (!row_types.hasRowType(source.relkind)) return;
             const row_type = row_types.rowTypeOf(source.oid);
             for (alter.columns[0..alter.count]) |*column| {
@@ -10911,7 +10911,45 @@ pub fn Database(comptime config: Config) type {
             if (!reshaped) for (alter.columns[0..alter.count], source.columns[0..source.column_count]) |*new, *old| {
                 if (new.data_type != old.data_type or new.typmod != old.typmod) reshaped = true;
             };
-            if (reshaped and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) return error.UnsupportedStatement;
+            if (reshaped and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) {
+                // A retyped column, or a new one existing rows give a value
+                // (a default, generation, identity), would need the stored
+                // values rewritten: find_composite_type_dependencies' 0A000.
+                var rewrite = alter.identity_fill != null;
+                for (alter.columns[0..alter.count], alter.sources[0..alter.count], 0..) |*column, origin, position| {
+                    if (alter.rewrites[position] != ast.none) rewrite = true;
+                    if (origin == S.added_column) {
+                        if (alter.fills[position] != ast.none) rewrite = true;
+                    } else if (origin < source.column_count) {
+                        const old = &source.columns[origin];
+                        if (column.data_type != old.data_type or column.typmod != old.typmod) rewrite = true;
+                    }
+                }
+                if (rewrite) if (self.rowTypeColumnUser(slot, row_type)) |user| {
+                    const table = &self.tables[user.table];
+                    return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because column \"{s}.{s}\" uses its row type", .{ source.name.slice(), table.name.slice(), table.columns[user.column].name.slice() }).raise();
+                };
+                return error.UnsupportedStatement;
+            }
+        }
+
+        /// The first column of another table storing row type `oid` (or an
+        /// array of it), as rowTypeColumnUsed finds it.
+        fn rowTypeColumnUser(self: *const Self, slot: u16, oid: u32) ?struct { table: usize, column: usize } {
+            const tx = &self.txs[slot];
+            for (self.tables[0..], 0..) |*table, index| {
+                if (!table.live or table.dead_csn != 0) continue;
+                if (table.pending_drop) {
+                    const dropped_here = for (tx.writes[0..tx.write_len]) |entry| {
+                        if ((entry.kind == .drop_table and entry.table == index) or (entry.kind == .alter_table and entry.old == index)) break true;
+                    } else false;
+                    if (dropped_here) continue;
+                }
+                for (table.columns[0..table.column_count], 0..) |*column, position| {
+                    if ((column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod == @as(i64, oid)) return .{ .table = index, .column = position };
+                }
+            }
+            return null;
         }
 
         /// Whether row type `from` is `target` or holds a field that
