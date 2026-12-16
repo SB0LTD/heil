@@ -1039,14 +1039,24 @@ pub fn Binder(comptime config: types.Config) type {
             const empty: Scope = .{};
             var item = head;
             var index: usize = 0;
+            var given: usize = 0;
+            var probe = head;
+            while (probe != none) : (probe = context.node(probe).next) given += 1;
+            // "wrong number of parameters for prepared statement" (42601);
+            // the caller names the statement.
+            if (given != params.count) return error.Syntax;
             while (item != none) : (index += 1) {
-                if (index == params.count) return error.Syntax;
                 const next = context.node(item).next;
                 try typeExpr(context, &empty, item);
-                out[index] = try convert(context, item, params.types[index], -1, .assignment);
+                const ty = context.node(item).ty;
+                out[index] = convert(context, item, params.types[index], -1, .assignment) catch |err| switch (err) {
+                    error.TypeMismatch, error.UndefinedFunction => return (if (leftmostStart(context, item)) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch))
+                        .message("parameter ${d} of type {s} cannot be coerced to the expected type {s}", .{ index + 1, typeDisplayName(ty), typeDisplayName(params.types[index]) })
+                        .hint("You will need to rewrite or cast the expression.", .{}).raise(),
+                    else => return err,
+                };
                 item = next;
             }
-            if (index != params.count) return error.Syntax;
         }
 
         pub const no_cte: u8 = 0xff;
@@ -20511,7 +20521,7 @@ pub fn Binder(comptime config: types.Config) type {
             const root = try bindPlan(&definition, create.as_query, null, null, false);
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
-            if (create.as_columns.len > plan.count) return error.Syntax;
+            if (create.as_columns.len > plan.count) return fail(context, error.Syntax).message("too many column names were specified", .{}).raise();
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             const out = (try ddlSlot(context)).create();
             out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as };

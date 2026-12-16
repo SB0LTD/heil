@@ -75,6 +75,12 @@ pub fn Parser(comptime config: types.Config) type {
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
         /// it instead of applying; every nested expression() is an a_expr.
         b_expr: bool = false,
+        /// SELECT ... INTO (PostgreSQL's IntoClause): the recursion depth of
+        /// the top-level query whose first SELECT may carry INTO (0: none),
+        /// what a refused INTO reports, and the target once read.
+        into_depth: usize = 0,
+        into_context: IntoContext = .none,
+        into_target: ?SelectInto = null,
 
         /// Parses exactly one statement. The pool is reset first.
         pub fn parse(source: []const u8, pool: *Ast.Pool, mode: Mode) Error!Ast.Statement {
@@ -106,6 +112,10 @@ pub fn Parser(comptime config: types.Config) type {
         fn noteSyntax(self: *Self, err: Error) Error {
             if (err != error.Syntax or self.source.len == 0) return err;
             const pool = self.pool;
+            switch (pool.syntax_kind) {
+                .select_into_here, .select_into_view, .select_into_copy => return err,
+                else => {},
+            }
             const failure = self.tokens.failure;
             if (failure != .none) {
                 pool.syntax_start = self.tokens.token_start;
@@ -636,6 +646,38 @@ pub fn Parser(comptime config: types.Config) type {
                 return chain;
             }
         };
+
+        const IntoContext = enum(u8) { none, view, copy };
+        const SelectInto = struct { reference: Ast.TableRef, temporary: bool, at: usize };
+
+        /// SELECT targets INTO [TEMPORARY | TEMP | UNLOGGED] [TABLE] name:
+        /// read at the top-level query's first SELECT (topQueryInto turns
+        /// the statement into CREATE TABLE AS); anywhere else PostgreSQL's
+        /// "SELECT ... INTO is not allowed here" (42601), a view's or
+        /// COPY's own wording.
+        fn selectInto(self: *Self) Error!void {
+            const at = self.tokenStart();
+            if (self.into_depth == 0 or self.recursion != self.into_depth or self.into_target != null) {
+                self.pool.syntax_start = at;
+                self.pool.syntax_end = at;
+                self.pool.syntax_kind = switch (self.into_context) {
+                    .view => .select_into_view,
+                    .copy => .select_into_copy,
+                    .none => .select_into_here,
+                };
+                return error.Syntax;
+            }
+            try self.advance();
+            var temporary = false;
+            if (try self.takeRaw("temporary") or try self.takeRaw("temp")) {
+                temporary = true;
+            } else if (try self.takeRaw("local") or try self.takeRaw("global")) {
+                if (!try self.takeRaw("temporary") and !try self.takeRaw("temp")) return error.Syntax;
+                temporary = true;
+            } else _ = try self.takeRaw("unlogged");
+            _ = try self.takeWord("TABLE");
+            self.into_target = .{ .reference = try self.qualifiedName(), .temporary = temporary, .at = at };
+        }
 
         fn enter(self: *Self) Error!void {
             self.recursion += 1;
@@ -1334,7 +1376,9 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("AS");
             if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
             const start = self.tokenStart();
+            self.into_context = .view;
             out.query = try self.query();
+            self.into_context = .none;
             out.text = try self.storedSpan(start);
             if (materialized) out.with_data = try self.withData();
             // WITH [CASCADED | LOCAL] CHECK OPTION (F311-04, F751).
@@ -1981,6 +2025,11 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 const start = self.tokenStart();
                 var depth: usize = 1;
+                // COPY (SELECT ... INTO ...): PostgreSQL's 0A000 (the query
+                // is bound later from its text). INSERT INTO / MERGE INTO
+                // are a data-modifying query's own words.
+                const selecting = self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen);
+                var after_dml = false;
                 while (true) {
                     if (self.current.kind == .end) return error.Syntax;
                     if (self.isSymbol(.lparen)) depth += 1;
@@ -1988,6 +2037,13 @@ pub fn Parser(comptime config: types.Config) type {
                         depth -= 1;
                         if (depth == 0) break;
                     }
+                    if (selecting and self.isWord("INTO") and !after_dml and self.tokens.dialect == .postgres) {
+                        self.pool.syntax_start = self.tokenStart();
+                        self.pool.syntax_end = self.pool.syntax_start;
+                        self.pool.syntax_kind = .select_into_copy;
+                        return error.Syntax;
+                    }
+                    after_dml = self.isWord("INSERT") or self.rawWord("merge");
                     try self.advance();
                 }
                 out.query = self.spanTo(start);
@@ -2787,6 +2843,12 @@ pub fn Parser(comptime config: types.Config) type {
             if (!(self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE"))) return error.Syntax;
             var declared: Ast.Statement = undefined;
             try self.topQueryInto(&declared);
+            if (self.into_target) |into| {
+                self.pool.syntax_start = into.at;
+                self.pool.syntax_end = into.at;
+                self.pool.syntax_kind = .select_into_here;
+                return error.Syntax;
+            }
             return .{ .declare = .{ .name = name, .scroll = scroll, .hold = hold, .binary = binary, .body = body } };
         }
 
@@ -4169,7 +4231,16 @@ pub fn Parser(comptime config: types.Config) type {
         /// stay on the simple path (`.select`); the rest use the general
         /// query engine (`.query`).
         fn topQueryInto(self: *Self, dest: *Ast.Statement) Error!void {
+            self.into_depth = self.recursion + 1;
             const top = try self.query();
+            self.into_depth = 0;
+            if (self.into_target) |into| {
+                // SELECT ... INTO: CREATE TABLE name AS the query.
+                if (self.with_dml != none) return error.Syntax;
+                try self.finish();
+                dest.* = .{ .create_table = .{ .schema = into.reference.schema, .name = into.reference.name, .temporary = into.temporary, .as_query = top } };
+                return;
+            }
             if (self.with_dml != none) {
                 const with = self.with_dml;
                 self.with_dml = none;
@@ -4909,6 +4980,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.pool.pushTarget(out, target);
                 if (!try self.takeSymbol(.comma)) break;
             }
+            if (self.mode == .standard and self.tokens.dialect == .postgres and self.isWord("INTO")) try self.selectInto();
             if (try self.takeWord("FROM")) {
                 try self.fromList(out);
             } else if (star) return error.Syntax;

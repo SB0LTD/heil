@@ -2530,7 +2530,7 @@ pub fn Database(comptime config: Config) type {
                 // Describe only needs the static relation schema.
                 if (!describe_only) for (self.workspace.plans.items[0..self.workspace.plans.len]) |*block| {
                     for (block.sources[0..block.source_count]) |*item| {
-                        if (item.view == .pg_settings or item.view == .pg_cursors or item.sequence != null) return error.UnsupportedStatement;
+                        if (item.view == .pg_settings or item.view == .pg_cursors or item.view == .pg_prepared_statements or item.sequence != null) return error.UnsupportedStatement;
                         if (item.view) |view| if (monitorView(view)) return error.UnsupportedStatement;
                     }
                     // Table functions whose rows come through the serialized
@@ -19483,6 +19483,7 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             if (view == .pg_settings) return settingRows(self.sessionState(), sink);
             if (view == .pg_cursors) return self.cursorRows(sink);
+            if (view == .pg_prepared_statements) return self.preparedRows(sink);
             if (monitorView(view)) return self.monitorRows(view, sink);
             return self.fillViewRows(&self.session,self.seq_snap,self.workspace.pool(),view,sink);
         }
@@ -19966,7 +19967,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Bootstrap and fixed catalog views; true when the view was one of them.
         noinline fn fixedSchemaViewRows(self: *const Self, session_values: *const value_module.Session, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!bool {
-            if (view == .pg_settings or view == .pg_cursors) return error.UnsupportedStatement;
+            if (view == .pg_settings or view == .pg_cursors or view == .pg_prepared_statements) return error.UnsupportedStatement;
             if (monitorView(view)) return error.UnsupportedStatement;
             if (view == .sequence_state) return error.UnsupportedStatement;
             // Parameter grants have no persisted objects. Stock tools still
@@ -26199,6 +26200,35 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// pg_prepared_statements: this session's SQL PREPARE statements
+        /// (from_sql true; plans are not cached, so both counts are 0).
+        fn preparedRows(self: *Self, sink: *X.RowSink) Error!void {
+            const state = self.sessionState();
+            for (&state.prepared) |*entry| {
+                if (!entry.used) continue;
+                var parameter_oids: [config.statement_parameters]Cell = undefined;
+                for (0..entry.count) |position| parameter_oids[position] = .{ .integer = types.typeOid(types.dataTypeOf(entry.types[position])) };
+                const results = state.preparedResults(entry);
+                var result_oids: [config.columns]Cell = undefined;
+                for (results, 0..) |byte, position| result_oids[position] = .{ .integer = types.typeOid(@enumFromInt(byte)) };
+                try sink.add(&.{ try objectTextCell(entry.name.slice()), try definitionCell(state.preparedStatement(entry), sink),
+                    if (entry.prepared_us) |us| Cell{ .timestamptz = us } else .null_value,
+                    try regtypeArrayCell(parameter_oids[0..entry.count], sink), if (results.len == 0) .null_value else try regtypeArrayCell(result_oids[0..results.len], sink),
+                    boolCell(true), .{ .integer = 0 }, .{ .integer = 0 } });
+            }
+        }
+
+        fn regtypeArrayCell(items: []const Cell, sink: *X.RowSink) Error!Cell {
+            _ = sink;
+            var out: Text = .{};
+            var shape: array_module.Shape = .{ .element = .regtype, .ndim = 1 };
+            shape.dims[0] = @intCast(items.len);
+            if (items.len == 0) shape.ndim = 0;
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            for (items) |*cell| try writer.append(cell);
+            return .{ .array = out };
+        }
+
         /// Read-only preset options (internal context) that client drivers
         /// read from pg_settings, with PostgreSQL 18.7's values.
         const preset_settings = [_]struct { name: []const u8, value: []const u8, vartype: []const u8, description: []const u8, range: bool }{
@@ -28610,7 +28640,7 @@ pub fn Database(comptime config: Config) type {
             var name: ControlText = .{};
             try decodeIdent(source, prepare.name, &name);
             if (name.len > config.name_bytes) return error.NameCapacity;
-            if (state.findPrepared(name.slice()) != null) return error.DuplicateStatement;
+            if (state.findPrepared(name.slice()) != null) return self.raiseWith(error.DuplicateStatement).message("prepared statement \"{s}\" already exists", .{name.slice()}).raise();
             var text = source[prepare.body..];
             while (text.len != 0 and (text[text.len - 1] == ';' or text[text.len - 1] == ' ' or text[text.len - 1] == '\n' or text[text.len - 1] == '\r' or text[text.len - 1] == '\t')) text = text[0 .. text.len - 1];
             if (text.len > config.prepared_bytes) return self.raiseWith(error.SessionCapacity).message("prepared statement text exceeds {d} bytes", .{config.prepared_bytes}).raise();
@@ -28625,6 +28655,20 @@ pub fn Database(comptime config: Config) type {
             // Parse analysis now, as PostgreSQL's PREPARE (42P01, 42703 ...).
             var copy: A.Statement = undefined;
             try P.parseInto(text, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &copy);
+            // $n past the declared types take the type their context gives
+            // them (parse_variable_parameters).
+            var highest: usize = prepare.count;
+            {
+                const pool = self.workspace.pool();
+                for (pool.nodes[0..pool.len]) |*n| if (n.kind == .param and n.integer > 0 and n.integer <= config.statement_parameters) {
+                    highest = @max(highest, @as(usize, @intCast(n.integer)));
+                };
+            }
+            var inferred: [config.statement_parameters]Type = undefined;
+            if (highest > prepare.count) {
+                for (0..highest) |position| inferred[position] = if (position < prepare.count) prepare.types[position] else .unknown;
+                params = .{ .count = highest, .inferred = inferred[0..highest] };
+            }
             self.active_params = &params;
             defer self.active_params = null;
             // Parse analysis checks no privileges (EXECUTE does).
@@ -28636,14 +28680,54 @@ pub fn Database(comptime config: Config) type {
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             try B.bindInto(&context, &copy, &bound);
-            const stored = state.appendPrepared(text) catch |err| return self.raiseWith(err).message("prepared statement memory exhausted ({d} bytes)", .{config.prepared_text_bytes}).raise();
+            const parameter_count = highest;
+            var parameter_types: [config.statement_parameters]Type = undefined;
+            for (0..parameter_count) |position| {
+                parameter_types[position] = if (position < prepare.count) prepare.types[position] else inferred[position];
+                if (parameter_types[position] == .unknown) return self.raiseWith(error.IndeterminateDatatype).message("could not determine data type of parameter ${d}", .{position + 1}).raise();
+            }
+            // pg_prepared_statements: the client's statement and the
+            // result columns' types.
+            var result_types: [config.columns]u8 = undefined;
+            var result_count: usize = 0;
+            switch (bound) {
+                .select => |*select| for (select.types[0..select.count]) |data_type| {
+                    result_types[result_count] = @intFromEnum(data_type);
+                    result_count += 1;
+                },
+                .query => |root| {
+                    const plan = &self.workspace.plans.items[root];
+                    for (plan.tys[0..@min(plan.count, config.columns)]) |ty| {
+                        result_types[result_count] = @intFromEnum(types.dataTypeOf(ty));
+                        result_count += 1;
+                    }
+                },
+                .insert, .update, .delete => {
+                    const list: *const B.Returning = switch (bound) {
+                        .insert => |*insert| &insert.returning,
+                        .update => |*update| &update.returning,
+                        .delete => |*delete| &delete.returning,
+                        else => unreachable,
+                    };
+                    for (list.types[0..list.count]) |data_type| {
+                        result_types[result_count] = @intFromEnum(data_type);
+                        result_count += 1;
+                    }
+                },
+                else => {},
+            }
+            const whole = std.mem.trim(u8, source, " \t\r\n");
+            const leading = whole.ptr - source.ptr;
+            const body_offset = prepare.body -| leading;
+            const stored = state.appendPreparedParts(whole, result_types[0..result_count]) catch |err| return self.raiseWith(err).message("prepared statement memory exhausted ({d} bytes)", .{config.prepared_text_bytes}).raise();
             const entry = &state.prepared[index];
-            entry.* = .{ .used = true, .count = prepare.count, .text = stored };
+            entry.* = .{ .used = true, .count = parameter_count, .text = stored, .body = @intCast(body_offset), .result_count = @intCast(result_count),
+                .prepared_us = self.session.statement_us orelse if (self.session.clock) |clock| clock() else null };
             @memcpy(entry.name.bytes[0..name.len], name.slice());
             entry.name.len = name.len;
-            for (0..prepare.count) |position| {
-                entry.types[position] = prepare.types[position];
-                entry.typmods[position] = prepare.typmods[position];
+            for (0..parameter_count) |position| {
+                entry.types[position] = parameter_types[position];
+                entry.typmods[position] = if (position < prepare.count) prepare.typmods[position] else -1;
             }
             self.outcome = .{ .command = .prepare };
         }
@@ -28659,7 +28743,8 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
             const prepared = &state.prepared[index];
             // "wrong number of parameters for prepared statement" (42601).
-            if (command.count != prepared.count) return error.Syntax;
+            if (command.count != prepared.count) return self.raiseWith(error.Syntax).message("wrong number of parameters for prepared statement \"{s}\"", .{name.slice()})
+                .detail("Expected {d} parameters but got {d}.", .{ prepared.count, command.count }).raise();
             var params: B.Parameters = .{ .count = prepared.count };
             for (0..prepared.count) |position| params.types[position] = prepared.types[position];
             if (prepared.count != 0) {
@@ -33324,6 +33409,17 @@ pub fn Database(comptime config: Config) type {
         pub fn describeSyntax(out: *messages.Report, pool: *const A.Pool, source: []const u8) void {
             if (pool.syntax_kind == .none or pool.syntax_start > source.len) return;
             const near = source[pool.syntax_start..@min(@max(pool.syntax_end, pool.syntax_start), source.len)];
+            switch (pool.syntax_kind) {
+                .select_into_view => {
+                    _ = out.begin(error.Syntax).message("views must not contain SELECT INTO", .{});
+                    return;
+                },
+                .select_into_copy => {
+                    _ = out.begin(error.Syntax).message("COPY (SELECT INTO) is not supported", .{});
+                    return;
+                },
+                else => {},
+            }
             const builder = out.begin(error.Syntax).position(pool.syntax_start);
             _ = switch (pool.syntax_kind) {
                 .end_of_input => builder.message("syntax error at end of input", .{}),
@@ -33331,6 +33427,7 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_identifier => builder.message("unterminated quoted identifier at or near \"{s}\"", .{near}),
                 .unterminated_dollar => builder.message("unterminated dollar-quoted string at or near \"{s}\"", .{near}),
                 .unterminated_comment => builder.message("unterminated /* comment at or near \"{s}\"", .{near}),
+                .select_into_here => builder.message("SELECT ... INTO is not allowed here", .{}),
                 else => builder.message("syntax error at or near \"{s}\"", .{near}),
             };
         }
