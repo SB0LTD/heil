@@ -1263,6 +1263,17 @@ pub fn Binder(comptime config: types.Config) type {
             }
         };
 
+        /// count() names the zero-argument count(*) (42809).
+        noinline fn parameterlessCount(context: *const Context, n: *const ast.Node) Error {
+            return failAt(context, error.WrongObjectType, callStart(n)).message("count(*) must be used to call a parameterless aggregate function", .{}).raise();
+        }
+
+        /// ParseFuncOrColumn's 42809 for OVER on a plain function.
+        noinline fn overNotWindow(context: *const Context, n: *const ast.Node) Error {
+            const name = toName(context, n.name);
+            return failAt(context, error.WrongObjectType, callStart(n)).message("OVER specified, but {s} is not a window function nor an aggregate function", .{name.slice()}).raise();
+        }
+
         /// The first byte of a call as written (its qualifier or name).
         fn callStart(n: *const ast.Node) usize {
             return identStart(if (n.qualifier.len != 0) n.qualifier else n.name);
@@ -3084,7 +3095,7 @@ pub fn Binder(comptime config: types.Config) type {
             const unnest = types.same(name.slice(), "unnest");
             const subscripts = types.same(name.slice(), "generate_subscripts");
             if (!series and !unnest and !subscripts) return false;
-            if (n.window != none) return error.WindowingError;
+            if (n.window != none) return overNotWindow(context, n);
             const seen = scope.set_calls orelse return error.UnsupportedStatement;
             if (series) {
                 const kind = try bindSeriesArguments(context, scope, n);
@@ -3113,7 +3124,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn expandArrayCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
             if (n.qualifier.len == 0 or !types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
             if (!types.same(toName(context, n.name).slice(), "_pg_expandarray")) return false;
-            if (n.window != none) return error.WindowingError;
+            if (n.window != none) return overNotWindow(context, n);
             const seen = scope.set_calls orelse return error.UnsupportedStatement;
             if (n.star or n.distinct or n.c != none or n.order != none or n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
             try typeExpr(context, scope, n.b);
@@ -3134,7 +3145,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// returning the anonymous record (grantor oid, grantee oid,
         /// privilege_type text, is_grantable bool), one per privilege.
         fn aclExplodeCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
-            if (n.window != none) return error.WindowingError;
+            if (n.window != none) return overNotWindow(context, n);
             const seen = scope.set_calls orelse return error.UnsupportedStatement;
             if (n.star or n.distinct or n.c != none or n.order != none or n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
             try typeExpr(context, scope, n.b);
@@ -3453,7 +3464,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// string_to_table (pg_proc signatures; not strict for NULL rows).
         fn typeJsonSetCall(context: *const Context, scope: *const Scope, n: *ast.Node, f: JS.SetFn) Error!void {
             if (n.star or n.distinct or n.c != none or n.order != none) return error.UndefinedFunction;
-            if (n.window != none) return error.WindowingError;
+            if (n.window != none) return overNotWindow(context, n);
             var count: usize = 0;
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
@@ -4347,6 +4358,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.star) {
                 if (kind != .count or n.distinct or n.order != none) return error.Syntax;
                 kind = .count_star;
+            } else if (kind == .count and n.b == none) {
+                return parameterlessCount(context, n);
             } else if (ast.pairAggregate(kind)) {
                 try typePairAggregate(context, &inner, n);
             } else if (n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
@@ -4743,7 +4756,10 @@ pub fn Binder(comptime config: types.Config) type {
         fn resolveWindows(context:*const Context,head:u16) Error!void {
             var id=head;while(id!=none) : (id=context.pool.windows[id].next) {
                 const spec=&context.pool.windows[id];
-                if((try findWindow(context,head,id,spec.definition.?))!=null) return error.WindowingError;
+                if((try findWindow(context,head,id,spec.definition.?))!=null) {
+                    const defined=toName(context,spec.definition.?);
+                    return failAt(context,error.WindowingError,spec.location).message("window \"{s}\" is already defined",.{defined.slice()}).raise();
+                }
                 try inheritWindow(context,spec,head,id);
             }
         }
@@ -4813,6 +4829,7 @@ pub fn Binder(comptime config: types.Config) type {
                     return;
                 }
                 if(n.star) {if(kind!=.count) return error.Syntax;kind=.count_star;}
+                else if(kind==.count and n.b==none) return parameterlessCount(context,n)
                 else if(n.b==none or context.node(n.b).next!=none) return error.UndefinedFunction;
                 if(n.b!=none) try typeExpr(context,&inner,n.b);
                 var ty:ast.Type=if(n.b==none) .unknown else context.node(n.b).ty;
@@ -20591,7 +20608,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (create.columns.len != 0) {
                 const top = &context.pool.queries[create.query];
                 var star = top.set_op != .none;
-                for (top.targets[0..top.count]) |*target| star = star or target.star;
+                // A VALUES body has no target list (its columns are positional).
+                for (top.targets[0..@min(top.count, top.targets.len)]) |*target| star = star or target.star;
                 if (star) return error.UnsupportedStatement;
             }
             const out = (try ddlSlot(context)).create();

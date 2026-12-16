@@ -70,6 +70,9 @@ pub fn Parser(comptime config: types.Config) type {
         /// `WITH ... INSERT / UPDATE / DELETE` (B12 wave 7): the block
         /// holding the WITH list the top-level query parsed, for topQuery.
         with_dml: u16 = none,
+        /// The next functionCall is a FROM-clause function (func_table):
+        /// OVER after it is a table alias there, never a window.
+        from_call: bool = false,
         /// Inside a data-modifying WITH entry: the statement ends at `)`.
         nested: usize = 0,
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
@@ -1332,7 +1335,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (out.view_options.set & 1 != 0) out.check_option = out.view_options.check_option;
             }
             try self.expectWord("AS");
-            if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
+            // Any SelectStmt: SELECT, WITH, VALUES, TABLE or a parenthesized query.
+            if (!self.queryWord() and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
             const start = self.tokenStart();
             out.query = try self.query();
             out.text = try self.storedSpan(start);
@@ -5149,7 +5153,10 @@ pub fn Parser(comptime config: types.Config) type {
                 // A function call in FROM (B11), implicitly LATERAL, with
                 // optional WITH ORDINALITY.
                 if (self.mode == .standard and !item.only and self.isSymbol(.lparen)) {
-                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else try self.functionCall(item.name);
+                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
+                        self.from_call = true;
+                        break :blk try self.functionCall(item.name);
+                    };
                     self.pool.complex = true;
                     if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "ordinality")) {
                         try self.advance();
@@ -6197,6 +6204,8 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// name(args) with `*`, DISTINCT/ALL and FILTER (WHERE ...) for aggregates.
         fn functionCall(self: *Self, name: ast.Ident) Error!u16 {
+            const from_call = self.from_call;
+            self.from_call = false;
             try self.expectSymbol(.lparen);
             // Volatile sequence functions run on the general engine, which
             // evaluates every projection exactly once per row.
@@ -6277,7 +6286,7 @@ pub fn Parser(comptime config: types.Config) type {
                 self.pool.nodes[node].c = filter;
                 try self.pool.raise(node, filter);
             }
-            if(self.mode==.standard and try self.takeWord("OVER")) {
+            if(self.mode==.standard and !from_call and try self.takeWord("OVER")) {
                 self.pool.complex=true;
                 self.pool.nodes[node].window=try self.windowSpec(node,true);
             }

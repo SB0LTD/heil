@@ -4,7 +4,7 @@
 //! date/time keys (PostgreSQL's in_range).
 const std = @import("std");
 const sql = @import("sql");
-const DB = sql.Database(.{ .tables = 4, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
+const DB = sql.Database(.{ .tables = 6, .columns = 8, .rows_per_table = 16, .text_bytes = 256, .expr_nodes = 1024, .work_rows = 64 });
 var db: DB = .{};
 var result: DB.Result = .{};
 var assertions: usize = 0;
@@ -91,6 +91,16 @@ fn placement() !void {
     try fails("SELECT sum(max(a)) FROM g", "aggregate function calls cannot be nested", "max", null);
     try fails("SELECT sum(rank() OVER (ORDER BY a)) FROM g", "aggregate function calls cannot contain window function calls", "rank", null);
     try fails("SELECT count(*) FILTER (WHERE sum(a) > 0) FROM g", "aggregate functions are not allowed in FILTER", "sum(a) >", null);
+    try fails("SELECT count() FROM g", "count(*) must be used to call a parameterless aggregate function", "count", null);
+    try fails("SELECT count() OVER () FROM g", "count(*) must be used to call a parameterless aggregate function", "count", null);
+    try fails("SELECT generate_series(1, 3) OVER () FROM g", "OVER specified, but generate_series is not a window function nor an aggregate function", "generate_series", null);
+    try fails("SELECT count(*) OVER w FROM g WINDOW w AS (ORDER BY a), w AS (ORDER BY b)", "window \"w\" is already defined", "(ORDER BY b)", null);
+    // OVER after a FROM-clause function is its alias (func_table).
+    try fails("SELECT * FROM rank() OVER (ORDER BY a)", "syntax error at or near \"ORDER\"", "ORDER", null);
+    try rows("SELECT over.x FROM generate_series(1, 2) over(x) ORDER BY 1", &.{ "1", "2" });
+    // CREATE VIEW over VALUES with a column list.
+    try db.execute("CREATE TEMP VIEW gv(a, b) AS VALUES (1, 10), (2, 20)", &result);
+    try rows("SELECT b, a FROM gv ORDER BY a", &.{ "10|1", "20|2" });
     try db.execute("SELECT * FROM g", &result);
     try check(result.row_count == 3);
 }
