@@ -2399,7 +2399,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // Validated now, converted again at evaluation (an interval's
                     // fields, a record[]'s element type, an enum's type from the
                     // node's typmod).
-                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target)) n.typmod else -1, text.slice(), context.session),
+                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target) or n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) n.typmod else -1, text.slice(), context.session),
+
                 }
             }
         }
@@ -8989,6 +8990,9 @@ pub fn Binder(comptime config: types.Config) type {
                         intervalLiteralTypmod(context.node(n.a), target, n.typmod);
                         // An untyped literal is read as the enum's label.
                         if (types.enumType(target)) context.node(n.a).typmod = n.typmod;
+                        // int2vector / oidvector literals read with the vector input.
+                        if (n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) context.node(n.a).typmod = n.typmod;
+
                         try coerce(context, n.a, target);
                     } else if (!value.castable(from, target, .explicit)) {
                         // find_coercion_pathway found none (42846).

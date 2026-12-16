@@ -2841,8 +2841,13 @@ pub fn Eval(comptime config: types.Config) type {
                     var converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
                     // int2vector / oidvector to an array (B11 wave 6).
                     const source_typmod = node(ctx, n.a).typmod;
-                    if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
+                    const to_vector = n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod;
+                    if (to_vector and converted == .array) {
+                        // An array becoming an int2vector / oidvector.
+                        if (source_typmod != n.typmod) converted = try Io.toVector(&converted, n.typmod == ast.oidvector_typmod, ctx.session);
+                    } else if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
                         @import("array.sig").markVector(&converted.array.bytes, false);
+
                     if (n.domain_cast) try coerceToDomain(ctx, n, &converted);
                     return converted;
                 },

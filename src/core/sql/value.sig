@@ -1528,7 +1528,115 @@ pub fn Io(comptime config: types.Config) type {
         /// lane): with a statement value region it writes there and
         /// finishArray keeps a result longer than a cell out of line;
         /// without one it is the inline writer (TextCapacity beyond).
+        /// int2vectorin / oidvectorin: whitespace-separated int2 (oid)
+        /// values; a one-dimensional array with lower bound 0 marked as a
+        /// vector. Each token's error is its element input's (int2in /
+        /// oidin) naming the token.
+        noinline fn vectorIn(oid: bool, input: []const u8, session: *const Session) Error!V.Cell {
+            const element_type: Type = if (oid) .oid else .int2;
+            var count: usize = 0;
+            var at: usize = 0;
+            while (true) {
+                while (at < input.len and isVectorSpace(input[at])) at += 1;
+                if (at == input.len) break;
+                const start = at;
+                while (at < input.len and !isVectorSpace(input[at])) at += 1;
+                const token = input[start..at];
+                // oidvectorin reads the digits (uint32in_subr) and goes on
+                // at the first other byte: "01XYZ" is 01 then "XYZ".
+                var end = token.len;
+                if (oid) {
+                    var digits: usize = 0;
+                    if (digits < token.len and (token[digits] == '-' or token[digits] == '+')) digits += 1;
+                    while (digits < token.len and token[digits] >= '0' and token[digits] <= '9') digits += 1;
+                    if (digits > 0 and digits < token.len and token[digits - 1] >= '0' and token[digits - 1] <= '9') end = digits;
+                }
+                var piece = token[0..end];
+                while (true) {
+                    _ = parse(element_type, -1, piece, session) catch |err| {
+                        if (session.report) |report| switch (err) {
+                            error.InvalidTextRepresentation => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ if (oid) "oid" else "smallint", piece }),
+                            error.NumericValueOutOfRange, error.IntegerOverflow => {
+                                _ = report.begin(error.NumericValueOutOfRange).message("value \"{s}\" is out of range for type {s}", .{ piece, if (oid) "oid" else "smallint" });
+                                return error.NumericValueOutOfRange;
+                            },
+                            else => {},
+                        };
+                        return if (err == error.IntegerOverflow) error.NumericValueOutOfRange else err;
+                    };
+                    count += 1;
+                    if (end == token.len) break;
+                    const rest = token[end..];
+                    piece = rest;
+                    end = token.len;
+                    _ = parse(element_type, -1, rest, session) catch |err| {
+                        if (session.report) |report| if (err == error.InvalidTextRepresentation) {
+                            _ = report.begin(err).message("invalid input syntax for type oid: \"{s}\"", .{rest});
+                        };
+                        return err;
+                    };
+                    count += 1;
+                    break;
+                }
+            }
+            var text: V.Text = .{};
+            var layout: array_module.Shape = .{ .element = types.dataTypeOf(element_type) };
+            if (count != 0) {
+                layout.ndim = 1;
+                layout.dims[0] = @intCast(count);
+                layout.lbounds[0] = 0;
+            }
+            var writer = try V.Arrays.Writer.begin(&text, &layout);
+            at = 0;
+            while (true) {
+                while (at < input.len and isVectorSpace(input[at])) at += 1;
+                if (at == input.len) break;
+                const start = at;
+                while (at < input.len and !isVectorSpace(input[at])) at += 1;
+                const token = input[start..at];
+                var end = token.len;
+                if (oid) {
+                    var digits: usize = 0;
+                    if (digits < token.len and (token[digits] == '-' or token[digits] == '+')) digits += 1;
+                    while (digits < token.len and token[digits] >= '0' and token[digits] <= '9') digits += 1;
+                    if (digits > 0 and digits < token.len) end = digits;
+                }
+                try writer.append(&(try parse(element_type, -1, token[0..end], session)));
+            }
+            try writer.finish(config.text_bytes);
+            array_module.markVector(text.bytes[0..text.len], true);
+            return .{ .array = text };
+        }
+
+        /// An array as an int2vector / oidvector: one dimension without
+        /// NULLs, renumbered from 0 ("array is not a valid oidvector").
+        pub fn toVector(cell: *const V.Cell, oid: bool, session: *const Session) Error!V.Cell {
+            const bytes = cell.array.slice();
+            if (array_module.isVector(bytes)) return cell.*;
+            const shape = V.Arrays.shape(bytes);
+            if (shape.ndim != 1 or shape.has_nulls) {
+                if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message("array is not a valid {s}", .{if (oid) "oidvector" else "int2vector"});
+                return error.InvalidParameterValue;
+            }
+            var text: V.Text = .{};
+            var layout = shape;
+            layout.lbounds[0] = 0;
+            var writer = try V.Arrays.Writer.begin(&text, &layout);
+            var reader = V.Arrays.Reader.init(bytes);
+            var element: V.Cell = undefined;
+            while (reader.next(&element)) try writer.append(&element);
+            try writer.finish(config.text_bytes);
+            array_module.markVector(text.bytes[0..text.len], true);
+            return .{ .array = text };
+        }
+
+        fn isVectorSpace(byte: u8) bool {
+
+            return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == '\x0b' or byte == '\x0c';
+        }
+
         pub fn arrayWriter(out: *V.Text, layout: *const array_module.Shape, session: *const Session) Error!V.Arrays.Writer {
+
             return V.Arrays.Writer.beginIn(out, layout, spillRegion(session));
         }
 
@@ -1720,9 +1828,14 @@ pub fn Io(comptime config: types.Config) type {
                     const text = try textIn(out.slice(), session);
                     break :blk if (ty == .tsvector) V.Cell{ .tsvector = text } else V.Cell{ .tsquery = text };
                 },
-                // array_in applies the typmod to every element itself.
-                _ => return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),
+                // int2vectorin / oidvectorin: elements separated by spaces.
+                _ => if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod)
+                    return vectorIn(typmod == ast.oidvector_typmod, input, session)
+                else
+                    // array_in applies the typmod to every element itself.
+                    return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),
             };
+
             return applyTypmodIn(cell, ty, typmod, spillRegion(session));
         }
 

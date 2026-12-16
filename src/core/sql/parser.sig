@@ -3113,16 +3113,26 @@ pub fn Parser(comptime config: types.Config) type {
             if (self.current.kind == .word) {
                 const word = self.current.raw(self.source);
                 if (types.same(word, "xid")) return true;
+                if (vectorTypmod(word) != null) return true;
                 return word.len > 1 and word[0] == '_' and types.typeByCatalogName(word) != null and types.isArray(types.typeOfData(types.typeByCatalogName(word).?));
 
             }
             if (self.current.kind != .quoted_word) return false;
             const name = self.current.raw(self.source);
-            return catalogRegTypmod(name) != null or types.typeByCatalogName(name) != null;
+            return catalogRegTypmod(name) != null or vectorTypmod(name) != null or types.typeByCatalogName(name) != null;
+
+        }
+
+        /// int2vector / oidvector: int2[] / oid[] marked by their typmod.
+        fn vectorTypmod(name: []const u8) ?i32 {
+            if (types.same(name, "int2vector")) return ast.int2vector_typmod;
+            if (types.same(name, "oidvector")) return ast.oidvector_typmod;
+            return null;
         }
 
         fn catalogScalarType(self: *Self, name: []const u8) Error!TypeSpec {
             if (catalogRegTypmod(name)) |typmod| return .{ .ty = .oid, .typmod = typmod };
+            if (vectorTypmod(name)) |typmod| return .{ .ty = types.arrayType(if (typmod == ast.oidvector_typmod) .oid else .int2).?, .typmod = typmod };
             const data_type = types.typeByCatalogName(name) orelse return error.UndefinedObject;
             const base_type = types.typeOfData(types.elementData(data_type) orelse data_type);
             const typmod: i32 = switch (base_type) {
