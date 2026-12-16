@@ -259,7 +259,10 @@ pub fn Explain(comptime config: types.Config) type {
         // ---- inputs ----
         tables: []const S.Table,
         stats: []const activity.TableStats,
-        pool: *const A.Pool,
+        /// The statement's expression pool: equivalence classes add the
+        /// `column = constant` quals they derive (EXPLAIN only; the
+        /// statement does not run).
+        pool: *A.Pool,
         plans: *const B.Plans,
         source: []const u8,
         snap: storage.Snapshot,
@@ -1446,6 +1449,8 @@ pub fn Explain(comptime config: types.Config) type {
             /// Anti-join candidates: WHERE `col IS NULL` refs removed.
             removed: [8]u16 = undefined,
             removed_count: u8 = 0,
+            /// Each special join's ON clause (join removal).
+            special_on: [planner.max_specials]Ref = undefined,
         };
 
         noinline fn planJoin(self: *Self, plan_id: u16) Error!Planned {
@@ -1467,6 +1472,8 @@ pub fn Explain(comptime config: types.Config) type {
             try self.addWhere(&js, plan_id, whereOf(p), all);
             // Sublinks of WHERE pulled up into semi / anti joins.
             self.reduceOuterJoins(&js, plan_id);
+            self.removeUselessJoins(&js);
+            try self.constClasses(&js);
             try self.finishRels(&js, plan_id);
             const root = js.planner.search() orelse return error.StatementTooComplex;
             var n = js.planner.pathNode(root).*;
@@ -1601,6 +1608,7 @@ pub fn Explain(comptime config: types.Config) type {
                     sj.min_lhs = min_lhs;
                     sj.min_rhs = min_rhs;
                     const index = js.planner.addSpecial(sj) orelse return error.StatementTooComplex;
+                    js.special_on[index] = .{ .node = on, .plan = plan_id };
                     try self.addOnClauses(js, plan_id, on, index);
                 },
             }
@@ -1889,6 +1897,326 @@ pub fn Explain(comptime config: types.Config) type {
                     }
                 }
             }
+        }
+
+        // ---- join removal (analyzejoins.c) -------------------------------------------
+
+        /// remove_useless_joins: a left join whose nullable side is one
+        /// relation that nothing above the join reads and that the join
+        /// clauses prove unique (a unique index, or a grouped / DISTINCT
+        /// subquery) can neither add nor drop rows: it goes.
+        fn removeUselessJoins(self: *Self, js: *JoinState) void {
+            var again = true;
+            while (again) {
+                again = false;
+                const pl = &js.planner;
+                for (pl.specials[0..pl.special_count], 0..) |sj, index| {
+                    if (sj.kind != .left or !planner.single(sj.syn_rhs)) continue;
+                    const r = planner.lowest(sj.syn_rhs);
+                    if (pl.rels[r].kind != .table and pl.rels[r].kind != .subquery) continue;
+                    if (!self.joinIsRemovable(js, @intCast(index), r)) continue;
+                    self.removeRel(js, @intCast(index), r);
+                    again = true;
+                    break;
+                }
+            }
+        }
+
+        fn joinIsRemovable(self: *Self, js: *JoinState, special: u8, r: u8) bool {
+            const pl = &js.planner;
+            // Read anywhere but its own ON clause?
+            const on = js.special_on[special];
+            for (self.plans.items[0..@min(self.plans.len, max_plans)], 0..) |*p, id| {
+                if (p.set_op != .none) continue;
+                const pid: u16 = @intCast(id);
+                const dropped = id < max_plans and self.exists_pulled[id];
+                if (!dropped) for (p.targets[0..@min(p.targets.len, p.width)]) |t| if (self.readsRel(js, pid, t, r)) return false;
+                if (self.readsRel(js, pid, whereOf(p), r) or self.readsRel(js, pid, p.having, r)) return false;
+                if (!dropped) for (p.keys[0..p.key_count]) |k| if (self.readsRel(js, pid, k, r)) return false;
+                for (p.aggs[0..p.agg_count]) |*agg| if (self.readsRel(js, pid, agg.arg, r) or self.readsRel(js, pid, agg.filter, r)) return false;
+                for (p.sources[0..p.source_count]) |*src| {
+                    if (pid == on.plan and src.on == on.node) continue;
+                    if (self.readsRel(js, pid, src.on, r)) return false;
+                }
+            }
+            // Columns of r the join equates to the outer side or to constants.
+            var equated: u64 = 0;
+            for (pl.clauses[0..pl.clause_count]) |*c| {
+                if (c.special != special) continue;
+                if (!c.hashable) continue;
+                if (c.left_rel == r and c.right_rel != r and !planner.overlap(c.right, planner.bit(r))) equated |= @as(u64, 1) << @intCast(@min(c.left_col, 63));
+                if (c.right_rel == r and c.left_rel != r and !planner.overlap(c.left, planner.bit(r))) equated |= @as(u64, 1) << @intCast(@min(c.right_col, 63));
+            }
+            for (js.restrict[0..js.restrict_count]) |*rs| {
+                if (rs.rel != r or !self.constEquality(rs.ref)) continue;
+                const n = self.nd(rs.ref.node);
+                const c = self.baseColumn(rs.ref.plan, if (self.isConst(n.b)) n.a else n.b) orelse continue;
+                equated |= @as(u64, 1) << @intCast(@min(c.column, 63));
+            }
+            if (equated == 0) return false;
+            const source = &self.plan(js.rel_plan[r]).sources[js.rel_item[r]];
+            if (pl.rels[r].kind == .table) {
+                const t = source.table orelse return false;
+                const table = &self.tables[t];
+                if (table.primary_column) |pk| if (equated & (@as(u64, 1) << @intCast(@min(pk, 63))) != 0) return true;
+                for (table.indexes[0..table.index_count]) |*index| {
+                    if (!index.unique or index.catalogOnly() or index.expressions.len != 0 or index.predicate.len != 0 or index.key_count == 0) continue;
+                    var all = true;
+                    for (index.keys[0..index.key_count]) |k| all = all and equated & (@as(u64, 1) << @intCast(@min(k, 63))) != 0;
+                    if (all) return true;
+                }
+                return false;
+            }
+            // query_is_distinct_for.
+            if (source.plan == none or source.plan >= max_plans) return false;
+            const c = self.plan(source.plan);
+            if (c.set_op != .none or c.set_call_count != 0) return false;
+            if (c.grouping_sets != none or c.rollup) return false;
+            const keys = keysOf(c);
+            if (keys.len == 0 and c.agg_count != 0) return true;
+            if (keys.len != 0) {
+                for (keys, 0..) |key, k| {
+                    var found = false;
+                    for (0..@min(c.count, 64)) |col| {
+                        if (equated & (@as(u64, 1) << @intCast(col)) == 0) continue;
+                        const t = c.targets[col];
+                        const tn = self.nd(t);
+                        if ((tn.kind == .column and tn.relation == group_relation and tn.column == k) or self.sameExpr(t, key)) found = true;
+                    }
+                    if (!found) return false;
+                }
+                return true;
+            }
+            if (c.distinct == .all) {
+                for (0..@min(c.count, 64)) |col| if (equated & (@as(u64, 1) << @intCast(col)) == 0) return false;
+                return true;
+            }
+            return false;
+        }
+
+        /// Whether expression `root` of block `plan_id` reads relation `r`.
+        fn readsRel(self: *const Self, js: *const JoinState, plan_id: u16, root: u16, r: u8) bool {
+            if (root == none or root >= self.pool.nodes.len) return false;
+            const n = self.nd(root);
+            if (n.kind == .column) {
+                if (self.baseColumn(plan_id, root)) |c| if (ownRel(js, c) and c.rel == r) return true;
+                return self.readsRel(js, plan_id, n.next, r);
+            }
+            return self.readsRel(js, plan_id, n.a, r) or self.readsRel(js, plan_id, n.b, r) or self.readsRel(js, plan_id, n.c, r) or self.readsRel(js, plan_id, n.next, r);
+        }
+
+        /// Takes relation `r` and special join `special` out of the join
+        /// problem; the last relation takes r's number.
+        fn removeRel(self: *Self, js: *JoinState, special: u8, r: u8) void {
+            const pl = &js.planner;
+            // Clauses of the join, and quals on r.
+            var ci: usize = 0;
+            while (ci < pl.clause_count) {
+                const c = pl.clauses[ci];
+                if (c.special == special or planner.overlap(c.required, planner.bit(r))) {
+                    var j = ci;
+                    while (j + 1 < pl.clause_count) : (j += 1) {
+                        pl.clauses[j] = pl.clauses[j + 1];
+                        js.clause_refs[j] = js.clause_refs[j + 1];
+                    }
+                    pl.clause_count -= 1;
+                    continue;
+                }
+                ci += 1;
+            }
+            for (js.restrict[0..js.restrict_count]) |*rs| if (rs.rel == r) {
+                rs.rel = planner.no_rel;
+            };
+            // The special join.
+            var sj = special;
+            while (sj + 1 < pl.special_count) : (sj += 1) {
+                pl.specials[sj] = pl.specials[sj + 1];
+                js.special_on[sj] = js.special_on[sj + 1];
+            }
+            pl.special_count -= 1;
+            for (pl.clauses[0..pl.clause_count]) |*c| {
+                if (c.special != planner.no_rel and c.special > special) c.special -= 1;
+            }
+            // r leaves every relation set; the last relation becomes r.
+            const last: u8 = pl.rel_count - 1;
+            const fix = struct {
+                fn f(set: planner.Set, gone: u8, from: u8) planner.Set {
+                    var out = set & ~planner.bit(gone);
+                    if (from != gone and out & planner.bit(from) != 0) out = (out & ~planner.bit(from)) | planner.bit(gone);
+                    return out;
+                }
+            }.f;
+            for (pl.clauses[0..pl.clause_count]) |*c| {
+                c.required = fix(c.required, r, last);
+                c.left = fix(c.left, r, last);
+                c.right = fix(c.right, r, last);
+                c.delay = fix(c.delay, r, last);
+                if (c.left_rel == last) c.left_rel = r;
+                if (c.right_rel == last) c.right_rel = r;
+            }
+            for (pl.specials[0..pl.special_count]) |*x| {
+                x.min_lhs = fix(x.min_lhs, r, last);
+                x.min_rhs = fix(x.min_rhs, r, last);
+                x.syn_lhs = fix(x.syn_lhs, r, last);
+                x.syn_rhs = fix(x.syn_rhs, r, last);
+                x.strict = fix(x.strict, r, last);
+                x.clause_rels = fix(x.clause_rels, r, last);
+            }
+            const gone_plan = js.rel_plan[r];
+            const gone_item = js.rel_item[r];
+            if (gone_plan < max_plans and gone_item < max_items) self.map[gone_plan][gone_item].rel = planner.no_rel;
+            if (last != r) {
+                pl.rels[r] = pl.rels[last];
+                js.rel_plan[r] = js.rel_plan[last];
+                js.rel_item[r] = js.rel_item[last];
+                js.used[r] = js.used[last];
+                for (js.restrict[0..js.restrict_count]) |*rs| if (rs.rel == last) {
+                    rs.rel = r;
+                };
+                const mp = js.rel_plan[r];
+                const mi = js.rel_item[r];
+                if (mp < max_plans and mi < max_items) self.map[mp][mi].rel = r;
+            }
+            js.used[last] = 0;
+            pl.rel_count -= 1;
+        }
+
+        /// Equivalence classes with a constant (generate_base_implied_
+        /// equalities_const, reconsider_outer_join_clauses): `a.x = b.y`
+        /// with `a.x = 42` gives every member its own `= 42` restriction
+        /// and the join clauses between them go; a left join's `outer.x =
+        /// inner.y` with the outer column pinned by WHERE moves `inner.y =
+        /// 42` into the nullable side.
+        fn constClasses(self: *Self, js: *JoinState) Error!void {
+            const pl = &js.planner;
+            const Member = struct { rel: u8, col: u16, class: u8 };
+            var members: [32]Member = undefined;
+            var member_count: usize = 0;
+            // Each class's constant (a node and its plan), if any.
+            var constant: [32]?Ref = @splat(null);
+            const find = struct {
+                fn f(list: []Member, rel: u8, col: u16) ?usize {
+                    for (list, 0..) |m, i| if (m.rel == rel and m.col == col) return i;
+                    return null;
+                }
+            }.f;
+            // Constant restrictions first: each starts a class.
+            for (js.restrict[0..js.restrict_count]) |*rs| {
+                if (rs.rel == planner.no_rel or !self.constEquality(rs.ref)) continue;
+                const n = self.nd(rs.ref.node);
+                const col_side = if (self.isConst(n.b)) n.a else n.b;
+                const const_side = if (self.isConst(n.b)) n.b else n.a;
+                const c = self.baseColumn(rs.ref.plan, col_side) orelse continue;
+                if (c.rel != rs.rel) continue;
+                if (find(members[0..member_count], c.rel, c.column)) |at| {
+                    if (constant[members[at].class] == null) constant[members[at].class] = .{ .node = const_side, .plan = rs.ref.plan };
+                    continue;
+                }
+                if (member_count == members.len) return;
+                members[member_count] = .{ .rel = c.rel, .col = c.column, .class = @intCast(member_count) };
+                constant[member_count] = .{ .node = const_side, .plan = rs.ref.plan };
+                member_count += 1;
+            }
+            if (member_count == 0) return;
+            // Inner join equalities merge classes.
+            var merged = true;
+            while (merged) {
+                merged = false;
+                for (pl.clauses[0..pl.clause_count]) |*c| {
+                    if (c.special != planner.no_rel or c.delay != 0 or !c.hashable) continue;
+                    if (c.left_rel == planner.no_rel or c.right_rel == planner.no_rel) continue;
+                    const a = find(members[0..member_count], c.left_rel, c.left_col);
+                    const b = find(members[0..member_count], c.right_rel, c.right_col);
+                    if (a == null and b == null) continue;
+                    if (a != null and b != null) {
+                        const ca = members[a.?].class;
+                        const cb = members[b.?].class;
+                        if (ca == cb) continue;
+                        for (members[0..member_count]) |*m| if (m.class == cb) {
+                            m.class = ca;
+                        };
+                        if (constant[ca] == null) constant[ca] = constant[cb];
+                        merged = true;
+                        continue;
+                    }
+                    if (member_count == members.len) return;
+                    const known = a orelse b.?;
+                    members[member_count] = if (a == null) .{ .rel = c.left_rel, .col = c.left_col, .class = members[known].class } else .{ .rel = c.right_rel, .col = c.right_col, .class = members[known].class };
+                    member_count += 1;
+                    merged = true;
+                }
+            }
+            // Derived restrictions, and the join clauses they replace.
+            var ci: usize = 0;
+            while (ci < pl.clause_count) {
+                const c = pl.clauses[ci];
+                const ref = js.clause_refs[ci];
+                var drop = false;
+                if (c.hashable and c.left_rel != planner.no_rel and c.right_rel != planner.no_rel and c.delay == 0) {
+                    const n = self.nd(ref.node);
+                    const a = find(members[0..member_count], c.left_rel, c.left_col);
+                    const b = find(members[0..member_count], c.right_rel, c.right_col);
+                    if (c.special == planner.no_rel) {
+                        if (a != null and b != null and members[a.?].class == members[b.?].class and constant[members[a.?].class] != null) {
+                            const k = constant[members[a.?].class].?;
+                            try self.deriveConst(js, c.left_rel, n.a, ref.plan, k);
+                            try self.deriveConst(js, c.right_rel, n.b, ref.plan, k);
+                            drop = true;
+                        }
+                    } else if (c.special < pl.special_count and pl.specials[c.special].kind == .left) {
+                        const sj = &pl.specials[c.special];
+                        // The outer side pinned by a constant (from WHERE).
+                        const left_outer = planner.overlap(planner.bit(c.left_rel), sj.syn_lhs) and planner.overlap(planner.bit(c.right_rel), sj.syn_rhs);
+                        const right_outer = planner.overlap(planner.bit(c.right_rel), sj.syn_lhs) and planner.overlap(planner.bit(c.left_rel), sj.syn_rhs);
+                        if (left_outer and a != null and constant[members[a.?].class] != null and self.pinnedOutside(js, members[0..member_count], constant[0..], members[a.?].class, sj.syn_rhs)) {
+                            try self.deriveConst(js, c.right_rel, n.b, ref.plan, constant[members[a.?].class].?);
+                            drop = true;
+                        } else if (right_outer and b != null and constant[members[b.?].class] != null and self.pinnedOutside(js, members[0..member_count], constant[0..], members[b.?].class, sj.syn_rhs)) {
+                            try self.deriveConst(js, c.left_rel, n.a, ref.plan, constant[members[b.?].class].?);
+                            drop = true;
+                        }
+                    }
+                }
+                if (!drop) {
+                    ci += 1;
+                    continue;
+                }
+                // Remove clause ci (indices only matter after the search).
+                var j = ci;
+                while (j + 1 < pl.clause_count) : (j += 1) {
+                    pl.clauses[j] = pl.clauses[j + 1];
+                    js.clause_refs[j] = js.clause_refs[j + 1];
+                }
+                pl.clause_count -= 1;
+            }
+        }
+
+        /// A class whose constant comes from a qual outside `nullable`.
+        fn pinnedOutside(self: *const Self, js: *const JoinState, members: anytype, constant: []const ?Ref, class: u8, nullable: planner.Set) bool {
+            _ = self;
+            _ = constant;
+            for (members) |m| {
+                if (m.class != class) continue;
+                if (planner.overlap(planner.bit(m.rel), nullable)) continue;
+                for (js.restrict[0..js.restrict_count]) |*rs| if (rs.rel == m.rel) return true;
+            }
+            return false;
+        }
+
+        /// Adds `column = constant` to relation `rel` unless it has it.
+        fn deriveConst(self: *Self, js: *JoinState, rel: u8, column: u16, plan_id: u16, k: Ref) Error!void {
+            const c = self.baseColumn(plan_id, column) orelse return;
+            for (js.restrict[0..js.restrict_count]) |*rs| {
+                if (rs.rel != rel or !self.constEquality(rs.ref)) continue;
+                const n = self.nd(rs.ref.node);
+                const col_side = if (self.isConst(n.b)) n.a else n.b;
+                const other = self.baseColumn(rs.ref.plan, col_side) orelse continue;
+                if (other.column == c.column) return;
+            }
+            if (js.restrict_count == max_restrict) return error.StatementTooComplex;
+            const node = self.pool.add(.{ .kind = .binary, .op = .eq, .a = column, .b = k.node }) catch return error.StatementTooComplex;
+            js.restrict[js.restrict_count] = .{ .ref = .{ .node = node, .plan = plan_id }, .rel = rel, .sel = self.clauseSel(plan_id, node) };
+            js.restrict_count += 1;
         }
 
         /// WHERE quals were recorded with their plan; ON quals are not
