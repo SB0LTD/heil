@@ -7799,7 +7799,52 @@ pub fn Binder(comptime config: types.Config) type {
             return context.pool.add(.{ .kind = .row_constructor, .b = head });
         }
 
+        fn patternOp(op: ast.Op) bool {
+            return op == .pattern_lt or op == .pattern_le or op == .pattern_ge or op == .pattern_gt;
+        }
+
+        /// text_pattern_ops ~<~ ~<=~ ~>=~ ~>~ (text_pattern_lt, ...;
+        /// bpchar_pattern_lt, ...): two character strings, untyped ones as
+        /// text, ordered bytewise whatever the collation.
+        fn patternOperator(context: *const Context, n: *ast.Node) Error!void {
+            try coerce(context, n.a, .text);
+            try coerce(context, n.b, .text);
+            if (!value.characterType(context.node(n.a).ty) or !value.characterType(context.node(n.b).ty)) return error.UndefinedFunction;
+
+            n.ty = .boolean;
+            n.constant = isConstant(context, n.a) and isConstant(context, n.b);
+        }
+
+        /// ROW(...) LIKE ROW(...) (~~, ~~*, !~~, !~~*) is a row comparison
+        /// with an operator outside every btree family
+        /// (make_row_comparison_op): the column operators must exist, and
+        /// then it cannot be interpreted.
+        noinline fn rowPatternMatch(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            if (n.c != none) return error.Syntax;
+            try bindRowFields(context, scope, n.a);
+            try bindRowFields(context, scope, n.b);
+            var left = context.node(n.a).b;
+            var right = context.node(n.b).b;
+            var count: usize = 0;
+            while (left != none and right != none) : ({
+                left = context.node(left).next;
+                right = context.node(right).next;
+            }) {
+                count += 1;
+                try coerce(context, left, .text);
+                try coerce(context, right, .text);
+                if (!value.characterType(context.node(left).ty) or !value.stringType(context.node(right).ty)) return error.UndefinedFunction;
+            }
+            if (left != none or right != none) return fail(context, error.Syntax).message("unequal number of entries in row expressions", .{}).raise();
+            if (count == 0) return fail(context, error.UnsupportedStatement).message("cannot compare rows of zero length", .{}).raise();
+            const name: []const u8 = if (n.insensitive) (if (n.negated) "!~~*" else "~~*") else if (n.negated) "!~~" else "~~";
+            const builder = if (n.text.start > 0) failAt(context, error.UndefinedFunction, n.text.start - 1) else fail(context, error.UndefinedFunction);
+            return builder.message("could not determine interpretation of row comparison operator {s}", .{name})
+                .hint("Row comparison operators must be associated with btree operator families.", .{}).raise();
+        }
+
         fn bindRowCompare(context: *const Context, scope: *const Scope, id: u16) Error!void {
+
             const n = context.node(id);
             if (context.node(n.a).kind == .row_constructor and context.node(n.b).kind == .scalar_subquery and context.node(n.b).func != .array_subquery) {
                 // Only the ordering and equality operators take a row
@@ -7808,7 +7853,7 @@ pub fn Binder(comptime config: types.Config) type {
                 n.b = try rowSubquery(context, scope, n.b);
             }
             if (context.node(n.a).kind != .row_constructor or context.node(n.b).kind != .row_constructor) return error.UndefinedFunction;
-            switch (n.op) { .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct => {}, else => return error.UndefinedFunction }
+            switch (n.op) { .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct, .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => {}, else => return error.UndefinedFunction }
             try bindRowFields(context, scope, n.a);
             try bindRowFields(context, scope, n.b);
             var left = context.node(n.a).b;
@@ -7831,7 +7876,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (context.node(left).ty == .json or context.node(right).ty == .json) return error.UndefinedFunction;
                 const pair = try context.pool.add(.{ .kind = .binary, .op = n.op, .a = left, .b = right, .ty = .boolean });
                 const key = context.node(pair);
-                try comparable(context, &key.a, &key.b);
+                if (patternOp(n.op)) try patternOperator(context, key) else try comparable(context, &key.a, &key.b);
                 key.constant = isConstant(context, key.a) and isConstant(context, key.b);
                 try context.pool.raise(pair, key.a);
                 try context.pool.raise(pair, key.b);
@@ -8624,7 +8669,9 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
                     n.constant = isConstant(context, n.a) and isConstant(context, n.b);
+                    if (patternOp(n.op)) return patternOperator(context, n);
                     if (try trigramOperator(context, n)) return;
+
                     if (try tsqueryOperator(context, n)) return;
                     if (try extOperator(context, n)) return;
                     if (try geometryOperator(context, n)) return;
@@ -8705,6 +8752,7 @@ pub fn Binder(comptime config: types.Config) type {
                             try comparableRecords(context, &n.a, &n.b);
                             n.ty = .boolean;
                         },
+                        .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => try patternOperator(context, n),
                         // Geometric only (geometryOperator above).
                         .below, .above, .strict_below, .strict_above, .over_below, .over_above, .intersects, .horizontal, .perpendicular, .parallel, .closest, .length => return error.UndefinedFunction,
                         .neg, .pos, .bit_not => unreachable,
@@ -8810,7 +8858,7 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = isConstant(context, n.a) and listConstant(context, n.b);
                 },
                 .like => {
-
+                    if (context.node(n.a).kind == .row_constructor and context.node(n.b).kind == .row_constructor) return rowPatternMatch(context, scope, n);
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
                     try coerce(context, n.a, .text);
@@ -18455,8 +18503,27 @@ pub fn Binder(comptime config: types.Config) type {
             return out;
         }
 
+        /// "cannot alter table ... because column ... uses its row type"
+        /// (0A000) when a visible table's column stores `table`'s row type
+        /// (or an array of it).
+        noinline fn rowTypeNotUsed(context: *const Context, table: anytype) Error!void {
+            const row_type = row_types.rowTypeOf(table.oid);
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const user = &context.tables[slot];
+                if (user.relkind != 'r' and user.relkind != 'm' and user.relkind != 'p' and user.relkind != 't') continue;
+                for (user.columns[0..user.column_count]) |*column| {
+                    const record = column.data_type == .record or types.elementData(column.data_type) == .record;
+                    if (!record or column.typmod != @as(i32, @intCast(row_type))) continue;
+                    return fail(context, error.UnsupportedStatement).message("cannot alter table \"{s}\" because column \"{s}.{s}\" uses its row type", .{ table.name.slice(), user.name.slice(), column.name.slice() }).raise();
+                }
+            }
+        }
+
         /// A visible table that inherits from (or is a partition of) `oid`.
         fn hasChildren(context: *const Context, oid: u32) bool {
+
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
             for (slots[0..count]) |slot| if (S.inheritsFrom(&context.tables[slot], oid)) return true;
@@ -19064,8 +19131,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column.default_kind == .default) {
                         const id = try bindExpressionText(context, &column, null, -1);
                         if (volatileDefault(context, id)) return error.UnsupportedStatement;
+                        // A default (not a NULL constant) gives the rows a
+                        // new value: forbidden while a column stores this
+                        // table's row type (find_composite_type_dependencies).
+                        if (!knownNull(context, id) and row_types.hasRowType(context.tables[found.slot].relkind))
+                            try rowTypeNotUsed(context, &context.tables[found.slot]);
                         out.fills[out.count] = id;
                     }
+
                     column.not_null_no_inherit = column.not_null and definition.not_null_no_inherit;
                     if (context.family_target != null and column.not_null) {
                         // A member's copy: inherited only, named like the

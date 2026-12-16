@@ -5952,8 +5952,22 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.current.kind != .symbol) return error.Syntax;
                 } else if (self.current.kind != .symbol) break;
                 const symbol = self.current.symbol;
+                if (!qualified and (symbol == .like_op or symbol == .not_like_op or symbol == .ilike_op or symbol == .not_ilike_op)) {
+                    // ~~ !~~ ~~* !~~*: LIKE / ILIKE at operator precedence.
+                    const like_at = self.current.start + 1;
+                    try self.advance();
+                    const like_pattern = try self.additive();
+                    runs.mixed = true;
+                    left = try self.pool.add(.{ .kind = .like, .negated = symbol == .not_like_op or symbol == .not_ilike_op, .insensitive = symbol == .ilike_op or symbol == .not_ilike_op, .a = left, .b = like_pattern, .c = none, .text = .{ .start = like_at, .end = 0, .len = 0 } });
+                    continue;
+                }
                 const op: ast.Op = switch (symbol) {
                     .concat => .concat,
+                    .pattern_lt => .pattern_lt,
+                    .pattern_le => .pattern_le,
+                    .pattern_ge => .pattern_ge,
+                    .pattern_gt => .pattern_gt,
+
                     .arrow => .arrow,
                     .arrow_text => .arrow_text,
                     .path => .path,

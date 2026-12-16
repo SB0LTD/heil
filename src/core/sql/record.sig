@@ -500,7 +500,35 @@ pub fn Records(comptime V: type) type {
             return 0;
         }
 
+        /// record_cmp / record_eq look a column's comparison function
+        /// (equality operator) up when the column is reached, before its
+        /// NULL test, and stop at the first column that decides: the type
+        /// of the first reached column without one (no btree opclass; for
+        /// equality, no btree or hash opclass), else null.
+        pub fn missingOperator(a: []const u8, b: []const u8, equality: bool) ?DataType {
+            var x = Reader.init(a);
+            var y = Reader.init(b);
+            var p: Field = .{};
+            var q: Field = .{};
+            while (x.index < x.total and y.index < y.total) {
+                _ = x.next(&p);
+                _ = y.next(&q);
+                switch (p.data_type) {
+                    .point, .box, .lseg, .line, .path, .polygon, .circle, .json, .xml => return p.data_type,
+                    .xid => if (!equality) return p.data_type,
+                    else => {},
+                }
+                const p_null = p.cell == .null_value;
+                const q_null = q.cell == .null_value;
+                if (p_null and q_null) continue;
+                if (p_null or q_null) return null;
+                if (V.compare(&p.cell, &q.cell) != 0) return null;
+            }
+            return null;
+        }
+
         // ---- record_image_cmp (B11 wave 6, records lane) --------------------
+
 
         /// record_image_eq / record_image_ne: the same field count and
         /// field types (42804 otherwise), the same NULLs, and every other

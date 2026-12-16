@@ -387,7 +387,18 @@ pub const Symbol = enum {
     at_sign,
     root,
     cube_root,
+    // ~~ !~~ ~~* !~~* (LIKE / ILIKE as operators) and the text_pattern_ops
+    // operators ~<~ ~<=~ ~>=~ ~>~ (types lane).
+    like_op,
+    not_like_op,
+    ilike_op,
+    not_ilike_op,
+    pattern_lt,
+    pattern_le,
+    pattern_ge,
+    pattern_gt,
 };
+
 
 pub const Token = struct {
     kind: Kind = .end,
@@ -854,6 +865,7 @@ pub const Tokenizer = struct {
         }
         const following: u8 = if (start + 1 < source.len) source[start + 1] else 0;
         const third: u8 = if (start + 2 < source.len) source[start + 2] else 0;
+        const fourth: u8 = if (start + 3 < source.len) source[start + 3] else 0;
         var width: usize = 1;
         const symbol: Symbol = switch (byte) {
             ',' => .comma,
@@ -932,6 +944,9 @@ pub const Tokenizer = struct {
             '!' => if (following == '=') blk: {
                 width = 2;
                 break :blk Symbol.ne;
+            } else if (following == '~' and third == '~' and self.dialect == .postgres) blk: {
+                width = if (fourth == '*') 4 else 3;
+                break :blk if (fourth == '*') Symbol.not_ilike_op else Symbol.not_like_op;
             } else if (following == '~') blk: {
                 width = if (third == '*') 3 else 2;
                 break :blk if (third == '*') Symbol.not_regex_icase else Symbol.not_regex;
@@ -967,6 +982,19 @@ pub const Tokenizer = struct {
             '~' => if (following == '=') blk: {
                 width = 2;
                 break :blk Symbol.same;
+            } else if (following == '~' and self.dialect == .postgres) blk: {
+                // ~~ ~~* (textlike / texticlike).
+                width = if (third == '*') 3 else 2;
+                break :blk if (third == '*') Symbol.ilike_op else Symbol.like_op;
+            } else if ((following == '<' or following == '>') and self.dialect == .postgres and
+                (third == '~' or (third == '=' and fourth == '~')))
+            blk: {
+                // ~<~ ~<=~ ~>=~ ~>~ (text_pattern_ops).
+                width = if (third == '~') 3 else 4;
+                break :blk if (following == '<')
+                    (if (third == '~') Symbol.pattern_lt else Symbol.pattern_le)
+                else
+                    (if (third == '~') Symbol.pattern_gt else Symbol.pattern_ge);
             } else if (following == '*') blk: {
                 width = 2;
                 break :blk Symbol.regex_icase;
