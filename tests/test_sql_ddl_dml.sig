@@ -1004,6 +1004,7 @@ pub fn main() !void {
     try regressDml();
     try partitionShapes();
     try partitionTrees();
+    try partitionIndexes();
     try truncateForeignKeys();
     std.debug.print("ddl-dml: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
@@ -1444,4 +1445,28 @@ fn truncateForeignKeys() !void {
     try run("CREATE TABLE tp2 (k INT) PARTITION BY LIST (k)");
     try rejectsHinting("TRUNCATE ONLY tp2", error.WrongObjectType, "cannot truncate only a partitioned table", null, "Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.");
     try sameState(&.{"SELECT COUNT(*) FROM ta"});
+}
+
+fn partitionIndexes() !void {
+    reset();
+    try run("CREATE TABLE ix (a INT, b INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE ix1 PARTITION OF ix FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE ix2 PARTITION OF ix FOR VALUES FROM (10) TO (20) PARTITION BY LIST (b)");
+    try run("CREATE TABLE ix21 PARTITION OF ix2 FOR VALUES IN (1)");
+    // CREATE INDEX on a partitioned table reaches every partition, each
+    // index named after its table; a later partition gets one too.
+    try run("CREATE INDEX ix_b ON ix (b)");
+    try run("CREATE TABLE ix3 PARTITION OF ix FOR VALUES FROM (20) TO (30)");
+    const names = "SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid::regclass::text LIKE 'ix%' ORDER BY 1";
+    try expect(names, "ix1_b_idx;ix21_b_idx;ix2_b_idx;ix3_b_idx;ix_b");
+    // A partition's equivalent index is kept, not doubled.
+    try run("CREATE INDEX ix_ab ON ONLY ix (a, b)");
+    try run("CREATE INDEX ix1_own ON ix1 (b, a)");
+    try expect("SELECT COUNT(*) FROM pg_index WHERE indrelid = 'ix1'::regclass", "2");
+    // UNIQUE must cover the partition key; CONCURRENTLY is refused.
+    try rejectsSaying("CREATE UNIQUE INDEX ix_u ON ix (b)", error.UnsupportedStatement, "unique constraint on partitioned table must include all partitioning columns", "UNIQUE constraint on table \"ix\" lacks column \"a\" which is part of the partition key.", names, "ix1_b_idx;ix1_own;ix21_b_idx;ix2_b_idx;ix3_b_idx;ix_ab;ix_b");
+    try rejectsSaying("CREATE INDEX CONCURRENTLY ix_c ON ix (a)", error.UnsupportedStatement, "cannot create index on partitioned table \"ix\" concurrently", null, names, "ix1_b_idx;ix1_own;ix21_b_idx;ix2_b_idx;ix3_b_idx;ix_ab;ix_b");
+    try run("INSERT INTO ix VALUES (1, 1), (15, 1), (25, 2)");
+    try expect("SELECT a FROM ix WHERE b = 1 ORDER BY a", "1;15");
+    try sameState(&.{ names, "SELECT a, b FROM ix ORDER BY a" });
 }

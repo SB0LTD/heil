@@ -1567,6 +1567,8 @@ pub fn Ast(comptime config: types.Config) type {
             predicate_node: u16 = none,
             /// USING hash (B11 wave 5); btree otherwise.
             hash: bool = false,
+            /// ON ONLY: a partitioned table's index without its partitions'.
+            only: bool = false,
             /// USING gin / gist / brin / spgist (B11 wave 7, functions lane:
             /// an index_catalog.Method; 0 btree or hash).
             method: u8 = 0,

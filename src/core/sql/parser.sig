@@ -1226,7 +1226,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (!self.isWord("ON")) out.name = try self.identifier();
             if (out.if_not_exists and out.name == null) return error.Syntax;
             try self.expectWord("ON");
-            _ = try self.takeWord("ONLY");
+            out.only = try self.takeWord("ONLY");
             out.table = try self.qualifiedName();
             if (try self.takeWord("USING")) {
                 // btree (the default), hash, and the catalog-only gin,

@@ -6373,6 +6373,8 @@ pub fn Database(comptime config: Config) type {
                 // recursion sends them column by column (one recursion per
                 // action in PostgreSQL).
                 if (!adds_only) self.flushPendingNotices();
+                // CREATE INDEX: a partition with an equivalent index keeps it.
+                if (bound == .noop) continue;
                 if (bound != .alter_table) return error.UnsupportedStatement;
                 if (revisit) continue;
                 try self.checkPrivileges(&bound, snap);

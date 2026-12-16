@@ -57,9 +57,11 @@ const narrow_workload = [_][]const u8{
 };
 
 /// Wyhash of every narrow record (each statement's, then the catalog
-/// counters) as commit 0b1e6150 wrote them.
-const narrow_hash: u64 = 0x6cf76acad67b77ed;
-const narrow_bytes: usize = 2669;
+/// counters) as commit 0b1e6150 wrote them, with the partition layout of
+/// round 2 (multi-column keys, kinds, hash bounds; flagged 0x80 so the
+/// older single-key layout still decodes).
+const narrow_hash: u64 = 0xd9ee8adcab555d70;
+const narrow_bytes: usize = 2884;
 
 var narrow_primary: Narrow = .{};
 var narrow_replica: Narrow = .{};

@@ -9983,12 +9983,20 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindCreateIndex(context: *const Context, create: *const Ast.CreateIndex, bound: *Bound) Error!void {
-            const index = try resolveQualified(context, create.table.schema, create.table.name);
+            const named = try resolveQualified(context, create.table.schema, create.table.name);
+            // A partitioned table's index recurses into every partition
+            // (DefineIndex), each binding the statement again as its target.
+            const family_member = context.family_target != null;
+            const index = context.family_target orelse named;
             const entry = &context.tables[index];
             switch (entry.relkind) {
-                'r', 'm' => {},
-                'p' => return error.UnsupportedStatement,
+                'r', 'm', 'p' => {},
                 else => return error.WrongObjectType,
+            }
+            if (entry.relkind == 'p' and !family_member) {
+                if (create.concurrently) return fail(context, error.UnsupportedStatement).message("cannot create index on partitioned table \"{s}\" concurrently", .{entry.name.slice()}).raise();
+                if (create.method != 0 and create.method != @intFromEnum(IC.Method.btree)) return fail(context, error.WrongObjectType)
+                    .message("cannot create index on partitioned table \"{s}\"", .{entry.name.slice()}).raise();
             }
             var definition: S.Index = .{ .unique = create.unique, .nulls_not_distinct = create.nulls_not_distinct, .hash = create.hash, .method = create.method };
             // gin, gist, brin and spgist (B11 wave 7, functions lane):
@@ -10057,7 +10065,25 @@ pub fn Binder(comptime config: types.Config) type {
             // A unique index checks its expressions' key-program values
             // (wave 6) and its predicate's (B11 wave 7, functions lane) at
             // every write: 0A000 by the engine when they compile to none.
-            if (create.name) |ident| {
+            // A unique index of a partitioned table covers the partition
+            // key (DefineIndex).
+            if (create.unique and entry.relkind == 'p') try partitionedIndexCovers(context, entry, &definition);
+            if (family_member) {
+                // A partition already holding an equivalent index attaches
+                // it (DefineIndex: CompareIndexInfo); otherwise it gets its
+                // own, named after the partition.
+                for (entry.indexes[0..entry.index_count]) |*existing| {
+                    if (existing.unique == definition.unique and existing.hash == definition.hash and existing.method == definition.method and
+                        std.mem.eql(S.ColumnNumber, existing.keyColumns(), definition.keyColumns()) and
+                        std.mem.eql(u8, existing.expressions.slice(), definition.expressions.slice()) and
+                        std.mem.eql(u8, existing.predicate.slice(), definition.predicate.slice()))
+                    {
+                        bound.* = .{ .noop = .create_index };
+                        return;
+                    }
+                }
+                definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.expressions.slice(), entry.indexes[0..entry.index_count]);
+            } else if (create.name) |ident| {
                 definition.name = toName(context, ident);
                 if (relationNameTaken(context, entry.namespace, definition.name.slice())) {
                     const described = relationExists(context, definition.name.slice(), create.if_not_exists);
@@ -10072,7 +10098,21 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.indexes[out.extras.index_count] = definition;
             if (create.unique) out.check_index = out.extras.index_count;
             out.extras.index_count += 1;
+            if (entry.relkind == 'p' and !family_member and !create.only and hasChildren(context, entry.oid)) out.family_type = true;
             return;
+        }
+
+        /// A unique index of a partitioned table must include every column
+        /// of the partition key, and the key no expressions (0A000).
+        fn partitionedIndexCovers(context: *const Context, entry: *const S.Table, definition: *const S.Index) Error!void {
+            for (entry.partition.keyColumns()) |key| {
+                if (key == S.expression_key) return fail(context, error.UnsupportedStatement).message("unsupported UNIQUE constraint with partition key definition", .{})
+                    .detail("UNIQUE constraints cannot be used when partition keys include expressions.", .{}).raise();
+                var found = false;
+                for (definition.keyColumns()) |column| found = found or column == key;
+                if (!found) return fail(context, error.UnsupportedStatement).message("unique constraint on partitioned table must include all partitioning columns", .{})
+                    .detail("UNIQUE constraint on table \"{s}\" lacks column \"{s}\" which is part of the partition key.", .{ entry.name.slice(), entry.columns[key].name.slice() }).raise();
+            }
         }
 
         /// The operator class of an index element (B11 wave 7, functions
@@ -16148,7 +16188,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (q.where != none or q.having != none or q.group_count != 0 or q.grouping_sets != none) return error.UnsupportedStatement;
                 const call = context.node(function);
                 var lifted = q.*;
-                lifted.items[0] = .{ .function = function, .name = call.name, .schema = functionSchema(call) };
+                lifted.items[0] = .{ .function = function, .name = call.name, .schema = functionSchema(call), .alias = call.name };
                 lifted.item_count = 1;
                 try context.pool.ownTargets(&lifted);
                 const column = try context.pool.add(.{ .kind = .column, .name = call.name, .reg = .regclass });
