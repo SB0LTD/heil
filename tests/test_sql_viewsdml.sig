@@ -386,6 +386,14 @@ fn updateForms() !void {
     try expect("SELECT pg_typeof(u), pg_typeof(u2), pg_typeof(n), u2 FROM uf_unknown", "text|text|text|foo");
     try expect("SELECT pg_get_viewdef('uf_unknown'::regclass)", " SELECT 42 AS i,\n    'foo'::text AS u,\n    'foo'::text AS u2,\n    NULL::text AS n;");
     try run("DROP VIEW uf_unknown");
+    // set_rtable_names: an inner entry named like an outer one prints as name_1.
+    try run("CREATE TABLE vdr1 (f1 int, f2 int)");
+    try run("CREATE SCHEMA vds");
+    try run("CREATE TABLE vds.vdr1 (y1 int, f3 int)");
+    try run("CREATE VIEW vdv AS SELECT * FROM vds.vdr1 WHERE EXISTS (SELECT 1 FROM vdr1 WHERE y1 = f1)");
+    try expect("SELECT pg_get_viewdef('vdv'::regclass, true)", " SELECT y1,\n    f3\n   FROM vds.vdr1\n  WHERE (EXISTS ( SELECT 1\n           FROM vdr1 vdr1_1\n          WHERE vdr1.y1 = vdr1_1.f1));");
+    try run("DROP SCHEMA vds CASCADE");
+    try run("DROP TABLE vdr1");
     try run("DROP TABLE uf CASCADE");
 }
 
