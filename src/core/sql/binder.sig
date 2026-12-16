@@ -6287,11 +6287,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (base_ty == .jsonb) {
                         // jsonb[...] (jsonb_subscript_fetch): integer
                         // subscripts stay int4, the others are text.
-                        if (array_module.Subscripts.decode(n.integer).slice()) return error.TypeMismatch;
+                        if (array_module.Subscripts.decode(n.integer).slice()) return fail(context, error.TypeMismatch).message("jsonb subscript does not support slices", .{}).raise();
                         var link = &context.node(n.b).next;
                         while (link.* != none) {
                             const id = link.*;
                             const after = context.node(id).next;
+                            const sub_ty = context.node(id).ty;
+                            if (!value.integral(sub_ty) and sub_ty != .unknown and !value.castable(sub_ty, .text, .implicit))
+                                return fail(context, error.TypeMismatch).message("subscript type {s} is not supported", .{typeDisplayName(sub_ty)}).hint("jsonb subscript must be coercible to either integer or text.", .{}).raise();
                             const subscript = if (value.integral(context.node(id).ty)) try convert(context, id, .int4, -1, .implicit) else try convert(context, id, .text, -1, .implicit);
                             if (context.node(subscript).ty != .int4 and context.node(subscript).ty != .text) return error.TypeMismatch;
                             link.* = subscript;
@@ -6519,7 +6522,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn typeJsonbAssignment(context: *const Context, n: *ast.Node) Error!void {
             const base = n.b;
             const layout = array_module.Subscripts.decode(n.integer);
-            if (layout.slice()) return error.TypeMismatch;
+            if (layout.slice()) return fail(context, error.TypeMismatch).message("jsonb subscript does not support slices", .{}).raise();
             const assigned = context.node(base).next;
             const rest = context.node(assigned).next;
             context.node(assigned).next = none;

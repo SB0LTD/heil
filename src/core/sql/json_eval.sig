@@ -178,6 +178,41 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             return err;
         }
 
+        /// setPath's diagnostics for a failed subscript assignment
+        /// (JB_PATH_FILL_GAPS | JB_PATH_CONSISTENT_POSITION): a negative
+        /// index before the array's start, or a step into a scalar.
+        fn describeAssign(ctx: *const E.Context, err: Error, source: []const u8, steps: []const []const u8) Error {
+            if (err != error.InvalidParameterValue) return err;
+            var at: usize = 0;
+            for (steps, 0..) |step, level| {
+                switch (@as(jsonb.Tag, @enumFromInt(source[at]))) {
+                    .object => {
+                        var members = jsonb.Members.init(source, at);
+                        at = while (members.next()) |member| {
+                            if (std.mem.eql(u8, member.key, step)) break member.value;
+                        } else return err;
+                    },
+                    .array => {
+                        const index = std.fmt.parseInt(i64, step, 10) catch return err;
+                        const count: i64 = @intCast(jsonb.countAt(source, at));
+                        if (index < 0 and -index > count) return reportFailure(ctx, error.InvalidParameterValue, "path element at position {d} is out of range: {d}", .{ level + 1, index });
+                        const wanted = if (index < 0) count + index else index;
+                        if (wanted >= count) return err;
+                        var members = jsonb.Members.init(source, at);
+                        var position: i64 = 0;
+                        at = while (members.next()) |member| : (position += 1) {
+                            if (position == wanted) break member.value;
+                        } else return err;
+                    },
+                    else => {
+                        if (ctx.session.report) |r| _ = r.begin(error.InvalidParameterValue).message("cannot replace existing key", .{}).detail("The path assumes key is a composite object, but it is a scalar value.", .{});
+                        return error.InvalidParameterValue;
+                    },
+                }
+            }
+            return err;
+        }
+
         fn scalarRoot(bytes: []const u8) bool {
             return bytes[0] != @intFromEnum(jsonb.Tag.array) and bytes[0] != @intFromEnum(jsonb.Tag.object);
         }
@@ -549,7 +584,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 if (count == steps.len) return error.StatementTooComplex;
                 cells[count] = try E.eval(ctx, item);
                 switch (cells[count]) {
-                    .null_value => return error.NullValueNotAllowed,
+                    .null_value => return reportFailure(ctx, error.NullValueNotAllowed, "jsonb subscript in assignment must not be null", .{}),
                     .integer => |index| {
                         const text = @import("std").fmt.bufPrint(&texts[count], "{d}", .{index}) catch return error.TextCapacity;
                         steps[count] = text;
@@ -564,7 +599,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const replacement: []const u8 = if (assigned == .null_value) &null_value else assigned.jsonb.slice();
             var out: J.Buffer = .{};
             J.assignPath(source, steps[0..count], replacement, &out, ctx.session.control) catch |err| {
-                if (err != error.TextCapacity) return err;
+                if (err != error.TextCapacity) return describeAssign(ctx, err, source, steps[0..count]);
                 return assignOutOfLine(ctx, source, steps[0..count], replacement);
             };
             return jsonbCell(&out);

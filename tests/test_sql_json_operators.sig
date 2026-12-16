@@ -285,6 +285,17 @@ fn fails(source: []const u8, wanted: anyerror, message: []const u8, detail: ?[]c
 
 /// PostgreSQL 18 json / jsonb / jsonpath regression behavior (json lane).
 fn regressionLane() !void {
+    // jsonb subscripts (jsonb_subscript_fetch / _assign diagnostics).
+    try fails("SELECT ('[1, \"2\", null]'::jsonb)[1:2]", error.TypeMismatch, "jsonb subscript does not support slices", null, null);
+    try fails("SELECT ('[1, \"2\", null]'::jsonb)[1.0]", error.TypeMismatch, "subscript type numeric is not supported", null, "jsonb subscript must be coercible to either integer or text.");
+    try db.execute("CREATE TABLE jsub (id int, j jsonb)", &result);
+    try db.execute("INSERT INTO jsub VALUES (1, '[0, 1]'), (2, '{\"a\": 1}')", &result);
+    try fails("UPDATE jsub SET j[NULL] = '1'", error.NullValueNotAllowed, "jsonb subscript in assignment must not be null", null, null);
+    try fails("UPDATE jsub SET j[-8] = '1' WHERE id = 1", error.InvalidParameterValue, "path element at position 1 is out of range: -8", null, null);
+    try fails("UPDATE jsub SET j['a']['b'] = '1' WHERE id = 2", error.InvalidParameterValue, "cannot replace existing key", "The path assumes key is a composite object, but it is a scalar value.", null);
+    try db.execute("DROP TABLE jsub", &result);
+    try fails("SELECT jsonb_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "field name must not be null", null, null);
+    try fails("SELECT json_object_agg(NULL, '{\"a\":1}')", error.NullValueNotAllowed, "null value not allowed for object key", null, null);
     // #> / #>> over any text[] expression; the operators' own functions.
     try row("SELECT ('{\"a\":{\"b\":[1,2]}}'::json #> ARRAY['a','b']) AS value", "[1,2]", .json);
     try row("SELECT ('{\"a\":{\"b\":[1,2]}}'::jsonb #>> ARRAY['a','b','1']) AS value", "2", .text);

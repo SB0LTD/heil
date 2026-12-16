@@ -14545,7 +14545,10 @@ pub fn Exec(comptime config: types.Config) type {
                         else => first_cell.* == .null_value,
                     };
                     if (agg.kind == .json_object_agg or agg.kind == .jsonb_object_agg) {
-                        if (first_cell.* == .null_value) return error.NullValueNotAllowed;
+                        if (first_cell.* == .null_value) {
+                            if (self.session.report) |report| _ = report.begin(error.NullValueNotAllowed).message("{s}", .{if (agg.kind == .jsonb_object_agg) "field name must not be null" else "null value not allowed for object key"});
+                            return error.NullValueNotAllowed;
+                        }
                     }
                     if (!skip) try self.push(&rows, slot);
                 }
