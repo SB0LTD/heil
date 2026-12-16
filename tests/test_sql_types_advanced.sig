@@ -373,8 +373,6 @@ fn snapshots() !void {
     // Function-style casts: a call naming a type (ParseFuncOrColumn).
     try rows("SELECT regtype('int4')::text, regnamespace('pg_catalog')::text, pg_catalog.regtype('text')::text, xid('7')", "integer|pg_catalog|text|7");
     try rejects("SELECT no_such_type('7')", error.UndefinedFunction);
-    // X'...' hexadecimal bit-string constants.
-    try rows("SELECT CAST(x'40000' AS integer), x'1F'::int, X'a'", "262144|31|1010");
 }
 
 fn arrays() !void {

@@ -1166,6 +1166,15 @@ fn privileges() !void {
     try as("ramsql");
     try expect("SELECT grantor, grantee, privilege_type FROM information_schema.table_privileges WHERE table_name = 'tdd_b' AND grantee = 'writer'", "reader|writer|SELECT");
     try rejects("DROP ROLE reader", error.DependentObjects, "SELECT COUNT(*) FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%'", "6");
+    // checkSharedDependencies' DETAIL names what depends on the role.
+    try fails("DROP ROLE reader", error.DependentObjects);
+    {
+        const detail = if (db.errorReport(error.DependentObjects)) |report| report.text(.detail) else "";
+        if (std.mem.indexOf(u8, detail, "owner of table tdd_b") == null or std.mem.indexOf(u8, detail, "privileges for schema public") == null) {
+            std.debug.print("DROP ROLE reader detail: {s}\n", .{detail});
+            return error.CatalogSecurityContractFailed;
+        }
+    }
     try sameState();
     // DROP TABLE drops its grants, owner entry and comment.
     try run("DROP TABLE tdd_b");
@@ -1258,6 +1267,10 @@ fn rowSecurity() !void {
     try expect("SELECT id FROM tdd_own ORDER BY id", "1");
     try as("bob");
     try expect("SELECT id FROM tdd_own ORDER BY id", "2;3");
+    // row_security = off: a query policies would filter is refused.
+    try run("SET row_security = off");
+    try failsMessage("SELECT id FROM tdd_own", error.InsufficientPrivilege, "query would be affected by row-level security policy for table \"tdd_own\"");
+    try run("RESET row_security");
     try as("ramsql");
     try run("DROP TABLE tdd_own");
     try sameState();
@@ -1276,6 +1289,7 @@ fn rowSecurity() !void {
         break :blk undefined;
     };
     try check(!info_ok);
+    try same(if (db.errorReport(error.UnsupportedStatement)) |report| report.text(.message) else "", "COPY FROM not supported with row-level security");
     db.abort(copy_tx);
     // ON CONFLICT under row security: the INSERT checks run first, then
     // the arbiter (a conflicting row is skipped).

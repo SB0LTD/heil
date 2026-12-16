@@ -17002,7 +17002,15 @@ pub fn Database(comptime config: Config) type {
         /// use the ordinary catalog eligibility check.
         fn checkRowSecurity(self: *const Self, role: u32, table: u32, enabled: bool, snap: Snapshot) Error!bool {
             const applies = self.catalog_objects.rowSecurity(role, table, snap);
-            if (applies and !enabled) return error.InsufficientPrivilege;
+            if (applies and !enabled) {
+                // check_enable_rls: the owner is hinted at NO FORCE.
+                const slot = self.visibleTableSlot(table, snap) orelse return error.InsufficientPrivilege;
+                const mutable: *Self = @constCast(self);
+                const builder = mutable.raiseWith(error.InsufficientPrivilege).message("query would be affected by row-level security policy for table \"{s}\"", .{self.tables[slot].name.slice()});
+                if (self.catalog_objects.memberOf(role, self.catalog_objects.owner(table, snap), true, snap))
+                    _ = builder.hint("To disable the policy for the table's owner, use ALTER TABLE NO FORCE ROW LEVEL SECURITY.", .{});
+                return builder.raise();
+            }
             return applies;
         }
 
@@ -25328,7 +25336,9 @@ pub fn Database(comptime config: Config) type {
             if (!self.privilegedRole(snap)) {
                 try self.needTable(bound.table, CO.priv_insert, snap);
                 // COPY FROM is not supported with row-level security (0A000).
-                if (try self.checkRowSecurity(self.session.role, self.tables[bound.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
+                if (try self.checkRowSecurity(self.session.role, self.tables[bound.table].oid, self.session.row_security, snap))
+                    return self.raiseWith(error.UnsupportedStatement).message("COPY FROM not supported with row-level security", .{})
+                        .hint("Use INSERT statements instead.", .{}).raise();
             }
             info.options = try copyOptions(&copy);
             info.count = bound.count;
@@ -33733,11 +33743,57 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// DropRole's 2BP01 for a role other objects depend on. (The DETAIL
-        /// listing them, `owner of table t` ..., is not built yet.)
+        /// DropRole's 2BP01 for a role other objects depend on, with
+        /// checkSharedDependencies' DETAIL: one line per dependent object
+        /// (database grants first, then schemas, then catalog rows in the
+        /// order they were written, as pg_shdepend scans them).
         noinline fn roleDependents(self: *Self, oid: u32, snap: Snapshot) Error {
             const name = self.catalog_objects.roleName(oid, snap) orelse return error.DependentObjects;
-            return self.raiseWith(error.DependentObjects).message("role \"{s}\" cannot be dropped because some objects depend on it", .{name}).raise();
+            const builder = self.raiseWith(error.DependentObjects).message("role \"{s}\" cannot be dropped because some objects depend on it", .{name});
+            var lines: usize = 0;
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .database_acl or !O.visible(o, snap) or o.target != CO.database_target or (o.grantee != oid and o.owner != oid)) continue;
+                self.dependentLine(&lines, "privileges for database {s}", .{self.session.database});
+                break;
+            }
+            for (&self.schemas) |*schema| {
+                if (schema.live and schema.dead_csn == 0 and self.schemaOwner(schema, snap) == oid) self.dependentLine(&lines, "owner of schema {s}", .{schema.name.slice()});
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (!O.visible(o, snap)) continue;
+                switch (o.kind) {
+                    .relation => if (o.owner == oid) if (self.visibleTableSlot(o.target, snap)) |slot|
+                        self.dependentLine(&lines, "owner of {s} {s}", .{ relationKindName(self.tables[slot].relkind), self.tables[slot].name.slice() }),
+                    .acl, .column_acl => if (o.grantee == oid or (o.sub != 0 and o.owner == oid)) if (self.visibleTableSlot(o.target, snap)) |slot|
+                        self.dependentLine(&lines, "privileges for {s} {s}", .{ relationKindName(self.tables[slot].relkind), self.tables[slot].name.slice() }),
+                    .sequence_acl => if (o.grantee == oid or (o.sub != 0 and o.owner == oid)) {
+                        for (&self.seqs) |*seq| if (seq.live and seq.oid == o.target) self.dependentLine(&lines, "privileges for sequence {s}", .{seq.name.slice()});
+                    },
+                    .schema_acl => if (o.grantee == oid or (o.sub != 0 and o.owner == oid)) self.dependentLine(&lines, "privileges for schema {s}", .{self.namespaceName(o.target)}),
+                    .policy => for (o.roleList()) |listed| {
+                        if (listed != oid) continue;
+                        if (self.visibleTableSlot(o.target, snap)) |slot| self.dependentLine(&lines, "target of policy {s} on table {s}", .{ o.name.slice(), self.tables[slot].name.slice() });
+                        break;
+                    },
+                    .member => if (o.owner == oid and o.grantee != oid and o.target != oid)
+                        self.dependentLine(&lines, "privileges for membership of role {s} in role {s}", .{ self.catalog_objects.roleName(o.grantee, snap) orelse "", self.catalog_objects.roleName(o.target, snap) orelse "" }),
+                    .domain, .enum_type, .composite_type => if (o.owner == oid) self.dependentLine(&lines, "owner of type {s}", .{o.name.slice()}),
+                    .fdw => if (o.owner == oid) self.dependentLine(&lines, "owner of foreign-data wrapper {s}", .{o.name.slice()}),
+                    .server => if (o.owner == oid) self.dependentLine(&lines, "owner of server {s}", .{o.name.slice()}),
+                    .publication => if (o.owner == oid) self.dependentLine(&lines, "owner of publication {s}", .{o.name.slice()}),
+                    .statistics => if (o.owner == oid) self.dependentLine(&lines, "owner of statistics object {s}", .{o.name.slice()}),
+                    .collation => if (o.owner == oid) self.dependentLine(&lines, "owner of collation {s}", .{o.name.slice()}),
+                    .large_object => if (o.owner == oid) self.dependentLine(&lines, "owner of large object {d}", .{o.oid}),
+                    else => {},
+                }
+            }
+            return builder.raise();
+        }
+
+        /// One `\n`-separated line of a dependency DETAIL.
+        fn dependentLine(self: *Self, lines: *usize, comptime format: []const u8, args: anytype) void {
+            if (lines.* == 0) self.messages.print(.detail, format, args) else self.messages.appendPrint(.detail, "\n" ++ format, args);
+            lines.* += 1;
         }
 
         /// `relation "[schema.]name" does not exist` (42P01).
