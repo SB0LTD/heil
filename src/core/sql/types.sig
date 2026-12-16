@@ -1776,7 +1776,23 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         4097 => return "regrole[]",
         else => {},
     }
-    const data_type = typeFromOid(oid) orelse return null;
+    const data_type = typeFromOid(oid) orelse return switch (oid) {
+        // Pseudo-types of routine and aggregate signatures (round 2).
+        2275 => "cstring",
+        2276 => "\"any\"",
+        2281 => "internal",
+        2283 => "anyelement",
+        2776 => "anynonarray",
+        3500 => "anyenum",
+        3831 => "anyrange",
+        4537 => "anymultirange",
+        4538 => "anycompatiblemultirange",
+        5077 => "anycompatible",
+        5078 => "anycompatiblearray",
+        5079 => "anycompatiblenonarray",
+        5080 => "anycompatiblerange",
+        else => null,
+    };
     return sqlTypeName(data_type);
 }
 

@@ -741,6 +741,8 @@ pub fn Eval(comptime config: types.Config) type {
                         var buffer: [config.text_bytes]u8 = undefined;
                         if (try name(hook.ptr, @intCast(first.integer), &buffer)) |length| return textCell(buffer[0..length]);
                     };
+                    // Catalog and pseudo types (regtypeout's format_type_be).
+                    if (first.integer > 0 and first.integer <= 0xffffffff) if (types.regtypeName(@intCast(first.integer))) |name| return textCell(name);
                     return digitsCell(first.integer);
                 },
                 .regclass_out => {

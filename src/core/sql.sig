@@ -10906,7 +10906,8 @@ pub fn Database(comptime config: Config) type {
             // The transition function: the state, then the aggregated inputs.
             var fn_args: [config.routine_args + 1]u32 = undefined;
             fn_args[0] = transtype;
-            const aggregated = args[direct..];
+            // A merged VARIADIC ordered-set argument is also the aggregated one.
+            const aggregated = if (kind != 'n' and direct == args.len and args.len != 0) args[args.len - 1 ..] else args[direct..];
             @memcpy(fn_args[1..][0..aggregated.len], aggregated);
             const transfn = try self.aggregateSupport(&definition.sfunc, fn_args[0 .. aggregated.len + 1], snap);
             if (transfn.result != transtype) return self.aggregateReturnMismatch("transition", &definition.sfunc, transtype);
@@ -18260,7 +18261,44 @@ pub fn Database(comptime config: Config) type {
             return writer.len;
         }
 
+        /// print_function_arguments of an aggregate (round 2): `*` is not
+        /// printed here (psql does that), ORDER BY before the aggregated
+        /// arguments of an ordered-set aggregate, whose merged VARIADIC
+        /// argument prints twice.
+        fn aggregateArguments(self: *const Self, routine: *const RC.Routine, writer: *CatalogTextWriter) Error!void {
+            const def = aggregate_def.decode(routine.body.slice()) catch return error.InvalidChangeRecord;
+            const order_at: usize = if (def.kind != 'n') def.direct else std.math.maxInt(usize);
+            var printed: usize = 0;
+            var position: usize = 0;
+            while (position < routine.arg_count) : (position += 1) {
+                if (printed == order_at) {
+                    if (printed != 0) writer.add(" ");
+                    writer.add("ORDER BY ");
+                } else if (printed != 0) writer.add(", ");
+                if (routine.arg_modes[position] == 'v') writer.add("VARIADIC ");
+                const name = routine.arg_names[position].slice();
+                if (name.len != 0) {
+                    writer.ident(name);
+                    writer.add(" ");
+                }
+                var type_name: [type_text_bytes]u8 = undefined;
+                writer.add(self.aggregateTypeName(routine.arg_oids[position], &type_name));
+                printed += 1;
+                if (printed == order_at and position + 1 == routine.arg_count) {
+                    if (printed != 0) writer.add(" ");
+                    writer.add("ORDER BY ");
+                    if (routine.arg_modes[position] == 'v') writer.add("VARIADIC ");
+                    if (name.len != 0) {
+                        writer.ident(name);
+                        writer.add(" ");
+                    }
+                    writer.add(self.aggregateTypeName(routine.arg_oids[position], &type_name));
+                }
+            }
+        }
+
         fn routineArguments(self: *const Self, routine: *const RC.Routine, defaults: bool, writer: *CatalogTextWriter) Error!void {
+            if (routine.kind == 'a') return self.aggregateArguments(routine, writer);
             const procedure = routine.kind == 'p';
             const declared = if (routine.param_count != 0) routine.param_count else routine.arg_count;
             var input: usize = 0;
@@ -20433,6 +20471,19 @@ pub fn Database(comptime config: Config) type {
                         intCell(entry.number), .{ .pg_internal_char = 's' }, intCell(entry.operator),
                         intCell(catalog_module.btree_access_method), intCell(0),
                     });
+                }
+                return true;
+            }
+            if (view == .pg_aggregate) {
+                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                    if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(snapshot)) continue;
+                    const def = aggregate_def.decode(routine.body.slice()) catch continue;
+                    try sink.add(&.{ .{ .regproc = routine.oid }, .{ .pg_internal_char = def.kind }, intCell(def.direct), .{ .regproc = def.transfn },
+                        .{ .regproc = def.finalfn }, .{ .regproc = def.combinefn }, .{ .regproc = def.serialfn }, .{ .regproc = def.deserialfn },
+                        .{ .regproc = def.mtransfn }, .{ .regproc = def.minvtransfn }, .{ .regproc = def.mfinalfn }, boolCell(def.final_extra),
+                        boolCell(def.mfinal_extra), .{ .pg_internal_char = def.final_modify }, .{ .pg_internal_char = def.mfinal_modify }, intCell(def.sortop),
+                        intCell(def.transtype), intCell(def.transspace), intCell(def.mtranstype), intCell(def.mtransspace),
+                        if (def.initval) |text| try E.textCell(text) else .null_value, if (def.minitval) |text| try E.textCell(text) else .null_value });
                 }
                 return true;
             }

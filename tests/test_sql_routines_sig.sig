@@ -732,6 +732,17 @@ fn aggregates() !void {
     try failsWith("CREATE AGGREGATE bad (\"Sfunc1\" = int4pl, \"Basetype\" = int4, \"Stype1\" = int4)", error.InvalidFunctionDefinition, "aggregate stype must be specified");
     // OR REPLACE, kinds and DROP.
     try run("CREATE AGGREGATE myavg (numeric) (stype = internal, sfunc = numeric_avg_accum, finalfunc = numeric_avg, serialfunc = numeric_avg_serialize, deserialfunc = numeric_avg_deserialize, combinefunc = numeric_avg_combine, finalfunc_modify = shareable)");
+    // pg_aggregate and the argument text psql's \\da prints.
+    try expect("SELECT aggfnoid::text, aggtransfn, aggcombinefn, aggtranstype::regtype::text, aggserialfn, aggdeserialfn, aggfinalmodify FROM pg_aggregate WHERE aggfnoid::text = 'myavg'",
+        "myavg|numeric_avg_accum|numeric_avg_combine|internal|numeric_avg_serialize|numeric_avg_deserialize|s");
+    try expect("SELECT aggkind, aggnumdirectargs, agginitval, aggfinalfn FROM pg_aggregate WHERE aggfnoid::text = 'newavg'", "n|0|{0,0}|int8_avg");
+    try run("CREATE AGGREGATE my_percentile_disc (float8 ORDER BY anyelement) (stype = internal, sfunc = ordered_set_transition, finalfunc = percentile_disc_final, finalfunc_extra = true, finalfunc_modify = read_write)");
+    try run("CREATE AGGREGATE my_rank (VARIADIC \"any\" ORDER BY VARIADIC \"any\") (stype = internal, sfunc = ordered_set_transition_multi, finalfunc = rank_final, finalfunc_extra = true, hypothetical)");
+    try expect("SELECT aggfnoid::text, pg_get_function_arguments(aggfnoid), aggkind, aggnumdirectargs FROM pg_aggregate WHERE aggfnoid::text LIKE 'my\\_%' ORDER BY 1",
+        "my_percentile_disc|double precision ORDER BY anyelement|o|1;my_rank|VARIADIC \"any\" ORDER BY VARIADIC \"any\"|h|1");
+    try expect("SELECT aggfnoid::text, pg_get_function_arguments(aggfnoid) FROM pg_aggregate WHERE aggfnoid::text LIKE '%newcnt' ORDER BY 2", "public.newcnt|;public.newcnt|\"any\"");
+    try run("DROP AGGREGATE my_percentile_disc (float8 ORDER BY anyelement)");
+    try run("DROP AGGREGATE my_rank (VARIADIC \"any\" ORDER BY VARIADIC \"any\")");
     try run("CREATE OR REPLACE AGGREGATE myavg (numeric) (stype = numeric, sfunc = numeric_add)");
     try failsWith("CREATE OR REPLACE AGGREGATE myavg (numeric) (stype = numeric, sfunc = numeric_add, finalfunc = numeric_out)", error.InvalidFunctionDefinition, "cannot change return type of existing function");
     try failsWith("CREATE OR REPLACE AGGREGATE myavg (ORDER BY numeric) (stype = numeric, sfunc = numeric_add)", error.WrongObjectType, "cannot change routine kind");

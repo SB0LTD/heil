@@ -1330,6 +1330,13 @@ pub fn Routines(comptime config: types.Config) type {
                 if (cursor.is("order")) continue;
                 try cursor.expectSymbol(.comma);
             }
+            // makeOrderedSetArgs: a VARIADIC last direct argument takes one
+            // VARIADIC aggregated argument of its type, kept once.
+            if (ordered.* and direct.* != 0 and args[direct.* - 1].mode == 'v') {
+                const last = &args[direct.* - 1];
+                if (count.* - direct.* != 1 or args[direct.*].mode != 'v' or args[direct.*].oid != last.oid) return error.Syntax;
+                count.* -= 1;
+            }
         }
 
         fn aggregateSignature(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {

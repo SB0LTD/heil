@@ -61,6 +61,8 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_seclabel, pg_shseclabel, pg_seclabels, pg_db_role_setting, pg_amop, pg_amproc, pg_largeobject, pg_largeobject_metadata, sequence_state, pg_parameter_acl,
     // Role views over pg_authid (roles lane, 0.5.0).
     pg_user, pg_shadow, pg_group,
+    // User aggregates (round 2, routines lane).
+    pg_aggregate,
     // The session's open cursors (E121-08, B11 wave 5).
     pg_cursors,
     // The rest of information_schema (B11 wave 5, information_schema.sig).
@@ -984,6 +986,15 @@ const pg_conversion_columns = [_]ViewColumn{
     col("oid", .oid), col("conname", .name), col("connamespace", .oid), col("conowner", .oid),
     col("conforencoding", .int4), col("contoencoding", .int4), col("conproc", .regproc), col("condefault", .boolean),
 };
+/// pg_aggregate (PostgreSQL 18's columns; round 2, routines lane).
+const pg_aggregate_columns = [_]ViewColumn{
+    col("aggfnoid", .regproc), col("aggkind", .pg_internal_char), col("aggnumdirectargs", .int2), col("aggtransfn", .regproc),
+    col("aggfinalfn", .regproc), col("aggcombinefn", .regproc), col("aggserialfn", .regproc), col("aggdeserialfn", .regproc),
+    col("aggmtransfn", .regproc), col("aggminvtransfn", .regproc), col("aggmfinalfn", .regproc), col("aggfinalextra", .boolean),
+    col("aggmfinalextra", .boolean), col("aggfinalmodify", .pg_internal_char), col("aggmfinalmodify", .pg_internal_char), col("aggsortop", .oid),
+    col("aggtranstype", .oid), col("aggtransspace", .int4), col("aggmtranstype", .oid), col("aggmtransspace", .int4),
+    col("agginitval", .text), col("aggminitval", .text),
+};
 const pg_range_columns = [_]ViewColumn{
     col("rngtypid", .oid), col("rngsubtype", .oid), col("rngmultitypid", .oid),
     col("rngcollation", .oid), col("rngsubopc", .oid), col("rngcanonical", .regproc), col("rngsubdiff", .regproc),
@@ -1193,6 +1204,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_parameter_acl => &pg_parameter_acl_columns,
         .pg_conversion => &pg_conversion_columns,
         .pg_range => &pg_range_columns,
+        .pg_aggregate => &pg_aggregate_columns,
         .pg_event_trigger => &pg_event_trigger_columns,
         .pg_partitioned_table => &pg_partitioned_table_columns,
         .pg_subscription => &pg_subscription_columns,
@@ -1254,7 +1266,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_tablespace, .pg_foreign_table, .pg_roles, .pg_authid, .pg_auth_members, .pg_policy, .pg_policies, .pg_description, .pg_shdescription, .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel, .pg_publication_namespace, .pg_extension, .pg_tables,
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
-        .pg_user, .pg_shadow, .pg_group,
+        .pg_user, .pg_shadow, .pg_group, .pg_aggregate,
         .pg_cursors,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
@@ -1300,6 +1312,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_parameter_acl, .oid = 6243 },
     .{ .view = .pg_conversion, .oid = 2607 },
     .{ .view = .pg_range, .oid = 3541 },
+    .{ .view = .pg_aggregate, .oid = 2600 },
     .{ .view = .pg_event_trigger, .oid = 3466 },
     .{ .view = .pg_partitioned_table, .oid = 3350 },
     .{ .view = .pg_subscription, .oid = 6100 },
