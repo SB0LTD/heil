@@ -88,6 +88,8 @@ pub const Session = struct {
     /// text-json; 1 is english).
     text_search_config: u8 = 1,
     extra_float_digits: i8 = 1,
+    /// bytea_output = 'escape' (byteaout's traditional format).
+    bytea_escape: bool = false,
     /// IntervalStyle (U-05, wave 7 wire lane): interval text output.
     interval_style: temporal.IntervalStyle = .postgres,
     /// DateStyle: date/time output style and input field order.
@@ -860,7 +862,9 @@ pub fn Io(comptime config: types.Config) type {
                 else
                     copy(buffer, value.slice()),
                 .uuid => |*value| uuid.format(value, buffer),
-                .bytea => |*value| if (value.len > (buffer.len -| 2) / 2) error.TextCapacity else bytea.format(value.slice(), buffer),
+                .bytea => |*value| if (session.bytea_escape)
+                    (if (bytea.escapedLength(value.slice()) > buffer.len) error.TextCapacity else bytea.formatEscape(value.slice(), buffer))
+                else if (value.len > (buffer.len -| 2) / 2) error.TextCapacity else bytea.format(value.slice(), buffer),
                 .time => |value| time_of_day.format(value, buffer),
                 .timetz => |value| time_of_day.formatTz(value, buffer),
                 .bits => |*value| value.format(buffer),

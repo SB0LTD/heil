@@ -26831,7 +26831,7 @@ pub fn Database(comptime config: Config) type {
         /// engine implements ('|'-separated).
         fn semanticDefault(name: []const u8) ?[]const u8 {
             const list = [_][2][]const u8{
-                .{ "bytea_output", "hex" },          .{ "transform_null_equals", "off" }, .{ "array_nulls", "on" },
+                .{ "bytea_output", "hex|escape" },   .{ "transform_null_equals", "off" }, .{ "array_nulls", "on" },
                 .{ "lc_monetary", "C|C.UTF-8|C.utf8|POSIX|en_US.UTF-8|en_US.utf8" },
                 .{ "lc_numeric", "C|C.UTF-8|C.utf8|POSIX|en_US.UTF-8|en_US.utf8" },
                 .{ "lc_time", "C|C.UTF-8|C.utf8|POSIX|en_US.UTF-8|en_US.utf8" },
@@ -26979,6 +26979,10 @@ pub fn Database(comptime config: Config) type {
             self.session.row_security = state.values.row_security;
             self.session.synchronize_seqscans = self.dialect == .postgres and state.values.synchronize_seqscans;
             self.session.quote_all_identifiers = state.values.quote_all_identifiers;
+            self.session.bytea_escape = if (state.values.findCustom(&state.custom_text, "bytea_output")) |index|
+                Sess.sameInsensitive(state.customValue(&state.values.custom[index]), "escape")
+            else
+                false;
             self.session.text_search_config = @intFromEnum(text_search_module.settingConfig(state.values.text_search_config.slice()));
             self.session.restricted_relation_kinds = state.values.restricted_relation_kinds;
         }

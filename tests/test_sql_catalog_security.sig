@@ -1039,6 +1039,11 @@ fn roles() !void {
     try run("DROP ROLE r_atarget");
     try run("DROP ROLE r_asuper");
     try run("DROP ROLE r_acreator");
+    // bytea_output = escape (byteaout's traditional format).
+    try run("SET bytea_output TO escape");
+    try expect("SELECT decode('41005c7f', 'hex')::text", "A\\000\\\\\\177");
+    try run("RESET bytea_output");
+    try expect("SELECT decode('41', 'hex')::text", "\\x41");
     try run("SET default_with_oids TO f");
     try failsMessage("SET default_with_oids TO t", error.UnsupportedStatement, "tables declared WITH OIDS are not supported");
     try run("DROP ROLE r_amember");
