@@ -21,6 +21,7 @@
 //!
 //! `legacy_alpha` first runs the frozen alpha recognizer (alpha.sig) so kind
 //! 1/2 replay accepts exactly the alpha grammar; it must never grow.
+const std = @import("std");
 const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const ast = @import("ast.sig");
@@ -75,6 +76,9 @@ pub fn Parser(comptime config: types.Config) type {
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
         /// it instead of applying; every nested expression() is an a_expr.
         b_expr: bool = false,
+        /// The table a CREATE TABLE / ALTER TABLE defines columns of (the
+        /// column-definition messages name it).
+        table_ident: ast.Ident = .{},
 
         /// Parses exactly one statement. The pool is reset first.
         pub fn parse(source: []const u8, pool: *Ast.Pool, mode: Mode) Error!Ast.Statement {
@@ -104,7 +108,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// token being scanned when the tokenizer failed, else the current
         /// token (gram.y reports the lookahead token).
         fn noteSyntax(self: *Self, err: Error) Error {
-            if (err != error.Syntax or self.source.len == 0) return err;
+            if (err != error.Syntax or self.source.len == 0 or self.pool.syntax_kind == .message) return err;
             const pool = self.pool;
             const failure = self.tokens.failure;
             if (failure != .none) {
@@ -461,6 +465,33 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// A capacity refusal, with the limit that was met recorded for
         /// the message that names it and its option (types.Limit).
+        /// A 42601 with PostgreSQL's own text at byte `at` of the statement
+        /// (gram.y and transformColumnDefinition messages).
+        fn syntaxMessage(self: *Self, at: usize, comptime format: []const u8, args: anytype) Error {
+            const pool = self.pool;
+            var writer: std.Io.Writer = .fixed(&pool.parse_message);
+            writer.print(format, args) catch {};
+            pool.parse_message_len = @intCast(writer.end);
+            pool.syntax_kind = .message;
+            pool.syntax_start = at;
+            pool.syntax_end = at;
+            pool.parse_message_positioned = true;
+            return error.Syntax;
+        }
+
+        /// syntaxMessage without a statement position (parse analysis
+        /// raising it where PostgreSQL has no location).
+        fn plainSyntaxMessage(self: *Self, comptime format: []const u8, args: anytype) Error {
+            const err = self.syntaxMessage(0, format, args);
+            self.pool.parse_message_positioned = false;
+            return err;
+        }
+
+        /// Statement offset of the current token (its delimiters included).
+        fn here(self: *const Self) usize {
+            return self.current.start - self.current.prefix;
+        }
+
         fn over(self: *Self, limit: types.Limit, err: Error) Error {
             self.pool.limit = limit;
             self.pool.limit_error = err;
@@ -1613,6 +1644,7 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.AlterTable = .{ .if_exists = try self.ifExists() };
             out.only = try self.takeWord("ONLY");
             out.table = try self.qualifiedName();
+            self.table_ident = out.table.name;
             _ = try self.takeSymbol(.star);
             // ATTACH / DETACH PARTITION stand alone (gram.y partition_cmd).
             if (self.mode == .standard and try self.takeRaw("attach")) {
@@ -1680,46 +1712,51 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.advance();
                     try self.advance();
                     const constraint = try self.identifier();
-                    // [NO] INHERIT (a NOT NULL constraint).
-                    if (try self.takeRaw("inherit")) {
-                        try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = true } });
-                        if (!try self.takeSymbol(.comma)) break;
-                        continue;
-                    }
-                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
-                        try self.advance();
-                        try self.advance();
-                        try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = false } });
-                        if (!try self.takeSymbol(.comma)) break;
-                        continue;
-                    }
-                    // [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}] (ddl-alter, wave 5).
+                    // gram.y's ConstraintAttributeSpec: [NOT] DEFERRABLE,
+                    // INITIALLY {DEFERRED | IMMEDIATE}, [NOT] ENFORCED and
+                    // [NO] INHERIT in any order (processCASbits' checks).
                     var deferral: Ast.AlterAction = .{ .alter_deferrable = .{ .name = constraint } };
                     const timing = &deferral.alter_deferrable;
-                    if (try self.takeRaw("deferrable")) {
-                        timing.deferrable = 2;
-                    } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")) {
-                        try self.advance();
-                        try self.advance();
-                        timing.deferrable = 1;
-                    }
-                    if (try self.takeRaw("initially")) {
-                        if (try self.takeRaw("deferred")) {
-                            timing.deferred = 2;
-                        } else if (try self.takeRaw("immediate")) {
-                            timing.deferred = 1;
-                        } else return error.Syntax;
-                    }
-                    if (timing.deferrable != 0 or timing.deferred != 0) {
-                        try self.pushAction(&out, deferral);
-                    } else {
-                        const enforced = if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) blk: {
+                    var enforced: ?bool = null;
+                    var inherit: ?bool = null;
+                    while (true) {
+                        const at = self.here();
+                        if (try self.takeRaw("deferrable")) {
+                            if (timing.deferrable == 1) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            timing.deferrable = 2;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")) {
                             try self.advance();
                             try self.advance();
-                            break :blk false;
-                        } else if (try self.takeRaw("enforced")) true else return error.UnsupportedStatement;
-                        try self.pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = enforced } });
+                            if (timing.deferrable == 2) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            if (timing.deferred == 2) return self.syntaxMessage(at, "constraint declared INITIALLY DEFERRED must be DEFERRABLE", .{});
+                            timing.deferrable = 1;
+                        } else if (try self.takeRaw("initially")) {
+                            const deferred: u8 = if (try self.takeRaw("deferred")) 2 else if (try self.takeRaw("immediate")) 1 else return error.Syntax;
+                            if (timing.deferred != 0 and timing.deferred != deferred) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            if (deferred == 2 and timing.deferrable == 1) return self.syntaxMessage(at, "constraint declared INITIALLY DEFERRED must be DEFERRABLE", .{});
+                            timing.deferred = deferred;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+                            try self.advance();
+                            try self.advance();
+                            if (enforced == true) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            enforced = false;
+                        } else if (try self.takeRaw("enforced")) {
+                            if (enforced == false) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            enforced = true;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "valid")) {
+                            return self.syntaxMessage(at, "constraints cannot be altered to be NOT VALID", .{});
+                        } else if (try self.takeRaw("inherit")) {
+                            inherit = true;
+                        } else if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
+                            try self.advance();
+                            try self.advance();
+                            inherit = false;
+                        } else break;
                     }
+                    if (timing.deferrable == 0 and timing.deferred == 0 and enforced == null and inherit == null) return error.Syntax;
+                    if (enforced) |value| try self.pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = value } });
+                    if (timing.deferrable != 0 or timing.deferred != 0) try self.pushAction(&out, deferral);
+                    if (inherit) |value| try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = value } });
                 } else if (self.mode == .standard and try self.takeRaw("inherit")) {
                     try self.pushAction(&out, .{ .inherit = try self.qualifiedName() });
                 } else if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
@@ -3447,30 +3484,47 @@ pub fn Parser(comptime config: types.Config) type {
         /// [NOT] ENFORCED and NOT VALID after a constraint, in any order;
         /// enforceability is for CHECK and FOREIGN KEY only (42601).
         fn constraintAttributes(self: *Self, out: *Ast.ConstraintDef) Error!void {
+            var enforced_seen = false;
             while (true) {
+                const at = self.here();
                 if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "valid")) {
                     try self.advance();
                     try self.advance();
                     out.not_valid = true;
                 } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+                    if (out.kind != .check and out.kind != .foreign) return self.syntaxMessage(at, "misplaced NOT ENFORCED clause", .{});
+                    if (enforced_seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                    enforced_seen = true;
                     try self.advance();
                     try self.advance();
-                    if (out.kind != .check and out.kind != .foreign) return error.Syntax;
                     out.not_enforced = true;
-                } else if (try self.takeRaw("enforced")) {
-                    if (out.kind != .check and out.kind != .foreign) return error.Syntax;
+                } else if (self.rawWord("enforced")) {
+                    if (out.kind != .check and out.kind != .foreign) return self.syntaxMessage(at, "misplaced ENFORCED clause", .{});
+                    if (enforced_seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                    enforced_seen = true;
+                    try self.advance();
                     out.not_enforced = false;
+                } else if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit") and out.kind == .check) {
+                    try self.advance();
+                    try self.advance();
+                    out.no_inherit = true;
                 } else return;
             }
         }
 
         /// A column constraint's [NOT] ENFORCED.
         fn enforceability(self: *Self, out: *Ast.ConstraintDef) Error!void {
-            if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+            var seen = false;
+            while (true) {
+                const at = self.here();
+                const not = self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced");
+                if (!not and !self.rawWord("enforced")) return;
+                if (seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                seen = true;
+                if (not) try self.advance();
                 try self.advance();
-                try self.advance();
-                out.not_enforced = true;
-            } else _ = try self.takeRaw("enforced");
+                out.not_enforced = not;
+            }
         }
 
         fn tableConstraintBody(self: *Self) Error!?Ast.ConstraintDef {
@@ -3644,15 +3698,28 @@ pub fn Parser(comptime config: types.Config) type {
                     column.typmod = spec.typmod;
                 }
             }
-            var has_not_null = false;
+            // transformColumnDefinition's clause checks (42601).
+            var saw_nullable = false;
+            var saw_default = false;
+            var saw_identity = false;
+            var saw_generated = false;
+            var column_text: [64]u8 = undefined;
+            var table_text: [64]u8 = undefined;
+            const column_name = identText(self.source, column.name, &column_text) orelse "";
+            const table_name = identText(self.source, self.table_ident, &table_text) orelse "";
             while (true) {
                 var name: ?ast.Ident = null;
-                if (self.mode == .standard and try self.takeWord("CONSTRAINT")) name = try self.identifier();
+                                if (self.mode == .standard and try self.takeWord("CONSTRAINT")) name = try self.identifier();
+                const at = self.here();
                 if (self.mode == .standard and self.tokens.dialect == .mysql and try self.takeRaw("auto_increment")) {
                     if (name != null or column.default_kind != .none or column.serial != 0) return error.Syntax;
                     column.default_kind = .mysql_auto_increment;
                 } else if (self.mode == .standard and try self.takeWord("DEFAULT")) {
-                    if (column.default_kind != .none) {if(if_not_exists) invalid.*=true else return error.Syntax;}
+                    if (saw_default) {if(if_not_exists) invalid.*=true else return self.syntaxMessage(at, "multiple default values specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });}
+                    if (saw_identity) return self.syntaxMessage(at, "both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    if (saw_generated) return self.syntaxMessage(at, "both default and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    if (column.serial != 0) return self.syntaxMessage(at, "multiple default values specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    saw_default = true;
                     column.default_kind = .default;
                     const start = self.tokenStart();
                     // DEFAULT takes a b_expr: a COLLATE after it is the column's.
@@ -3661,7 +3728,6 @@ pub fn Parser(comptime config: types.Config) type {
                     _ = try self.other();
                     column.expression = try self.storedSpan(start);
                 } else if (self.mode == .standard and try self.takeWord("GENERATED")) {
-                    if (column.default_kind != .none) {if(if_not_exists) invalid.*=true else return error.Syntax;}
                     var always = true;
                     if (try self.takeWord("BY")) {
                         try self.expectWord("DEFAULT");
@@ -3669,13 +3735,25 @@ pub fn Parser(comptime config: types.Config) type {
                     } else try self.expectWord("ALWAYS");
                     try self.expectWord("AS");
                     if (try self.takeWord("IDENTITY")) {
+                        if (saw_identity) return self.syntaxMessage(at, "multiple identity specifications for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (column.serial != 0) return self.plainSyntaxMessage("both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_default) return self.syntaxMessage(at, "both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_generated) return self.syntaxMessage(at, "both identity and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_nullable and !column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        saw_identity = true;
+                        saw_nullable = true;
+                        column.not_null = true;
                         column.default_kind = if (always) .identity_always else .identity_by_default;
                         if (try self.takeSymbol(.lparen)) {
                             try self.sequenceOptions(&column.sequence, null);
                             try self.expectSymbol(.rparen);
                         }
                     } else {
-                        if (!always) return error.Syntax;
+                        if (!always) return self.syntaxMessage(at, "for a generated column, GENERATED ALWAYS must be specified", .{});
+                        if (saw_generated) return self.syntaxMessage(at, "multiple generation clauses specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_default) return self.syntaxMessage(at, "both default and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_identity) return self.syntaxMessage(at, "both identity and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        saw_generated = true;
                         try self.expectSymbol(.lparen);
                         const start = self.tokenStart();
                         _ = try self.expression();
@@ -3696,18 +3774,33 @@ pub fn Parser(comptime config: types.Config) type {
                     if (value.state == .unsupported) return error.UnsupportedStatement;
                     column.collation = value;
                 } else if (self.mode == .standard and self.isWord("NULL")) {
+                    if (saw_nullable and column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    saw_nullable = true;
                     try self.advance();
                 } else if (try self.takeWord("NOT")) {
-                    if (has_not_null) {if(if_not_exists) invalid.*=true else return error.Syntax;}
                     try self.expectWord("NULL");
-                    has_not_null = true;
-                    column.not_null = true;
-                    if (name != null) column.not_null_name = name;
+                    if (saw_nullable and !column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    var no_inherit = false;
                     if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
                         try self.advance();
                         try self.advance();
-                        column.not_null_no_inherit = true;
+                        no_inherit = true;
                     }
+                    // PostgreSQL 18: a repeated NOT NULL must agree with the
+                    // first on its name and NO INHERIT.
+                    if (column.not_null_name != null or (column.not_null and !saw_identity and column.serial == 0 and !column.primary_key)) {
+                        if (name) |given| if (column.not_null_name) |earlier| {
+                            var first_text: [64]u8 = undefined;
+                            var second_text: [64]u8 = undefined;
+                            const first = identText(self.source, earlier, &first_text) orelse "";
+                            const second = identText(self.source, given, &second_text) orelse "";
+                            if (!std.mem.eql(u8, first, second)) return self.plainSyntaxMessage("conflicting not-null constraint names \"{s}\" and \"{s}\"", .{ first, second });
+                        };
+                        if (column.not_null_no_inherit != no_inherit) return self.plainSyntaxMessage("conflicting NO INHERIT declarations for not-null constraints on column \"{s}\"", .{column_name});
+                    } else column.not_null_no_inherit = no_inherit;
+                    saw_nullable = true;
+                    column.not_null = true;
+                    if (name != null and column.not_null_name == null) column.not_null_name = name;
                 } else if (try self.takeWord("PRIMARY")) {
                     // Multiple primary keys: 42P16, as PostgreSQL (ddl-dml).
                     if (has_primary.*) {if(if_not_exists) invalid.*=true else return error.InvalidTableDefinition;}
@@ -3735,6 +3828,9 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.references(&definition);
                     try self.enforceability(&definition);
                     try self.pushConstraint(sink, definition);
+                } else if (self.mode == .standard and (self.rawWord("enforced") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")))) {
+                    // ENFORCED after a constraint that cannot take it.
+                    return self.syntaxMessage(at, "misplaced {s}ENFORCED clause", .{if (self.isWord("NOT")) "NOT " else ""});
                 } else if (self.mode == .standard and (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))) {
                     // After an unnamed column PRIMARY KEY: a deferrable
                     // primary key index is outside the subset.
@@ -3746,6 +3842,10 @@ pub fn Parser(comptime config: types.Config) type {
                     break;
                 }
             }
+            // Implicit inheritable NOT NULLs (SERIAL, identity, PRIMARY KEY)
+            // conflict with a NO INHERIT one.
+            if (column.not_null_no_inherit and (column.serial != 0 or saw_identity or column.primary_key))
+                return self.plainSyntaxMessage("conflicting NO INHERIT declarations for not-null constraints on column \"{s}\"", .{column_name});
             return column;
         }
 
@@ -3754,6 +3854,7 @@ pub fn Parser(comptime config: types.Config) type {
             const conditional = try self.ifNotExists();
             const reference = try self.qualifiedName();
             var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional };
+            self.table_ident = reference.name;
             if (self.mode == .standard) {
                 out.on_commit = try self.onCommit();
                 if (try self.takeWord("AS")) return self.createAs(out);

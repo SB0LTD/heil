@@ -7237,17 +7237,27 @@ pub fn Binder(comptime config: types.Config) type {
         /// and ALWAYS identities reject it (428C9) unless OVERRIDING SYSTEM
         /// VALUE; OVERRIDING USER VALUE replaces identity values with the
         /// default. Returns whether the value is used.
-        fn explicitValue(column: *const V.Column, overriding: ast.Overriding) Error!bool {
+        fn explicitValue(context: *const Context, column: *const V.Column, overriding: ast.Overriding) Error!bool {
             switch (column.default_kind) {
-                .generated => return error.GeneratedAlways,
+                .generated => return fail(context, error.GeneratedAlways).message("cannot insert a non-DEFAULT value into column \"{s}\"", .{column.name.slice()}).detail("Column \"{s}\" is a generated column.", .{column.name.slice()}).raise(),
                 .identity_always => {
                     if (overriding == .user) return false;
-                    if (overriding != .system) return error.GeneratedAlways;
+                    if (overriding != .system) return fail(context, error.GeneratedAlways).message("cannot insert a non-DEFAULT value into column \"{s}\"", .{column.name.slice()}).detail("Column \"{s}\" is an identity column defined as GENERATED ALWAYS.", .{column.name.slice()}).hint("Use OVERRIDING SYSTEM VALUE to override.", .{}).raise();
                 },
                 .identity_by_default => if (overriding == .user) return false,
                 else => {},
             }
             return true;
+        }
+
+        /// UPDATE of a GENERATED column or an ALWAYS identity to a value
+        /// other than DEFAULT (428C9, PostgreSQL's rewriteTargetListIU).
+        fn updateGeneratedCheck(context: *const Context, column: *const V.Column) Error!void {
+            switch (column.default_kind) {
+                .generated => return fail(context, error.GeneratedAlways).message("column \"{s}\" can only be updated to DEFAULT", .{column.name.slice()}).detail("Column \"{s}\" is a generated column.", .{column.name.slice()}).raise(),
+                .identity_always => return fail(context, error.GeneratedAlways).message("column \"{s}\" can only be updated to DEFAULT", .{column.name.slice()}).detail("Column \"{s}\" is an identity column defined as GENERATED ALWAYS.", .{column.name.slice()}).raise(),
+                else => {},
+            }
         }
 
         /// PostgreSQL's primary-key constraint name `<table>_pkey`, or the
@@ -7272,10 +7282,7 @@ pub fn Binder(comptime config: types.Config) type {
                     values[column] = assigned;
                     continue;
                 }
-                switch (entry.columns[column].default_kind) {
-                    .generated, .identity_always => return error.GeneratedAlways,
-                    else => {},
-                }
+                try updateGeneratedCheck(context, &entry.columns[column]);
                 try typeExpr(context, scope, assigned);
                 values[column] = try assignment(context, assigned, &entry.columns[column]);
             }
@@ -7430,6 +7437,24 @@ pub fn Binder(comptime config: types.Config) type {
                 out.len += part.len;
             }
             return out;
+        }
+
+        /// PostgreSQL's ChooseRelationName for an identity sequence:
+        /// `<table>_<column>_seq`, then with 1, 2, ... appended until free.
+        fn chooseIdentityName(context: *const Context, namespace: u32, table: V.Name, column: V.Name) Error!V.Name {
+            const base = try identityName(table, column);
+            var candidate = base;
+            var suffix: usize = 0;
+            while (context.catalog.findIn(namespace, candidate.slice(), context.snapshot) != null or indexNameTaken(context, namespace, candidate.slice())) {
+                suffix += 1;
+                var digits: [20]u8 = undefined;
+                const text = std.fmt.bufPrint(&digits, "{d}", .{suffix}) catch unreachable;
+                candidate = base;
+                if (text.len > config.name_bytes - candidate.len) return error.NameCapacity;
+                @memcpy(candidate.bytes[candidate.len..][0..text.len], text);
+                candidate.len += @intCast(text.len);
+            }
+            return candidate;
         }
 
         fn bindRowFields(context: *const Context, scope: *const Scope, id: u16) Error!void {
@@ -10696,7 +10721,7 @@ pub fn Binder(comptime config: types.Config) type {
                 while (item != none) : (position += 1) {
                     const next = context.node(item).next;
                     var converted = item;
-                    if (context.node(item).kind != .default_value and !try explicitValue(&entry.columns[out.mapping[position]], overriding)) {
+                    if (context.node(item).kind != .default_value and !try explicitValue(context, &entry.columns[out.mapping[position]], overriding)) {
                         context.node(item).kind = .default_value;
                     }
                     if (context.node(item).kind != .default_value) {
@@ -10737,7 +10762,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try insertIndirection(context, entry, targets, values[0..p.count], out.mapping[0..out.count], none, folded[0..out.count]);
                 for (folded[0..out.count], 0..) |id, slot| {
                     const column = out.mapping[slot];
-                    if (!try explicitValue(&entry.columns[column], overriding)) continue;
+                    if (!try explicitValue(context, &entry.columns[column], overriding)) continue;
                     context.node(id).next = none;
                     const empty: Scope = .{};
                     try typeExpr(context, &empty, id);
@@ -10748,7 +10773,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             for (0..p.count) |position| {
                 const column = out.mapping[position];
-                if (!try explicitValue(&entry.columns[column], overriding)) continue;
+                if (!try explicitValue(context, &entry.columns[column], overriding)) continue;
                 const id = try context.pool.add(.{ .kind = .column, .relation = 1, .column = @intCast(position), .ty = p.tys[position], .typmod = p.typmods[position] });
                 out.values[column] = try assignment(context, id, &entry.columns[column]);
             }
@@ -17475,7 +17500,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         switch (definition.default_kind) {
                             .identity_always, .identity_by_default, .mysql_auto_increment => {
-                                if (!integerColumn(column.data_type)) return error.TypeMismatch;
+                                if (!integerColumn(column.data_type)) return if (definition.default_kind == .mysql_auto_increment) error.TypeMismatch else fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
                                 if (definition.default_kind == .mysql_auto_increment and
                                     (create.inherits != null or create.like != null or create.partition_by != .none or
                                     (column.data_type != .integer32 and column.data_type != .integer))) return error.UnsupportedStatement;
@@ -17487,7 +17512,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 for (out.sequences[0..out.sequence_count]) |other| {
                                     if (types.same(other.name.slice(), seq_name.slice())) return error.TableExists;
                                 }
-                                out.sequences[out.sequence_count] = .{ .column = @intCast(index), .name = seq_name, .spec = try sequence.resolve(options) };
+                                out.sequences[out.sequence_count] = .{ .column = @intCast(index), .name = seq_name, .spec = try sequence.resolveDescribed(options, context.report, true) };
                                 out.sequence_count += 1;
                             },
                             // Type-checked now; evaluated per row.
@@ -17569,7 +17594,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (create.if_not_exists) return setBound(bound, .noop, .create_sequence);
                         return described;
                     }
-                    return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = try sequence.resolve(create.options) });
+                    return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = try sequence.resolveDescribed(create.options, context.report, false) });
                 },
                 .drop_sequence => {
                     const drop = statement.drop_sequence;
@@ -17731,10 +17756,7 @@ pub fn Binder(comptime config: types.Config) type {
                             out.values[column] = assigned;
                             continue;
                         }
-                        switch (entry.columns[column].default_kind) {
-                            .generated, .identity_always => return error.GeneratedAlways,
-                            else => {},
-                        }
+                        try updateGeneratedCheck(context, &entry.columns[column]);
                         try typeExpr(context, &scope, assigned);
                         out.values[column] = try assignment(context, assigned, &entry.columns[column]);
                     }
@@ -18077,6 +18099,34 @@ pub fn Binder(comptime config: types.Config) type {
         fn alterColumn(out: *const AlterTable, name: []const u8) ?usize {
             for (out.columns[0..out.count], 0..) |*column, index| if (types.same(column.name.slice(), name)) return index;
             return null;
+        }
+
+        /// The ALTER COLUMN target, or PostgreSQL's 42703 naming it.
+        fn alterColumnNamed(context: *const Context, out: *const AlterTable, ident: ast.Ident) Error!usize {
+            const name = toName(context, ident);
+            return alterColumn(out, name.slice()) orelse fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
+        }
+
+        /// PostgreSQL's "column ... is not an identity column" (55000).
+        fn notIdentity(context: *const Context, out: *const AlterTable, column: *const V.Column) Error {
+            return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not an identity column", .{ column.name.slice(), out.name.slice() }).raise();
+        }
+
+        /// SET / DROP DEFAULT of an identity or generated column (42601,
+        /// ATExecColumnDefault's messages).
+        fn defaultChangeCheck(context: *const Context, out: *const AlterTable, column: *const V.Column, dropping: bool) Error!void {
+            switch (column.default_kind) {
+                .none, .default => {},
+                .identity_always, .identity_by_default => {
+                    const builder = fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is an identity column", .{ column.name.slice(), out.name.slice() });
+                    return (if (dropping) builder.hint("Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.", .{}) else builder).raise();
+                },
+                .generated => {
+                    const builder = fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is a generated column", .{ column.name.slice(), out.name.slice() });
+                    return (if (dropping) builder.hint("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.", .{}) else builder).raise();
+                },
+                else => return error.Syntax,
+            }
         }
 
         fn removeConstraint(out: *AlterTable, index: usize) void {
@@ -18713,10 +18763,10 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
                 .set_default => |*set| {
-                    const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, set.column);
                     const column = &out.columns[position];
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
-                    if (column.default_kind != .none and column.default_kind != .default) return error.Syntax;
+                    try defaultChangeCheck(context, out, column, false);
                     const text = set.expression.slice(context.source);
                     if (text.len > config.text_bytes) return error.TextCapacity;
                     var candidate = column.*;
@@ -18729,31 +18779,36 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_identity => |*definition| {
                     if (context.dialect != .postgres or alter.actions.len != 1 or
                         entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                    const position = alterColumn(out, toName(context, definition.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, definition.column);
                     const column = &out.columns[position];
-                    if (!column.not_null or column.default_kind != .none) return error.ObjectNotInPrerequisiteState;
-                    if (!integerColumn(column.data_type)) return error.TypeMismatch;
+                    if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
+                    if (!column.not_null) return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" must be declared NOT NULL before identity can be added", .{ column.name.slice(), out.name.slice() }).raise();
+                    switch (column.default_kind) {
+                        .identity_always, .identity_by_default => return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is already an identity column", .{ column.name.slice(), out.name.slice() }).raise(),
+                        .none => {},
+                        else => return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" already has a default value", .{ column.name.slice(), out.name.slice() }).raise(),
+                    }
                     const name = if (definition.name) |reference| blk: {
                         if (reference.schema) |schema| {
                             if (try qualifierNamespace(context, schema) != entry.namespace) return error.InvalidTableDefinition;
                         }
                         break :blk toName(context, reference.name);
-                    } else try identityName(entry.name, column.name);
+                    } else try chooseIdentityName(context, entry.namespace, entry.name, column.name);
                     if (indexNameTaken(context, entry.namespace, name.slice())) return error.TableExists;
                     var options = definition.options;
                     if (options.type_oid == 0) options.type_oid = types.typeOid(column.data_type);
-                    out.identity = .{ .column = @intCast(position), .name = name, .spec = try sequence.resolve(options) };
+                    out.identity = .{ .column = @intCast(position), .name = name, .spec = try sequence.resolveDescribed(options, context.report, true) };
                     column.default_kind = if (definition.always) .identity_always else .identity_by_default;
                 },
                 .drop_default => |ident| {
-                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, ident);
                     const column = &out.columns[position];
-                    if (column.default_kind != .none and column.default_kind != .default) return error.Syntax;
+                    try defaultChangeCheck(context, out, column, true);
                     column.default_kind = .none;
                     column.expression = .{};
                 },
                 .set_not_null => |ident| {
-                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, ident);
                     try setNotNull(context, alter.only, &context.tables[found.slot], out, position, null, false, .set);
                 },
                 .add_not_null => |*element| {
@@ -18793,7 +18848,7 @@ pub fn Binder(comptime config: types.Config) type {
                     column.not_null_no_inherit = !change.inherit;
                 },
                 .drop_not_null => |ident| {
-                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, ident);
                     // A member loses what only the root's constraint gave it.
                     if (context.family_target != null) {
                         dropMemberNotNull(context, entry, context.tables[found.slot].oid, out, position);
@@ -18804,11 +18859,11 @@ pub fn Binder(comptime config: types.Config) type {
                         if (parentsGiveNotNull(context, S.parentsOf(entry, &parent_oids), out.columns[position].name.slice()))
                             return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ notNullName(out.name, &out.columns[position]).slice(), out.name.slice() }).raise();
                     }
-                    if (inPrimaryKey(out, position)) return error.InvalidTableDefinition;
                     switch (out.columns[position].default_kind) {
-                        .identity_always, .identity_by_default => return error.Syntax,
+                        .identity_always, .identity_by_default => return fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is an identity column", .{ out.columns[position].name.slice(), out.name.slice() }).raise(),
                         else => {},
                     }
+                    if (inPrimaryKey(out, position)) return fail(context, error.InvalidTableDefinition).message("column \"{s}\" is in a primary key", .{out.columns[position].name.slice()}).raise();
                     clearNotNull(out, position);
                 },
                 .legacy_attribute_options => {},
@@ -18992,41 +19047,52 @@ pub fn Binder(comptime config: types.Config) type {
                 // ddl-dml (wave 4): identity and generated columns. A column
                 // of another kind is 55000 (IF EXISTS: nothing to do).
                 .set_generated => |*set| {
-                    const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, set.column);
                     const column = &out.columns[position];
                     switch (column.default_kind) {
                         .identity_always, .identity_by_default => column.default_kind = if (set.always) .identity_always else .identity_by_default,
-                        else => return error.ObjectNotInPrerequisiteState,
+                        else => return notIdentity(context, out, column),
                     }
                 },
                 .drop_identity => |*drop| {
-                    const position = alterColumn(out, toName(context, drop.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, drop.column);
                     const column = &out.columns[position];
                     switch (column.default_kind) {
                         .identity_always, .identity_by_default => {},
-                        else => if (drop.if_exists) continue else return error.ObjectNotInPrerequisiteState,
+                        else => if (drop.if_exists) {
+                            skipNotice(context, "00000", "column \"{s}\" of relation \"{s}\" is not an identity column, skipping", .{ column.name.slice(), out.name.slice() });
+                            continue;
+                        } else return notIdentity(context, out, column),
                     }
                     if (out.drop_identity != null or entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
                     column.default_kind = .none;
                     out.drop_identity = @intCast(position);
                 },
                 .drop_expression => |*drop| {
-                    const position = alterColumn(out, toName(context, drop.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, drop.column);
                     const column = &out.columns[position];
                     if (column.default_kind != .generated) {
-                        if (drop.if_exists) continue;
-                        return error.ObjectNotInPrerequisiteState;
+                        if (drop.if_exists) {
+                            skipNotice(context, "00000", "column \"{s}\" of relation \"{s}\" is not a generated column, skipping", .{ column.name.slice(), out.name.slice() });
+                            continue;
+                        }
+                        return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not a generated column", .{ column.name.slice(), out.name.slice() }).raise();
                     }
+                    // PostgreSQL's ATPrepDropExpression, then the virtual
+                    // check of ATExecDropExpression.
+                    if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / DROP EXPRESSION must be applied to child tables too", .{}).raise();
+                    if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop generation expression from inherited column", .{}).raise();
                     // A virtual column has no stored values to keep.
-                    if (column.virtual or entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    if (column.virtual) return fail(context, error.UnsupportedStatement).message("ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns", .{}).detail("Column \"{s}\" of relation \"{s}\" is a virtual generated column.", .{ column.name.slice(), out.name.slice() }).raise();
+                    if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
                     column.default_kind = .none;
                     column.expression = .{};
                 },
                 .restart_identity => |*restart| {
-                    const position = alterColumn(out, toName(context, restart.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, restart.column);
                     switch (out.columns[position].default_kind) {
                         .identity_always, .identity_by_default => {},
-                        else => return error.ObjectNotInPrerequisiteState,
+                        else => return notIdentity(context, out, &out.columns[position]),
                     }
                     if (out.restart_identity != null) return error.UnsupportedStatement;
                     out.restart_identity = @intCast(position);
@@ -19092,7 +19158,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
                         named = true;
-                        if (constraint.kind != .foreign) return error.WrongObjectType;
+                        if (constraint.kind != .foreign) return fail(context, error.WrongObjectType).message("cannot alter enforceability of constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
                         if (constraint.not_enforced == !alter_enforced.enforced) break;
                         constraint.not_enforced = !alter_enforced.enforced;
                         if (alter_enforced.enforced) {
@@ -19101,7 +19167,11 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         break;
                     }
-                    if (!named) return error.UndefinedObject;
+                    if (!named) {
+                        const pkey = objectName(out.name.slice(), "", "pkey");
+                        if (entry.primary_column != null and types.same(pkey.slice(), name.slice())) return fail(context, error.WrongObjectType).message("cannot alter enforceability of constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
+                        return fail(context, error.UndefinedObject).message("constraint \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
+                    }
                 },
                 // Views only (bindAlterView); rejected above for tables.
                 .set_schema, .view_options => return error.UnsupportedStatement,
@@ -20699,7 +20769,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 if (context.node(item).kind == .default_value) {
                                     bound.values[column] = item;
                                 } else {
-                                    if (!try explicitValue(&entry.columns[column], .none)) {
+                                    if (!try explicitValue(context, &entry.columns[column], .none)) {
                                         bound.values[column] = none;
                                     } else {
                                         try typeExpr(context, &scope, item);

@@ -13,6 +13,8 @@ const Error = types.Error;
 
 /// Absent child / end of a sibling list.
 pub const none: u16 = 0xffff;
+/// Bytes of a grammar-raised message (Pool.parse_message).
+pub const parse_message_bytes = 192;
 
 pub const Span = struct {
     start: usize = 0,
@@ -834,7 +836,9 @@ pub const domain_constraints: usize = 16;
 pub fn Ast(comptime config: types.Config) type {
     return struct {
         /// What a syntax error was found at (scan.l / gram.y messages).
-        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment,
+            /// gram.y / parse analysis raised its own 42601 text (`parse_message`).
+            message };
 
         /// Operands a chain of AND, of OR, or of binary operators of one
         /// precedence may have and still parse as the left-deep tree it
@@ -911,6 +915,11 @@ pub fn Ast(comptime config: types.Config) type {
             syntax_start: usize = 0,
             syntax_end: usize = 0,
             syntax_kind: SyntaxKind = .none,
+            /// The text of a `.message` syntax failure (tableddl lane):
+            /// PostgreSQL's wording for a 42601 the grammar reports itself.
+            parse_message: [parse_message_bytes]u8 = undefined,
+            parse_message_len: u16 = 0,
+            parse_message_positioned: bool = true,
             /// Column-name lists of the statement (Config.statement_lists):
             /// CREATE TABLE AS, view, CTE, INSERT, COPY, ON CONFLICT and
             /// MERGE INSERT columns, constraint keys and referenced

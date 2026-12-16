@@ -18458,7 +18458,7 @@ pub fn Database(comptime config: Config) type {
                 tx.fresh = tx.write_len == tx.subs[tx.sub_len - 1].write_start;
                 return self.park(slot, waits);
             }
-            const altered = try sequence_module.alter(seq.spec, seq.last_value, options);
+            const altered = try sequence_module.alterDescribed(seq.spec, seq.last_value, options, self.messageReport(), false);
             if (ownership) |dependency| {
                 var latest = snap;
                 latest.csn = self.csn;
@@ -19302,7 +19302,8 @@ pub fn Database(comptime config: Config) type {
             // in a READ ONLY transaction (PostgreSQL, F531).
             const temporary = self.temporaryNamespace(seq.namespace);
             // nextval/setval write the sequence: 25006 in a READ ONLY transaction.
-            if (kind != .currval and tx.active and tx.read_only and !temporary) return error.ReadOnlyTransaction;
+            if (kind != .currval and tx.active and tx.read_only and !temporary)
+                return self.raiseWith(error.ReadOnlyTransaction).message("cannot execute {s}() in a read-only transaction", .{if (kind == .setval) "setval" else "nextval"}).raise();
             if (kind != .currval and seq.pending_drop and seq.creator != self.seq_slot and self.active(seq.creator)) {
                 // Another transaction is replacing or dropping it: wait, as
                 // nextval/setval wait for PostgreSQL's sequence lock.
@@ -19335,6 +19336,8 @@ pub fn Database(comptime config: Config) type {
                 .currval => return session.currval(seq.oid) orelse
                     self.raiseWith(error.SequenceNotReady).message("currval of sequence \"{s}\" is not yet defined in this session", .{seq.name.slice()}).raise(),
                 .setval => {
+                    if (amount < seq.spec.min or amount > seq.spec.max)
+                        return self.raiseWith(error.NumericValueOutOfRange).message("setval: value {d} is out of bounds for sequence \"{s}\" ({d}..{d})", .{ amount, seq.name.slice(), seq.spec.min, seq.spec.max }).raise();
                     try Q.set(seq, amount, called);
                     session.forget(seq.oid);
                     if (!temporary) {
@@ -33192,6 +33195,13 @@ pub fn Database(comptime config: Config) type {
             return self.messages.begin(err);
         }
 
+        /// The statement's report with its storage attached (a callee that
+        /// describes its own failures fills it).
+        fn messageReport(self: *Self) *messages.Report {
+            self.messageStorage();
+            return &self.messages;
+        }
+
         fn messageStorage(self: *Self) void {
             self.messages.bytes = &self.message_storage;
             self.messages.scratch = &self.message_scratch;
@@ -33324,13 +33334,15 @@ pub fn Database(comptime config: Config) type {
         pub fn describeSyntax(out: *messages.Report, pool: *const A.Pool, source: []const u8) void {
             if (pool.syntax_kind == .none or pool.syntax_start > source.len) return;
             const near = source[pool.syntax_start..@min(@max(pool.syntax_end, pool.syntax_start), source.len)];
-            const builder = out.begin(error.Syntax).position(pool.syntax_start);
+            const plain = pool.syntax_kind == .message and !pool.parse_message_positioned;
+            const builder = if (plain) out.begin(error.Syntax) else out.begin(error.Syntax).position(pool.syntax_start);
             _ = switch (pool.syntax_kind) {
                 .end_of_input => builder.message("syntax error at end of input", .{}),
                 .unterminated_string => builder.message("unterminated quoted string at or near \"{s}\"", .{near}),
                 .unterminated_identifier => builder.message("unterminated quoted identifier at or near \"{s}\"", .{near}),
                 .unterminated_dollar => builder.message("unterminated dollar-quoted string at or near \"{s}\"", .{near}),
                 .unterminated_comment => builder.message("unterminated /* comment at or near \"{s}\"", .{near}),
+                .message => builder.message("{s}", .{pool.parse_message[0..pool.parse_message_len]}),
                 else => builder.message("syntax error at or near \"{s}\"", .{near}),
             };
         }
