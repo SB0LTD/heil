@@ -2241,7 +2241,20 @@ fn settingFlags() !void {
     // contract (this workspace holds 128 rows).
 }
 
+/// pg_class.relfilenode: a relation with storage has its own OID as its
+/// file number, a view none.
+fn relationFileNodes() !void {
+    try run("CREATE TABLE rfn_t (a INTEGER PRIMARY KEY)");
+    try run("CREATE VIEW rfn_v AS SELECT a FROM rfn_t");
+    try run("CREATE SEQUENCE rfn_s");
+    try expect("SELECT relname, relfilenode = oid, relfilenode = 0 FROM pg_class WHERE relname IN ('rfn_t', 'rfn_v', 'rfn_s', 'rfn_t_pkey') ORDER BY relname", "rfn_s|t|f;rfn_t|t|f;rfn_t_pkey|t|f;rfn_v|f|t");
+    try run("DROP VIEW rfn_v");
+    try run("DROP TABLE rfn_t");
+    try run("DROP SEQUENCE rfn_s");
+}
+
 pub fn main() !void {
+    try relationFileNodes();
     try settingFlags();
     try eventTriggers();
     try regTypes();

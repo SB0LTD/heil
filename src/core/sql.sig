@@ -20477,7 +20477,12 @@ pub fn Database(comptime config: Config) type {
                 intCell(properties.row_type), intCell(properties.owner),
                 intCell(switch (kind) { 'i' => if (access == catalog_module.hash_access_method) 6 else 1, 'S' => 1, else => 0 }),
                 .{ .float4 = switch (kind) { 'i' => 0, 'S' => 1, else => -1 } },
-                intCell(0), intCell(0), intCell(0), intCell(0), properties.acl, properties.reloptions,
+                intCell(0), intCell(0), intCell(0), intCell(0),
+                // relfilenode: a relation with storage keeps its own OID as
+                // its file number; views, partitioned tables and indexes
+                // and composite types have none.
+                intCell(switch (kind) { 'r', 'i', 'S', 'm', 't' => oid, else => 0 }),
+                properties.acl, properties.reloptions,
             });
         }
 

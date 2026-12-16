@@ -867,6 +867,7 @@ const pg_class_columns = [_]ViewColumn{
     col("reltoastrelid", .oid), col("relam", .oid), col("relispopulated", .boolean), col("relpartbound", .text),
     col("reltype", .oid), col("relowner", .oid), col("relpages", .int4), col("reltuples", .float4),
     col("relallvisible", .int4), col("relallfrozen", .int4), col("relfrozenxid", .xid), col("relminmxid", .xid),
+    col("relfilenode", .oid),
     col("relacl", types.arrayType(.aclitem).?), col("reloptions", types.arrayType(.text).?),
 };
 pub const pg_class_acl_column = pg_class_columns.len - 2;
