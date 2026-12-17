@@ -392,6 +392,27 @@ pub fn Parser(comptime config: types.Config) type {
             dest.explain = null;
             if (options.mode != .standard or !try self.takeRaw("explain")) return self.statementInto(&dest.command);
             const explain = try self.explainOptions();
+            // EXPLAIN DECLARE name ... CURSOR FOR query (ExplainOneUtility):
+            // the cursor's query; no cursor is declared.
+            if (self.rawWord("declare")) {
+                try self.advance();
+                _ = try self.identifier();
+                while (true) {
+                    if ((try self.takeRaw("binary")) or (try self.takeRaw("insensitive")) or (try self.takeRaw("asensitive")) or (try self.takeRaw("scroll"))) continue;
+                    if (try self.takeWord("NO")) {
+                        if (!try self.takeRaw("scroll")) return error.Syntax;
+                        continue;
+                    }
+                    break;
+                }
+                if (!try self.takeRaw("cursor")) return error.Syntax;
+                if (self.isWord("WITH") or self.rawWord("without")) {
+                    try self.advance();
+                    if (!try self.takeRaw("hold")) return error.Syntax;
+                }
+                if (!try self.takeWord("FOR")) return error.Syntax;
+                if (!(self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE"))) return error.Syntax;
+            }
             if (!self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
             try self.statementInto(&dest.command);
             const root = switch (dest.command) {
