@@ -573,22 +573,44 @@ pub fn Explain(comptime config: types.Config) type {
             };
         }
 
+        /// The partition key's only column (a single-column key), or null
+        /// for multi-column and expression keys (#461's partition keys).
+        fn singleKeyColumn(part: *const S.Partition) ?u16 {
+            if (part.key_count != 1 or part.keys[0] == S.expression_key) return null;
+            return @intCast(part.keys[0]);
+        }
+
+        /// A single-column RANGE bound's lower and upper integer values
+        /// (null: MINVALUE / MAXVALUE or not an integer).
+        fn rangeInts(part: *const S.Partition) struct { lo: ?i64, hi: ?i64 } {
+            if (part.bound != .range or part.count != 2) return .{ .lo = null, .hi = null };
+            var datums: [2]V.Cell = undefined;
+            _ = part.values(&datums);
+            return .{
+                .lo = if (part.kinds[0] != 0) null else cellInt(&datums[0]),
+                .hi = if (part.kinds[1] != 0) null else cellInt(&datums[1]),
+            };
+        }
+
         /// A partition's sort position: its range's lower bound, its list's
-        /// least value; the default partition last.
+        /// least value, its hash remainder; the default partition last.
         fn boundKey(self: *const Self, slot: usize) i64 {
             const part = &self.tables[slot].partition;
             switch (part.bound) {
                 .range => {
-                    if (part.unbounded & 1 != 0) return std.math.minInt(i64);
-                    return cellInt(&part.values[0]) orelse 0;
+                    if (part.kinds[0] == 1) return std.math.minInt(i64);
+                    return cellInt(&part.value(0)) orelse 0;
                 },
                 .list => {
                     var least: i64 = std.math.maxInt(i64) - 1;
-                    for (part.values[0..@min(part.count, part.values.len)]) |*v| {
+                    var datums: [S.partition_values]V.Cell = undefined;
+                    const n = part.values(&datums);
+                    for (datums[0..n]) |*v| {
                         if (cellInt(v)) |x| least = @min(least, x);
                     }
                     return least;
                 },
+                .hash => return part.remainder,
                 .default => return std.math.maxInt(i64),
                 .none => return 0,
             }
@@ -651,7 +673,7 @@ pub fn Explain(comptime config: types.Config) type {
         fn pruned(self: *const Self, js: *const JoinState, r: u8, slot: usize, root: usize) bool {
             const parent = &self.tables[root];
             if (parent.relkind != 'p' or parent.partition.strategy == .none) return false;
-            const key: u16 = @intCast(parent.partition.key);
+            const key: u16 = singleKeyColumn(&parent.partition) orelse return false;
             const part = &self.tables[self.topMember(slot, root)].partition;
             for (js.restrict[0..js.restrict_count]) |*rs| {
                 if (rs.rel != r) continue;
@@ -676,8 +698,9 @@ pub fn Explain(comptime config: types.Config) type {
                 const v = self.constInt(value) orelse continue;
                 switch (part.bound) {
                     .range => {
-                        const lo: ?i64 = if (part.unbounded & 1 != 0) null else cellInt(&part.values[0]);
-                        const hi: ?i64 = if (part.unbounded & 2 != 0) null else cellInt(&part.values[1]);
+                        const bounds = rangeInts(part);
+                        const lo = bounds.lo;
+                        const hi = bounds.hi;
                         switch (op) {
                             .eq => {
                                 if (lo != null and v < lo.?) return true;
@@ -692,7 +715,9 @@ pub fn Explain(comptime config: types.Config) type {
                     },
                     .list => if (op == .eq) {
                         var found = false;
-                        for (part.values[0..@min(part.count, part.values.len)]) |*cell| {
+                        var datums: [S.partition_values]V.Cell = undefined;
+                        const listed = part.values(&datums);
+                        for (datums[0..listed]) |*cell| {
                             if (cellInt(cell)) |x| {
                                 if (x == v) found = true;
                             } else found = true;
@@ -762,8 +787,10 @@ pub fn Explain(comptime config: types.Config) type {
             rel.tuples = tuples;
             rel.sel = 1;
             if (any and single_level and self.tables[root].relkind == 'p' and self.tables[root].partition.strategy != .none) {
-                rel.scheme = scheme | 1;
-                rel.part_col = @intCast(self.tables[root].partition.key);
+                if (singleKeyColumn(&self.tables[root].partition)) |column| {
+                    rel.scheme = scheme | 1;
+                    rel.part_col = column;
+                }
             }
         }
 
