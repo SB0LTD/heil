@@ -1852,7 +1852,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// Base rows a plan's output rows can carry for an enclosing
         /// locking clause (54001 beyond).
         pub const lock_carry_capacity = 2 * config.relations;
-        pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed };
+        /// `subquery`: the body's own WITH list is binding (a reference
+        /// there is inside a subquery).
+        pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed, subquery };
 
         pub const CteDef = struct {
             name: V.Name = .{},
@@ -16219,6 +16221,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .none => return,
                 .non_recursive => return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
                 .malformed => return fail(context, error.InvalidRecursion).message("recursive query \"{s}\" does not have the form non-recursive-term UNION [ALL] recursive-term", .{name}).raise(),
+                .subquery => return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise(),
                 .recursive => {},
             }
             if (plans.sublink_depth > def.sublink_base) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
@@ -16519,9 +16522,17 @@ pub fn Binder(comptime config: types.Config) type {
                 try recursiveClauses(context, body);
                 // The body's own WITH list (`WITH s AS (...) a UNION ALL b`)
                 // binds first; both terms see it.
-                var body_env: CteEnv = .{ .parent = local, .outer_scope = parent };
+                // A reference to the query itself there is one from inside
+                // a subquery (42P19).
+                var outer_self = local.*;
+                outer_self.ids[outer_self.count] = id;
+                outer_self.count += 1;
+                var body_env: CteEnv = .{ .parent = &outer_self, .outer_scope = parent };
                 const base: *const CteEnv = if (body.cte_count != 0) blk: {
+                    plans.ctes[id].binding = .subquery;
                     for (body.ctes[0..body.cte_count]) |*inner| try bindCte(context, body, inner, parent, &body_env);
+                    plans.ctes[id].binding = .none;
+                    body_env.parent = local;
                     break :blk &body_env;
                 } else local;
                 const plan_id = try newPlan(context);
@@ -21571,13 +21582,19 @@ pub fn Binder(comptime config: types.Config) type {
         /// Row-security quals of an UPDATE / DELETE target: bound without
         /// recording column reads (PostgreSQL's security quals need no
         /// SELECT), then AND-ed before the statement's WHERE.
-        fn withSecurity(context: *const Context, scope: *const Scope, where: u16, security: u16) Error!u16 {
+        fn withSecurity(context: *const Context, scope: *Scope, where: u16, security: u16) Error!u16 {
             if (security == none) return where;
             var exempt = context.*;
             exempt.column_reads = null;
-            const quals = try bindWhere(&exempt, scope, security);
-            if (where == none) return quals;
-            return context.pool.add(.{ .kind = .and_op, .a = quals, .b = where, .ty = .boolean });
+            // The target's policies read the target only: an UPDATE FROM /
+            // DELETE USING item sharing a column name is out of their reach.
+            const saved = scope.rel_count;
+            scope.rel_count = 1;
+            const quals = bindWhere(&exempt, scope, security);
+            scope.rel_count = saved;
+            const bound = try quals;
+            if (where == none) return bound;
+            return context.pool.add(.{ .kind = .and_op, .a = bound, .b = where, .ty = .boolean });
         }
 
         inline fn setBound(bound: *Bound, comptime kind: std.meta.Tag(Bound), payload: @FieldType(Bound, @tagName(kind))) void {
