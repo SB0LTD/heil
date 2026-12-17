@@ -1241,7 +1241,42 @@ pub fn Binder(comptime config: types.Config) type {
             /// Set-returning calls may appear (one select-list target): the
             /// count of those seen (wave 4 text-json).
             set_calls: ?*u8 = null,
+            /// The clause being bound, for the refusal of a set-returning
+            /// call outside a select list (round 2, routines lane).
+            srf_clause: SrfClause = .none,
         };
+
+        /// The clauses PostgreSQL names when it refuses a set-returning
+        /// call (check_srf_call_placement).
+        pub const SrfClause = enum(u8) { none, from, update, returning, values, limit, offset };
+
+        /// The clause of `scope` (or of an enclosing scope of its query
+        /// block) that set-returning calls are refused in.
+        fn srfClause(scope: *const Scope) SrfClause {
+            var at: ?*const Scope = scope;
+            while (at) |current| : (at = current.parent) {
+                if (current.srf_clause != .none) return current.srf_clause;
+                const up = current.parent orelse break;
+                if (up.plan != current.plan) break;
+            }
+            return .none;
+        }
+
+        /// Where set-returning call `n` is counted, or its refusal (0A000)
+        /// in PostgreSQL's words when the clause is known.
+        fn setCallSlot(context: *const Context, scope: *const Scope, n: *const ast.Node) Error!*u8 {
+            if (scope.set_calls) |seen| return seen;
+            const at = identStart(n.name);
+            return switch (srfClause(scope)) {
+                .none => error.UnsupportedStatement,
+                .from => failAt(context, error.UnsupportedStatement, at).message("set-returning functions must appear at top level of FROM", .{}).raise(),
+                .update => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in UPDATE", .{}).raise(),
+                .returning => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in RETURNING", .{}).raise(),
+                .values => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in VALUES", .{}).raise(),
+                .limit => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in LIMIT", .{}).raise(),
+                .offset => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in OFFSET", .{}).raise(),
+            };
+        }
 
         pub const SortKey = struct { column: u16, descending: bool, nulls_first: bool };
 
@@ -3053,7 +3088,7 @@ pub fn Binder(comptime config: types.Config) type {
             const subscripts = types.same(name.slice(), "generate_subscripts");
             if (!series and !unnest and !subscripts) return false;
             if (n.window != none) return error.WindowingError;
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             if (series) {
                 const kind = try bindSeriesArguments(context, scope, n);
                 n.ty = kind.ty;
@@ -3082,7 +3117,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.qualifier.len == 0 or !types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
             if (!types.same(toName(context, n.name).slice(), "_pg_expandarray")) return false;
             if (n.window != none) return error.WindowingError;
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             if (n.star or n.distinct or n.c != none or n.order != none or n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
             try typeExpr(context, scope, n.b);
             const argument = context.node(n.b).ty;
@@ -3103,7 +3138,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// privilege_type text, is_grantable bool), one per privilege.
         fn aclExplodeCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
             if (n.window != none) return error.WindowingError;
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             if (n.star or n.distinct or n.c != none or n.order != none or n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
             try typeExpr(context, scope, n.b);
             // Not planned NULL: aclexplode(NULL) is no row, not a NULL one.
@@ -4970,7 +5005,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.kind != .function or n.func != .routine or !n.boolean) return;
             const node_id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
             if (context.table_function == node_id) return;
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             seen.* +|= 1;
         }
 
@@ -5113,7 +5148,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // record-returning forms belong in FROM.
                     try typeJsonSetCall(context, scope, n, f);
                     if (!JS.returnsSet(f) or JS.shape(f) == .coldef or JS.shape(f) == .composite) return error.UnsupportedStatement;
-                    const seen = scope.set_calls orelse return error.UnsupportedStatement;
+                    const seen = try setCallSlot(context, scope, n);
                     seen.* +|= 1;
                     return;
                 }
@@ -5692,7 +5727,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr => {
                     if (ast.setFunction(n.func)) {
                         // Only inside a select-list target (exec expands it).
-                        const seen = scope.set_calls orelse return error.UnsupportedStatement;
+                        const seen = try setCallSlot(context, scope, n);
                         seen.* +|= 1;
                     }
                     try typeRegexFunction(context, n, count);
@@ -5701,7 +5736,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => try typeTextSearchUtility(context, n, count),
                 .json_query_function, .is_json, .json_constructor => return error.UnsupportedStatement, // bound before the arguments
                 .jsonb_path_query => {
-                    const seen = scope.set_calls orelse return error.UnsupportedStatement;
+                    const seen = try setCallSlot(context, scope, n);
                     seen.* +|= 1;
                     try typeJsonFunction(context, n, count);
                 },
@@ -10758,6 +10793,7 @@ pub fn Binder(comptime config: types.Config) type {
             var out: Returning = .{ .output = list.output };
             if (list.targets.len == 0) return out;
             var scope = tableScope(context, index);
+            scope.srf_clause = .returning;
             if (table_alias) |name| {
                 scope.rels[0].name = toName(context, name);
                 scope.rels[0].aliased = true;
@@ -13851,7 +13887,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindValuesBlock(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
             const id = try newPlan(context);
-            var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env };
+            var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .srf_clause = .values };
             const width = q.count;
             var targets: [config.columns]ast.Type = @splat(.unknown);
             var typmods: [config.columns]i32 = @splat(-1);
@@ -14316,6 +14352,7 @@ pub fn Binder(comptime config: types.Config) type {
                 inner.aggregates = false;
                 inner.windows = false;
                 inner.saw_aggregate = null;
+                inner.srf_clause = if (is_limit) .limit else .offset;
                 try typeExpr(context, &inner, id);
                 if (referencesLevel(context, id, 0)) return error.InvalidColumnReference;
                 // A correlated sublink would need this level's row (0A000).
@@ -15740,7 +15777,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.node(item.function).func == .xmltable) return bindXmlTable(context, scope, item, env);
             const plans = plansOf(context);
             const id = try newPlan(context);
-            var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
+            var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env, .srf_clause = .from };
             const call = context.node(item.function);
             if (call.window != none) return error.WindowingError;
             const name = toName(context, item.name);
@@ -18331,7 +18368,9 @@ pub fn Binder(comptime config: types.Config) type {
                             .generated, .identity_always => return error.GeneratedAlways,
                             else => {},
                         }
+                        scope.srf_clause = .update;
                         try typeExpr(context, &scope, assigned);
+                        scope.srf_clause = .none;
                         out.values[column] = try assignment(context, assigned, &entry.columns[column]);
                     }
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security);

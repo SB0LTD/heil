@@ -883,6 +883,14 @@ pub fn main() !void {
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(10, 13)) WITH ORDINALITY AS t(a, b, o)", "1|10|1;2|11|2;NULL|12|3;NULL|13|4");
+    // Set-returning calls outside a select list name their clause (tsrf).
+    try failsWith("UPDATE tc SET v = generate_series(4, 9)", error.UnsupportedStatement, "set-returning functions are not allowed in UPDATE");
+    try failsWith("INSERT INTO tc VALUES (1) RETURNING generate_series(1, 3)", error.UnsupportedStatement, "set-returning functions are not allowed in RETURNING");
+    try failsWith("VALUES (1, generate_series(1, 2))", error.UnsupportedStatement, "set-returning functions are not allowed in VALUES");
+    try failsWith("SELECT 1 LIMIT generate_series(1, 3)", error.UnsupportedStatement, "set-returning functions are not allowed in LIMIT");
+    try failsWith("SELECT 1 OFFSET generate_series(1, 3)", error.UnsupportedStatement, "set-returning functions are not allowed in OFFSET");
+    try failsWith("SELECT * FROM generate_series(1, generate_series(1, 3))", error.UnsupportedStatement, "set-returning functions must appear at top level of FROM");
+    try expect("SELECT 1 LIMIT (SELECT count(*) FROM (SELECT generate_series(1, 3)) s)", "1");
     try expect("SELECT b, a FROM ROWS FROM (unnest(ARRAY['x', 'y', 'z']), generate_series(1, 2)) AS t(a, b) WHERE a <> 'x'", "2|y;NULL|z");
     try expect("SELECT x, t.* FROM (VALUES (1), (2)) v(x), LATERAL ROWS FROM (generate_series(1, x), generate_series(5, 5)) AS t(a, b) ORDER BY 1, 2", "1|1|5;2|1|5;2|2|NULL");
     // STRICT INTO: P0003 with exec_stmt_execsql's HINT; P0002 without.
