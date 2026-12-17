@@ -18798,7 +18798,12 @@ pub fn Database(comptime config: Config) type {
                 },
                 .language => {
                     if (name.has_schema) return error.Syntax;
-                    targets[index] = .{ .language = try languageOid(objectName(source, name.name).slice(), true) };
+                    const language = objectName(source, name.name).slice();
+                    // ExecGrant_Language: internal and c are untrusted (42809).
+                    if (types.same(language, "internal") or types.same(language, "c"))
+                        return self.raiseWith(error.WrongObjectType).message("language \"{s}\" is not trusted", .{language})
+                            .detail("GRANT and REVOKE are not allowed on untrusted languages, because only superusers can use untrusted languages.", .{}).raise();
+                    targets[index] = .{ .language = try languageOid(language, true) };
                 },
                 .all_tables, .all_sequences => {
                     if (name.has_schema) return error.Syntax;
@@ -38179,7 +38184,8 @@ pub fn Database(comptime config: Config) type {
             // CreateFunction: USAGE on a trusted language (privileges lane).
             var language_view = snap;
             language_view.csn = self.csn;
-            if (!self.languageUsage(self.session.role, if (definition.language == 1) CO.language_plpgsql else CO.language_sql, language_view)) return error.InsufficientPrivilege;
+            const language_oid = if (definition.language == 1) CO.language_plpgsql else CO.language_sql;
+            if (!self.languageUsage(self.session.role, language_oid, language_view)) return self.denied("permission denied for language {s}", .{languageName(language_oid)});
             var built: RC.Routine = .{};
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
