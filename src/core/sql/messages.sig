@@ -628,7 +628,10 @@ pub const Notice = struct {
     /// Raised while the statement was parsed (before a query's rows are
     /// described: PostgreSQL sends it ahead of RowDescription).
     parse_time: bool = false,
+    /// Statement position + 1 (0: none; scan.l's warnings).
+    position: u32 = 0,
 };
+
 
 /// Notices a statement's binding decided on (IF [NOT] EXISTS skips), sent
 /// when the statement runs: at most `entries`, with `capacity` bytes of

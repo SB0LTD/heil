@@ -5519,9 +5519,10 @@ pub fn Database(comptime config: Config) type {
         /// fails the batch after checking later statements for syntax errors.
         pub fn preflightPostgresBatch(self: *Self, source: []const u8) Error!usize {
             for (source) |byte| if (byte == 0) return error.Syntax;
-            var statements: PostgresStatements = .{ .source = source };
+            var statements: PostgresStatements = .{ .source = source, .standard_conforming_strings = !self.session.nonstandard_strings };
             var count: usize = 0;
             var unsupported = false;
+
             self.clearMessages();
             while (try statements.next()) |part| {
                 count += 1;
@@ -5683,7 +5684,8 @@ pub fn Database(comptime config: Config) type {
             var top: *P.Parsed = &own_top;
             const outer_pool = self.workspace.override;
             defer self.releasePreparsed(outer_pool);
-            const parse_options: parser_module.Options = .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() };
+            const parse_options: parser_module.Options = .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit(), .standard_strings = !self.session.nonstandard_strings };
+            if (!routine and !options.@"resume" and self.session.nonstandard_strings) self.nonstandardStringWarnings(slot, source);
             if (routine) {
                 own_top = .{ .command = .{ .control = .commit } };
             } else if (if (options.@"resume") null else self.takePreparsed(source, parse_options)) |pre| {
@@ -5691,7 +5693,7 @@ pub fn Database(comptime config: Config) type {
                 top = &pre.top;
             } else P.parseTopInto(source, self.workspace.pool(), parse_options, &own_top) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
-                if (err == error.Syntax or err == error.InvalidEscapeSequence) self.syntaxFailure(source);
+                if (err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode)) self.syntaxFailure(source);
                 return legacy(options.mode, err);
             };
             const parsed = &top.command;
@@ -33366,11 +33368,40 @@ pub fn Database(comptime config: Config) type {
                 .escape_value_near => builder.message("invalid Unicode escape value at or near \"{s}\"", .{near}),
                 .uescape_literal => builder.message("UESCAPE must be followed by a simple string literal at or near \"{s}\"", .{near}),
                 .uescape_character => builder.message("invalid Unicode escape character at or near \"{s}\"", .{near}),
+                .unsafe_unicode => out.begin(error.UnsupportedStatement).position(pool.syntax_start).message("unsafe use of string constant with Unicode escapes", .{})
+                    .detail("String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.", .{}),
                 else => builder.message("syntax error at or near \"{s}\"", .{near}),
             };
         }
 
+        /// standard_conforming_strings off with escape_string_warning on:
+        /// scan.l's WARNING for each '...' holding a backslash, from its
+        /// first escape, at the literal (before the statement runs).
+        noinline fn nonstandardStringWarnings(self: *Self, slot: u16, source: []const u8) void {
+            var setting: [16]u8 = undefined;
+            const length = self.settingText(slot, "escape_string_warning", &setting) catch return;
+            const value = setting[0..length];
+            if (value.len == 0 or value[0] == 'f' or value[0] == 'F' or value[0] == 'n' or value[0] == 'N' or value[0] == '0' or
+                (value.len >= 2 and (value[0] == 'o' or value[0] == 'O') and (value[1] == 'f' or value[1] == 'F'))) return;
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
+            while (true) {
+                const token = tokens.next() catch return;
+                if (token.kind == .end) return;
+                if (token.kind != .string or token.form != .backslash) continue;
+                const literal_body = source[token.start..token.end];
+                const escape = std.mem.indexOfScalar(u8, literal_body, '\\') orelse continue;
+                const after: u8 = if (escape + 1 < literal_body.len) literal_body[escape + 1] else 0;
+                const builder = self.notice(.warning).state("22P06").parseTime().at(token.start - 1);
+                switch (after) {
+                    '\\' => builder.message("nonstandard use of \\\\ in a string literal", .{}).hint("Use the escape string syntax for backslashes, e.g., E'\\\\'.", .{}).send(),
+                    '\'' => builder.message("nonstandard use of \\' in a string literal", .{}).hint("Use '' to write quotes in strings, or use the escape string syntax (E'...').", .{}).send(),
+                    else => builder.message("nonstandard use of escape in a string literal", .{}).hint("Use the escape string syntax for escapes, e.g., E'\\r\\n'.", .{}).send(),
+                }
+            }
+        }
+
         /// scan.l's message for a routine statement (DO, CALL, CREATE
+
         /// FUNCTION, ...) whose text does not scan: an unterminated
         /// dollar-quoted body is 42601 with PostgreSQL's text (B12 wave 7,
         /// RB-35).
@@ -33391,7 +33422,7 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_comment => .unterminated_comment,
                 .token => .token,
                 .numeric_junk, .parameter_junk, .invalid_hexadecimal, .invalid_octal, .invalid_binary => .token,
-                .unicode_escape, .unicode_escape_e, .surrogate_pair, .surrogate_pair_near, .escape_value, .escape_value_near, .uescape_literal, .uescape_character => .token,
+                .unicode_escape, .unicode_escape_e, .surrogate_pair, .surrogate_pair_near, .escape_value, .escape_value_near, .uescape_literal, .uescape_character, .unsafe_unicode => .token,
                 .none => return,
 
             };
@@ -33451,6 +33482,14 @@ pub fn Database(comptime config: Config) type {
             level: messages.Level,
             code: [5]u8 = "00000".*,
             parse_time: bool = false,
+            position: u32 = 0,
+
+            /// The statement position of `offset` (scan.l's warnings).
+            pub fn at(self: NoticeBuilder, offset: usize) NoticeBuilder {
+                var copy = self;
+                copy.position = @intCast(@min(offset, std.math.maxInt(u32) - 1) + 1);
+                return copy;
+            }
 
             /// A notice of the parse (sent before a query's RowDescription).
             pub fn parseTime(self: NoticeBuilder) NoticeBuilder {
@@ -33491,7 +33530,7 @@ pub fn Database(comptime config: Config) type {
                 const record = &self.db.notice_record;
                 var code = self.code;
                 if (self.level == .warning and std.mem.eql(u8, &code, "00000")) code = "01000".*;
-                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context), .parse_time = self.parse_time });
+                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context), .parse_time = self.parse_time, .position = self.position });
             }
         };
 

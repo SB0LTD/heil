@@ -84,6 +84,10 @@ pub const Session = struct {
     row_security: bool = true,
     synchronize_seqscans: bool = true,
     quote_all_identifiers: bool = false,
+    /// standard_conforming_strings off (set by the caller): statements
+    /// read '...' with backslash escapes.
+    nonstandard_strings: bool = false,
+
     /// default_text_search_config as a text_search.Config ordinal (wave 4
     /// text-json; 1 is english).
     text_search_config: u8 = 1,

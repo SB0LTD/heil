@@ -20,7 +20,9 @@ const Error = types.Error;
 /// How a string token's raw span decodes.
 /// `hex_bits` is X'...' (bit_in reads an x before the digits) and
 /// `bin_bits` B'...': standard quoting after a one-letter prefix.
-pub const QuoteForm = enum(u8) { standard, escape, dollar, unicode, hex_bits, bin_bits };
+/// `backslash`: a plain '...' read with standard_conforming_strings off
+/// (backslash escapes, as E'...' without the prefix letter).
+pub const QuoteForm = enum(u8) { standard, escape, dollar, unicode, hex_bits, bin_bits, backslash };
 
 pub const Quoted = struct {
     /// First raw byte after the opening quote.
@@ -471,7 +473,9 @@ pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminate
     // Unicode escapes (scan.l / parser.c str_udeescape): failure_start is
     // where PostgreSQL places the error; `_near` ones quote failure_start
     // .. failure_end ("at or near").
-    unicode_escape, unicode_escape_e, surrogate_pair, surrogate_pair_near, escape_value, escape_value_near, uescape_literal, uescape_character };
+    unicode_escape, unicode_escape_e, surrogate_pair, surrogate_pair_near, escape_value, escape_value_near, uescape_literal, uescape_character,
+    // U&'...' with standard_conforming_strings off (0A000).
+    unsafe_unicode };
 
 /// Where a Unicode escape failed inside a literal body (offsets in it).
 pub const EscapeFailure = struct {
@@ -494,6 +498,9 @@ pub const Tokenizer = struct {
     failure_end: usize = 0,
     /// Where a Unicode escape failure is reported (not the token start).
     failure_start: ?usize = null,
+    /// standard_conforming_strings (PostgreSQL dialect): off reads '...'
+    /// with backslash escapes and refuses U&'...'.
+    standard_strings: bool = true,
 
     fn skip(self: *Tokenizer) Error!void {
         const source = self.source;
@@ -647,6 +654,20 @@ pub const Tokenizer = struct {
         return .{ .kind = .string, .form = .escape, .start = start, .end = at, .len = len, .prefix = 2, .suffix = 1 };
     }
 
+    /// '...' with standard_conforming_strings off: E'...' rules, one-byte
+    /// prefix.
+    fn backslashString(self: *Tokenizer) Error!Token {
+        const source = self.source;
+        const start = self.position + 1;
+        var at = try escapedQuoteEnd(source, start);
+        while (PostgresStatements.continuedQuote(source, at + 1)) |open| at = try escapedQuoteEnd(source, open + 1);
+        var fail: EscapeFailure = .{};
+        const decoded = decodeEscapeFailure(source[start..at], null, &fail) catch |err| return self.escapeFailure(err, start, &fail);
+        const len = try self.sized(decoded);
+        self.position = at + 1;
+        return .{ .kind = .string, .form = .backslash, .start = start, .end = at, .len = len, .prefix = 1, .suffix = 1 };
+    }
+
     /// `$tag$...$tag$` (dollar quoting): verbatim content. A `$` that does
     /// not open a delimiter is not a token (PostgreSQL's dolqfailed).
     fn dollarString(self: *Tokenizer) Error!Token {
@@ -749,7 +770,7 @@ pub const Tokenizer = struct {
             return self.uescapeRefusal(.uescape_literal, literal_start, @min(end, self.source.len));
         }
         const literal = try self.next();
-        if (literal.kind != .string or literal.form != .standard) return self.uescapeRefusal(.uescape_literal, literal_start, literal.end + literal.suffix);
+        if (literal.kind != .string or (literal.form != .standard and literal.form != .backslash)) return self.uescapeRefusal(.uescape_literal, literal_start, literal.end + literal.suffix);
         var byte: [1]u8 = undefined;
         if (literal.len != 1) return self.uescapeRefusal(.uescape_character, literal_start, literal.end + literal.suffix);
         decodeQuoted(self.source, literal.quoted(), &byte);
@@ -810,6 +831,11 @@ pub const Tokenizer = struct {
         const byte = source[start];
         if ((byte == 'e' or byte == 'E') and start + 1 < source.len and source[start + 1] == '\'') return self.escapeString();
         if ((byte == 'u' or byte == 'U') and start + 2 < source.len and source[start + 1] == '&') {
+            if (source[start + 2] == '\'' and !self.standard_strings and self.dialect == .postgres) {
+                // scan.l: "unsafe use of string constant with Unicode escapes".
+                self.failure = .unsafe_unicode;
+                return error.UnsupportedStatement;
+            }
             if (source[start + 2] == '\'') return self.unicodeString();
             if (source[start + 2] == '"' and self.dialect == .postgres) return self.unicodeIdentifier();
             if (source[start + 2] == '"') return error.Syntax;
@@ -823,6 +849,7 @@ pub const Tokenizer = struct {
             return token;
         }
         if (types.digit(byte) or (byte == '.' and start + 1 < source.len and types.digit(source[start + 1]))) return self.number();
+        if (byte == '\'' and !self.standard_strings and self.dialect == .postgres) return self.backslashString();
         if (byte == '\'') {
             self.position += 1;
             var token = try self.quotedForm('\'', self.text_limit, error.TextCapacity);
@@ -1399,7 +1426,8 @@ pub fn decodeQuoted(source: []const u8, quoted: Quoted, out: []u8) void {
             decodeQuotedWith(source, quoted, '\'', out[1..]);
         },
         .dollar => @memcpy(out[0..raw.len], raw),
-        .escape => _ = decodeEscape(raw, out[0..quoted.len]) catch {},
+        .escape, .backslash => _ = decodeEscape(raw, out[0..quoted.len]) catch {},
+
         .unicode => _ = decodeUnicode(raw, quoted.escape, out[0..quoted.len]) catch {},
     }
 }

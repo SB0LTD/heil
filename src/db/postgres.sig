@@ -1416,7 +1416,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (view) |projection| projection.columns.len else self.result.column_count;
             if (execution_error == null and exchange.formats.len > 2 and exchange.formats.len / 2 != columns)
                 execution_error = error.ProtocolViolation;
-            try writeNotice(db, &w);
+            try self.writeNotice(db, &w);
             if (execution_error == null) {
                 self.commit_rolled_back = false;
                 if (self.writeKeyResult(db, &w, exchange.formats, view)) |row_count| {
@@ -1742,7 +1742,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     }
                     w.at = 0;
                     self.abortResultResponse(db);
-                    try writeNotice(db, &w);
+                    try self.writeNotice(db, &w);
                     try self.writeError(db, &w, err);
                     if (tag == 'Q') try self.abortSimpleBatch(db);
                     if (@hasDecl(DB, "failTransaction")) db.failTransaction();
@@ -2148,13 +2148,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         /// Every queued notice, in the order raised, with its fields.
-        fn writeNotice(db: *DB, w: *Writer) !void {
+        fn writeNotice(self: *const Self, db: *DB, w: *Writer) !void {
             if (comptime @hasDecl(DB, "takeNotice")) {
-                while (db.takeNotice()) |notice| try writeOneNotice(w, notice);
+                while (db.takeNotice()) |notice| try self.writeOneNotice(w, notice);
             }
         }
 
-        fn writeOneNotice(w: *Writer, notice: anytype) !void {
+        fn writeOneNotice(self: *const Self, w: *Writer, notice: anytype) !void {
             const p = try w.begin('N');
             try w.byte('S');
             try w.string(notice.level.label());
@@ -2167,8 +2167,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (@hasField(@TypeOf(notice), "detail")) {
                 try optionalField(w, 'D', notice.detail);
                 try optionalField(w, 'H', notice.hint);
-                try optionalField(w, 'W', notice.context);
             }
+            // A statement position (scan.l's warnings), in the Query's
+            // characters as an error's.
+            if (@hasField(@TypeOf(notice), "position")) if (notice.position != 0 and self.message_query.len != 0) {
+                const byte = self.message_offset + notice.position - 1;
+                if (byte <= self.message_query.len) {
+                    try w.byte('P');
+                    try w.number(@intCast(sql.messages.characterPosition(self.message_query, byte)));
+                    try w.byte(0);
+                }
+            };
+            if (@hasField(@TypeOf(notice), "detail")) try optionalField(w, 'W', notice.context);
+
             try w.byte(0);
             w.end(p);
         }
@@ -2452,13 +2463,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn simpleResult(self: *Self, db: *DB, w: *Writer) !void {
             // PostgreSQL describes a query's rows before running it: the
             // notices it raised follow the RowDescription.
-            if (self.result.column_count == 0) return writeNotice(db, w);
+            if (self.result.column_count == 0) return self.writeNotice(db, w);
             // Parse-time notices (identifier truncation) come first.
             if (comptime @hasDecl(DB, "takeParseNotice")) {
-                while (db.takeParseNotice()) |notice| try writeOneNotice(w, notice);
+                while (db.takeParseNotice()) |notice| try self.writeOneNotice(w, notice);
             }
             try self.description(w, null);
-            try writeNotice(db, w);
+            try self.writeNotice(db, w);
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
@@ -2518,12 +2529,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        /// The session's standard_conforming_strings (on for a backend
+        /// without the setting).
+        fn standardStrings(db: anytype) bool {
+            const Backend = @typeInfo(@TypeOf(db)).pointer.child;
+            if (comptime @hasDecl(Backend, "standardConformingStrings")) return db.standardConformingStrings();
+            return true;
+        }
+
         /// Produce one complete command's responses using the same result and
+
         /// output capacities as a single query. Advance only after execution;
         /// parked statements are redelivered without rerunning prior commands.
         fn simpleBatchStep(self: *Self, db: *DB, source: []const u8, w: *Writer) !void {
             if (source.len != self.simple_batch.source_length) return error.ProtocolViolation;
-            var boundaries: sql.PostgresStatements = .{ .source = source, .position = self.simple_batch.position };
+            var boundaries: sql.PostgresStatements = .{ .source = source, .position = self.simple_batch.position, .standard_conforming_strings = standardStrings(db) };
             const span = (try boundaries.next()) orelse return error.ProtocolViolation;
             const command_source = span.slice(source);
             self.messageQuery(source, span.start);
@@ -2603,7 +2623,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     try self.beginSimpleFrame(db, source);
                     self.messageQuery(source, 0);
                     if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) scan: {
-                        var boundaries: sql.PostgresStatements = .{ .source = source };
+                        var boundaries: sql.PostgresStatements = .{ .source = source, .standard_conforming_strings = standardStrings(db) };
                         const first_span = boundaries.next() catch |err| {
                             if (err == error.Syntax) break :scan;
                             return err;
@@ -2783,7 +2803,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         self.messageQuery(self.portalSource(p), 0);
                         self.message_limit = p.shared;
                         try self.executePortal(db, p, limit);
-                        try writeNotice(db, w);
+                        try self.writeNotice(db, w);
                         self.active_portal = index;
                         p.row = 0;
                         p.result_rows = self.result.row_count;
