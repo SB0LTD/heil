@@ -35,6 +35,7 @@ const uuid_ossp = @import("ext_uuid_ossp.sig");
 const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
 const text_search = @import("text_search.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const text_search_headline = @import("text_search_headline.sig");
 const text_search_rewrite = @import("text_search_rewrite.sig");
 const messages = @import("messages.sig");
@@ -2209,8 +2210,23 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .tsq_mcontained => return .{ .boolean = try TS.queryContains(cells[1].tsquery.slice(), cells[0].tsquery.slice()) },
                 .ts_lexize => {
                     const name = cells[0].text.slice();
-                    const dictionary = text_search.dictionaryByName(name) orelse
-                        return describe(ctx, error.UndefinedObject, "text search dictionary \"{s}\" does not exist", .{name});
+                    const dictionary = text_search.dictionaryByName(name) orelse {
+                        // A dictionary of the user's own (types lane round 5).
+                        const ts_catalog = E.textSearchCatalog(ctx) orelse
+                            return describe(ctx, error.UndefinedObject, "text search dictionary \"{s}\" does not exist", .{name});
+                        const oid = (try ts_catalog.dictionary_oid(ts_catalog.ptr, name, true)) orelse
+                            return describe(ctx, error.UndefinedObject, "text search dictionary \"{s}\" does not exist", .{name});
+                        var registry: text_search_dict.Registry = .{ .catalog = ts_catalog };
+                        var lexemes: text_search_dict.Lexemes = .{};
+                        if (!try registry.lexizeOnce(oid, cells[1].text.slice(), &lexemes)) return .null_value;
+                        var result: V.Text = .{};
+                        var writer = try V.Arrays.Writer.begin(&result, &.{ .element = .text, .ndim = if (lexemes.count == 0) 0 else 1, .dims = .{ @intCast(lexemes.count), 0, 0, 0, 0, 0 } });
+                        for (0..lexemes.count) |index| {
+                            const cell = try E.textCell(lexemes.text(index));
+                            try writer.append(&cell);
+                        }
+                        return .{ .array = result };
+                    };
                     var buffer: TS.WordBuffer = undefined;
                     var stemmed: TS.StemBuffer = undefined;
                     const lexeme = try TS.lexizeWord(dictionary, cells[1].text.slice(), &buffer, &stemmed);

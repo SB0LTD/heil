@@ -30,6 +30,7 @@ const snowball_english = @import("snowball_english.sig");
 const unicode_case = @import("unicode_case.sig");
 const legacy_crc = @import("legacy_crc.sig");
 const functions_string = @import("functions_string.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const Error = types.Error;
 
 // ---- default parser ----------------------------------------------------------
@@ -1930,6 +1931,9 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
             root: ?u16 = null,
             /// The configuration that turns operands into lexemes.
             config: Config = .simple,
+            /// A configuration of the user's own (types lane round 5):
+            /// operands go through its mapping instead.
+            user: ?*text_search_dict.UserConfig = null,
 
             fn node(self: *Query, value: Node) Error!u16 {
                 if (self.count == max_nodes) return error.TextCapacity;
@@ -1970,6 +1974,7 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
         /// stop-word placeholder. cleanup() removes placeholders.
         fn pushOperand(query: *Query, text: []const u8, weight: u8, prefix: bool, morph: Morph) Error!u16 {
             if (morph == .as_is) return try query.operand(text, weight, prefix);
+            if (query.user) |user| return pushOperandUser(query, user, text, weight, prefix, morph);
             var vector: Vector = .{};
             try parseText(text, &vector, null, query.config);
             if (vector.count == 0) return query.node(.{ .kind = .void });
@@ -1989,6 +1994,94 @@ pub fn TextSearch(comptime cell_bytes: usize, comptime depth_limit: usize) type 
                 result = if (result) |left| try query.node(.{ .kind = kind, .left = left, .right = id, .distance = 1 }) else id;
             }
             return result.?;
+        }
+
+        /// pushval_morph over a configuration of the user's own: the
+        /// lexemes of one position are OR-ed variants, each variant's
+        /// lexemes AND-ed; positions (and placeholders for the stop words
+        /// between them) are joined by `morph`'s operator.
+        fn pushOperandUser(query: *Query, user: *text_search_dict.UserConfig, text: []const u8, weight: u8, prefix: bool, morph: Morph) Error!u16 {
+            const Collected = struct {
+                words: [max_entries]text_search_dict.Word = undefined,
+                bytes: [text_bytes]u8 = undefined,
+                used: usize = 0,
+                count: usize = 0,
+
+                pub fn word(self: *@This(), w: text_search_dict.Word) Error!void {
+                    if (self.count == self.words.len or w.text.len > self.bytes.len - self.used) return error.TextCapacity;
+                    @memcpy(self.bytes[self.used..][0..w.text.len], w.text);
+                    var copy = w;
+                    copy.text = self.bytes[self.used..][0..w.text.len];
+                    self.used += w.text.len;
+                    self.words[self.count] = copy;
+                    self.count += 1;
+                }
+            };
+            var collected: Collected = .{};
+            var position: usize = 0;
+            try text_search_dict.parseWords(text, &user.mapping, &user.registry, &position, null, &collected);
+            if (collected.count == 0) return query.node(.{ .kind = .void });
+            const qoperator: Kind = if (morph == .@"and") .@"and" else .phrase;
+            const words = collected.words[0..collected.count];
+            var result: ?u16 = null;
+            var pos: usize = 0;
+            var cntpos: usize = 0;
+            var count: usize = 0;
+            while (count < words.len) {
+                if (pos > 0 and pos + 1 < words[count].position) {
+                    while (pos + 1 < words[count].position) {
+                        const stop = try query.node(.{ .kind = .void });
+                        result = if (cntpos != 0) try query.node(.{ .kind = qoperator, .left = result.?, .right = stop, .distance = 1 }) else stop;
+                        cntpos += 1;
+                        pos += 1;
+                    }
+                }
+                pos = words[count].position;
+                var variants: ?u16 = null;
+                while (count < words.len and pos == words[count].position) {
+                    const variant = words[count].nvariant;
+                    var chain: ?u16 = null;
+                    while (count < words.len and pos == words[count].position and variant == words[count].nvariant) {
+                        const id = try query.operand(words[count].text, weight, words[count].prefix or prefix);
+                        chain = if (chain) |left| try query.node(.{ .kind = .@"and", .left = left, .right = id }) else id;
+                        count += 1;
+                    }
+                    variants = if (variants) |left| try query.node(.{ .kind = .@"or", .left = left, .right = chain.? }) else chain.?;
+                }
+                result = if (cntpos != 0) try query.node(.{ .kind = qoperator, .left = result.?, .right = variants.?, .distance = 1 }) else variants.?;
+                cntpos += 1;
+            }
+            return result.?;
+        }
+
+        /// to_tsvector over a configuration of the user's own.
+        pub fn toVectorUser(text: []const u8, user: *text_search_dict.UserConfig, out: *Out, control: ?*types.ExecutionControl) Error!void {
+            const Sink = struct {
+                vector: *Vector,
+                pub fn word(self: *@This(), w: text_search_dict.Word) Error!void {
+                    const entry = try self.vector.add(w.text);
+                    try self.vector.addPosition(entry, @intCast(w.position));
+                }
+            };
+            var vector: Vector = .{};
+            var sink: Sink = .{ .vector = &vector };
+            var position: usize = 0;
+            try text_search_dict.parseWords(text, &user.mapping, &user.registry, &position, control, &sink);
+            try writeVector(&vector, out, max_positions_per_lexeme - 1);
+        }
+
+        /// to_tsquery / plainto_tsquery / phraseto_tsquery over a
+        /// configuration of the user's own.
+        pub fn toQueryUser(text: []const u8, which: enum { to, plain, phrase }, user: *text_search_dict.UserConfig, out: *Out) Error!void {
+            var query: Query = .{ .user = user };
+            switch (which) {
+                .to => try readQuery(text, &query, .phrase),
+                .plain, .phrase => {
+                    var adjust: Adjust = .{};
+                    query.root = try cleanup(&query, try pushOperand(&query, text, 0, false, if (which == .plain) .@"and" else .phrase), &adjust, 0);
+                },
+            }
+            try writeQuery(&query, out);
         }
 
         const Adjust = struct { left: usize = 0, right: usize = 0 };

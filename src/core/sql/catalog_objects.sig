@@ -1244,7 +1244,7 @@ pub const CreateCollation = struct {
     rules: CollationOptionValue = .{},
     version: CollationOptionValue = .{},
 };
-pub const AlterCollationAction = enum { rename, owner, set_schema, refresh_version };
+pub const AlterCollationAction = enum { rename, owner, set_schema, refresh_version, dictionary_options, add_mapping, alter_mapping, replace_mapping, drop_mapping };
 pub const AlterCollation = struct {
     name: Qualified = .{},
     action: AlterCollationAction = .rename,
@@ -1333,7 +1333,14 @@ pub const EventTrigger = struct {
 };
 
 /// One `key = value` of a definition list (CREATE TEXT SEARCH ...).
-pub const DefItem = struct { key: Ident = .{}, value: Qualified = .{}, string: ?lexer.Quoted = null, has_value: bool = false };
+pub const DefItem = struct {
+    key: Ident = .{},
+    value: Qualified = .{},
+    string: ?lexer.Quoted = null,
+    has_value: bool = false,
+    /// A numeric value (T_Integer / T_Float): its source text.
+    number: ?Span = null,
+};
 pub const def_capacity: usize = 8;
 
 /// CREATE / ALTER of a DDL-objects lane object (and ALTER STATISTICS
@@ -1361,7 +1368,16 @@ pub const DdlObject = struct {
     action: AlterCollationAction = .rename,
     new_name: Ident = .{},
     owner: Grantee = .{},
+    /// ALTER TEXT SEARCH CONFIGURATION ... MAPPING: the token types (FOR
+    /// ...), the dictionaries (WITH ...; REPLACE old WITH new uses the
+    /// first two) and DROP's IF EXISTS.
+    tokens: [mapping_capacity]Ident = @splat(.{}),
+    token_count: usize = 0,
+    dicts: [mapping_capacity]Qualified = @splat(.{}),
+    dict_count: usize = 0,
+    if_exists: bool = false,
 };
+pub const mapping_capacity: usize = 24;
 
 pub const DropDdlObjects = struct {
     kind: Kind = .opfamily,
@@ -1953,6 +1969,9 @@ const Parser = struct {
                 item.has_value = true;
                 if (self.current.kind == .string) {
                     item.string = try self.string();
+                } else if (self.current.kind == .integer or self.current.kind == .decimal) {
+                    item.number = .{ .start = self.current.start, .len = self.current.end - self.current.start };
+                    try self.advance();
                 } else {
                     item.value = .{ .name = try self.anyName() };
                     if (try self.takeSymbol(.dot)) {
@@ -2063,6 +2082,11 @@ const Parser = struct {
             out.action = .owner;
             out.owner = try probe.grantee();
             if (out.owner.kind == .public) return error.Syntax;
+        } else if (kind == .ts_dict and probe.current.kind == .symbol and probe.current.symbol == .lparen) {
+            out.action = .dictionary_options;
+            try probe.definitionList(&out);
+        } else if (kind == .ts_config and (probe.word("add") or probe.word("alter") or probe.word("drop"))) {
+            try probe.mappingTail(&out);
         } else if (probe.word("set")) {
             var after = probe;
             try after.advance();
@@ -2082,6 +2106,46 @@ const Parser = struct {
         try probe.finish();
         self.* = probe;
         return out;
+    }
+
+    /// ALTER TEXT SEARCH CONFIGURATION name: ADD MAPPING FOR t, ... WITH
+    /// d, ... | ALTER MAPPING [FOR t, ...] WITH d, ... | ALTER MAPPING
+    /// [FOR t, ...] REPLACE old WITH new | DROP MAPPING [IF EXISTS] FOR
+    /// t, ....
+    fn mappingTail(self: *Parser, out: *DdlObject) Error!void {
+        const add = try self.take("add");
+        const drop = !add and try self.take("drop");
+        if (!add and !drop) try self.expect("alter");
+        try self.expect("mapping");
+        if (drop) out.if_exists = try self.ifExists();
+        if (try self.take("for")) {
+            while (true) {
+                if (out.token_count == mapping_capacity) return error.ProgramLimitExceeded;
+                out.tokens[out.token_count] = try self.anyName();
+                out.token_count += 1;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+        } else if (add or drop or !self.word("replace")) return error.Syntax;
+        if (drop) {
+            out.action = .drop_mapping;
+            return;
+        }
+        if (!add and try self.take("replace")) {
+            out.action = .replace_mapping;
+            out.dicts[0] = try self.qualified();
+            try self.expect("with");
+            out.dicts[1] = try self.qualified();
+            out.dict_count = 2;
+            return;
+        }
+        out.action = if (add) .add_mapping else .alter_mapping;
+        try self.expect("with");
+        while (true) {
+            if (out.dict_count == mapping_capacity) return error.ProgramLimitExceeded;
+            out.dicts[out.dict_count] = try self.qualified();
+            out.dict_count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
     }
 
     /// DROP kind [IF EXISTS] name [USING method] [, ...] [CASCADE | RESTRICT].

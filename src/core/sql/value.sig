@@ -28,6 +28,7 @@ const catalog_ids = @import("catalog_ids.sig");
 const array_text = @import("array_text.sig");
 const array_module = @import("array.sig");
 const range_text = @import("range_text.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const network = @import("network.sig");
 const geometric = @import("geometric.sig");
 const geometry = @import("geometry.sig");
@@ -327,6 +328,15 @@ pub const SequenceHook = struct {
     /// of sequence `oid`, null when it reads as NULLs (no such visible
     /// sequence, no SELECT on it, another session's temporary sequence).
     sequence_data: ?*const fn (ptr: *anyopaque, oid: u32) ?SequenceState = null,
+    /// Text search objects of the user's own (types lane round 5): a
+    /// configuration's map by name (null: a built-in or none; strict
+    /// reports 42704), a dictionary's template and options, a
+    /// dictionary's OID by name, and a file of the text search data
+    /// directory read whole.
+    text_search_config: ?*const fn (ptr: *anyopaque, name: []const u8, out: *text_search_dict.Mapping) Error!?u32 = null,
+    text_search_dictionary: ?*const fn (ptr: *anyopaque, oid: u32, out: *text_search_dict.Definition) Error!bool = null,
+    text_search_dictionary_oid: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
+    text_search_file: ?*const fn (ptr: *anyopaque, name: []const u8, extension: []const u8, purpose: text_search_dict.FilePurpose, out: []u8) Error![]const u8 = null,
 };
 
 /// A sequence's current state as `SELECT last_value, is_called FROM seq`

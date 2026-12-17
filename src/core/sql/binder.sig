@@ -23,6 +23,7 @@ const stack_guard = @import("stack_guard.sig");
 const expr = @import("expr.sig");
 const catalog = @import("catalog.sig");
 const text_search_module = @import("text_search.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const value = @import("value.sig");
 const geo_ops = @import("geo_ops.sig");
 const sequence = @import("sequence.sig");
@@ -3202,8 +3203,20 @@ pub fn Binder(comptime config: types.Config) type {
             if (count != 2) return error.UndefinedFunction;
             const config_node = context.node(n.b);
             if (config_node.ty != .unknown) return error.UndefinedFunction;
-            if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
+            if (config_node.kind == .text_literal) try userTextSearchConfig(context, E.literalText(context.source, config_node.text).slice());
             try bindSignature(context, n, &[_]ast.Type{ .text, .text }, if (n.func == .to_tsvector) .tsvector else .tsquery, true);
+        }
+
+        /// A built-in configuration, or one of the user's own (types lane
+        /// round 5: to_tsvector and the to_tsquery family run its map).
+        fn userTextSearchConfig(context: *const Context, name: []const u8) Error!void {
+            _ = Io.TextSearch.configByName(name) catch |err| {
+                if (err != error.UndefinedObject) return err;
+                const hook = context.session.sequences orelse return err;
+                const lookup = hook.text_search_config orelse return err;
+                var mapping: text_search_dict.Mapping = undefined;
+                if ((try lookup(hook.ptr, name, &mapping)) == null) return err;
+            };
         }
 
         /// to_tsvector([regconfig,] json | jsonb) (`integer` bit 1) and
