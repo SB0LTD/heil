@@ -2356,7 +2356,51 @@ fn viewPolicies() !void {
     try run("DROP ROLE vp_reader");
 }
 
+/// pg_identify_object, pg_identify_object_as_address and
+/// pg_get_object_address (objectaddress.c): records whose fields bind by
+/// name and become columns in FROM; addresses round-trip.
+fn objectIdentities() !void {
+    try run("CREATE SCHEMA oi_s");
+    try run("CREATE TABLE oi_s.oi_t (a INTEGER PRIMARY KEY, b TEXT)");
+    try run("CREATE VIEW oi_s.oi_v AS SELECT a FROM oi_s.oi_t");
+    try run("CREATE FUNCTION oi_s.oi_f(INTEGER, TEXT) RETURNS INTEGER LANGUAGE sql AS 'SELECT $1'");
+    try run("CREATE ROLE oi_role");
+    try run("ALTER TABLE oi_s.oi_t ENABLE ROW LEVEL SECURITY");
+    try run("CREATE POLICY oi_pol ON oi_s.oi_t USING (true)");
+    try expect("SELECT (pg_identify_object('pg_class'::regclass, 'oi_s.oi_t'::regclass, 0)).*", "table|oi_s|oi_t|oi_s.oi_t");
+    try expect("SELECT (pg_identify_object('pg_class'::regclass, 'oi_s.oi_t'::regclass, 2)).identity", "oi_s.oi_t.b");
+    try expect("SELECT type, schema, name, identity FROM pg_identify_object('pg_proc'::regclass, 'oi_s.oi_f'::regproc, 0)", "function|oi_s|NULL|oi_s.oi_f(integer,pg_catalog.text)");
+    try expect("SELECT * FROM pg_identify_object('pg_type'::regclass, 'int4[]'::regtype, 0)", "type|pg_catalog|_int4|integer[]");
+    try expect("SELECT * FROM pg_identify_object('pg_authid'::regclass, 'oi_role'::regrole, 0)", "role|NULL|oi_role|oi_role");
+    try expect("SELECT * FROM pg_identify_object_as_address('pg_proc'::regclass, 'oi_s.oi_f'::regproc, 0)", "function|{oi_s,oi_f}|{integer,pg_catalog.text}");
+    try expect("SELECT * FROM pg_identify_object('pg_class'::regclass, 0, 0)", "NULL|NULL|NULL|NULL");
+    try expect("SELECT pg_get_object_address('table', '{oi_s,oi_t}', '{}') = ROW('pg_class'::regclass::oid, 'oi_s.oi_t'::regclass::oid, 0)", "t");
+    try expect("SELECT objsubid FROM pg_get_object_address('table column', '{oi_s,oi_t,b}', '{}')", "2");
+    // Round trips through the address of each kind.
+    try expect("SELECT i.type, i.identity FROM pg_get_object_address('policy', '{oi_s,oi_t,oi_pol}', '{}') a, pg_identify_object(a.classid, a.objid, a.objsubid) i", "policy|oi_pol on oi_s.oi_t");
+    try expect("SELECT i.identity FROM pg_get_object_address('function', '{oi_s,oi_f}', '{int4,text}') a, pg_identify_object_as_address(a.classid, a.objid, a.objsubid) x(t, n, g), pg_get_object_address(t, n, g) b, pg_identify_object(b.classid, b.objid, b.objsubid) i", "oi_s.oi_f(integer,pg_catalog.text)");
+    try expect("SELECT i.identity FROM pg_get_object_address('schema', '{oi_s}', '{}') a, pg_identify_object(a.classid, a.objid, a.objsubid) i", "oi_s");
+    // PostgreSQL's errors.
+    try failsMessage("SELECT pg_get_object_address('stone', '{}', '{}')", error.InvalidParameterValue, "unrecognized object type \"stone\"");
+    try failsMessage("SELECT pg_get_object_address('table', '{}', '{}')", error.InvalidParameterValue, "name list length must be at least 1");
+    try failsMessage("SELECT pg_get_object_address('table', '{NULL}', '{}')", error.NullValueNotAllowed, "name or argument lists may not contain nulls");
+    try failsMessage("SELECT pg_get_object_address('view column', '{one}', '{}')", error.InvalidParameterValue, "unsupported object type \"view column\"");
+    try failsMessage("SELECT pg_get_object_address('table', '{oi_s,zwei}', '{}')", error.TableNotFound, "relation \"oi_s.zwei\" does not exist");
+    try failsMessage("SELECT pg_get_object_address('view', '{oi_s,oi_t}', '{}')", error.WrongObjectType, "\"oi_s.oi_t\" is not a view");
+    try failsMessage("SELECT pg_get_object_address('table column', '{eins}', '{}')", error.Syntax, "column name must be qualified");
+    try failsMessage("SELECT pg_get_object_address('function', '{oi_s,zwei}', '{integer}')", error.UndefinedFunction, "function oi_s.zwei(integer) does not exist");
+    try failsMessage("SELECT pg_get_object_address('aggregate', '{eins}', '{}')", error.UndefinedFunction, "aggregate eins(*) does not exist");
+    try failsMessage("SELECT pg_get_object_address('type', '{a,b}', '{}')", error.InvalidParameterValue, "name list length must be exactly 1");
+    try failsMessage("SELECT pg_get_object_address('schema', '{one}', '{}')", error.UndefinedSchema, "schema \"one\" does not exist");
+    try failsMessage("SELECT pg_get_object_address('large object', '{blargh}', '{}')", error.InvalidTextRepresentation, "invalid input syntax for type oid: \"blargh\"");
+    try failsMessage("SELECT pg_get_object_address('trigger', '{oi_s,oi_t,nope}', '{}')", error.UndefinedObject, "trigger \"nope\" for table \"oi_s.oi_t\" does not exist");
+    try run("DROP POLICY oi_pol ON oi_s.oi_t");
+    try run("DROP ROLE oi_role");
+    try run("DROP SCHEMA oi_s CASCADE");
+}
+
 pub fn main() !void {
+    try objectIdentities();
     try viewPolicies();
     try objectDescriptions();
     try grantedMemberships();

@@ -18270,6 +18270,8 @@ pub fn Database(comptime config: Config) type {
                 .description => self.catalog_objects.description(object, classoid, sub, snap) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
+                .object_identity => return self.identifyObject(classoid, object, sub, snap, out),
+                .object_address => return self.objectAddress(object, snap, out),
             };
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
@@ -18392,6 +18394,596 @@ pub fn Database(comptime config: Config) type {
             }
             if (writer.overflow) return error.TextCapacity;
             return writer.len;
+        }
+
+        /// pg_type.typname of a built-in type (pseudo, catalog and data
+        /// types and their arrays).
+        fn builtinTypname(oid: u32) ?[]const u8 {
+            for (catalog_module.builtin_pseudo_types) |info| if (info.oid == oid) return info.name;
+            for (catalog_module.catalog_types) |info| {
+                if (info.oid == oid) return info.name;
+                if (info.array != 0 and info.array == oid) return info.array_name;
+            }
+            if (oid == types.record_oid) return "record";
+            if (oid == 2287) return "_record";
+            for (std.enums.values(DataType)) |data_type| {
+                if (data_type == .mysql_bigint_unsigned or data_type == .enum_value) continue;
+                const info = types.typeInfo(data_type);
+                if (info.oid == oid) return info.name;
+                if (types.arrayData(data_type)) |array_type| {
+                    const array_info = types.typeInfo(array_type);
+                    if (array_info.oid == oid) return array_info.name;
+                }
+            }
+            return null;
+        }
+
+        /// format_type_be_qualified: SQL-standard spellings (integer,
+        /// character varying, ...) stay bare, other built-in types are
+        /// pg_catalog-qualified and user types schema-qualified.
+        fn qualifiedTypeName(self: *Self, oid: u32, out: *CatalogTextWriter) Error!bool {
+            var buffer: [type_text_bytes]u8 = undefined;
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
+            var snap = self.seq_snap;
+            snap.csn = @max(snap.csn, self.csn);
+            for ([_]u32{ oid, oid -% 1 }, 0..) |candidate, array| {
+                for (kinds) |kind| if (self.catalog_objects.byOid(kind, candidate, snap)) |index| {
+                    const object = &self.catalog_objects.items[index];
+                    out.ident(self.namespaceName(object.target));
+                    out.add(".");
+                    out.ident(object.name.slice());
+                    if (array == 1) out.add("[]");
+                    return true;
+                };
+            }
+            const name: []const u8 = if (functionTypeName(oid)) |builtin| builtin else |_| buffer[0 .. (try postgresTypeName(self, oid, &buffer)) orelse return false];
+            const base = if (std.mem.endsWith(u8, name, "[]")) name[0 .. name.len - 2] else name;
+            const standard = [_][]const u8{ "bit", "boolean", "character", "real", "double precision", "smallint", "integer", "bigint", "interval", "numeric", "bit varying", "character varying", "time without time zone", "time with time zone", "timestamp without time zone", "timestamp with time zone" };
+            var plain = false;
+            for (standard) |word| {
+                if (std.mem.eql(u8, base, word) or (std.mem.startsWith(u8, base, word) and base.len > word.len and base[word.len] == '(')) plain = true;
+            }
+            if (!plain and std.mem.indexOfScalar(u8, base, '.') == null) out.add("pg_catalog.");
+            out.add(name);
+            return true;
+        }
+
+        /// The end of one field of an object identity (see
+        /// functions_builtin.identifyObject): fields end in NUL, list
+        /// elements are separated by 0x1f.
+        fn identityEnd(out: *CatalogTextWriter) void {
+            out.add("\x00");
+        }
+
+        /// getObjectTypeDescription and getObjectIdentityParts, written as
+        /// type, schema, name, identity, address names and address
+        /// arguments (an empty schema or name is NULL); null for an object
+        /// this catalog does not know.
+        noinline fn identifyObject(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8) Error!?usize {
+            var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
+            switch (classoid) {
+                CO.class_relation => {
+                    var primary: Name = undefined;
+                    const identity = self.relationIdentity(oid, &primary) orelse return null;
+                    var relkind: u8 = 'i';
+                    var column: []const u8 = "";
+                    if (self.visibleTableSlot(oid, snap)) |slot| {
+                        const table = &self.tables[slot];
+                        relkind = table.relkind;
+                        if (sub > 0) {
+                            if (sub > table.column_count) return null;
+                            column = table.columns[@intCast(sub - 1)].name.slice();
+                        }
+                    } else {
+                        relkind = self.addressRelkind(oid, snap);
+                        if (self.catalog_objects.byName(.composite_type, identity.namespace, identity.name, snap) != null) relkind = 'c';
+                        if (sub != 0) return null;
+                    }
+                    const schema = self.namespaceName(identity.namespace);
+                    w.add(switch (relkind) {
+                        'r', 'p' => "table",
+                        'i', 'I' => "index",
+                        'S' => "sequence",
+                        'v' => "view",
+                        'm' => "materialized view",
+                        'c' => "composite type",
+                        'f' => "foreign table",
+                        't' => "toast table",
+                        else => "relation",
+                    });
+                    if (column.len != 0) w.add(" column");
+                    identityEnd(&w);
+                    w.add(schema);
+                    identityEnd(&w);
+                    w.ident(identity.name);
+                    identityEnd(&w);
+                    w.ident(schema);
+                    w.add(".");
+                    w.ident(identity.name);
+                    if (column.len != 0) {
+                        w.add(".");
+                        w.ident(column);
+                    }
+                    identityEnd(&w);
+                    w.add(schema);
+                    w.add("\x1f");
+                    w.add(identity.name);
+                    if (column.len != 0) {
+                        w.add("\x1f");
+                        w.add(column);
+                    }
+                    identityEnd(&w);
+                },
+                1255 => {
+                    var name: []const u8 = undefined;
+                    var namespace: u32 = catalog_module.catalog_namespace;
+                    var args: []const u32 = &.{};
+                    var kind: u8 = 'f';
+                    if (self.objects.routineByOid(oid, snap)) |index| {
+                        const routine = &self.objects.routines[index];
+                        name = routine.name.slice();
+                        namespace = routine.namespace;
+                        args = routine.args();
+                        kind = routine.kind;
+                    } else {
+                        name = for (catalog_module.builtin_callbacks) |callback| {
+                            if (callback.oid != oid) continue;
+                            args = callback.args;
+                            break callback.name;
+                        } else return null;
+                    }
+                    const schema = self.namespaceName(namespace);
+                    w.add(switch (kind) {
+                        'p' => "procedure",
+                        'a' => "aggregate",
+                        else => "function",
+                    });
+                    identityEnd(&w);
+                    w.add(schema);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                    w.ident(schema);
+                    w.add(".");
+                    w.ident(name);
+                    w.add("(");
+                    for (args, 0..) |arg, position| {
+                        if (position != 0) w.add(",");
+                        if (!try self.qualifiedTypeName(arg, &w)) return null;
+                    }
+                    w.add(")");
+                    identityEnd(&w);
+                    w.add(schema);
+                    w.add("\x1f");
+                    w.add(name);
+                    identityEnd(&w);
+                    for (args, 0..) |arg, position| {
+                        if (position != 0) w.add("\x1f");
+                        if (!try self.qualifiedTypeName(arg, &w)) return null;
+                    }
+                    identityEnd(&w);
+                },
+                1247 => {
+                    var schema: []const u8 = "pg_catalog";
+                    var typname: []const u8 = undefined;
+                    const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
+                    const found = for ([_]u32{ oid, oid -% 1 }, 0..) |candidate, array| {
+                        const hit = for (kinds) |kind| {
+                            if (self.catalog_objects.byOid(kind, candidate, snap)) |index| break index;
+                        } else null;
+                        if (hit) |index| {
+                            const object = &self.catalog_objects.items[index];
+                            schema = self.namespaceName(object.target);
+                            typname = if (array == 0) object.name.slice() else object.arrayName();
+                            break true;
+                        }
+                    } else false;
+                    if (!found) typname = builtinTypname(oid) orelse return null;
+                    w.add("type");
+                    identityEnd(&w);
+                    w.add(schema);
+                    identityEnd(&w);
+                    w.ident(typname);
+                    identityEnd(&w);
+                    const identity_at = w.len;
+                    if (!try self.qualifiedTypeName(oid, &w)) return null;
+                    const identity_end = w.len;
+                    identityEnd(&w);
+                    // The address name is the identity text itself.
+                    var copy: [type_text_bytes]u8 = undefined;
+                    const length = @min(copy.len, identity_end - identity_at);
+                    @memcpy(copy[0..length], out[identity_at..][0..length]);
+                    w.add(copy[0..length]);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                },
+                CO.class_namespace, CO.class_authid, CO.class_large_object => {
+                    var digits: [20]u8 = undefined;
+                    var noun: []const u8 = undefined;
+                    var name: []const u8 = undefined;
+                    switch (classoid) {
+                        CO.class_namespace => {
+                            noun = "schema";
+                            name = if (oid == catalog_module.public_namespace) "public" else if (oid == catalog_module.catalog_namespace) "pg_catalog" else blk: {
+                                for (&self.schemas) |*schema| {
+                                    if (schema.live and schema.oid == oid and schema.dead_csn == 0) break :blk schema.name.slice();
+                                }
+                                return null;
+                            };
+                        },
+                        CO.class_authid => {
+                            noun = "role";
+                            name = self.catalog_objects.roleName(oid, snap) orelse return null;
+                        },
+                        else => {
+                            const key: O.Object = .{ .kind = .large_object, .target = oid };
+                            if (self.catalog_objects.findKey(&key, snap) == null) return null;
+                            noun = "large object";
+                            name = formatUnsigned(oid, &digits);
+                        },
+                    }
+                    const large = classoid == CO.class_large_object;
+                    w.add(noun);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                    if (!large) w.ident(name);
+                    identityEnd(&w);
+                    if (large) w.add(name) else w.ident(name);
+                    identityEnd(&w);
+                    w.add(name);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                },
+                CO.class_rewrite, 2620, CO.class_policy => {
+                    var table_oid: u32 = 0;
+                    var found_name: []const u8 = "";
+                    if (classoid == CO.class_rewrite) {
+                        for (&self.objects.rules) |*item| if (item.live and item.oid == oid and item.stamp.visible(snap)) {
+                            table_oid = item.table_oid;
+                            found_name = item.name.slice();
+                        };
+                    } else if (classoid == 2620) {
+                        for (&self.objects.triggers) |*item| if (item.live and item.oid == oid and item.stamp.visible(snap)) {
+                            table_oid = item.table_oid;
+                            found_name = item.name.slice();
+                        };
+                    } else {
+                        for (&self.catalog_objects.items) |*o| if (o.kind == .policy and o.oid == oid and O.visible(o, snap)) {
+                            table_oid = o.target;
+                            found_name = o.name.slice();
+                        };
+                    }
+                    if (table_oid == 0) return null;
+                    var primary: Name = undefined;
+                    const identity = self.relationIdentity(table_oid, &primary) orelse return null;
+                    const schema = self.namespaceName(identity.namespace);
+                    w.add(if (classoid == CO.class_rewrite) "rule" else if (classoid == 2620) "trigger" else "policy");
+                    identityEnd(&w);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                    w.ident(found_name);
+                    w.add(" on ");
+                    w.ident(schema);
+                    w.add(".");
+                    w.ident(identity.name);
+                    identityEnd(&w);
+                    w.add(schema);
+                    w.add("\x1f");
+                    w.add(identity.name);
+                    w.add("\x1f");
+                    w.add(found_name);
+                    identityEnd(&w);
+                    identityEnd(&w);
+                },
+                else => {
+                    for (&self.catalog_objects.items) |*o| {
+                        if (o.oid != oid or !O.visible(o, snap)) continue;
+                        const noun: []const u8 = switch (o.kind) {
+                            .event_trigger => if (classoid == ET.class_oid) "event trigger" else continue,
+                            .fdw => if (classoid == CO.class_fdw) "foreign-data wrapper" else continue,
+                            .server => if (classoid == CO.class_server) "server" else continue,
+                            .publication => if (classoid == CO.class_publication) "publication" else continue,
+                            .extension => if (classoid == 3079) "extension" else continue,
+                            .collation => if (classoid == CO.class_collation) "collation" else continue,
+                            else => continue,
+                        };
+                        const qualified = o.kind == .collation;
+                        const schema = if (qualified) self.namespaceName(o.target) else "";
+                        w.add(noun);
+                        identityEnd(&w);
+                        w.add(schema);
+                        identityEnd(&w);
+                        w.ident(o.name.slice());
+                        identityEnd(&w);
+                        if (qualified) {
+                            w.ident(schema);
+                            w.add(".");
+                        }
+                        w.ident(o.name.slice());
+                        identityEnd(&w);
+                        if (qualified) {
+                            w.add(schema);
+                            w.add("\x1f");
+                        }
+                        w.add(o.name.slice());
+                        identityEnd(&w);
+                        identityEnd(&w);
+                        break;
+                    } else return null;
+                },
+            }
+            if (w.shortened) return error.TextCapacity;
+            return w.len;
+        }
+
+        /// The pieces of a pg_get_object_address call, decoded from the
+        /// hook buffer: [name count][argument count] type NUL, then each
+        /// name and argument NUL-terminated.
+        const AddressInput = struct {
+            object_type: []const u8 = "",
+            names: [8][]const u8 = undefined,
+            name_count: usize = 0,
+            args: [16][]const u8 = undefined,
+            arg_count: usize = 0,
+
+            fn decode(bytes: []const u8) Error!AddressInput {
+                if (bytes.len < 3) return error.InvalidParameterValue;
+                var input: AddressInput = .{};
+                var parts = std.mem.splitScalar(u8, bytes[2..], 0);
+                input.object_type = parts.next() orelse return error.InvalidParameterValue;
+                for (0..bytes[0]) |_| {
+                    const part = parts.next() orelse return error.InvalidParameterValue;
+                    if (input.name_count == input.names.len) return error.ProgramLimitExceeded;
+                    input.names[input.name_count] = part;
+                    input.name_count += 1;
+                }
+                for (0..bytes[1]) |_| {
+                    const part = parts.next() orelse return error.InvalidParameterValue;
+                    if (input.arg_count == input.args.len) return error.ProgramLimitExceeded;
+                    input.args[input.arg_count] = part;
+                    input.arg_count += 1;
+                }
+                return input;
+            }
+        };
+
+        /// PostgreSQL's ObjectTypeMap: the object type names
+        /// pg_get_object_address reads (the unsupported ones are 22023).
+        const address_types = [_][]const u8{ "table", "index", "sequence", "toast table", "view", "materialized view", "composite type", "foreign table", "table column", "index column", "sequence column", "toast table column", "view column", "materialized view column", "composite type column", "foreign table column", "aggregate", "function", "procedure", "type", "cast", "collation", "table constraint", "domain constraint", "conversion", "default value", "language", "large object", "operator", "operator class", "operator family", "access method", "operator of access method", "function of access method", "rule", "trigger", "schema", "text search parser", "text search dictionary", "text search template", "text search configuration", "role", "role membership", "database", "tablespace", "foreign-data wrapper", "server", "user mapping", "default acl", "extension", "event trigger", "parameter ACL", "policy", "publication", "publication namespace", "publication relation", "subscription", "transform", "statistics object" };
+        const unsupported_address_types = [_][]const u8{ "toast table", "index column", "sequence column", "toast table column", "view column", "materialized view column" };
+
+        fn joinedNames(names: []const []const u8, out: []u8) []const u8 {
+            var w: ContextWriter = .{ .out = out };
+            for (names, 0..) |name, index| {
+                if (index != 0) w.add(".");
+                w.add(name);
+            }
+            return out[0..w.len];
+        }
+
+        /// A relation named by an address name list: [schema.]name, or a
+        /// three-part name in this database.
+        fn addressRelation(self: *Self, names: []const []const u8, snap: Snapshot) Error!u32 {
+            var text: [3 * config.name_bytes + 8]u8 = undefined;
+            const joined = joinedNames(names, &text);
+            if (names.len > 3) return self.raiseWith(error.Syntax).message("improper relation name (too many dotted names): {s}", .{joined}).raise();
+            if (names.len == 3 and !std.mem.eql(u8, names[0], self.session.database))
+                return self.raiseWith(error.UnsupportedStatement).message("cross-database references are not implemented: \"{s}\"", .{joined}).raise();
+            const name = names[names.len - 1];
+            if (names.len >= 2) {
+                const schema = names[names.len - 2];
+                const namespace = namespaceFor(&self.catalog, schema, snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema}).raise();
+                if (self.regclassIn(namespace, name)) |oid| return oid;
+            } else {
+                if (self.regclassIn(catalog_module.catalog_namespace, name)) |oid| return oid;
+                var path: [relation_path_capacity]u32 = undefined;
+                const count = self.relationPath(snap, &path);
+                for (path[0..count]) |namespace| if (self.regclassIn(namespace, name)) |oid| return oid;
+            }
+            return self.raiseWith(error.TableNotFound).message("relation \"{s}\" does not exist", .{joined}).raise();
+        }
+
+        fn addressRelkind(self: *const Self, oid: u32, snap: Snapshot) u8 {
+            if (self.visibleTableSlot(oid, snap)) |slot| return self.tables[slot].relkind;
+            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return 'v';
+            for (&self.seqs) |*seq| if (seq.live and seq.oid == oid) return 'S';
+            return 'i';
+        }
+
+        fn exactlyOneName(self: *Self, input: *const AddressInput) Error![]const u8 {
+            if (input.name_count != 1) return self.raiseWith(error.InvalidParameterValue).message("name list length must be exactly 1", .{}).raise();
+            return input.names[0];
+        }
+
+        fn namedObject(self: *const Self, kind: CO.Kind, name: []const u8, snap: Snapshot) ?u32 {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == kind and O.visible(o, snap) and std.mem.eql(u8, o.name.slice(), name)) return o.oid;
+            }
+            return null;
+        }
+
+        /// pg_get_object_address(type, object_names, object_args): the
+        /// (classid, objid, objsubid) of the object, written as three
+        /// little-endian 32-bit words over the input in `out`.
+        noinline fn objectAddress(self: *Self, input_len: u32, snap: Snapshot, out: []u8) Error!?usize {
+            var copy: [config.text_bytes]u8 = undefined;
+            if (input_len > out.len or input_len > copy.len) return error.TextCapacity;
+            @memcpy(copy[0..input_len], out[0..input_len]);
+            const input = try AddressInput.decode(copy[0..input_len]);
+            const object_type = input.object_type;
+            for (address_types) |known| {
+                if (std.mem.eql(u8, known, object_type)) break;
+            } else return self.raiseWith(error.InvalidParameterValue).message("unrecognized object type \"{s}\"", .{object_type}).raise();
+            for (unsupported_address_types) |unsupported| {
+                if (std.mem.eql(u8, unsupported, object_type)) return self.raiseWith(error.InvalidParameterValue).message("unsupported object type \"{s}\"", .{object_type}).raise();
+            }
+            if (input.name_count == 0) return self.raiseWith(error.InvalidParameterValue).message("name list length must be at least 1", .{}).raise();
+            const names = input.names[0..input.name_count];
+            var classid: u32 = 0;
+            var objid: u32 = 0;
+            var objsubid: i32 = 0;
+            var text: [config.text_bytes]u8 = undefined;
+            const relation_kinds = [_]struct { name: []const u8, kinds: []const u8, noun: []const u8 }{
+                .{ .name = "table", .kinds = "rp", .noun = "a table" },
+                .{ .name = "index", .kinds = "iI", .noun = "an index" },
+                .{ .name = "sequence", .kinds = "S", .noun = "a sequence" },
+                .{ .name = "view", .kinds = "v", .noun = "a view" },
+                .{ .name = "materialized view", .kinds = "m", .noun = "a materialized view" },
+                .{ .name = "composite type", .kinds = "c", .noun = "a composite type" },
+                .{ .name = "foreign table", .kinds = "f", .noun = "a foreign table" },
+            };
+            const is = struct {
+                fn eq(a: []const u8, b: []const u8) bool {
+                    return std.mem.eql(u8, a, b);
+                }
+            }.eq;
+            for (relation_kinds) |entry| {
+                if (!is(entry.name, object_type)) continue;
+                objid = try self.addressRelation(names, snap);
+                classid = CO.class_relation;
+                const relkind = self.addressRelkind(objid, snap);
+                if (std.mem.indexOfScalar(u8, entry.kinds, relkind) == null)
+                    return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not {s}", .{ joinedNames(names, &text), entry.noun }).raise();
+                break;
+            } else if (is(object_type, "table column") or is(object_type, "foreign table column") or is(object_type, "composite type column")) {
+                if (names.len < 2) return self.raiseWith(error.Syntax).message("column name must be qualified", .{}).raise();
+                const relation_names = names[0 .. names.len - 1];
+                objid = try self.addressRelation(relation_names, snap);
+                classid = CO.class_relation;
+                const column = names[names.len - 1];
+                var position: ?usize = null;
+                if (self.visibleTableSlot(objid, snap)) |slot| {
+                    const table = &self.tables[slot];
+                    for (table.columns[0..table.column_count], 0..) |*entry, index| {
+                        if (std.mem.eql(u8, entry.name.slice(), column)) position = index;
+                    }
+                }
+                const index = position orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
+                objsubid = @intCast(index + 1);
+            } else if (is(object_type, "function") or is(object_type, "procedure") or is(object_type, "aggregate")) {
+                const joined = joinedNames(names, &text);
+                if (names.len > 3 or (names.len == 3 and !is(names[0], self.session.database)))
+                    return self.raiseWith(error.UnsupportedStatement).message("cross-database references are not implemented: {s}", .{joined}).raise();
+                var signature: [config.text_bytes]u8 = undefined;
+                var w: CatalogTextWriter = .{ .out = &signature, .quote_all = true };
+                for (names[if (names.len == 3) 1 else 0..], 0..) |name, index| {
+                    if (index != 0) w.add(".");
+                    w.ident(name);
+                }
+                w.add("(");
+                for (input.args[0..input.arg_count], 0..) |arg, index| {
+                    if (index != 0) w.add(",");
+                    w.add(arg);
+                }
+                w.add(")");
+                if (w.shortened) return error.TextCapacity;
+                const found: ?u32 = postgresProcedureLookup(self, w.slice(), false) catch null;
+                const wanted: u8 = if (is(object_type, "procedure")) 'p' else if (is(object_type, "aggregate")) 'a' else 'f';
+                var matches = false;
+                if (found) |oid| {
+                    matches = if (self.objects.routineByOid(oid, snap)) |index| self.objects.routines[index].kind == wanted else wanted == 'f';
+                }
+                if (!matches) {
+                    var args_text: [config.text_bytes]u8 = undefined;
+                    var a: ContextWriter = .{ .out = &args_text };
+                    if (input.arg_count == 0 and wanted == 'a') a.add("*");
+                    for (input.args[0..input.arg_count], 0..) |arg, index| {
+                        if (index != 0) a.add(", ");
+                        a.add(arg);
+                    }
+                    return self.raiseWith(error.UndefinedFunction).message("{s} {s}({s}) does not exist", .{ object_type, joined, args_text[0..a.len] }).raise();
+                }
+                classid = 1255;
+                objid = found.?;
+            } else if (is(object_type, "type")) {
+                const name = try self.exactlyOneName(&input);
+                const bare = if (std.mem.startsWith(u8, name, "pg_catalog.")) name["pg_catalog.".len..] else name;
+                const builtin: ?u32 = types.regtypeInput(bare) catch null;
+                const user: ?u32 = if (builtin == null) (postgresTypeOid(self, name) catch null) else null;
+                objid = builtin orelse user orelse return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).raise();
+                classid = 1247;
+            } else if (is(object_type, "schema")) {
+                const name = try self.exactlyOneName(&input);
+                objid = namespaceFor(&self.catalog, name, snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name}).raise();
+                classid = CO.class_namespace;
+            } else if (is(object_type, "role")) {
+                const name = try self.exactlyOneName(&input);
+                objid = self.catalog_objects.roleByName(name, snap) orelse return self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{name}).raise();
+                classid = CO.class_authid;
+            } else if (is(object_type, "large object")) {
+                const name = try self.exactlyOneName(&input);
+                objid = std.fmt.parseInt(u32, name, 10) catch return self.raiseWith(error.InvalidTextRepresentation).message("invalid input syntax for type oid: \"{s}\"", .{name}).raise();
+                const key: O.Object = .{ .kind = .large_object, .target = objid };
+                if (self.catalog_objects.findKey(&key, snap) == null) return self.raiseWith(error.UndefinedObject).message("large object {d} does not exist", .{objid}).raise();
+                classid = CO.class_large_object;
+            } else if (is(object_type, "rule") or is(object_type, "trigger") or is(object_type, "policy")) {
+                if (names.len < 2) return self.raiseWith(error.Syntax).message("must specify relation and object name", .{}).raise();
+                const relation_names = names[0 .. names.len - 1];
+                const table_oid = try self.addressRelation(relation_names, snap);
+                const object_name = names[names.len - 1];
+                if (is(object_type, "rule")) {
+                    for (&self.objects.rules) |*item| if (item.live and item.table_oid == table_oid and item.stamp.visible(snap) and is(item.name.slice(), object_name)) {
+                        objid = item.oid;
+                    };
+                    classid = CO.class_rewrite;
+                } else if (is(object_type, "trigger")) {
+                    for (&self.objects.triggers) |*item| if (item.live and item.table_oid == table_oid and item.stamp.visible(snap) and is(item.name.slice(), object_name)) {
+                        objid = item.oid;
+                    };
+                    classid = 2620;
+                } else {
+                    for (&self.catalog_objects.items) |*o| if (o.kind == .policy and o.target == table_oid and O.visible(o, snap) and is(o.name.slice(), object_name)) {
+                        objid = o.oid;
+                    };
+                    classid = CO.class_policy;
+                }
+                if (objid == 0) {
+                    const relation = joinedNames(relation_names, &text);
+                    if (is(object_type, "rule")) return self.raiseWith(error.UndefinedObject).message("rule \"{s}\" for relation \"{s}\" does not exist", .{ object_name, relation }).raise();
+                    return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" for table \"{s}\" does not exist", .{ object_type, object_name, relation }).raise();
+                }
+            } else if (is(object_type, "collation")) {
+                const joined = joinedNames(names, &text);
+                if (names.len > 2) return self.raiseWith(error.Syntax).message("improper qualified name (too many dotted names): {s}", .{joined}).raise();
+                var found: ?u32 = null;
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .collation or !O.visible(o, snap) or !is(o.name.slice(), names[names.len - 1])) continue;
+                    if (names.len == 2 and !is(self.namespaceName(o.target), names[0])) continue;
+                    found = o.oid;
+                    break;
+                }
+                objid = found orelse return self.raiseWith(error.UndefinedObject).message("collation \"{s}\" for encoding \"UTF8\" does not exist", .{joined}).raise();
+                classid = CO.class_collation;
+            } else {
+                const singles = [_]struct { name: []const u8, kind: CO.Kind, class: u32 }{
+                    .{ .name = "foreign-data wrapper", .kind = .fdw, .class = CO.class_fdw },
+                    .{ .name = "server", .kind = .server, .class = CO.class_server },
+                    .{ .name = "publication", .kind = .publication, .class = CO.class_publication },
+                    .{ .name = "extension", .kind = .extension, .class = 3079 },
+                    .{ .name = "event trigger", .kind = .event_trigger, .class = ET.class_oid },
+                };
+                for (singles) |entry| {
+                    if (!is(entry.name, object_type)) continue;
+                    const name = try self.exactlyOneName(&input);
+                    objid = self.namedObject(entry.kind, name, snap) orelse return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ entry.name, name }).raise();
+                    classid = entry.class;
+                    break;
+                } else {
+                    // Single-name kinds this catalog keeps no rows of.
+                    const missing_singles = [_][]const u8{ "language", "database", "tablespace", "access method", "subscription" };
+                    for (missing_singles) |entry| {
+                        if (!is(entry, object_type)) continue;
+                        const name = try self.exactlyOneName(&input);
+                        if (is(entry, "database") and is(name, self.session.database)) break;
+                        return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ entry, name }).raise();
+                    }
+                    return self.raiseWith(error.UnsupportedStatement).message("unsupported object type \"{s}\"", .{object_type}).raise();
+                }
+            }
+            if (out.len < 12) return error.TextCapacity;
+            std.mem.writeInt(u32, out[0..4], classid, .little);
+            std.mem.writeInt(u32, out[4..8], objid, .little);
+            std.mem.writeInt(i32, out[8..12], objsubid, .little);
+            return 12;
         }
 
         fn functionTypeName(oid: u32) Error![]const u8 {

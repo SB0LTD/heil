@@ -3740,6 +3740,14 @@ pub fn Binder(comptime config: types.Config) type {
                 .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
                 .pg_settings_get_flags => return builtinSignature(context, n, args[0..count], &[_]T{.text}, types.arrayType(.text).?),
                 .pg_describe_object => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .text),
+                .pg_identify_object, .pg_identify_object_as_address => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .record);
+                    n.typmod = -1;
+                },
+                .pg_get_object_address => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{ .text, types.arrayType(.text).?, types.arrayType(.text).? }, .record);
+                    n.typmod = -1;
+                },
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
@@ -11461,6 +11469,14 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return null;
             }
+            // Other built-ins' OUT parameters (functions_builtin.recordFields).
+            if (n.kind == .function and (n.func == .builtin_stable or n.func == .builtin_volatile)) if (FB.recordFields(FB.of(n))) |fields| {
+                for (fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
+            };
             // pg_input_error_info's OUT parameters (all text).
             if (n.kind == .function and n.func == .builtin_stable and FB.of(n) == .pg_input_error_info) {
                 for (messages.input_error_fields, 0..) |field, index| {
@@ -15471,6 +15487,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // pg_get_sequence_data: its OUT parameters are the columns.
                 if (call.func == .builtin_volatile and FB.of(call) == .pg_get_sequence_data) return bindSequenceDataFrom(context, id, item);
                 if (call.func == .builtin_stable and FB.of(call) == .pg_input_error_info) return bindSequenceDataFrom(context, id, item);
+                if ((call.func == .builtin_stable or call.func == .builtin_volatile) and FB.recordFields(FB.of(call)) != null) return bindRecordFieldsFrom(context, id, item, FB.recordFields(FB.of(call)).?);
                 ty = context.node(item.function).ty;
                 if (ty == .unknown) ty = .text;
                 if (call.func == .routine) {
@@ -15660,6 +15677,37 @@ pub fn Binder(comptime config: types.Config) type {
                 p.typmods[column] = -1;
             }
             p.count = fields;
+            if (item.ordinality) {
+                const column = p.count;
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
+                p.names[column] = literalName("ordinality");
+                p.tys[column] = .int8;
+                p.typmods[column] = -1;
+                p.count += 1;
+            }
+            p.width = p.count;
+            return id;
+        }
+
+        /// A built-in returning a record with OUT parameters in FROM
+        /// (functions_builtin.recordFields): one row whose columns are
+        /// the fields, as bindSequenceDataFrom.
+        noinline fn bindRecordFieldsFrom(context: *const Context, id: u16, item: *const Ast.FromItem, fields: []const FB.RecordField) Error!u16 {
+            if (item.column_aliases != none and context.node(item.column_aliases).boolean)
+                return fail(context, error.Syntax).message("a column definition list is redundant for a function with OUT parameters", .{}).raise();
+            const p = &plansOf(context).items[id];
+            p.function = item.function;
+            p.series = .none;
+            p.ordinality = item.ordinality;
+            p.split_record = true;
+            try roomColumns(context, p, fields.len + @intFromBool(item.ordinality));
+            for (fields, 0..) |field, column| {
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
+                p.names[column] = literalName(field.name);
+                p.tys[column] = field.ty;
+                p.typmods[column] = -1;
+            }
+            p.count = fields.len;
             if (item.ordinality) {
                 const column = p.count;
                 p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });

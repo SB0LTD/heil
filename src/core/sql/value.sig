@@ -406,7 +406,14 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
     // pg_get_functiondef (B11 wave 6, catalog lane).
     function_definition,
     // pg_describe_object (getObjectDescription).
-    object_description };
+    object_description,
+    // pg_identify_object(_as_address): type, schema, name, identity,
+    // address names and arguments, NUL-terminated (0x1f between list
+    // elements).
+    object_identity,
+    // pg_get_object_address: the encoded input in `out` (its length as
+    // the object argument), answered with classid, objid, objsubid.
+    object_address };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,

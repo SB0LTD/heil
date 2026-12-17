@@ -81,6 +81,8 @@ pub const Fn = enum(u8) {
     pg_settings_get_flags,
     // pg_describe_object(oid, oid, integer) -> text (objectaddress.c).
     pg_describe_object,
+    // Object identities (objectaddress.c): records.
+    pg_identify_object, pg_identify_object_as_address, pg_get_object_address,
     _,
 };
 
@@ -130,12 +132,30 @@ const entries = [_]Entry{
     .{ .name = "xid8cmp", .f = .xid8cmp },
     .{ .name = "pg_settings_get_flags", .f = .pg_settings_get_flags },
     .{ .name = "pg_describe_object", .f = .pg_describe_object },
+    .{ .name = "pg_identify_object", .f = .pg_identify_object },
+    .{ .name = "pg_identify_object_as_address", .f = .pg_identify_object_as_address },
+    .{ .name = "pg_get_object_address", .f = .pg_get_object_address },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
 pub fn lookup(name: []const u8) ?Fn {
     for (entries) |entry| if (types.same(name, entry.name)) return entry.f;
     return null;
+}
+
+/// A field of a built-in's record result (its pg_proc OUT parameters).
+pub const RecordField = struct { name: []const u8, ty: ast.Type };
+
+/// The OUT parameters of the built-ins returning a record whose fields
+/// bind by name ((f()).*, f().field) and become the columns in FROM.
+pub fn recordFields(f: Fn) ?[]const RecordField {
+    const text_array = comptime types.arrayType(.text).?;
+    return switch (f) {
+        .pg_identify_object => &.{ .{ .name = "type", .ty = .text }, .{ .name = "schema", .ty = .text }, .{ .name = "name", .ty = .text }, .{ .name = "identity", .ty = .text } },
+        .pg_identify_object_as_address => &.{ .{ .name = "type", .ty = .text }, .{ .name = "object_names", .ty = text_array }, .{ .name = "object_args", .ty = text_array } },
+        .pg_get_object_address => &.{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 } },
+        else => null,
+    };
 }
 
 /// The Fn of a bound call node.
@@ -155,7 +175,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
-        .pg_settings_get_flags, .pg_describe_object => 's',
+        .pg_settings_get_flags, .pg_describe_object, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address => 's',
         else => 'i',
     };
 }
@@ -694,6 +714,112 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return E.textCell(buffer[0..length]);
         }
 
+        /// pg_identify_object(_as_address)(classid, objid, objsubid): the
+        /// catalog's identity fields (type, schema, name, identity; or
+        /// type, object_names, object_args) as a record; NULL fields for an
+        /// unknown object.
+        fn identifyObject(ctx: *const E.Context, n: *const ast.Node, address: bool) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 3) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [config.text_bytes]u8 = undefined;
+            var parts: [6][]const u8 = @splat("");
+            var known = false;
+            if (cells[0].integer >= 0 and cells[0].integer <= 0xffffffff and cells[1].integer >= 0 and cells[1].integer <= 0xffffffff) {
+                if (try text_fn(hook.ptr, .object_identity, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) |length| {
+                    var split = std.mem.splitScalar(u8, buffer[0..length], 0);
+                    for (&parts) |*part| part.* = split.next() orelse "";
+                    known = true;
+                }
+            }
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            const fields = recordFields(if (address) .pg_identify_object_as_address else .pg_identify_object).?;
+            const text_oid = types.dataTypeOf(.text);
+            if (!address) {
+                for (0..4) |index| {
+                    const cell: V.Cell = if (!known or (parts[index].len == 0 and index != 0)) .null_value else try E.textCell(parts[index]);
+                    try builder.append(text_oid, -1, &cell);
+                }
+                return .{ .record = out };
+            }
+            const type_cell: V.Cell = if (known) try E.textCell(parts[0]) else .null_value;
+            try builder.append(text_oid, -1, &type_cell);
+            for ([_][]const u8{ parts[4], parts[5] }) |list| {
+                const cell: V.Cell = if (known) try textArray(list) else .null_value;
+                try builder.append(types.dataTypeOf(fields[1].ty), -1, &cell);
+            }
+            return .{ .record = out };
+        }
+
+        /// A text[] of the 0x1f-separated elements (empty: no elements).
+        fn textArray(list: []const u8) Error!V.Cell {
+            var count: u32 = 0;
+            if (list.len != 0) count = @intCast(std.mem.count(u8, list, "\x1f") + 1);
+            var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
+            shape.dims[0] = count;
+            var out: V.Text = .{};
+            var writer = try V.Arrays.Writer.begin(&out, &shape);
+            if (count != 0) {
+                var split = std.mem.splitScalar(u8, list, 0x1f);
+                while (split.next()) |item| {
+                    const element = try E.textCell(item);
+                    try writer.append(&element);
+                }
+            }
+            return .{ .array = out };
+        }
+
+        /// pg_get_object_address(type, object_names, object_args): the
+        /// record (classid, objid, objsubid). NULL list elements are 22004.
+        fn objectAddress(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 3) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [config.text_bytes]u8 = undefined;
+            var length: usize = 2;
+            const object_type = textOf(&cells[0]);
+            if (object_type.len + 3 > buffer.len) return error.TextCapacity;
+            @memcpy(buffer[length..][0..object_type.len], object_type);
+            length += object_type.len;
+            buffer[length] = 0;
+            length += 1;
+            for (cells[1..3], 0..) |*list, which| {
+                var reader = V.Arrays.Reader.init(list.array.slice());
+                var element: V.Cell = .null_value;
+                var count: usize = 0;
+                while (reader.next(&element)) {
+                    if (element == .null_value) {
+                        if (ctx.session.report) |report| _ = report.begin(error.NullValueNotAllowed).message("name or argument lists may not contain nulls", .{});
+                        return error.NullValueNotAllowed;
+                    }
+                    const item = textOf(&element);
+                    if (length + item.len + 1 > buffer.len or count == 255) return error.TextCapacity;
+                    @memcpy(buffer[length..][0..item.len], item);
+                    length += item.len;
+                    buffer[length] = 0;
+                    length += 1;
+                    count += 1;
+                }
+                buffer[which] = @intCast(count);
+            }
+            const answer = (try text_fn(hook.ptr, .object_address, @intCast(length), 0, 0, &buffer)) orelse return .null_value;
+            if (answer != 12) return error.UnsupportedStatement;
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            const classid: V.Cell = .{ .integer = std.mem.readInt(u32, buffer[0..4], .little) };
+            const objid: V.Cell = .{ .integer = std.mem.readInt(u32, buffer[4..8], .little) };
+            const objsubid: V.Cell = .{ .integer = std.mem.readInt(i32, buffer[8..12], .little) };
+            try builder.append(types.dataTypeOf(.oid), -1, &classid);
+            try builder.append(types.dataTypeOf(.oid), -1, &objid);
+            try builder.append(types.dataTypeOf(.int4), -1, &objsubid);
+            return .{ .record = out };
+        }
+
         fn textOf(cell: *const V.Cell) []const u8 {
             return switch (cell.*) {
                 .bpchar => |*value| value.slice(),
@@ -763,6 +889,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .getdatabaseencoding => return E.textCell("UTF8"),
                 .pg_settings_get_flags => return settingsFlags(ctx, n),
                 .pg_describe_object => return describeObject(ctx, n),
+                .pg_identify_object => return identifyObject(ctx, n, false),
+                .pg_identify_object_as_address => return identifyObject(ctx, n, true),
+                .pg_get_object_address => return objectAddress(ctx, n),
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
