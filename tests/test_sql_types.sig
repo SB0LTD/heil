@@ -723,7 +723,15 @@ fn typesLaneRound4() !void {
     try row("SELECT '=' !~ '[[:punct:]]' COLLATE pg_unicode_fast, '=' ~ '[[:punct:]]' COLLATE pg_c_utf8, '!' ~ '[[:punct:]]' COLLATE pg_unicode_fast, '\u{d67}' ~ '\\d' COLLATE pg_unicode_fast, '\u{d67}' ~ '\\d' COLLATE pg_c_utf8, regexp_like('\u{d67}', '^[[:alnum:]]$' COLLATE pg_unicode_fast)", "t|t|t|t|f|t");
     try row("SELECT 'x\u{394}b' ~* '[\u{3b3}-\u{3bb}]' COLLATE pg_unicode_fast, 'b' < 'B' COLLATE pg_unicode_fast, 'a' < '\u{e9}' COLLATE r4_fast", "t|f|t");
     try exec("DROP COLLATION r4_fast");
+    // EUC_KR and EUC_JP <-> UTF8 over PostgreSQL's conversion maps.
+    try row("SELECT POSITION(convert_from('\\xbcf6c7d0', 'EUC_KR') IN convert_from('\\xb0fac7d02c20bcf6c7d02c20b1e2bcfa2c20bbee', 'EUC_KR')), convert_from('\\xb0fac7d0', 'EUC_KR'), convert_to('\u{c218}\u{d559} x', 'EUC_KR')", "5|\u{acfc}\u{d559}|\\xbcf6c7d02078");
+    try row("SELECT convert_to('\u{3042}\u{ff71}\u{4e02}', 'EUC_JP'), convert_from('\\xa4a28eb18fb0a1', 'EUC_JP'), convert('\\xa4a2'::bytea, 'EUC_JP', 'UTF8'), convert('\\xe38182'::bytea, 'UTF8', 'EUC_JP')", "\\xa4a28eb18fb0a1|\u{3042}\u{ff71}\u{4e02}|\\xe38182|\\xa4a2");
+    try says("SELECT convert_to('\u{c218}\u{ff71}', 'EUC_KR')", "character with byte sequence 0xef 0xbd 0xb1 in encoding \"UTF8\" has no equivalent in encoding \"EUC_KR\"", null, null);
+    try says("SELECT convert_to('\u{c218}', 'EUC_JP')", "character with byte sequence 0xec 0x88 0x98 in encoding \"UTF8\" has no equivalent in encoding \"EUC_JP\"", null, null);
+    try says("SELECT convert_from('\\xa1a2a1', 'EUC_KR')", "invalid byte sequence for encoding \"EUC_KR\": 0xa1", null, null);
+    try says("SELECT convert_from('\\xa4a2a4', 'EUC_JP')", "invalid byte sequence for encoding \"EUC_JP\": 0xa4", null, null);
 }
+
 
 
 

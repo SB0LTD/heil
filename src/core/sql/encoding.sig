@@ -8,14 +8,17 @@
 //!     ISO_8859_* (single-byte: NUL refused), EUC_JP, EUC_CN, EUC_KR and
 //!     SQL_ASCII (accepted as is);
 //!   - LATIN1 <-> UTF8 (iso8859_1_to_utf8 / utf8_to_iso8859_1);
+//!   - EUC_KR <-> UTF8 and EUC_JP <-> UTF8 (euc_kr_to_utf8 and friends),
+//!     over PostgreSQL's radix maps decoded into encoding_maps.sig;
 //!   - text that is plain ASCII converts unchanged between any two
 //!     ASCII-compatible encodings with a default conversion, which is what
 //!     every PostgreSQL conversion does with it.
-//! Other non-ASCII conversions (the table-driven ones) are refused with
+//! Other non-ASCII conversions (the other table-driven ones) are refused with
 //! 0A000 `conversion from X to Y is not supported`.
 //!
 //! Every function writes into caller storage: no allocation.
 const std = @import("std");
+const maps = @import("encoding_maps.sig");
 
 pub const sql_ascii: u8 = 0;
 pub const euc_jp: u8 = 1;
@@ -205,10 +208,88 @@ pub fn convert(source: u8, target: u8, bytes: []const u8, out: []u8) Result {
     if (!hasConversion(source, target)) return .{ .failure = .{ .kind = .no_conversion, .encoding = source, .target = target } };
     if (source == latin1 and target == utf8) return latin1ToUtf8(bytes, out);
     if (source == utf8 and target == latin1) return utf8ToLatin1(bytes, out);
+    if (target == utf8) if (tableMaps(source)) |table| return localToUtf8(source, table, bytes, out);
+    if (source == utf8) if (tableMaps(target)) |table| return utf8ToLocal(target, table, bytes, out);
     // Every conversion verifies its input first; plain ASCII is unchanged.
     if (verify(source, bytes)) |failure| return .{ .failure = failure };
     if (ascii(bytes)) return .{ .bytes = bytes };
     return .{ .failure = .{ .kind = .unsupported, .encoding = source, .target = target } };
+}
+
+/// The map pair of a table-driven conversion with UTF8 (encoding_maps.sig).
+const Maps = struct { to_codes: []const u16, to_cps: []const u16, from_cps: []const u16, from_codes: []const u16 };
+
+fn tableMaps(id: u8) ?Maps {
+    return switch (id) {
+        euc_kr => .{ .to_codes = &maps.euc_kr_to_codes, .to_cps = &maps.euc_kr_to_cps, .from_cps = &maps.euc_kr_from_cps, .from_codes = &maps.euc_kr_from_codes },
+        euc_jp => .{ .to_codes = &maps.euc_jp_to_codes, .to_cps = &maps.euc_jp_to_cps, .from_cps = &maps.euc_jp_from_cps, .from_codes = &maps.euc_jp_from_codes },
+        else => null,
+    };
+}
+
+fn put(out: []u8, used: *usize, piece: []const u8) bool {
+    if (used.* + piece.len > out.len) return false;
+    @memcpy(out[used.*..][0..piece.len], piece);
+    used.* += piece.len;
+    return true;
+}
+
+/// LocalToUtf (conv.c) over a radix map: ASCII is copied, each multibyte
+/// character is verified (pg_encoding_verifymbchar) and mapped; the first
+/// NUL or invalid character is report_invalid_encoding, the first one
+/// without a mapping report_untranslatable_char.
+fn localToUtf8(id: u8, table: Maps, bytes: []const u8, out: []u8) Result {
+    var used: usize = 0;
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const lead = bytes[at];
+        if (lead == 0) return .{ .failure = .{ .kind = .invalid, .encoding = id, .at = at, .len = 1 } };
+        if (lead < 0x80) {
+            if (!put(out, &used, bytes[at..][0..1])) return .{ .failure = .{ .kind = .capacity } };
+            at += 1;
+            continue;
+        }
+        const want = mblen(id, lead);
+        const have = @min(want, bytes.len - at);
+        const char = bytes[at..][0..have];
+        if (have != want or !eucLegal(id, char)) return .{ .failure = .{ .kind = .invalid, .encoding = id, .at = at, .len = have } };
+        const cp = maps.lookup(table.to_codes, table.to_cps, maps.pack(char)) orelse
+            return .{ .failure = .{ .kind = .untranslatable, .encoding = id, .target = utf8, .at = at, .len = want } };
+        var buffer: [4]u8 = undefined;
+        const width = std.unicode.utf8Encode(cp, &buffer) catch unreachable;
+        if (!put(out, &used, buffer[0..width])) return .{ .failure = .{ .kind = .capacity } };
+        at += want;
+    }
+    return .{ .bytes = out[0..used] };
+}
+
+/// UtfToLocal (conv.c) over a radix map: ASCII is copied, each other
+/// character must be legal UTF8 (report_invalid_encoding) and mapped
+/// (report_untranslatable_char).
+fn utf8ToLocal(id: u8, table: Maps, bytes: []const u8, out: []u8) Result {
+    var used: usize = 0;
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const lead = bytes[at];
+        if (lead == 0) return .{ .failure = .{ .kind = .invalid, .encoding = utf8, .at = at, .len = 1 } };
+        const want = mblen(utf8, lead);
+        const have = @min(want, bytes.len - at);
+        const char = bytes[at..][0..have];
+        if (have != want or !utf8Legal(char)) return .{ .failure = .{ .kind = .invalid, .encoding = utf8, .at = at, .len = have } };
+        if (want == 1) {
+            if (!put(out, &used, char)) return .{ .failure = .{ .kind = .capacity } };
+            at += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(char) catch unreachable;
+        const code = maps.lookup(table.from_cps, table.from_codes, cp) orelse
+            return .{ .failure = .{ .kind = .untranslatable, .encoding = utf8, .target = id, .at = at, .len = want } };
+        // Packed SS3 codes (below 0x8e00) are 0x8f and a row and cell.
+        const encoded: [3]u8 = if (code < 0x8e00) .{ 0x8f, @intCast(0xa1 + code / 94), @intCast(0xa1 + code % 94) } else .{ @intCast(code >> 8), @truncate(code), 0 };
+        if (!put(out, &used, encoded[0..if (code < 0x8e00) 3 else 2])) return .{ .failure = .{ .kind = .capacity } };
+        at += want;
+    }
+    return .{ .bytes = out[0..used] };
 }
 
 /// iso8859_1_to_utf8: each byte is its code point; NUL is invalid LATIN1.
@@ -273,4 +354,13 @@ test "LATIN1 round trip and failures" {
     try std.testing.expect(convert(utf8, utf8, "\xc3\x28", &back).failure.kind == .invalid);
     try std.testing.expect(convert(latin1, 9, "x", &back).failure.kind == .no_conversion);
     try std.testing.expectEqualStrings("ABC", convert(euc_jp, utf8, "ABC", &back).bytes);
+}
+
+test "EUC_KR and EUC_JP through the maps" {
+    var out: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("a\u{c218}\u{d559}", convert(euc_kr, utf8, "a\xbc\xf6\xc7\xd0", &out).bytes);
+    try std.testing.expectEqualStrings("\xbc\xf6\xc7\xd0", convert(utf8, euc_kr, "\u{c218}\u{d559}", &out).bytes);
+    try std.testing.expectEqualStrings("\u{3042}\u{ff71}", convert(euc_jp, utf8, "\xa4\xa2\x8e\xb1", &out).bytes);
+    try std.testing.expectEqualStrings("\xa4\xa2\x8e\xb1", convert(utf8, euc_jp, "\u{3042}\u{ff71}", &out).bytes);
+    try std.testing.expect(convert(utf8, euc_kr, "\u{3042}x\u{1f600}", &out).failure.at == 4);
 }
