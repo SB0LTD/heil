@@ -1718,6 +1718,10 @@ pub fn Ast(comptime config: types.Config) type {
             method: u8 = 0,
             /// USING rtree: gist, with DefineIndex's NOTICE.
             rtree: bool = false,
+            /// WITH (storage parameters): validated as index_reloptions
+            /// does, not kept (round 5, errors lane).
+            options: [rel_options]RelOption = undefined,
+            option_count: u8 = 0,
         };
 
         /// CREATE [OR REPLACE] [TEMP] VIEW / CREATE MATERIALIZED VIEW name

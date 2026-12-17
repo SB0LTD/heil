@@ -1530,6 +1530,13 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectSymbol(.rparen);
             }
             out.nulls_not_distinct = try self.nullsDistinct();
+            if (self.isWord("WITH")) {
+                const next = try self.peek();
+                if (next.kind == .symbol and next.symbol == .lparen) {
+                    try self.advance();
+                    try self.relOptionList(&out.options, &out.option_count, true);
+                }
+            }
             if (try self.takeWord("WHERE")) {
                 const start = self.tokenStart();
                 out.predicate_node = try self.expression();

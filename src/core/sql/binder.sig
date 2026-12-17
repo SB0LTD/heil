@@ -12352,6 +12352,73 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..config.columns) |column| out.sources[column] = @intCast(column);
         }
 
+        /// index_reloptions of CREATE INDEX ... WITH (...): each access
+        /// method's parameters (reloptions.c), their kinds and bounds;
+        /// anything else is 22023. The values are accepted, not kept.
+        noinline fn indexReloptions(context: *const Context, create: *const Ast.CreateIndex) Error!void {
+            const Kind = enum { int, boolean, buffering };
+            const Known = struct { name: []const u8, kind: Kind, low: i64 = 0, high: i64 = 0 };
+            const fillfactor: Known = .{ .name = "fillfactor", .kind = .int, .low = 10, .high = 100 };
+            const known: []const Known = if (create.hash) &.{fillfactor} else switch (create.method) {
+                @intFromEnum(IC.Method.gin) => &.{ .{ .name = "fastupdate", .kind = .boolean }, .{ .name = "gin_pending_list_limit", .kind = .int, .low = 64, .high = 2097151 } },
+                @intFromEnum(IC.Method.gist) => &.{ fillfactor, .{ .name = "buffering", .kind = .buffering } },
+                @intFromEnum(IC.Method.brin) => &.{ .{ .name = "pages_per_range", .kind = .int, .low = 1, .high = 131072 }, .{ .name = "autosummarize", .kind = .boolean } },
+                @intFromEnum(IC.Method.spgist) => &.{fillfactor},
+                else => &.{ fillfactor, .{ .name = "deduplicate_items", .kind = .boolean } },
+            };
+            for (create.options[0..create.option_count]) |*option| {
+                if (option.space) |space| return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{toName(context, space).slice()}).raise();
+                const name = toName(context, option.name);
+                const spec = for (known) |candidate| {
+                    if (std.mem.eql(u8, candidate.name, name.slice())) break candidate;
+                } else return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{name.slice()}).raise();
+                // transformRelOptions: a bare name is "true".
+                var buffer: [72]u8 = undefined;
+                var raw: []const u8 = "true";
+                if (option.has_value) {
+                    var text = option.value.slice(context.source);
+                    if (option.string and text.len >= 2) text = text[1 .. text.len - 1];
+                    if (text.len + 1 > buffer.len) return fail(context, error.InvalidParameterValue).message("invalid value for option \"{s}\"", .{spec.name}).raise();
+                    var len: usize = 0;
+                    if (option.negative) {
+                        buffer[0] = '-';
+                        len = 1;
+                    }
+                    @memcpy(buffer[len..][0..text.len], text);
+                    raw = buffer[0 .. len + text.len];
+                }
+                switch (spec.kind) {
+                    .boolean => if (reloptionBool(raw) == null) return fail(context, error.InvalidParameterValue).message("invalid value for boolean option \"{s}\": {s}", .{ spec.name, raw }).raise(),
+                    .buffering => {
+                        for ([_][]const u8{ "on", "off", "auto" }) |word| {
+                            if (std.ascii.eqlIgnoreCase(raw, word)) break;
+                        } else return fail(context, error.InvalidParameterValue).message("invalid value for enum option \"buffering\": {s}", .{raw})
+                            .detail("Valid values are \"on\", \"off\", and \"auto\".", .{}).raise();
+                    },
+                    .int => {
+                        const number = std.fmt.parseInt(i64, std.mem.trim(u8, raw, " "), 10) catch
+                            return fail(context, error.InvalidParameterValue).message("invalid value for integer option \"{s}\": {s}", .{ spec.name, raw }).raise();
+                        if (number < spec.low or number > spec.high) return fail(context, error.InvalidParameterValue).message("value {s} out of bounds for option \"{s}\"", .{ raw, spec.name })
+                            .detail("Valid values are between \"{d}\" and \"{d}\".", .{ spec.low, spec.high }).raise();
+                    },
+                }
+            }
+        }
+
+        /// parse_bool: true/false/yes/no by unique prefix, on/off, 1/0.
+        fn reloptionBool(raw: []const u8) ?bool {
+            if (raw.len == 0) return null;
+            for ([_]struct { word: []const u8, value: bool, min: usize }{
+                .{ .word = "true", .value = true, .min = 1 },  .{ .word = "false", .value = false, .min = 1 },
+                .{ .word = "yes", .value = true, .min = 1 },   .{ .word = "no", .value = false, .min = 1 },
+                .{ .word = "on", .value = true, .min = 2 },    .{ .word = "off", .value = false, .min = 2 },
+                .{ .word = "1", .value = true, .min = 1 },     .{ .word = "0", .value = false, .min = 1 },
+            }) |entry| {
+                if (raw.len >= entry.min and raw.len <= entry.word.len and std.ascii.eqlIgnoreCase(raw, entry.word[0..raw.len])) return entry.value;
+            }
+            return null;
+        }
+
         fn bindCreateIndex(context: *const Context, create: *const Ast.CreateIndex, bound: *Bound) Error!void {
             const named = try resolveQualified(context, create.table.schema, create.table.name);
             // A partitioned table's index recurses into every partition
@@ -12394,6 +12461,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (element.descending or element.nulls_first != null) return error.UnsupportedStatement;
                 }
             }
+            try indexReloptions(context, create);
             var expressions: V.Text = .{};
             for (context.pool.indexElementsOf(create.elements)) |*element| {
                 var column: S.ColumnNumber = S.expression_key;
