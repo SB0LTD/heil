@@ -4691,7 +4691,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn frameVariable(context:*const Context,id:u16) bool {
             if(id==none) return false;const node=context.node(id);
-            if(node.kind==.column) return true;
+            if(node.kind==.column) return node.level==0;
             if(node.kind==.scalar_subquery or node.kind==.exists_subquery or node.kind==.in_subquery) {
                 if(rowBound(&plansOf(context).items[@intCast(node.integer)])) return true;
                 if(node.kind!=.in_subquery) return false;

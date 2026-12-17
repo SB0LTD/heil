@@ -290,6 +290,18 @@ fn primaryKeyViews() !void {
     try fails("CREATE VIEW pkv AS SELECT id, v FROM pk GROUP BY id", "column \"pk.v\" must appear in the GROUP BY clause or be used in an aggregate function", null, null);
 }
 
+fn correlatedFrames() !void {
+    // A frame offset may read the enclosing query (only this level's
+    // variables are refused); it is evaluated once per outer row.
+    try db.execute("CREATE TABLE fw(id INTEGER, v INTEGER)", &result);
+    try db.execute("INSERT INTO fw VALUES (1, 10), (2, 20), (3, 30), (4, 40)", &result);
+    try rows("SELECT o.id, (SELECT array_agg(s) FROM (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN o.id PRECEDING AND CURRENT ROW) AS s FROM fw) x) FROM fw o ORDER BY 1", &.{ "1|{10,30,50,70}", "2|{10,30,60,90}", "3|{10,30,60,100}", "4|{10,30,60,100}" });
+    try rows("SELECT o.id, (SELECT array_agg(s) FROM (SELECT sum(v) OVER (ORDER BY id RANGE BETWEEN CURRENT ROW AND o.id - 1 FOLLOWING) AS s FROM fw) x) FROM fw o ORDER BY 1", &.{ "1|{10,20,30,40}", "2|{30,50,70,40}", "3|{60,90,70,40}", "4|{100,90,70,40}" });
+    try rows("SELECT o.id, (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN o.id PRECEDING AND CURRENT ROW) FROM fw ORDER BY id DESC LIMIT 1) FROM fw o ORDER BY 1", &.{ "1|70", "2|90", "3|100", "4|100" });
+    try fails("SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN id PRECEDING AND CURRENT ROW) FROM fw", "argument of ROWS must not contain variables", "id PRECEDING", null);
+    try fails("SELECT (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN o.id - 2 PRECEDING AND CURRENT ROW) FROM fw LIMIT 1) FROM fw o", "frame starting offset must not be negative", null, null);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -303,5 +315,6 @@ pub fn main() !void {
     try recursiveForms();
     try unusedOutputs();
     try primaryKeyViews();
+    try correlatedFrames();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
