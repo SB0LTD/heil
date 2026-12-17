@@ -75,6 +75,69 @@ pub fn pgSort(items: []u32, context: anytype) types.Error!void {
     return qsort(items, context);
 }
 
+/// pgSort over items whose first sort key the caller abbreviated to keys[i]
+/// for items[i] (PostgreSQL's abbreviated keys, datum1): an order-preserving
+/// u64, so keys that differ decide a comparison exactly as the full
+/// comparison would. Equal keys fall back to `full.compareFrom(a, b, first)`
+/// from the first sort key, or from the second when `exact` (equal keys
+/// then mean equal first keys). Every comparison returns the full
+/// comparison's sign, so pgSort makes the same moves; it runs over
+/// positions in the compact key array instead of the rows, which is what
+/// saves the time. `full.checkpoint()` runs once per comparison, as the
+/// full comparator's own does. `positions` holds items.len entries; the
+/// keys' storage is reused afterwards. Errors leave `items` unchanged.
+pub fn pgSortAbbreviated(items: []u32, keys: []u64, positions: []u32, full: anytype, exact: bool) types.Error!void {
+    const n = items.len;
+    for (positions[0..n], 0..) |*position, at| position.* = @intCast(at);
+    const context: Abbreviated(@TypeOf(full)) = .{ .items = items, .keys = keys, .full = full, .first = @intFromBool(exact) };
+    try pgSort(positions[0..n], &context);
+    const held: [*]u32 = @ptrCast(keys.ptr);
+    for (held[0..n], positions[0..n]) |*slot, position| slot.* = items[position];
+    @memcpy(items, held[0..n]);
+}
+
+/// Inputs this short sort their rows directly.
+pub const abbreviate_min = 16;
+
+fn Abbreviated(comptime Full: type) type {
+    return struct {
+        items: []const u32,
+        keys: []const u64,
+        full: Full,
+        first: usize,
+
+        pub fn order(self: *const @This(), a: u32, b: u32) types.Error!i8 {
+            try self.full.checkpoint();
+            const x = self.keys[a];
+            const y = self.keys[b];
+            if (x != y) return if (x < y) -1 else 1;
+            return try self.full.compareFrom(self.items[a], self.items[b], self.first);
+        }
+    };
+}
+
+/// Abbreviated key of a signed integer (ascending).
+pub fn signedKey(value: i64) u64 {
+    return @as(u64, @bitCast(value)) ^ (@as(u64, 1) << 63);
+}
+
+/// Abbreviated key of a float, consistent with NaN above everything,
+/// NaN = NaN and -0 = 0 (ascending; exact).
+pub fn floatKey(value: f64) u64 {
+    if (value != value) return 0xfff8000000000000;
+    const bits: u64 = @bitCast(if (value == 0) 0.0 else value);
+    return if (bits >> 63 != 0) ~bits else bits | (@as(u64, 1) << 63);
+}
+
+/// The 8 bytes after `skip` (a prefix every compared value shares), big
+/// endian and zero padded: an inexact key consistent with byte order.
+pub fn bytesKey(bytes: []const u8, skip: usize) u64 {
+    var word: u64 = 0;
+    const rest = bytes[skip..];
+    for (0..8) |at| word = (word << 8) | (if (at < rest.len) rest[at] else 0);
+    return word;
+}
+
 /// sort_template.h's qsort itself (pgSort's body; recursion stays here).
 fn qsort(items: []u32, context: anytype) types.Error!void {
     var a: usize = 0;

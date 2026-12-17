@@ -214,6 +214,11 @@ pub const float_text = float_module;
 /// (returns the number of comparisons; contract tests count them).
 pub const mergeSort = sort_module.mergeSort;
 pub const offerTopK = sort_module.offerTopK;
+/// PostgreSQL's qsort, plain and over abbreviated keys (tools/sort_bench).
+pub const pgSort = sort_module.pgSort;
+pub const pgSortAbbreviated = sort_module.pgSortAbbreviated;
+pub const sortSignedKey = sort_module.signedKey;
+pub const sortBytesKey = sort_module.bytesKey;
 pub const Error = types.Error;
 pub const ExecutionControl = types.ExecutionControl;
 pub const Dialect = types.Dialect;

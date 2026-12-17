@@ -15069,8 +15069,17 @@ pub fn Exec(comptime config: types.Config) type {
 
                 pub fn order(self: *const RowSorter, a: u32, b: u32) Error!i8 {
                     try self.query.session.checkpoint();
+                    return self.compareFrom(a, b, 0);
+                }
+
+                pub fn checkpoint(self: *const RowSorter) Error!void {
+                    try self.query.session.checkpoint();
+                }
+
+                /// order's comparison from sort key `first` on, unchecked.
+                pub fn compareFrom(self: *const RowSorter, a: u32, b: u32, first: usize) Error!i8 {
                     const work = self.query.work;
-                    for (self.keys[0..self.key_count]) |key| {
+                    for (self.keys[first..self.key_count]) |key| {
                         const x = &work.cells[a + key.column];
                         const y = &work.cells[b + key.column];
                         const x_null = x.* == .null_value;
@@ -15099,9 +15108,24 @@ pub fn Exec(comptime config: types.Config) type {
             fn sortRows(self: *Query, list: List, keys: []const B.SortKey) Error!void {
                 if (list.count < 2 or keys.len == 0) return;
                 const sorter: RowSorter = .{ .query = self, .keys = keys.ptr, .key_count = keys.len };
+                const n: usize = list.count;
+                // Abbreviated first keys in run-time workspace refs, when
+                // they fit: the same qsort over a compact key array.
+                if (n >= sort_module.abbreviate_min and self.work.ref_high - self.work.ref_low >= 3 * n + 1) abbreviated: {
+                    const at = self.mark();
+                    defer self.release(at);
+                    const region = self.work.refs[try self.refs(3 * n + 1)..][0 .. 3 * n + 1];
+                    const skip: usize = if (@intFromPtr(region.ptr) % @alignOf(u64) == 0) 0 else 1;
+                    const abbreviated: []u64 = @as([*]u64, @ptrCast(@alignCast(region[skip..].ptr)))[0..n];
+                    const rows: RowCells = .{ .cells = self.work.cells[0..], .column = keys[0].column };
+                    const exact = abbreviateKeys(&rows, self.handles(list), keys[0].descending, keys[0].nulls_first, abbreviated) orelse break :abbreviated;
+                    // PostgreSQL's Sort node: its qsort's order for equal keys.
+                    return sort_module.pgSortAbbreviated(self.handles(list), abbreviated, region[skip + 2 * n ..][0..n], &sorter, exact);
+                }
                 // PostgreSQL's Sort node: its qsort's order for equal keys.
                 try sort_module.pgSort(self.handles(list), &sorter);
             }
+
 
             fn sortRowsStable(self: *Query, list: List, keys: []const B.SortKey) Error!void {
                 if (list.count < 2 or keys.len == 0) return;
@@ -18188,6 +18212,86 @@ pub fn Exec(comptime config: types.Config) type {
             }
         };
 
+        /// Cells of a materialized row list's column (abbreviateKeys).
+        const RowCells = struct {
+            cells: []const V.Cell,
+            column: usize,
+            fn cell(self: *const RowCells, handle: u32, held: *V.Cell) *const V.Cell {
+                _ = held;
+                return &self.cells[handle + self.column];
+            }
+        };
+
+        /// A stored column of table versions (abbreviateKeys).
+        const VersionCells = struct {
+            table: *const S.Table,
+            column: u16,
+            fn cell(self: *const VersionCells, version: u32, held: *V.Cell) *const V.Cell {
+                return S.borrowVersionCell(self.table, version, self.column, held);
+            }
+        };
+
+        /// Abbreviated keys (sort.sig) of the first sort key of rows
+        /// `handles` into `keys_out`; whether equal keys mean equal values.
+        /// Null when the key's type has no abbreviation or the column mixes
+        /// types (Cell compare then orders by tag).
+        fn abbreviateKeys(source: anytype, row_handles: []const u32, descending: bool, nulls_first: bool, keys_out: []u64) ?bool {
+            const null_key: u64 = if (nulls_first) 0 else 0xffffffffffffffff;
+            var tag: ?V.CellTag = null;
+            var shared: usize = 0;
+            var sample: V.Cell = undefined;
+            var held: V.Cell = undefined;
+            for (row_handles) |handle| {
+                const cell = source.cell(handle, &held);
+                if (cell.* == .null_value) continue;
+                const cell_tag: V.CellTag = cell.*;
+                if (tag) |known| {
+                    if (known != cell_tag) return null;
+                } else {
+                    switch (cell_tag) {
+                        .integer, .date, .timestamp, .timestamptz, .time, .money, .float4, .float8, .text, .bytea => {},
+                        else => return null,
+                    }
+                    tag = cell_tag;
+                    sample = cell.*;
+                    if (cell_tag == .text) shared = sample.text.slice().len;
+                    if (cell_tag == .bytea) shared = sample.bytea.slice().len;
+                }
+                if (cell_tag == .text or cell_tag == .bytea) {
+                    // Bytes every value shares tell nothing apart.
+                    const first = if (cell_tag == .text) sample.text.slice() else sample.bytea.slice();
+                    const bytes = if (cell_tag == .text) cell.text.slice() else cell.bytea.slice();
+                    shared = @min(shared, bytes.len);
+                    shared = @import("std").mem.indexOfDiff(u8, first[0..shared], bytes[0..shared]) orelse shared;
+                }
+            }
+            var exact = tag != null and tag.? != .text and tag.? != .bytea;
+            for (row_handles, keys_out) |handle, *slot| {
+                const cell = source.cell(handle, &held);
+                const ascending: u64 = switch (cell.*) {
+                    .null_value => {
+                        slot.* = null_key;
+                        continue;
+                    },
+                    .integer => |value| sort_module.signedKey(value),
+                    .date => |value| sort_module.signedKey(value),
+                    .timestamp => |value| sort_module.signedKey(value),
+                    .timestamptz => |value| sort_module.signedKey(value),
+                    .time => |value| sort_module.signedKey(value),
+                    .money => |value| sort_module.signedKey(value),
+                    .float4 => |value| sort_module.floatKey(value),
+                    .float8 => |value| sort_module.floatKey(value),
+                    .text => |*value| sort_module.bytesKey(value.slice(), shared),
+                    .bytea => |*value| sort_module.bytesKey(value.slice(), shared),
+                    else => unreachable,
+                };
+                slot.* = if (descending) ~ascending else ascending;
+                // A value on the NULL key is told apart in full.
+                if (slot.* == null_key) exact = false;
+            }
+            return exact;
+        }
+
         const Sorter = struct {
             ctx: *E.Context,
             table: *const S.Table,
@@ -18197,7 +18301,16 @@ pub fn Exec(comptime config: types.Config) type {
 
             pub fn order(self: *const Sorter, left: u32, right: u32) Error!i8 {
                 try self.ctx.session.checkpoint();
-                for (self.query.order[0..self.query.order_count], 0..) |*key, index| {
+                return self.compareFrom(left, right, 0);
+            }
+
+            pub fn checkpoint(self: *const Sorter) Error!void {
+                try self.ctx.session.checkpoint();
+            }
+
+            /// order's comparison from sort key `first` on, unchecked.
+            pub fn compareFrom(self: *const Sorter, left: u32, right: u32, first: usize) Error!i8 {
+                for (self.query.order[first..self.query.order_count], first..) |*key, index| {
                     const node = &self.ctx.pool.nodes[key.expr];
                     var av: V.Cell = undefined;
                     var bv: V.Cell = undefined;
@@ -19379,7 +19492,24 @@ pub fn Exec(comptime config: types.Config) type {
                     var inline_scratch: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
                     const scratch = if (config.external_workspace) work.refs[index_capacity..][0..index_capacity] else inline_scratch[0..];
                     _ = try sort_module.mergeSort(indices[0..found], scratch[0..found], &stable);
-                } else try sort_module.pgSort(indices[0..found], &sorter);
+                } else sorting: {
+                    // Abbreviated first keys of a stored column in the
+                    // matched list's scratch half, when they fit: the same
+                    // qsort over a compact key array.
+                    const first = &query.order[0];
+                    const node = &pool.nodes[first.expr];
+                    if (comptime config.external_workspace) if (found >= sort_module.abbreviate_min and 3 * found + 1 <= index_capacity and node.kind == .column) abbreviated: {
+                        const region = work.refs[index_capacity..][0 .. 3 * found + 1];
+                        const pad: usize = if (@intFromPtr(region.ptr) % @alignOf(u64) == 0) 0 else 1;
+                        const abbreviated: []u64 = @as([*]u64, @ptrCast(@alignCast(region[pad..].ptr)))[0..found];
+                        const versions: VersionCells = .{ .table = table, .column = node.column };
+                        const nulls_first = first.nulls_first orelse (config.nulls_first_ascending != first.descending);
+                        const exact = abbreviateKeys(&versions, indices[0..found], first.descending, nulls_first, abbreviated) orelse break :abbreviated;
+                        try sort_module.pgSortAbbreviated(indices[0..found], abbreviated, region[pad + 2 * found ..][0..found], &sorter, exact);
+                        break :sorting;
+                    };
+                    try sort_module.pgSort(indices[0..found], &sorter);
+                }
             }
             if (locking) {
                 if (comptime observing) observation.operation = .lock_rows;
