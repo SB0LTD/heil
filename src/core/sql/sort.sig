@@ -54,6 +54,29 @@ pub fn offerTopKSlot(items: []u32, used: *usize, candidate: u32, context: anytyp
 /// PostgreSQL's Sort node gives them, which a query without a total order
 /// shows. In place; comparison errors leave `items` permuted but complete.
 pub fn pgSort(items: []u32, context: anytype) types.Error!void {
+    // A strictly descending input (ORDER BY ... DESC over rows stored
+    // ascending) holds no equal keys, so its sorted order is unique: the
+    // reversal is exactly what the qsort returns, in n - 1 comparisons
+    // instead of its worst pattern. Any other input pays one or two
+    // comparisons before the qsort.
+    if (items.len >= 2 and try context.order(items[0], items[1]) > 0) {
+        var at: usize = 2;
+        while (at < items.len and try context.order(items[at - 1], items[at]) > 0) at += 1;
+        if (at == items.len) {
+            var low: usize = 0;
+            var high: usize = items.len - 1;
+            while (low < high) : ({
+                low += 1;
+                high -= 1;
+            }) swapItems(items, low, high);
+            return;
+        }
+    }
+    return qsort(items, context);
+}
+
+/// sort_template.h's qsort itself (pgSort's body; recursion stays here).
+fn qsort(items: []u32, context: anytype) types.Error!void {
     var a: usize = 0;
     var n: usize = items.len;
     while (true) {
@@ -117,12 +140,12 @@ pub fn pgSort(items: []u32, context: anytype) types.Error!void {
         d1 = pb - pa;
         const d2 = pd - pc;
         if (d1 <= d2) {
-            if (d1 > 1) try pgSort(items[a..][0..d1], context);
+            if (d1 > 1) try qsort(items[a..][0..d1], context);
             if (d2 <= 1) return;
             a = pn - d2;
             n = d2;
         } else {
-            if (d2 > 1) try pgSort(items[pn - d2 ..][0..d2], context);
+            if (d2 > 1) try qsort(items[pn - d2 ..][0..d2], context);
             if (d1 <= 1) return;
             n = d1;
         }
