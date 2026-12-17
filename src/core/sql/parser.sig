@@ -6085,6 +6085,10 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
             }
             const op = self.source[start..end];
+            for (Ast.using_operators, 0..) |known, index| {
+                if (types.same(known, op)) key.using = @intCast(index + 1);
+            }
+            if (key.using == 0) return error.Syntax;
             if (types.same(op, "<") or types.same(op, "*<")) {
                 key.descending = false;
             } else if (types.same(op, ">") or types.same(op, "*>")) {
@@ -6097,7 +6101,9 @@ pub fn Parser(comptime config: types.Config) type {
                     target.collation_state = .explicit;
                     target.collate_clause = true;
                 }
-            } else return error.Syntax;
+            }
+            // Any other operator is refused by the binder once the key's
+            // type is known (addTargetToSortList).
             return true;
         }
 

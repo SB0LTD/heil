@@ -12291,6 +12291,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try valueExpr(context, &scope, id);
                 }
                 try sortableType(context.node(id).ty);
+                try usingOperator(context, key, context.node(id).ty);
                 try keyCollation(context, id, true);
                 out.order[out.order_count] = .{ .expr = id, .descending = key.descending, .nulls_first = key.nulls_first };
                 out.order_count += 1;
@@ -13762,6 +13763,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
                 // A repeated column sorts nothing more: the list stays
                 // within the plan's columns however long ORDER BY is.
+                try usingOperator(context, key, p.tys[index]);
                 appendKey(p, .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) });
             }
             try checkCounts(q, p);
@@ -14367,6 +14369,37 @@ pub fn Binder(comptime config: types.Config) type {
             return sortableType(ty);
         }
 
+        /// addTargetToSortList's SORTBY_USING: the operator must exist for
+        /// the key's type (compatible_oper) and be a btree `<` or `>`
+        /// (get_ordering_op_properties). Neither error has a position.
+        fn usingOperator(context: *const Context, key: *const Ast.OrderKey, ty: ast.Type) Error!void {
+            if (key.using == 0) return;
+            const op = Ast.using_operators[key.using - 1];
+            const name = typeDisplayName(ty);
+            if (types.same(op, "<") or types.same(op, ">")) return;
+            if (types.same(op, "*<") or types.same(op, "*>")) {
+                if (ty == .record or ty == .unknown) return;
+                return fail(context, error.UndefinedFunction).message("operator does not exist: {s} {s} {s}", .{ name, op, name })
+                    .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{}).raise();
+            }
+            if (types.same(op, "~<~") or types.same(op, "~>~")) {
+                if (value.characterType(ty) or ty == .unknown) return;
+                return fail(context, error.UndefinedFunction).message("operator does not exist: {s} {s} {s}", .{ name, op, name })
+                    .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{}).raise();
+            }
+            const pattern = op.len == 4 and op[0] == '~' and op[3] == '~' and value.characterType(ty);
+            const comparison = pattern or types.same(op, "=") or types.same(op, "<>") or types.same(op, "!=") or types.same(op, "<=") or types.same(op, ">=");
+            const arithmetic = (types.same(op, "+") or types.same(op, "-") or types.same(op, "*") or types.same(op, "/")) and value.numericCategory(ty);
+            const image = (types.same(op, "*=") or types.same(op, "*<>") or types.same(op, "*<=") or types.same(op, "*>=")) and ty == .record;
+            if ((comparison and (if (sortableType(ty)) |_| true else |_| false)) or arithmetic or image) {
+                const shown = if (types.same(op, "!=")) "<>" else op;
+                return fail(context, error.WrongObjectType).message("operator {s} is not a valid ordering operator", .{shown})
+                    .hint("Ordering operators must be \"<\" or \">\" members of btree operator families.", .{}).raise();
+            }
+            return fail(context, error.UndefinedFunction).message("operator does not exist: {s} {s} {s}", .{ name, op, name })
+                .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{}).raise();
+        }
+
         fn sortableType(ty: ast.Type) Error!void {
             if (ty == .json) return error.UndefinedFunction;
             // No btree or hash operator classes (could not identify an
@@ -14444,6 +14477,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
                 // A repeated column sorts nothing more: the list stays
                 // within the plan's columns however long ORDER BY is.
+                try usingOperator(context, key, p.tys[index]);
                 appendKey(p, .{ .column = @intCast(index), .descending = key.descending, .nulls_first = nullsFirst(key) });
             }
             try checkCounts(q, p);
@@ -17090,6 +17124,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (q.order[0..q.order_count], 0..) |*key, index| {
                 const column = try refColumn(context, p, order_refs[index], plain_distinct);
                 try orderableType(planColumnType(p, context, column));
+                try usingOperator(context, key, planColumnType(p, context, column));
                 try keyCollation(context, p.targets[column], true);
                 order[index] = .{ .column = column, .descending = key.descending, .nulls_first = nullsFirst(key) };
             }

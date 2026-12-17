@@ -302,6 +302,20 @@ fn correlatedFrames() !void {
     try fails("SELECT (SELECT sum(v) OVER (ORDER BY id ROWS BETWEEN o.id - 2 PRECEDING AND CURRENT ROW) FROM fw LIMIT 1) FROM fw o", "frame starting offset must not be negative", null, null);
 }
 
+fn usingOperators() !void {
+    // ORDER BY ... USING: the operator must exist for the key's type and
+    // be a btree `<` or `>` (addTargetToSortList).
+    try rows("SELECT a FROM g ORDER BY a USING >", &.{ "3", "2", "1" });
+    try rows("SELECT a FROM g ORDER BY ROW(a, c) USING *>", &.{ "3", "2", "1" });
+    try rows("SELECT a FROM g UNION SELECT 4 ORDER BY 1 USING >", &.{ "4", "3", "2", "1" });
+    const hint = "Ordering operators must be \"<\" or \">\" members of btree operator families.";
+    try fails("SELECT a FROM g ORDER BY a USING =", "operator = is not a valid ordering operator", null, hint);
+    try fails("SELECT a FROM g ORDER BY a USING >=", "operator >= is not a valid ordering operator", null, hint);
+    try fails("SELECT a FROM g UNION SELECT 4 ORDER BY 1 USING <>", "operator <> is not a valid ordering operator", null, hint);
+    try fails("SELECT a FROM g ORDER BY a USING *<", "operator does not exist: integer *< integer", null, null);
+    try fails("SELECT a FROM g ORDER BY a USING @@", "operator does not exist: integer @@ integer", null, null);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -316,5 +330,6 @@ pub fn main() !void {
     try unusedOutputs();
     try primaryKeyViews();
     try correlatedFrames();
+    try usingOperators();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

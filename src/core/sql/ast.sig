@@ -1692,7 +1692,13 @@ pub fn Ast(comptime config: types.Config) type {
             expr: u16 = none,
             descending: bool = false,
             nulls_first: ?bool = null,
+            /// `USING op`: 1 + its index in `using_operators` (the binder
+            /// checks it against the key's type); fits the struct's padding.
+            using: u8 = 0,
         };
+
+        /// Operators ORDER BY ... USING may name (others are a syntax error).
+        pub const using_operators = [_][]const u8{ "<", ">", "*<", "*>", "~<~", "~>~", "=", "<>", "!=", "<=", ">=", "*=", "*<>", "*<=", "*>=", "~<=~", "~>=~", "+", "-", "*", "/", "%", "^", "@@", "@>", "<@", "&&", "||", "~", "!~", "~~", "!~~", "~*", "!~*", "#", "<<", ">>", "&", "|", "<->", "?", "@", "~=", "-|-", "&<", "&>" };
 
         pub const WindowKind=enum {aggregate,rank,dense_rank,row_number,lag,lead,percent_rank,cume_dist,ntile,first_value,last_value,nth_value};
         pub const Frame=enum {default,rows_prefix,full,rows,groups,range};
