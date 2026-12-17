@@ -36571,6 +36571,8 @@ pub fn Database(comptime config: Config) type {
                         for (0..returned.count) |column| {
                             out.cells[column] = try ownCell(self.workspace.query.cells[returned.base + column]);
                             out.tys[column] = types.typeOfData(returned.types[column]);
+                            // A `record` INTO target takes the row's shape.
+                            out.names[column] = returned.names[column];
                         }
                     }
                 }

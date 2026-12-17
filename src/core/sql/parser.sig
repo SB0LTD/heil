@@ -7478,7 +7478,7 @@ pub fn Parser(comptime config: types.Config) type {
                 "array_agg", "string_agg", "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg",
                 "json_agg_strict", "jsonb_agg_strict", "json_object_agg_strict", "jsonb_object_agg_strict", "json_object_agg_unique",
                 "jsonb_object_agg_unique", "json_object_agg_unique_strict", "jsonb_object_agg_unique_strict",
-                "percentile_cont", "percentile_disc", "mode", "xmlagg", "any_value" }) |word| {
+                "percentile_cont", "percentile_disc", "mode", "xmlagg", "any_value", "range_agg", "range_intersect_agg" }) |word| {
                 if (types.keyword(raw, word)) return true;
             }
             return false;

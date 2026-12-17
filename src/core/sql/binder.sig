@@ -1153,6 +1153,8 @@ pub fn Binder(comptime config: types.Config) type {
             shape: u8 = 0,
             /// PL/pgSQL ALIAS FOR (B11 wave 6): the aliased variable's index + 1.
             alias: u16 = 0,
+            /// `name ALIAS FOR new | old` in a trigger: 1 (NEW) or 2 (OLD).
+            row_alias: u8 = 0,
             /// A domain-typed parameter or variable's domain (or domain array
             /// type): assignments pass its constraints and pg_typeof names it
             /// (B11 wave 6, domain-routines lane); 0 for others.
@@ -1242,6 +1244,51 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 self.record_shapes[shape] = .{ .start = self.record_bytes_len, .len = 0 };
                 return .{ .variables = self, .index = shape };
+            }
+
+            /// A labeled PL/pgSQL block's marker: an item named 0x01 +
+            /// the label, which no variable name matches, before the
+            /// block's own declarations.
+            pub fn markBlock(self: *RoutineVariables, label: []const u8) error{ ColumnCapacity, NameCapacity }!usize {
+                if (self.count == config.routine_variables) return error.ColumnCapacity;
+                if (label.len + 1 > config.name_bytes) return error.NameCapacity;
+                const index = self.count;
+                self.items[index] = .{ .ty = .unknown };
+                self.items[index].name.bytes[0] = 1;
+                @memcpy(self.items[index].name.bytes[1..][0..label.len], label);
+                self.items[index].name.len = @intCast(label.len + 1);
+                self.count = index + 1;
+                return index;
+            }
+
+            /// `label.name` (plpgsql_ns_lookup): the variable `name`
+            /// declared in the innermost visible block labeled `label`.
+            pub fn findInBlock(self: *const RoutineVariables, label: []const u8, name: []const u8) ?usize {
+                var index = self.count;
+                while (index != 0) {
+                    index -= 1;
+                    const marker = self.items[index].name.slice();
+                    if (marker.len == 0 or marker[0] != 1 or !types.same(marker[1..], label)) continue;
+                    for (self.items[index + 1 .. self.count], index + 1..) |*item, at| {
+                        if (item.name.len != 0 and item.name.bytes[0] == 1) continue;
+                        if (types.same(item.name.slice(), name)) return if (item.alias != 0) item.alias - 1 else at;
+                    }
+                    return null;
+                }
+                return null;
+            }
+
+            /// A trigger's NEW (1) / OLD (2) row under its own name or an
+            /// ALIAS FOR it; 0 for any other name.
+            pub fn rowRecord(self: *const RoutineVariables, name: []const u8) u8 {
+                if (types.same(name, "new")) return 1;
+                if (types.same(name, "old")) return 2;
+                var index = self.count;
+                while (index != 0) {
+                    index -= 1;
+                    if (types.same(self.items[index].name.slice(), name)) return self.items[index].row_alias;
+                }
+                return 0;
             }
 
             pub fn find(self: *const RoutineVariables, name: []const u8) ?usize {
@@ -8094,21 +8141,50 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "range_overleft", .op = .over_left },     .{ .name = "range_overright", .op = .over_right },
                 .{ .name = "range_union", .op = .add },              .{ .name = "range_minus", .op = .sub },
                 .{ .name = "range_intersect", .op = .mul },
+                // The multirange ones (multirangetypes.c).
+                .{ .name = "range_overlaps_multirange", .op = .overlap },      .{ .name = "multirange_overlaps_range", .op = .overlap },
+                .{ .name = "multirange_overlaps_multirange", .op = .overlap }, .{ .name = "multirange_contains_elem", .op = .contains },
+                .{ .name = "multirange_contains_range", .op = .contains },     .{ .name = "multirange_contains_multirange", .op = .contains },
+                .{ .name = "range_contains_multirange", .op = .contains },     .{ .name = "elem_contained_by_multirange", .op = .contained },
+                .{ .name = "range_contained_by_multirange", .op = .contained }, .{ .name = "multirange_contained_by_range", .op = .contained },
+                .{ .name = "multirange_contained_by_multirange", .op = .contained }, .{ .name = "range_adjacent_multirange", .op = .adjacent },
+                .{ .name = "multirange_adjacent_range", .op = .adjacent },     .{ .name = "multirange_adjacent_multirange", .op = .adjacent },
+                .{ .name = "range_before_multirange", .op = .shift_left },     .{ .name = "multirange_before_range", .op = .shift_left },
+                .{ .name = "multirange_before_multirange", .op = .shift_left }, .{ .name = "range_after_multirange", .op = .shift_right },
+                .{ .name = "multirange_after_range", .op = .shift_right },     .{ .name = "multirange_after_multirange", .op = .shift_right },
+                .{ .name = "range_overleft_multirange", .op = .over_left },    .{ .name = "multirange_overleft_range", .op = .over_left },
+                .{ .name = "multirange_overleft_multirange", .op = .over_left }, .{ .name = "range_overright_multirange", .op = .over_right },
+                .{ .name = "multirange_overright_range", .op = .over_right },  .{ .name = "multirange_overright_multirange", .op = .over_right },
+                .{ .name = "multirange_union", .op = .add },                   .{ .name = "multirange_minus", .op = .sub },
+                .{ .name = "multirange_intersect", .op = .mul },
             };
             const op = for (aliases) |alias| {
                 if (types.same(name.slice(), alias.name)) break alias.op;
             } else return false;
             const first = n.b;
             const second = context.node(first).next;
-            if (!types.isRange(context.node(first).ty) and !types.isRange(context.node(second).ty)) return false;
+            const rangeLike = struct {
+                fn of(ty: ast.Type) bool {
+                    return types.isRange(ty) or multirange_module.isMultirange(ty);
+                }
+            }.of;
+            if (!rangeLike(context.node(first).ty) and !rangeLike(context.node(second).ty)) return false;
             if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
             context.node(first).next = none;
             const binary = try context.pool.add(.{ .kind = .binary, .op = op, .a = first, .b = second });
-            try rangeOperator(context, context.node(binary));
+            if (try multirangeOperator(context, context.node(binary))) {
+                // An ext_op call over its two arguments.
+                const call = context.node(binary);
+                try context.pool.raise(binary, call.b);
+                try context.pool.raise(binary, context.node(call.b).next);
+            } else {
+                try rangeOperator(context, context.node(binary));
+                const bound = context.node(binary);
+                bound.constant = isConstant(context, bound.a) and isConstant(context, bound.b);
+                try context.pool.raise(binary, bound.a);
+                try context.pool.raise(binary, bound.b);
+            }
             const bound = context.node(binary);
-            bound.constant = isConstant(context, bound.a) and isConstant(context, bound.b);
-            try context.pool.raise(binary, bound.a);
-            try context.pool.raise(binary, bound.b);
             n.integer = @intFromEnum(FB.Fn.type_cast);
             n.func = .builtin_immutable;
             finishBuiltin(context, n, &.{binary}, bound.ty, true);
@@ -8325,6 +8401,32 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// An untyped literal cast to a reg type is read by its input
+        /// function while the statement is parsed (PostgreSQL's
+        /// stringTypeDatum): a missing object fails with the literal's
+        /// position. The lookup runs again when the call is evaluated.
+        fn regLiteralCheck(context: *const Context, id: u16, reg: ast.Reg) Error!void {
+            const n = context.node(id);
+            if (n.kind != .text_literal or context.describe_only or E.longLiteral(n.text)) return;
+            const hook = context.session.sequences orelse return;
+            const text = E.literalText(context.source, n.text);
+            const outcome: Error!void = switch (reg) {
+                .regclass => if (hook.call(hook.ptr, .regclass, text.slice(), 0, 0, true)) |_| {} else |err| err,
+                .regnamespace => if (hook.namespace_lookup) |lookup| (if (lookup(hook.ptr, text.slice(), true)) |_| {} else |err| err) else {},
+                .regprocedure => if (hook.procedure_lookup) |lookup| (if (lookup(hook.ptr, text.slice(), true)) |_| {} else |err| err) else {},
+                .regrole, .regoper, .regoperator => if (hook.reg_lookup) |lookup| (if (lookup(hook.ptr, @intFromEnum(reg), text.slice(), true)) |_| {} else |err| err) else {},
+                else => {},
+            };
+            outcome catch |err| {
+                const report = context.report orelse return err;
+                if (report.active and report.err == err) {
+                    const quote = quotedStart(context.source, n.text);
+                    if (context.stored_source_start == 0 or quote < context.stored_source_start) report.at(quote);
+                }
+                return err;
+            };
+        }
+
         /// `x::regclass` / `x::regtype`: text input becomes a lookup (42P01 /
         /// 42704 when missing); an integer or OID keeps its value. The result
         /// is an OID tagged with its reg type, so `::text` prints the name.
@@ -8333,6 +8435,7 @@ pub fn Binder(comptime config: types.Config) type {
             try typeExpr(context, scope, n.a);
             const from = context.node(n.a).ty;
             if (from == .unknown or from == .text or from == .name) {
+                if (from == .unknown) try regLiteralCheck(context, n.a, reg);
                 if (from == .unknown) try coerce(context, n.a, .text);
                 n.kind = .function;
                 n.func = ast.regInFunc(reg);
@@ -15076,7 +15179,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn resolveVariable(context: *const Context, scope: *const Scope, variables: *const RoutineVariables, n: *ast.Node, wanted: V.Name, qualifier: ?V.Name) Error!bool {
             if (!variables.covers(context.pool, n)) return false;
             if (qualifier) |q| {
-                const record: u8 = if (types.same(q.slice(), "new")) 1 else if (types.same(q.slice(), "old")) 2 else 0;
+                const record = variables.rowRecord(q.slice());
                 if (record != 0) if (variables.record_table) |table| {
                     if (relationNamed(scope, q.slice())) return false;
                     for (table.columns[0..table.column_count], 0..) |*column, index| {
@@ -15090,6 +15193,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (relationNamed(scope, q.slice())) return false;
                     const index = variables.find(wanted.slice()) orelse return false;
                     if (index >= variables.parameters) return false;
+                    const item = &variables.items[index];
+                    bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
+                    variableNominal(context, n, item);
+                    return true;
+                }
+                // `label.variable` of a labeled block.
+                if (variables.findInBlock(q.slice(), wanted.slice())) |index| {
+                    if (relationNamed(scope, q.slice())) return false;
                     const item = &variables.items[index];
                     bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
                     variableNominal(context, n, item);
@@ -15114,8 +15225,9 @@ pub fn Binder(comptime config: types.Config) type {
             // A trigger's bare NEW / OLD: the whole row, typed as the
             // table's row type (PL/pgSQL's row variables).
             if (variables.record_table) |table| if (n.qualifier.len == 0 and !columnVisible(context, scope, wanted.slice())) {
-                const record: u8 = if (types.same(wanted.slice(), "new")) 1 else if (types.same(wanted.slice(), "old")) 2 else 0;
-                if (record != 0 and variables.find(wanted.slice()) == null) {
+                const record = variables.rowRecord(wanted.slice());
+                const named = variables.find(wanted.slice());
+                if (record != 0 and (named == null or variables.items[named.?].row_alias != 0)) {
                     const id = nodeIndex(context, n);
                     var head: u16 = none;
                     var last: u16 = none;
@@ -15273,6 +15385,20 @@ pub fn Binder(comptime config: types.Config) type {
                 types.same(toName(context, schema_ident).slice(), variables.routine_name.slice()))
             {
                 if (variables.find(q.slice())) |index| if (index < variables.parameters and variables.items[index].ty == .record) {
+                    const item = &variables.items[index];
+                    if (item.typmod <= 0 and item.shape == 0) return error.ObjectNotInPrerequisiteState;
+                    const base = try context.pool.add(.{});
+                    bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
+                    const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
+                    const name = n.name;
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    try context.pool.raise(nodeIndex(context, n), base);
+                    return;
+                };
+            };
+            // `label.record.field` of a labeled block's record variable.
+            if (context.variables) |variables| if (schema) |schema_ident| if (qualifier) |q| if (variables.covers(context.pool, n)) {
+                if (variables.findInBlock(toName(context, schema_ident).slice(), q.slice())) |index| if (variables.items[index].ty == .record) {
                     const item = &variables.items[index];
                     if (item.typmod <= 0 and item.shape == 0) return error.ObjectNotInPrerequisiteState;
                     const base = try context.pool.add(.{});
@@ -15547,6 +15673,9 @@ pub fn Binder(comptime config: types.Config) type {
             node.star = true;
             node.ty = .record;
             node.typmod = relationRowType(context, rel);
+            // A derived table's anonymous row keeps its column names (its
+            // plan, read at run time).
+            node.integer = if (node.typmod <= 0 and rel.view == null and rel.table == null and rel.plan != none) @as(i64, rel.plan) + 1 else 0;
             node.constant = false;
             node.collation = collation.none_oid;
         }

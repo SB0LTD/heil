@@ -311,6 +311,9 @@ pub fn Eval(comptime config: types.Config) type {
         pub const Hook = struct {
             ptr: *anyopaque,
             run: *const fn (ptr: *anyopaque, ctx: *const Context, id: u16) Error!V.Cell,
+            /// The name of visible column `index` of FROM item plan `plan`
+            /// (a whole-row record's field names); null: none.
+            column_name: ?*const fn (ptr: *anyopaque, plan: u16, index: usize) ?[]const u8 = null,
         };
 
         pub const Context = struct {
@@ -851,6 +854,7 @@ pub fn Eval(comptime config: types.Config) type {
                     return if (visible(hook.ptr, @intCast(first.integer & 0xffff_ffff))) |found| boolCell(found) else .null_value;
                 },
                 .to_regtype, .regtype_in => {
+                    if (n.func == .regtype_in) try value_module.regtypeNameCheck(ctx.session, first.text.slice());
                     if (types.typeByName(first.text.slice())) |data_type| return .{ .integer = types.typeOid(data_type) };
                     // A built-in name with type modifiers (`varchar(32)`):
                     // parseTypeString's type, without the typmod.
@@ -2984,8 +2988,25 @@ pub fn Eval(comptime config: types.Config) type {
                 };
                 try builder.append(types.dataTypeOf(field.ty), typmod, &cell);
             }
+            // An anonymous whole row of a derived table keeps its column
+            // names (PostgreSQL's blessed row type), for row_to_json.
+            if (n.star and n.integer > 0 and n.typmod <= 0) try appendFieldNames(ctx, n, &builder);
             try Io.finishRecord(&builder, ctx.session);
             return .{ .record = out };
+        }
+
+        fn appendFieldNames(ctx: *const Context, n: *const ast.Node, builder: *V.Records.Builder) Error!void {
+            var current: ?*const Context = ctx;
+            const hook = while (current) |entry| : (current = entry.outer) {
+                if (entry.hook) |h| break h;
+            } else return;
+            const column_name = hook.column_name orelse return;
+            const plan: u16 = @intCast(n.integer - 1);
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = node(ctx, item).next) count += 1;
+            for (0..count) |index| if (column_name(hook.ptr, plan, index) == null) return;
+            for (0..count) |index| try builder.appendName(column_name(hook.ptr, plan, index).?);
         }
 
         /// A typed literal its type's input function rejects at run time

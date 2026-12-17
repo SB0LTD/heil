@@ -939,6 +939,14 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 // coerce_type turns an unknown literal into a constant.
                 try setType(inner, target, -1);
             }
+            // coerce_type adds nothing for a column already of the type
+            // and typmod: `f2::numeric` over a numeric column is `f2`.
+            if (inner.kind == .column and typeOf(inner) == target and castTypmod(n) == -1 and typmodOf(inner) == -1) {
+                const next = n.next;
+                n.* = inner.*;
+                n.next = next;
+                return;
+            }
             // `symmetric` marks a cast that is not a FuncExpr.
             n.symmetric = R.castMethod(typeOf(inner), target) != .function;
             try setType(n, target, castTypmod(n));

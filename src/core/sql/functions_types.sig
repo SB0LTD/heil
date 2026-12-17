@@ -810,7 +810,8 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     buffer[length] = c;
                     length += 1;
                 }
-                const cell = try E.textCell(buffer[0..length]);
+                // A part longer than a cell is copied from the buffer.
+                const cell: V.Cell = .{ .text = V.Text.fromValueBytes(buffer[0..length]) };
                 try writer.append(&cell);
             }
             try Io.finishArray(&writer, ctx.session);

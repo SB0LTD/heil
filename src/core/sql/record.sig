@@ -10,6 +10,11 @@
 //!   as an array element payload (array.sig), or for an array-typed or
 //!   record field a u16 length and the array's or record's bytes. Integers
 //!   are little-endian.
+//! An anonymous record (2249) of a FROM item's whole row may end with its
+//! column names after the last field (round 4, types lane: PostgreSQL's
+//! blessed transient row type): per field a u8 length and the name's bytes.
+//! Readers stop at the field count, so only row_to_json / to_json, which
+//! label the fields, look past it (Records.names).
 //! A record field (B11 wave 6, records lane) carries its composite type's OID
 //! as its typmod (-1: an anonymous record); records nest at most
 //! Config.record_depth levels (StatementTooComplex, 54001, beyond), so every
@@ -251,6 +256,15 @@ pub fn Records(comptime V: type) type {
                 if (self.region == null) self.out.len = self.buf.len;
             }
 
+            /// After every field: the next field's column name (the
+            /// names trailer of an anonymous whole-row record).
+            pub fn appendName(self: *Builder, name: []const u8) Error!void {
+                const len: usize = @min(name.len, 255);
+                try A.putBytesOut(&self.buf, &.{@as(u8, @intCast(len))});
+                try A.putBytesOut(&self.buf, name[0..len]);
+                if (self.region == null) self.out.len = self.buf.len;
+            }
+
             fn appendField(self: *Builder, data_type: DataType, typmod: i32, cell: *const Cell) Error!void {
                 if (self.count == max_fields) return error.ColumnCapacity;
                 // A record field nests (records lane): bounded depth.
@@ -451,6 +465,30 @@ pub fn Records(comptime V: type) type {
                 return true;
             }
         };
+
+        /// The column names an anonymous whole-row record carries after
+        /// its fields, in field order (empty without them).
+        pub const Names = struct {
+            bytes: []const u8 = &.{},
+            at: usize = 0,
+
+            pub fn next(self: *Names) ?[]const u8 {
+                if (self.at >= self.bytes.len) return null;
+                const len: usize = self.bytes[self.at];
+                if (len > self.bytes.len - self.at - 1) return null;
+                const name = self.bytes[self.at + 1 ..][0..len];
+                self.at += 1 + len;
+                return name;
+            }
+        };
+
+        pub fn names(bytes: []const u8) Names {
+            if (typeOid(bytes) != types.record_oid) return .{};
+            var reader = Reader.init(bytes);
+            var item: Field = .{};
+            while (reader.next(&item)) {}
+            return .{ .bytes = bytes[@min(reader.at, bytes.len)..] };
+        }
 
         /// Field `index` (0-based), or null past the last one.
         pub fn field(bytes: []const u8, index: usize) ?Field {
