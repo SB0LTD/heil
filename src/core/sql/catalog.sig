@@ -747,7 +747,16 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks;
+} ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks;
+
+/// btree support procedures ALTER OPERATOR FAMILY ... FUNCTION may name
+/// (round 2, routines lane). Catalog rows only: indexes compare with the
+/// store's typed comparator.
+const btree_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 2191, .name = "btint42cmp", .args = &.{ 23, 21 }, .result = 23 },
+    .{ .oid = 5051, .name = "btequalimage", .args = &.{26}, .result = 16 },
+    .{ .oid = 6403, .name = "btint4skipsupport", .args = &.{internal_type_oid}, .result = 2278 },
+};
 
 /// pg_proc rows CREATE OPERATOR may name (round 2, routines lane):
 /// factorial, and the selectivity estimators of RESTRICT (internal, oid,

@@ -11255,6 +11255,237 @@ pub fn Database(comptime config: Config) type {
             try self.operatorLinkWrites(slot, commutator, negator, changed, snap);
         }
 
+        // ---- ALTER OPERATOR FAMILY ... ADD / DROP (round 2, routines) ----
+
+        /// amstrategies / amsupport / amoptsprocnum and the capability
+        /// flags opclasscmds.c consults, per index access method.
+        const OpFamilyLimits = struct { strategies: i64, support: i64, options: i64, order: bool = false, hash: bool = false, order_by_op: bool = false };
+
+        fn opFamilyLimits(method: u32) OpFamilyLimits {
+            if (method == catalog_module.btree_access_method) return .{ .strategies = 5, .support = 6, .options = 5, .order = true };
+            if (method == catalog_module.hash_access_method) return .{ .strategies = 1, .support = 3, .options = 3, .hash = true };
+            // gist, brin, spgist, gin: amstrategies 0 (any number).
+            if (method == 783) return .{ .strategies = 32767, .support = 12, .options = 10, .order_by_op = true };
+            if (method == 3580) return .{ .strategies = 32767, .support = 15, .options = 5 };
+            if (method == 4000) return .{ .strategies = 32767, .support = 7, .options = 7, .order_by_op = true };
+            return .{ .strategies = 32767, .support = 7, .options = 7 };
+        }
+
+        /// An OpFamilyMember of opclasscmds.c.
+        const FamilyMember = struct { function: bool, number: i64, left: u32 = 0, right: u32 = 0, object: u32 = 0, sort_family: u32 = 0 };
+
+        /// get_opfamily_oid: the visible user family `name` of `method`.
+        fn opFamilyNamed(self: *Self, name: *const R.FunctionName, method: u32, snap: Snapshot) Error!?usize {
+            if (name.has_schema) {
+                const namespace = (try self.namespaceForUsage(self.session.role, name.schema.slice(), snap)) orelse
+                    return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.schema.slice()}).raise();
+                return self.ddlObjectIn(.opfamily, namespace, name.name.slice(), method, snap);
+            }
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(snap, &path);
+            for (path[0..count]) |namespace| {
+                if (self.ddlObjectIn(.opfamily, namespace, name.name.slice(), method, snap)) |index| return index;
+            }
+            return null;
+        }
+
+        /// FOR ORDER BY's btree family: pg_catalog's (first on the path),
+        /// then the user families.
+        fn sortFamilyOid(self: *Self, name: *const R.FunctionName, snap: Snapshot) Error!u32 {
+            if (!name.has_schema or types.same(name.schema.slice(), "pg_catalog")) {
+                for (index_operator_catalog.btree_families) |family| if (types.same(family.name, name.name.slice())) return family.oid;
+            }
+            const index = (try self.opFamilyNamed(name, catalog_module.btree_access_method, snap)) orelse return self.opFamilyMissing(name, "btree");
+            return self.catalog_objects.items[index].oid;
+        }
+
+        fn opFamilyMissing(self: *Self, name: *const R.FunctionName, method_name: []const u8) Error {
+            var text: [2 * config.name_bytes + 2]u8 = undefined;
+            return self.raiseWith(error.UndefinedObject).message("operator family \"{s}\" does not exist for access method \"{s}\"", .{ functionNameText(name, &text), method_name }).raise();
+        }
+
+        /// processTypesSpec: (left [, right]); one type is both.
+        fn opFamilyTypes(self: *Self, item: *const R.OpFamilyMember, member: *FamilyMember, snap: Snapshot) Error!void {
+            if (item.type_count == 0) return;
+            member.left = try self.aggregateArgOid(&item.types[0], snap);
+            member.right = if (item.type_count > 1) try self.aggregateArgOid(&item.types[1], snap) else member.left;
+            if (item.type_count > 2) return self.raiseWith(error.Syntax).message("one or two argument types must be specified", .{}).raise();
+        }
+
+        /// A member's type: catalog pseudo-types (internal) too.
+        fn memberArgOid(self: *Self, arg: *const R.Arg, snap: Snapshot) Error!u32 {
+            if (arg.user_type.named() and !arg.user_type.array and (!arg.user_type.has_schema or types.same(arg.user_type.schema.slice(), "pg_catalog"))) {
+                for (catalog_module.builtin_pseudo_types) |pseudo| if (types.same(pseudo.name, arg.user_type.name.slice())) return pseudo.oid;
+            }
+            return self.aggregateArgOid(arg, snap);
+        }
+
+        fn badMember(self: *Self, comptime format: []const u8, args: anytype) Error {
+            return self.raiseWith(error.InvalidObjectDefinition).message(format, args).raise();
+        }
+
+        /// assignProcTypes: the support-function checks of the method.
+        fn opFamilyProcTypes(self: *Self, member: *FamilyMember, limits: OpFamilyLimits, args: []const u32, result: u32) Error!void {
+            const internal: u32 = catalog_module.internal_type_oid;
+            const void_oid: u32 = 2278;
+            const n = member.number;
+            if (n == limits.options) {
+                if (member.left != member.right) return self.badMember("left and right associated data types for operator class options parsing functions must match", .{});
+                if (result != void_oid or args.len != 1 or args[0] != internal)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("invalid operator class options parsing function", .{})
+                        .hint("Valid signature of operator class options parsing function is {s}.", .{"(internal) RETURNS void"}).raise();
+            } else if (limits.order) {
+                if (n == 1) {
+                    if (args.len != 2) return self.badMember("ordering comparison functions must have two arguments", .{});
+                    if (result != 23) return self.badMember("ordering comparison functions must return integer", .{});
+                    if (member.left == 0) member.left = args[0];
+                    if (member.right == 0) member.right = args[1];
+                } else if (n == 2) {
+                    if (args.len != 1 or args[0] != internal) return self.badMember("ordering sort support functions must accept type \"internal\"", .{});
+                    if (result != void_oid) return self.badMember("ordering sort support functions must return void", .{});
+                } else if (n == 3) {
+                    if (args.len != 5) return self.badMember("ordering in_range functions must have five arguments", .{});
+                    if (result != 16) return self.badMember("ordering in_range functions must return boolean", .{});
+                    if (member.left == 0) member.left = args[0];
+                    if (member.right == 0) member.right = args[2];
+                } else if (n == 4) {
+                    if (args.len != 1) return self.badMember("ordering equal image functions must have one argument", .{});
+                    if (result != 16) return self.badMember("ordering equal image functions must return boolean", .{});
+                    if (member.left != member.right) return self.badMember("ordering equal image functions must not be cross-type", .{});
+                } else if (n == 6) {
+                    if (args.len != 1 or args[0] != internal) return self.badMember("btree skip support functions must accept type \"internal\"", .{});
+                    if (result != void_oid) return self.badMember("btree skip support functions must return void", .{});
+                    if (member.left != member.right) return self.badMember("btree skip support functions must not be cross-type", .{});
+                }
+            } else if (limits.hash) {
+                if (n == 1) {
+                    if (args.len != 1) return self.badMember("hash function 1 must have one argument", .{});
+                    if (result != 23) return self.badMember("hash function 1 must return integer", .{});
+                } else if (n == 2) {
+                    if (args.len != 2) return self.badMember("hash function 2 must have two arguments", .{});
+                    if (result != 20) return self.badMember("hash function 2 must return bigint", .{});
+                }
+                if (args.len != 0) {
+                    if (member.left == 0) member.left = args[0];
+                    if (member.right == 0) member.right = args[0];
+                }
+            }
+            if (member.left == 0 or member.right == 0) return self.badMember("associated data types must be specified for index support function", .{});
+        }
+
+        /// addFamilyMember: one number per (left, right) per statement.
+        fn addFamilyMember(self: *Self, members: []const FamilyMember, member: FamilyMember) Error!void {
+            for (members) |old| {
+                if (old.function != member.function or old.number != member.number or old.left != member.left or old.right != member.right) continue;
+                var left: [type_text_bytes]u8 = undefined;
+                var right: [type_text_bytes]u8 = undefined;
+                return self.badMember("{s} number {d} for ({s},{s}) appears more than once", .{ if (member.function) "function" else "operator", member.number, self.aggregateTypeName(member.left, &left), self.aggregateTypeName(member.right, &right) });
+            }
+        }
+
+        /// The family's visible pg_amop / pg_amproc row for `member`.
+        fn familyMemberRow(self: *const Self, family: u32, member: FamilyMember, snap: Snapshot) ?usize {
+            const kind: CO.Kind = if (member.function) .amproc else .amop;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != kind or o.target != family or !O.visible(o, snap)) continue;
+                if (o.grantee == member.left and @as(u32, @bitCast(o.sub)) == member.right and o.flags == member.number) return index;
+            }
+            return null;
+        }
+
+        fn opFamilyMethod(self: *const Self, family: u32, snap: Snapshot) u32 {
+            for (&self.catalog_objects.items) |*o| if (o.kind == .opfamily and o.oid == family and O.visible(o, snap)) return o.grantee;
+            return 0;
+        }
+
+        /// AlterOpFamily / AlterOpFamilyAdd / AlterOpFamilyDrop.
+        noinline fn alterOpFamilyMembers(self: *Self, slot: u16, alter: *const R.AlterOpFamily, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            const method_name = alter.method.slice();
+            const method: u32 = for (catalog_module.access_methods) |am| {
+                if (am.kind == 'i' and types.same(am.name, method_name)) break am.oid;
+            } else return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{method_name}).raise();
+            const limits = opFamilyLimits(method);
+            const family_index = (try self.opFamilyNamed(&alter.family, method, latest)) orelse return self.opFamilyMissing(&alter.family, method_name);
+            if (!self.privilegedRole(snap)) return self.denied("must be superuser to alter an operator family", .{});
+            const family = &self.catalog_objects.items[family_index];
+            if (O.pendingOf(family, snap)) |other| return self.objectPark(slot, other);
+            const family_oid = family.oid;
+            const family_owner = family.owner;
+            var members: [R.opfamily_members]FamilyMember = undefined;
+            var count: usize = 0;
+            for (alter.members[0..alter.count]) |*item| {
+                if (item.storage) return self.raiseWith(error.Syntax).message("STORAGE cannot be specified in ALTER OPERATOR FAMILY", .{}).raise();
+                var member: FamilyMember = .{ .function = item.function, .number = item.number };
+                const limit = if (item.function) limits.support else limits.strategies;
+                if (item.number <= 0 or item.number > limit)
+                    return self.badMember("invalid {s} number {d}, must be between 1 and {d}", .{ if (item.function) "function" else "operator", item.number, limit });
+                if (alter.drop) {
+                    if (item.type_count == 0) return error.Syntax;
+                    try self.opFamilyTypes(item, &member, latest);
+                } else if (!item.function) {
+                    if (item.type_count == 0) return self.raiseWith(error.Syntax).message("operator argument types must be specified in ALTER OPERATOR FAMILY", .{}).raise();
+                    if (item.type_count != 2) return error.Syntax;
+                    const signature: R.OperatorSignature = .{ .op = item.op, .left = item.types[0], .right = item.types[1] };
+                    const operator = (try self.operatorWithArgs(&signature, false, latest)).?;
+                    if (item.order_by) {
+                        member.sort_family = try self.sortFamilyOid(&item.sort_family, latest);
+                    }
+                    // assignOperTypes.
+                    if (member.sort_family != 0) {
+                        if (!limits.order_by_op) return self.badMember("access method \"{s}\" does not support ordering operators", .{method_name});
+                    } else if (operator.result != 16) return self.badMember("index search operators must return boolean", .{});
+                    member.object = operator.oid;
+                    member.left = try self.aggregateArgOid(&item.types[0], latest);
+                    member.right = try self.aggregateArgOid(&item.types[1], latest);
+                } else {
+                    var args: [3]u32 = undefined;
+                    for (item.args[0..item.arg_count], 0..) |*arg, at| args[at] = try self.memberArgOid(arg, latest);
+                    const function = (try self.exactFunction(&item.func, args[0..item.arg_count], latest, false)).?;
+                    member.object = function.oid;
+                    try self.opFamilyTypes(item, &member, latest);
+                    try self.opFamilyProcTypes(&member, limits, args[0..item.arg_count], function.result);
+                }
+                try self.addFamilyMember(members[0..count], member);
+                members[count] = member;
+                count += 1;
+            }
+            var family_text: [2 * config.name_bytes + 2]u8 = undefined;
+            const family_name = functionNameText(&alter.family, &family_text);
+            // storeOperators then storeProcedures (dropOperators /
+            // dropProcedures): operators are checked first.
+            var rows: [R.opfamily_members]usize = undefined;
+            for ([_]bool{ false, true }) |functions| {
+                for (members[0..count], 0..) |member, at| {
+                    if (member.function != functions) continue;
+                    const existing = self.familyMemberRow(family_oid, member, latest);
+                    var left: [type_text_bytes]u8 = undefined;
+                    var right: [type_text_bytes]u8 = undefined;
+                    const noun = if (functions) "function" else "operator";
+                    if (alter.drop) {
+                        const index = existing orelse return self.raiseWith(error.UndefinedObject).message("{s} {d}({s},{s}) does not exist in operator family \"{s}\"", .{ noun, member.number, self.aggregateTypeName(member.left, &left), self.aggregateTypeName(member.right, &right), family_name }).raise();
+                        if (O.pendingOf(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
+                        rows[at] = index;
+                    } else if (existing != null) {
+                        return self.raiseWith(error.DuplicateObject).message("{s} {d}({s},{s}) already exists in operator family \"{s}\"", .{ noun, member.number, self.aggregateTypeName(member.left, &left), self.aggregateTypeName(member.right, &right), family_name }).raise();
+                    }
+                }
+            }
+            try self.reserveWrites(slot, count);
+            for (members[0..count], 0..) |member, at| {
+                if (alter.drop) {
+                    self.objectDelete(slot, rows[at], snap);
+                    continue;
+                }
+                var object: O.Object = .{ .kind = if (member.function) .amproc else .amop, .target = family_oid, .owner = family_owner, .grantee = member.left, .sub = @bitCast(member.right), .flags = @intCast(member.number), .grant_flags = @intFromBool(member.sort_family != 0) };
+                const words = [2]u32{ member.object, member.sort_family };
+                object.text_len = @intCast(CO.encodeMember(if (member.function) words[0..1] else &words, &object.text));
+                _ = try self.objectInsert(slot, &object, true, snap);
+            }
+        }
+
         /// LookupOperWithArgs: 42601 for a postfix signature, 42883 (or
         /// null with `missing_ok`) when no operator takes the types.
         fn operatorWithArgs(self: *Self, signature: *const R.OperatorSignature, missing_ok: bool, snap: Snapshot) Error!?OperatorTarget {
@@ -14356,6 +14587,7 @@ pub fn Database(comptime config: Config) type {
             return switch (o.kind) {
                 .ts_dict, .ts_config => o.grantee == oid,
                 .opclass => @as(u32, @bitCast(o.sub)) == oid,
+                .amop, .amproc => o.target == oid,
                 else => false,
             };
         }
@@ -14415,7 +14647,7 @@ pub fn Database(comptime config: Config) type {
                 for (&self.catalog_objects.items) |*o| {
                     if (!O.visible(o, latest) or o.xmax.epoch != 0 or !ddlDependent(o, oid)) continue;
                     dependents += 1;
-                    if (o.kind == .opclass) continue;
+                    if (o.kind == .opclass or o.kind == .amop or o.kind == .amproc) continue;
                     var buffer: [3 * config.name_bytes + 64]u8 = undefined;
                     var other: [3 * config.name_bytes + 64]u8 = undefined;
                     const dropped = self.ddlDescription(&self.catalog_objects.items[index], &other);
@@ -21105,13 +21337,29 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_seclabel or view == .pg_shseclabel or view == .pg_seclabels) return true;
             // Index comparisons use the store's typed comparator, with no
             // separately registered support-procedure routines.
-            if (view == .pg_amproc) return true;
+            // User families' members (ALTER OPERATOR FAMILY ... ADD).
+            if (view == .pg_amproc) {
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .amproc or !O.visible(o, snapshot)) continue;
+                    try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))), intCell(o.flags), .{ .regproc = CO.memberWord(o.textSlice(), 0) } });
+                }
+                return true;
+            }
             if (view == .pg_amop) {
                 for (index_operator_catalog.btree_strategies) |entry| {
                     try sink.add(&.{
                         intCell(entry.oid), intCell(entry.family), intCell(entry.left), intCell(entry.right),
                         intCell(entry.number), .{ .pg_internal_char = 's' }, intCell(entry.operator),
                         intCell(catalog_module.btree_access_method), intCell(0),
+                    });
+                }
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .amop or !O.visible(o, snapshot)) continue;
+                    const sort = CO.memberWord(o.textSlice(), 1);
+                    try sink.add(&.{
+                        intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))),
+                        intCell(o.flags), .{ .pg_internal_char = if (sort != 0) 'o' else 's' }, intCell(CO.memberWord(o.textSlice(), 0)),
+                        intCell(self.opFamilyMethod(o.target, snapshot)), intCell(sort),
                     });
                 }
                 return true;
@@ -30942,6 +31190,7 @@ pub fn Database(comptime config: Config) type {
                 .create_operator => |*definition| try self.createOperator(slot, definition, snap),
                 .drop_operator => |*drop| try self.dropOperator(slot, drop, snap),
                 .alter_operator => |*alter| try self.alterOperator(slot, source, alter, snap),
+                .alter_opfamily => |*alter| try self.alterOpFamilyMembers(slot, alter, snap),
             }
             self.outcome = .{ .affected = 0, .command = R.command(kind), .noop = kind == .call or kind == .do_block };
             if (statement_value == .alter_trigger and statement_value.alter_trigger.enable != 0) self.outcome.command = .alter_table;

@@ -70,7 +70,9 @@ pub fn Routines(comptime config: types.Config) type {
             // Round 2 (routines lane): user aggregates.
             create_aggregate, drop_aggregate, alter_aggregate,
             // Round 2 (routines lane): user operators.
-            create_operator, drop_operator, alter_operator };
+            create_operator, drop_operator, alter_operator,
+            // ALTER OPERATOR FAMILY ... ADD / DROP members (round 2).
+            alter_opfamily };
 
         /// A byte range of the statement source.
         pub const Span = struct { start: usize = 0, end: usize = 0 };
@@ -488,6 +490,7 @@ pub fn Routines(comptime config: types.Config) type {
             create_operator: CreateOperator,
             drop_operator: DropOperator,
             alter_operator: AlterOperator,
+            alter_opfamily: AlterOpFamily,
         };
 
         // ---- tokens -------------------------------------------------------
@@ -635,6 +638,7 @@ pub fn Routines(comptime config: types.Config) type {
                 if (cursor.is("aggregate")) return .alter_aggregate;
                 if (cursor.is("procedure")) return .alter_procedure;
                 if (cursor.is("operator") and plainOperator(cursor)) return .alter_operator;
+                if (cursor.is("operator") and opFamilyMembers(cursor)) return .alter_opfamily;
                 return null;
             }
             if (cursor.is("grant") or cursor.is("revoke")) {
@@ -695,6 +699,115 @@ pub fn Routines(comptime config: types.Config) type {
             if (next.kind != .word) return true;
             const word = next.raw(cursor.source);
             return !types.keyword(word, "class") and !types.keyword(word, "family");
+        }
+
+        /// `OPERATOR FAMILY name USING method ADD | DROP` (the cursor at
+        /// OPERATOR): the member forms; the others are catalog objects.
+        fn opFamilyMembers(start: Cursor) bool {
+            var cursor = start;
+            cursor.advance() catch return false;
+            if (!cursor.is("family")) return false;
+            cursor.advance() catch return false;
+            while (!cursor.atEnd() and !cursor.is("using")) cursor.advance() catch return false;
+            if (cursor.atEnd()) return false;
+            cursor.advance() catch return false;
+            cursor.advance() catch return false;
+            return cursor.is("add") or cursor.is("drop");
+        }
+
+        /// One OPERATOR / FUNCTION item of ALTER OPERATOR FAMILY.
+        pub const OpFamilyMember = struct {
+            function: bool = false,
+            /// ADD STORAGE type (refused in ALTER OPERATOR FAMILY).
+            storage: bool = false,
+            number: i64 = 0,
+            /// OPERATOR's name; FUNCTION's function and argument types.
+            op: OperatorName = .{},
+            func: FunctionName = .{},
+            args: [3]Arg = @splat(.{}),
+            arg_count: usize = 0,
+            /// The (left [, right]) types; a count past 2 is an error.
+            types: [3]Arg = @splat(.{}),
+            type_count: usize = 0,
+            /// FOR ORDER BY sort family.
+            order_by: bool = false,
+            sort_family: FunctionName = .{},
+        };
+
+        pub const opfamily_members = 8;
+
+        /// ALTER OPERATOR FAMILY name USING method ADD | DROP items.
+        pub const AlterOpFamily = struct {
+            family: FunctionName = .{},
+            method: Name = .{},
+            drop: bool = false,
+            members: [opfamily_members]OpFamilyMember = undefined,
+            count: usize = 0,
+        };
+
+        /// `(type [, ...])`, at most three kept.
+        fn memberTypes(cursor: *Cursor, pool: anytype, out: []Arg, count: *usize) Error!void {
+            try cursor.expectSymbol(.lparen);
+            if (cursor.symbol(.rparen)) {
+                try cursor.advance();
+                return;
+            }
+            while (true) {
+                const typed = try typeOrUser(cursor, pool);
+                if (count.* < out.len) out[count.*] = typed;
+                count.* += 1;
+                if (!try cursor.takeSymbol(.comma)) break;
+            }
+            try cursor.expectSymbol(.rparen);
+        }
+
+        fn alterOpFamily(cursor: *Cursor, pool: anytype, out: *AlterOpFamily) Error!void {
+            try cursor.expect("alter");
+            try cursor.expect("operator");
+            try cursor.expect("family");
+            out.family = try functionName(cursor);
+            try cursor.expect("using");
+            out.method = try cursor.identifier();
+            if (try cursor.take("drop")) out.drop = true else try cursor.expect("add");
+            while (true) {
+                if (out.count == out.members.len) return error.ProgramLimitExceeded;
+                var m: OpFamilyMember = .{};
+                if (!out.drop and try cursor.take("storage")) {
+                    m.storage = true;
+                    m.types[0] = try typeOrUser(cursor, pool);
+                    out.members[out.count] = m;
+                    out.count += 1;
+                    if (!try cursor.takeSymbol(.comma)) break;
+                    continue;
+                }
+                if (try cursor.take("function")) m.function = true else try cursor.expect("operator");
+                if (cursor.current.kind != .integer) return error.Syntax;
+                m.number = std.math.cast(i64, cursor.current.integer) orelse return error.Syntax;
+                try cursor.advance();
+                if (!m.function) {
+                    if (!out.drop) m.op = try operatorName(cursor, pool);
+                    if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.types, &m.type_count);
+                    if (!out.drop and try cursor.take("for")) {
+                        if (!try cursor.take("search")) {
+                            try cursor.expect("order");
+                            try cursor.expect("by");
+                            m.order_by = true;
+                            m.sort_family = try functionName(cursor);
+                        }
+                    }
+                } else {
+                    if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.types, &m.type_count);
+                    if (!out.drop) {
+                        m.func = try functionName(cursor);
+                        if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.args, &m.arg_count);
+                        if (m.arg_count > m.args.len) return error.ProgramLimitExceeded;
+                    }
+                }
+                out.members[out.count] = m;
+                out.count += 1;
+                if (!try cursor.takeSymbol(.comma)) break;
+            }
+            try finish(cursor);
         }
 
         // ---- operators (round 2, routines lane) ---------------------------
@@ -2416,6 +2529,10 @@ pub fn Routines(comptime config: types.Config) type {
                     out.* = .{ .alter_operator = .{} };
                     try alterOperator(&cursor, pool, &out.alter_operator);
                 },
+                .alter_opfamily => {
+                    out.* = .{ .alter_opfamily = .{} };
+                    try alterOpFamily(&cursor, pool, &out.alter_opfamily);
+                },
             }
         }
 
@@ -2445,6 +2562,7 @@ pub fn Routines(comptime config: types.Config) type {
                 .create_operator => .create_operator,
                 .drop_operator => .drop_operator,
                 .alter_operator => .alter_operator,
+                .alter_opfamily => .alter_operator_family,
             };
         }
 

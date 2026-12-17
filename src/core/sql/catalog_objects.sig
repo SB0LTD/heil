@@ -165,7 +165,23 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// grant_flags bit 0 oprcanmerge, bit 1 oprcanhash, and text the
     /// OperatorInfo OIDs.
     operator = 130,
+    /// Members of a user operator family (pg_amop / pg_amproc; round 2,
+    /// routines lane): family (`target`), left type (`grantee`), right
+    /// type (`sub`), strategy / support number (`flags`); an operator's
+    /// grant_flags bit 0 FOR ORDER BY, text its operator and sort family
+    /// OIDs, a function's text its OID.
+    amop = 131,
+    amproc = 132,
     _ };
+
+pub fn encodeMember(words: []const u32, out: []u8) usize {
+    for (words, 0..) |word, index| std.mem.writeInt(u32, out[index * 4 ..][0..4], word, .little);
+    return words.len * 4;
+}
+
+pub fn memberWord(bytes: []const u8, index: usize) u32 {
+    return std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
+}
 
 /// pg_operator's function links of a user operator (Object text).
 pub const OperatorInfo = struct { code: u32 = 0, commutator: u32 = 0, negator: u32 = 0, restrict: u32 = 0, join: u32 = 0 };
@@ -3052,7 +3068,7 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .operator;
+        kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .operator or kind == .amop or kind == .amproc;
 }
 
 /// Kinds whose objects carry a unique name.
@@ -3232,7 +3248,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
-                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .operator => a.oid == b.oid,
+                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .operator, .amop, .amproc => a.oid == b.oid,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
@@ -3775,7 +3791,7 @@ pub fn Objects(comptime config: types.Config) type {
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or
-                (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.operator);
+                (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -3801,7 +3817,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .extension => o.oid >= first_oid and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 // DDL-objects lane: keyed by OID (the rest of the version
                 // travels in op 70 only).
-                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .operator => o.oid >= first_oid,
+                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .operator, .amop, .amproc => o.oid >= first_oid,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
                 // Memberships and grant rows: sub 0 (owner / bootstrap /
@@ -3956,6 +3972,8 @@ pub fn Objects(comptime config: types.Config) type {
                 // Round 2 (routines lane): a user operator.
                 .operator => has_name and o.owner != 0 and o.target != 0 and o.sub != 0 and o.grant_flags & ~(operator_merges | operator_hashes) == 0 and
                     o.role_count == 0 and o.split == 0 and validOperatorName(o.name.slice()) and decodeOperatorInfo(o.textSlice()) != null,
+                .amop => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags <= 1 and o.role_count == 0 and o.split == 0 and o.text_len == 8,
+                .amproc => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.text_len == 4,
                 _ => false,
             };
             if (!valid) return error.InvalidChangeRecord;

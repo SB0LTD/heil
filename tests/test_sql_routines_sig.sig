@@ -874,6 +874,67 @@ fn operators() !void {
     try expect("SELECT count(*) FROM pg_description WHERE classoid = 2617", "0");
 }
 
+/// ALTER OPERATOR FAMILY ... ADD / DROP (round 2, routines lane):
+/// AlterOpFamilyAdd / AlterOpFamilyDrop with assignOperTypes,
+/// assignProcTypes and addFamilyMember's checks; members are pg_amop /
+/// pg_amproc rows that go with their family.
+fn opFamilyMembers() !void {
+    try run("CREATE OPERATOR FAMILY of4 USING btree");
+    try run("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int2), OPERATOR 2 <= (int4, int2), OPERATOR 3 = (int4, int2), OPERATOR 4 >= (int4, int2), OPERATOR 5 > (int4, int2), FUNCTION 1 btint42cmp(int4, int2)");
+    try expect("SELECT amopstrategy, amoplefttype::regtype::text, amoprighttype::regtype::text, amoppurpose FROM pg_amop WHERE amopfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of4') ORDER BY 1",
+        "1|integer|smallint|s;2|integer|smallint|s;3|integer|smallint|s;4|integer|smallint|s;5|integer|smallint|s");
+    try expect("SELECT oprname FROM pg_operator WHERE oid IN (SELECT amopopr FROM pg_amop WHERE amopfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of4')) AND oprleft = 23 AND oprright = 21 ORDER BY 1",
+        "<;<=;=;>;>=");
+    try expect("SELECT amprocnum, amproc::text, amproclefttype::regtype::text, amprocrighttype::regtype::text FROM pg_amproc WHERE amprocfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of4')", "1|btint42cmp|integer|smallint");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int2)", error.DuplicateObject, "operator 1(integer,smallint) already exists in operator family \"of4\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 1 btint42cmp(int4, int2)", error.DuplicateObject, "function 1(integer,smallint) already exists in operator family \"of4\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 4 (int4, int2) btequalimage(oid)", error.InvalidObjectDefinition, "ordering equal image functions must not be cross-type");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 6 (int4, int2) btint4skipsupport(internal)", error.InvalidObjectDefinition, "btree skip support functions must not be cross-type");
+    try run("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 4 (int4) btequalimage(oid)");
+    try run("ALTER OPERATOR FAMILY of4 USING btree DROP OPERATOR 1 (int4, int2), OPERATOR 2 (int4, int2), FUNCTION 1 (int4, int2)");
+    try expect("SELECT count(*) FROM pg_amop WHERE amopfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of4')", "3");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree DROP OPERATOR 1 (int4, int2)", error.UndefinedObject, "operator 1(integer,smallint) does not exist in operator family \"of4\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree DROP FUNCTION 2 (int4, int4)", error.UndefinedObject, "function 2(integer,integer) does not exist in operator family \"of4\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree DROP OPERATOR 1 (int4, int2, int8)", error.Syntax, "one or two argument types must be specified");
+    // AlterOpFamily's checks, in its order.
+    try failsWith("ALTER OPERATOR FAMILY of4 USING nosuch ADD OPERATOR 1 < (int4, int2)", error.UndefinedObject, "access method \"nosuch\" does not exist");
+    try failsWith("ALTER OPERATOR FAMILY of9 USING btree ADD OPERATOR 1 < (int4, int2)", error.UndefinedObject, "operator family \"of9\" does not exist for access method \"btree\"");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 6 < (int4, int2)", error.InvalidObjectDefinition, "invalid operator number 6, must be between 1 and 5");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 0 < (int4, int2)", error.InvalidObjectDefinition, "invalid operator number 0, must be between 1 and 5");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 <", error.Syntax, "operator argument types must be specified in ALTER OPERATOR FAMILY");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 7 btint42cmp(int4, int2)", error.InvalidObjectDefinition, "invalid function number 7, must be between 1 and 6");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD STORAGE int4", error.Syntax, "STORAGE cannot be specified in ALTER OPERATOR FAMILY");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int4), OPERATOR 1 < (int4, int4)", error.InvalidObjectDefinition, "operator number 1 for (integer,integer) appears more than once");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int4) FOR ORDER BY float_ops", error.InvalidObjectDefinition, "access method \"btree\" does not support ordering operators");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 + (int4, int4)", error.InvalidObjectDefinition, "index search operators must return boolean");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 5 (int4) btint42cmp(int4, int2)", error.InvalidObjectDefinition, "invalid operator class options parsing function");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 5 (int4, int2) btint42cmp(int4, int2)", error.InvalidObjectDefinition, "left and right associated data types for operator class options parsing functions must match");
+    // assignProcTypes for btree and hash; gist needs explicit types.
+    try run("CREATE FUNCTION fn_of12(int4, int2) RETURNS bigint AS 'SELECT NULL::bigint' LANGUAGE sql");
+    try run("CREATE FUNCTION fn_of14(int4) RETURNS int AS 'SELECT 0' LANGUAGE sql");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 1 fn_of12(int4, int2)", error.InvalidObjectDefinition, "ordering comparison functions must return integer");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD FUNCTION 1 fn_of14(int4)", error.InvalidObjectDefinition, "ordering comparison functions must have two arguments");
+    try run("CREATE OPERATOR FAMILY of13 USING hash");
+    try failsWith("ALTER OPERATOR FAMILY of13 USING hash ADD FUNCTION 1 fn_of12(int4, int2)", error.InvalidObjectDefinition, "hash function 1 must have one argument");
+    try run("ALTER OPERATOR FAMILY of13 USING hash ADD FUNCTION 1 fn_of14(int4)");
+    try expect("SELECT amproclefttype::regtype::text, amprocrighttype::regtype::text FROM pg_amproc WHERE amprocfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of13')", "integer|integer");
+    try run("CREATE OPERATOR FAMILY of16 USING gist");
+    try failsWith("ALTER OPERATOR FAMILY of16 USING gist ADD FUNCTION 1 btint42cmp(int4, int2)", error.InvalidObjectDefinition, "associated data types must be specified for index support function");
+    try run("ALTER OPERATOR FAMILY of16 USING gist ADD OPERATOR 1 < (int4, int4) FOR ORDER BY float_ops");
+    try expect("SELECT amoppurpose, amopsortfamily, amopmethod FROM pg_amop WHERE amopfamily = (SELECT oid FROM pg_opfamily WHERE opfname = 'of16')", "o|1970|783");
+    try run("ALTER OPERATOR FAMILY of16 USING gist DROP OPERATOR 1 (int4, int4)");
+    // Only superusers alter families.
+    try run("CREATE ROLE of_user NOSUPERUSER");
+    try run("SET ROLE of_user");
+    try failsWith("ALTER OPERATOR FAMILY of4 USING btree ADD OPERATOR 1 < (int4, int2)", error.InsufficientPrivilege, "must be superuser to alter an operator family");
+    try run("RESET ROLE");
+    // Members go with their family.
+    for ([_][]const u8{ "DROP OPERATOR FAMILY of4 USING btree", "DROP OPERATOR FAMILY of13 USING hash", "DROP OPERATOR FAMILY of16 USING gist",
+        "DROP FUNCTION fn_of12(int4, int2)", "DROP FUNCTION fn_of14(int4)", "DROP ROLE of_user" }) |text| try run(text);
+    try expect("SELECT count(*) FROM pg_amop WHERE oid >= 16384", "0");
+    try expect("SELECT count(*) FROM pg_amproc", "0");
+}
+
 fn fixedClock() ?i64 {
     return 850735620123456;
 }
@@ -888,6 +949,7 @@ pub fn main() !void {
     try polymorphism();
     try aggregates();
     try operators();
+    try opFamilyMembers();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.
