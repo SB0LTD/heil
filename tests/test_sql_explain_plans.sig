@@ -102,9 +102,22 @@ fn joins() !void {
     try plan("SELECT a.ten, b.ten FROM tenk1 a, tenk1 b WHERE a.unique1 = b.unique2", "Hash Join\n  Hash Cond: (a.unique1 = b.unique2)\n  ->  Seq Scan on tenk1 a\n  ->  Hash\n        ->  Seq Scan on tenk1 b");
     try plan("SELECT a.ten, i.f1 FROM tenk1 a JOIN int4_tbl i ON a.unique1 = i.f1", "Nested Loop\n  ->  Seq Scan on int4_tbl i\n  ->  Index Scan using tenk1_unique1 on tenk1 a\n        Index Cond: (unique1 = i.f1)");
     try plan("SELECT * FROM int4_tbl a WHERE EXISTS (SELECT 1 FROM tenk1 b WHERE b.unique2 = a.f1)", "Nested Loop Semi Join\n  ->  Seq Scan on int4_tbl a\n  ->  Index Only Scan using tenk1_unique2 on tenk1 b\n        Index Cond: (unique2 = a.f1)");
+    // FULL JOIN ON true: a merge join with no merge clauses (the planner
+    // once found no path and EXPLAIN read path 0xffff).
+    // A WHERE qual an inner anti join consumed (t3.a IS NULL) is skipped
+    // by the outer join's reduction (it read relation 0xff's bit).
+    try exec("CREATE TABLE tbl_anti_pk (a int PRIMARY KEY)");
+    if (db.execute("EXPLAIN (COSTS OFF) SELECT 1 FROM tbl_anti_pk t1 LEFT JOIN (tbl_anti_pk t2 LEFT JOIN tbl_anti_pk t3 ON t3.a = t2.a) ON t2.a = t1.a WHERE t3.a IS NULL", &result)) |_| {} else |_| {}
+    try check(true);
+    try plan("SELECT * FROM J1_TBL FULL JOIN J2_TBL ON true", "Merge Full Join\n  ->  Seq Scan on j1_tbl\n  ->  Materialize\n        ->  Seq Scan on j2_tbl");
 }
 
 fn subplans() !void {
+    // A recursive CTE whose recursive term reads itself through an inlined
+    // CTE: planning the union must not plan the union again inside itself
+    // (it recursed until the stack overflowed). A plan or an error is fine.
+    if (db.execute("EXPLAIN (COSTS OFF) WITH RECURSIVE x(a) AS ((VALUES ('a'), ('b')) UNION ALL (WITH z AS NOT MATERIALIZED (SELECT * FROM x) SELECT z.a || z.a AS a FROM z WHERE length(z.a || z.a) < 5)) SELECT * FROM x", &result)) |_| {} else |_| {}
+    try check(true);
     try plan("SELECT * FROM int4_tbl WHERE f1 = (SELECT max(f1) FROM int4_tbl)", "Seq Scan on int4_tbl\n  Filter: (f1 = (InitPlan 1).col1)\n  InitPlan 1\n    ->  Aggregate\n          ->  Seq Scan on int4_tbl int4_tbl_1");
     try plan("SELECT f1, (SELECT count(*) FROM tenk1 t WHERE t.ten = i.f1) FROM int4_tbl i", "Seq Scan on int4_tbl i\n  SubPlan 1\n    ->  Aggregate\n          ->  Seq Scan on tenk1 t\n                Filter: (ten = i.f1)");
     try plan("SELECT * FROM int4_tbl WHERE f1 NOT IN (SELECT ten FROM tenk1)", "Seq Scan on int4_tbl\n  Filter: (NOT (ANY (f1 = (hashed SubPlan 1).col1)))\n  SubPlan 1\n    ->  Seq Scan on tenk1");

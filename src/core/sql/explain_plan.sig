@@ -282,6 +282,10 @@ pub fn Explain(comptime config: types.Config) type {
         map: [max_plans][max_items]Mapping = @splat(@splat(.{})),
         /// Results of planned blocks (child plans planned before parents).
         planned: [max_plans]u16 = @splat(none),
+        /// Blocks being planned (bit per plan id): a recursive CTE's
+        /// self-reference (through an inlined CTE) leads back to its own
+        /// union, which must not be planned again inside itself.
+        planning: u64 = 0,
         subplan_number: [max_plans]u16 = @splat(0),
         next_subplan: u16 = 1,
         stat_cache: [max_stats]Stat = undefined,
@@ -1422,6 +1426,10 @@ pub fn Explain(comptime config: types.Config) type {
 
         /// Plans block `plan_id` with everything above its join tree.
         pub fn planBlock(self: *Self, plan_id: u16) Error!Planned {
+            const bit: u64 = if (plan_id < max_plans) @as(u64, 1) << @intCast(plan_id) else 0;
+            if (self.planning & bit != 0) return error.StatementTooComplex;
+            self.planning |= bit;
+            defer self.planning &= ~bit;
             const p = self.plan(plan_id);
             var result: Planned = undefined;
             if (p.set_op != .none) {
@@ -1446,6 +1454,8 @@ pub fn Explain(comptime config: types.Config) type {
             const p = self.plan(plan_id);
             for (p.sources[0..@min(p.source_count, max_items)]) |*s| {
                 if (s.plan == none or s.plan >= max_plans or s.family) continue;
+                // A recursive self-reference: its union is being planned.
+                if (self.planning & (@as(u64, 1) << @intCast(s.plan)) != 0) continue;
                 if (self.flattenable(s)) {
                     try self.prepareChildren(s.plan);
                     continue;
@@ -1889,7 +1899,9 @@ pub fn Explain(comptime config: types.Config) type {
                 if (sj.kind != .left) continue;
                 var nonnull: planner.Set = 0;
                 // WHERE quals (no special) that are strict over the rhs.
+                // (A qual an earlier anti join consumed has no relation.)
                 for (js.restrict[0..js.restrict_count]) |*rs| {
+                    if (rs.rel == planner.no_rel) continue;
                     if (planner.overlap(planner.bit(rs.rel), sj.syn_rhs) and self.isPushedWhere(rs.ref)) nonnull |= self.strictRels(rs.ref.plan, rs.ref.node);
                 }
                 for (pl.clauses[0..pl.clause_count], 0..) |*c, ci| {
@@ -1911,6 +1923,7 @@ pub fn Explain(comptime config: types.Config) type {
                 var r: u8 = 0;
                 while (r < js.restrict_count) : (r += 1) {
                     const rs = js.restrict[r];
+                    if (rs.rel == planner.no_rel) continue;
                     if (!planner.overlap(planner.bit(rs.rel), sj.syn_rhs)) continue;
                     const node = self.nd(rs.ref.node);
                     if (node.kind != .test_op or node.test_kind != .is_null) continue;

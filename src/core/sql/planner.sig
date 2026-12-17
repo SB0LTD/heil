@@ -1252,7 +1252,11 @@ pub const Planner = struct {
 
         // Merge join (sort_inner_and_outer): not for right semi/anti or
         // without merge clauses.
-        if (hash_mask != 0 and kind != .right_semi and kind != .right_anti) {
+        // A full join whose clauses are all pushed down (FULL JOIN ... ON
+        // true) merges with no merge clauses (generate_mergejoin_paths
+        // admits an empty list for JOIN_FULL): no sorts, inner materialized.
+        const clauseless_full = kind == .full and hash_mask == 0 and mask & ~pushed_mask == 0;
+        if ((hash_mask != 0 or clauseless_full) and kind != .right_semi and kind != .right_anti) {
             if (self.mergePath(jr_id, jr, outer_path, inner_path, kind, mask, hash_mask, pushed_mask, unique, sf)) |id| {
                 self.addPath(jr_id, id);
             } else if (self.overflow) return null;
@@ -1528,8 +1532,10 @@ pub const Planner = struct {
         const inner = self.nodes[inner_id];
         // Full joins need every clause mergeable.
         if (kind == .full and (mask & ~pushed) != merge_mask) return null;
-        const outer_sorted = self.sortCostOf(outer);
-        const inner_sorted = self.sortCostOf(inner);
+        // No merge clauses (a clauseless full join): nothing to sort by.
+        const sorted = merge_mask != 0;
+        const outer_sorted = if (sorted) self.sortCostOf(outer) else outer.cost;
+        const inner_sorted = if (sorted) self.sortCostOf(inner) else inner.cost;
         var startup = outer_sorted.startup + inner_sorted.startup;
         var run = outer_sorted.total - outer_sorted.startup;
         const inner_run = inner_sorted.total - inner_sorted.startup;
@@ -1547,6 +1553,7 @@ pub const Planner = struct {
         var materialize = false;
         if (mat < bare and p.enable_material) materialize = true;
         if (!materialize and p.enable_material and relationBytes(inner_rows, inner.width) > p.workMemBytes()) materialize = true;
+        if (!sorted) materialize = true;
         run += if (materialize) mat else bare;
         const merge_qual = p.cpu_operator_cost * @as(f64, @floatFromInt(@popCount(merge_mask)));
         run += merge_qual * (outer_rows + inner_rows * ratio);
@@ -1557,7 +1564,7 @@ pub const Planner = struct {
         run += cpu_per_tuple * out_tuples;
         startup += 0;
         const disabled = outer_sorted.disabled + inner_sorted.disabled + @as(u16, if (p.enable_mergejoin) 0 else 1);
-        return self.newNode(.{ .kind = .merge_join, .join = kind, .outer = outer_id, .inner = inner_id, .set = jr.set, .rows = jr.rows, .width = jr.width, .cost = .{ .startup = startup, .total = startup + run, .disabled = disabled }, .cond = merge_mask, .filter = other & ~pushed, .other = pushed, .sort_outer = true, .sort_inner = true, .material_inner = materialize });
+        return self.newNode(.{ .kind = .merge_join, .join = kind, .outer = outer_id, .inner = inner_id, .set = jr.set, .rows = jr.rows, .width = jr.width, .cost = .{ .startup = startup, .total = startup + run, .disabled = disabled }, .cond = merge_mask, .filter = other & ~pushed, .other = pushed, .sort_outer = sorted, .sort_inner = sorted, .material_inner = materialize });
     }
 
     fn sortCostOf(self: *const Planner, n: Node) Cost {
@@ -1577,7 +1584,7 @@ pub const Planner = struct {
         for (0..self.rel_count) |r| self.baseRel(@intCast(r)) orelse return null;
         self.level_start[2] = self.joinrel_count;
         const n = self.rel_count;
-        if (n == 1) return self.joinrels[0].cheapest;
+        if (n == 1) return pathOrNull(self.joinrels[0].cheapest);
         var level: usize = 2;
         while (level <= n) : (level += 1) {
             const start = self.joinrel_count;
@@ -1591,7 +1598,12 @@ pub const Planner = struct {
         }
         const all: Set = if (n == 32) 0xffffffff else bit(n) - 1;
         const final = self.findJoinRel(all) orelse return null;
-        return self.joinrels[final].cheapest;
+        // A joinrel no join method could build (no legal path) has none.
+        return pathOrNull(self.joinrels[final].cheapest);
+    }
+
+    fn pathOrNull(path: u16) ?u16 {
+        return if (path == none) null else path;
     }
 
     fn levelRange(self: *const Planner, level: usize) [2]u16 {
