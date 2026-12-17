@@ -1694,8 +1694,8 @@ pub fn Parser(comptime config: types.Config) type {
         /// WHEN NOT MATCHED BY SOURCE [AND cond] THEN UPDATE | DELETE | DO NOTHING.
         fn merge(self: *Self) Error!Ast.Merge {
             try self.expectWord("INTO");
-            _ = try self.takeWord("ONLY");
-            var out: Ast.Merge = .{ .table = try self.qualifiedName() };
+            const only = try self.takeWord("ONLY");
+            var out: Ast.Merge = .{ .table = try self.qualifiedName(), .only = only };
             out.table.alias = try self.targetAlias();
             try self.expectWord("USING");
             const block = try self.pool.newQuery();

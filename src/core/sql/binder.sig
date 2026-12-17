@@ -13038,8 +13038,11 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// RETURNING over the target table's row (`*`, `t.*`, expressions);
-        /// `alias` (INSERT ... AS alias) replaces the table name.
-        fn bindReturning(context: *const Context, index: usize, list: *const Ast.Returning, table_alias: ?ast.Ident, mutation: types.CommandTag) Error!Returning {
+        /// `alias` (INSERT ... AS alias) replaces the table name. `sources`:
+        /// the statement scope of UPDATE FROM / DELETE USING, whose items
+        /// RETURNING reads as relations returning_sources.. (the joined row
+        /// that matched the written row; `*` lists them after the target).
+        fn bindReturning(context: *const Context, index: usize, list: *const Ast.Returning, table_alias: ?ast.Ident, mutation: types.CommandTag, sources: ?*const Scope) Error!Returning {
             var out: Returning = .{ .output = list.output };
             if (list.targets.len == 0) return out;
             var scope = tableScope(context, index);
@@ -13051,6 +13054,15 @@ pub fn Binder(comptime config: types.Config) type {
             const entry = &context.tables[index];
             if (list.output and (context.dialect != .tds or context.nested_dml or entry.relkind != 'r')) return error.UnsupportedStatement;
             if (!list.output) try returningImages(context, list, &scope, index);
+            if (sources) |statement| if (!list.output and statement.rel_count > 1) {
+                if (comptime config.relations < returning_sources) return error.UnsupportedStatement;
+                const items = statement.rel_count - 1;
+                if (returning_sources + items > config.relations) return over(context, .relations, error.StatementTooComplex);
+                // Slots OLD / NEW leave unused keep their numbers.
+                for (scope.rel_count..returning_sources) |unused| scope.rels[unused] = .{ .table = index, .name = .{}, .qualified_only = true };
+                for (statement.rels[1..statement.rel_count], returning_sources..) |rel, at| scope.rels[at] = rel;
+                scope.rel_count = returning_sources + items;
+            };
             scope.clause = .returning;
             for (context.pool.returningOf(list.targets)) |*target| {
                 var deleted = false;
@@ -13081,6 +13093,10 @@ pub fn Binder(comptime config: types.Config) type {
                             if (types.same(qualifier.slice(), rel.name.slice())) break @intCast(at);
                         } else return missingRelationEntry(context, &scope, qualifier.slice(), identStart(qualifier_ident));
                     }
+                    if (relation >= returning_sources) {
+                        try returningSourceColumns(context, &scope, &out, relation);
+                        continue;
+                    }
                     if (context.column_reads) |reads| reads.noteAll(index, entry.column_count);
                     for (entry.columns[0..entry.column_count], 0..) |*column, position| {
                         if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
@@ -13093,6 +13109,9 @@ pub fn Binder(comptime config: types.Config) type {
                             out.non_null_columns.set(out.count);
                         out.count += 1;
                     }
+                    // `*` goes on with the FROM / USING items (PostgreSQL's
+                    // namespace order).
+                    if (target.expr == none) for (returning_sources..@max(scope.rel_count, returning_sources)) |source| try returningSourceColumns(context, &scope, &out, source);
                     continue;
                 }
                 if (!list.output and recordStar(context, target.expr)) {
@@ -13122,6 +13141,26 @@ pub fn Binder(comptime config: types.Config) type {
                 out.count += 1;
             }
             return out;
+        }
+
+        /// The first relation of RETURNING's FROM / USING items (after the
+        /// target and its OLD / NEW images).
+        pub const returning_sources: usize = 3;
+
+        /// RETURNING `item.*` / `*` columns of FROM / USING item `relation`.
+        fn returningSourceColumns(context: *const Context, scope: *const Scope, out: *Returning, relation: usize) Error!void {
+            const rel = &scope.rels[relation];
+            for (0..relationWidth(context, rel)) |column| {
+                const column_name = relationColumnName(context, rel, column);
+                if (column_name.len != 0 and column_name[0] == 0) continue;
+                if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                const id = try columnNode(context, scope, relation, column);
+                out.targets[out.count] = id;
+                out.names[out.count] = literalName(column_name);
+                out.types[out.count] = types.dataTypeOf(context.node(id).ty);
+                out.typmods[out.count] = outputTypmod(context, id);
+                out.count += 1;
+            }
         }
 
         /// RETURNING's OLD and NEW (PostgreSQL 18): relations 1 and 2 of the
@@ -16442,21 +16481,24 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const def = &plans.ctes[cte];
             const name = def.name.slice();
+            // At the reference (the RangeVar's location); the malformed
+            // query's error is placed at the WITH entry by bindCte.
+            const at = identStart(q.items[index].name);
             switch (def.binding) {
                 .none => return,
-                .non_recursive => return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
+                .non_recursive => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
                 .malformed => return fail(context, error.InvalidRecursion).message("recursive query \"{s}\" does not have the form non-recursive-term UNION [ALL] recursive-term", .{name}).raise(),
-                .subquery => return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise(),
+                .subquery => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise(),
                 .recursive => {},
             }
-            if (plans.sublink_depth > def.sublink_base) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
+            if (plans.sublink_depth > def.sublink_base) return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
             def.term_references += 1;
-            if (def.term_references > 1) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear more than once", .{name}).raise();
+            if (def.term_references > 1) return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear more than once", .{name}).raise();
             // The nullable side of an outer join: this item LEFT / FULL
             // joined, or a later item RIGHT / FULL joined to it.
             var nullable = q.items[index].join == .left or q.items[index].join == .full;
             for (q.items[index + 1 .. q.item_count]) |*later| nullable = nullable or later.join == .right or later.join == .full;
-            if (nullable) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within an outer join", .{name}).raise();
+            if (nullable) return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within an outer join", .{name}).raise();
         }
 
         /// How many levels the block of `scope` lies below the block holding
@@ -16846,7 +16888,13 @@ pub fn Binder(comptime config: types.Config) type {
                     self_env.count += 1;
                     plans.ctes[id].binding = .malformed;
                 }
-                const plan_id = try bindPlan(context, cte.query, parent, if (malformed) &self_env else local, false);
+                const plan_id = bindPlan(context, cte.query, parent, if (malformed) &self_env else local, false) catch |err| {
+                    // checkWellFormedRecursion reports at the WITH entry.
+                    if (malformed and err == error.InvalidRecursion) if (context.report) |report| {
+                        if (report.describes(err) and report.position == 0) report.at(identStart(cte.name));
+                    };
+                    return err;
+                };
                 plans.ctes[id].binding = .none;
                 try applyAliases(context, plan_id, cte);
                 plans.ctes[id].plan = plan_id;
@@ -22170,7 +22218,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindConflict(context, index, entry, insert.alias, conflict, &out.conflict);
                     }
                     if (insert.returning.output and insert.conflict != null) return error.UnsupportedStatement;
-                    out.returning = try bindReturning(context, index, &insert.returning, insert.alias, .insert);
+                    out.returning = try bindReturning(context, index, &insert.returning, insert.alias, .insert, null);
                     return;
                 },
                 .select => {
@@ -22279,7 +22327,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                     try bindChecks(context, index, entry, &out.checks);
                     if (update.returning.output and out.from != none) return error.UnsupportedStatement;
-                    out.returning = try bindReturning(context, index, &update.returning, if (family) update.alias orelse update.table else update.alias, .update);
+                    out.returning = try bindReturning(context, index, &update.returning, if (family) update.alias orelse update.table else update.alias, .update, &scope);
                     return;
                 },
                 .delete => {
@@ -22302,7 +22350,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
-                    out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete);
+                    out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);
                     if (out.using == none) out.key = primaryKey(context, &context.tables[index], out.where);
                     if (out.key == none and out.current_of == null) out.index = planIndex(context, index, out.where);
                     return;
