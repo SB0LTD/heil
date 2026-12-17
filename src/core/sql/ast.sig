@@ -1460,6 +1460,7 @@ pub fn Ast(comptime config: types.Config) type {
             indexes: bool = false,
             identity: bool = false,
             generated: bool = false,
+            comments: bool = false,
         };
 
         pub const PartitionStrategy = enum { none, range, list, hash };

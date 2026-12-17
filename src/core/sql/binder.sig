@@ -359,6 +359,12 @@ pub fn Binder(comptime config: types.Config) type {
         pub const OwnedSequence = struct { column: S.ColumnNumber, name: V.Name, spec: sequence.Spec };
 
         pub const Create = struct {
+            /// LIKE ... INCLUDING COMMENTS (tableddl lane): the source
+            /// table, and where its copied indexes start in extras.indexes.
+            like_comments_from: u32 = 0,
+            like_index_first: u8 = 0,
+            like_index_count: u8 = 0,
+            like_indexes: bool = false,
             name: V.Name,
             columns: [config.columns]V.Column,
             count: usize,
@@ -21477,6 +21483,10 @@ pub fn Binder(comptime config: types.Config) type {
                 out.constraints[out.constraint_count] = copy;
                 out.constraint_count += 1;
             }
+            if (like.comments) out.like_comments_from = source.oid;
+            out.like_index_first = @intCast(out.extras.index_count);
+            out.like_index_count = if (like.indexes) @intCast(source.index_count) else 0;
+            out.like_indexes = like.indexes;
             if (like.indexes) for (source.indexes[0..source.index_count]) |*index| {
                 if (out.extras.index_count == S.index_capacity) return overList(context, "indexes on one table", S.index_capacity, error.IndexCapacity);
                 var copy = index.*;

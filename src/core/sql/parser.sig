@@ -4119,19 +4119,22 @@ pub fn Parser(comptime config: types.Config) type {
                         var indexes = all;
                         var identity = all;
                         var generated = all;
+                        var comments = all;
                         if (!all) {
                             if (try self.takeWord("DEFAULT") or try self.takeRaw("defaults")) defaults = true
                             else if (try self.takeWord("CONSTRAINT") or try self.takeRaw("constraints")) constraints = true
                             else if (try self.takeRaw("indexes")) indexes = true
                             else if (try self.takeWord("IDENTITY")) identity = true
                             else if (try self.takeWord("GENERATED")) generated = true
-                            else if (!try self.takeRaw("comments") and !try self.takeRaw("storage") and !try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
+                            else if (try self.takeRaw("comments")) comments = true
+                            else if (!try self.takeRaw("storage") and !try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
                         }
                         if (defaults) like.defaults = including;
                         if (constraints) like.constraints = including;
                         if (indexes) like.indexes = including;
                         if (identity) like.identity = including;
                         if (generated) like.generated = including;
+                        if (comments) like.comments = including;
                     }
                     out.like = like;
                     if (!try self.takeSymbol(.comma)) break;

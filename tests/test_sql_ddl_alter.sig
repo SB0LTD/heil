@@ -1033,6 +1033,21 @@ fn temporalPartitioned() !void {
     try expect("SELECT count(*) FROM tp2", "0");
 }
 
+/// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
+fn likeComments() !void {
+    reset();
+    try run("CREATE TABLE lsrc (a text, b int, PRIMARY KEY (a))");
+    try run("COMMENT ON COLUMN lsrc.a IS 'A'");
+    try run("COMMENT ON COLUMN lsrc.b IS 'B'");
+    try run("CREATE TABLE lall (x int, LIKE lsrc INCLUDING ALL)");
+    try run("CREATE TABLE lcom (LIKE lsrc INCLUDING COMMENTS)");
+    try run("CREATE TABLE lnone (LIKE lsrc INCLUDING ALL EXCLUDING COMMENTS)");
+    try expect("SELECT col_description('lall'::regclass, 1), col_description('lall'::regclass, 2), col_description('lall'::regclass, 3)", "NULL|A|B");
+    try expect("SELECT col_description('lcom'::regclass, 1), col_description('lcom'::regclass, 2)", "A|B");
+    try expect("SELECT count(*) FROM pg_description WHERE objoid = 'lnone'::regclass", "0");
+    try sameState(&.{"SELECT objsubid, description FROM pg_description WHERE objoid IN ('lall'::regclass, 'lcom'::regclass) ORDER BY objoid, objsubid"});
+}
+
 /// Typed tables (CREATE TABLE ... OF type; transformOfType).
 fn typedTables() !void {
     reset();
@@ -1180,6 +1195,7 @@ pub fn main() !void {
     try foreignKeyForms();
     try rowTypeInUse();
     try temporalPartitioned();
+    try likeComments();
     try typedTables();
     try insertTargetBounds();
     try tableddlMessages();

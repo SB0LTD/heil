@@ -6057,7 +6057,9 @@ pub fn Database(comptime config: Config) type {
                         }
                     }
                     try self.temporaryView(definition, snap);
-                    break :blk try self.createTable(slot, definition, snap, source);
+                    const created = try self.createTable(slot, definition, snap, source);
+                    if (definition.like_comments_from != 0) try self.copyLikeComments(slot, definition, snap);
+                    break :blk created;
                 },
                 .drop_table => |index| try self.dropTable(slot, index, false, snap),
                 .create_sequence => |*create| blk: {
@@ -16517,6 +16519,49 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog_objects.items[index].xmax.epoch == 0) self.objectDelete(slot, index, snap);
             }
             if (key.text_len != 0) _ = try self.objectInsert(slot, &key, false, snap);
+        }
+
+        /// LIKE ... INCLUDING COMMENTS: the source's column comments (by
+        /// column name) and its primary key's and copied indexes' comments
+        /// go to the new table (transformTableLikeClause).
+        fn copyLikeComments(self: *Self, slot: u16, create: *const B.Create, snap: Snapshot) Error!void {
+            const tx = &self.txs[slot];
+            const after: Snapshot = .{ .csn = snap.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
+            const found = self.catalog.findIn(create.namespace, create.name.slice(), after) orelse return;
+            const table = &self.tables[found.slot];
+            const source_slot = self.visibleTableSlot(create.like_comments_from, snap) orelse return;
+            const source = &self.tables[source_slot];
+            for (0..self.catalog_objects.items.len) |index| {
+                const object = &self.catalog_objects.items[index];
+                if (object.kind != .comment or !O.visible(object, snap) or object.grantee != CO.class_relation or object.target == 0) continue;
+                var key: O.Object = .{ .kind = .comment, .grantee = CO.class_relation };
+                key.text = object.text;
+                key.text_len = object.text_len;
+                if (object.target == source.oid and object.sub > 0) {
+                    const column: usize = @intCast(object.sub - 1);
+                    if (column >= source.column_count) continue;
+                    const name = source.columns[column].name.slice();
+                    const position = for (table.columns[0..table.column_count], 0..) |*candidate, at| {
+                        if (types.same(candidate.name.slice(), name)) break at;
+                    } else continue;
+                    key.target = table.oid;
+                    key.sub = @intCast(position + 1);
+                } else if (object.sub != 0 or !create.like_indexes) {
+                    continue;
+                } else if (S.keyed(source) and object.target == S.primaryIndexOid(source)) {
+                    if (!S.keyed(table)) continue;
+                    key.target = S.primaryIndexOid(table);
+                } else {
+                    const position = for (source.indexes[0..source.index_count], 0..) |*entry, at| {
+                        if (entry.oid == object.target) break at;
+                    } else continue;
+                    const copied = create.like_index_first + position;
+                    if (copied >= table.index_count) continue;
+                    key.target = table.indexes[copied].oid;
+                }
+                try self.reserveWrites(slot, 1);
+                _ = try self.objectInsert(slot, &key, false, snap);
+            }
         }
 
         // -- foreign-data wrappers, servers, publications ------------------------
