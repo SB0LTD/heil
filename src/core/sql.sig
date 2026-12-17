@@ -43608,6 +43608,17 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// The view columns an UPDATE's SET list names (by name in `text`).
+        fn viewAssigned(self: *const Self, text: []const u8, view: usize, assignments: []const A.Assignment, set: *[config.columns]bool) void {
+            const table = &self.tables[view];
+            for (assignments) |*assignment| {
+                const wanted = identName(text, assignment.column);
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (types.same(column.name.slice(), wanted.slice())) set[index] = true;
+                }
+            }
+        }
+
         fn viewTargetColumn(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, ident: ast.Ident, action: ViewAction) Error!ast.Ident {
             const wanted = identName(text, ident);
             const table = &self.tables[view];
@@ -43686,10 +43697,19 @@ pub fn Database(comptime config: Config) type {
                         try self.needTable(view, CO.priv_select, snap);
                         for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| switch (when.action) {
                             .insert => try self.needTable(view, CO.priv_insert, snap),
-                            .update => try self.needTable(view, CO.priv_update, snap),
+                            // UPDATE on the SET columns (column grants count).
+                            .update => {
+                                var set: [config.columns]bool = @splat(false);
+                                self.viewAssigned(text.bytes[0..text.len], view, self.workspace.pool().assignmentsOf(when.assignments), &set);
+                                try self.needColumns(view, CO.priv_update, &set, snap);
+                            },
                             .delete => try self.needTable(view, CO.priv_delete, snap),
                             .nothing => {},
                         };
+                    } else if (rewritten.* == .update) {
+                        var set: [config.columns]bool = @splat(false);
+                        self.viewAssigned(text.bytes[0..text.len], view, self.workspace.pool().assignmentsOf(rewritten.update.assignments), &set);
+                        try self.needColumns(view, CO.priv_update, &set, snap);
                     } else try self.needTable(view, switch (event) {
                         tg.tg_insert => CO.priv_insert,
                         tg.tg_update => CO.priv_update,
