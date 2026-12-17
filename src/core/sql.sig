@@ -9152,7 +9152,11 @@ pub fn Database(comptime config: Config) type {
                 .public => CO.public_role,
                 .current_user, .current_role => self.session.role,
                 .session_user => self.session.session_role,
-                .name => self.catalog_objects.roleByName(objectName(source, grantee.name).slice(), snap) orelse error.UndefinedObject,
+                .name => self.catalog_objects.roleByName(objectName(source, grantee.name).slice(), snap) orelse {
+                    // get_role_oid (42704).
+                    const mutable: *Self = @constCast(self);
+                    return mutable.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{objectName(source, grantee.name).slice()}).raise();
+                },
             };
         }
 
@@ -10516,6 +10520,20 @@ pub fn Database(comptime config: Config) type {
                 grantees[count] = role;
                 count += 1;
             }
+            const invalid = grant.privileges & ~CO.large_object_privileges;
+            if (invalid != 0) {
+                const names = [_]struct { bit: u32, name: []const u8 }{
+                    .{ .bit = CO.priv_insert, .name = "INSERT" },         .{ .bit = CO.priv_delete, .name = "DELETE" },
+                    .{ .bit = CO.priv_truncate, .name = "TRUNCATE" },     .{ .bit = CO.priv_references, .name = "REFERENCES" },
+                    .{ .bit = CO.priv_trigger, .name = "TRIGGER" },       .{ .bit = CO.priv_maintain, .name = "MAINTAIN" },
+                    .{ .bit = CO.priv_execute, .name = "EXECUTE" },       .{ .bit = CO.priv_schema_usage, .name = "USAGE" },
+                    .{ .bit = CO.priv_schema_create, .name = "CREATE" }, .{ .bit = CO.priv_temporary, .name = "TEMPORARY" },
+                    .{ .bit = CO.priv_connect, .name = "CONNECT" },
+                };
+                for (names) |entry| if (invalid & entry.bit != 0)
+                    return self.raiseWith(error.InvalidGrantOperation).message("invalid privilege type {s} for large object", .{entry.name}).raise();
+                return error.InvalidGrantOperation;
+            }
             return self.grantLargeObjectsTo(slot, grant, grantees[0..count], revoke, snap);
         }
 
@@ -10524,7 +10542,7 @@ pub fn Database(comptime config: Config) type {
             const count = grantees.len;
             for (grant.large_objects[0..grant.large_object_count], 0..) |oid, position| {
                 if (std.mem.indexOfScalar(u32, grant.large_objects[0..position], oid) != null) continue;
-                const index = (try self.lockLargeObject(slot, oid, snap)) orelse return error.UndefinedObject;
+                const index = (try self.lockLargeObject(slot, oid, snap)) orelse return self.raiseWith(error.UndefinedObject).message("large object {d} does not exist", .{oid}).raise();
                 var object = self.catalog_objects.items[index];
                 var edges: [O.capacity + CO.list_capacity]LoAcl.Edge = undefined;
                 var support: [edges.len]LoAcl.Graph.State = undefined;
