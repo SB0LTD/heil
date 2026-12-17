@@ -1374,6 +1374,7 @@ pub fn Exec(comptime config: types.Config) type {
                     count += 1;
                 }
                 if (which == .stat) return self.textSearchStat(p, ctx, &args, count);
+                if (which == .unnest) return self.tsvectorRows(p, ctx, &args[0]);
                 var ts_config: TSM.Config = if (ctx.session.text_search_config == 0) .simple else .english;
                 if (which == .debug) {
                     if (count == 2) ts_config = try TSM.configByNameImpl(args[0].text.slice());
@@ -1436,6 +1437,47 @@ pub fn Exec(comptime config: types.Config) type {
                             }
                             row_cells[5] = .{ .array = lexemes };
                         }
+                    }
+                    if (p.ordinality) row_cells[ordinal] = .{ .integer = @as(i64, rows.count) + 1 };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            /// unnest(tsvector) (tsvector_op.c tsvector_unnest): each lexeme
+            /// with its positions and their weights (both NULL without
+            /// positions), in the vector's order.
+            noinline fn tsvectorRows(self: *Query, p: *const B.Plan, ctx: *const E.Context, document: *const V.Cell) Error!List {
+                const TS = Io.TextSearch;
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                var vector: TS.Vector = undefined;
+                try TS.readVector(document.tsvector.slice(), &vector);
+                const ordinal = p.width - 1;
+                const weight_names = [_][]const u8{ "D", "C", "B", "A" };
+                for (vector.entries[0..vector.count]) |entry| {
+                    try self.session.checkpoint();
+                    const at = try self.cells(p.width);
+                    const row_cells = self.work.cells[at..][0..p.width];
+                    row_cells[0] = .{ .text = try Io.textIn(vector.lexeme(entry), ctx.session) };
+                    const positions = vector.positionsOf(entry);
+                    if (positions.len == 0) {
+                        row_cells[1] = .null_value;
+                        row_cells[2] = .null_value;
+                    } else {
+                        var numbers: V.Text = .{};
+                        var number_writer = try V.Arrays.Writer.begin(&numbers, &.{ .element = .smallint, .ndim = 1, .dims = .{ @intCast(positions.len), 0, 0, 0, 0, 0 } });
+                        for (positions) |position| {
+                            const cell: V.Cell = .{ .integer = position & 0x3fff };
+                            try number_writer.append(&cell);
+                        }
+                        var weights: V.Text = .{};
+                        var weight_writer = try V.Arrays.Writer.begin(&weights, &.{ .element = .text, .ndim = 1, .dims = .{ @intCast(positions.len), 0, 0, 0, 0, 0 } });
+                        for (positions) |position| {
+                            const cell = try E.textCell(weight_names[position >> 14]);
+                            try weight_writer.append(&cell);
+                        }
+                        row_cells[1] = .{ .array = numbers };
+                        row_cells[2] = .{ .array = weights };
                     }
                     if (p.ordinality) row_cells[ordinal] = .{ .integer = @as(i64, rows.count) + 1 };
                     try self.push(&rows, at);
@@ -15097,7 +15139,10 @@ pub fn Exec(comptime config: types.Config) type {
                         .array_agg => false,
                         // The strict variants (ABSENT ON NULL) skip NULL values.
                         .json_agg, .jsonb_agg => agg.variant & 1 != 0 and first_cell.* == .null_value,
-                        .json_object_agg, .jsonb_object_agg => agg.variant & 1 != 0 and first_cell.* != .null_value and self.work.cells[slot + 1] == .null_value,
+                        // With WITH UNIQUE KEYS a skipped pair's key still
+                        // counts (json_object_agg_transfn_worker checks the
+                        // key before it skips): objectAgg leaves it out.
+                        .json_object_agg, .jsonb_object_agg => agg.variant & 1 != 0 and agg.variant & 2 == 0 and first_cell.* != .null_value and self.work.cells[slot + 1] == .null_value,
                         .string_agg, .percentile_cont, .percentile_disc, .mode => first_cell.* == .null_value,
                         .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist => false,
                         // A user aggregate's transition function decides.
@@ -15168,7 +15213,7 @@ pub fn Exec(comptime config: types.Config) type {
                     },
                     .json_object_agg, .jsonb_object_agg => {
                         if (rows.count == 0 and passed != 0) return self.jsonReturning(try Io.parse(if (agg.kind == .jsonb_object_agg) .jsonb else .json, -1, if (agg.kind == .jsonb_object_agg) "{}" else "{  }", self.session), agg);
-                        return self.jsonReturning(try C.objectAgg(sorted, node_ty(self, members[0]), node_ty(self, members[1]), agg.kind == .jsonb_object_agg, agg.variant & 2 != 0, self.session), agg);
+                        return self.jsonReturning(try C.objectAgg(sorted, node_ty(self, members[0]), node_ty(self, members[1]), agg.kind == .jsonb_object_agg, agg.variant & 2 != 0, agg.variant & 1 != 0, self.session), agg);
                     },
                     .percentile_cont, .percentile_disc => {
                         if (types.elementType(agg.ty)) |element| {

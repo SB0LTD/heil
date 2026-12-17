@@ -88,7 +88,10 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     ramsql_stat_server, ramsql_stat_memory,
     // The session's prepared statements (PREPARE and named protocol
     // Parse; PostgreSQL 18's pg_prepared_statements).
-    pg_prepared_statements };
+    pg_prepared_statements,
+    // A text search configuration's dictionaries per token type (types
+    // lane round 5).
+    pg_ts_config_map };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -1080,6 +1083,9 @@ const pg_ts_dict_columns = [_]ViewColumn{
     col("oid", .oid), col("dictname", .name), col("dictnamespace", .oid),
     col("dictowner", .oid), col("dicttemplate", .oid), col("dictinitoption", .text),
 };
+const pg_ts_config_map_columns = [_]ViewColumn{
+    col("mapcfg", .oid), col("maptokentype", .int4), col("mapseqno", .int4), col("mapdict", .oid),
+};
 const pg_ts_config_columns = [_]ViewColumn{
     col("oid", .oid), col("cfgname", .name), col("cfgnamespace", .oid),
     col("cfgowner", .oid), col("cfgparser", .oid),
@@ -1273,6 +1279,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_ts_template => &pg_ts_template_columns,
         .pg_ts_dict => &pg_ts_dict_columns,
         .pg_ts_config => &pg_ts_config_columns,
+        .pg_ts_config_map => &pg_ts_config_map_columns,
         .pg_trigger => &pg_trigger_columns,
         .pg_rewrite => &pg_rewrite_columns,
         .pg_rules => &pg_rules_columns,
@@ -1314,7 +1321,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
         .pg_user, .pg_shadow, .pg_group, .pg_aggregate,
-        .pg_cursors, .pg_prepared_statements,
+        .pg_cursors, .pg_prepared_statements, .pg_ts_config_map,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
         .pg_available_extensions };
@@ -1374,6 +1381,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_ts_template, .oid = 3764 },
     .{ .view = .pg_ts_dict, .oid = 3600 },
     .{ .view = .pg_ts_config, .oid = 3602 },
+    .{ .view = .pg_ts_config_map, .oid = 3603 },
     .{ .view = .pg_tablespace, .oid = 1213 }, .{ .view = .pg_foreign_table, .oid = 3118 },
     .{ .view = .pg_authid, .oid = 1260 }, .{ .view = .pg_auth_members, .oid = 1261 },
     .{ .view = .pg_database, .oid = 1262 }, .{ .view = .pg_foreign_server, .oid = 1417 },

@@ -219,24 +219,25 @@ pub fn Collect(comptime config: types.Config) type {
 
         /// json_object_agg `{ "k" : v, ... }` / jsonb_object_agg (keys
         /// sorted, the last duplicate wins). A NULL key is 22004; with
-        /// `unique` (the *_unique variants) a repeated key is 22030.
-        pub fn objectAgg(rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, session: *const Session) Error!V.Cell {
+        /// `unique` (the *_unique variants) a repeated key is 22030, the
+        /// keys of pairs `strict` leaves out (NULL values) included.
+        pub fn objectAgg(rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, strict: bool, session: *const Session) Error!V.Cell {
             if (rows.handles.len == 0) return .null_value;
             // A result longer than a cell is out of line (Io.Growing).
             var result: Io.Growing = undefined;
             result.init(session);
-            objectAggInto(&result.out, rows, key_ty, value_ty, jsonb, unique, session) catch |err| return result.failure(err);
+            objectAggInto(&result.out, rows, key_ty, value_ty, jsonb, unique, strict, session) catch |err| return result.failure(err);
             if (jsonb) return result.finishJsonb(session);
             return .{ .text = try result.finish(session) };
         }
 
-        fn objectAggInto(out: *json_build.Out, rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, session: *const Session) Error!void {
+        fn objectAggInto(out: *json_build.Out, rows: Rows, key_ty: Type, value_ty: Type, jsonb: bool, unique: bool, strict: bool, session: *const Session) Error!void {
             try out.append(if (jsonb) "{" else "{ ");
+            var written: usize = 0;
             for (0..rows.handles.len) |index| {
                 try poll(session);
                 const key = rows.at(index, 0);
                 if (key.* == .null_value) return error.NullValueNotAllowed;
-                if (index != 0) try out.append(", ");
                 if (unique) {
                     var mine: [JB.buffer_bytes]u8 = undefined;
                     var rendered: json_build.Out = .{ .bytes = &mine };
@@ -258,6 +259,9 @@ pub fn Collect(comptime config: types.Config) type {
                         }
                     }
                 }
+                if (strict and rows.at(index, 1).* == .null_value) continue;
+                if (written != 0) try out.append(", ");
+                written += 1;
                 try JB.append(out, key, key_ty, true, jsonb, session);
                 try out.append(if (jsonb) ": " else " : ");
                 try JB.append(out, rows.at(index, 1), value_ty, false, jsonb, session);

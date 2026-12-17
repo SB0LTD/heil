@@ -23,6 +23,7 @@ const stack_guard = @import("stack_guard.sig");
 const expr = @import("expr.sig");
 const catalog = @import("catalog.sig");
 const text_search_module = @import("text_search.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const value = @import("value.sig");
 const geo_ops = @import("geo_ops.sig");
 const sequence = @import("sequence.sig");
@@ -3222,8 +3223,19 @@ pub fn Binder(comptime config: types.Config) type {
             if (count != 2) return error.UndefinedFunction;
             const config_node = context.node(n.b);
             if (config_node.ty != .unknown) return error.UndefinedFunction;
-            if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
+            if (config_node.kind == .text_literal) try userTextSearchConfig(context, E.literalText(context.source, config_node.text).slice());
             try bindSignature(context, n, &[_]ast.Type{ .text, .text }, if (n.func == .to_tsvector) .tsvector else .tsquery, true);
+        }
+
+        /// A built-in configuration, or one of the user's own (types lane
+        /// round 5: to_tsvector and the to_tsquery family run its map).
+        fn userTextSearchConfig(context: *const Context, name: []const u8) Error!void {
+            _ = Io.TextSearch.configByName(name) catch |err| {
+                if (err != error.UndefinedObject) return err;
+                const ts_catalog = value.textSearchCatalog(context.session) orelse return err;
+                var mapping: text_search_dict.Mapping = undefined;
+                if ((try ts_catalog.config(ts_catalog.ptr, name, &mapping)) == null) return err;
+            };
         }
 
         /// to_tsvector([regconfig,] json | jsonb) (`integer` bit 1) and
@@ -4188,6 +4200,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
                 .pg_statistics_obj_is_visible, .pg_collation_is_visible => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .boolean),
+                .pg_basetype => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{.oid}, .oid);
+                    n.reg = .regtype;
+                },
                 .float8_accum, .float8_regr_accum, .float8_combine, .float8_regr_combine => {
                     const float8_array = types.arrayType(.float8).?;
                     return switch (f) {
@@ -19053,7 +19069,11 @@ pub fn Binder(comptime config: types.Config) type {
                 try typeExpr(context, scope, arg);
                 const argument = context.node(arg).ty;
                 if (argument == .unknown) return error.AmbiguousFunction;
-                out[count] = if (multirange_module.isMultirange(argument)) rangeOfMultirange(argument) else types.elementType(argument) orelse return error.UndefinedFunction;
+                out[count] = if (multirange_module.isMultirange(argument)) rangeOfMultirange(argument) else types.elementType(argument) orelse {
+                    // unnest(tsvector): its lexemes, positions and weights.
+                    if (argument == .tsvector and count == 0 and context.node(arg).next == none) return 0;
+                    return error.UndefinedFunction;
+                };
                 count += 1;
             }
             return count;
@@ -19112,6 +19132,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .token_type => 1,
                 .parse => 2,
                 .debug, .stat => if (count == 1) 1 else 2,
+                .unnest => 1,
             };
             if (count != wanted) return error.UndefinedFunction;
             for (args[0..count], 0..) |id, index| {
@@ -19198,8 +19219,16 @@ pub fn Binder(comptime config: types.Config) type {
                 ty = .text;
             } else if (unnestName(context, item.name, item.schema)) {
                 unnest_count = try bindUnnestArguments(context, &inner, call, &unnest_types);
-                ty = unnest_types[0];
-                series = .unnest;
+                if (unnest_count == 0) {
+                    unnest_count = 1;
+                    call.integer = @intFromEnum(text_search_module.SetFunction.unnest);
+                    call.ty = .text;
+                    ty = .text;
+                    series = .text_search;
+                } else {
+                    ty = unnest_types[0];
+                    series = .unnest;
+                }
             } else if (subscriptsName(context, item.name, item.schema)) {
                 try bindSubscriptsArguments(context, &inner, call);
                 ty = .int4;
@@ -19313,12 +19342,14 @@ pub fn Binder(comptime config: types.Config) type {
                     .parse => &.{ "tokid", "token" },
                     .debug => &.{ "alias", "description", "token", "dictionaries", "dictionary", "lexemes" },
                     .stat => &.{ "word", "ndoc", "nentry" },
+                    .unnest => &.{ "lexeme", "positions", "weights" },
                 };
                 const column_types: []const ast.Type = switch (which) {
                     .token_type => &.{ .int4, .text, .text },
                     .parse => &.{ .int4, .text },
                     .debug => &.{ .text, .text, .text, text_array, .text, text_array },
                     .stat => &.{ .text, .int4, .int4 },
+                    .unnest => &.{ .text, types.arrayType(.int2).?, text_array },
                 };
                 try roomColumns(context, p, names.len);
                 for (0..names.len) |column| {

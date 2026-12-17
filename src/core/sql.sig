@@ -153,6 +153,7 @@ const index_operator_catalog = @import("sql/index_operator_catalog.sig");
 const array_module = @import("sql/array.sig");
 const rel_settings = @import("sql/rel_settings.sig");
 const text_search_module = @import("sql/text_search.sig");
+const TSD = @import("sql/text_search_dict.sig");
 /// Client messages (B11 wave 6, messages lane).
 pub const messages = @import("sql/messages.sig");
 
@@ -4050,6 +4051,13 @@ pub fn Database(comptime config: Config) type {
         pub fn setLargeObjectFiles(self: *Self, files: ?LargeObjectFiles) void {
             self.large_object_files = files;
         }
+
+        /// The directory of PostgreSQL's text search data files
+        /// ($sharedir/tsearch_data: *.dict, *.affix, *.syn, *.ths, *.stop),
+        /// a path the file streams of setLargeObjectFiles resolve (no
+        /// inline Database bytes: the embedder maps it to its share
+        /// directory).
+        const text_search_data = "tsearch_data";
 
         /// current_setting / set_config of caller-owned parameters: `show`
         /// writes the value (null: unknown name); `set` applies it (false:
@@ -16272,36 +16280,37 @@ pub fn Database(comptime config: Config) type {
         /// (dictinitoption text).
         fn ddlDictionary(self: *Self, source: []const u8, create: *const CO.DdlObject, object: *O.Object, snap: Snapshot) Error!void {
             var value_buffer: [O.text_capacity]u8 = undefined;
-            var options: [O.text_capacity]u8 = undefined;
-            var used: usize = 0;
-            for (create.items[0..create.item_count]) |*item| {
+            var value_buffers: [CO.def_capacity][O.text_capacity]u8 = undefined;
+            var key_buffers: [CO.def_capacity][config.name_bytes]u8 = undefined;
+            var options: [TSD.max_options]TSD.Option = undefined;
+            var count: usize = 0;
+            for (create.items[0..create.item_count], 0..) |*item, at| {
                 const key = objectName(source, item.key);
-                const value = defValue(source, item, &value_buffer);
                 if (types.same(key.slice(), "template")) {
-                    if (item.string == null and !item.value.has_schema and types.same(value, catalog_module.simple_template.name)) {
-                        object.grantee = catalog_module.simple_template.oid;
+                    const value = defValue(source, item, &value_buffer);
+                    const builtin_name = item.string == null and item.number == null and (!item.value.has_schema or types.same(objectName(source, item.value.schema).slice(), "pg_catalog"));
+                    if (builtin_name) if (TSD.templateByName(value)) |info| {
+                        object.grantee = info.oid;
                         continue;
-                    }
-                    const found = (if (item.string == null) try self.findDdlObject(source, .ts_template, item.value, 0, snap) else null) orelse
+                    };
+                    const found = (if (item.string == null and item.number == null) try self.findDdlObject(source, .ts_template, item.value, 0, snap) else null) orelse
                         return self.raiseWith(error.UndefinedObject).message("text search template \"{s}\" does not exist", .{value}).raise();
                     object.grantee = self.catalog_objects.items[found].oid;
                     continue;
                 }
-                var writer: std.Io.Writer = .fixed(options[used..]);
-                writer.print("{s}{s} = '{s}'", .{ if (used == 0) "" else ", ", key.slice(), value }) catch return error.TextCapacity;
-                used += writer.end;
+                if (count == TSD.max_options) return error.ProgramLimitExceeded;
+                @memcpy(key_buffers[at][0..key.len], key.slice());
+                options[count] = try defOption(source, item, key_buffers[at][0..key.len], &value_buffers[at]);
+                count += 1;
             }
             if (object.grantee == 0) return self.raiseWith(error.InvalidParameterValue).message("text search template is required", .{}).raise();
-            if (object.grantee == catalog_module.simple_template.oid) {
-                // dsimple_init's options.
-                for (create.items[0..create.item_count]) |*item| {
-                    const key = objectName(source, item.key);
-                    if (types.same(key.slice(), "template")) continue;
-                    if (!std.ascii.eqlIgnoreCase(key.slice(), "stopwords") and !std.ascii.eqlIgnoreCase(key.slice(), "accept"))
-                        return self.raiseWith(error.InvalidParameterValue).message("unrecognized simple dictionary parameter: \"{s}\"", .{key.slice()}).raise();
-                }
-            }
-            @memcpy(object.text[0..used], options[0..used]);
+            var text: [O.text_capacity]u8 = undefined;
+            const used = TSD.writeOptions(options[0..count], &text) catch return error.TextCapacity;
+            // verify_dictoptions: the template's init reads the options
+            // (and the files they name).
+            if (TSD.templateByOid(object.grantee)) |template| try TSD.verify(self.textSearchCatalog(), template, text[0..used]);
+            if (used > object.text.len) return error.TextCapacity;
+            @memcpy(object.text[0..used], text[0..used]);
             object.text_len = @intCast(used);
         }
 
@@ -16327,9 +16336,16 @@ pub fn Database(comptime config: Config) type {
                     copied = true;
                     const found = if (item.string == null) self.findDdlObject(source, .ts_config, item.value, 0, snap) catch null else null;
                     if (found) |index| {
-                        parser = self.catalog_objects.items[index].grantee;
+                        // The copy keeps the source's map (pg_ts_config_map rows).
+                        const source_object = &self.catalog_objects.items[index];
+                        parser = source_object.grantee;
+                        @memcpy(object.text[0..source_object.text_len], source_object.text[0..source_object.text_len]);
+                        object.text_len = source_object.text_len;
                     } else if (textSearchConfigKnown(value)) {
                         parser = catalog_module.text_parser.oid;
+                        const english = (text_search_module.configByNameImpl(value) catch .simple) == .english;
+                        const mapping = TSD.Mapping.builtin(english);
+                        object.text_len = @intCast(mapping.encode(&object.text) catch return error.TextCapacity);
                     } else return self.raiseWith(error.UndefinedObject).message("text search configuration \"{s}\" does not exist", .{value}).raise();
                 } else return self.raiseWith(error.Syntax).message("text search configuration parameter \"{s}\" not recognized", .{key.slice()}).raise();
             }
@@ -16629,7 +16645,15 @@ pub fn Database(comptime config: Config) type {
             if (current.xmax_csn > snap.csn) return error.SerializationFailure;
             var next = current.*;
             const family = kind == .opfamily or kind == .opclass;
-            switch (alter.action) {
+            if (alter.text_search != .none) {
+                // ALTER TEXT SEARCH DICTIONARY (options) / CONFIGURATION
+                // ... MAPPING (types lane round 5).
+                if (kind != (if (alter.text_search == .dictionary_options) CO.Kind.ts_dict else CO.Kind.ts_config)) return error.Syntax;
+                try self.ddlOwnerCheck(at, snap);
+                if (alter.text_search == .dictionary_options) {
+                    try self.alterTextSearchDictionary(source, alter, &next);
+                } else try self.alterTextSearchMapping(source, alter, &next, latest);
+            } else switch (alter.action) {
                 .rename => {
                     try self.ddlOwnerCheck(at, snap);
                     const name = objectName(source, alter.new_name);
@@ -16869,6 +16893,15 @@ pub fn Database(comptime config: Config) type {
                 write += end - start;
             }
             self.cascade_used = write;
+        }
+
+        /// pg_ts_config_map rows of one configuration.
+        fn mappingRows(configuration: u32, mapping: *const TSD.Mapping, sink: *X.RowSink) Error!void {
+            for (1..TSD.token_types + 1) |kind| {
+                for (mapping.list(kind), 1..) |dictionary, seqno| {
+                    try sink.add(&.{ intCell(configuration), intCell(@intCast(kind)), intCell(@intCast(seqno)), intCell(dictionary) });
+                }
+            }
         }
 
         /// Catalog rows of the lane objects (after the built-in ones).
@@ -21721,6 +21754,14 @@ pub fn Database(comptime config: Config) type {
                 .description => self.catalog_objects.description(object, classoid, sub, snap) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
+                .domain_base_type => return self.domainBaseType(object, snap, out),
+                .text_search_catalog => {
+                    const catalog = self.textSearchCatalog();
+                    const bytes = std.mem.asBytes(&catalog);
+                    if (out.len < bytes.len) return error.TextCapacity;
+                    @memcpy(out[0..bytes.len], bytes);
+                    return bytes.len;
+                },
                 .object_identity => return self.identifyObject(classoid, object, sub, snap, out),
                 .object_address => return self.objectAddress(object, snap, out),
                 .event_object => return self.eventObject(classoid, object, out),
@@ -21729,6 +21770,28 @@ pub fn Database(comptime config: Config) type {
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
             return text.len;
+        }
+
+        /// pg_basetype: the base type of a domain (through domains over
+        /// domains), any other type itself; null when `oid` is no type.
+        fn domainBaseType(self: *const Self, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
+            var current = oid;
+            var depth: usize = 0;
+            while (depth < 64) : (depth += 1) {
+                if (self.catalog_objects.byOid(.domain, current, snap)) |index| {
+                    current = self.catalog_objects.items[index].domain.baseOid();
+                    continue;
+                }
+                if (types.typeFromOid(current) != null) break;
+                const user = for (&self.catalog_objects.items) |*o| {
+                    if (CO.userType(o.kind) and o.oid == current and O.visible(o, snap)) break true;
+                } else false;
+                if (!user) return null;
+                break;
+            }
+            if (out.len < 4) return error.TextCapacity;
+            std.mem.writeInt(u32, out[0..4], current, .little);
+            return 4;
         }
 
         /// getObjectDescription: `table t`, `column a of table s.t`,
@@ -24025,7 +24088,214 @@ pub fn Database(comptime config: Config) type {
                 return null;
             }
             if (types.same(name, catalog_module.simple_dictionary.name)) return catalog_module.simple_dictionary.oid;
+            if (types.same(name, "english_stem")) return TSD.english_stem_oid;
             return null;
+        }
+
+        // ---- text search dictionaries and mappings (types lane round 5) ----
+
+        /// A configuration of the user's own and its map (null for a
+        /// built-in one).
+        fn textSearchConfigHook(ptr: *anyopaque, name: []const u8, out: *TSD.Mapping) Error!?u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const oid = (try self.regTextSearchLookup(true, name, true)) orelse return null;
+            const index = self.catalog_objects.byOid(.ts_config, oid, self.seq_snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            out.* = TSD.Mapping.decode(object.text[0..object.text_len]);
+            return oid;
+        }
+
+        fn textSearchDictionaryHook(ptr: *anyopaque, oid: u32, out: *TSD.Definition) Error!bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const index = self.catalog_objects.byOid(.ts_dict, oid, self.seq_snap) orelse return false;
+            const object = &self.catalog_objects.items[index];
+            out.template = TSD.templateByOid(object.grantee) orelse
+                return self.raiseWith(error.UnsupportedStatement).message("text search dictionary \"{s}\" uses a template of the user's own, which is not supported", .{object.name.slice()}).raise();
+            const text = object.text[0..object.text_len];
+            if (text.len > out.options.len) return error.TextCapacity;
+            @memcpy(out.options[0..text.len], text);
+            out.options_len = text.len;
+            return true;
+        }
+
+        fn textSearchDictionaryOidHook(ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return self.regTextSearchLookup(false, name, strict);
+        }
+
+        /// get_tsearch_config_filename and the template's file read: the
+        /// whole of $sharedir/tsearch_data/name.extension.
+        fn textSearchFileHook(ptr: *anyopaque, name: []const u8, extension: []const u8, purpose: TSD.FilePurpose, out: []u8) Error![]const u8 {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            for (name) |c| {
+                if (!((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '_'))
+                    return self.raiseWith(error.InvalidParameterValue).message("invalid text search configuration file name \"{s}\"", .{name}).raise();
+            }
+            var path_buffer: [1024]u8 = undefined;
+            const path = std.fmt.bufPrint(&path_buffer, "{s}/{s}.{s}", .{ text_search_data, name, extension }) catch return error.NameCapacity;
+            const what = switch (purpose) {
+                .dictionary => "dictionary",
+                .affix => "affix",
+                .synonym => "synonym",
+                .thesaurus => "thesaurus",
+                .stop_words => "stop-word",
+            };
+            const files = self.large_object_files orelse
+                return self.raiseWith(error.FileAccessFailure).message("could not open {s} file \"{s}\": No such file or directory", .{ what, path }).state("F0000").raise();
+            const handle = files.open(path, false) catch |err| {
+                const reason = switch (err) {
+                    error.UndefinedFile => "No such file or directory",
+                    error.InsufficientPrivilege => "Permission denied",
+                    error.WrongObjectType => "Is a directory",
+                    else => "Input/output error",
+                };
+                return self.raiseWith(error.FileAccessFailure).message("could not open {s} file \"{s}\": {s}", .{ what, path, reason }).state("F0000").raise();
+            };
+            defer files.close(handle) catch {};
+            var used: usize = 0;
+            while (true) {
+                if (used == out.len) {
+                    var probe: [1]u8 = undefined;
+                    const more = files.read(handle, &probe) catch 0;
+                    if (more == 0) break;
+                    return self.raiseWith(error.ProgramLimitExceeded).message("{s} file \"{s}\" is larger than this server reads ({d} bytes) (capacity)", .{ what, path, out.len }).raise();
+                }
+                const count = files.read(handle, out[used..]) catch
+                    return self.raiseWith(error.FileAccessFailure).message("could not read {s} file \"{s}\": Input/output error", .{ what, path }).state("F0000").raise();
+                if (count == 0 or count > out.len - used) break;
+                used += count;
+            }
+            return out[0..used];
+        }
+
+        /// The catalog the dictionaries of text_search_dict read.
+        fn textSearchCatalog(self: *Self) TSD.Catalog {
+            return .{
+                .ptr = self,
+                .config = &textSearchConfigHook,
+                .dictionary = &textSearchDictionaryHook,
+                .dictionary_oid = &textSearchDictionaryOidHook,
+                .read = &textSearchFileHook,
+                .report = blk: {
+                    self.messageStorage();
+                    break :blk &self.messages;
+                },
+            };
+        }
+
+        /// A dictionary named in a DDL statement: the built-ins in
+        /// pg_catalog or one of the user's own (42704 otherwise).
+        fn textSearchDictionaryOid(self: *Self, source: []const u8, name: CO.Qualified, snap: Snapshot) Error!u32 {
+            const plain = !name.has_schema or types.same(objectName(source, name.schema).slice(), "pg_catalog");
+            if (plain) if (regTextSearchBuiltin(false, objectName(source, name.name).slice())) |oid| return oid;
+            if (try self.findDdlObject(source, .ts_dict, name, 0, snap)) |index| return self.catalog_objects.items[index].oid;
+            var buffer: [2 * config.name_bytes + 2]u8 = undefined;
+            return self.raiseWith(error.UndefinedObject).message("text search dictionary \"{s}\" does not exist", .{qualifiedText(source, name, &buffer)}).raise();
+        }
+
+        /// getTokenTypes: the default parser's token types by alias
+        /// (22023 for another).
+        fn textSearchTokenTypes(self: *Self, source: []const u8, alter: *const CO.DdlObject, out: *[CO.mapping_capacity]u8) Error!usize {
+            var count: usize = 0;
+            for (alter.tokens[0..alter.token_count]) |ident| {
+                const alias = objectName(source, ident);
+                const id = TSD.tokenTypeByAlias(alias.slice());
+                if (id == 0) return self.raiseWith(error.InvalidParameterValue).message("token type \"{s}\" does not exist", .{alias.slice()}).raise();
+                if (std.mem.indexOfScalar(u8, out[0..count], id) != null) continue;
+                out[count] = id;
+                count += 1;
+            }
+            return count;
+        }
+
+        /// ALTER TEXT SEARCH CONFIGURATION ... ADD / ALTER / DROP MAPPING
+        /// (MakeConfigurationMapping, DropConfigurationMapping): the new
+        /// map in `next`'s text.
+        fn alterTextSearchMapping(self: *Self, source: []const u8, alter: *const CO.DdlObject, next: *O.Object, snap: Snapshot) Error!void {
+            var mapping = TSD.Mapping.decode(next.text[0..next.text_len]);
+            var tokens: [CO.mapping_capacity]u8 = undefined;
+            const token_count = try self.textSearchTokenTypes(source, alter, &tokens);
+            var dicts: [CO.mapping_capacity]u32 = undefined;
+            const dict_count = alter.dict_count;
+            for (alter.dicts[0..dict_count], 0..) |name, index| dicts[index] = try self.textSearchDictionaryOid(source, name, snap);
+            switch (alter.text_search) {
+                .drop_mapping => {
+                    for (tokens[0..token_count]) |id| {
+                        const alias = text_search_module.token_kinds[id - 1].alias;
+                        if (mapping.counts[id] == 0) {
+                            if (!alter.if_exists) return self.raiseWith(error.UndefinedObject).message("mapping for token type \"{s}\" does not exist", .{alias}).raise();
+                            self.collationNotice("00000", "mapping for token type \"{s}\" does not exist, skipping", .{alias});
+                            continue;
+                        }
+                        mapping.counts[id] = 0;
+                    }
+                },
+                .replace_mapping => {
+                    // Every listed type (all when none is), dictOld -> dictNew.
+                    for (1..TSD.token_types + 1) |kind| {
+                        if (token_count != 0 and std.mem.indexOfScalar(u8, tokens[0..token_count], @intCast(kind)) == null) continue;
+                        for (mapping.dicts[kind][0..mapping.counts[kind]]) |*oid| {
+                            if (oid.* == dicts[0]) oid.* = dicts[1];
+                        }
+                    }
+                },
+                .add_mapping, .alter_mapping => {
+                    if (dict_count > TSD.max_map) return self.raiseWith(error.ProgramLimitExceeded).message("a token type maps to at most {d} dictionaries on this server (capacity)", .{TSD.max_map}).raise();
+                    for (tokens[0..token_count]) |kind| {
+                        mapping.counts[kind] = @intCast(dict_count);
+                        @memcpy(mapping.dicts[kind][0..dict_count], dicts[0..dict_count]);
+                    }
+                },
+                else => unreachable,
+            }
+            const used = mapping.encode(&next.text) catch
+                return self.raiseWith(error.ProgramLimitExceeded).message("text search configuration \"{s}\" maps more dictionaries than this server stores (capacity)", .{next.name.slice()}).raise();
+            next.text_len = @intCast(used);
+        }
+
+        /// ALTER TEXT SEARCH DICTIONARY name (options) (AlterTSDictionary):
+        /// each option replaces one of the same name, one without a value
+        /// removes it; the template's init checks the result.
+        fn alterTextSearchDictionary(self: *Self, source: []const u8, alter: *const CO.DdlObject, next: *O.Object) Error!void {
+            var options: [TSD.max_options]TSD.Option = undefined;
+            var option_storage: [TSD.options_bytes]u8 = undefined;
+            var count = try TSD.parseOptions(next.text[0..next.text_len], &options, &option_storage);
+            var value_buffers: [CO.def_capacity][O.text_capacity]u8 = undefined;
+            var key_buffers: [CO.def_capacity][config.name_bytes]u8 = undefined;
+            for (alter.items[0..alter.item_count], 0..) |*item, at| {
+                const key = objectName(source, item.key);
+                @memcpy(key_buffers[at][0..key.len], key.slice());
+                const key_text = key_buffers[at][0..key.len];
+                var kept: usize = 0;
+                for (options[0..count]) |option| {
+                    if (std.mem.eql(u8, option.key, key_text)) continue;
+                    options[kept] = option;
+                    kept += 1;
+                }
+                count = kept;
+                if (!item.has_value) continue;
+                if (count == TSD.max_options) return error.ProgramLimitExceeded;
+                options[count] = try defOption(source, item, key_text, &value_buffers[at]);
+                count += 1;
+            }
+            const template = TSD.templateByOid(next.grantee);
+            var text: [O.text_capacity]u8 = undefined;
+            const used = TSD.writeOptions(options[0..count], &text) catch return error.TextCapacity;
+            if (template) |known| try TSD.verify(self.textSearchCatalog(), known, text[0..used]);
+            if (used > next.text.len) return error.TextCapacity;
+            @memcpy(next.text[0..used], text[0..used]);
+            next.text_len = @intCast(used);
+        }
+
+        /// One option of a definition list as serialize_deflist keeps it.
+        fn defOption(source: []const u8, item: *const CO.DefItem, key: []const u8, buffer: []u8) Error!TSD.Option {
+            if (item.number) |span| {
+                const text = source[span.start..][0..span.len];
+                if (text.len > buffer.len) return error.TextCapacity;
+                @memcpy(buffer[0..text.len], text);
+                return .{ .key = key, .value = buffer[0..text.len], .number = true };
+            }
+            return .{ .key = key, .value = defValue(source, item, buffer), .has_value = item.has_value };
         }
 
         /// regoperout / regoperatorout of a user operator: qualified unless
@@ -25776,6 +26046,17 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ intCell(dictionary.oid), nameCell(dictionary.name), intCell(catalog_module.catalog_namespace),
                     intCell(CO.bootstrap_role), intCell(dictionary.template_oid), .null_value });
                 try self.ddlCatalogRows(view, snapshot, sink);
+                return true;
+            }
+            if (view == .pg_ts_config_map) {
+                // The built-in simple configuration, then the user's own.
+                const builtin = TSD.Mapping.builtin(false);
+                try mappingRows(catalog_module.simple_configuration.oid, &builtin, sink);
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .ts_config or !O.visible(o, snapshot)) continue;
+                    const mapping = TSD.Mapping.decode(o.text[0..o.text_len]);
+                    try mappingRows(o.oid, &mapping, sink);
+                }
                 return true;
             }
             if (view == .pg_ts_config) {

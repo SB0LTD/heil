@@ -37,6 +37,7 @@ const json_eval = @import("json_eval.sig");
 const json_sets = @import("json_sets.sig");
 const regex_eval = @import("regex_eval.sig");
 const regex = @import("regex.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const unicode_case = @import("unicode_case.sig");
 const flat_record = @import("flat_record.sig");
 const Error = types.Error;
@@ -1902,6 +1903,20 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
         }
 
+        /// The map and dictionary catalog of a text search configuration
+        /// of the user's own; false when there is none (or no hook).
+        pub fn userTextSearchConfig(ctx: *const Context, name: []const u8, out: *text_search_dict.UserConfig) Error!bool {
+            const ts_catalog = textSearchCatalog(ctx) orelse return false;
+            if ((try ts_catalog.config(ts_catalog.ptr, name, &out.mapping)) == null) return false;
+            out.registry = .{ .catalog = ts_catalog };
+            return true;
+        }
+
+        /// The dictionaries' view of the Database (null without the hooks).
+        pub fn textSearchCatalog(ctx: *const Context) ?text_search_dict.Catalog {
+            return value_module.textSearchCatalog(ctx.session);
+        }
+
         fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {
             return if (ctx.session.text_search_config == 0) .simple else .english;
         }
@@ -2596,9 +2611,25 @@ pub fn Eval(comptime config: types.Config) type {
                     const config_cell = if (default_config) V.Cell{ .text = .{} } else try eval(ctx, n.b);
                     const input = try eval(ctx, if (default_config) n.b else ctx.pool.nodes[n.b].next);
                     if (config_cell == .null_value or input == .null_value) return .null_value;
-                    const ts_config = if (default_config) defaultTextSearch(ctx) else try TS.configByName(config_cell.text.slice());
-                    var out: TS.Out = .{};
                     const text = input.text.slice();
+                    const ts_config = if (default_config) defaultTextSearch(ctx) else TS.configByName(config_cell.text.slice()) catch |err| {
+                        if (err != error.UndefinedObject) return err;
+                        // A configuration of the user's own (types lane round 5).
+                        var user: text_search_dict.UserConfig = undefined;
+                        if (!try userTextSearchConfig(ctx, config_cell.text.slice(), &user)) return err;
+                        var out: TS.Out = .{};
+                        switch (n.func) {
+                            .to_tsvector => {
+                                try TS.toVectorUser(text, &user, &out, ctx.session.control);
+                                return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
+                            },
+                            .to_tsquery => try TS.toQueryUser(text, .to, &user, &out),
+                            .plainto_tsquery => try TS.toQueryUser(text, .plain, &user, &out),
+                            else => try TS.toQueryUser(text, .phrase, &user, &out),
+                        }
+                        return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+                    };
+                    var out: TS.Out = .{};
                     switch (n.func) {
                         .to_tsvector => {
                             try TS.toVector(text, ts_config, &out, ctx.session.control);

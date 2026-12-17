@@ -28,6 +28,7 @@ const catalog_ids = @import("catalog_ids.sig");
 const array_text = @import("array_text.sig");
 const array_module = @import("array.sig");
 const range_text = @import("range_text.sig");
+const text_search_dict = @import("text_search_dict.sig");
 const network = @import("network.sig");
 const geometric = @import("geometric.sig");
 const geometry = @import("geometry.sig");
@@ -329,6 +330,20 @@ pub const SequenceHook = struct {
     sequence_data: ?*const fn (ptr: *anyopaque, oid: u32) ?SequenceState = null,
 };
 
+/// The Database's text search catalog (types lane round 5): the user's own
+/// configurations and dictionaries and the text search data files, asked
+/// through catalog_text (.text_search_catalog) so the hook table keeps its
+/// size; null outside a Database.
+pub fn textSearchCatalog(session: *const Session) ?text_search_dict.Catalog {
+    const hook = session.sequences orelse return null;
+    const text_fn = hook.catalog_text orelse return null;
+    var catalog: text_search_dict.Catalog = undefined;
+    const len = (text_fn(hook.ptr, .text_search_catalog, 0, 0, 0, std.mem.asBytes(&catalog)) catch return null) orelse return null;
+    if (len != @sizeOf(text_search_dict.Catalog)) return null;
+    catalog.report = session.report;
+    return catalog;
+}
+
 /// A sequence's current state as `SELECT last_value, is_called FROM seq`
 /// reads it (pg_get_sequence_data).
 pub const SequenceState = struct { last_value: i64, is_called: bool };
@@ -490,6 +505,12 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
     function_definition,
     // pg_describe_object (getObjectDescription).
     object_description,
+    // pg_basetype(regtype) (types lane round 5): the type under a domain
+    // chain, its OID as 4 little-endian bytes; null for no type.
+    domain_base_type,
+    // The text search catalog (types lane round 5): a
+    // text_search_dict.Catalog written as its bytes (textSearchCatalog).
+    text_search_catalog,
     // pg_identify_object(_as_address): type, schema, name, identity,
     // address names and arguments, NUL-terminated (0x1f between list
     // elements).
