@@ -394,6 +394,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
 
         const Collect = struct {
             mode: enum { exists, match, array, first },
+            /// Strict exists: every item is evaluated (any error counts).
+            strict: bool = false,
             out: *J.Buffer,
             count: usize = 0,
             first_tag: jsonb.Tag = .null_value,
@@ -403,14 +405,20 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const state: *Collect = @ptrCast(@alignCast(raw.?));
             state.count += 1;
             switch (state.mode) {
-                .exists => return true,
+                .exists => return !state.strict,
                 .match => {
                     if (state.count == 1) state.first_tag = JP.tagOf(item);
                     return state.count > 1;
                 },
-                .array, .first => {
+                .array => {
                     try state.out.append(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)]);
-                    return state.mode == .first;
+                    return false;
+                },
+                // jsonb_path_query_first evaluates the whole path (its
+                // errors raise) and keeps the first item.
+                .first => {
+                    if (state.count == 1) try state.out.append(item.bytes[item.at..][0..jsonb.sizeAt(item.bytes, item.at)]);
+                    return false;
                 },
             }
         }
@@ -443,6 +451,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 else => .first,
             } };
             if (state.mode == .array) header = try J.beginContainer(&out, false);
+            if (state.mode == .exists) {
+                // executeJsonPath: strict mode needs the complete list to
+                // check that no item fails; lax mode keeps no list.
+                state.strict = !path.lax;
+                context.discard_results = path.lax;
+            }
             const sink: JP.Sink = .{ .context = &state, .emit = collectEmit };
             // A silent error ends the evaluation: exists and match give
             // NULL, the array and first forms what was found before it.
@@ -1190,11 +1204,11 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const first = items.next().?.value;
             if (!formatted) {
                 // JSON_VALUE: one scalar item.
-                if (count > 1) return error.MoreThanOneSqlJsonItem;
+                if (count > 1) return singleItemFailure(state, error.MoreThanOneSqlJsonItem, name, true);
                 const bytes = collected.written();
                 switch (@as(jsonb.Tag, @enumFromInt(bytes[first]))) {
                     .null_value => return .null_value,
-                    .array, .object => return error.SqlJsonScalarRequired,
+                    .array, .object => return singleItemFailure(state, error.SqlJsonScalarRequired, name, true),
                     .string => return try convertText(jsonb.stringAt(bytes, first), ty, typmod, session),
                     // A boolean converts through its output text (boolout).
                     .true_value, .false_value => return try convertText(if (bytes[first] == @intFromEnum(jsonb.Tag.true_value)) "t" else "f", ty, typmod, session),
@@ -1212,7 +1226,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     else => false,
                 };
             };
-            if (!wrap and count > 1) return error.MoreThanOneSqlJsonItem;
+            if (!wrap and count > 1) return singleItemFailure(state, error.MoreThanOneSqlJsonItem, name, false);
             var canonical: J.Buffer = .{};
             const result = if (wrap) try canonicalOf(&collected, &canonical, session.control) else collected.written()[first..];
             // OMIT QUOTES: a string's text goes through the type's input.
@@ -1220,6 +1234,25 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (ty == .jsonb) return try jsonbResult(result, session);
             var text: V.Text = .{};
             return try convertText(try renderOf(result, 0, text_memory, &text), ty, typmod, session);
+        }
+
+        /// ExecEvalJsonExprPath's errors for a path that found more than
+        /// one item (or a non-scalar for JSON_VALUE).
+        noinline fn singleItemFailure(state: *const TableState, err: Error, name: []const u8, scalar: bool) Error {
+            const report = state.ctx.session.report orelse return err;
+            const column = state.table.func != .json_query_function;
+            if (scalar) {
+                if (column) {
+                    _ = report.begin(err).message("JSON path expression for column \"{s}\" must return single scalar item", .{name});
+                } else _ = report.begin(err).message("JSON path expression in JSON_VALUE must return single scalar item", .{});
+                return err;
+            }
+            if (column) {
+                _ = report.begin(err).message("JSON path expression for column \"{s}\" must return single item when no wrapper is requested", .{name})
+                    .hint("Use the WITH WRAPPER clause to wrap SQL/JSON items into an array.", .{});
+            } else _ = report.begin(err).message("JSON path expression in JSON_QUERY must return single item when no wrapper is requested", .{})
+                .hint("Use the WITH WRAPPER clause to wrap SQL/JSON items into an array.", .{});
+            return err;
         }
 
         fn existsEmit(raw: ?*anyopaque, _: JP.Item) Error!bool {
