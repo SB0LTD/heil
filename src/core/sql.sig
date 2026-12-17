@@ -2193,7 +2193,8 @@ pub fn Database(comptime config: Config) type {
                 restricted_relation_kinds: @FieldType(value_module.Session, "restricted_relation_kinds"),
                 xml_document: bool,
                 xml_binary_hex: bool,
-                public_schema_on_path: bool,
+                /// public on the path and its first schema, in one byte.
+                path: packed struct(u8) { public_on_path: bool, first: value_module.PathFirst, unused: u5 = 0 },
                 row_security: bool,
                 synchronize_seqscans: bool,
                 quote_all_identifiers: bool,
@@ -2326,7 +2327,8 @@ pub fn Database(comptime config: Config) type {
             /// capacity refusal.
             fn failed(self: *Context, err: Error, result_rows: usize) Error {
                 self.messageStorage();
-                if (err == error.Syntax and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
+                const scanned = err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.nodes.syntax_kind == .unsafe_unicode);
+                if (scanned and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
                 if (self.database) |db| Self.describeCondition(&self.messages, db, err);
                 Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
                 return err;
@@ -2551,7 +2553,7 @@ pub fn Database(comptime config: Config) type {
                     .restricted_relation_kinds = s.restricted_relation_kinds,
                     .xml_document = s.xml_document,
                     .xml_binary_hex = s.xml_binary_hex,
-                    .public_schema_on_path = s.public_schema_on_path,
+                    .path = .{ .public_on_path = s.public_schema_on_path, .first = s.path_first },
                     .row_security = s.row_security,
                     .synchronize_seqscans = s.synchronize_seqscans,
                     .quote_all_identifiers = s.quote_all_identifiers,
@@ -2625,6 +2627,12 @@ pub fn Database(comptime config: Config) type {
                 return db.enumOidOf(type_oid, key, db.detachedEnumSnapshot(self.snapshot));
             }
 
+            fn readEnumKeys(ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return error.InvalidParameterValue;
+                return db.enumKeysAt(type_oid, out, db.detachedEnumSnapshot(self.snapshot));
+            }
+
             fn readEnumKey(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
                 const self: *Context = @ptrCast(@alignCast(ptr));
                 const db = self.database orelse return error.InvalidParameterValue;
@@ -2664,21 +2672,25 @@ pub fn Database(comptime config: Config) type {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
                 self.installComposites();
-                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey,.enum_oid=&readEnumOid};
+                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey,.enum_keys=&readEnumKeys,.enum_oid=&readEnumOid};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;
-                try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
+                try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0,.standard_strings=!self.session.nonstandard_strings},&parsed);
                 switch(parsed){.select,.query=>{},else=>return error.UnsupportedStatement}
                 const expanded=try Self.expandRelations(db,&self.workspace,source,snapshot,&parsed,self.session.role,&self.session);
                 try self.session.checkpoint();
                 for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
+                var notices: B.PendingNotices = .{};
                 const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=db.tables[0..],.catalog=&db.catalog,.snapshot=snapshot,
                     .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
-                    .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage}};
+                    .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage},.notices=&notices};
                 var bound: B.Bound = undefined;
                 try B.bindInto(&context, &parsed, &bound);
+                // A statement binding raises (precision WARNINGs and the
+                // like) runs serialized, where its notices are sent.
+                if (notices.count != 0) return error.UnsupportedStatement;
                 // Detached reads never mutate: no data-modifying WITH (B11).
                 if(self.workspace.plans.dml_len!=0) return error.UnsupportedStatement;
                 // A settings scan observes the installed connection state.
@@ -3510,13 +3522,28 @@ pub fn Database(comptime config: Config) type {
 
             /// Typed datetime conversions use the frozen zone. Named-zone
             /// input parsing can call the embedding's mutable resolver.
+            fn callArguments(nodes: []const ast.Node, first: u16) usize {
+                var count: usize = 0;
+                var item = first;
+                while (item != ast.none and item < nodes.len) : (item = nodes[item].next) count += 1;
+                return count;
+            }
+
             pub fn needsZoneResolver(self:*const Context) bool {
                 if (self.prepared) |plan| if (plan == .cached) return false;
                 const nodes = self.workspace.nodes.nodes[0..self.workspace.nodes.len];
                 for (nodes) |node| switch (node.kind) {
                     .at_zone => return true,
                     .text_literal => if (inputNeedsZoneResolver(node.ty)) return true,
-                    .function => if (node.func == .json_table_column and inputNeedsZoneResolver(node.cast_type)) return true,
+                    .function => switch (node.func) {
+                        .json_table_column => if (inputNeedsZoneResolver(node.cast_type)) return true,
+                        // A zone name argument (or a TZ field's dynamic
+                        // abbreviation) resolves through the resolver.
+                        .make_timestamptz => if (callArguments(nodes, node.b) == 7) return true,
+                        .to_timestamp => if (callArguments(nodes, node.b) == 2) return true,
+                        .date_add, .date_subtract, .date_trunc_tz => if (callArguments(nodes, node.b) == 3) return true,
+                        else => {},
+                    },
                     .cast => {
                         if (node.a == ast.none) {
                             if (inputNeedsZoneResolver(node.cast_type)) return true;
@@ -5770,12 +5797,13 @@ pub fn Database(comptime config: Config) type {
             while (try statements.next()) |part| {
                 count += 1;
                 self.parsePostgresEnvelope(part.slice(source)) catch |err| {
-                    if (err == error.Syntax) {
+                    const unsafe_unicode = err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode;
+                    if (err == error.Syntax or err == error.InvalidEscapeSequence or unsafe_unicode) {
                         // Positions count from the start of the whole Query.
                         self.syntaxFailure(part.slice(source));
                         if (self.messages.position != 0) self.messages.position += @intCast(part.start);
                     }
-                    if (err != error.UnsupportedStatement) return err;
+                    if (err != error.UnsupportedStatement or unsafe_unicode) return err;
                     unsupported = true;
                 };
             }
@@ -14141,7 +14169,12 @@ pub fn Database(comptime config: Config) type {
 
         fn enumKeysHook(ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
-            const object = self.enumObject(type_oid, self.enumSnapshot()) orelse return error.UndefinedObject;
+            return self.enumKeysAt(type_oid, out, self.enumSnapshot());
+        }
+
+        /// The sort keys of enum type `type_oid` visible at `snap`, ascending.
+        fn enumKeysAt(self: *const Self, type_oid: u32, out: []u64, snap: Snapshot) Error!usize {
+            const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
             var entries = object.enumEntries();
             var count: usize = 0;
             while (entries.next()) |entry| {
@@ -40660,6 +40693,7 @@ pub fn Database(comptime config: Config) type {
                 .message => builder.message("{s}", .{pool.parse_message[0..pool.parse_message_len]}),
                 .numeric_junk => builder.message("trailing junk after numeric literal at or near \"{s}\"", .{near}),
                 .parameter_junk => builder.message("trailing junk after parameter at or near \"{s}\"", .{near}),
+                .parameter_large => builder.message("parameter number too large at or near \"{s}\"", .{near}),
                 .invalid_hexadecimal => builder.message("invalid hexadecimal integer at or near \"{s}\"", .{near}),
                 .invalid_octal => builder.message("invalid octal integer at or near \"{s}\"", .{near}),
                 .invalid_binary => builder.message("invalid binary integer at or near \"{s}\"", .{near}),
@@ -40728,7 +40762,7 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_dollar => .unterminated_dollar,
                 .unterminated_comment => .unterminated_comment,
                 .token => .token,
-                .numeric_junk, .parameter_junk, .invalid_hexadecimal, .invalid_octal, .invalid_binary => .token,
+                .numeric_junk, .parameter_junk, .parameter_large, .invalid_hexadecimal, .invalid_octal, .invalid_binary => .token,
                 .unicode_escape, .unicode_escape_e, .surrogate_pair, .surrogate_pair_near, .escape_value, .escape_value_near, .uescape_literal, .uescape_character, .unsafe_unicode => .token,
                 .none => return,
 

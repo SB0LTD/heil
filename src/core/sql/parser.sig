@@ -165,6 +165,7 @@ pub fn Parser(comptime config: types.Config) type {
                     .unterminated_comment => .unterminated_comment,
                     .numeric_junk => .numeric_junk,
                     .parameter_junk => .parameter_junk,
+                    .parameter_large => .parameter_large,
                     .invalid_hexadecimal => .invalid_hexadecimal,
                     .invalid_octal => .invalid_octal,
                     .invalid_binary => .invalid_binary,
@@ -462,6 +463,8 @@ pub fn Parser(comptime config: types.Config) type {
                 var copy = self.tokens;
                 self.peeked = copy.next() catch |err| {
                     self.tokens.failure = copy.failure;
+                    self.tokens.failure_start = copy.failure_start;
+                    self.tokens.failure_end = copy.failure_end;
                     self.tokens.token_start = copy.token_start;
                     self.tokens.position = copy.position;
                     return err;
@@ -470,6 +473,13 @@ pub fn Parser(comptime config: types.Config) type {
                 self.has_peek = true;
             }
             return self.peeked;
+        }
+
+        /// The token after the peeked one (null when it does not scan).
+        fn peekSecond(self: *Self) ?Token {
+            _ = self.peek() catch return null;
+            var copy = self.after_peek;
+            return copy.next() catch null;
         }
 
         fn isWord(self: *const Self, comptime expected: []const u8) bool {
@@ -1088,7 +1098,13 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn statementInto(self: *Self, dest: *Ast.Statement) Error!void {
             if (self.mode == .standard) {
-                if (try catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect)) |object| { dest.* = .{ .catalog_object = object }; return; }
+                // A bad escape its scan meets is the statement parser's to
+                // report, at its position (scan.l).
+                const object = catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect) catch |err| switch (err) {
+                    error.InvalidEscapeSequence => null,
+                    else => return err,
+                };
+                if (object) |found| { dest.* = .{ .catalog_object = found }; return; }
             }
             if (self.tokens.dialect == .mysql and try self.takeRaw("replace")) {
                 _ = try self.takeWord("INTO");
@@ -6676,6 +6692,8 @@ pub fn Parser(comptime config: types.Config) type {
         fn comparison(self: *Self) Error!u16 {
             var left = try self.pattern();
             while (self.comparisonOp()) |op| {
+                // The operator's offset (+1) for op_error's position.
+                const op_at = self.current.start + 1;
                 try self.advance();
                 if (self.hasQuantifier()) {
                     left = try self.quantified(left, op);
@@ -6686,7 +6704,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const right = try self.pattern();
                 // Ordinary comparisons are non-associative in PostgreSQL.
                 if (self.comparisonOp() != null) return error.Syntax;
-                return self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right });
+                return self.pool.add(.{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = op_at, .end = 0, .len = 0 } });
             }
             return left;
         }
@@ -7294,10 +7312,20 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn castTail(self: *Self, initial: u16) Error!u16 {
             var node = initial;
-            while (try self.takeSymbol(.cast)) {
+            while (self.isSymbol(.cast)) {
+                // The `::`'s offset (+1): a failed coercion's position.
+                const cast_at = self.current.start + 1;
+                try self.advance();
                 node = try self.castTarget(node);
+                self.notePosition(node, cast_at);
             }
             return node;
+        }
+
+        /// Records a cast's location (offset + 1, end 0) when it has none.
+        fn notePosition(self: *Self, id: u16, at: usize) void {
+            const n = &self.pool.nodes[id];
+            if (n.kind == .cast and n.text.start == 0 and n.text.end == 0) n.text = .{ .start = at, .end = 0, .len = 0 };
         }
 
         fn castTarget(self: *Self, inner: u16) Error!u16 {
@@ -8559,6 +8587,7 @@ pub fn Parser(comptime config: types.Config) type {
                         });
                     }
                     const target = try self.castTarget(inner);
+                    self.notePosition(target, token.start + 1);
                     try self.expectSymbol(.rparen);
                     return target;
                 }
@@ -8615,7 +8644,11 @@ pub fn Parser(comptime config: types.Config) type {
                 // Typed literal: DATE '...', TIMESTAMP [WITH TIME ZONE] '...', ...
                 if (typeWord(token) or (self.mode == .standard and self.tokens.dialect == .postgres and catalogPlainWord(self.source, token))) {
                     const after = try self.peek();
-                    if (after.kind == .string or (typeWord(token) and multiwordType(token, after))) {
+                    // `timestamptz(date '...', time '...')` is a call: a
+                    // type's precision is an integer.
+                    const call = after.kind == .symbol and after.symbol == .lparen and self.tokens.dialect == .postgres and
+                        (token.isWord("TIMESTAMPTZ") or token.isWord("TIMETZ")) and if (self.peekSecond()) |second| second.kind != .integer else false;
+                    if (after.kind == .string or (typeWord(token) and !call and multiwordType(token, after))) {
                         const target = try self.typeName();
                         if (self.current.kind != .string) return error.Syntax;
                         // CHAR 'x' without a length is unrestricted (gram.y

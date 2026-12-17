@@ -181,16 +181,18 @@ pub fn argumentNumber(oid: u32, data: []const u8) types.Error!i64 {
 pub fn parseSql(source: []const u8) types.Error!?SqlCall {
     const lexer = @import("lexer.sig");
     var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = source.len };
-    if (!tokenName(try tokens.next(), source, "select")) return null;
-    var word = try tokens.next();
+    // Text the scanner rejects before the call's `(` is not a call: the
+    // statement parser reports it, with its message and position.
+    if (!tokenName(tokens.next() catch return null, source, "select")) return null;
+    var word = tokens.next() catch return null;
     if (word.kind != .word and word.kind != .quoted_word) return null;
     const spelling = word.raw(source);
     if (spelling.len == 0 or ((spelling[0] | 0x20) != 'l' and (spelling[0] | 0x20) != 'p')) return null;
-    var token = try tokens.next();
+    var token = tokens.next() catch return null;
     if (token.symbol == .dot) {
         if (!tokenName(word, source, "pg_catalog")) return null;
-        word = try tokens.next();
-        token = try tokens.next();
+        word = tokens.next() catch return null;
+        token = tokens.next() catch return null;
     }
     if (token.symbol != .lparen) return null;
     var selected: ?Function = null;

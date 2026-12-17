@@ -61,6 +61,9 @@ pub fn Sessions(comptime config: types.Config) type {
         pub const PathText = struct {
             bytes: [config.search_path_bytes]u8 = @splat(0),
             len: u16 = 0,
+            /// What detached reads need of the path, classified when it is
+            /// set (never rescanned per statement).
+            class: PathClass = .{},
 
             pub fn slice(self: *const PathText) []const u8 {
                 return self.bytes[0..self.len];
@@ -70,12 +73,50 @@ pub fn Sessions(comptime config: types.Config) type {
                 if (text.len > config.search_path_bytes) return error.SessionCapacity;
                 @memcpy(self.bytes[0..text.len], text);
                 self.len = @intCast(text.len);
+                self.class = PathClass.of(text);
             }
 
             fn literal(comptime text: []const u8) PathText {
                 var out: PathText = .{};
                 for (text, 0..) |byte, index| out.bytes[index] = byte;
                 out.len = text.len;
+                out.class = comptime PathClass.of(text);
+                return out;
+            }
+        };
+
+        /// A search_path's shape: whether it lists only "$user", public,
+        /// pg_catalog and pg_temp (the resolution detached reads
+        /// implement, ddl-dml wave 4), whether public is on it, and its
+        /// first schema after "$user" and pg_temp (current_schema of a
+        /// detached read; the session's temporary schema and a "$user"
+        /// schema keep the serialized path).
+        pub const PathClass = packed struct(u8) {
+            simple: bool = true,
+            public_on_path: bool = true,
+            first: @import("value.sig").PathFirst = .public,
+            unused: u4 = 0,
+
+            fn of(text: []const u8) PathClass {
+                var out: PathClass = .{ .public_on_path = false, .first = .none };
+                var first_seen = false;
+                var rest: []const u8 = text;
+                while (rest.len != 0) {
+                    const end = Values.indexOfSeparator(rest);
+                    var item: []const u8 = rest[0..end];
+                    if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
+                    const public = types.same(item, "public");
+                    const catalog_schema = types.same(item, "pg_catalog");
+                    if (public) out.public_on_path = true;
+                    if (item.len != 0 and !public and !catalog_schema and !types.same(item, "$user") and !types.same(item, "pg_temp")) out.simple = false;
+                    if (!first_seen and (public or catalog_schema)) {
+                        first_seen = true;
+                        out.first = if (public) .public else .pg_catalog;
+                    } else if (!first_seen and item.len != 0 and !types.same(item, "$user") and !types.same(item, "pg_temp")) {
+                        first_seen = true;
+                    }
+                    rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];
+                }
                 return out;
             }
         };
@@ -142,30 +183,13 @@ pub fn Sessions(comptime config: types.Config) type {
             /// `public` is an element of search_path (ddl-dml, wave 4: other
             /// schemas resolve through Database.pathNamespaces).
             pub fn publicSchemaOnPath(self: *const Values) bool {
-                var rest = self.search_path.slice();
-                while (rest.len != 0) {
-                    const end = indexOfSeparator(rest);
-                    var item = rest[0..end];
-                    if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
-                    if (types.same(item, "public")) return true;
-                    rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];
-                }
-                return false;
+                return self.search_path.class.public_on_path;
             }
 
             /// search_path lists only "$user", public, pg_catalog and pg_temp:
             /// the resolution detached reads implement (ddl-dml, wave 4).
             pub fn simplePath(self: *const Values) bool {
-                var rest = self.search_path.slice();
-                while (rest.len != 0) {
-                    const end = indexOfSeparator(rest);
-                    var item = rest[0..end];
-                    if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
-                    if (item.len != 0 and !types.same(item, "public") and !types.same(item, "$user") and
-                        !types.same(item, "pg_catalog") and !types.same(item, "pg_temp")) return false;
-                    rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];
-                }
-                return true;
+                return self.search_path.class.simple;
             }
 
             fn indexOfSeparator(text: []const u8) usize {

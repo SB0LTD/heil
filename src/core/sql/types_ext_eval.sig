@@ -395,6 +395,22 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
             var set: V.Text = .{};
             var scratch: V.Text = .{};
             M.empty(range_type, &set);
+            if (n.integer == multirange.variadic_count) {
+                // multirange_constructor2 over a VARIADIC array (strict).
+                const array = try E.eval(ctx, n.b);
+                if (array == .null_value) return .null_value;
+                var reader = V.Arrays.Reader.init(array.array.slice());
+                var element: V.Cell = undefined;
+                while (reader.next(&element)) {
+                    if (element == .null_value) {
+                        if (ctx.session.report) |report| _ = report.begin(error.NullValueNotAllowed).message("multirange values cannot contain null members", .{});
+                        return error.NullValueNotAllowed;
+                    }
+                    const range = R.decode(element.range.slice());
+                    try M.add(&set, &range, &scratch);
+                }
+                return .{ .multirange = set };
+            }
             var item = n.b;
             while (item != none) : (item = node(ctx, item).next) {
                 const cell = try E.eval(ctx, item);

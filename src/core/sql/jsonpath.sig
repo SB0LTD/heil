@@ -157,7 +157,7 @@ fn keyword(text: []const u8, word: []const u8) bool {
 /// A jsonpath input error as PostgreSQL reports it: the message and the
 /// scanner's yytext (`text[start..end]`, or the end of input).
 pub const Failure = struct {
-    pub const Message = enum { syntax, trailing_junk, invalid_numeric, last_outside, current_at_root, flag, xquery_flag, empty, unterminated_string, unexpected_backslash, invalid_unicode, invalid_hex, unsupported_unicode, unexpected_comment_end };
+    pub const Message = enum { syntax, trailing_junk, invalid_numeric, last_outside, current_at_root, flag, xquery_flag, empty, unterminated_string, unexpected_backslash, invalid_unicode, invalid_hex, unsupported_unicode, unexpected_comment_end, surrogate_high, surrogate_low };
     message: Message = .syntax,
     start: usize = 0,
     end: usize = 0,
@@ -478,6 +478,20 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                 }
             }
 
+            /// A string escape's failure (jsonpath_scan.l): yytext is
+            /// text[from..to].
+            fn failEscape(self: *Parser, message: Failure.Message, from: usize, to: usize, err: Error) Error {
+                self.failure = .{ .message = message, .start = from, .end = to, .at_end = false };
+                self.failed = true;
+                return err;
+            }
+
+            fn hexCount(self: *const Parser, from: usize, close: usize, limit: usize) usize {
+                var count: usize = 0;
+                while (count < limit and from + count < close and hexValue(self.text[from + count]) != null) count += 1;
+                return count;
+            }
+
             fn failAtEnd(self: *Parser, message: Failure.Message) Error {
                 self.failure = .{ .message = message };
                 self.failed = true;
@@ -540,13 +554,21 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                 const at = path.data_len;
                 var index = start + 1;
                 const close = end - 1;
+                // A run of \u escapes (parseUnicode): where it starts, where
+                // its last escape ended, and a pending high surrogate.
+                var run_start: usize = index;
+                var run_end: usize = 0;
+                var high: ?u21 = null;
                 while (index < close) {
                     const c = self.text[index];
+                    if (high != null and !(c == '\\' and index + 1 < close and self.text[index + 1] == 'u'))
+                        return self.failEscape(.surrogate_low, index, index, error.Syntax);
                     index += 1;
                     if (c != '\\') {
                         try path.storeByte(c);
                         continue;
                     }
+                    const escape_at = index - 1;
                     const e = self.text[index];
                     index += 1;
                     switch (e) {
@@ -557,41 +579,53 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         't' => try path.storeByte('\t'),
                         'v' => try path.storeByte(0x0b),
                         'x' => {
-                            if (index + 2 > close) return error.Syntax;
-                            const high = hexValue(self.text[index]) orelse return error.Syntax;
-                            const low = hexValue(self.text[index + 1]) orelse return error.Syntax;
+                            // {hex_fail}: \x and at most one hex digit.
+                            const count = self.hexCount(index, close, 2);
+                            if (count < 2) return self.failEscape(.invalid_hex, escape_at, index + count, error.Syntax);
+                            const code: u21 = hexValue(self.text[index]).? * 16 + hexValue(self.text[index + 1]).?;
                             index += 2;
-                            try path.storeCode(high * 16 + low);
+                            if (code == 0) return self.failEscape(.unsupported_unicode, escape_at, index, error.UntranslatableCharacter);
+                            try path.storeCode(code);
                         },
                         'u' => {
+                            if (escape_at != run_end) run_start = escape_at;
                             var code: u21 = 0;
                             if (index < close and self.text[index] == '{') {
-                                index += 1;
-                                var count: usize = 0;
-                                while (index < close and self.text[index] != '}') : (index += 1) {
-                                    const value = hexValue(self.text[index]) orelse return error.Syntax;
-                                    count += 1;
-                                    if (count > 6) return error.Syntax;
-                                    code = code * 16 + value;
-                                }
-                                if (index >= close or count == 0) return error.Syntax;
-                                index += 1;
+                                // \u{h..h}: one to six hex digits.
+                                const count = self.hexCount(index + 1, close, 6);
+                                if (count == 0 or index + 1 + count >= close or self.text[index + 1 + count] != '}')
+                                    return self.failEscape(.invalid_unicode, run_start, index + 1 + count, error.Syntax);
+                                var wide: u32 = 0;
+                                for (self.text[index + 1 ..][0..count]) |h| wide = wide * 16 + hexValue(h).?;
+                                if (wide > 0x10ffff) return error.Syntax;
+                                code = @intCast(wide);
+                                index += count + 2;
                             } else {
+                                // {unicodefail}: fewer than four hex digits.
+                                const count = self.hexCount(index, close, 4);
+                                if (count < 4) return self.failEscape(.invalid_unicode, run_start, index + count, error.Syntax);
                                 code = try self.hex4(&index, close);
-                                if (code >= 0xd800 and code <= 0xdbff) {
-                                    if (index + 6 > close or self.text[index] != '\\' or self.text[index + 1] != 'u') return error.Syntax;
-                                    index += 2;
-                                    const low = try self.hex4(&index, close);
-                                    if (low < 0xdc00 or low > 0xdfff) return error.Syntax;
-                                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
-                                } else if (code >= 0xdc00 and code <= 0xdfff) return error.Syntax;
                             }
+                            run_end = index;
+                            // addUnicode's surrogate rules.
+                            if (code >= 0xd800 and code <= 0xdbff) {
+                                if (high != null) return self.failEscape(.surrogate_high, escape_at, index, error.Syntax);
+                                high = code;
+                                continue;
+                            }
+                            if (code >= 0xdc00 and code <= 0xdfff) {
+                                const first = high orelse return self.failEscape(.surrogate_low, escape_at, index, error.Syntax);
+                                code = 0x10000 + ((first - 0xd800) << 10) + (code - 0xdc00);
+                                high = null;
+                            }
+                            if (code == 0) return self.failEscape(.unsupported_unicode, escape_at, index, error.UntranslatableCharacter);
                             if (code > 0x10ffff) return error.Syntax;
                             try path.storeCode(code);
                         },
                         else => try path.storeByte(e),
                     }
                 }
+                if (high != null) return self.failEscape(.surrogate_low, close, close, error.Syntax);
                 return .{ .kind = .string, .data = @intCast(at), .len = @intCast(path.data_len - at) };
             }
 

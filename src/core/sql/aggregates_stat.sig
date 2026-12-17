@@ -155,7 +155,10 @@ pub fn intervalDivide(span: temporal.Interval, factor: f64) Error!temporal.Inter
     if (days < -2147483648 or days > 2147483647) return error.DatetimeFieldOverflow;
     const time_double = float_text.rint(@as(f64, @floatFromInt(span.us)) / factor + sec_remainder * 1000000.0);
     if (time_double != time_double or time_double < -9223372036854775808.0 or time_double >= 9223372036854775808.0) return error.DatetimeFieldOverflow;
-    return .{ .months = months, .days = @intCast(days), .us = @intFromFloat(time_double) };
+    const result: temporal.Interval = .{ .months = months, .days = @intCast(days), .us = @intFromFloat(time_double) };
+    // INTERVAL_NOT_FINITE(result): a finite product on a sentinel is 22008.
+    if (!temporal.finiteInterval(result)) return error.DatetimeFieldOverflow;
+    return result;
 }
 
 /// interval_mul(span, factor) for a finite span (interval * double
@@ -193,7 +196,10 @@ pub fn intervalMultiply(span: temporal.Interval, factor: f64) Error!temporal.Int
     if (days < -2147483648 or days > 2147483647) return error.DatetimeFieldOverflow;
     const time_double = float_text.rint(@as(f64, @floatFromInt(span.us)) * factor + sec_remainder * 1000000.0);
     if (time_double != time_double or time_double < -9223372036854775808.0 or time_double >= 9223372036854775808.0) return error.DatetimeFieldOverflow;
-    return .{ .months = months, .days = @intCast(days), .us = @intFromFloat(time_double) };
+    const result: temporal.Interval = .{ .months = months, .days = @intCast(days), .us = @intFromFloat(time_double) };
+    // INTERVAL_NOT_FINITE(result): a finite product on a sentinel is 22008.
+    if (!temporal.finiteInterval(result)) return error.DatetimeFieldOverflow;
+    return result;
 }
 
 /// interval_sign: the sign of the interval's span.

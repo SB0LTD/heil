@@ -1245,7 +1245,11 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     return .{ .text = result };
                 },
                 .encode, .decode => return encoding(ctx, f, textOf(&cells[0]), cells[1].text.slice()),
-                .make_interval => return makeInterval(&cells, evaluated.count),
+                .make_interval => return makeInterval(&cells, evaluated.count) catch |err| {
+                    // float8_mul's overflow check on secs * 1e6 (22003).
+                    if (err == error.NumericValueOutOfRange) return describe(ctx, err, "value out of range: overflow", .{});
+                    return err;
+                },
                 .json_typeof => {
                     const inspected = try J.inspectJson(cells[0].text.slice(), control);
                     return E.textCell(switch (inspected.tag) {

@@ -177,7 +177,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "overlaps", .func = .overlaps },
         .{ .name = "justify_days", .func = .justify_days }, .{ .name = "justify_hours", .func = .justify_hours },
         .{ .name = "justify_interval", .func = .justify_interval }, .{ .name = "make_date", .func = .make_date },
-        .{ .name = "make_timestamp", .func = .make_timestamp }, .{ .name = "make_timestamptz", .func = .make_timestamptz }, .{ .name = "make_time", .func = .make_time }, .{ .name = "isfinite", .func = .isfinite },
+        .{ .name = "make_timestamp", .func = .make_timestamp }, .{ .name = "make_timestamptz", .func = .make_timestamptz }, .{ .name = "date_add", .func = .date_add }, .{ .name = "date_subtract", .func = .date_subtract }, .{ .name = "make_time", .func = .make_time }, .{ .name = "isfinite", .func = .isfinite },
         // Formatting input functions (B11).
         .{ .name = "to_date", .func = .to_date },           .{ .name = "to_number", .func = .to_number },
         .{ .name = "to_timestamp", .func = .to_timestamp },
@@ -2719,8 +2719,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (right == .boolean and context.node(a.*).kind == .int_literal) return legacyBoolean(context, a.*);
             }
             const target = value.comparisonType(left, right) orelse return error.UndefinedFunction;
-            a.* = try convert(context, a.*, target, -1, .implicit);
-            b.* = try convert(context, b.*, target, -1, .implicit);
+            // date_cmp_timestamp[tz]: an out-of-range date still orders.
+            const date_typmod = if (target == .timestamp or target == .timestamptz) ast.date_compare_typmod else -1;
+            a.* = try convert(context, a.*, target, if (left == .date) date_typmod else -1, .implicit);
+            b.* = try convert(context, b.*, target, if (right == .date) date_typmod else -1, .implicit);
         }
 
         /// `x::regclass IN ('a', 'b')`: the list's common type is the reg
@@ -5815,6 +5817,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.func == .none and n.window == none and try jsonOperatorFunction(context, scope, n)) return;
             if (n.func == .none and n.window == none and !n.within_group and n.order == none and namedArguments(context, n)) {
                 if (try variadicConcat(context, scope, n)) return;
+                if (try variadicMultirange(context, scope, n)) return;
                 if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
                 var count: usize = 0;
                 var item = n.b;
@@ -6202,7 +6205,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .overlay, .to_hex => try typeStringFunction(context, n, count),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale => try typeMathFunction(context, n, count),
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => try typeMathFunction(context, n, count),
-                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => try typeTemporalFunction(context, n, count),
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .date_add, .date_subtract, .isfinite => try typeTemporalFunction(context, n, count),
                 .tds_dateadd => {
                     if (context.dialect != .tds or count != 2) return error.UnsupportedStatement;
                     const number = context.node(n.b);
@@ -6756,6 +6759,17 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     n.typmod = typmod;
                     const range = rangeOfMultirange(result);
+                    // multirange(VARIADIC anyrange[]): the array itself.
+                    if (n.integer & FB.variadic_flag != 0) {
+                        if (count != 1) return error.UndefinedFunction;
+                        const array_ty = types.arrayType(range) orelse return error.UndefinedFunction;
+                        const ty = context.node(n.b).ty;
+                        if (ty != .unknown and ty != array_ty) return error.UndefinedFunction;
+                        n.b = try convert(context, n.b, array_ty, -1, .implicit);
+                        n.ty = result;
+                        n.integer = multirange_module.variadic_count;
+                        return;
+                    }
                     var item = n.b;
                     var previous: u16 = none;
                     while (item != none) {
@@ -7687,6 +7701,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .make_timestamp => try bindSignature(context, n, &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8 }, .timestamp, true),
                 .make_time => try bindSignature(context, n, &[_]T{ .int4, .int4, .float8 }, .time, true),
                 // make_timestamptz(y, m, d, h, mi, s [, zone text]).
+                // date_add / date_subtract(timestamptz, interval [, zone text]).
+                .date_add, .date_subtract => try bindSignature(context, n, if (count == 3) &[_]T{ .timestamptz, .interval, .text } else &[_]T{ .timestamptz, .interval }, .timestamptz, true),
                 .make_timestamptz => try bindSignature(context, n, if (count == 7) &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8, .text } else &[_]T{ .int4, .int4, .int4, .int4, .int4, .float8 }, .timestamptz, true),
                 .isfinite => {
                     if (count != 1) return error.UndefinedFunction;
@@ -7898,6 +7914,23 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => return error.UndefinedFunction,
             }
+        }
+
+        /// A built-in multirange constructor called with VARIADIC anyrange[]
+        /// (multirange_constructor2). Whether `n` was one.
+        noinline fn variadicMultirange(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (functionName(context, n) != .multirange_constructor) return false;
+            if (n.distinct or n.c != none or n.star or n.b == none) return false;
+            const wrapper = context.node(n.b);
+            if (wrapper.kind != .named_argument or wrapper.integer != 1 or wrapper.name.len != 0 or wrapper.next != none) return false;
+            const inner = wrapper.a;
+            context.node(inner).next = none;
+            n.b = inner;
+            try typeExpr(context, scope, inner);
+            n.func = .multirange_constructor;
+            n.integer = FB.variadic_flag;
+            try typeMultirangeFunction(context, n, 1);
+            return true;
         }
 
         /// concat / concat_ws (VARIADIC "any") called with VARIADIC array:
@@ -9358,6 +9391,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// float8(8::int8)); a record to a string type is not.
         noinline fn functionStyleCast(context: *const Context, scope: *const Scope, id: u16) Error!bool {
             if (try literalTypeNameCast(context, scope, id)) return true;
+            if (try dateTimeCall(context, scope, id)) return true;
+            if (try numericIncCall(context, scope, id)) return true;
             const n = context.node(id);
             if (n.kind != .function or n.func != .none or n.b == none) return false;
             if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
@@ -9373,6 +9408,48 @@ pub fn Binder(comptime config: types.Config) type {
             if (from == .record and value.stringType(target)) return false;
             if (from != .unknown and from != target and !value.castable(from, target, .explicit)) return false;
             n.* = .{ .kind = .cast, .cast_type = target, .typmod = -1, .a = arg, .next = n.next };
+            try typeExprKind(context, scope, id);
+            return true;
+        }
+
+        /// numeric_inc(numeric) (pg_proc, numeric's increment): x + 1.
+        noinline fn numericIncCall(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            const n = context.node(id);
+            if (n.kind != .function or n.func != .none or n.b == none or n.name.quoted) return false;
+            if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            if (!types.same(toName(context, n.name).slice(), "numeric_inc")) return false;
+            if (context.report) |report| if (report.active) return false;
+            const argument = n.b;
+            if (context.node(argument).next != none) return false;
+            const ty = context.node(argument).ty;
+            if (ty != .numeric and ty != .unknown and !value.integral(ty)) return false;
+            const converted = try convert(context, argument, .numeric, -1, .implicit);
+            const one = try context.pool.add(.{ .kind = .int_literal, .integer = 1, .ty = .int4, .constant = true });
+            n.* = .{ .kind = .binary, .op = .add, .a = converted, .b = one, .next = n.next };
+            try typeExprKind(context, scope, id);
+            return true;
+        }
+
+        /// timestamptz(date, time) / timestamptz(date, timetz) (pg_proc's
+        /// datetime_timestamptz / datetimetz_timestamptz): the date plus
+        /// the time, as timestamp with time zone.
+        noinline fn dateTimeCall(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            const n = context.node(id);
+            if (n.kind != .function or n.func != .none or n.b == none or n.name.quoted) return false;
+            if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            if (!types.same(toName(context, n.name).slice(), "timestamptz")) return false;
+            if (context.report) |report| if (report.active) return false;
+            const first = n.b;
+            const second = context.node(first).next;
+            if (second == none or context.node(second).next != none) return false;
+            if (context.node(first).ty != .date) return false;
+            const time_ty = context.node(second).ty;
+            if (time_ty != .time and time_ty != .timetz) return false;
+            context.node(first).next = none;
+            const sum = try context.pool.add(.{ .kind = .binary, .op = .add, .a = first, .b = second });
+            n.* = .{ .kind = .cast, .cast_type = .timestamptz, .typmod = -1, .a = sum, .next = n.next };
             try typeExprKind(context, scope, id);
             return true;
         }
@@ -10242,6 +10319,20 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.node(n.a).kind == .row_constructor and context.node(n.b).kind == .row_constructor) return rowPatternMatch(context, scope, n);
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
+                    // bytea [NOT] LIKE bytea [ESCAPE bytea] (bytealike).
+                    if (n.op != .regex_match and !n.insensitive and (context.node(n.a).ty == .bytea or context.node(n.b).ty == .bytea)) {
+                        try coerce(context, n.a, .bytea);
+                        try coerce(context, n.b, .bytea);
+                        if (context.node(n.a).ty != .bytea or context.node(n.b).ty != .bytea) return error.UndefinedFunction;
+                        if (n.c != none) {
+                            try typeExpr(context, scope, n.c);
+                            try coerce(context, n.c, .bytea);
+                            if (context.node(n.c).ty != .bytea) return error.UndefinedFunction;
+                        }
+                        n.ty = .boolean;
+                        n.constant = isConstant(context, n.a) and isConstant(context, n.b) and isConstant(context, n.c);
+                        return;
+                    }
                     try coerce(context, n.a, .text);
                     try coerce(context, n.b, .text);
                     if (context.node(n.b).ty == .bpchar) n.b = try convert(context, n.b, .text, -1, .implicit);
@@ -10441,7 +10532,9 @@ pub fn Binder(comptime config: types.Config) type {
                         if (from == .record or types.enumType(from) or target == .record or types.enumType(target)) return error.CannotCoerce;
                         var from_buffer: [64]u8 = undefined;
                         var to_buffer: [64]u8 = undefined;
-                        return fail(context, error.CannotCoerce).message("cannot cast type {s} to {s}", .{ typeNameText(from, &from_buffer), typeNameText(target, &to_buffer) }).raise();
+                        // At the cast (`::` or CAST), as coerce_type reports it.
+                        const builder = if (n.text.start != 0 and n.text.end == 0) failAt(context, error.CannotCoerce, n.text.start - 1) else fail(context, error.CannotCoerce);
+                        return builder.message("cannot cast type {s} to {s}", .{ typeNameText(from, &from_buffer), typeNameText(target, &to_buffer) }).raise();
                     }
                     // Typmods are validated at bind time (eval applies them).
 
@@ -12010,6 +12103,8 @@ pub fn Binder(comptime config: types.Config) type {
             return switch (n.kind) {
                 .column => if (n.name.len != 0) identStart(n.name) else null,
                 .cast => leftmostStart(context, n.a),
+                // A constant is located at its token (exprLocation).
+                .int_literal, .decimal_literal, .text_literal => frameStart(context, id),
                 else => null,
             };
         }
@@ -12091,6 +12186,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .concat => .tsquery_or,
                 .contains => .tsq_mcontains,
                 .contained => .tsq_mcontained,
+                // tsquery <-> tsquery (tsquery_phrase).
+                .distance => .tsquery_phrase,
                 else => return false,
             };
             const left_ty = context.node(n.a).ty;
@@ -12717,6 +12814,14 @@ pub fn Binder(comptime config: types.Config) type {
                 if (user_types.byOid(.composite_type, @intCast(typmod), context.snapshot)) |index| return user_types.items[index].name.slice();
             };
             return typeDisplayName(ty);
+        }
+
+        /// An enum type's name from its OID (a column's typmod).
+        fn enumTypeName(context: *const Context, typmod: i32) []const u8 {
+            if (typmod <= 0) return "anyenum";
+            const user_types = compositeCatalog(context) orelse return "anyenum";
+            const index = user_types.byOid(.enum_type, @intCast(typmod), context.snapshot) orelse return "anyenum";
+            return user_types.items[index].name.slice();
         }
 
         /// The fields of composite type `oid` (catalog_objects layout).
@@ -15446,6 +15551,10 @@ pub fn Binder(comptime config: types.Config) type {
             return name;
         }
 
+        fn vectorTypmod(typmod: i32) bool {
+            return typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod;
+        }
+
         /// A VALUES block (PostgreSQL transformValuesClause): every column
         /// takes the common type of its items (text when all are untyped)
         /// and is named columnN. Items may be correlated; aggregates and
@@ -15476,7 +15585,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (!enum_seen[column]) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
                         enum_seen[column] = true;
 
-                    } else if (types.enumType(targets[column]) and ty == .unknown) {} else if (first) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
+                    } else if ((types.enumType(targets[column]) or vectorTypmod(typmods[column])) and ty == .unknown) {} else if (first) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
                     column += 1;
                 }
                 first = false;
@@ -15502,8 +15611,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (ty == .unknown and types.enumType(target) and typmods[column] > 0) {
                         converted = try convert(context, item, target, typmods[column], .implicit);
                     } else if (ty == .unknown) {
+                        // An untyped row of an int2vector/oidvector column
+                        // reads with the vector input.
+                        const vector = vectorTypmod(typmods[column]);
+                        if (vector) context.node(item).typmod = typmods[column];
                         try coerce(context, item, target);
-                        typmods[column] = -1;
+                        if (!vector) typmods[column] = -1;
                     } else if (ty != target) {
 
                         typmods[column] = -1;
@@ -23878,12 +23991,17 @@ pub fn Binder(comptime config: types.Config) type {
                 // The referencing type coerces implicitly to the referenced
                 // key's (ATAddForeignKeyConstraint's can_coerce_type): the
                 // engine compares these pairs by value.
-                if (a != b and !integral and !textual and !foreignWidening(a, b)) {
+                // Two enum columns compare only within one enum type (its
+                // OID is the column typmod).
+                const other_enum = a == .enum_value and b == .enum_value and columns[child].typmod != parent_columns[key].typmod;
+                if ((a != b and !integral and !textual and !foreignWidening(a, b)) or other_enum) {
                     var a_buffer: [64]u8 = undefined;
                     var b_buffer: [64]u8 = undefined;
                     const constraint_name = if (definition.name) |ident| toName(context, ident) else objectName(out.name.slice(), name2[0..name2_len.*], "fkey");
+                    const a_name = if (other_enum) enumTypeName(context, columns[child].typmod) else typeNameText(a, &a_buffer);
+                    const b_name = if (other_enum) enumTypeName(context, parent_columns[key].typmod) else typeNameText(b, &b_buffer);
                     return fail(context, error.TypeMismatch).message("foreign key constraint \"{s}\" cannot be implemented", .{constraint_name.slice()})
-                        .detail("Key columns \"{s}\" of the referencing table and \"{s}\" of the referenced table are of incompatible types: {s} and {s}.", .{ columns[child].name.slice(), parent_columns[key].name.slice(), typeNameText(a, &a_buffer), typeNameText(b, &b_buffer) }).raise();
+                        .detail("Key columns \"{s}\" of the referencing table and \"{s}\" of the referenced table are of incompatible types: {s} and {s}.", .{ columns[child].name.slice(), parent_columns[key].name.slice(), a_name, b_name }).raise();
                 }
             }
         }

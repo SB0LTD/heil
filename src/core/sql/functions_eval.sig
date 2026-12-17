@@ -195,10 +195,11 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)) catch |err| return mathFailure(ctx, n, &cells, count, err),
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)) catch |err| return mathFailure(ctx, n, &cells, count, err),
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours,
-                .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => return temporalValue(ctx, n, &cells, count),
+                .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .date_add, .date_subtract, .isfinite => return temporalValue(ctx, n, &cells, count),
                 .to_date, .to_number, .to_timestamp => return formatValue(ctx, n, &cells, count),
                 .normalize, .is_normalized => {
-                    const form = if (count == 2) unicode.formOf(textOf(&cells[1])) orelse return error.InvalidParameterValue else .nfc;
+                    const form = if (count == 2) unicode.formOf(textOf(&cells[1])) orelse
+                        return stringFailure(ctx, error.InvalidParameterValue, "invalid normalization form: {s}", .{textOf(&cells[1])}) else .nfc;
                     const input = textOf(&cells[0]);
                     if (n.func == .normalize) {
                         result.len = try unicode.normalize(input, form, &result.bytes, control);
@@ -330,6 +331,12 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     .int2 => _ = report.begin(err).message("smallint out of range", .{}),
                     .int4 => _ = report.begin(err).message("integer out of range", .{}),
                     .int8 => _ = report.begin(err).message("bigint out of range", .{}),
+                    // numeric_fac's refusal; make_result's overflow.
+                    .numeric => if (n.func == .factorial and count == 1 and argumentSign(&cells[0]) < 0) {
+                        _ = report.begin(err).message("factorial of a negative number is undefined", .{});
+                    } else {
+                        _ = report.begin(err).message("value overflows numeric format", .{});
+                    },
                     // float_overflow_error / float_underflow_error.
                     .float8, .float4 => if (switch (n.func) {
                         .sin, .cos, .tan, .cot, .asin, .acos, .sind, .cosd, .tand, .cotd, .asind, .acosd, .acosh, .atanh => true,
@@ -860,6 +867,14 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     if (!temporal.validTimestamp(utc)) return timestampRange(ctx);
                     return .{ .timestamptz = utc };
                 },
+                // timestamptz_pl_interval[_at_zone] / timestamptz_mi_interval[_at_zone].
+                .date_add, .date_subtract => {
+                    const span = if (n.func == .date_subtract) try temporal.negateInterval(cells[1].interval) else cells[1].interval;
+                    var named: temporal.Zone = .{};
+                    if (count == 3) try Io.resolveZoneName(textOf(&cells[2]), ctx.session, &named);
+                    const at = if (count == 3) &named else zone;
+                    return .{ .timestamptz = temporal.timestamptzPlus(cells[0].timestamptz, span, at) catch return timestampRange(ctx) };
+                },
                 .isfinite => return .{ .boolean = switch (cells[0]) {
                     .date => |days| temporal.finiteDate(days),
                     .timestamp, .timestamptz => |us| temporal.finiteTimestamp(us),
@@ -1128,7 +1143,14 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             switch (n.func) {
                 .to_date => return .{ .date = try formatting.toDate(textOf(&cells[0]), textOf(&cells[1]), &decode_ctx, report, control) },
                 .to_timestamp => {
-                    if (count == 1) return .{ .timestamptz = try epochTimestamp(cells[0].float8) };
+                    if (count == 1) {
+                        // float8_timestamptz: NaN is its own refusal.
+                        if (cells[0].float8 != cells[0].float8) {
+                            if (report) |r| _ = r.begin(error.DatetimeFieldOverflow).message("timestamp cannot be NaN", .{});
+                            return error.DatetimeFieldOverflow;
+                        }
+                        return .{ .timestamptz = try epochTimestamp(cells[0].float8) };
+                    }
                     return .{ .timestamptz = try formatting.toTimestamp(textOf(&cells[0]), textOf(&cells[1]), &decode_ctx, report, control) };
                 },
                 .to_number => {
@@ -1150,7 +1172,7 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     if (!rounded.isZero() and digits > precision - scale) {
                         if (report) |r| {
                             _ = r.begin(error.NumericValueOutOfRange).message("numeric field overflow", .{});
-                            if (precision - scale > 0) {
+                            if (precision - scale != 0) {
                                 r.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, precision - scale });
                             } else r.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
                         }

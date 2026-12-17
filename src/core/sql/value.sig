@@ -47,6 +47,10 @@ const Type = types.Type;
 /// The two relation kinds supported by PostgreSQL's session access guard.
 /// current_schemas(): schemas the search path lists (ddl-dml, wave 4).
 pub const schema_path_names = 10;
+/// A search path's first schema after "$user" and pg_temp (none: no
+/// built-in schema heads it).
+pub const PathFirst = enum(u2) { public, pg_catalog, none };
+
 pub const RestrictedRelationKinds = packed struct {
     view: bool = false,
     foreign_table: bool = false,
@@ -81,6 +85,9 @@ pub const Session = struct {
     /// The implicit catalog remains visible when a PostgreSQL session
     /// installs an empty explicit schema path.
     public_schema_on_path: bool = true,
+    /// The search path's first schema after "$user" and pg_temp: what
+    /// current_schema answers in a detached read (no catalog hook).
+    path_first: PathFirst = .public,
     row_security: bool = true,
     synchronize_seqscans: bool = true,
     quote_all_identifiers: bool = false,
@@ -1362,6 +1369,20 @@ pub fn Io(comptime config: types.Config) type {
             return bytes[0..end];
         }
 
+        /// A date past the timestamp range: 22008, or for a comparison
+        /// (ast.date_compare_typmod) the infinite timestamp of its side.
+        fn dateOverflow(err: Error, days: i32, typmod: i32, zoned: bool) Error!V.Cell {
+            if (typmod != ast.date_compare_typmod) return err;
+            const end: i64 = if (days < 0) temporal.timestamp_no_begin else temporal.timestamp_no_end;
+            return if (zoned) .{ .timestamptz = end } else .{ .timestamp = end };
+        }
+
+        noinline fn specialIntegerFailure(session: *const Session, nan: bool, to: Type) Error {
+            const name = if (to == .int2) "smallint" else if (to == .int4) "integer" else "bigint";
+            if (session.report) |report| _ = report.begin(error.UnsupportedStatement).message("cannot convert {s} to {s}", .{ if (nan) "NaN" else "infinity", name });
+            return error.UnsupportedStatement;
+        }
+
         /// bytea_int2 / bytea_int4 / bytea_int8: the bytes, most
         /// significant first, in the integer's width (shorter is zero-
         /// extended; longer is out of range).
@@ -1898,7 +1919,11 @@ pub fn Io(comptime config: types.Config) type {
                     if (err != error.UndefinedObject) return err;
                     const hook = session.sequences orelse return err;
                     const lookup = hook.type_oid orelse return err;
-                    break :blk (try lookup(hook.ptr, input)) orelse return err;
+                    const found = lookup(hook.ptr, input) catch |lookup_err| {
+                        if (lookup_err != error.UndefinedObject) return lookup_err;
+                        return unknownType(input, session);
+                    };
+                    break :blk found orelse return unknownType(input, session);
                 } },
                 .regproc => .{ .regproc = (try routineOid(session, input, true)) orelse return error.UndefinedFunction },
                 .aclitem => return error.UnsupportedStatement,
@@ -2283,9 +2308,18 @@ pub fn Io(comptime config: types.Config) type {
         /// grammar's and flattenJsonPathParseItem's).
         noinline fn jsonpathFailure(session: *const Session, err: Error, input: []const u8) Error {
             const report = session.report orelse return err;
-            if (err != error.Syntax and err != error.UnsupportedStatement) return err;
+            if (err != error.Syntax and err != error.UnsupportedStatement and err != error.UntranslatableCharacter) return err;
             const failure = jsonpath.Engine(config).diagnose(input);
+            if (err == error.UntranslatableCharacter and failure.message != .unsupported_unicode) return err;
             const what: []const u8 = switch (failure.message) {
+                .unsupported_unicode => {
+                    _ = report.begin(err).message("unsupported Unicode escape sequence", .{}).detail("\\u0000 cannot be converted to text.", .{});
+                    return err;
+                },
+                .surrogate_high, .surrogate_low => {
+                    _ = report.begin(err).message("invalid input syntax for type jsonpath", .{}).detail("Unicode {s} surrogate must {s} a high surrogate.", .{ if (failure.message == .surrogate_high) "high" else "low", if (failure.message == .surrogate_high) "not follow" else "follow" });
+                    return err;
+                },
                 .last_outside => {
                     _ = report.begin(err).message("LAST is allowed only in array subscripts", .{});
                     return err;
@@ -2313,7 +2347,6 @@ pub fn Io(comptime config: types.Config) type {
                 .unexpected_backslash => "unexpected end after backslash",
                 .invalid_unicode => "invalid Unicode escape sequence",
                 .invalid_hex => "invalid hexadecimal character sequence",
-                .unsupported_unicode => "unsupported Unicode escape sequence",
                 .unexpected_comment_end => "unexpected end of comment",
             };
             if (failure.at_end) {
@@ -2450,6 +2483,8 @@ pub fn Io(comptime config: types.Config) type {
                     },
                     .boolean => |value| V.Cell{ .integer = @intFromBool(value) },
                     .numeric => |*value| blk: {
+                        // numeric_int2/4/8: NaN and infinities are 0A000.
+                        if (value.special != .finite) return specialIntegerFailure(session, value.special == .nan, to);
                         const range = integerRange(to);
                         break :blk V.Cell{ .integer = N.toInt(value, range.low, range.high) catch |err| return integerRangeFailure(session, if (err == error.NumericValueOutOfRange and to != .int2) error.IntegerOverflow else err, to) };
                     },
@@ -2556,7 +2591,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .timestamp => switch (cell) {
-                    .date => |value| V.Cell{ .timestamp = try temporal.dateToTimestamp(value) },
+                    .date => |value| V.Cell{ .timestamp = temporal.dateToTimestamp(value) catch |err| return dateOverflow(err, value, typmod, false) },
                     .timestamp => cell,
                     .timestamptz => |value| V.Cell{ .timestamp = if (temporal.finiteTimestamp(value)) temporal.toLocal(&session.zone, value) else value },
                     .text => |*value| try parse(.timestamp, -1, value.slice(), session),
@@ -2564,8 +2599,12 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .timestamptz => switch (cell) {
                     .date => |value| blk: {
-                        const local = try temporal.dateToTimestamp(value);
-                        break :blk V.Cell{ .timestamptz = if (temporal.finiteTimestamp(local)) try temporal.toUtc(&session.zone, local) else local };
+                        const local = temporal.dateToTimestamp(value) catch |err| return dateOverflow(err, value, typmod, true);
+                        if (!temporal.finiteTimestamp(local)) break :blk V.Cell{ .timestamptz = local };
+                        // date2timestamptz: the UTC instant must be in range too.
+                        const utc = try temporal.toUtc(&session.zone, local);
+                        if (!temporal.validTimestamp(utc)) return dateOverflow(error.DatetimeFieldOverflow, value, typmod, true);
+                        break :blk V.Cell{ .timestamptz = utc };
                     },
                     .timestamp => |value| V.Cell{ .timestamptz = if (temporal.finiteTimestamp(value)) try temporal.toUtc(&session.zone, value) else value },
                     .timestamptz => cell,
@@ -2751,7 +2790,7 @@ pub fn Io(comptime config: types.Config) type {
         pub fn arithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, result: Type, session: *const Session) Error!V.Cell {
             if (try timeArithmetic(op, left, right, session)) |cell| return cell;
             if (moneyArithmetic(op, left, right) catch |err| return moneyFailure(session, err)) |cell| return cell;
-            if (try lsnArithmetic(op, left, right)) |cell| return cell;
+            if (try lsnArithmetic(op, left, right, session)) |cell| return cell;
             if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right) catch |err| {
                 // range_union / range_minus: 22000 for a gap.
                 if (err == error.DataException and (op == .add or op == .sub)) if (session.report) |report| {
@@ -2824,7 +2863,7 @@ pub fn Io(comptime config: types.Config) type {
                 .interval => |a| switch (right.*) {
                     .time => |b| return .{ .time = time_of_day.plus(b, a, false) },
                     .timetz => |b| return .{ .timetz = .{ .us = time_of_day.plus(b.us, a, false), .zone = b.zone } },
-                    .interval => |b| return .{ .interval = try temporal.addIntervals(a, if (op == .sub) try temporal.negateInterval(b) else b) },
+                    .interval => |b| return .{ .interval = if (op == .sub) try temporal.subIntervals(a, b) else try temporal.addIntervals(a, b) },
                     .timestamp => |b| return .{ .timestamp = try temporal.timestampPlus(b, a) },
                     .timestamptz => |b| return .{ .timestamptz = try temporal.timestamptzPlus(b, a, &session.zone) },
                     else => {},
@@ -2863,7 +2902,7 @@ pub fn Io(comptime config: types.Config) type {
         /// numeric and back (numeric_pg_lsn rounds to an integer): NaN bytes
         /// are 22023, an infinite result 0A000 and anything outside
         /// 0..2^64-1 is 22003.
-        fn lsnArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!?V.Cell {
+        fn lsnArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, session: *const Session) Error!?V.Cell {
             if (left.* == .pg_lsn and right.* == .pg_lsn) {
                 if (op != .sub) return error.UndefinedFunction;
                 const a = try lsnNumeric(left.pg_lsn);
@@ -2875,15 +2914,23 @@ pub fn Io(comptime config: types.Config) type {
             if (!lsn_left and !lsn_right) return null;
             if (op != .add and !(op == .sub and lsn_left)) return error.UndefinedFunction;
             const bytes = if (lsn_left) &right.numeric else &left.numeric;
-            if (bytes.special == .nan) return error.InvalidParameterValue;
+            if (bytes.special == .nan) {
+                if (op == .add) return lsnFailure(session, error.InvalidParameterValue, "cannot add NaN to pg_lsn");
+                return lsnFailure(session, error.InvalidParameterValue, "cannot subtract NaN from pg_lsn");
+            }
             const position = try lsnNumeric(if (lsn_left) left.pg_lsn else right.pg_lsn);
             const sum = if (op == .add) try N.add(&position, bytes) else try N.sub(&position, bytes);
-            if (sum.special != .finite) return error.UnsupportedStatement;
+            if (sum.special != .finite) return lsnFailure(session, error.UnsupportedStatement, "cannot convert infinity to pg_lsn");
             const rounded = try N.round(&sum, 0);
-            if (rounded.long) return error.NumericValueOutOfRange;
+            if (rounded.long) return lsnFailure(session, error.NumericValueOutOfRange, "pg_lsn out of range");
             const raw = rounded.coef();
-            if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return error.NumericValueOutOfRange;
+            if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return lsnFailure(session, error.NumericValueOutOfRange, "pg_lsn out of range");
             return .{ .pg_lsn = @intCast(raw) };
+        }
+
+        noinline fn lsnFailure(session: *const Session, err: Error, comptime text: []const u8) Error {
+            if (session.report) |report| _ = report.begin(err).message(text, .{});
+            return err;
         }
 
         /// range + range (union), * (intersection) and - (difference).
@@ -3110,6 +3157,15 @@ pub fn Io(comptime config: types.Config) type {
                 return;
             }
             return resolveZone(name, session, zone);
+        }
+
+        /// typenameTypeId's refusal (regtypein).
+        noinline fn unknownType(name: []const u8, session: *const Session) Error {
+            const err = error.UndefinedObject;
+            if (session.report) |report| if (!report.describes(err)) {
+                _ = report.begin(err).message("type \"{s}\" does not exist", .{std.mem.trim(u8, name, " \t\r\n")});
+            };
+            return err;
         }
 
         /// timestamp_zone's refusal of a zone name, spelled as given.

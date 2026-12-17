@@ -423,9 +423,9 @@ pub fn left(text: []const u8, n: i32, control: Control) Error![]const u8 {
 }
 
 /// text_right: the last n characters; negative n drops the first |n|.
-/// `-n` wraps for INT_MIN as in C, keeping the whole value.
+/// INT_MIN drops everything (PostgreSQL 18.7 negates in 64 bits).
 pub fn right(text: []const u8, n: i32, control: Control) Error![]const u8 {
-    const skip: i64 = if (n < 0) -%n else @as(i64, @intCast(try charLength(text, control))) - n;
+    const skip: i64 = if (n < 0) -@as(i64, n) else @as(i64, @intCast(try charLength(text, control))) - n;
     return text[try clip(text, skip, control)..];
 }
 
