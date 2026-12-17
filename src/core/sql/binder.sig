@@ -8354,6 +8354,32 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// An untyped literal cast to a reg type is read by its input
+        /// function while the statement is parsed (PostgreSQL's
+        /// stringTypeDatum): a missing object fails with the literal's
+        /// position. The lookup runs again when the call is evaluated.
+        fn regLiteralCheck(context: *const Context, id: u16, reg: ast.Reg) Error!void {
+            const n = context.node(id);
+            if (n.kind != .text_literal or context.describe_only or E.longLiteral(n.text)) return;
+            const hook = context.session.sequences orelse return;
+            const text = E.literalText(context.source, n.text);
+            const outcome: Error!void = switch (reg) {
+                .regclass => if (hook.call(hook.ptr, .regclass, text.slice(), 0, 0, true)) |_| {} else |err| err,
+                .regnamespace => if (hook.namespace_lookup) |lookup| (if (lookup(hook.ptr, text.slice(), true)) |_| {} else |err| err) else {},
+                .regprocedure => if (hook.procedure_lookup) |lookup| (if (lookup(hook.ptr, text.slice(), true)) |_| {} else |err| err) else {},
+                .regrole, .regoper, .regoperator => if (hook.reg_lookup) |lookup| (if (lookup(hook.ptr, @intFromEnum(reg), text.slice(), true)) |_| {} else |err| err) else {},
+                else => {},
+            };
+            outcome catch |err| {
+                const report = context.report orelse return err;
+                if (report.active and report.err == err) {
+                    const quote = quotedStart(context.source, n.text);
+                    if (context.stored_source_start == 0 or quote < context.stored_source_start) report.at(quote);
+                }
+                return err;
+            };
+        }
+
         /// `x::regclass` / `x::regtype`: text input becomes a lookup (42P01 /
         /// 42704 when missing); an integer or OID keeps its value. The result
         /// is an OID tagged with its reg type, so `::text` prints the name.
@@ -8362,6 +8388,7 @@ pub fn Binder(comptime config: types.Config) type {
             try typeExpr(context, scope, n.a);
             const from = context.node(n.a).ty;
             if (from == .unknown or from == .text or from == .name) {
+                if (from == .unknown) try regLiteralCheck(context, n.a, reg);
                 if (from == .unknown) try coerce(context, n.a, .text);
                 n.kind = .function;
                 n.func = ast.regInFunc(reg);
