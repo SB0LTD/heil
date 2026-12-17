@@ -1545,6 +1545,13 @@ pub fn Ast(comptime config: types.Config) type {
             includes: Run = .{},
             period: bool = false,
             ref_period: bool = false,
+
+            /// UNIQUE / PRIMARY KEY USING INDEX name: no key columns, the
+            /// index name as the only INCLUDE entry (parser existingIndex).
+            pub fn usingIndex(self: *const ConstraintDef, pool: *const Pool) ?Ident {
+                if ((self.kind != .unique and self.kind != .primary) or self.columns.len != 0 or self.includes.len != 1) return null;
+                return pool.namesOf(self.includes)[0];
+            }
         };
 
         /// LIKE source [INCLUDING | EXCLUDING option ...] inside CREATE TABLE:

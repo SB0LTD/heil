@@ -11972,6 +11972,13 @@ pub fn Database(comptime config: Config) type {
             const text = buffer[0..writer.end];
             var parsed = try P.parse(text, self.workspace.pool(), .standard);
             if (parsed != .create_table) return error.Syntax;
+            // transformColumnDefinition (cxt->ofType): no identity or
+            // generated column in a typed table (0A000).
+            for (self.workspace.pool().columnDefsOf(parsed.create_table.columns)) |*definition| switch (definition.default_kind) {
+                .identity_always, .identity_by_default => return self.raiseWith(error.UnsupportedStatement).message("identity columns are not supported on typed tables", .{}).raise(),
+                .generated => return self.raiseWith(error.UnsupportedStatement).message("generated columns are not supported on typed tables", .{}).raise(),
+                else => {},
+            };
             parsed.create_table.of_type_oid = object.oid;
             return self.body(slot, text, &parsed, snap, result, options);
         }

@@ -19143,7 +19143,9 @@ pub fn Binder(comptime config: types.Config) type {
             // bool, level int).
             if (series == .partition_ancestors or series == .partition_tree) {
                 p.typmods[0] = ast.regclass_typmod;
-                if (item.alias == null) p.names[0] = literalName("relid");
+                // chooseScalarFunctionAlias: the OUT parameter's name, even
+                // under a table alias.
+                p.names[0] = literalName("relid");
             }
             if (series == .partition_tree) {
                 try roomColumns(context, p, 4);
@@ -22522,7 +22524,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.check_constraint[at] = out.check_constraint[at + 1];
             }
             out.constraint_count -= 1;
-            out.check_constraint[out.constraint_count] = false;
+            out.check_constraint[out.constraint_count] = true;
         }
 
         fn inPrimaryKey(out: *const AlterTable, column: usize) bool {
@@ -22898,6 +22900,16 @@ pub fn Binder(comptime config: types.Config) type {
                     if (options.reset & 1 != 0) out.extras.check_option = 0;
                     out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
                 },
+                // ATSimplePermissions (alter_table_type_to_string).
+                .set_not_null, .drop_not_null, .drop_column => {
+                    const what: []const u8 = switch (action.*) {
+                        .set_not_null => "ALTER COLUMN ... SET NOT NULL",
+                        .drop_not_null => "ALTER COLUMN ... DROP NOT NULL",
+                        else => "DROP COLUMN",
+                    };
+                    return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ what, entry.name.slice() })
+                        .detail("This operation is not supported for views.", .{}).raise();
+                },
                 else => return error.WrongObjectType,
             };
             return;
@@ -23045,7 +23057,18 @@ pub fn Binder(comptime config: types.Config) type {
             // its partitions); other changes keep their relkind check.
             var type_only = alter.actions.len != 0;
             for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and switch (action.*) {
-                .alter_type, .add_column, .rename_column, .drop_column => true,
+                .alter_type, .add_column, .rename_column, .drop_column, .set_expression, .rename_constraint => true,
+                // NOT NULL constraints recurse like CHECK; a rename is the
+                // relation's own (RenameRelation).
+                .set_not_null, .drop_not_null, .add_not_null, .alter_inherit, .rename_table => true,
+                .validate_constraint => |ident| blk: {
+                    const keyed = &context.tables[index];
+                    const name = toName(context, ident);
+                    for (keyed.constraints[0..keyed.constraint_count]) |*constraint| {
+                        if (constraint.kind == .check and types.same(constraint.name.slice(), name.slice())) break :blk true;
+                    }
+                    break :blk false;
+                },
                 // CHECK constraints recurse into the partitions.
                 .add_constraint => |constraint_index| alter.constraints[constraint_index].kind == .check,
                 .drop_constraint => |*drop| blk: {
@@ -23054,7 +23077,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for (keyed.constraints[0..keyed.constraint_count]) |*constraint| {
                         if (constraint.kind == .check and types.same(constraint.name.slice(), name.slice())) break :blk true;
                     }
-                    break :blk false;
+                    break :blk notNullColumn(keyed.name, keyed.columns[0..keyed.column_count], name.slice()) != null;
                 },
                 else => false,
             };
@@ -23166,7 +23189,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (out.columns[position].not_null and !out.columns[position].not_null_no_inherit) out.family_type = true;
                     }
                 },
-                .alter_inherit => if (!alter.only and hasChildren(context, entry.oid)) {
+                .alter_inherit, .set_expression => if (!alter.only and hasChildren(context, entry.oid)) {
                     out.family_type = true;
                 },
                 .drop_constraint => |*drop| {
@@ -23230,6 +23253,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
                     try columnAttributes(context, out.name, definition, &column);
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
+                    // ATExecAddColumn: identity does not recurse into
+                    // inheritance children (partitions take it).
+                    if ((definition.default_kind == .identity_always or definition.default_kind == .identity_by_default) and context.family_target == null and
+                        !alter.only and entry.relkind != 'p' and hasChildren(context, entry.oid))
+                        return fail(context, error.InvalidTableDefinition).message("cannot recursively add identity column to table that has child tables", .{}).raise();
                     switch (definition.default_kind) {
                         // Identity and generation take per-row values (a
                         // table rewrite) on a table outside a family.
@@ -23368,8 +23396,11 @@ pub fn Binder(comptime config: types.Config) type {
                     column.* = candidate;
                 },
                 .add_identity => |*definition| {
-                    if (context.dialect != .postgres or alter.actions.len != 1 or
-                        entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    // ATExecAddIdentity: a partition is refused; identity on
+                    // an inheritance parent or child stays local.
+                    if (entry.partition.bound != .none and context.family_target == null)
+                        return fail(context, error.InvalidTableDefinition).message("cannot add identity to a column of a partition", .{}).raise();
+                    if (context.dialect != .postgres or alter.actions.len != 1 or entry.relkind != 'r' or context.family_target != null) return error.UnsupportedStatement;
                     const position = try alterColumnNamed(context, out, definition.column);
                     const column = &out.columns[position];
                     if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
@@ -23407,6 +23438,8 @@ pub fn Binder(comptime config: types.Config) type {
                     const position = alterColumn(out, column_name.slice()) orelse
                         return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column_name.slice(), out.name.slice() }).raise();
                     const given: ?V.Name = if (element.name) |ident| toName(context, ident) else null;
+                    if (element.no_inherit and entry.relkind == 'p' and context.family_target == null)
+                        return fail(context, error.UnsupportedStatement).message("not-null constraints on partitioned tables cannot be NO INHERIT", .{}).raise();
                     try setNotNull(context, alter.only, &context.tables[found.slot], out, position, given, element.no_inherit, .add);
                 },
                 .alter_inherit => |*change| {
@@ -23445,14 +23478,21 @@ pub fn Binder(comptime config: types.Config) type {
                         dropMemberNotNull(context, entry, context.tables[found.slot].oid, out, position);
                         continue;
                     }
+                    // ATExecDropNotNull: identity, then a partition whose
+                    // parent column is NOT NULL, then an inherited constraint.
+                    switch (out.columns[position].default_kind) {
+                        .identity_always, .identity_by_default => return fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is an identity column", .{ out.columns[position].name.slice(), out.name.slice() }).raise(),
+                        else => {},
+                    }
+                    if (out.columns[position].not_null and entry.parent != 0 and entry.partition.bound != .none) if (visibleOid(context, entry.parent)) |parent_slot| {
+                        const parent = &context.tables[parent_slot];
+                        if (findColumnIndex(parent, out.columns[position].name.slice())) |at| if (parent.columns[at].not_null)
+                            return fail(context, error.InvalidTableDefinition).message("column \"{s}\" is marked NOT NULL in parent table", .{out.columns[position].name.slice()}).raise();
+                    };
                     if (out.columns[position].not_null) {
                         var parent_oids: [1 + S.more_parent_capacity]u32 = undefined;
                         if (parentsGiveNotNull(context, S.parentsOf(entry, &parent_oids), out.columns[position].name.slice()))
                             return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ notNullName(out.name, &out.columns[position]).slice(), out.name.slice() }).raise();
-                    }
-                    switch (out.columns[position].default_kind) {
-                        .identity_always, .identity_by_default => return fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is an identity column", .{ out.columns[position].name.slice(), out.name.slice() }).raise(),
-                        else => {},
                     }
                     if (inPrimaryKey(out, position)) return fail(context, error.InvalidTableDefinition).message("column \"{s}\" is in a primary key", .{out.columns[position].name.slice()}).raise();
                     clearNotNull(out, position);
@@ -23507,12 +23547,22 @@ pub fn Binder(comptime config: types.Config) type {
                         out.check_constraint[added] = !definition.not_valid and !definition.not_enforced;
                         continue;
                     }
+                    // ATAddCheckNNConstraint: an inheritable CHECK added with
+                    // ONLY needs a table without children (42P16).
+                    if (definition.kind == .check and definition.no_inherit and entry.relkind == 'p')
+                        return fail(context, error.InvalidTableDefinition).message("cannot add NO INHERIT constraint to partitioned table \"{s}\"", .{out.name.slice()}).raise();
+                    if (definition.kind == .check and !definition.no_inherit and alter.only and hasChildren(context, entry.oid))
+                        return fail(context, error.InvalidTableDefinition).message("constraint must be added to child tables too", .{}).raise();
                     if (definition.kind == .primary) {
                         if (context.dialect != .postgres or alter.actions.len != 1 or
                             entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                        if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;
+                        if (definition.usingIndex(context.pool) == null) if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;
                         for (out.columns[0..out.count]) |*column| if (column.primary_key) return error.InvalidTableDefinition;
                         for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .primary) return error.InvalidTableDefinition;
+                    }
+                    if (definition.usingIndex(context.pool)) |ident| {
+                        try addConstraintUsingIndex(context, entry, definition, toName(context, ident), out);
+                        continue;
                     }
                     if (definition.name) |ident| {
                         const name = toName(context, ident);
@@ -23662,7 +23712,9 @@ pub fn Binder(comptime config: types.Config) type {
                             continue;
                         } else return notIdentity(context, out, column),
                     }
-                    if (out.drop_identity != null or entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    // Identity is not inherited (only partitions share it):
+                    // an inheritance parent or child drops its own.
+                    if (out.drop_identity != null or entry.relkind != 'r' or entry.partition.bound != .none or context.family_target != null) return error.UnsupportedStatement;
                     column.default_kind = .none;
                     out.drop_identity = @intCast(position);
                 },
@@ -23702,9 +23754,9 @@ pub fn Binder(comptime config: types.Config) type {
                     const position = try alterColumnNamed(context, out, set.column);
                     const column = &out.columns[position];
                     if (column.default_kind != .generated) return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not a generated column", .{ column.name.slice(), out.name.slice() }).raise();
-                    if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / SET EXPRESSION must be applied to child tables too", .{}).raise();
-                    if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot alter generation expression of inherited column", .{}).raise();
-                    if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    // ATSimpleRecursion: each member of a family takes the
+                    // expression on its own (ONLY: this table alone); a
+                    // member may keep an expression of its own.
                     const text = set.expression.slice(context.source);
                     if (text.len > config.text_bytes) return error.TextCapacity;
                     var target = column.*;
@@ -23748,19 +23800,26 @@ pub fn Binder(comptime config: types.Config) type {
                     for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
                         named = true;
-                        if (constraint.kind != .check and constraint.kind != .foreign) return error.WrongObjectType;
+                        if (constraint.kind != .check and constraint.kind != .foreign) return fail(context, error.WrongObjectType).message("cannot validate constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() })
+                            .detail("This operation is not supported for this type of constraint.", .{}).raise();
                         // A NOT ENFORCED constraint cannot be validated (55000).
-                        if (constraint.not_enforced) return error.ObjectNotInPrerequisiteState;
+                        if (constraint.not_enforced) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot validate NOT ENFORCED constraint", .{}).raise();
                         if (!constraint.not_valid) break;
-                        if (constraint.kind == .check and hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                        // QueueCheckConstraintValidation: an inheritable CHECK
+                        // validates in every descendant too.
+                        if (constraint.kind == .check and !constraint.no_inherit and context.family_target == null and hasChildren(context, entry.oid)) {
+                            if (alter.only) return fail(context, error.InvalidTableDefinition).message("constraint must be validated on child tables too", .{}).raise();
+                            out.family_type = true;
+                        }
                         constraint.not_valid = false;
                         out.check_constraint[at] = true;
                         break;
                     }
                     if (!named) {
                         const pkey = objectName(out.name.slice(), "", "pkey");
-                        if (entry.primary_column != null and types.same(pkey.slice(), name.slice())) return error.WrongObjectType;
-                        return error.UndefinedObject;
+                        if (entry.primary_column != null and types.same(pkey.slice(), name.slice())) return fail(context, error.WrongObjectType).message("cannot validate constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() })
+                            .detail("This operation is not supported for this type of constraint.", .{}).raise();
+                        return fail(context, error.UndefinedObject).message("constraint \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
                     }
                 },
                 // ddl-alter (wave 5): ALTER COLUMN TYPE, column storage
@@ -23818,16 +23877,28 @@ pub fn Binder(comptime config: types.Config) type {
                 .rename_constraint => |*rename| {
                     // ddl-dml (wave 4): 42704 when missing, 42710 when the
                     // table has the new name, 42P07 when an index-backed
-                    // constraint's new name is a relation. Inherited CHECK
-                    // constraints rename through the family in PostgreSQL;
-                    // a parent or child table is outside the subset (0A000).
-                    if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    // constraint's new name is a relation. An inheritable
+                    // CHECK constraint renames through the family
+                    // (rename_constraint_internal): ONLY on a parent is
+                    // 42P16, and so is renaming an inherited one alone.
                     const from = toName(context, rename.from);
                     const to = toName(context, rename.to);
                     // The implicit single-column primary key `<table>_pkey`.
                     var position: ?usize = null;
                     for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                         if (types.same(constraint.name.slice(), from.slice())) position = at;
+                    }
+                    if (position) |at| if (out.constraints[at].kind == .check and !out.constraints[at].no_inherit and context.family_target == null) {
+                        if (alter.only and hasChildren(context, entry.oid))
+                            return fail(context, error.InvalidTableDefinition).message("inherited constraint \"{s}\" must be renamed in child tables too", .{from.slice()}).raise();
+                        var parent_oids: [1 + S.more_parent_capacity]u32 = undefined;
+                        if (out.constraints[at].inherited or parentsHaveCheck(context, S.parentsOf(entry, &parent_oids), from.slice()))
+                            return fail(context, error.InvalidTableDefinition).message("cannot rename inherited constraint \"{s}\"", .{from.slice()}).raise();
+                        if (!alter.only and hasChildren(context, entry.oid)) out.family_type = true;
+                    };
+                    if (position == null and (entry.parent != 0 or hasChildren(context, entry.oid))) {
+                        // NOT NULL constraints of a family keep the subset.
+                        for (out.columns[0..out.count]) |*column| if (column.not_null and types.same(notNullName(out.name, column).slice(), from.slice())) return error.UnsupportedStatement;
                     }
                     if (position == null) {
                         var primary_column: ?usize = null;
@@ -24239,15 +24310,21 @@ pub fn Binder(comptime config: types.Config) type {
             var merged: [config.columns]?InheritedLocal = @splat(null);
             var merged_order: [config.columns]u16 = undefined;
             var merged_count: usize = 0;
+            var merged_sequence: [config.columns]?u16 = @splat(null);
             var kept: usize = 0;
             for (0..out.count) |index| {
                 const column = &out.columns[index];
                 if (inheritedIndex(context, parents, sources[0..source_count], column.name.slice())) |at| {
                     switch (column.default_kind) {
-                        .none, .default => {},
+                        // MergeChildAttribute: a local identity column takes
+                        // the inherited position with its own sequence.
+                        .none, .default, .identity_always, .identity_by_default => {},
                         else => return error.UnsupportedStatement,
                     }
-                    for (out.sequences[0..out.sequence_count]) |seq| if (seq.column == index) return error.UnsupportedStatement;
+                    for (out.sequences[0..out.sequence_count], 0..) |seq, seq_at| if (seq.column == index) {
+                        if (column.default_kind != .identity_always and column.default_kind != .identity_by_default) return error.UnsupportedStatement;
+                        merged_sequence[seq_at] = @intCast(at);
+                    };
                     merged[at] = .{ .not_null = column.not_null, .primary_key = column.primary_key, .default_kind = column.default_kind, .expression = column.expression, .data_type = column.data_type, .typmod = column.typmod, .collation = column.collation,
                         .not_null_no_inherit = column.not_null_no_inherit, .not_null_name = column.not_null_name, .local_position = @intCast(index) };
                     merged_order[merged_count] = @intCast(at);
@@ -24266,7 +24343,9 @@ pub fn Binder(comptime config: types.Config) type {
                 position -= 1;
                 out.columns[position + source_count] = out.columns[position];
             }
-            for (out.sequences[0..out.sequence_count]) |*seq| seq.column += @intCast(source_count);
+            for (out.sequences[0..out.sequence_count], merged_sequence[0..out.sequence_count]) |*seq, target| {
+                if (target) |at| seq.column = @intCast(at) else seq.column += @intCast(source_count);
+            }
             out.count = kept + source_count;
             // Inherited columns, merged across parents.
             var conflict: [config.columns]bool = @splat(false);
@@ -24343,6 +24422,17 @@ pub fn Binder(comptime config: types.Config) type {
                 if (own.default_kind == .default) {
                     column.default_kind = .default;
                     column.expression = own.expression;
+                    conflict[at] = false;
+                }
+                if (own.default_kind == .identity_always or own.default_kind == .identity_by_default) {
+                    if (column.default_kind == .generated)
+                        return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column but specifies identity", .{column.name.slice()}).raise();
+                    column.default_kind = own.default_kind;
+                    column.expression = own.expression;
+                    if (!column.not_null) {
+                        column.not_null = true;
+                        column.not_null_inherited_only = false;
+                    }
                     conflict[at] = false;
                 }
             }
@@ -24432,6 +24522,9 @@ pub fn Binder(comptime config: types.Config) type {
             if (parent_temp and !entry_temp) return fail(context, error.WrongObjectType).message("cannot attach a permanent relation as partition of temporary relation \"{s}\"", .{parent.name.slice()}).raise();
             if (!parent_temp and entry_temp) return fail(context, error.WrongObjectType).message("cannot attach a temporary relation as partition of permanent relation \"{s}\"", .{parent.name.slice()}).raise();
             for (entry.columns[0..entry.column_count]) |*column| {
+                if (column.default_kind == .identity_always or column.default_kind == .identity_by_default)
+                    return fail(context, error.ObjectNotInPrerequisiteState).message("table \"{s}\" being attached contains an identity column \"{s}\"", .{ entry.name.slice(), column.name.slice() })
+                        .detail("The new partition may not contain an identity column.", .{}).raise();
                 if (findColumnIndex(parent, column.name.slice()) == null) return fail(context, error.TypeMismatch).message("table \"{s}\" contains column \"{s}\" not found in parent \"{s}\"", .{ entry.name.slice(), column.name.slice(), parent.name.slice() })
                     .detail("The new partition may contain only the columns present in parent.", .{}).raise();
             }
@@ -24442,7 +24535,14 @@ pub fn Binder(comptime config: types.Config) type {
                 const own = &entry.columns[at];
                 if (own.data_type != column.data_type or own.typmod != column.typmod) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
                 if (column.not_null and !own.not_null) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table \"{s}\" must be marked NOT NULL", .{ column.name.slice(), entry.name.slice() }).raise();
-                if ((column.default_kind == .generated) != (own.default_kind == .generated) or column.virtual != own.virtual) return error.TypeMismatch;
+                // MergeAttributesIntoExisting: generated if and only if the
+                // parent column is, of the same kind.
+                const parent_generated = column.default_kind == .generated;
+                const own_generated = own.default_kind == .generated;
+                if (parent_generated and !own_generated) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table must be a generated column", .{column.name.slice()}).raise();
+                if (own_generated and !parent_generated) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table must not be a generated column", .{column.name.slice()}).raise();
+                if (parent_generated and column.virtual != own.virtual) return fail(context, error.TypeMismatch).message("column \"{s}\" inherits from generated column of different kind", .{column.name.slice()})
+                    .detail("Parent column is {s}, child column is {s}.", .{ if (column.virtual) "VIRTUAL" else "STORED", if (own.virtual) "VIRTUAL" else "STORED" }).raise();
                 // Columns may be ordered otherwise: rows are routed and
                 // checked by column name (Database.remapRow).
             }
@@ -24697,6 +24797,14 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (!recursing) column.not_null_inherited_only = false;
                 return;
+            }
+            // ONLY with children: ATExecSetNotNull refuses it for a
+            // partitioned table, ATAddCheckNNConstraint for any table.
+            if (!recursing and only and hasChildren(context, root.oid)) {
+                if (form == .set and root.relkind == 'p')
+                    return fail(context, error.InvalidTableDefinition).message("constraint must be added to child tables too", .{}).hint("Do not specify the ONLY keyword.", .{}).raise();
+                if (form == .add and !no_inherit)
+                    return fail(context, error.InvalidTableDefinition).message("constraint must be added to child tables too", .{}).raise();
             }
             column.not_null = true;
             out.check_not_null[position] = true;
@@ -25000,8 +25108,78 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// ALTER TABLE ADD UNIQUE / PRIMARY KEY USING INDEX (transformIndexConstraint
+        /// and ATExecAddIndexConstraint): the table's own valid unique btree
+        /// index over plain columns with default ordering becomes the
+        /// constraint, renamed to the constraint's name (NOTICE).
+        fn addConstraintUsingIndex(context: *const Context, entry: *const S.Table, definition: *const Ast.ConstraintDef, index_name: V.Name, out: *AlterTable) Error!void {
+            const wanted = index_name.slice();
+            const position = for (out.extras.indexes[0..out.extras.index_count], 0..) |*index, at| {
+                if (types.same(index.name.slice(), wanted)) break at;
+            } else {
+                if (indexNameTaken(context, entry.namespace, wanted)) {
+                    // Another table's index, or a constraint's own index.
+                    for (entry.constraints[0..entry.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), wanted))
+                        return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
+                    var slots: [K.relation_rows]usize = undefined;
+                    const count = visibleTables(context, &slots);
+                    for (slots[0..count]) |slot| {
+                        const other = &context.tables[slot];
+                        if (other.namespace != entry.namespace) continue;
+                        for (other.indexes[0..other.index_count]) |*index| if (types.same(index.name.slice(), wanted))
+                            return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" does not belong to table \"{s}\"", .{ wanted, out.name.slice() }).raise();
+                    }
+                    return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
+                }
+                return fail(context, error.UndefinedObject).message("index \"{s}\" does not exist", .{wanted}).raise();
+            };
+            const index = &out.extras.indexes[position];
+            const detail = "Cannot create a primary key or unique constraint using such an index.";
+            if (!index.unique) return fail(context, error.WrongObjectType).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
+            if (index.expressions.len != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
+            if (index.predicate.len != 0) return fail(context, error.WrongObjectType).message("\"{s}\" is a partial index", .{wanted}).detail(detail, .{}).raise();
+            if (index.hash or index.method != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" is not a btree", .{wanted}).raise();
+            for (0..index.key_count) |element| if (index.options[element] != 0 or index.opclasses[element] != 0)
+                return fail(context, error.WrongObjectType).message("index \"{s}\" column number {d} does not have default sorting behavior", .{ wanted, element + 1 }).detail(detail, .{}).raise();
+            const name = if (definition.name) |ident| toName(context, ident) else index_name;
+            if (!types.same(name.slice(), wanted)) {
+                if (indexNameTaken(context, entry.namespace, name.slice()) or context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null)
+                    return fail(context, error.TableExists).message("relation \"{s}\" already exists", .{name.slice()}).raise();
+                skipNotice(context, "00000", "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{s}\" to \"{s}\"", .{ wanted, name.slice() });
+            }
+            var constraint: S.Constraint = .{ .name = name, .kind = if (definition.kind == .primary) .primary else .unique, .nulls_not_distinct = index.nulls_not_distinct,
+                .deferrable = definition.deferrable, .initially_deferred = definition.initially_deferred };
+            for (index.keyColumns()) |column| {
+                constraint.columns[constraint.column_count] = column;
+                constraint.column_count += 1;
+            }
+            for (index.includes[0..index.include_count]) |column| {
+                if (constraint.expression.len + 2 > config.text_bytes) return error.ColumnCapacity;
+                const number: u16 = column;
+                constraint.expression.bytes[constraint.expression.len] = @truncate(number);
+                constraint.expression.bytes[constraint.expression.len + 1] = @truncate(number >> 8);
+                constraint.expression.len += 2;
+            }
+            if (definition.kind == .primary) {
+                for (constraint.keyColumns()) |column| if (!out.columns[column].not_null) {
+                    out.columns[column].not_null = true;
+                    out.check_not_null[column] = true;
+                };
+                if (constraint.column_count == 1 and !definition.deferrable) out.columns[constraint.columns[0]].primary_key = true;
+            }
+            if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
+            out.constraints[out.constraint_count] = constraint;
+            out.check_constraint[out.constraint_count] = true;
+            out.constraint_count += 1;
+            var at = position;
+            while (at + 1 < out.extras.index_count) : (at += 1) out.extras.indexes[at] = out.extras.indexes[at + 1];
+            out.extras.index_count -= 1;
+        }
+
         fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *const TableDraft, retain_single_primary: bool) Error!void {
             const columns = out.columns;
+            for (definitions) |*definition| if (definition.usingIndex(context.pool) != null)
+                return fail(context, error.UnsupportedStatement).message("cannot use an existing index in CREATE TABLE", .{}).raise();
             // Explicit names first, so generated names avoid them.
             for (definitions, 0..) |*definition, position| if (definition.name) |ident| {
                 const name = toName(context, ident);
@@ -26145,6 +26323,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// apply to the partition's copy.
         fn partitionColumnOptions(context: *const Context, create: *const Ast.CreateTable, out: *Create) Error!void {
             const definitions = context.pool.columnDefsOf(create.columns);
+            // transformColumnDefinition (CONSTR_IDENTITY) refuses identity
+            // before the columns merge.
+            for (definitions) |*definition| if (definition.default_kind == .identity_always or definition.default_kind == .identity_by_default)
+                return fail(context, error.UnsupportedStatement).message("identity columns are not supported on partitions", .{}).raise();
             for (definitions, 0..) |*definition, position| {
                 const wanted = toName(context, definition.name);
                 for (definitions[0..position]) |*earlier| {
@@ -26154,6 +26336,25 @@ pub fn Binder(comptime config: types.Config) type {
                 const at = definitionColumn(out.columns[0..out.count], wanted.slice()) orelse
                     return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{wanted.slice()}).raise();
                 const column = &out.columns[at];
+                // MergeAttributes (is_partition): generated-ness must match
+                // the parent's; the expression itself may differ.
+                if (column.default_kind == .generated) {
+                    if (definition.default_kind == .default)
+                        return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column but specifies default", .{wanted.slice()}).raise();
+                } else if (definition.default_kind == .generated) {
+                    return fail(context, error.InvalidColumnDefinition).message("child column \"{s}\" specifies generation expression", .{wanted.slice()})
+                        .hint("A child table column cannot be generated unless its parent column is.", .{}).raise();
+                }
+                if (column.default_kind == .generated and definition.default_kind == .generated) {
+                    if (column.virtual != definition.virtual)
+                        return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column of different kind", .{wanted.slice()})
+                            .detail("Parent column is {s}, child column is {s}.", .{ if (column.virtual) "VIRTUAL" else "STORED", if (definition.virtual) "VIRTUAL" else "STORED" }).raise();
+                    const text = definition.expression.slice(context.source);
+                    if (text.len > config.text_bytes) return error.TextCapacity;
+                    column.expression = .{ .len = text.len };
+                    @memcpy(column.expression.bytes[0..text.len], text);
+                    column.default_oid = 0;
+                }
                 if (definition.not_null) {
                     column.not_null = true;
                     column.not_null_inherited_only = false;
