@@ -41951,7 +41951,9 @@ pub fn Database(comptime config: Config) type {
                 return self.emitStagedRecords(&staged, sink, &columns[0]);
             if (staged.width != columns.len) return error.TypeMismatch;
             for (columns, staged.tys[0..staged.width], 0..) |column, from, position| {
-                if (from != .unknown and from != types.typeOfData(column.data_type)) return error.TypeMismatch;
+                // check_sql_fn_retval: a SQL body's final query converts by
+                // assignment (bigint to integer); RETURN QUERY does not.
+                if (from != .unknown and from != types.typeOfData(column.data_type) and (exact or !value_module.castable(from, types.typeOfData(column.data_type), .assignment))) return error.TypeMismatch;
                 // A domain or enum column takes exactly its type, as
                 // convert_tuples_by_position (domain-routines lane).
                 if (exact and staged.typed and from != .unknown and staged.identities[position] != columnIdentity(&column)) return error.TypeMismatch;
@@ -42033,6 +42035,7 @@ pub fn Database(comptime config: Config) type {
                 for (columns, 0..) |*column, position| {
                     var cell = work.cells[start + index * width + position];
                     if (cell != .null_value and staged.tys[position] == .unknown) cell = try E.cast(cell, .text, types.typeOfData(column.data_type), column.typmod, &self.session);
+                    if (cell != .null_value and staged.tys[position] != .unknown and staged.tys[position] != types.typeOfData(column.data_type)) cell = try E.cast(cell, staged.tys[position], types.typeOfData(column.data_type), column.typmod, &self.session);
                     row[position] = try D.store(column, cell, &self.session);
                 }
                 try sink.call(sink.ptr, &row);
