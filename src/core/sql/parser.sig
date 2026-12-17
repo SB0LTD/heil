@@ -9045,7 +9045,11 @@ pub fn Parser(comptime config: types.Config) type {
             }
             // KEY is an unreserved word in PostgreSQL: a column name here
             // (B11 wave 6, catalog lane; Django reads `idx.key`).
-            const name = if (self.mode == .standard and self.current.kind == .word and self.current.keyword == .key) try self.label() else try self.identifier();
+            // KEY, and SET before `(` (a function named set), are
+            // unreserved words in PostgreSQL.
+            const unreserved = self.mode == .standard and self.current.kind == .word and
+                (self.current.keyword == .key or (self.current.keyword == .set and lparenNext(try self.peek())));
+            const name = if (unreserved) try self.label() else try self.identifier();
             if (self.isSymbol(.lparen)) return self.functionCall(name);
             if (try self.takeSymbol(.dot)) {
                 if (self.mode == .standard and try self.takeSymbol(.star)) return self.pool.add(.{ .kind = .column, .star = true, .qualifier = name });

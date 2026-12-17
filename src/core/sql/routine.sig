@@ -2124,7 +2124,9 @@ pub fn Routines(comptime config: types.Config) type {
 
         /// `[schema.]name`: the schema is resolved when the statement runs.
         fn qualifiedName(cursor: *Cursor, has_schema: *bool, schema: *Name) Error!Name {
-            var name = try cursor.identifier();
+            // SET is an unreserved keyword in PostgreSQL: a routine may be
+            // named set (fast_default's set(tabname)).
+            var name = if (cursor.current.kind == .word and cursor.current.keyword == .set) try cursor.anyIdentifier() else try cursor.identifier();
             if (try cursor.takeSymbol(.dot)) {
                 has_schema.* = true;
                 schema.* = name;
