@@ -122,7 +122,7 @@ pub const Fn = enum(u8) {
     varbit_length, varbit_octet_length, varbit_bit_length, varbit_substring, varbit_overlay, varbit_position,
     get_bit, set_bit, bit_count, get_byte, set_byte, varbit_and, varbit_or, varbit_xor, varbit_not, varbit_shift_left, varbit_shift_right, varbit_concat,
     float4send, float8send, erf, erfc, gamma, lgamma,
-    booleq, boolne, boollt, boolgt, boolle, boolge, cashlarger, cashsmaller, parse_ident,
+    booleq, boolne, boollt, boolgt, boolle, boolge, cashlarger, cashsmaller, int2larger, int2smaller, int4larger, int4smaller, int8larger, int8smaller, parse_ident,
     type_cast, cash_words, unistr, unicode_assigned, unicode_version, bytea_reverse, bytea_position, bytea_substring, bytea_overlay, bytea_btrim, bytea_ltrim, bytea_rtrim, to_bin, to_oct, crc32, crc32c, pg_lsn_numeric, convert_to, convert_from, convert_bytes,
     type_hash,
     _,

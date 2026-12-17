@@ -39,6 +39,9 @@ const entries = [_]Entry{
     .{ .name = "boolgt", .f = .boolgt },             .{ .name = "boolle", .f = .boolle },
     .{ .name = "boolge", .f = .boolge },             .{ .name = "cashlarger", .f = .cashlarger },
     .{ .name = "cashsmaller", .f = .cashsmaller },   .{ .name = "parse_ident", .f = .parse_ident },
+    .{ .name = "int2larger", .f = .int2larger },     .{ .name = "int2smaller", .f = .int2smaller },
+    .{ .name = "int4larger", .f = .int4larger },     .{ .name = "int4smaller", .f = .int4smaller },
+    .{ .name = "int8larger", .f = .int8larger },     .{ .name = "int8smaller", .f = .int8smaller },
     .{ .name = "to_bin", .f = .to_bin },             .{ .name = "to_oct", .f = .to_oct },
     .{ .name = "crc32", .f = .crc32 },               .{ .name = "crc32c", .f = .crc32c },
     .{ .name = "cash_words", .f = .cash_words },     .{ .name = "unistr", .f = .unistr },
@@ -436,6 +439,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 },
                 .cashlarger => return if (cells[0].money > cells[1].money) cells[0] else cells[1],
                 .cashsmaller => return if (cells[0].money < cells[1].money) cells[0] else cells[1],
+                // int2/int4/int8 larger and smaller (int.c, int8.c).
+                .int2larger, .int4larger, .int8larger => return if (cells[0].integer > cells[1].integer) cells[0] else cells[1],
+                .int2smaller, .int4smaller, .int8smaller => return if (cells[0].integer < cells[1].integer) cells[0] else cells[1],
                 .parse_ident => return parseIdent(ctx, textOf(&cells[0]), if (count == 2) cells[1].boolean else true),
                 // A function-style cast: the argument is already converted.
                 .type_cast => return cells[0],
