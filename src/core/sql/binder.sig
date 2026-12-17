@@ -21835,6 +21835,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (create.if_not_exists) return setBound(bound, .noop, .create_sequence);
                         return described;
                     }
+                    if (create.options.unknown_type_len != 0) try sequenceTypeExists(context, create.options);
                     const spec = try sequence.resolveDescribed(create.options, context.report, false);
                     const ownership: sequence.Ownership = if (create.owned_by) |*owned_by| try sequenceOwnership(context, owned_by, namespace) else .{};
                     return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = spec, .ownership = ownership });
@@ -22183,6 +22184,18 @@ pub fn Binder(comptime config: types.Config) type {
                     return setBound(bound, .alter_sequence, sequence_binding);
                 },
             }
+        }
+
+        /// CREATE SEQUENCE ... AS name of no type (typenameTypeId, 42704);
+        /// an existing type falls to init_params' integer-type check.
+        noinline fn sequenceTypeExists(context: *const Context, options: sequence.Options) Error!void {
+            const raw = context.source[options.unknown_type_at..][0..options.unknown_type_len];
+            var buffer: [64]u8 = undefined;
+            if (raw.len > buffer.len) return;
+            const name = std.ascii.lowerString(buffer[0..raw.len], raw);
+            if (compositeCatalog(context)) |user_types| if (user_types.userTypeNameTaken(catalog.public_namespace, name, context.snapshot)) return;
+            if (context.catalog.findIn(catalog.public_namespace, name, context.snapshot) != null) return;
+            return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(options.unknown_type_at).raise();
         }
 
         /// OWNED BY table.column | NONE, as PostgreSQL's process_owned_by:

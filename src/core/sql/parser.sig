@@ -3988,7 +3988,17 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 } else if (try self.takeWord("AS")) {
                     option=64;
-                    const spec = try self.typeName();
+                    if (self.current.kind == .word and !typeWord(self.current) and !(try self.catalogTypeAhead()) and self.current.len <= std.math.maxInt(u16)) {
+                        const next = try self.peek();
+                        if (!(next.kind == .symbol and next.symbol == .dot)) {
+                            out.unknown_type_at = @intCast(self.current.start);
+                            out.unknown_type_len = @intCast(self.current.len);
+                        }
+                    }
+                    const spec: TypeSpec = if (out.unknown_type_len != 0) blk: {
+                        try self.advance();
+                        break :blk .{ .ty = .unknown };
+                    } else try self.typeName();
                     out.type_oid = switch (spec.ty) {
                         .int2 => 21,
                         .int4 => 23,
