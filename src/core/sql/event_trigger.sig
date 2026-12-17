@@ -252,6 +252,9 @@ pub fn commandTag(source: []const u8) ?[]const u8 {
         if (!topLevelWord(source, 0, "ON")) return null;
         return if (types.same(verb, "GRANT")) "GRANT" else "REVOKE";
     } else if (types.same(verb, "COMMENT")) {
+        // Shared objects and event triggers fire none
+        // (EventTriggerSupportsObjectType).
+        if (words.is(2, "DATABASE") or words.is(2, "ROLE") or words.is(2, "TABLESPACE") or (words.is(2, "EVENT") and words.is(3, "TRIGGER"))) return null;
         return "COMMENT";
     } else if (types.same(verb, "REINDEX")) {
         return "REINDEX";
