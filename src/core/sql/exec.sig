@@ -1052,20 +1052,18 @@ pub fn Exec(comptime config: types.Config) type {
                 switch (p.series) {
                     .integer => direction = if (step.integer > 0) 1 else if (step.integer < 0) -1 else 0,
                     .numeric => {
-                        for ([_]*const V.Cell{ &args[0], &args[1], &step }) |cell| {
-                            if (cell.numeric.special != .finite) return error.InvalidParameterValue;
-                        }
+                        if (seriesArgumentFailure(ctx.session, &args[0], &args[1], &step)) |err| return err;
                         direction = if (step.numeric.isZero()) 0 else if (step.numeric.negative) -1 else 1;
                     },
                     .timestamp => {
                         // "step size cannot be infinite" (22023, RB-32).
-                        if (step == .interval and !temporal.finiteInterval(step.interval)) return error.InvalidParameterValue;
+                        if (step == .interval and !temporal.finiteInterval(step.interval)) return seriesFailure(ctx.session, "step size cannot be infinite");
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
                     .none, .json_table, .partition_ancestors, .partition_tree, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects => unreachable,
                 }
-                if (direction == 0) return error.InvalidParameterValue;
+                if (direction == 0) return seriesFailure(ctx.session, "step size cannot equal zero");
                 var current = args[0];
                 var ordinal: i64 = 0;
                 if (range) |r| if (r.lo != 0 and p.series == .integer) {
@@ -1730,20 +1728,18 @@ pub fn Exec(comptime config: types.Config) type {
                 switch (series) {
                     .integer => direction = if (step.integer > 0) 1 else if (step.integer < 0) -1 else 0,
                     .numeric => {
-                        for ([_]*const V.Cell{ &args[0], &args[1], &step }) |cell| {
-                            if (cell.numeric.special != .finite) return error.InvalidParameterValue;
-                        }
+                        if (seriesArgumentFailure(ctx.session, &args[0], &args[1], &step)) |err| return err;
                         direction = if (step.numeric.isZero()) 0 else if (step.numeric.negative) -1 else 1;
                     },
                     .timestamp => {
                         // "step size cannot be infinite" (22023, RB-32).
-                        if (step == .interval and !temporal.finiteInterval(step.interval)) return error.InvalidParameterValue;
+                        if (step == .interval and !temporal.finiteInterval(step.interval)) return seriesFailure(ctx.session, "step size cannot be infinite");
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
                     else => return error.UnsupportedStatement,
                 }
-                if (direction == 0) return error.InvalidParameterValue;
+                if (direction == 0) return seriesFailure(ctx.session, "step size cannot equal zero");
                 var current = args[0];
                 while (true) {
                     try ctx.session.checkpoint();
@@ -19242,4 +19238,22 @@ pub fn Exec(comptime config: types.Config) type {
             }
         }
     };
+}
+
+/// generate_series' argument errors (22023) with PostgreSQL's text.
+noinline fn seriesFailure(session: anytype, comptime text: []const u8) types.Error {
+    if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message(text, .{});
+    return error.InvalidParameterValue;
+}
+
+/// generate_series_step_numeric's checks of NaN and infinite arguments, in
+/// its order; null when all are finite.
+fn seriesArgumentFailure(session: anytype, start: anytype, stop: anytype, step: anytype) ?types.Error {
+    if (start.numeric.special == .nan) return seriesFailure(session, "start value cannot be NaN");
+    if (start.numeric.special != .finite) return seriesFailure(session, "start value cannot be infinity");
+    if (stop.numeric.special == .nan) return seriesFailure(session, "stop value cannot be NaN");
+    if (stop.numeric.special != .finite) return seriesFailure(session, "stop value cannot be infinity");
+    if (step.numeric.special == .nan) return seriesFailure(session, "step size cannot be NaN");
+    if (step.numeric.special != .finite) return seriesFailure(session, "step size cannot be infinity");
+    return null;
 }

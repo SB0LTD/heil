@@ -80,15 +80,6 @@ pub fn Bits(comptime capacity: usize) type {
             return buffer[0..self.len];
         }
 
-        /// bitcat: the bits of `a` followed by the bits of `b`.
-        pub fn concatenated(a: *const @This(), b: *const @This()) Error!@This() {
-            if (a.len + b.len > max_bits) return error.TextCapacity;
-            var out: @This() = .{ .len = a.len + b.len };
-            @memcpy(out.bytes[0..byteLength(a.len)], a.slice());
-            for (0..b.len) |index| if (b.bit(index)) out.set(a.len + index);
-            return out;
-        }
-
         /// The first `length` bits, zero-padded on the right.
         pub fn resized(self: *const @This(), length: usize) Error!@This() {
             if (length > max_bits) return error.TextCapacity;

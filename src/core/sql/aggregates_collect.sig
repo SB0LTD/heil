@@ -70,9 +70,9 @@ pub fn Collect(comptime config: types.Config) type {
                 return .{ .array = text };
             }
             const first = rows.at(0, 0);
-            if (first.* == .null_value) return error.NullValueNotAllowed;
+            if (first.* == .null_value) return accumulateFailure(session, error.NullValueNotAllowed, "cannot accumulate null arrays");
             const inner = A.shape(first.array.slice());
-            if (inner.ndim == 0) return error.ArraySubscriptError;
+            if (inner.ndim == 0) return accumulateFailure(session, error.ArraySubscriptError, "cannot accumulate empty arrays");
             if (inner.ndim + 1 > array_module.max_dims) return error.ProgramLimitExceeded;
             var layout: array_module.Shape = .{ .element = inner.element, .ndim = inner.ndim + 1 };
             if (rows.handles.len > 0x7ffffff) return error.ProgramLimitExceeded;
@@ -83,11 +83,11 @@ pub fn Collect(comptime config: types.Config) type {
             }
             for (0..rows.handles.len) |index| {
                 const cell = rows.at(index, 0);
-                if (cell.* == .null_value) return error.NullValueNotAllowed;
+                if (cell.* == .null_value) return accumulateFailure(session, error.NullValueNotAllowed, "cannot accumulate null arrays");
                 const shape = A.shape(cell.array.slice());
-                if (shape.ndim == 0) return error.ArraySubscriptError;
-                if (shape.ndim != inner.ndim) return error.ArraySubscriptError;
-                for (0..inner.ndim) |dim| if (shape.dims[dim] != inner.dims[dim] or shape.lbounds[dim] != inner.lbounds[dim]) return error.ArraySubscriptError;
+                if (shape.ndim == 0) return accumulateFailure(session, error.ArraySubscriptError, "cannot accumulate empty arrays");
+                if (shape.ndim != inner.ndim) return accumulateFailure(session, error.ArraySubscriptError, "cannot accumulate arrays of different dimensionality");
+                for (0..inner.ndim) |dim| if (shape.dims[dim] != inner.dims[dim] or shape.lbounds[dim] != inner.lbounds[dim]) return accumulateFailure(session, error.ArraySubscriptError, "cannot accumulate arrays of different dimensionality");
             }
             var writer = try Io.arrayWriter(&text, &layout, session);
             var element: V.Cell = undefined;
@@ -98,6 +98,12 @@ pub fn Collect(comptime config: types.Config) type {
             }
             try Io.finishArray(&writer, session);
             return .{ .array = text };
+        }
+
+        /// accumArrayResultArr's refusals.
+        noinline fn accumulateFailure(session: *const Session, err: Error, message: []const u8) Error {
+            if (session.report) |report| _ = report.begin(err).message("{s}", .{message});
+            return err;
         }
 
         /// string_agg(value, delimiter): every non-NULL value preceded by

@@ -182,7 +182,7 @@ pub fn formatType(oid: u32, typmod: i32, out: *Out) Error!void {
             try out.add(if (oid == R.BIT) "bit(" else "bit varying(");
             try out.number(typmod);
             return out.byte(')');
-        },
+        } else if (oid == R.BIT) return out.add("\"bit\""),
         R.REGCLASS => return out.add("regclass"),
         R.REGTYPE => return out.add("regtype"),
         R.REGNAMESPACE => return out.add("regnamespace"),

@@ -29,7 +29,34 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
     return struct {
         const max_args = 7;
 
+        /// A string function's own refusal (varlena.c / oracle_compat.c).
+        noinline fn stringFailure(ctx: *const E.Context, err: Error, comptime fmt: []const u8, args: anytype) Error {
+            if (ctx.session.report) |report| _ = report.begin(err).message(fmt, args);
+            return err;
+        }
+
+        /// timestamp_bin / timestamptz_bin's messages.
+        noinline fn dateBinFailure(ctx: *const E.Context, err: Error, stride: *const temporal.Interval, input: i64, origin: i64) Error {
+            return switch (err) {
+                error.InvalidParameterValue => if (!temporal.finiteInterval(stride.*))
+                    stringFailure(ctx, err, "timestamps cannot be binned into infinite intervals", .{})
+                else
+                    stringFailure(ctx, err, "stride must be greater than zero", .{}),
+                error.UnsupportedStatement => stringFailure(ctx, err, "timestamps cannot be binned into intervals containing months or years", .{}),
+                error.DatetimeFieldOverflow => if (!temporal.finiteTimestamp(origin))
+                    stringFailure(ctx, err, "origin out of range", .{})
+                else if (@subWithOverflow(input, origin)[1] != 0 or (stride.days != 0 and @mulWithOverflow(@as(i64, stride.days), temporal.usecs_per_day)[1] != 0))
+
+                    stringFailure(ctx, err, "interval out of range", .{})
+                else
+                    stringFailure(ctx, err, "timestamp out of range", .{}),
+                else => err,
+            };
+        }
+
         fn node(ctx: *const E.Context, id: u16) *const ast.Node {
+
+
             return &ctx.pool.nodes[id];
         }
 
@@ -81,9 +108,12 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             const ascii = n.input_ctype == .c;
             switch (n.func) {
                 .quote_ident, .quote_literal => try strings.quoteSql(textOf(&cells[0]), n.func == .quote_ident, ctx.session.quote_all_identifiers, out, control),
-                .lower, .casefold => try strings.mapCaseCtype(textOf(&cells[0]), .lower, ascii, out, control),
-                .upper => try strings.mapCaseCtype(textOf(&cells[0]), .upper, ascii, out, control),
-                .initcap => try strings.mapCaseCtype(textOf(&cells[0]), .initcap, ascii, out, control),
+                .lower, .casefold, .upper, .initcap => if (n.input_ctype == .builtin_utf8 or n.input_ctype == .unicode_fast)
+                    try strings.mapCaseUnicode(textOf(&cells[0]), if (n.func == .upper) .upper else if (n.func == .initcap) .initcap else .lower, n.func == .casefold, n.input_ctype == .unicode_fast, out, control)
+
+                else
+                    try strings.mapCaseCtype(textOf(&cells[0]), if (n.func == .upper) .upper else if (n.func == .initcap) .initcap else .lower, ascii, out, control),
+
                 .replace => try strings.replace(textOf(&cells[0]), textOf(&cells[1]), textOf(&cells[2]), out, control),
                 .translate => try strings.translate(textOf(&cells[0]), textOf(&cells[1]), textOf(&cells[2]), out, control),
                 .repeat => try strings.repeat(textOf(&cells[0]), int32Of(&cells[1]), out, control),
@@ -146,12 +176,24 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .starts_with => return .{ .boolean = strings.startsWith(textOf(&cells[0]), textOf(&cells[1])) },
                 .left => return textValue(ctx, try strings.left(textOf(&cells[0]), int32Of(&cells[1]), control)),
                 .right => return textValue(ctx, try strings.right(textOf(&cells[0]), int32Of(&cells[1]), control)),
-                .split_part => return textValue(ctx, try strings.splitPart(textOf(&cells[0]), textOf(&cells[1]), int32Of(&cells[2]), control)),
-                .chr => try strings.chr(cells[0].integer, &out),
+                .split_part => {
+                    if (int32Of(&cells[2]) == 0) return stringFailure(ctx, error.InvalidParameterValue, "field position must not be zero", .{});
+                    return textValue(ctx, try strings.splitPart(textOf(&cells[0]), textOf(&cells[1]), int32Of(&cells[2]), control));
+                },
+                .chr => {
+                    // chr(): PostgreSQL's refusals, in its order.
+                    const code = cells[0].integer;
+                    if (code < 0) return stringFailure(ctx, error.InvalidParameterValue, "character number must be positive", .{});
+                    if (code == 0) return stringFailure(ctx, error.ProgramLimitExceeded, "null character not permitted", .{});
+                    if (code > 0x10ffff) return stringFailure(ctx, error.ProgramLimitExceeded, "requested character too large for encoding: {d}", .{code});
+                    if (code >= 0xd800 and code <= 0xdfff) return stringFailure(ctx, error.ProgramLimitExceeded, "requested character not valid for encoding: {d}", .{code});
+                    try strings.chr(code, &out);
+                },
+
                 .to_hex => try strings.toHex(cells[0].integer, if (node(ctx, n.b).ty == .int8) 64 else 32, &out),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
                 .gcd, .lcm, .scale, .min_scale, .trim_scale => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)) catch |err| return mathFailure(ctx, n, &cells, count, err),
-                .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)),
+                .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return mathematical(n, &cells, count, control, Io.spillRegion(ctx.session)) catch |err| return mathFailure(ctx, n, &cells, count, err),
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours,
                 .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => return temporalValue(ctx, n, &cells, count),
                 .to_date, .to_number, .to_timestamp => return formatValue(ctx, n, &cells, count),
@@ -284,6 +326,33 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                         _ = report.begin(err).message("zero raised to a negative power is undefined", .{});
                     } else _ = report.begin(err).message("a negative number raised to a non-integer power yields a complex result", .{});
                 },
+                error.IntegerOverflow, error.NumericValueOutOfRange => switch (n.ty) {
+                    .int2 => _ = report.begin(err).message("smallint out of range", .{}),
+                    .int4 => _ = report.begin(err).message("integer out of range", .{}),
+                    .int8 => _ = report.begin(err).message("bigint out of range", .{}),
+                    // float_overflow_error / float_underflow_error.
+                    .float8, .float4 => if (switch (n.func) {
+                        .sin, .cos, .tan, .cot, .asin, .acos, .sind, .cosd, .tand, .cotd, .asind, .acosd, .acosh, .atanh => true,
+                        else => false,
+                    }) {
+                        _ = report.begin(err).message("input is out of range", .{});
+                    } else {
+                        const underflow = switch (n.func) {
+                            .power => count == 2 and cells[0] == .float8 and cells[1] == .float8 and cells[1].float8 * @log(@abs(cells[0].float8)) < 0,
+                            .exp => count == 1 and cells[0] == .float8 and cells[0].float8 < 0,
+                            else => false,
+                        };
+                        _ = report.begin(err).message("value out of range: {s}", .{if (underflow) "underflow" else "overflow"});
+                    },
+                    else => {},
+                },
+                // width_bucket's argument checks, in their order.
+                error.InvalidArgumentForWidthBucket => if (n.func == .width_bucket and count == 4) {
+                    const numeric_args = cells[0] == .numeric;
+                    const not_number = if (numeric_args) cells[0].numeric.special == .nan or cells[1].numeric.special == .nan or cells[2].numeric.special == .nan else cells[0].float8 != cells[0].float8 or cells[1].float8 != cells[1].float8 or cells[2].float8 != cells[2].float8;
+                    const infinite = if (numeric_args) cells[1].numeric.special != .finite or cells[2].numeric.special != .finite else float_text.isInf(cells[1].float8) or float_text.isInf(cells[2].float8);
+                    _ = report.begin(err).message("{s}", .{if (cells[3].integer <= 0) "count must be greater than zero" else if (not_number) "operand, lower bound, and upper bound cannot be NaN" else if (infinite) "lower and upper bounds must be finite" else "lower bound cannot equal upper bound"});
+                },
                 else => {},
             }
             return err;
@@ -322,9 +391,10 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     if (n.ty == .numeric) return .{ .numeric = try M.gcdLcmIn(&cells[0].numeric, &cells[1].numeric, n.func == .lcm, control, region) };
                     const a = cells[0].integer;
                     const b = cells[1].integer;
+                    // int4lcm / int8lcm: a zero argument is 0 before the gcd.
+                    if (n.func == .lcm and (a == 0 or b == 0)) return .{ .integer = 0 };
                     const divisor = try integerGcd(a, b, n.ty, control);
                     if (n.func == .gcd) return .{ .integer = @intCast(divisor) };
-                    if (a == 0 or b == 0) return .{ .integer = 0 };
                     const product = @divTrunc(@as(i128, a), divisor) * @as(i128, b);
                     const magnitude = if (product < 0) -product else product;
                     const high: i128 = if (n.ty == .int8) 9223372036854775807 else 2147483647;
@@ -707,7 +777,14 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                         .timetz => |value| times.timePart(field, value.us, value.zone, numeric_result) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "time with time zone"),
                         else => unreachable,
                     };
-                    return if (numeric_result) partCell(part) else floatPart(part);
+                    // A result wider than this build's numeric: PostgreSQL's
+                    // numeric overflow ("value out of range: overflow").
+                    return if (numeric_result) partCell(part) catch |err| {
+                        if (err != error.NumericCapacity) return err;
+                        if (ctx.session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("value out of range: overflow", .{});
+                        return error.NumericValueOutOfRange;
+                    } else floatPart(part);
+
                 },
                 .date_trunc, .date_trunc_tz => {
                     const field = times.decodeField(textOf(&cells[0]), false);
@@ -717,7 +794,15 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                         zone = &named_zone;
                     }
                     switch (cells[1]) {
-                        .interval => |span| return .{ .interval = times.truncateInterval(field, span) catch |err| return unitFailure(ctx, err, textOf(&cells[0]), "interval") },
+                        .interval => |span| return .{ .interval = times.truncateInterval(field, span) catch |err| {
+                            // interval_trunc: weeks do not divide months.
+                            const failure = unitFailure(ctx, err, textOf(&cells[0]), "interval");
+                            if (err == error.UnsupportedStatement and field == .week) if (ctx.session.report) |report| if (report.describes(err)) {
+                                report.print(.detail, "Months usually have fractional weeks.", .{});
+                            };
+                            return failure;
+                        } },
+
                         .timestamp, .timestamptz => |us| {
                             const zoned = cells[1] == .timestamptz;
                             if (!temporal.finiteTimestamp(us)) {
@@ -738,10 +823,11 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                     }
                 },
                 .date_bin => return switch (cells[1]) {
-                    .timestamp => |stamp| .{ .timestamp = try times.dateBin(cells[0].interval, stamp, cells[2].timestamp) },
-                    .timestamptz => |stamp| .{ .timestamptz = try times.dateBin(cells[0].interval, stamp, cells[2].timestamptz) },
+                    .timestamp => |stamp| .{ .timestamp = times.dateBin(cells[0].interval, stamp, cells[2].timestamp) catch |err| return dateBinFailure(ctx, err, &cells[0].interval, stamp, cells[2].timestamp) },
+                    .timestamptz => |stamp| .{ .timestamptz = times.dateBin(cells[0].interval, stamp, cells[2].timestamptz) catch |err| return dateBinFailure(ctx, err, &cells[0].interval, stamp, cells[2].timestamptz) },
                     else => unreachable,
                 },
+
                 .age, .age_tz => {
                     const zoned = n.func == .age_tz and (cells[0] == .timestamptz);
                     var first: i64 = undefined;
@@ -1124,6 +1210,28 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             const null_separator = n.func == .concat_ws and separator == .null_value;
             var first = true;
             while (item != none) : (item = node(ctx, item).next) {
+                if (n.integer == 1 and node(ctx, item).next == none) {
+                    // VARIADIC array: its elements; a NULL array is NULL.
+                    result.hold();
+                    const array = E.eval(ctx, item) catch |err| {
+                        result.discard();
+                        return err;
+                    };
+                    result.rejoin() catch |err| return result.failure(err);
+                    if (array == .null_value or null_separator) {
+                        result.discard();
+                        return .null_value;
+                    }
+                    var reader = V.Arrays.Reader.init(array.array.slice());
+                    var element: V.Cell = .null_value;
+                    while (reader.next(&element)) {
+                        if (element == .null_value) continue;
+                        if (!first and n.func == .concat_ws) result.appendCell(&separator, false, ctx.session) catch |err| return result.failure(err);
+                        result.appendCell(&element, false, ctx.session) catch |err| return result.failure(err);
+                        first = false;
+                    }
+                    break;
+                }
                 result.hold();
                 const cell = E.eval(ctx, item) catch |err| {
                     result.discard();

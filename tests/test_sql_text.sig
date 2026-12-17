@@ -419,7 +419,8 @@ fn collations() !void {
     try sqlstate(error.UndefinedObject, "42704");
     try rejects("SELECT 'a' COLLATE nope.\"C\"", error.UndefinedSchema);
     try sqlstate(error.UndefinedSchema, "3F000");
-    try rejects("SELECT 'a' COLLATE pg_c_utf8", error.UnsupportedStatement);
+    try rejects("SELECT 'a' COLLATE unicode", error.UnsupportedStatement);
+
     try rejects("SELECT 'a' COLLATE \"unicode\" < 'b'", error.UnsupportedStatement);
     try sqlstate(error.UnsupportedStatement, "0A000");
     // A BETWEEN lower bound is a b_expr: COLLATE cannot follow it.

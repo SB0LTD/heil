@@ -439,7 +439,9 @@ fn arrays() !void {
     try rows("SELECT array_reverse(ARRAY[1,2,3]), array_reverse(ARRAY[[1,2],[3,4],[5,6]]), array_reverse('[3:5]={1,2,3}'::int[]), array_reverse('{}'::int[]), array_reverse(NULL::int[]), array_reverse(ARRAY[1,NULL]), array_reverse('[2:3][1:2]={{1,2},{3,4}}'::int[])", "{3,2,1}|{{5,6},{3,4},{1,2}}|[3:5]={3,2,1}|{}|NULL|{NULL,1}|[2:3][1:2]={{3,4},{1,2}}");
     try rows("SELECT array_sort(ARRAY[3,1,NULL,2]), array_sort(ARRAY[3,1,NULL,2], true), array_sort(ARRAY[3,1,NULL,2], false, true), array_sort(ARRAY[3,1,NULL,2], true, false), array_sort(ARRAY['b','a','C']), array_sort(ARRAY[[3,4],[1,2]]), array_sort('[2:4]={3,1,2}'::int[]), array_sort('{}'::int[])", "{1,2,3,NULL}|{NULL,3,2,1}|{NULL,1,2,3}|{3,2,1,NULL}|{C,a,b}|{{1,2},{3,4}}|[2:4]={1,2,3}|{}");
     try rows("SELECT array_sort(NULL::int[]), array_sort(ARRAY[2,1], NULL), array_sort(ARRAY[2,1], true, NULL), array_sort(ARRAY[point(1,1)])", "NULL|NULL|NULL|{\"(1,1)\"}");
-    try rejects("SELECT array_sort(ARRAY[point(1,1), point(0,0)])", error.UnsupportedStatement);
+    // No btree opclass for point: "could not identify a comparison function" (42883).
+    try rejects("SELECT array_sort(ARRAY[point(1,1), point(0,0)])", error.UndefinedFunction);
+
     // array_sample / array_shuffle: random, so only their deterministic
     // properties (sizes, members, bounds and errors).
     try rows("SELECT array_sample(ARRAY[1,2,3], 0), array_sample(ARRAY[7], 1), cardinality(array_sample(ARRAY[1,2,3,4], 3)), array_shuffle(ARRAY[5]), array_shuffle('{}'::int[]), cardinality(array_shuffle(ARRAY[1,2,3])), array_sample(NULL::int[], 1), array_shuffle(NULL::int[])", "{}|{7}|3|{5}|{}|3|NULL|NULL");

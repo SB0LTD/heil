@@ -86,7 +86,24 @@ fn lowerByte(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + 32 else byte;
 }
 
+/// parse_bool: true/false, yes/no (unique prefixes), on/off (at least
+/// two letters), 1/0; null otherwise.
+fn parseBoolSetting(value: []const u8) ?bool {
+    if (value.len == 0) return null;
+    const words = [_]struct { word: []const u8, min: usize, truth: bool }{
+        .{ .word = "true", .min = 1, .truth = true },  .{ .word = "false", .min = 1, .truth = false },
+        .{ .word = "yes", .min = 1, .truth = true },   .{ .word = "no", .min = 1, .truth = false },
+        .{ .word = "on", .min = 2, .truth = true },    .{ .word = "off", .min = 2, .truth = false },
+        .{ .word = "1", .min = 1, .truth = true },     .{ .word = "0", .min = 1, .truth = false },
+    };
+    for (words) |entry| {
+        if (value.len >= entry.min and value.len <= entry.word.len and sameInsensitive(value, entry.word[0..value.len])) return entry.truth;
+    }
+    return null;
+}
+
 fn sameInsensitive(a: []const u8, b: []const u8) bool {
+
     if (a.len != b.len) return false;
     for (a, b) |x, y| if (lowerByte(x) != lowerByte(y)) return false;
     return true;
@@ -253,6 +270,8 @@ pub const ClientNotice = struct {
     context: []const u8 = "",
     /// Raised while the statement was parsed: it precedes RowDescription.
     parse_time: bool = false,
+    /// Statement position + 1 (0: none), as an error's.
+    position: u32 = 0,
 };
 
 /// The notices one session queues while a statement runs (messages lane,
@@ -272,6 +291,7 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
             /// message, detail, hint, context
             spans: [4]Span = @splat(.{}),
             parse_time: bool = false,
+            position: u32 = 0,
         };
         items: [entries]Entry = undefined,
         head: usize = 0,
@@ -313,6 +333,11 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
             self.len += 1;
         }
 
+        /// The statement position of the notice queued last.
+        pub fn positionLast(self: *Self, position: u32) void {
+            if (self.len != 0) self.items[self.head + self.len - 1].position = position;
+        }
+
         /// Whether the oldest queued notice was raised at parse time.
         pub fn parseTimeNext(self: *const Self) bool {
             return self.len != 0 and self.items[self.head].parse_time;
@@ -339,6 +364,7 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
                 .hint = self.slice(entry.spans[2]),
                 .context = self.slice(entry.spans[3]),
                 .parse_time = entry.parse_time,
+                .position = entry.position,
             };
         }
 
@@ -357,6 +383,8 @@ pub fn SettingsOf(comptime Zone: type) type {
         idle_in_transaction_session_timeout_ms: u32 = 0,
         transaction_timeout_ms: u32 = 0,
         xml_document: bool = false,
+        /// standard_conforming_strings = off.
+        nonstandard_strings: bool = false,
         /// xmlbinary = hex (B11 wave 5 xml lane; base64 by default).
         xml_binary_hex: bool = false,
         client_min_messages: ClientMessageLevel = .notice,
@@ -1612,6 +1640,9 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_session) if (which == .xmlbinary) {
                     self.store.database.session.xml_binary_hex = self.settings.xml_binary_hex;
                 };
+                if (comptime has_session) if (which == .standard_conforming_strings) {
+                    self.store.database.session.nonstandard_strings = self.settings.nonstandard_strings;
+                };
             }
 
             pub const CopyInfo = Raw.CopyInfo;
@@ -1624,14 +1655,22 @@ pub fn Store(comptime Raw: type) type {
                 return &reported_parameters;
             }
 
+            /// standard_conforming_strings: how '...' scans (the wire
+            /// layer splits a simple Query with it).
+            pub fn standardConformingStrings(self: *const Connection) bool {
+                return !self.settings.nonstandard_strings;
+            }
+
             /// Current value of reported_parameters[index].
+
             pub fn parameterValue(self: *const Connection, index: usize, out: *[parameter_value_bytes]u8) []const u8 {
                 const value: []const u8 = switch (index) {
                     0 => self.settings.applicationName(),
                     1 => self.settings.client_encoding.label(),
                     5 => "UTF8",
                     2 => self.settings.dateStyle(),
-                    3, 7 => "on",
+                    3 => "on",
+                    7 => if (self.settings.nonstandard_strings) "off" else "on",
                     4 => @tagName(self.settings.interval_style),
                     6 => reportedVersion(self.postgres_version),
                     8 => self.settings.timeZone(),
@@ -1819,7 +1858,9 @@ pub fn Store(comptime Raw: type) type {
                     .zone = self.settings.zone,
                     .xml_document = self.settings.xml_document,
                     .xml_binary_hex = self.settings.xml_binary_hex,
+                    .nonstandard_strings = self.settings.nonstandard_strings,
                     .resolver = .{ .context = @ptrCast(self.store), .lookup = &resolverLookup },
+
                     .transaction_us = self.transaction_us orelse self.statement_us,
                     .statement_us = self.statement_us,
                     .clock = self.store.wall_clock,
@@ -2302,7 +2343,10 @@ pub fn Store(comptime Raw: type) type {
                     .notice => .notice,
                     .warning => .warning,
                 };
+                const queued = self.notices.len;
                 self.queueNoticeAt(level, &notice.state, .{ notice.message, notice.detail, notice.hint, notice.context }, notice.parse_time);
+                if (comptime @hasField(MessageNotice, "position")) if (notice.position != 0 and self.notices.len > queued) self.notices.positionLast(notice.position);
+
             }
 
             /// The engine's description of `err` for the client (messages
@@ -2623,7 +2667,7 @@ pub fn Store(comptime Raw: type) type {
                     },
                     .client_min_messages => target.client_min_messages = if (is_default and value.len == 0) .notice else
                         ClientMessageLevel.threshold(value) orelse return error.InvalidSettingValue,
-                    .standard_conforming_strings => if (!(value.len == 0 or sameInsensitive(value, "on") or sameInsensitive(value, "true"))) return error.InvalidSettingValue,
+                    .standard_conforming_strings => target.nonstandard_strings = if (value.len == 0 and is_default) false else !(parseBoolSetting(value) orelse return error.InvalidSettingValue),
                     .datestyle => {
                         if (value.len == 0 and is_default) {
                             target.date_style = self.startup.date_style;
@@ -2776,7 +2820,8 @@ pub fn Store(comptime Raw: type) type {
                     .client_encoding => self.settings.client_encoding.label(),
                     .server_encoding => "UTF8",
                     .client_min_messages => @tagName(self.settings.client_min_messages),
-                    .standard_conforming_strings, .integer_datetimes => "on",
+                    .standard_conforming_strings => if (self.settings.nonstandard_strings) "off" else "on",
+                    .integer_datetimes => "on",
                     .datestyle => self.settings.dateStyle(),
                     .intervalstyle => @tagName(self.settings.interval_style),
                     .default_table_access_method => "heap",
@@ -3084,6 +3129,7 @@ pub fn Store(comptime Raw: type) type {
                     .transaction_timeout => target.transaction_timeout_ms = source.transaction_timeout_ms,
                     .xmloption => target.xml_document = source.xml_document,
                     .xmlbinary => target.xml_binary_hex = source.xml_binary_hex,
+                    .standard_conforming_strings => target.nonstandard_strings = source.nonstandard_strings,
                     .client_min_messages => target.client_min_messages = source.client_min_messages,
                     .application_name => {
                         target.application_name = source.application_name;

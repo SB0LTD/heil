@@ -40,9 +40,9 @@ const text_search_rewrite = @import("text_search_rewrite.sig");
 const messages = @import("messages.sig");
 const sequence_data = @import("sequence_data.sig");
 const catalog = @import("catalog.sig");
-const erf_module = @import("erf.sig");
 const catalog_ids = @import("catalog_ids.sig");
 const guc_flags = @import("guc_flags.sig");
+const functions_types = @import("functions_types.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -93,11 +93,12 @@ pub const Fn = enum(u8) {
     pg_opfamily_is_visible, pg_opclass_is_visible, pg_operator_is_visible, pg_conversion_is_visible,
     pg_ts_config_is_visible, pg_ts_dict_is_visible, pg_ts_parser_is_visible, pg_ts_template_is_visible,
     pg_statistics_obj_is_visible, pg_collation_is_visible,
-    // erf / erfc (float.c; erf.sig) and the aggregate support functions
+    // The aggregate support functions
     // the aggregates test calls directly: float8_accum,
     // float8_regr_accum, float8_combine, float8_regr_combine (Youngs-
-    // Cramer states) and booland_statefunc / boolor_statefunc (query lane).
-    erf, erfc, float8_accum, float8_regr_accum, float8_combine, float8_regr_combine, booland_statefunc, boolor_statefunc,
+    // Cramer states) and booland_statefunc / boolor_statefunc (query lane;
+    // erf / erfc are the types lane's, in its range below).
+    float8_accum, float8_regr_accum, float8_combine, float8_regr_combine, booland_statefunc, boolor_statefunc,
     // Transaction snapshots and ids (xid8funcs.c, txid.c; catalog_ids.sig):
     // the *_xip calls return the in-progress ids as an array, which the
     // select list unnests (binder selectSetBuiltin).
@@ -112,6 +113,16 @@ pub const Fn = enum(u8) {
     pg_identify_object, pg_identify_object_as_address, pg_get_object_address,
     // table_rewrite event trigger state (event_trigger.c).
     pg_event_trigger_table_rewrite_oid, pg_event_trigger_table_rewrite_reason,
+    // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
+    // float specials, bool and money support, parse_ident and the hash
+    // functions (type_hash: the family in `integer` bits 16-24). Keep
+    // varbit_length first and type_hash last (functions_types.owns).
+    varbit_length, varbit_octet_length, varbit_bit_length, varbit_substring, varbit_overlay, varbit_position,
+    get_bit, set_bit, bit_count, get_byte, set_byte, varbit_and, varbit_or, varbit_xor, varbit_not, varbit_shift_left, varbit_shift_right, varbit_concat,
+    float4send, float8send, erf, erfc, gamma, lgamma,
+    booleq, boolne, boollt, boolgt, boolle, boolge, cashlarger, cashsmaller, parse_ident,
+    type_cast, cash_words, unistr, unicode_assigned, unicode_version, bytea_reverse, bytea_position, bytea_substring, bytea_overlay, bytea_btrim, bytea_ltrim, bytea_rtrim, to_bin, to_oct, crc32, crc32c, pg_lsn_numeric, convert_to, convert_from, convert_bytes,
+    type_hash,
     _,
 };
 
@@ -174,7 +185,6 @@ const entries = [_]Entry{
     .{ .name = "pg_ts_template_is_visible", .f = .pg_ts_template_is_visible },
     .{ .name = "pg_statistics_obj_is_visible", .f = .pg_statistics_obj_is_visible },
     .{ .name = "pg_collation_is_visible", .f = .pg_collation_is_visible },
-    .{ .name = "erf", .f = .erf },                         .{ .name = "erfc", .f = .erfc },
     .{ .name = "float8_accum", .f = .float8_accum },       .{ .name = "float8_regr_accum", .f = .float8_regr_accum },
     .{ .name = "float8_combine", .f = .float8_combine },   .{ .name = "float8_regr_combine", .f = .float8_regr_combine },
     .{ .name = "booland_statefunc", .f = .booland_statefunc }, .{ .name = "boolor_statefunc", .f = .boolor_statefunc },
@@ -198,7 +208,7 @@ const entries = [_]Entry{
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
 pub fn lookup(name: []const u8) ?Fn {
     for (entries) |entry| if (types.same(name, entry.name)) return entry.f;
-    return null;
+    return functions_types.lookup(name);
 }
 
 /// A field of a built-in's record result (its pg_proc OUT parameters).
@@ -507,10 +517,16 @@ pub fn uuidTimestamp(id: *const [16]u8) ?i64 {
 /// generate_uuidv7 at `ns` nanoseconds since the Unix epoch, with the
 /// 12-bit sub-millisecond fraction (RFC 9562 method 3) and 64 random bits.
 pub fn uuidV7(ns: i64, random_tail: *const [8]u8) [16]u8 {
+    return uuidV7At(@divFloor(ns, 1000000), @mod(ns, 1000000), random_tail);
+}
+
+/// generate_uuidv7(unix_ts_ms, sub_ms): the millisecond and its
+/// nanoseconds apart, so dates past 2262 (an i64 of nanoseconds) fit.
+pub fn uuidV7At(unix_ms: i64, sub_ms_ns: i64, random_tail: *const [8]u8) [16]u8 {
     var id: [16]u8 = undefined;
-    const ms: u64 = @bitCast(@divFloor(ns, 1000000));
+    const ms: u64 = @bitCast(unix_ms);
     for (0..6) |index| id[index] = @truncate(ms >> @intCast(8 * (5 - index)));
-    const fraction: u32 = @intCast(@divFloor(@mod(ns, 1000000) * 4096, 1000000));
+    const fraction: u32 = @intCast(@divFloor(sub_ms_ns * 4096, 1000000));
     id[6] = @truncate(fraction >> 8);
     id[7] = @truncate(fraction);
     @memcpy(id[8..16], random_tail);
@@ -923,8 +939,6 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const evaluated = try arguments(ctx, n, &cells);
             if (evaluated.any_null) return .null_value;
             switch (f) {
-                .erf => return .{ .float8 = erf_module.erf(cells[0].float8) },
-                .erfc => return .{ .float8 = erf_module.erfc(cells[0].float8) },
                 .booland_statefunc => return .{ .boolean = cells[0].boolean and cells[1].boolean },
                 .boolor_statefunc => return .{ .boolean = cells[0].boolean or cells[1].boolean },
                 else => {},
@@ -1152,6 +1166,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             // A strict call with a syntactic NULL argument (binder).
             if (n.planned_null) return .null_value;
             const f = of(n);
+            if (functions_types.owns(f)) return functions_types.Eval(config, E).call(ctx, n, f);
             switch (f) {
                 .format => return format(ctx, n),
                 .num_nulls, .num_nonnulls => return countNulls(ctx, n, f == .num_nulls),
@@ -1186,7 +1201,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_column_size => return columnSize(ctx, n),
                 .ts_headline => return headlineCall(ctx, n),
                 .ts_rewrite => return rewriteCall(ctx, n),
-                .erf, .erfc, .float8_accum, .float8_regr_accum, .float8_combine, .float8_regr_combine, .booland_statefunc, .boolor_statefunc => return aggregateSupport(ctx, n, f),
+                .float8_accum, .float8_regr_accum, .float8_combine, .float8_regr_combine, .booland_statefunc, .boolor_statefunc => return aggregateSupport(ctx, n, f),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
@@ -1900,12 +1915,24 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 if (state.previous_ns + uuidv7_step_ns >= ns) ns = state.previous_ns + uuidv7_step_ns;
                 state.previous_ns = ns;
             }
+            var tail: [8]u8 = undefined;
             if (shift) |span| {
+                // uuidv7(interval): infinite shifts and times outside the
+                // 48-bit millisecond field are 22008.
+                if (!temporal.finiteInterval(span)) {
+                    if (ctx.session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("interval out of range for UUID version 7", .{}).detail("UUID version 7 does not support infinite intervals.", .{});
+                    return error.DatetimeFieldOverflow;
+                }
                 const us = @divFloor(ns, 1000) - unix_days * usecs_per_day;
                 const moved = try temporal.timestamptzPlus(us, span, &ctx.session.zone);
-                ns = (moved + unix_days * usecs_per_day) * 1000 + @mod(ns, 1000);
+                const unix_us = moved + unix_days * usecs_per_day;
+                if (unix_us < 0 or @divFloor(unix_us, 1000) > (1 << 48) - 1) {
+                    if (ctx.session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("timestamp out of range for UUID version 7", .{}).detail("UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889.", .{});
+                    return error.DatetimeFieldOverflow;
+                }
+                try strongRandom(ctx, &tail);
+                return .{ .uuid = uuidV7At(@divFloor(unix_us, 1000), @mod(unix_us, 1000) * 1000 + @mod(ns, 1000), &tail) };
             }
-            var tail: [8]u8 = undefined;
             try strongRandom(ctx, &tail);
             return .{ .uuid = uuidV7(ns, &tail) };
         }

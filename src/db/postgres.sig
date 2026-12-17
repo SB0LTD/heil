@@ -1426,7 +1426,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (view) |projection| projection.columns.len else self.result.column_count;
             if (execution_error == null and exchange.formats.len > 2 and exchange.formats.len / 2 != columns)
                 execution_error = error.ProtocolViolation;
-            try writeNotice(db, &w);
+            try self.writeNotice(db, &w);
             if (execution_error == null) {
                 self.commit_rolled_back = false;
                 if (self.writeKeyResult(db, &w, exchange.formats, view)) |row_count| {
@@ -1752,7 +1752,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     }
                     w.at = 0;
                     self.abortResultResponse(db);
-                    try writeNotice(db, &w);
+                    try self.writeNotice(db, &w);
                     try self.writeError(db, &w, err);
                     if (tag == 'Q') try self.abortSimpleBatch(db);
                     if (@hasDecl(DB, "failTransaction")) db.failTransaction();
@@ -2158,13 +2158,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         }
 
         /// Every queued notice, in the order raised, with its fields.
-        fn writeNotice(db: *DB, w: *Writer) !void {
+        fn writeNotice(self: *const Self, db: *DB, w: *Writer) !void {
             if (comptime @hasDecl(DB, "takeNotice")) {
-                while (db.takeNotice()) |notice| try writeOneNotice(w, notice);
+                while (db.takeNotice()) |notice| try self.writeOneNotice(w, notice);
             }
         }
 
-        fn writeOneNotice(w: *Writer, notice: anytype) !void {
+        fn writeOneNotice(self: *const Self, w: *Writer, notice: anytype) !void {
             const p = try w.begin('N');
             try w.byte('S');
             try w.string(notice.level.label());
@@ -2177,8 +2177,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (@hasField(@TypeOf(notice), "detail")) {
                 try optionalField(w, 'D', notice.detail);
                 try optionalField(w, 'H', notice.hint);
-                try optionalField(w, 'W', notice.context);
             }
+            // A statement position (scan.l's warnings), in the Query's
+            // characters as an error's.
+            if (@hasField(@TypeOf(notice), "position")) if (notice.position != 0 and self.message_query.len != 0) {
+                const byte = self.message_offset + notice.position - 1;
+                if (byte <= self.message_query.len) {
+                    try w.byte('P');
+                    try w.number(@intCast(sql.messages.characterPosition(self.message_query, byte)));
+                    try w.byte(0);
+                }
+            };
+            if (@hasField(@TypeOf(notice), "detail")) try optionalField(w, 'W', notice.context);
+
             try w.byte(0);
             w.end(p);
         }
@@ -2467,13 +2478,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn simpleResult(self: *Self, db: *DB, w: *Writer) !void {
             // PostgreSQL describes a query's rows before running it: the
             // notices it raised follow the RowDescription.
-            if (self.result.column_count == 0) return writeNotice(db, w);
+            if (self.result.column_count == 0) return self.writeNotice(db, w);
             // Parse-time notices (identifier truncation) come first.
             if (comptime @hasDecl(DB, "takeParseNotice")) {
-                while (db.takeParseNotice()) |notice| try writeOneNotice(w, notice);
+                while (db.takeParseNotice()) |notice| try self.writeOneNotice(w, notice);
             }
             try self.description(w, null);
-            try writeNotice(db, w);
+            try self.writeNotice(db, w);
             try self.rows(db, w, @as([]const u16, &.{}), 0, self.result.row_count);
         }
 
@@ -2533,12 +2544,21 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        /// The session's standard_conforming_strings (on for a backend
+        /// without the setting).
+        fn standardStrings(db: anytype) bool {
+            const Backend = @typeInfo(@TypeOf(db)).pointer.child;
+            if (comptime @hasDecl(Backend, "standardConformingStrings")) return db.standardConformingStrings();
+            return true;
+        }
+
         /// Produce one complete command's responses using the same result and
+
         /// output capacities as a single query. Advance only after execution;
         /// parked statements are redelivered without rerunning prior commands.
         fn simpleBatchStep(self: *Self, db: *DB, source: []const u8, w: *Writer) !void {
             if (source.len != self.simple_batch.source_length) return error.ProtocolViolation;
-            var boundaries: sql.PostgresStatements = .{ .source = source, .position = self.simple_batch.position };
+            var boundaries: sql.PostgresStatements = .{ .source = source, .position = self.simple_batch.position, .standard_conforming_strings = standardStrings(db) };
             const span = (try boundaries.next()) orelse return error.ProtocolViolation;
             const command_source = span.slice(source);
             self.messageQuery(source, span.start);
@@ -2618,7 +2638,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     try self.beginSimpleFrame(db, source);
                     self.messageQuery(source, 0);
                     if (comptime has_simple_batch) if (db.simpleQueryBatchAvailable() and needsQueryScan(source)) scan: {
-                        var boundaries: sql.PostgresStatements = .{ .source = source };
+                        var boundaries: sql.PostgresStatements = .{ .source = source, .standard_conforming_strings = standardStrings(db) };
                         const first_span = boundaries.next() catch |err| {
                             if (err == error.Syntax) break :scan;
                             return err;
@@ -2798,7 +2818,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         self.messageQuery(self.portalSource(p), 0);
                         self.message_limit = p.shared;
                         try self.executePortal(db, p, limit);
-                        try writeNotice(db, w);
+                        try self.writeNotice(db, w);
                         self.active_portal = index;
                         p.row = 0;
                         p.result_rows = self.result.row_count;
@@ -3561,12 +3581,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 }
                 return self.copyInsert(db, fields[0..count]);
             }
-            // The file's ENCODING: LATIN1 is converted, EUC_JP verified
-            // (pg_verify_mbstr), UTF8 and others checked as UTF-8.
+            // The file's ENCODING: verified (pg_verify_mbstr) and its
+            // fields converted to UTF8 (sql.encoding); UTF8 and encodings
+            // without a verifier or conversion here are checked as UTF-8.
             const encoding: u8 = if (comptime @hasField(@TypeOf(info.options), "encoding")) info.options.encoding else utf8_encoding;
-            if (encoding != latin1_encoding and encoding != euc_jp_encoding) try self.validText(row);
+            const converted = copyConverts(encoding);
+            if (!converted) try self.validText(row);
             self.copy.line_no += 1;
-            if (encoding == euc_jp_encoding) try self.copyVerifyEucJp(db, row);
+            if (converted) try self.copyVerifyEncoding(db, encoding, row);
             const csv = options.format == .csv;
             const previous_eol = self.copy.eol;
             const line = pg_copy.stripLine(row, &self.copy.eol, terminated) catch {
@@ -3597,7 +3619,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 return err;
             };
             const count = split.count;
-            if (encoding == latin1_encoding) try self.copyLatin1Fields(fields[0..count]);
+            if (converted) try self.copyConvertFields(db, encoding, fields[0..count]);
             if (header) {
                 self.copy.header_pending = false;
                 if (count != info.count) return self.copyHeaderError(db, line, "wrong number of fields in header line: got {d}, expected {d}", .{ count, info.count });
@@ -3632,9 +3654,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return error.BadCopyFormat;
         }
 
-        const utf8_encoding: u8 = 6;
-        const euc_jp_encoding: u8 = 1;
-        const latin1_encoding: u8 = 8;
+        const utf8_encoding: u8 = sql.encoding.utf8;
 
         /// A binary field its type's receive function refuses (22P03),
         /// with CopyFromErrorCallback's binary CONTEXT line.
@@ -3647,52 +3667,28 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return error.InvalidBinaryRepresentation;
         }
 
-        /// pg_verify_mbstr for EUC_JP (pg_eucjp_verifychar); this server
-        /// has no EUC_JP to UTF8 table, so valid non-ASCII text is 0A000.
-        fn copyVerifyEucJp(self: *Self, db: *DB, row: []const u8) !void {
-            var at: usize = 0;
-            var multibyte = false;
-            while (at < row.len) {
-                const lead = row[at];
-                if (lead < 0x80) {
-                    at += 1;
-                    continue;
-                }
-                multibyte = true;
-                const length: usize = if (lead == 0x8f) 3 else 2;
-                const valid = at + length <= row.len and switch (lead) {
-                    0x8e => row[at + 1] >= 0xa1 and row[at + 1] <= 0xdf,
-                    0x8f => row[at + 1] >= 0xa1 and row[at + 1] <= 0xfe and row[at + 2] >= 0xa1 and row[at + 2] <= 0xfe,
-                    else => lead >= 0xa1 and lead <= 0xfe and row[at + 1] >= 0xa1 and row[at + 1] <= 0xfe,
-                };
-                if (!valid) {
-                    // report_invalid_encoding: the character's bytes, cut
-                    // at the end of the data.
-                    if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
-                        var bytes: [32]u8 = undefined;
-                        var used: usize = 0;
-                        for (row[at..@min(row.len, at + length)], 0..) |byte, index| {
-                            const piece = std.fmt.bufPrint(bytes[used..], "{s}0x{x:0>2}", .{ if (index == 0) "" else " ", byte }) catch break;
-                            used += piece.len;
-                        }
-                        var context: [512]u8 = undefined;
-                        const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
-                        _ = db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"EUC_JP\": {s}", .{bytes[0..used]}).field(.context, text);
-                    }
-                    return error.CharacterNotInRepertoire;
-                }
-                at += length;
-            }
-            if (multibyte) {
-                if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.UnsupportedStatement).message("conversion from EUC_JP to UTF8 is not supported", .{});
-                return error.UnsupportedStatement;
-            }
+        /// Whether COPY converts `encoding` to the server's UTF8 itself.
+        fn copyConverts(encoding: u8) bool {
+            return encoding != utf8_encoding and sql.encoding.verifiable(encoding) and sql.encoding.hasConversion(encoding, utf8_encoding);
         }
 
-        /// LATIN1 fields become UTF-8 (each byte is its code point), in
-        /// the upper half of the scratch (split fields use at most the
-        /// line's length from its start).
-        fn copyLatin1Fields(self: *Self, fields: []?[]const u8) !void {
+        /// pg_verify_mbstr over the line (report_invalid_encoding: the
+        /// character's bytes, cut at the end of the data; 22021).
+        fn copyVerifyEncoding(self: *Self, db: *DB, encoding: u8, row: []const u8) !void {
+            const failure = sql.encoding.verify(encoding, row) orelse return;
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                var list: [64]u8 = undefined;
+                var context: [512]u8 = undefined;
+                const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
+                _ = db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"{s}\": {s}", .{ sql.encoding_names[failure.encoding], sql.encoding.byteList(row[failure.at..][0..failure.len], &list) }).field(.context, text);
+            }
+            return error.CharacterNotInRepertoire;
+        }
+
+        /// The fields converted to UTF8 (sql.encoding.convert), in the
+        /// upper half of the scratch (split fields use at most the line's
+        /// length from its start); ASCII fields stay in place.
+        fn copyConvertFields(self: *Self, db: *DB, encoding: u8, fields: []?[]const u8) !void {
             const scratch = self.scratchBytes();
             const out = scratch[scratch.len / 2 ..];
             var used: usize = 0;
@@ -3701,19 +3697,33 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 var high = false;
                 for (bytes) |byte| high = high or byte >= 0x80;
                 if (!high) continue;
-                const start = used;
-                for (bytes) |byte| {
-                    if (used + 2 > out.len) return error.CopyLineCapacity;
-                    if (byte < 0x80) {
-                        out[used] = byte;
-                        used += 1;
-                    } else {
-                        out[used] = 0xc0 | (byte >> 6);
-                        out[used + 1] = 0x80 | (byte & 0x3f);
-                        used += 2;
-                    }
+                switch (sql.encoding.convert(encoding, utf8_encoding, bytes, out[used..])) {
+                    .bytes => |result| {
+                        field.* = result;
+                        if (result.ptr == out[used..].ptr) used += result.len;
+                    },
+                    .failure => |failure| {
+                        if (failure.kind == .capacity) return error.CopyLineCapacity;
+                        if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                            var list: [64]u8 = undefined;
+                            var context: [512]u8 = undefined;
+                            const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
+                            const names = sql.encoding_names;
+                            const piece = bytes[@min(failure.at, bytes.len)..][0..@min(failure.len, bytes.len - @min(failure.at, bytes.len))];
+                            const builder = switch (failure.kind) {
+                                .untranslatable => db.copyRaise(error.UntranslatableCharacter).message("character with byte sequence {s} in encoding \"{s}\" has no equivalent in encoding \"{s}\"", .{ sql.encoding.byteList(piece, &list), names[failure.encoding], names[failure.target] }),
+                                .invalid => db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"{s}\": {s}", .{ names[failure.encoding], sql.encoding.byteList(piece, &list) }),
+                                else => db.copyRaise(error.UnsupportedStatement).message("conversion from {s} to UTF8 is not supported", .{names[encoding]}),
+                            };
+                            _ = builder.field(.context, text);
+                        }
+                        return switch (failure.kind) {
+                            .untranslatable => error.UntranslatableCharacter,
+                            .invalid => error.CharacterNotInRepertoire,
+                            else => error.UnsupportedStatement,
+                        };
+                    },
                 }
-                field.* = out[start..used];
             }
         }
 

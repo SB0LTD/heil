@@ -656,8 +656,10 @@ pub fn Keys(comptime config: types.Config) type {
                         const ascii = switch (n.input_ctype) {
                             .utf8 => false,
                             .c => true,
-                            .indeterminate => return false,
+                            // pg_c_utf8's mapping runs in the evaluator.
+                            .indeterminate, .builtin_utf8, .unicode_fast => return false,
                         };
+
                         if (!self.emit(pool, source, argument, depth, nesting + 1)) return false;
                         return self.push(.{ .tag = tag, .ty = .text, .arg = @intFromBool(ascii) });
                     },
