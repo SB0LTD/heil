@@ -36365,6 +36365,21 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn prepareStatement(self: *Self, source: []const u8, prepare: anytype, snap: Snapshot, mode: ParseMode) Error!void {
+            // PrepareQuery resolves the declared types first (42704).
+            var declared_unknown = false;
+            for (0..prepare.count) |position| declared_unknown = declared_unknown or prepare.types[position] == .unknown;
+            for (0..prepare.count) |position| if (prepare.types[position] == .unknown and prepare.typmods[position] < -1) {
+                const at: usize = @intCast(-2 - prepare.typmods[position]);
+                var end = at;
+                while (end < source.len and (std.ascii.isAlphanumeric(source[end]) or source[end] == '_' or source[end] == '$')) end += 1;
+                var lowered: [64]u8 = undefined;
+                const raw = source[at..end];
+                if (raw.len > lowered.len) return error.UnsupportedStatement;
+                const name = std.ascii.lowerString(lowered[0..raw.len], raw);
+                // A user type is outside PREPARE's declared types here.
+                if (self.catalog_objects.userTypeNameTaken(catalog_module.public_namespace, name, snap)) return error.UnsupportedStatement;
+                return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(at).raise();
+            };
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, prepare.name, &name);
@@ -36394,7 +36409,8 @@ pub fn Database(comptime config: Config) type {
                 };
             }
             var inferred: [config.statement_parameters]Type = undefined;
-            if (highest > prepare.count) {
+            // A declared `unknown` is inferred like an undeclared one.
+            if (highest > prepare.count or declared_unknown) {
                 for (0..highest) |position| inferred[position] = if (position < prepare.count) prepare.types[position] else .unknown;
                 params = .{ .count = highest, .inferred = inferred[0..highest] };
             }

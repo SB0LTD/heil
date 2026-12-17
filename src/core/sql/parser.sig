@@ -3489,6 +3489,22 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
                     if (prepare.count == config.statement_parameters) return self.over(.statement_parameters, error.SessionCapacity);
+                    // `unknown`: the type is inferred (parse_variable_parameters);
+                    // another bare word that is no built-in type keeps its
+                    // offset in a typmod below -1 for the engine to report
+                    // (typenameTypeId, 42704).
+                    if (self.current.kind == .word and !typeWord(self.current) and !(try self.catalogTypeAhead())) {
+                        const next = try self.peek();
+                        if (!(next.kind == .symbol and (next.symbol == .dot or next.symbol == .lbracket or next.symbol == .lparen))) {
+                            const unknown = types.keyword(self.current.raw(self.source), "unknown");
+                            prepare.types[prepare.count] = .unknown;
+                            prepare.typmods[prepare.count] = if (unknown) -1 else -2 - @as(i32, @intCast(self.current.start));
+                            try self.advance();
+                            prepare.count += 1;
+                            if (!try self.takeSymbol(.comma)) break;
+                            continue;
+                        }
+                    }
                     const spec = try self.typeName();
                     prepare.types[prepare.count] = spec.ty;
                     prepare.typmods[prepare.count] = spec.typmod;
