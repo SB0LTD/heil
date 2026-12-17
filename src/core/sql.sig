@@ -5977,6 +5977,30 @@ pub fn Database(comptime config: Config) type {
         /// CREATEDB (42501) and is otherwise 0A000; DROP finds no other
         /// database (3D000, a NOTICE with IF EXISTS) and cannot drop the
         /// open one (55006).
+        /// A statement that starts with CREATE, DROP or ALTER (its first
+        /// byte): only those are tried as database / access method
+        /// commands, so other statements pay nothing.
+        fn ddlLead(source: []const u8) bool {
+            for (source) |byte| switch (byte) {
+                ' ', '\t', '\n', '\r' => continue,
+                'c', 'C', 'd', 'D', 'a', 'A' => return true,
+                else => return false,
+            };
+            return false;
+        }
+
+        /// DROP ACCESS METHOD: the built-in methods are pinned (2BP01);
+        /// no other exists (42704, a NOTICE with IF EXISTS).
+        noinline fn dropAccessMethod(self: *Self, drop: P.DropAccessMethod, result: *Result) Error!void {
+            const name = drop.name.slice();
+            for (catalog_module.access_methods) |am| if (types.same(am.name, name))
+                return self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because it is required by the database system", .{am.name}).raise();
+            if (!drop.if_exists) return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name}).raise();
+            self.notice(.notice).message("access method \"{s}\" does not exist, skipping", .{name}).send();
+            result.clear(0);
+            result.command = .drop_access_method;
+        }
+
         noinline fn databaseCommand(self: *Self, command: P.DatabaseCommand, result: *Result) Error!void {
             const snap: Snapshot = .{ .csn = self.csn };
             switch (command) {
@@ -6031,8 +6055,9 @@ pub fn Database(comptime config: Config) type {
             if (tx.prepared) return error.ObjectNotInPrerequisiteState;
             // CREATE / DROP DATABASE the server's cluster did not take: this
             // store holds one database.
-            if (options.mode == .standard and self.dialect == .postgres and !options.@"resume") {
+            if (options.mode == .standard and self.dialect == .postgres and !options.@"resume" and ddlLead(source)) {
                 if (P.parseDatabaseCommand(source, .{ .dialect = .postgres }) catch null) |command| return self.databaseCommand(command, result);
+                if (P.parseDropAccessMethod(source) catch null) |drop| return self.dropAccessMethod(drop, result);
             }
             // Routine statements (B11 wave 3) have their own grammar.
             const routine = options.mode == .standard and R.classify(source) != null;

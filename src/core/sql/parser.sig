@@ -255,6 +255,30 @@ pub fn Parser(comptime config: types.Config) type {
             return command;
         }
 
+        pub const DropAccessMethod = struct { name: DatabaseName, if_exists: bool };
+
+        /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT]
+        /// (RemoveObjects of OBJECT_ACCESS_METHOD); null for any other
+        /// statement.
+        pub fn parseDropAccessMethod(source: []const u8) Error!?DropAccessMethod {
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = config.text_bytes };
+            if (!wordIs(source, try tokens.next(), "drop")) return null;
+            if (!wordIs(source, try tokens.next(), "access")) return null;
+            if (!wordIs(source, try tokens.next(), "method")) return error.Syntax;
+            var token = try tokens.next();
+            const if_exists = wordIs(source, token, "if");
+            if (if_exists) {
+                if (!wordIs(source, try tokens.next(), "exists")) return error.Syntax;
+                token = try tokens.next();
+            }
+            const name = try databaseName(source, token);
+            var end = try tokens.next();
+            if (wordIs(source, end, "cascade") or wordIs(source, end, "restrict")) end = try tokens.next();
+            if (end.kind == .symbol and end.symbol == .semicolon) end = try tokens.next();
+            if (end.kind != .end) return error.Syntax;
+            return .{ .name = name, .if_exists = if_exists };
+        }
+
         fn databaseName(source: []const u8, token: Token) Error!DatabaseName {
             const ident = try identToken(token, .standard);
             var name: DatabaseName = .{ .len = ident.len };
