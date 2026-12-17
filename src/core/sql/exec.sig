@@ -5150,6 +5150,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const Collector = struct {
                     query: *Query,
                     chain: *Chain,
+                    /// Values the level can still use (ProjectSet under a
+                    /// LIMIT is pulled no further): the producer stops there.
+                    limit: u64,
                     fn row(raw: *anyopaque, cell: *const V.Cell) Error!bool {
                         const state: *@This() = @ptrCast(@alignCast(raw));
                         const query = state.query;
@@ -5159,7 +5162,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (state.chain.tail == no_cell) state.chain.head = at else query.work.cells[state.chain.tail + 1] = .{ .integer = at };
                         state.chain.tail = at;
                         state.chain.length += 1;
-                        return true;
+                        return state.chain.length < state.limit;
                     }
                 };
                 const count = p.set_call_count;
@@ -5168,7 +5171,12 @@ pub fn Exec(comptime config: types.Config) type {
                 for (p.set_calls[0..count], 0..) |call, index| {
                     chains[index] = .{};
                     if (levels[index] != level) continue;
-                    var collector: Collector = .{ .query = self, .chain = &chains[index] };
+                    // At the top level each value makes at most one row, so
+                    // no call needs more values than rows are still wanted.
+                    // A routine's set runs whole (PostgreSQL materialises a
+                    // function's result, raising all its notices).
+                    const limit = if (level == top and self.pool.nodes[call].func != .routine) wanted - out.count else 0xffffffffffffffff;
+                    var collector: Collector = .{ .query = self, .chain = &chains[index], .limit = limit };
                     try setRows(inner, call, .{ .context = &collector, .row = Collector.row });
                     longest = @max(longest, chains[index].length);
                 }
