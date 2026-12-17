@@ -19366,8 +19366,11 @@ pub fn Binder(comptime config: types.Config) type {
             if (series == .partition_ancestors or series == .partition_tree) {
                 p.typmods[0] = ast.regclass_typmod;
                 // chooseScalarFunctionAlias: the OUT parameter's name, even
-                // under a table alias.
-                p.names[0] = literalName("relid");
+                // under a table alias. A select-list call lifted into FROM
+                // (bindCore: its alias is the call's own name) keeps the
+                // function's name, which its target column refers to.
+                const lifted = if (item.alias) |alias| alias.span.start == item.name.span.start and alias.span.len == item.name.span.len else false;
+                if (!lifted) p.names[0] = literalName("relid");
             }
             if (series == .partition_tree) {
                 try roomColumns(context, p, 4);
