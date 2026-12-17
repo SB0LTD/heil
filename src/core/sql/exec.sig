@@ -753,6 +753,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// pulls the recursive union lazily): the iteration stops there.
             cte_demand_id: u8 = B.no_cte,
             cte_demand: u64 = 0,
+            /// The grouping keys (bit i: key i) the grouping set being
+            /// aggregated omits: an ordered-set aggregate's direct argument
+            /// naming one is NULL there, as in the set's output row.
+            grouping_omitted: u64 = 0,
 
             const Windowing = struct { plan: *const B.Plan, window: *Window };
 
@@ -15018,6 +15022,19 @@ pub fn Exec(comptime config: types.Config) type {
             /// the group's first row), rows the aggregate ignores are
             /// dropped, the rest sorted (stable merge sort) by the keys,
             /// DISTINCT runs collapsed, and the fold runs in order.
+            /// Whether `id` is a column the current grouping set omits.
+            fn omittedKey(self: *const Query, p: *const B.Plan, id: u16) bool {
+                if (self.grouping_omitted == 0) return false;
+                const n = &self.pool.nodes[id];
+                if (n.kind != .column) return false;
+                for (p.keys[0..p.key_count], 0..) |key_id, key| {
+                    if (key >= 64 or (self.grouping_omitted >> @intCast(key)) & 1 == 0) continue;
+                    const k = &self.pool.nodes[key_id];
+                    if (k.kind == .column and k.level == n.level and k.relation == n.relation and k.column == n.column) return true;
+                }
+                return false;
+            }
+
             fn collectAggregate(self: *Query, p: *const B.Plan, agg: *const B.Agg, tuples: Tuples, order: u32, first: usize, end: usize, outer: ?*const E.Context) Error!V.Cell {
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
@@ -15045,7 +15062,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var direct_values: [24]V.Cell = undefined;
                 if (ordered_set) {
                     if (first < end) self.setTuple(p, &ctx, &tuple_rows, tuples, self.work.refs[order + first]);
-                    for (members[0..direct], 0..) |id, index| direct_values[index] = try E.eval(&ctx, id);
+                    for (members[0..direct], 0..) |id, index| direct_values[index] = if (self.omittedKey(p, id)) .null_value else try E.eval(&ctx, id);
                 }
                 const C = collect_module.Collect(config);
                 const hypothetical = @intFromEnum(agg.kind) >= @intFromEnum(ast.Agg.hypothetical_rank);
@@ -15748,6 +15765,8 @@ pub fn Exec(comptime config: types.Config) type {
                                 self.work.cells[keys + self.work.refs[order + first] * key_width + column]
                             else .null_value;
                         }
+                        self.grouping_omitted = ~mask;
+                        defer self.grouping_omitted = 0;
                         for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
                             self.work.cells[group_row + p.key_count + index] = if (p.aggregate_required[index]) try self.aggregate(p, agg, tuples, order, first, end, outer) else .null_value;
                         }
