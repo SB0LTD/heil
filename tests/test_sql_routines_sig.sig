@@ -623,6 +623,15 @@ fn failsWith(source: []const u8, wanted: anyerror, message: []const u8) !void {
     }
 }
 
+fn failsWithDetail(source: []const u8, wanted: anyerror, message: []const u8, detail: []const u8) !void {
+    try failsWith(source, wanted, message);
+    var result: DB.Result = .{};
+    if (db.execute(source, &result)) |_| return error.InvalidStatementAccepted else |err| {
+        const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+        try same(report.text(.detail), detail);
+    }
+}
+
 fn failsWithHint(source: []const u8, wanted: anyerror, message: []const u8, hint: []const u8) !void {
     try failsWith(source, wanted, message);
     var result: DB.Result = .{};
@@ -899,6 +908,24 @@ pub fn main() !void {
     try failsWith("SELECT stricttest(0)", error.NoDataFound, "query returned no rows");
     try expect("SELECT stricttest(1)", "1");
     try run("DROP FUNCTION stricttest(int)");
+    // plpgsql.print_strict_params and #print_strict_params: the DETAIL
+    // lists the variables the statement reads, or EXECUTE's USING values.
+    try run("SET plpgsql.print_strict_params TO true");
+    try run("CREATE FUNCTION strictp(n int) RETURNS int AS $$DECLARE x int; p1 int := 2; p3 text := 'it''s'; BEGIN SELECT a INTO STRICT x FROM generate_series(1, 3) a WHERE a > p1 + n OR p3 = 'x' /* p9 */; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictp(5)", error.NoDataFound, "query returned no rows", "parameters: n = '5', p1 = '2', p3 = 'it''s'");
+    try failsWithDetail("SELECT strictp(-2)", error.TooManyRows, "query returned more than one row", "parameters: n = '-2', p1 = '2', p3 = 'it''s'");
+    try expect("SELECT strictp(0)", "3");
+    try run("CREATE FUNCTION strictq(n int) RETURNS int AS $$DECLARE x int; BEGIN EXECUTE 'SELECT a FROM generate_series(1, 3) a WHERE a > $1 AND $2 IS NULL' USING n, NULL::text INTO STRICT x; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictq(1)", error.TooManyRows, "query returned more than one row", "parameters: $1 = '1', $2 = NULL");
+    try run("CREATE OR REPLACE FUNCTION strictq(n int) RETURNS int AS $$DECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, 3) a; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictq(1)", error.TooManyRows, "query returned more than one row", "");
+    try run("CREATE OR REPLACE FUNCTION strictp(n int) RETURNS int AS $$\n-- the body's own choice\n#print_strict_params off\nDECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, 3) a WHERE a > n; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictp(5)", error.NoDataFound, "query returned no rows", "");
+    try run("RESET plpgsql.print_strict_params");
+    try run("CREATE OR REPLACE FUNCTION strictp(n int) RETURNS int AS $$#print_strict_params on\nDECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, 3) a WHERE a > n; RETURN x; END$$ LANGUAGE plpgsql");
+    try failsWithDetail("SELECT strictp(5)", error.NoDataFound, "query returned no rows", "parameters: n = '5'");
+    try run("DROP FUNCTION strictp(int)");
+    try run("DROP FUNCTION strictq(int)");
     // infinite_recurse: the stack depth guard's 54001.
     try run("CREATE FUNCTION infinite_recurse() RETURNS int AS 'SELECT infinite_recurse()' LANGUAGE sql");
     try failsWith("SELECT infinite_recurse()", error.StackDepthExceeded, "stack depth limit exceeded");

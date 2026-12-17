@@ -2843,6 +2843,9 @@ pub fn Routines(comptime config: types.Config) type {
                 routine_index: ?usize = null,
                 routine_oid: u32 = 0,
                 current: Current = .{},
+                /// `#print_strict_params on|off` of the body (null: the
+                /// plpgsql.print_strict_params setting decides).
+                print_strict: ?bool = null,
 
                 /// Validates (`check`) or runs the routine body.
                 pub fn execute(self: *Self, mode: Mode) Error!void {
@@ -2856,7 +2859,7 @@ pub fn Routines(comptime config: types.Config) type {
                 }
 
                 fn executeBody(self: *Self, mode: Mode) Error!void {
-                    self.cursor = try Cursor.init(self.source, 0);
+                    self.cursor = try Cursor.init(self.source, self.compileOptions());
                     const name = try self.label();
                     if (!self.cursor.is("declare") and !self.cursor.is("begin")) return error.Syntax;
                     const signal = try self.block(mode, name, true);
@@ -4968,12 +4971,138 @@ pub fn Routines(comptime config: types.Config) type {
 
                 /// STRICT INTO with no row (P0002) or several (P0003): the
                 /// statement form adds exec_stmt_execsql's HINT, EXECUTE none.
-                noinline fn strictFailure(self: *Self, err: Error, hint: bool) Error {
+                noinline fn strictFailure(self: *Self, err: Error, hint: bool, params: StrictParams) Error {
                     var diag: Diagnostics = .{ .active = true, .err = err, .state = if (err == error.NoDataFound) "P0002".* else "P0003".* };
                     setText(&diag.message, if (err == error.NoDataFound) "query returned no rows" else "query returned more than one row");
                     if (hint) setText(&diag.hint, "Make sure the query returns a single row, or use LIMIT 1.");
+                    if (self.print_strict orelse self.host.routinePrintStrictParams()) try self.strictDetail(params, &diag.detail);
                     self.host.routineRaise(&diag);
                     return err;
+                }
+
+                /// The parameters a STRICT failure's DETAIL lists: the
+                /// variables a static statement reads (the text outside
+                /// INTO), or the USING values of an EXECUTE.
+                const StrictParams = union(enum) {
+                    static: struct { begin: usize, end: usize, into_start: usize, into_end: usize },
+                    dynamic: struct { frame: *Frame, count: usize },
+                };
+
+                /// The compiler options before the body (pl_comp.c's
+                /// `#option`): `#print_strict_params on|off` is kept,
+                /// `#variable_conflict ...` and `#option dump` are accepted.
+                /// The offset after them.
+                fn compileOptions(self: *Self) usize {
+                    const text = self.source;
+                    var at: usize = 0;
+                    while (true) {
+                        while (at < text.len and std.ascii.isWhitespace(text[at])) at += 1;
+                        if (at + 1 < text.len and text[at] == '-' and text[at + 1] == '-') {
+                            while (at < text.len and text[at] != '\n') at += 1;
+                            continue;
+                        }
+                        if (at >= text.len or text[at] != '#') return at;
+                        const word_at = at + 1;
+                        var end = word_at;
+                        while (end < text.len and (types.letter(text[end]) or text[end] == '_')) end += 1;
+                        const word = text[word_at..end];
+                        at = end;
+                        while (at < text.len and (text[at] == ' ' or text[at] == '\t')) at += 1;
+                        var value_end = at;
+                        while (value_end < text.len and (types.letter(text[value_end]) or text[value_end] == '_')) value_end += 1;
+                        const value = text[at..value_end];
+                        if (types.same(word, "print_strict_params")) {
+                            if (types.same(value, "on")) self.print_strict = true else if (types.same(value, "off")) self.print_strict = false else return word_at - 1;
+                        } else if (!types.same(word, "variable_conflict") and !types.same(word, "option")) return word_at - 1;
+                        at = value_end;
+                    }
+                }
+
+                /// exec_get_query_params / format_preparedparamsdata_err:
+                /// `parameters: name = 'value', ...` (quotes doubled, NULL
+                /// bare), in declaration order.
+                fn strictDetail(self: *Self, params: StrictParams, out: *V.Text) Error!void {
+                    var writer: std.Io.Writer = .fixed(&out.bytes);
+                    const text_column: V.Column = .{ .data_type = .text };
+                    var listed: usize = 0;
+                    switch (params) {
+                        .static => |s| {
+                            const variables = &self.frame.variables;
+                            for (0..variables.count) |index| {
+                                const name = variables.items[index].name.slice();
+                                // An inner declaration hides an outer one.
+                                var hidden = false;
+                                for (index + 1..variables.count) |later| {
+                                    if (types.same(variables.items[later].name.slice(), name)) hidden = true;
+                                }
+                                if (hidden or name.len == 0) continue;
+                                const span = identifierIn(self.source, s.begin, s.into_start, name) orelse identifierIn(self.source, s.into_end, s.end, name) orelse continue;
+                                const cell = try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, &text_column);
+                                writeParam(&writer, listed, name, cell);
+                                listed += 1;
+                            }
+                        },
+                        .dynamic => |d| {
+                            for (0..d.count) |index| {
+                                var name_bytes: [8]u8 = undefined;
+                                const name = std.fmt.bufPrint(&name_bytes, "${d}", .{index + 1}) catch unreachable;
+                                const cell = try self.host.routineEvaluate(d.frame, name, 0, name.len, &text_column);
+                                writeParam(&writer, listed, name, cell);
+                                listed += 1;
+                            }
+                        },
+                    }
+                    out.len = if (listed == 0) 0 else writer.end;
+                }
+
+                fn writeParam(writer: *std.Io.Writer, listed: usize, name: []const u8, cell: V.Cell) void {
+                    writer.writeAll(if (listed == 0) "parameters: " else ", ") catch return;
+                    writer.print("{s} = ", .{name}) catch return;
+                    if (cell != .text) {
+                        writer.writeAll("NULL") catch return;
+                        return;
+                    }
+                    writer.writeByte('\'') catch return;
+                    for (cell.text.slice()) |byte| {
+                        if (byte == '\'') writer.writeByte('\'') catch return;
+                        writer.writeByte(byte) catch return;
+                    }
+                    writer.writeByte('\'') catch return;
+                }
+
+                /// The first unqualified identifier `name` in source[start..end]
+                /// outside literals, quoted names and comments.
+                fn identifierIn(source: []const u8, start: usize, end: usize, name: []const u8) ?Span {
+                    var at = start;
+                    while (at < end) {
+                        const byte = source[at];
+                        if (byte == '\'' or byte == '"') {
+                            at += 1;
+                            while (at < end and source[at] != byte) at += 1;
+                            at += 1;
+                        } else if (byte == '-' and at + 1 < end and source[at + 1] == '-') {
+                            while (at < end and source[at] != '\n') at += 1;
+                        } else if (byte == '/' and at + 1 < end and source[at + 1] == '*') {
+                            at += 2;
+                            while (at + 1 < end and !(source[at] == '*' and source[at + 1] == '/')) at += 1;
+                            at += 2;
+                        } else if (byte == '$' and at + 1 < end and !types.digit(source[at + 1])) {
+                            // A dollar quote: $tag$ ... $tag$.
+                            var tag_end = at + 1;
+                            while (tag_end < end and source[tag_end] != '$') tag_end += 1;
+                            const tag = source[at..@min(tag_end + 1, end)];
+                            at = tag_end + 1;
+                            while (at < end and !std.mem.startsWith(u8, source[at..end], tag)) at += 1;
+                            at += tag.len;
+                        } else if (types.letter(byte) or byte == '_') {
+                            var word_end = at;
+                            while (word_end < end and (types.letter(source[word_end]) or types.digit(source[word_end]) or source[word_end] == '_' or source[word_end] == '$')) word_end += 1;
+                            const qualified = at > 0 and source[at - 1] == '.';
+                            if (!qualified and types.same(source[at..word_end], name)) return .{ .start = at, .end = word_end };
+                            at = word_end;
+                        } else at += 1;
+                    }
+                    return null;
                 }
 
                 noinline fn assertFailed(self: *Self, message: ?Span) Error {
@@ -5114,20 +5243,20 @@ pub fn Routines(comptime config: types.Config) type {
                         self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
                         return .normal;
                     }
-                    return self.intoStatement(text, strict, targets[0..target_count]);
+                    return self.intoStatement(text, strict, targets[0..target_count], .{ .static = .{ .begin = begin, .end = end, .into_start = into_start.?, .into_end = into_end } });
                 }
 
                 /// sqlStatement's INTO: its row capture (columns x ~220
                 /// bytes) stays off the frame of every statement without one,
                 /// which nested calls and triggers run under.
-                noinline fn intoStatement(self: *Self, text: []const u8, strict: bool, targets: []const Target) Error!Signal {
+                noinline fn intoStatement(self: *Self, text: []const u8, strict: bool, targets: []const Target, params: StrictParams) Error!Signal {
                     const target_count = targets.len;
                     var capture: Capture = .{};
                     const rows = try self.spiStatement(self.frame, text, &capture);
                     self.frame.row_count = rows;
                     self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
-                    if (strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false);
-                    if (strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, true);
+                    if (strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false, params);
+                    if (strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, true, params);
                     const lone = targets[0];
                     // A composite variable takes the columns as its fields
                     // even from one record column (records lane: PostgreSQL
@@ -5251,8 +5380,9 @@ pub fn Routines(comptime config: types.Config) type {
                     self.frame.row_count = rows;
                     if (parts.into) {
                         if (capture.count == 0) return error.Syntax;
-                        if (parts.strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false);
-                        if (parts.strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, false);
+                        const params: StrictParams = .{ .dynamic = .{ .frame = &frame, .count = parts.using_count } };
+                        if (parts.strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false, params);
+                        if (parts.strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, false, params);
                         for (parts.targets[0..parts.target_count], 0..) |place, index| {
                             const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
                             try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);

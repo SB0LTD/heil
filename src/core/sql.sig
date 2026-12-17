@@ -36306,6 +36306,18 @@ pub fn Database(comptime config: Config) type {
             return self.raisedState();
         }
 
+        /// plpgsql.print_strict_params (default off): a STRICT INTO
+        /// failure's DETAIL lists the statement's parameters.
+        pub fn routinePrintStrictParams(self: *Self) bool {
+            var buffer: [16]u8 = undefined;
+            const length = self.settingText(self.routine_slot, "plpgsql.print_strict_params", &buffer) catch return false;
+            const value = buffer[0..length];
+            inline for (.{ "on", "true", "t", "yes", "y", "1" }) |word| {
+                if (types.keyword(value, word)) return true;
+            }
+            return false;
+        }
+
         /// plpgsql.check_asserts (default on): off skips ASSERT.
         pub fn routineCheckAsserts(self: *Self) bool {
             var buffer: [16]u8 = undefined;
