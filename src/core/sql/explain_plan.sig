@@ -34,6 +34,7 @@ const ast = @import("ast.sig");
 const storage = @import("storage.sig");
 const binder_module = @import("binder.sig");
 const lexer = @import("lexer.sig");
+const join_hash = @import("join_hash.sig");
 const activity = @import("activity.sig");
 const planner = @import("planner.sig");
 const catalog_objects = @import("catalog_objects.sig");
@@ -45,6 +46,7 @@ pub fn Explain(comptime config: types.Config) type {
     const A = ast.Ast(config);
     const B = binder_module.Binder(config);
     const group_relation = ast.groupRelation(config);
+    const JHP = join_hash.Probes(config);
     const max_plans = 64;
     const max_items = @min(config.relations, 32);
     return struct {
@@ -154,6 +156,11 @@ pub fn Explain(comptime config: types.Config) type {
             one_time_filter,
             subplans_removed,
             run_condition,
+            /// Grouping sets, one key line per set (a HashAggregate's sets,
+            /// or a GroupAggregate sorting again for every set after the
+            /// first): renderSets.
+            hash_sets,
+            sort_sets,
 
             fn text(self: Label) []const u8 {
                 return switch (self) {
@@ -170,6 +177,7 @@ pub fn Explain(comptime config: types.Config) type {
                     .one_time_filter => "One-Time Filter: ",
                     .subplans_removed => "Subplans Removed: ",
                     .run_condition => "Run Condition: ",
+                    .hash_sets, .sort_sets => "",
                 };
             }
         };
@@ -1470,7 +1478,7 @@ pub fn Explain(comptime config: types.Config) type {
             } else {
                 // Subqueries first: their costs feed this block's planner.
                 try self.prepareChildren(plan_id);
-                result = try self.planJoin(plan_id);
+                result = try self.realJoin(plan_id);
             }
             const upper = try self.planUpper(plan_id, result);
             // SS_attach_initplans: the MIN/MAX InitPlans hang on the
@@ -1485,7 +1493,7 @@ pub fn Explain(comptime config: types.Config) type {
         fn prepareChildren(self: *Self, plan_id: u16) Error!void {
             const p = self.plan(plan_id);
             for (p.sources[0..@min(p.source_count, max_items)]) |*s| {
-                if (s.plan == none or s.plan >= max_plans or s.family) continue;
+                if (s.plan == none or s.plan >= max_plans) continue;
                 // A recursive self-reference: its union is being planned.
                 if (self.planning & (@as(u64, 1) << @intCast(s.plan)) != 0) continue;
                 if (self.flattenable(s)) {
@@ -1535,7 +1543,680 @@ pub fn Explain(comptime config: types.Config) type {
             special_on: [planner.max_specials]Ref = undefined,
         };
 
-        noinline fn planJoin(self: *Self, plan_id: u16) Error!Planned {
+        // ---- the executor's join tree (exec joinFromBody / joinGeneral) ----
+
+        /// A planned join input: its node and row estimate.
+        const RealItem = struct { out: u16, rows: f64 };
+
+        const max_conjuncts = 48;
+        const never_stage: u16 = 0xffff;
+
+        /// WHERE's conjuncts in evaluation order, each with the join stage
+        /// that first evaluates it and whether a node already prints it.
+        const Conjuncts = struct {
+            ids: [max_conjuncts]u16 = undefined,
+            stage: [max_conjuncts]u16 = undefined,
+            used: [max_conjuncts]bool = undefined,
+            count: usize = 0,
+
+            fn add(self: *Conjuncts, ex: *const Self, root: u16) Error!void {
+                if (root == none) return;
+                const n = ex.nd(root);
+                if (n.kind == .and_op) {
+                    try self.add(ex, n.a);
+                    return self.add(ex, n.b);
+                }
+                if (self.count == max_conjuncts) return error.StatementTooComplex;
+                self.ids[self.count] = root;
+                self.stage[self.count] = never_stage;
+                self.used[self.count] = false;
+                self.count += 1;
+            }
+        };
+
+        /// exec availableWithin(id, 0, stage, false): an expression the
+        /// executor may judge once items 0..stage are joined (pure
+        /// comparisons over columns and literals).
+        fn availableAt(self: *const Self, id: u16, stage: usize) bool {
+            if (id == none) return true;
+            const n = self.nd(id);
+            return switch (n.kind) {
+                .row_compare => blk: {
+                    if (n.a != none) break :blk self.availableAt(n.a, stage);
+                    var item = n.b;
+                    while (item != none) : (item = self.nd(item).next) {
+                        const pair = self.nd(item);
+                        if (!self.availableAt(pair.a, stage) or !self.availableAt(pair.b, stage)) break :blk false;
+                    }
+                    break :blk true;
+                },
+                .row_constructor, .row_in => blk: {
+                    var item = n.b;
+                    while (item != none) : (item = self.nd(item).next) if (!self.availableAt(item, stage)) break :blk false;
+                    break :blk true;
+                },
+                .column, .catalog_tableoid => n.level == 0 and n.relation <= stage,
+                .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => true,
+                .binary => switch (n.op) {
+                    .eq, .ne, .lt, .le, .gt, .ge => self.availableAt(n.a, stage) and self.availableAt(n.b, stage),
+                    else => false,
+                },
+                .and_op, .or_op => self.availableAt(n.a, stage) and self.availableAt(n.b, stage),
+                .not_op, .test_op => self.availableAt(n.a, stage),
+                .in_list => blk: {
+                    if (!self.availableAt(n.a, stage)) break :blk false;
+                    var item = n.b;
+                    while (item != none) : (item = self.nd(item).next) if (!self.availableAt(item, stage)) break :blk false;
+                    break :blk true;
+                },
+                .like => blk: {
+                    if (n.op == .regex_match or n.c != none) break :blk false;
+                    if (!self.availableAt(n.a, stage)) break :blk false;
+                    const pattern = self.nd(n.b);
+                    if (pattern.kind != .text_literal or pattern.text.len > 256) break :blk false;
+                    var decoded: [256]u8 = undefined;
+                    lexer.decodeQuoted(self.source, pattern.text, &decoded);
+                    var trailing: usize = 0;
+                    while (trailing < pattern.text.len and decoded[pattern.text.len - 1 - trailing] == '\\') trailing += 1;
+                    break :blk trailing % 2 == 0;
+                },
+                else => false,
+            };
+        }
+
+        /// exec prefixJoinsSafe: probes and ON clauses that cannot fail.
+        fn prefixSafe(self: *const Self, p: *const B.Plan) bool {
+            for (p.sources[1..p.source_count]) |*s| {
+                if (s.probe != none and !self.operandSafe(s.probe)) return false;
+                if (!self.onSafe(s.on)) return false;
+            }
+            return true;
+        }
+
+        fn operandSafe(self: *const Self, id: u16) bool {
+            const n = self.nd(id);
+            return n.kind == .int_literal or (n.kind == .column and n.level == 0 and (n.ty == .int2 or n.ty == .int4 or n.ty == .int8 or n.ty == .oid));
+        }
+
+        fn onSafe(self: *const Self, id: u16) bool {
+            if (id == none) return true;
+            const n = self.nd(id);
+            if (n.kind == .and_op or n.kind == .or_op) return self.onSafe(n.a) and self.onSafe(n.b);
+            if (n.kind == .in_list) {
+                const column = self.nd(n.a);
+                if (column.kind != .column or column.level != 0) return false;
+                var item = n.b;
+                while (item != none) : (item = self.nd(item).next) switch (self.nd(item).kind) {
+                    .int_literal, .text_literal, .bool_literal => {},
+                    else => return false,
+                };
+                return true;
+            }
+            if (n.kind != .binary) return false;
+            return switch (n.op) {
+                .eq, .ne, .lt, .le, .gt, .ge => self.operandSafe(n.a) and self.operandSafe(n.b),
+                else => false,
+            };
+        }
+
+        /// A conjunct the executor's hash join takes as a key between item
+        /// `stage` and the items before it (join_hash keyPair).
+        fn hashKey(self: *const Self, id: u16, stage: usize) bool {
+            var keys: join_hash.Keys = .{};
+            return JHP.collect(self.pool, id, stage, &keys);
+        }
+
+        /// exec hashJoinKeys: where item `stage`'s hash keys come from (the
+        /// ON clause, or WHERE for an inner join in a block without outer
+        /// joins); null without keys.
+        fn hashKeyRoot(self: *const Self, p: *const B.Plan, stage: usize) ?u16 {
+            const s = &p.sources[stage];
+            var keys: join_hash.Keys = .{};
+            if (s.on != none and JHP.collect(self.pool, s.on, stage, &keys)) return s.on;
+            if (s.join != .inner and s.join != .cross) return null;
+            for (p.sources[0..p.source_count]) |*item| if (item.join == .left or item.join == .right or item.join == .full) return null;
+            if (whereOf(p) == none or !JHP.infallible(self.pool, s.on, 0)) return null;
+            keys = .{};
+            if (JHP.collect(self.pool, whereOf(p), stage, &keys)) return whereOf(p);
+            return null;
+        }
+
+        /// exec relEstimate.
+        fn relEstimate(self: *const Self, index: usize) f64 {
+            const table = &self.tables[index];
+            const rows: f64 = @floatFromInt(table.row_used);
+            var sized = table.heap_layout & 0x80 != 0;
+            for (table.indexes[0..table.index_count]) |*entry| if (!entry.unique and rows > 0) {
+                sized = true;
+            };
+            if (sized) return rows;
+            var width: f64 = 0;
+            for (table.columns[0..table.column_count]) |*column| {
+                const info = types.typeInfo(column.data_type);
+                width += if (info.len > 0) @as(f64, @floatFromInt(info.len)) else if (column.typmod > 4 and (column.data_type == .varchar or column.data_type == .bpchar)) blk: {
+                    const max: f64 = @floatFromInt(column.typmod - 4);
+                    break :blk if (max <= 32) max + 1 else 32 + (max - 32) / 2 + 1;
+                } else 32;
+            }
+            const density = @floor(8168.0 / (width + 28.0));
+            const pages = @max(10.0, @ceil(rows / @max(1.0, density)));
+            return density * pages;
+        }
+
+        /// exec crossTable.
+        fn crossTable(self: *const Self, s: *const B.Source) ?usize {
+            if (s.table) |index| return index;
+            if (s.plan == none or s.view != null or s.cte != B.no_cte) return null;
+            const w = self.plan(s.plan);
+            if (w.source_count != 1 or whereOf(w) != none or w.grouped or w.set_op != .none or w.values != none or w.function != none or w.correlated) return null;
+            const inner = &w.sources[0];
+            if (inner.plan != none or inner.view != null or inner.cte != B.no_cte or inner.sample_method != 0 or inner.lateral) return null;
+            return inner.table;
+        }
+
+        /// exec crossOuterSecond: a chain of plain cross joins whose second
+        /// table is estimated larger runs it outside the first.
+        fn crossOuterSecond(self: *const Self, p: *const B.Plan) bool {
+            if (p.source_count < 2 or whereOf(p) != none or p.correlated) return false;
+            for (p.sources[0..p.source_count], 0..) |*s, index| {
+                if (self.crossTable(s) == null or s.sample_method != 0 or s.lateral or s.on != none or s.group_end != none) return false;
+                if (index != 0 and (s.join != .cross and s.join != .inner)) return false;
+                if (s.probe != none or s.index_probe != none) return false;
+            }
+            return self.relEstimate(self.crossTable(&p.sources[1]).?) > self.relEstimate(self.crossTable(&p.sources[0]).?);
+        }
+
+        fn joinType(kind: ast.JoinKind) planner.JoinType {
+            return switch (kind) {
+                .left => .left,
+                .right => .right,
+                .full => .full,
+                else => .inner,
+            };
+        }
+
+        /// The conjunct of `root` one of whose sides is node `side`.
+        fn conjunctWith(self: *const Self, root: u16, side: u16) u16 {
+            if (root == none or side == none) return none;
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                const a = self.conjunctWith(n.a, side);
+                return if (a != none) a else self.conjunctWith(n.b, side);
+            }
+            if (root == side or n.a == side or n.b == side) return root;
+            return none;
+        }
+
+        /// An index condition's ref: an equality whose indexed column
+        /// (of item `item`) stands on the right prints commuted.
+        fn condRef(self: *const Self, plan_id: u16, c: u16, item: usize) Ref {
+            const n = self.nd(c);
+            if (n.kind == .binary and n.op == .eq) {
+                const a = self.nd(n.a);
+                const b = self.nd(n.b);
+                const a_own = a.kind == .column and a.level == 0 and a.relation == item;
+                const b_own = b.kind == .column and b.level == 0 and b.relation == item;
+                if (b_own and !a_own) return .{ .node = c, .plan = plan_id | 0x4000 };
+            }
+            return .{ .node = c, .plan = plan_id };
+        }
+
+        fn useConjunct(cs: *Conjuncts, id: u16) void {
+            for (cs.ids[0..cs.count], 0..) |c, i| if (c == id) {
+                cs.used[i] = true;
+            };
+        }
+
+        /// Whether conjunct `id` is one the binder's index path bounds
+        /// (Source.index): it compares a key element with one of the
+        /// path's bounds, is its IN list, or tests a leading element for
+        /// NULL.
+        fn indexBound(self: *const Self, path: *const B.IndexPath, table: *const S.Table, item: usize, id: u16) bool {
+            const n = self.nd(id);
+            if (id == path.list or id == path.primary_list) return true;
+            const bounds = [_]u16{ path.low, path.high };
+            for (bounds) |b| if (b != none and (n.a == b or n.b == b)) return true;
+            if (path.which == B.no_index or path.which >= table.index_count) return false;
+            const index = &table.indexes[path.which];
+            for (0..@min(path.eq_count, index.key_count)) |i| {
+                const e = path.eq[i];
+                if (e != none) {
+                    if (n.a == e or n.b == e) return true;
+                } else if (n.kind == .test_op) {
+                    const c = self.nd(n.a);
+                    if (c.kind == .column and c.level == 0 and c.relation == item and c.column == index.keys[i]) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Pushes the unprinted conjuncts of stage `stage` (all stages:
+        /// never_stage) and marks them printed.
+        fn pushStage(self: *Self, cs: *Conjuncts, plan_id: u16, stage: u16) Error!void {
+            for (cs.ids[0..cs.count], 0..) |c, i| {
+                if (cs.used[i] or (stage != never_stage and cs.stage[i] != stage)) continue;
+                cs.used[i] = true;
+                try self.pushRef(.{ .node = c, .plan = plan_id });
+            }
+        }
+
+        fn stageSel(self: *Self, cs: *const Conjuncts, plan_id: u16, stage: u16) f64 {
+            var sel: f64 = 1;
+            for (cs.ids[0..cs.count], 0..) |c, i| if (cs.stage[i] == stage) {
+                sel *= self.clauseSel(plan_id, c);
+            };
+            return sel;
+        }
+
+        /// FROM item `item` as exec sourceRows reads it. `stage_filter`:
+        /// WHERE conjuncts of that stage print as the scan's Filter (the
+        /// first item, whose rows are judged as they are read).
+        fn realScan(self: *Self, plan_id: u16, item: usize, cs: *Conjuncts, stage_filter: bool) Error!RealItem {
+            const p = self.plan(plan_id);
+            const s = &p.sources[item];
+            const name: u8 = if (plan_id < max_plans and item < max_items) self.refname[plan_id][item] else 0xff;
+            const stage: u16 = @intCast(item);
+            const width = 4 * @as(f64, @floatFromInt(p.count));
+            if (s.table) |t| {
+                const table = &self.tables[t];
+                var rows = self.tableInfo(t).tuples;
+                var kind: Kind = .seq_scan;
+                var index: u16 = none;
+                var conds_start = self.ref_count;
+                if (s.sample_method != 0) {
+                    kind = .sample_scan;
+                } else if (s.key != none) {
+                    // WHERE fixes the primary key: one lookup.
+                    kind = .index_scan;
+                    index = pkey_index;
+                    const c = self.conjunctWith(whereOf(p), s.key);
+                    if (c != none) {
+                        useConjunct(cs, c);
+                        try self.pushRef(self.condRef(plan_id, c, item));
+                    }
+                    rows = 1;
+                } else if (s.index.primary_list != none and table.primary_column != null) {
+                    kind = .bitmap_heap_scan;
+                    index = pkey_index;
+                } else if (s.index.which != B.no_index and S.hasIndexHash(table, s.index.which) and table.indexes[s.index.which].hash == s.index.hash) {
+                    kind = if (s.index.hash) .index_scan else .bitmap_heap_scan;
+                    index = @as(u16, s.index.which);
+                }
+                if (kind == .bitmap_heap_scan or (kind == .index_scan and index != pkey_index)) {
+                    conds_start = self.ref_count;
+                    for (cs.ids[0..cs.count], 0..) |c, i| {
+                        if (cs.used[i] or !self.indexBound(&s.index, table, item, c)) continue;
+                        cs.used[i] = true;
+                        try self.pushRef(self.condRef(plan_id, c, item));
+                        rows *= self.clauseSel(plan_id, c);
+                    }
+                }
+                const conds_end = self.ref_count;
+                const out = try self.newOut(.{ .kind = kind, .name = name, .table = t, .index = index, .rows = rows, .width = width, .item_plan = plan_id, .item = @intCast(item) });
+                if (kind == .bitmap_heap_scan) {
+                    if (conds_end != conds_start) self.addProp(out, .{ .label = .recheck_cond, .start = conds_start, .len = conds_end - conds_start });
+                    const child = try self.newOut(.{ .kind = .bitmap_index_scan, .table = t, .index = index, .rows = rows, .item_plan = plan_id, .item = @intCast(item) });
+                    if (conds_end != conds_start) self.addProp(child, .{ .label = .index_cond, .start = conds_start, .len = conds_end - conds_start });
+                    self.outs[out].first = child;
+                } else if (kind == .index_scan) {
+                    if (conds_end != conds_start) self.addProp(out, .{ .label = .index_cond, .start = conds_start, .len = conds_end - conds_start });
+                }
+                if (stage_filter) {
+                    rows *= self.stageSel(cs, plan_id, stage);
+                    const start = self.ref_count;
+                    try self.pushStage(cs, plan_id, stage);
+                    self.propFrom(out, .filter, start, false);
+                }
+                self.outs[out].rows = planner.clampRows(rows);
+                return .{ .out = out, .rows = self.outs[out].rows };
+            }
+            var kind: Kind = .function_scan;
+            var rows: f64 = 1000;
+            var first: u16 = none;
+            if (s.cte != B.no_cte) {
+                kind = .cte_scan;
+            } else if (s.view == null and s.plan != none and s.plan < max_plans and self.planned[s.plan] != none) {
+                const cp = self.plan(s.plan);
+                const child = self.planned[s.plan];
+                rows = self.outs[child].rows;
+                kind = if (cp.function != none) .function_scan else if (cp.values != none) .values_scan else .subquery_scan;
+                // A VALUES list / function is read by the scan itself.
+                if (kind == .subquery_scan) first = child;
+            }
+            const scan_name = if (kind == .values_scan) (self.valuesName(plan_id, item) orelse name) else name;
+            const out = try self.newOut(.{ .kind = kind, .name = scan_name, .rows = rows, .width = width, .item_plan = plan_id, .item = @intCast(item), .first = first, .full_tlist = true });
+            if (stage_filter) {
+                rows *= self.stageSel(cs, plan_id, stage);
+                const start = self.ref_count;
+                try self.pushStage(cs, plan_id, stage);
+                // show_scan_qual: a Subquery Scan always qualifies.
+                self.propFrom(out, .filter, start, kind == .subquery_scan);
+            }
+            self.outs[out].rows = planner.clampRows(rows);
+            return .{ .out = out, .rows = self.outs[out].rows };
+        }
+
+        /// The inner side of a probing nested loop (exec joinFromBody): the
+        /// primary key looked up, or an ordered index's equal keys walked,
+        /// per outer row.
+        fn probeScan(self: *Self, plan_id: u16, item: usize, index: u16, probe: u16) Error!RealItem {
+            const p = self.plan(plan_id);
+            const s = &p.sources[item];
+            const t = s.table.?;
+            const name: u8 = if (plan_id < max_plans and item < max_items) self.refname[plan_id][item] else 0xff;
+            const out = try self.newOut(.{ .kind = .index_scan, .name = name, .table = t, .index = index, .rows = 1, .width = 4 * @as(f64, @floatFromInt(p.count)), .item_plan = plan_id, .item = @intCast(item) });
+            const c = self.conjunctWith(s.on, probe);
+            if (c != none) {
+                const start = self.ref_count;
+                try self.pushRef(self.condRef(plan_id, c, item));
+                self.propFrom(out, .index_cond, start, false);
+            }
+            return .{ .out = out, .rows = 1 };
+        }
+
+        /// The conjuncts of `root` other than `skip` (or key conjuncts of
+        /// `key_stage` when it is not never_stage), as a property.
+        fn pushOther(self: *Self, plan_id: u16, root: u16, skip: u16, key_stage: u16, keys: *usize) Error!void {
+            if (root == none) return;
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                try self.pushOther(plan_id, n.a, skip, key_stage, keys);
+                return self.pushOther(plan_id, n.b, skip, key_stage, keys);
+            }
+            if (root == skip) return;
+            if (key_stage != never_stage and keys.* < join_hash.key_capacity and self.hashKey(root, key_stage)) return;
+            try self.pushRef(.{ .node = root, .plan = plan_id });
+        }
+
+        fn pushKeys(self: *Self, plan_id: u16, root: u16, stage: usize, keys: *usize, cs: ?*Conjuncts) Error!void {
+            if (root == none) return;
+            const n = self.nd(root);
+            if (n.kind == .and_op) {
+                try self.pushKeys(plan_id, n.a, stage, keys, cs);
+                return self.pushKeys(plan_id, n.b, stage, keys, cs);
+            }
+            if (keys.* >= join_hash.key_capacity or !self.hashKey(root, stage)) return;
+            keys.* += 1;
+            if (cs) |list| useConjunct(list, root);
+            try self.pushRef(.{ .node = root, .plan = plan_id });
+        }
+
+        /// One stage of exec joinFromBody: `outer` joined to item `stage`.
+        fn realStage(self: *Self, plan_id: u16, stage: usize, outer: RealItem, cs: *Conjuncts, swapped: bool) Error!RealItem {
+            const p = self.plan(plan_id);
+            const s = &p.sources[stage];
+            const st: u16 = @intCast(stage);
+            const join = joinType(s.join);
+            const width = 4 * @as(f64, @floatFromInt(p.count));
+            const index_probing = s.probe == none and s.index_probe != none and s.table != null and S.hasIndexTree(&self.tables[s.table.?], s.probe_index);
+            const probing = s.probe != none or index_probing;
+            var inner: RealItem = undefined;
+            var probe_node: u16 = none;
+            if (probing) {
+                probe_node = if (s.probe != none) s.probe else s.index_probe;
+                inner = try self.probeScan(plan_id, stage, if (s.probe != none) pkey_index else @as(u16, s.probe_index), probe_node);
+            } else inner = try self.realScan(plan_id, stage, cs, false);
+            const key_root: ?u16 = if (probing) null else self.hashKeyRoot(p, stage);
+            // exec: hashed when the stage has keys, at least two outer rows
+            // and outer x inner >= join_hash.min_pairs (estimated here; the
+            // executor decides on the real counts).
+            const hashed = key_root != null and outer.rows >= 2 and outer.rows * inner.rows >= @as(f64, @floatFromInt(join_hash.min_pairs));
+            var rows = outer.rows * inner.rows * self.stageSel(cs, plan_id, st);
+            if (s.on != none) rows *= self.clauseSel(plan_id, s.on);
+            if (probing) rows = outer.rows * self.stageSel(cs, plan_id, st);
+            if (join == .left or join == .full) rows = @max(rows, outer.rows);
+            rows = planner.clampRows(rows);
+            const out = try self.newOut(.{ .kind = if (hashed) .hash_join else .nest_loop, .join = join, .rows = rows, .width = width });
+            var keys: usize = 0;
+            if (hashed) {
+                const start = self.ref_count;
+                try self.pushKeys(plan_id, key_root.?, stage, &keys, if (key_root.? == whereOf(p)) cs else null);
+                self.propFrom(out, .hash_cond, start, true);
+            }
+            // ON: the conjuncts not printed as keys or the index condition.
+            var start = self.ref_count;
+            var on_keys: usize = 0;
+            const on_key_stage: u16 = if (hashed and key_root.? == s.on) st else never_stage;
+            const probe_conjunct = if (probing) self.conjunctWith(s.on, probe_node) else none;
+            try self.pushOther(plan_id, s.on, probe_conjunct, on_key_stage, &on_keys);
+            const outer_join = join != .inner;
+            if (!outer_join) try self.pushStage(cs, plan_id, st);
+            self.propFrom(out, .join_filter, start, true);
+            if (outer_join) {
+                start = self.ref_count;
+                try self.pushStage(cs, plan_id, st);
+                self.propFrom(out, .filter, start, true);
+            }
+            if (swapped) {
+                // exec crossOuterSecond: the second table outside.
+                const mat = try self.wrap(.material, outer.out, outer.rows, width, .{});
+                self.outs[out].first = inner.out;
+                self.outs[inner.out].next = mat;
+            } else {
+                var inner_out = inner.out;
+                if (hashed) {
+                    inner_out = try self.wrap(.hash, inner.out, inner.rows, width, .{});
+                } else if (!probing) {
+                    // The item's rows are read once and walked for every
+                    // outer row.
+                    inner_out = try self.wrap(.material, inner.out, inner.rows, width, .{});
+                }
+                self.outs[out].first = outer.out;
+                self.outs[outer.out].next = inner_out;
+            }
+            return .{ .out = out, .rows = rows };
+        }
+
+        /// The block's join as the executor runs it.
+        noinline fn realJoin(self: *Self, plan_id: u16) Error!Planned {
+            const p = self.plan(plan_id);
+            const width = 4 * @as(f64, @floatFromInt(p.count));
+            if (p.source_count == 0) return (try self.planCosted(plan_id, false)).?;
+            // MIN/MAX through an index (exec indexAggregates).
+            if (p.source_count == 1 and p.sources[0].table != null and p.agg_count != 0 and keysOf(p).len == 0 and !p.grouped and !self.hasSublink(whereOf(p))) {
+                if (try self.planCosted(plan_id, true)) |planned| return planned;
+            }
+            // Each FROM item is its own relation (sublinks' outer
+            // references read this map).
+            if (plan_id < max_plans) for (0..@min(p.source_count, max_items)) |item| {
+                self.map[plan_id][item] = .{ .rel = @intCast(item) };
+            };
+            var cs: Conjuncts = .{};
+            try cs.add(self, whereOf(p));
+            const n = p.source_count;
+            if (p.general_join) return self.realGeneral(plan_id, &cs);
+            var early = self.availableAt(whereOf(p), n - 1) and self.prefixSafe(p);
+            for (p.sources[0..n]) |*s| if (s.join == .right or s.join == .full) {
+                early = false;
+            };
+            for (cs.ids[0..cs.count], 0..) |c, i| {
+                cs.stage[i] = @intCast(n - 1);
+                if (!early) continue;
+                for (0..n) |st| if (self.availableAt(c, st)) {
+                    cs.stage[i] = @intCast(st);
+                    break;
+                };
+            }
+            var cur: RealItem = undefined;
+            var next: usize = 1;
+            if (self.reverseStage(plan_id, &cs)) |pair| {
+                cur = pair;
+                next = 2;
+            } else cur = try self.realScan(plan_id, 0, &cs, true);
+            const swapped = self.crossOuterSecond(p);
+            while (next < n) : (next += 1) cur = try self.realStage(plan_id, next, cur, &cs, swapped and next == 1);
+            return .{ .out = cur.out, .rows = cur.rows, .width = width, .cost = .{} };
+        }
+
+        /// exec reverseCandidate + reverseStart: the first two items joined
+        /// from the second, much smaller one, probing the first table's
+        /// primary key. The executor drives it so when, at run time, few
+        /// enough of the second item's rows pass its conjuncts; the
+        /// estimate decides here.
+        fn reverseStage(self: *Self, plan_id: u16, cs: *Conjuncts) ?RealItem {
+            const p = self.plan(plan_id);
+            if (p.source_count < 2 or p.general_join) return null;
+            const first = &p.sources[0];
+            if (first.reverse == none or first.key != none or p.locking or p.carry or p.correlated) return null;
+            const big_index = first.table orelse return null;
+            const small_index = p.sources[1].table orelse return null;
+            const big = &self.tables[big_index];
+            const small = &self.tables[small_index];
+            if (first.index.primary_list != none or first.index.which != B.no_index) return null;
+            if (@as(u64, small.row_high) * 8 > big.row_high) return null;
+            // Rows of the second item its own conjuncts keep.
+            var kept = self.tableInfo(small_index).tuples;
+            for (cs.ids[0..cs.count]) |c| if (self.withinItem(c, 1)) {
+                kept *= self.clauseSel(plan_id, c);
+            };
+            if (kept * 64 > @as(f64, @floatFromInt(big.row_high))) return null;
+            return self.reverseJoin(plan_id, cs, kept) catch null;
+        }
+
+        /// Every column of `id` is of item `item` (exec availableWithin
+        /// over items item..item).
+        fn withinItem(self: *const Self, id: u16, item: usize) bool {
+            if (!self.availableAt(id, item)) return false;
+            return !self.usesBefore(id, item);
+        }
+
+        fn usesBefore(self: *const Self, id: u16, item: usize) bool {
+            if (id == none) return false;
+            const n = self.nd(id);
+            if (n.kind == .column or n.kind == .catalog_tableoid) return n.level == 0 and n.relation < item;
+            var list = n.b;
+            if (n.kind == .in_list or n.kind == .row_constructor or n.kind == .row_in) {
+                while (list != none) : (list = self.nd(list).next) if (self.usesBefore(list, item)) return true;
+                return self.usesBefore(n.a, item);
+            }
+            return self.usesBefore(n.a, item) or self.usesBefore(n.b, item) or self.usesBefore(n.c, item);
+        }
+
+        fn reverseJoin(self: *Self, plan_id: u16, cs: *Conjuncts, kept: f64) Error!RealItem {
+            const p = self.plan(plan_id);
+            const width = 4 * @as(f64, @floatFromInt(p.count));
+            // The second item, judged by its own conjuncts as it is read.
+            const second = try self.realScan(plan_id, 1, cs, false);
+            var start = self.ref_count;
+            for (cs.ids[0..cs.count], 0..) |c, i| {
+                if (cs.used[i] or !self.withinItem(c, 1)) continue;
+                cs.used[i] = true;
+                try self.pushRef(.{ .node = c, .plan = plan_id });
+            }
+            self.propFrom(second.out, .filter, start, false);
+            self.outs[second.out].rows = planner.clampRows(kept);
+            const name: u8 = if (plan_id < max_plans) self.refname[plan_id][0] else 0xff;
+            const probe = try self.newOut(.{ .kind = .index_scan, .name = name, .table = p.sources[0].table.?, .index = pkey_index, .rows = 1, .width = width, .item_plan = plan_id, .item = 0 });
+            const c = self.conjunctWith(whereOf(p), p.sources[0].reverse);
+            const on_c = if (c == none) self.conjunctWith(p.sources[1].on, p.sources[0].reverse) else c;
+            if (on_c != none) {
+                useConjunct(cs, on_c);
+                start = self.ref_count;
+                try self.pushRef(self.condRef(plan_id, on_c, 0));
+                self.propFrom(probe, .index_cond, start, false);
+            }
+            const join = try self.newOut(.{ .kind = .nest_loop, .join = joinType(p.sources[1].join), .rows = kept, .width = width });
+            start = self.ref_count;
+            var none_keys: usize = 0;
+            try self.pushOther(plan_id, p.sources[1].on, on_c, never_stage, &none_keys);
+            for (cs.ids[0..cs.count], 0..) |cj, i| {
+                if (cs.used[i] or !self.availableAt(cj, 1)) continue;
+                cs.used[i] = true;
+                try self.pushRef(.{ .node = cj, .plan = plan_id });
+            }
+            self.propFrom(join, .join_filter, start, true);
+            self.outs[join].first = second.out;
+            self.outs[second.out].next = probe;
+            return .{ .out = join, .rows = kept };
+        }
+
+        /// exec joinGeneral / joinRange / joinStep: parenthesized groups and
+        /// LATERAL items, every step a nested loop over the right operand's
+        /// rows (a LATERAL item re-run per left row). WHERE conjuncts over
+        /// the outermost list's items are judged as soon as their items
+        /// are joined (generalPrune); the whole WHERE again at the end.
+        fn realGeneral(self: *Self, plan_id: u16, cs: *Conjuncts) Error!Planned {
+            const p = self.plan(plan_id);
+            const width = 4 * @as(f64, @floatFromInt(p.count));
+            var prune = whereOf(p) != none;
+            for (p.sources[0..p.source_count]) |*s| if (s.join == .right or s.join == .full) {
+                prune = false;
+            };
+            // Stage of each conjunct: the first step end of the outermost
+            // list that makes it available (0: the first item's rows).
+            for (cs.ids[0..cs.count], 0..) |c, i| {
+                cs.stage[i] = never_stage;
+                if (!prune) continue;
+                var boundary: usize = 0;
+                while (true) {
+                    if (self.availableAt(c, boundary)) {
+                        cs.stage[i] = @intCast(boundary);
+                        break;
+                    }
+                    if (boundary + 1 >= p.source_count) break;
+                    const s = &p.sources[boundary + 1];
+                    boundary = if (s.group_end != none and s.group_end > boundary + 1) s.group_end else boundary + 1;
+                }
+            }
+            const tree = try self.realRange(plan_id, cs, 0, p.source_count - 1);
+            // The rest of WHERE on the joined rows.
+            const start = self.ref_count;
+            try self.pushStage(cs, plan_id, never_stage);
+            const joined = self.outs[tree.out].kind == .nest_loop;
+            self.propFrom(tree.out, .filter, start, joined or self.outs[tree.out].kind == .subquery_scan);
+            return .{ .out = tree.out, .rows = tree.rows, .width = width, .cost = .{} };
+        }
+
+        fn realRange(self: *Self, plan_id: u16, cs: *Conjuncts, first: usize, last: usize) Error!RealItem {
+            const p = self.plan(plan_id);
+            const width = 4 * @as(f64, @floatFromInt(p.count));
+            var cur = try self.realScan(plan_id, first, cs, first == 0);
+            var next = first + 1;
+            while (next <= last) {
+                const s = &p.sources[next];
+                const end: usize = if (s.group_end != none) s.group_end else next;
+                if (end < next or end > last) return error.StatementTooComplex;
+                const lateral = s.lateral and end == next;
+                var right: RealItem = undefined;
+                if (end == next) {
+                    right = try self.realScan(plan_id, next, cs, false);
+                    if (!lateral) right.out = try self.wrap(.material, right.out, right.rows, width, .{});
+                } else right = try self.realRange(plan_id, cs, next, end);
+                const join = joinType(s.join);
+                const swapped = !lateral and first == 0 and next == 1 and end == 1 and join == .inner and self.crossOuterSecond(p);
+                var rows = cur.rows * right.rows;
+                if (s.on != none) rows *= self.clauseSel(plan_id, s.on);
+                if (join == .left or join == .full) rows = @max(rows, cur.rows);
+                rows = planner.clampRows(rows);
+                const out = try self.newOut(.{ .kind = .nest_loop, .join = join, .rows = rows, .width = width });
+                var start = self.ref_count;
+                var none_keys: usize = 0;
+                try self.pushOther(plan_id, s.on, none, never_stage, &none_keys);
+                if (first == 0 and join == .inner) try self.pushStage(cs, plan_id, @intCast(end));
+                self.propFrom(out, .join_filter, start, true);
+                if (first == 0 and join != .inner) {
+                    start = self.ref_count;
+                    try self.pushStage(cs, plan_id, @intCast(end));
+                    self.propFrom(out, .filter, start, true);
+                }
+                if (swapped) {
+                    const scan = self.outs[right.out].first;
+                    self.outs[out].first = scan;
+                    self.outs[scan].next = try self.wrap(.material, cur.out, cur.rows, width, .{});
+                } else {
+                    self.outs[out].first = cur.out;
+                    self.outs[cur.out].next = right.out;
+                }
+                cur = .{ .out = out, .rows = rows };
+                next = end + 1;
+            }
+            return cur;
+        }
+
+        /// PostgreSQL's planner over the block (planner.sig): kept for the
+        /// MIN/MAX index path (`minmax_only`: null when that does not
+        /// apply) and the FROM-less Result.
+        noinline fn planCosted(self: *Self, plan_id: u16, minmax_only: bool) Error!?Planned {
             var js: JoinState = .{};
             js.planner.params = self.params;
             const p = self.plan(plan_id);
@@ -1562,6 +2243,7 @@ pub fn Explain(comptime config: types.Config) type {
             if (js.planner.rel_count == 1 and js.planner.rels[0].kind == .table and js.constant_count == 0) {
                 if (try self.minmaxAggregates(&js, plan_id, n)) |planned| return planned;
             }
+            if (minmax_only) return null;
             // No scan is chosen for its order: the executor sorts a block's
             // rows itself (exec finish), whatever order they arrive in.
             const out = try self.emitPath(&js, root);
@@ -3104,18 +3786,24 @@ pub fn Explain(comptime config: types.Config) type {
                 } else {
                     const groups = self.estimateGroups(plan_id, keysOf(p), cur.rows);
                     const cols: f64 = @floatFromInt(keysOf(p).len);
+                    const sets = p.grouping_sets != none or p.rollup;
                     if (self.hashGroups(plan_id)) {
                         const hashed = pl.costAgg(.hashed, aggs, cols, groups, cur.cost, cur.rows, cur.width);
                         const id = try self.wrap(.hash_aggregate, cur.out, groups, cur.width, hashed);
-                        try self.groupKeyProp(id, plan_id);
+                        if (sets) try self.setsProp(id, plan_id, .hash_sets) else try self.groupKeyProp(id, plan_id);
                         cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = hashed };
                     } else {
                         const sort = pl.costSort(cur.cost, cur.rows, cur.width, 0);
                         const sorted = pl.costAgg(.sorted, aggs, cols, groups, sort, cur.rows, cur.width);
                         const s = try self.wrap(.sort, cur.out, cur.rows, cur.width, sort);
-                        try self.keyProp(s, plan_id, keysOf(p), .sort_key);
+                        if (sets) {
+                            // Sorted for the first set's keys (exec
+                            // sortedGroupingSets sorts again for each set).
+                            var first_keys: [64]u16 = undefined;
+                            try self.keyProp(s, plan_id, self.setKeys(plan_id, 0, &first_keys), .sort_key);
+                        } else try self.keyProp(s, plan_id, keysOf(p), .sort_key);
                         const id = try self.wrap(.group_aggregate, s, groups, cur.width, sorted);
-                        try self.groupKeyProp(id, plan_id);
+                        if (sets) try self.setsProp(id, plan_id, .sort_sets) else try self.groupKeyProp(id, plan_id);
                         cur = .{ .out = id, .rows = groups, .width = cur.width, .cost = sorted };
                     }
                 }
@@ -3309,6 +3997,83 @@ pub fn Explain(comptime config: types.Config) type {
             try self.keyProp(out, plan_id, keysOf(p), .group_key);
         }
 
+        /// The grouping sets of block `plan_id` as key masks over its keys
+        /// (GROUPING SETS / CUBE: the binder's list; ROLLUP: the key
+        /// prefixes, longest first), as exec groupingSets / groupingRollup
+        /// run them.
+        fn setMasks(self: *const Self, plan_id: u16, out: *[64]u64) usize {
+            const p = self.plan(plan_id);
+            var count: usize = 0;
+            if (p.grouping_sets != none) {
+                var node = p.grouping_sets;
+                while (node != none and count < out.len) : (node = self.nd(node).next) {
+                    out[count] = @bitCast(self.nd(node).integer);
+                    count += 1;
+                }
+                return count;
+            }
+            var k: usize = @min(p.key_count, 63) + 1;
+            while (k > 0 and count < out.len) {
+                k -= 1;
+                out[count] = (@as(u64, 1) << @intCast(k)) - 1;
+                count += 1;
+            }
+            return count;
+        }
+
+        fn setKeys(self: *const Self, plan_id: u16, set: usize, buffer: *[64]u16) []const u16 {
+            const p = self.plan(plan_id);
+            var masks: [64]u64 = undefined;
+            const count = self.setMasks(plan_id, &masks);
+            if (set >= count) return buffer[0..0];
+            var n: usize = 0;
+            for (p.keys[0..@min(p.key_count, 64)], 0..) |k, i| if (masks[set] & (@as(u64, 1) << @intCast(i)) != 0) {
+                buffer[n] = k;
+                n += 1;
+            };
+            return buffer[0..n];
+        }
+
+        /// One property for all of a block's grouping sets (renderSets
+        /// prints a line per set); its refs are the block's keys.
+        fn setsProp(self: *Self, out: u16, plan_id: u16, label: Label) Error!void {
+            const p = self.plan(plan_id);
+            const start = self.ref_count;
+            for (p.keys[0..p.key_count]) |k| try self.pushRef(.{ .node = k, .plan = plan_id });
+            self.addProp(out, .{ .label = label, .start = start, .len = self.ref_count - start, .prefix = self.rtable_size > 1, .count = plan_id });
+        }
+
+        fn renderSets(self: *Self, o: *const Out, prop: *const Prop, indent: usize, sink: Sink) Error!void {
+            const plan_id: u16 = @intCast(prop.count);
+            var masks: [64]u64 = undefined;
+            const count = self.setMasks(plan_id, &masks);
+            const keys = self.refs[prop.start..][0..prop.len];
+            self.local_plan = o.item_plan;
+            self.local_item = o.item;
+            defer {
+                self.local_plan = none;
+                self.local_item = 0xff;
+            }
+            for (masks[0..count], 0..) |mask, set| {
+                const lines: usize = if (prop.label == .sort_sets and set != 0 and mask != 0) 2 else 1;
+                for (0..lines) |l| {
+                    var pb: [2048]u8 = undefined;
+                    var w: Writer = .{ .buffer = &pb };
+                    for (0..indent) |_| w.add(" ");
+                    if (lines == 2 and l == 0) w.add("Sort Key: ") else if (prop.label == .hash_sets and mask != 0) w.add("Hash Key: ") else w.add("Group Key: ");
+                    if (mask == 0) w.add("()");
+                    var first = true;
+                    for (keys, 0..) |ref, i| {
+                        if (i >= 64 or mask & (@as(u64, 1) << @intCast(i)) == 0) continue;
+                        if (!first) w.add(", ");
+                        first = false;
+                        self.deparse(ref.node, ref.plan & 0x3fff, prop.prefix, true, &w);
+                    }
+                    try sink.line(sink.ptr, w.slice());
+                }
+            }
+        }
+
         fn keyProp(self: *Self, out: u16, plan_id: u16, keys: []const u16, label: Label) Error!void {
             const start = self.ref_count;
             for (keys) |k| try self.pushRef(.{ .node = k, .plan = plan_id });
@@ -3493,6 +4258,11 @@ pub fn Explain(comptime config: types.Config) type {
             var subplans: [16]u16 = undefined;
             var subplan_count: usize = 0;
             for (o.props[0..o.prop_count]) |*prop| {
+                if (prop.label == .hash_sets or prop.label == .sort_sets) {
+                    try self.renderSets(o, prop, prop_indent, sink);
+                    for (self.refs[prop.start..][0..prop.len]) |ref| self.collectSubplanRefs(ref.node, &subplans, &subplan_count);
+                    continue;
+                }
                 var pb: [2048]u8 = undefined;
                 var pw: Writer = .{ .buffer = &pb };
                 for (0..prop_indent) |_| pw.add(" ");
@@ -4277,6 +5047,9 @@ pub fn Explain(comptime config: types.Config) type {
             if (o.kind != .subquery_scan or o.prop_count != 0 or o.first == none) return id;
             if (!loose and !o.full_tlist) return id;
             if (o.item_plan >= max_plans or o.item >= 32) return id;
+            // A partitioned or inheritance family is the engine's own
+            // derived table: its scan stays.
+            if (o.item < self.plan(o.item_plan).source_count and self.plan(o.item_plan).sources[o.item].family) return id;
             // SubPlans parked on the scan stay with it.
             for (0..@min(self.plans.len, max_plans)) |sp| if (self.sub_parent[sp] == id) return id;
             self.sub_removed[o.item_plan] |= @as(u32, 1) << @intCast(o.item);
