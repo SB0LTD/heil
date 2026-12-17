@@ -2663,6 +2663,22 @@ pub fn Binder(comptime config: types.Config) type {
             return cast_id;
         }
 
+        fn regOidType(ty: ast.Type) bool {
+            return ty == .regtype or ty == .regproc;
+        }
+
+        fn listHasType(context: *const Context, head: u16, ty: ast.Type) bool {
+            var item = head;
+            while (item != none) : (item = context.node(item).next) if (context.node(item).ty == ty) return true;
+            return false;
+        }
+
+        fn listHasRegOid(context: *const Context, head: u16) bool {
+            var item = head;
+            while (item != none) : (item = context.node(item).next) if (regOidType(context.node(item).ty)) return true;
+            return false;
+        }
+
         /// Operands of a comparison: unknown takes the other side's type;
         /// numeric and datetime operands promote to their common type.
         fn comparable(context: *const Context, a: *u16, b: *u16) Error!void {
@@ -10203,6 +10219,22 @@ pub fn Binder(comptime config: types.Config) type {
                         n.ty = .boolean;
                         n.constant = isConstant(context, n.a) and listConstant(context, n.b);
                         return;
+                    }
+                    // regtype and regproc have no operators of their own:
+                    // oid's apply (binary coercible), as in `comparable`.
+                    if ((context.node(n.a).ty == .oid and listHasRegOid(context, n.b)) or (regOidType(context.node(n.a).ty) and listHasType(context, n.b, .oid))) {
+                        if (regOidType(context.node(n.a).ty)) n.a = try convert(context, n.a, .oid, -1, .implicit);
+                        var previous: u16 = none;
+                        item = n.b;
+                        while (item != none) {
+                            const following = context.node(item).next;
+                            const resolved = if (regOidType(context.node(item).ty)) try convert(context, item, .oid, -1, .implicit) else item;
+                            if (previous == none) n.b = resolved else context.node(previous).next = resolved;
+                            context.node(resolved).next = following;
+                            previous = resolved;
+                            item = following;
+                        }
+                        result = context.node(n.a).ty;
                     }
                     item = n.b;
                     while (item != none) : (item = context.node(item).next)

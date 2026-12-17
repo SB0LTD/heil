@@ -1664,6 +1664,37 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     return false;
                 }
 
+                /// A live table constraint (COMMENT ON CONSTRAINT, round 3
+                /// ddl): a primary key's, another kept constraint's, or a
+                /// NOT NULL one's derived OID (Engine.notNullOid).
+                pub fn objectConstraintLive(self: *const @This(), oid: u32) bool {
+                    if (oid >= 0xc0000000) {
+                        const table_oid = first_oid +% ((oid >> 8) & 0x3fffff);
+                        const attnum: usize = oid & 0xff;
+                        for (&self.scratch.tables) |*vt| if (vt.live and vt.oid == table_oid) {
+                            return attnum >= 1 and attnum <= vt.column_count and vt.columns[attnum - 1].not_null;
+                        };
+                        return false;
+                    }
+                    for (&self.scratch.tables) |*vt| if (vt.live) {
+                        if (vt.constraint_ids.primary == oid) return true;
+                        for (vt.constraint_ids.entries[0..vt.constraint_ids.count]) |*entry| if (entry.oid == oid) return true;
+                    };
+                    return false;
+                }
+
+                /// A live index (COMMENT ON INDEX, round 3 ddl).
+                pub fn objectIndexLive(self: *const @This(), oid: u32) bool {
+                    for (&self.scratch.tables) |*vt| if (vt.live) {
+                        if (vt.keyed and S.primaryIndexAlias(vt.oid, vt.keyed, vt.primary_index_oid) == oid) return true;
+                        for (vt.index_oids[0..vt.index_count]) |index| if (index == oid) return true;
+                        for (vt.constraint_ids.entries[0..vt.constraint_ids.count]) |*entry| {
+                            if ((entry.kind == .unique or entry.kind == .exclusion) and index_catalog.uniqueIndexOid(entry.oid) == oid) return true;
+                        }
+                    };
+                    return false;
+                }
+
                 /// A live routine or trigger (COMMENT ON FUNCTION / TRIGGER).
                 pub fn objectClassLive(self: *const @This(), class: anytype, oid: u32) bool {
                     for (&self.scratch.objects.objects) |*object| if (object.live and object.class == class and object.oid == oid) return true;
