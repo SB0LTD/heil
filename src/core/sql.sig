@@ -8693,6 +8693,8 @@ pub fn Database(comptime config: Config) type {
                         continue;
                     }
                     if (after_or and word and types.keyword(raw, "replace")) continue;
+                    // OptTemp: the element fails when it runs (below).
+                    if (word and (types.keyword(raw, "temp") or types.keyword(raw, "temporary") or types.keyword(raw, "local") or types.keyword(raw, "global"))) continue;
                     const kind: u8 = if (!word) return error.Syntax else if (types.keyword(raw, "sequence")) 0 else if (types.keyword(raw, "table")) 1 else if (types.keyword(raw, "view") or types.keyword(raw, "recursive")) 2 else if (types.keyword(raw, "index") or types.keyword(raw, "unique")) 3 else if (types.keyword(raw, "trigger") or types.keyword(raw, "constraint")) 4 else return error.Syntax;
                     if (after_or and kind != 2) return error.Syntax;
                     kinds[count - 1] = kind;
@@ -8790,6 +8792,16 @@ pub fn Database(comptime config: Config) type {
             if (qualifier) |ident| {
                 if (!types.same(identName(element, ident).slice(), schema.slice())) return error.InvalidSchemaDefinition;
             }
+            // transformCreateSchemaStmtElements names the new schema for the
+            // relation: a temporary one is RangeVarAdjustRelationPersistence's
+            // 42P16.
+            const temporary = switch (parsed) {
+                .create_table => |*create| create.temporary,
+                .create_sequence => |*create| create.temporary,
+                .create_view => |*create| create.temporary,
+                else => false,
+            };
+            if (temporary) return self.raiseWith(error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
             try self.body(slot, element, &parsed, snap, result, .{ .mode = .standard });
         }
 
