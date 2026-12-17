@@ -595,11 +595,19 @@ pub fn Exec(comptime config: types.Config) type {
                 return active;
             }
 
-            fn reset(self: *Work) void {
+            /// The free cells and references are the whole region between
+            /// the floors and the tops again: what an earlier statement
+            /// took (and left there, as a refused one does) is free.
+            fn resetBounds(self: *Work) void {
                 self.cell_low = self.floor_cells;
                 self.cell_high = self.cells.len - self.top_cells - self.pinned_cells;
                 self.ref_low = self.floor_refs;
                 self.ref_high = self.refs.len - self.top_refs - self.pinned_refs;
+                self.row_hole_count = 0;
+            }
+
+            fn reset(self: *Work) void {
+                self.resetBounds();
                 self.stream_stats = .{};
                 self.read_stats = .{};
                 self.limit = .none;
@@ -19679,12 +19687,21 @@ pub fn Exec(comptime config: types.Config) type {
         /// PostgreSQL's LockRows does: it returns the version to emit (the
         /// newest committed one, whose WHERE is re-checked here when it
         /// changed), null to skip the row, or WouldBlock to park.
+        /// A single-table SELECT starts its statement's work: the workspace
+        /// between the floors and the tops is free again (as runQuery's
+        /// reset makes it). A workspace is reused across statements (a
+        /// detached read context serves every connection of its reactor):
+        /// an earlier statement that stopped with the region exhausted,
+        /// such as a refused unbounded generate_series, must not leave
+        /// the next one without room for its row scratch.
         pub fn select(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
+            work.resetBounds();
             return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null, 0) catch |err| work.matched(err);
         }
 
         pub fn observeSelect(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
             var observation: SelectObservation = .{ .operation = .limit };
+            work.resetBounds();
             try selectMode(tables, source, pool, query, snap, {}, locker, session, committed_only, stats, work, &observation, 0);
             return observation;
         }
