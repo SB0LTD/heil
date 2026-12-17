@@ -185,6 +185,8 @@ pub fn JsonBuild(comptime config: types.Config) type {
             const bytes = cell.record.slice();
             const oid = V.Records.typeOf(bytes);
             var names: @import("catalog_objects.sig").CompositeFields = .{ .bytes = if (oid == types.record_oid) &.{} else value_module.compositeLayout(session, oid) orelse &.{} };
+            // An anonymous whole-row record's column names (its trailer).
+            var labels = V.Records.names(bytes);
             var reader = V.Records.Reader.init(bytes);
             var item: V.Records.Field = .{};
             try out.byte('{');
@@ -192,6 +194,8 @@ pub fn JsonBuild(comptime config: types.Config) type {
                 if (reader.index > 1) try out.append(if (pretty) ",\n " else ",");
                 if (names.next()) |field| {
                     try escaped(out, field.name);
+                } else if (labels.next()) |label| {
+                    try escaped(out, label);
                 } else {
                     var label: [8]u8 = undefined;
                     try escaped(out, @import("std").fmt.bufPrint(&label, "f{d}", .{reader.index}) catch return error.TextCapacity);

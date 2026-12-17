@@ -17515,6 +17515,22 @@ pub fn Exec(comptime config: types.Config) type {
                 return .{ .array = result };
             }
 
+            /// Visible column `index` of plan `plan` (hidden columns, whose
+            /// names start with a 0 byte, skipped as bindWholeRow does).
+            fn wholeRowName(ptr: *anyopaque, plan: u16, index: usize) ?[]const u8 {
+                const self: *Query = @ptrCast(@alignCast(ptr));
+                if (plan >= self.plans.len) return null;
+                const p = &self.plans.items[plan];
+                var seen: usize = 0;
+                for (p.names[0..@min(p.count, p.names.len)]) |*name| {
+                    const text = name.slice();
+                    if (text.len != 0 and text[0] == 0) continue;
+                    if (seen == index) return text;
+                    seen += 1;
+                }
+                return null;
+            }
+
             fn subquery(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
                 return subqueryBody(ptr, ctx, id) catch |err| @as(*Query, @ptrCast(@alignCast(ptr))).heldBy(.subquery, err);
             }
@@ -17696,7 +17712,7 @@ pub fn Exec(comptime config: types.Config) type {
                     self.active.value_bytes = &work.values;
                 }
                 self.runner = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &self.active, .work = work };
-                self.runner.hook = .{ .ptr = &self.runner, .run = Query.subquery };
+                self.runner.hook = .{ .ptr = &self.runner, .run = Query.subquery, .column_name = Query.wholeRowName };
                 ctx.hook = &self.runner.hook;
             }
         };
@@ -17862,7 +17878,7 @@ pub fn Exec(comptime config: types.Config) type {
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .memo_allowed = true, .settled_root = if (literal) root else none, .window = window };
-            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery, .column_name = Query.wholeRowName };
             window.exhausted = false;
             return runner.run(root, null);
         }
@@ -17876,7 +17892,7 @@ pub fn Exec(comptime config: types.Config) type {
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work };
-            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery, .column_name = Query.wholeRowName };
             var ctx = runner.context(null);
             const scratch_rows = try work.takeRows(tables, 1);
             defer work.giveRows(&scratch_rows);
@@ -17908,7 +17924,7 @@ pub fn Exec(comptime config: types.Config) type {
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work };
-            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery, .column_name = Query.wholeRowName };
             const SlotSorter = struct {
                 p: *const B.Plan,
                 table: *const S.Table,
@@ -17969,7 +17985,7 @@ pub fn Exec(comptime config: types.Config) type {
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true, .settled_root = if (literal) root else none };
-            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery, .column_name = Query.wholeRowName };
             return runner.run(root, null);
         }
 
@@ -18029,7 +18045,7 @@ pub fn Exec(comptime config: types.Config) type {
             work.reset();
             const active = work.setupValues(session);
             var runner: Query = .{ .tables = tables, .source = source, .pool = pool, .plans = plans, .snap = snap, .session = &active, .work = work, .committed_only = committed_only, .memo_allowed = true };
-            runner.hook = .{ .ptr = &runner, .run = Query.subquery };
+            runner.hook = .{ .ptr = &runner, .run = Query.subquery, .column_name = Query.wholeRowName };
             if (runner.poolState() == .effects) return false;
             const ctx = runner.context(null);
             var every = true;

@@ -15547,6 +15547,9 @@ pub fn Binder(comptime config: types.Config) type {
             node.star = true;
             node.ty = .record;
             node.typmod = relationRowType(context, rel);
+            // A derived table's anonymous row keeps its column names (its
+            // plan, read at run time).
+            node.integer = if (node.typmod <= 0 and rel.view == null and rel.table == null and rel.plan != none) @as(i64, rel.plan) + 1 else 0;
             node.constant = false;
             node.collation = collation.none_oid;
         }
