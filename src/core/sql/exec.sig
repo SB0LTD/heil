@@ -15106,7 +15106,10 @@ pub fn Exec(comptime config: types.Config) type {
                         .array_agg => false,
                         // The strict variants (ABSENT ON NULL) skip NULL values.
                         .json_agg, .jsonb_agg => agg.variant & 1 != 0 and first_cell.* == .null_value,
-                        .json_object_agg, .jsonb_object_agg => agg.variant & 1 != 0 and first_cell.* != .null_value and self.work.cells[slot + 1] == .null_value,
+                        // With WITH UNIQUE KEYS a skipped pair's key still
+                        // counts (json_object_agg_transfn_worker checks the
+                        // key before it skips): objectAgg leaves it out.
+                        .json_object_agg, .jsonb_object_agg => agg.variant & 1 != 0 and agg.variant & 2 == 0 and first_cell.* != .null_value and self.work.cells[slot + 1] == .null_value,
                         .string_agg, .percentile_cont, .percentile_disc, .mode => first_cell.* == .null_value,
                         .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist => false,
                         // A user aggregate's transition function decides.
@@ -15177,7 +15180,7 @@ pub fn Exec(comptime config: types.Config) type {
                     },
                     .json_object_agg, .jsonb_object_agg => {
                         if (rows.count == 0 and passed != 0) return self.jsonReturning(try Io.parse(if (agg.kind == .jsonb_object_agg) .jsonb else .json, -1, if (agg.kind == .jsonb_object_agg) "{}" else "{  }", self.session), agg);
-                        return self.jsonReturning(try C.objectAgg(sorted, node_ty(self, members[0]), node_ty(self, members[1]), agg.kind == .jsonb_object_agg, agg.variant & 2 != 0, self.session), agg);
+                        return self.jsonReturning(try C.objectAgg(sorted, node_ty(self, members[0]), node_ty(self, members[1]), agg.kind == .jsonb_object_agg, agg.variant & 2 != 0, agg.variant & 1 != 0, self.session), agg);
                     },
                     .percentile_cont, .percentile_disc => {
                         if (types.elementType(agg.ty)) |element| {
