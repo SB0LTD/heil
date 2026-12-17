@@ -47,6 +47,10 @@ const Type = types.Type;
 /// The two relation kinds supported by PostgreSQL's session access guard.
 /// current_schemas(): schemas the search path lists (ddl-dml, wave 4).
 pub const schema_path_names = 10;
+/// A search path's first schema after "$user" and pg_temp (none: no
+/// built-in schema heads it).
+pub const PathFirst = enum(u2) { public, pg_catalog, none };
+
 pub const RestrictedRelationKinds = packed struct {
     view: bool = false,
     foreign_table: bool = false,
@@ -81,6 +85,9 @@ pub const Session = struct {
     /// The implicit catalog remains visible when a PostgreSQL session
     /// installs an empty explicit schema path.
     public_schema_on_path: bool = true,
+    /// The search path's first schema after "$user" and pg_temp: what
+    /// current_schema answers in a detached read (no catalog hook).
+    path_first: PathFirst = .public,
     row_security: bool = true,
     synchronize_seqscans: bool = true,
     quote_all_identifiers: bool = false,

@@ -691,6 +691,16 @@ pub fn Eval(comptime config: types.Config) type {
         }
 
         /// Discovery functions and regclass/regtype conversions (design Ã‚Â§4.10).
+        /// current_schema without the catalog hook (a detached read): the
+        /// path's first built-in schema, as the session classified it.
+        fn firstPathSchema(ctx: *const Context) Error!V.Cell {
+            return switch (ctx.session.path_first) {
+                .public => textCell("public"),
+                .pg_catalog => textCell("pg_catalog"),
+                .none => .null_value,
+            };
+        }
+
         fn currentSchemas(ctx: *const Context, implicit: bool) Error!V.Cell {
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const read = hook.schema_path orelse return error.UnsupportedStatement;
@@ -787,8 +797,8 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 // The first schema of the search path (ddl-dml, wave 4).
                 .current_schema => {
-                    const hook = ctx.session.sequences orelse return if (ctx.session.public_schema_on_path) textCell("public") else .null_value;
-                    const read = hook.schema_path orelse return if (ctx.session.public_schema_on_path) textCell("public") else .null_value;
+                    const hook = ctx.session.sequences orelse return firstPathSchema(ctx);
+                    const read = hook.schema_path orelse return firstPathSchema(ctx);
                     var names: [value_module.schema_path_names][]const u8 = undefined;
                     return if (read(hook.ptr, false, &names) == 0) .null_value else textCell(names[0]);
                 },

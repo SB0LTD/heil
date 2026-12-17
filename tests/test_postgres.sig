@@ -2598,6 +2598,56 @@ fn detachedTransactionDescriptions() !void {
     db.disconnect();
 }
 
+/// A search_path whose first schema is not public (pg_catalog, public)
+/// keeps the detached read path: names resolve through the path and
+/// current_schema answers the path's first schema without the serialized
+/// catalog hook. A path without public resolves no public table.
+fn detachedRun(db: *Store.Connection, context: *Raw.ReadContext, source: []const u8, result: *Raw.Result) !void {
+    try context.prepare(&db.store.database, source, .{ .csn = db.store.database.csn });
+    try db.execute(source, result);
+}
+
+fn detachedSearchPath() !void {
+    const store = &struct { var fixture: Store = undefined; }.fixture;
+        store.* = .{};
+    const db = &struct { var fixture: Store.Connection = undefined; }.fixture;
+        db.* = .{ .store = store, .id = 1 };
+    const session = &struct { var fixture: StoreSession = undefined; }.fixture;
+        session.* = .{};
+    const context = &struct { var fixture: Raw.ReadContext = undefined; }.fixture;
+        context.* = .{};
+    const result = &struct { var fixture: Raw.Result = undefined; }.fixture;
+        result.* = .{};
+    _ = try storeStartup(session, db, "");
+    _ = try storeQuery(session, db, "CREATE TABLE path_items (v INT)");
+    _ = try storeQuery(session, db, "INSERT INTO path_items VALUES (7)");
+    _ = try storeQuery(session, db, "SET search_path = pg_catalog, public");
+    try check(db.detachedReadEligible());
+    context.session = db.detachedReadSession(&db.execution, null);
+    db.read_context = context;
+    try detachedRun(db, context, "SELECT v FROM path_items", result);
+    try check(db.valueSession() == &context.session);
+    try check(result.row_count == 1 and result.row(0)[0].integer == 7);
+    try detachedRun(db, context, "SELECT current_schema", result);
+    try check(equal(result.row(0)[0].text.slice(), "pg_catalog"));
+    db.read_context = null;
+    _ = try storeQuery(session, db, "SET search_path = pg_catalog");
+    try check(db.detachedReadEligible());
+    context.session = db.detachedReadSession(&db.execution, null);
+    db.read_context = context;
+    if (context.prepare(&store.database, "SELECT v FROM path_items", .{ .csn = store.database.csn })) |_| return error.DetachedPathIgnored else |_| {}
+    try detachedRun(db, context, "SELECT current_schema", result);
+    try check(equal(result.row(0)[0].text.slice(), "pg_catalog"));
+    db.read_context = null;
+    _ = try storeQuery(session, db, "RESET search_path");
+    context.session = db.detachedReadSession(&db.execution, null);
+    db.read_context = context;
+    try detachedRun(db, context, "SELECT current_schema", result);
+    try check(equal(result.row(0)[0].text.slice(), "public"));
+    db.read_context = null;
+    db.disconnect();
+}
+
 fn postgresVersionProfiles() !void {
     for ([_]stores.PostgresVersion{ .pg16, .pg18 }) |profile_version| {
         const store = &struct { var fixture: Store = undefined; }.fixture;
@@ -2795,6 +2845,7 @@ pub fn main(init: std.process.Init) !void {
     try initializedProtocolPrefixes();
     try detachedCandidates();
     try detachedTransactionDescriptions();
+    try detachedSearchPath();
     try postgresVersionProfiles();
     try detachedPrimaryKeys();
     try oversizedFrames();

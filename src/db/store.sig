@@ -1739,7 +1739,7 @@ pub fn Store(comptime Raw: type) type {
                 // A session with a temporary schema resolves names into it
                 // on the serialized path (B11 wave 5).
                 if (comptime has_engine_session) return self.engine_session.values.role == 0 and self.engine_session.sessionUser() == 10 and
-                    self.engine_session.values.simplePath() and self.engine_session.values.publicSchemaFirst() and
+                    self.engine_session.values.simplePath() and
                     (if (comptime @hasField(@TypeOf(self.engine_session), "temp_namespace")) self.engine_session.temp_namespace == 0 else true);
                 return true;
             }
@@ -1760,6 +1760,9 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime @hasField(Raw.SessionValues, "date_style")) session.date_style = .{ .style = @enumFromInt(@intFromEnum(self.settings.date_style)), .order = @enumFromInt(@intFromEnum(self.settings.date_order)) };
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "public_schema_on_path")) {
                     session.public_schema_on_path = self.engine_session.values.publicSchemaOnPath();
+                }
+                if (comptime has_engine_session and @hasField(Raw.SessionValues, "path_first")) {
+                    session.path_first = self.engine_session.values.search_path.class.first;
                 }
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "row_security")) {
                     session.row_security = self.engine_session.values.row_security;
