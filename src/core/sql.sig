@@ -22123,7 +22123,7 @@ pub fn Database(comptime config: Config) type {
             const bare = if (std.mem.startsWith(u8, name, "pg_catalog.")) name["pg_catalog.".len..] else name;
             const builtin: ?u32 = types.regtypeInput(bare) catch null;
             const user: ?u32 = if (builtin == null) (postgresTypeOid(self, name) catch null) else null;
-            return builtin orelse user orelse self.raiseWith(error.UndefinedObject).message("type "{s}" does not exist", .{name}).raise();
+            return builtin orelse user orelse self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).raise();
         }
 
         /// The address kinds after the ones objectAddress resolves itself:
@@ -22157,7 +22157,7 @@ pub fn Database(comptime config: Config) type {
                 var count: usize = 0;
                 if (names.len >= 2) {
                     const schema = names[names.len - 2];
-                    path[0] = namespaceFor(&self.catalog, schema, snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema "{s}" does not exist", .{schema}).raise();
+                    path[0] = namespaceFor(&self.catalog, schema, snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema}).raise();
                     count = 1;
                 } else {
                     path[0] = catalog_module.catalog_namespace;
@@ -22174,7 +22174,7 @@ pub fn Database(comptime config: Config) type {
                         return true;
                     }
                 }
-                return self.raiseWith(error.UndefinedObject).message("{s} "{s}" does not exist", .{ entry.name, joined }).raise();
+                return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ entry.name, joined }).raise();
             }
             if (eq(t, "domain constraint")) {
                 const domain = try self.addressType(names[0]);
@@ -22184,7 +22184,7 @@ pub fn Database(comptime config: Config) type {
                     objid.* = o.oid;
                     return true;
                 }
-                return self.raiseWith(error.UndefinedObject).message("constraint "{s}" for domain {s} does not exist", .{ args[0], names[0] }).raise();
+                return self.raiseWith(error.UndefinedObject).message("constraint \"{s}\" for domain {s} does not exist", .{ args[0], names[0] }).raise();
             }
             if (eq(t, "cast")) {
                 _ = try self.addressType(names[0]);
@@ -22210,36 +22210,36 @@ pub fn Database(comptime config: Config) type {
                     const table = &self.tables[slot];
                     for (table.columns[0..table.column_count]) |*entry| found = found or eq(entry.name.slice(), column);
                 }
-                if (!found) return self.raiseWith(error.ColumnNotFound).message("column "{s}" of relation "{s}" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
+                if (!found) return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
                 return false;
             }
             if (eq(t, "operator class") or eq(t, "operator family")) {
                 const methods = [_][]const u8{ "btree", "hash", "gist", "gin", "spgist", "brin" };
                 for (methods) |method| {
                     if (eq(method, names[0])) break;
-                } else return self.raiseWith(error.UndefinedObject).message("access method "{s}" does not exist", .{names[0]}).raise();
+                } else return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{names[0]}).raise();
                 return false;
             }
             if (eq(t, "user mapping")) {
                 if (!eq(names[0], "public") and self.catalog_objects.roleByName(names[0], snap) == null)
-                    return self.raiseWith(error.UndefinedObject).message("user mapping for user "{s}" on server "{s}" does not exist", .{ names[0], args[0] }).raise();
-                if (self.namedObject(.server, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("server "{s}" does not exist", .{args[0]}).raise();
+                    return self.raiseWith(error.UndefinedObject).message("user mapping for user \"{s}\" on server \"{s}\" does not exist", .{ names[0], args[0] }).raise();
+                if (self.namedObject(.server, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("server \"{s}\" does not exist", .{args[0]}).raise();
                 return false;
             }
             if (eq(t, "default acl")) {
                 const kind: u8 = if (args[0].len == 0) 0 else args[0][0];
                 if (std.mem.indexOfScalar(u8, "rSfTnL", kind) == null or kind == 0)
-                    return self.raiseWith(error.InvalidParameterValue).message("unrecognized default ACL object type "{c}"", .{kind}).raise();
+                    return self.raiseWith(error.InvalidParameterValue).message("unrecognized default ACL object type \"{c}\"", .{kind}).raise();
                 return false;
             }
             if (eq(t, "publication namespace")) {
-                _ = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema "{s}" does not exist", .{names[0]}).raise();
-                if (self.namedObject(.publication, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("publication "{s}" does not exist", .{args[0]}).raise();
+                _ = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{names[0]}).raise();
+                if (self.namedObject(.publication, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("publication \"{s}\" does not exist", .{args[0]}).raise();
                 return false;
             }
             if (eq(t, "publication relation")) {
                 _ = try self.addressRelation(names, snap);
-                if (self.namedObject(.publication, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("publication "{s}" does not exist", .{args[0]}).raise();
+                if (self.namedObject(.publication, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("publication \"{s}\" does not exist", .{args[0]}).raise();
                 return false;
             }
             return false;
