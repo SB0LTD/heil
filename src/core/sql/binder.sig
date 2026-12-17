@@ -22164,7 +22164,20 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return err;
                     };
-                    if (found.kind != 'S') return error.WrongObjectType;
+                    // init_sequence -> validate_relation_kind (42809).
+                    if (found.kind != 'S') {
+                        const noun = switch (found.kind) {
+                            'r' => "tables",
+                            'p' => "partitioned tables",
+                            'v' => "views",
+                            'm' => "materialized views",
+                            'f' => "foreign tables",
+                            'i', 'I' => "indexes",
+                            'c' => "composite types",
+                            else => "this kind of relation",
+                        };
+                        return fail(context, error.WrongObjectType).message("cannot open relation \"{s}\"", .{context.tables[found.slot].name.slice()}).detail("This operation is not supported for {s}.", .{noun}).raise();
+                    }
                     var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options };
                     if (alter.owned_by) |*owned_by| sequence_binding.ownership = try sequenceOwnership(context, owned_by, null);
                     return setBound(bound, .alter_sequence, sequence_binding);

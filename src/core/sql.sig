@@ -6468,7 +6468,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .drop_sequence => |index| blk: {
-                    if (self.seqs[index].owner != 0) return error.DependentObjects;
+                    if (self.seqs[index].owner != 0) return self.ownedSequenceDrop(index, snap);
                     try self.dropSequence(slot, index, snap);
                     break :blk 0;
                 },
@@ -23086,6 +23086,26 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             return error.UndefinedSchema;
+        }
+
+        /// DROP SEQUENCE of a sequence a column owns (findDependentObjects /
+        /// reportDependentObjects): an identity column requires it; a
+        /// serial column's default depends on it.
+        noinline fn ownedSequenceDrop(self: *Self, index: usize, snap: Snapshot) Error {
+            const seq = &self.seqs[index];
+            if (self.dialect != .postgres) return error.DependentObjects;
+            const origin = self.visibleTableSlot(seq.owner, snap) orelse return error.DependentObjects;
+            const table = &self.tables[origin];
+            if (seq.owner_column >= table.column_count) return error.DependentObjects;
+            const column = table.columns[seq.owner_column].name.slice();
+            return switch (table.columns[seq.owner_column].default_kind) {
+                .identity_always, .identity_by_default => self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because column {s} of table {s} requires it", .{ seq.name.slice(), column, table.name.slice() })
+                    .hint("You can drop column {s} of table {s} instead.", .{ column, table.name.slice() }).raise(),
+                .default => self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because other objects depend on it", .{seq.name.slice()})
+                    .detail("default value for column {s} of table {s} depends on sequence {s}", .{ column, table.name.slice(), seq.name.slice() })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise(),
+                else => error.DependentObjects,
+            };
         }
 
         fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: S.ColumnNumber, serial: bool, snap: Snapshot) Error!void {
