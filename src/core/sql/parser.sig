@@ -1225,9 +1225,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const name = try self.qualifiedName();
                 const with_data = try self.withData();
                 try self.finish();
-                // PostgreSQL: "CONCURRENTLY and WITH NO DATA options cannot
-                // be used together" (42601).
-                if (concurrently and !with_data) return error.Syntax;
+                // "CONCURRENTLY and WITH NO DATA options cannot be used
+                // together" (42601) is bindRefresh's.
                 dest.* = .{ .refresh_view = .{ .name = name, .with_data = with_data, .concurrently = concurrently } };
                 return;
             }
@@ -2411,10 +2410,11 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (try self.takeWord("FROM")) {
                 out.direction = .from;
-                if (!try self.takeRaw("stdin")) try self.copyFile(&out);
+                // copy_file_name: STDIN and STDOUT both name the client.
+                if (!try self.takeRaw("stdin") and !try self.takeRaw("stdout")) try self.copyFile(&out);
             } else if (try self.takeRaw("to")) {
                 out.direction = .to;
-                if (!try self.takeRaw("stdout")) try self.copyFile(&out);
+                if (!try self.takeRaw("stdout") and !try self.takeRaw("stdin")) try self.copyFile(&out);
             } else return error.Syntax;
             if (binary_at) |at| {
                 var arg: CopyArg = .{ .kind = .string };
@@ -3006,7 +3006,14 @@ pub fn Parser(comptime config: types.Config) type {
                     return .{ .set_session_characteristics = modes };
                 }
                 if (try self.takeWord("TRANSACTION")) {
-                    if (self.rawWord("snapshot")) return error.UnsupportedStatement;
+                    if (self.rawWord("snapshot")) {
+                        try self.advance();
+                        const token = self.current;
+                        if (token.kind != .string) return error.Syntax;
+                        try self.advance();
+                        try self.finish();
+                        return .{ .set_transaction = .{ .snapshot = self.source[token.start..token.end] } };
+                    }
                     const modes = try self.transactionModes();
                     if (modes.isolation == .default and modes.read_only == null and modes.deferrable == null) return error.Syntax;
                     try self.finish();
@@ -7443,7 +7450,11 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn aggregateName(self: *const Self, name: ast.Ident) bool {
-            const raw = name.span.slice(self.source);
+            return builtinAggregateName(name.span.slice(self.source));
+        }
+
+        /// A built-in aggregate's name (case-insensitive).
+        pub fn builtinAggregateName(raw: []const u8) bool {
             for ([_][]const u8{ "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
                 "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp",
                 "regr_count", "regr_sxx", "regr_syy", "regr_sxy", "regr_avgx", "regr_avgy", "regr_slope", "regr_intercept",

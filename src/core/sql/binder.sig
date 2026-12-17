@@ -11795,7 +11795,9 @@ pub fn Binder(comptime config: types.Config) type {
                 'v' => if (!context.policy_views) return error.UnsupportedStatement,
                 else => return error.UnsupportedStatement,
             }
-            if (context.require_populated and !context.tables[index].populated) return error.ObjectNotInPrerequisiteState;
+            if (context.require_populated and !context.tables[index].populated)
+                return fail(context, error.ObjectNotInPrerequisiteState).message("materialized view \"{s}\" has not been populated", .{context.tables[index].name.slice()})
+                    .hint("Use the REFRESH MATERIALIZED VIEW command.", .{}).raise();
             return index;
         }
 
@@ -14122,6 +14124,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!types.same(toName(context, wanted).slice(), scope.rels[0].name.slice())) return error.TableNotFound;
                 }
             }
+            // CheckValidRowMarkRel (42809).
+            if (select.lock.strength != .none) if (singleTable(&scope)) |locked| if (context.tables[locked].relkind == 'm')
+                return fail(context, error.WrongObjectType).message("cannot lock rows in materialized view \"{s}\"", .{context.tables[locked].name.slice()}).raise();
             var out: Select = .{ .table = singleTable(&scope), .targets = undefined, .names = undefined, .types = undefined, .count = 0, .where = none, .key = none, .order = undefined, .order_count = 0, .limit = select.limit, .lock = select.lock };
             const origin: ?Int4Source = if (out.table) |index| .{ .table = index } else null;
             for (select.targets[0..select.count]) |*target| {
@@ -20737,9 +20742,9 @@ pub fn Binder(comptime config: types.Config) type {
             // A temporary table is owned like a permanent one (F531): its
             // owner record is never durable.
             // INHERITS / PARTITION OF need the parents' ownership, which
-            // the executor checks (checkPrivileges); AS and LIKE read
-            // other relations and stay superuser-only here.
-            if (create.as_query != none or create.like != null) return false;
+            // the executor checks (checkPrivileges); AS reads its query's
+            // relations, LIKE its source table's columns, under the
+            // creator's privileges (expandRelations, column reads).
             // Column defaults, CHECK and FOREIGN KEY need no ownership
             // model beyond the table's (privileges lane: REFERENCES is
             // checked after binding); owned sequences (SERIAL, identity)
@@ -22101,7 +22106,20 @@ pub fn Binder(comptime config: types.Config) type {
             // A partitioned table takes ALTER COLUMN TYPE (it recurses into
             // its partitions); other changes keep their relkind check.
             var type_only = alter.actions.len != 0;
-            for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and (action.* == .alter_type or action.* == .add_column or action.* == .rename_column or action.* == .drop_column);
+            for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and switch (action.*) {
+                .alter_type, .add_column, .rename_column, .drop_column => true,
+                // CHECK constraints recurse into the partitions.
+                .add_constraint => |constraint_index| alter.constraints[constraint_index].kind == .check,
+                .drop_constraint => |*drop| blk: {
+                    const keyed = &context.tables[index];
+                    const name = toName(context, drop.name);
+                    for (keyed.constraints[0..keyed.constraint_count]) |*constraint| {
+                        if (constraint.kind == .check and types.same(constraint.name.slice(), name.slice())) break :blk true;
+                    }
+                    break :blk false;
+                },
+                else => false,
+            };
             var only_legacy_options = true;
             var sets_defaults = alter.actions.len != 0;
             var has_legacy_options = false;
@@ -23435,6 +23453,17 @@ pub fn Binder(comptime config: types.Config) type {
         /// every parent CHECK constraint by name and text (42804). The bound
         /// must not overlap a sibling's (42P17). Rows are checked when the
         /// statement runs (23514).
+        /// The name of a ROW trigger of table `oid` with transition tables
+        /// (find_first_trigger_with_transition_tables... ATExecAttachPartition).
+        fn transitionRowTrigger(context: *const Context, oid: u32) ?[]const u8 {
+            const set = context.routines orelse return null;
+            for (&set.triggers) |*trigger| {
+                if (!trigger.live or trigger.table_oid != oid or !trigger.stamp.visible(context.snapshot)) continue;
+                if (trigger.tgtype & routine_catalog.tg_row != 0 and (trigger.old_table.len != 0 or trigger.new_table.len != 0)) return trigger.name.slice();
+            }
+            return null;
+        }
+
         fn bindAttach(context: *const Context, parent_index: usize, reference: Ast.TableRef, spec: *const Ast.PartitionBound, result: *Bound) Error!void {
             const parent = &context.tables[parent_index];
             if (parent.relkind != 'p') return fail(context, error.WrongObjectType).message("ALTER action ATTACH PARTITION cannot be performed on relation \"{s}\"", .{parent.name.slice()})
@@ -23465,6 +23494,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (findColumnIndex(parent, column.name.slice()) == null) return fail(context, error.TypeMismatch).message("table \"{s}\" contains column \"{s}\" not found in parent \"{s}\"", .{ entry.name.slice(), column.name.slice(), parent.name.slice() })
                     .detail("The new partition may contain only the columns present in parent.", .{}).raise();
             }
+            if (transitionRowTrigger(context, entry.oid)) |trigger| return fail(context, error.UnsupportedStatement).message("trigger \"{s}\" prevents table \"{s}\" from becoming a partition", .{ trigger, entry.name.slice() })
+                .detail("ROW triggers with transition tables are not supported on partitions.", .{}).raise();
             for (parent.columns[0..parent.column_count]) |*column| {
                 const at = findColumnIndex(entry, column.name.slice()) orelse return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                 const own = &entry.columns[at];
@@ -23618,6 +23649,8 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.TableExists).message("circular inheritance not allowed", .{})
                         .detail("\"{s}\" is already a child of \"{s}\".", .{ parent.name.slice(), entry.name.slice() }).raise();
                 if (current.len == list.len) return error.ProgramLimitExceeded;
+                if (transitionRowTrigger(context, entry.oid)) |trigger| return fail(context, error.UnsupportedStatement).message("trigger \"{s}\" prevents table \"{s}\" from becoming an inheritance child", .{ trigger, entry.name.slice() })
+                    .detail("ROW triggers with transition tables are not supported in inheritance hierarchies.", .{}).raise();
                 for (parent.columns[0..parent.column_count]) |*column| {
                     const at = definitionColumn(out.columns[0..out.count], column.name.slice()) orelse
                         return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
@@ -24520,7 +24553,10 @@ pub fn Binder(comptime config: types.Config) type {
             const root = try bindPlan(&definition, create.query, null, null, false);
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
-            if (create.columns.len > plan.count) return error.Syntax;
+            if (create.columns.len > plan.count) {
+                if (create.materialized) return fail(context, error.Syntax).message("too many column names were specified", .{}).raise();
+                return fail(context, error.Syntax).message("CREATE VIEW specifies more column names than columns", .{}).raise();
+            }
             // A column list names the first output columns, a star's too
             // (DefineView); the remaining ones keep their names.
             const out = (try ddlSlot(context)).create();
@@ -24671,6 +24707,7 @@ pub fn Binder(comptime config: types.Config) type {
             const index = try resolveQualified(context, refresh.name.schema, refresh.name.name);
             const entry = &context.tables[index];
             if (entry.relkind != 'm') return error.WrongObjectType;
+            if (refresh.concurrently and !refresh.with_data) return fail(context, error.Syntax).message("{s} and {s} options cannot be used together", .{ "CONCURRENTLY", "WITH NO DATA" }).raise();
             if (refresh.query == none) return error.TableNotFound;
             const plans = context.plans orelse return error.UnsupportedStatement;
             plans.reset();
@@ -24725,6 +24762,8 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindLike(context: *const Context, like: *const Ast.Like, out: *Create) Error!void {
             const source_index = try resolveQualified(context, like.table.schema, like.table.name);
             const source = &context.tables[source_index];
+            // transformTableLikeClause: SELECT on the source.
+            if (context.column_reads) |reads| reads.noteAll(source_index, source.column_count);
             if (out.count + source.column_count > config.columns) return over(context, .columns, error.ColumnCapacity);
             const at = like.position;
             const shift = source.column_count;
@@ -24830,7 +24869,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// `SELECT * FROM source` plan, like UPDATE FROM); ON and every WHEN
         /// condition, SET and INSERT value bind over both.
         fn bindMerge(context: *const Context, merge: *const Ast.Merge, result: *Bound) Error!void {
-            const index = try modifyingTable(context, try resolveQualified(context, merge.table.schema, merge.table.name), false);
+            // Through a family (Database.familyMerge) each member, and the
+            // root for the inserts, is bound as the target in turn.
+            const family = context.family_target != null;
+            const named = context.family_target orelse try resolveQualified(context, merge.table.schema, merge.table.name);
+            // CheckValidResultRel (42809).
+            if (context.tables[named].relkind == 'm') return fail(context, error.WrongObjectType).message("cannot execute MERGE on relation \"{s}\"", .{context.tables[named].name.slice()})
+                .detail("This operation is not supported for materialized views.", .{}).raise();
+            const index = try modifyingTable(context, named, family);
             const entry = &context.tables[index];
             if (entry.primary_column) |key| if (entry.columns[key].default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
@@ -24846,6 +24892,10 @@ pub fn Binder(comptime config: types.Config) type {
                 out.target_where = try bindWhere(context, &target_scope, merge.target_where);
             }
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
+            // checkNameSpaceConflicts: the target's name is not a source's.
+            for (scope.rels[1..scope.rel_count]) |*rel| if (types.same(rel.name.slice(), scope.rels[0].name.slice()))
+                return fail(context, error.DuplicateAlias).message("name \"{s}\" specified more than once", .{rel.name.slice()})
+                    .detail("The name is used both as MERGE target table and data source.", .{}).raise();
             out.on = try bindWhere(context, &scope, merge.on);
             try bindChecks(context, index, entry, &out.checks);
             // transformMergeStmt: after an unconditional WHEN of one kind
@@ -24981,10 +25031,12 @@ pub fn Binder(comptime config: types.Config) type {
                     continue;
                 }
                 if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                // FigureColname sees merge_action() before it becomes the
+                // action row's column.
+                result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 mergeActionCalls(context, target.expr, @intCast(images + 2));
                 try valueExpr(context, &scope, target.expr);
                 result.targets[result.count] = target.expr;
-                result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 result.types[result.count] = types.dataTypeOf(context.node(target.expr).ty);
                 result.typmods[result.count] = outputTypmod(context, target.expr);
                 result.count += 1;

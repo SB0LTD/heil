@@ -292,6 +292,7 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
             spans: [4]Span = @splat(.{}),
             parse_time: bool = false,
             position: u32 = 0,
+            after_rows: bool = false,
         };
         items: [entries]Entry = undefined,
         head: usize = 0,
@@ -336,6 +337,16 @@ pub fn NoticeQueue(comptime entries: usize, comptime capacity: usize) type {
         /// The statement position of the notice queued last.
         pub fn positionLast(self: *Self, position: u32) void {
             if (self.len != 0) self.items[self.head + self.len - 1].position = position;
+        }
+
+        /// The notice queued last was raised after the statement's rows.
+        pub fn afterRowsLast(self: *Self) void {
+            if (self.len != 0) self.items[self.head + self.len - 1].after_rows = true;
+        }
+
+        /// Whether the oldest queued notice was raised after the rows.
+        pub fn afterRowsNext(self: *const Self) bool {
+            return self.len != 0 and self.items[self.head].after_rows;
         }
 
         /// Whether the oldest queued notice was raised at parse time.
@@ -2316,6 +2327,13 @@ pub fn Store(comptime Raw: type) type {
                 return self.notices.pop();
             }
 
+            /// The next notice raised before the statement's rows were
+            /// produced (COPY (query) TO sends the rest after its data).
+            pub fn takeNoticeBeforeRows(self: *Connection) ?ClientNotice {
+                if (self.notices.len == 0 or self.notices.afterRowsNext()) return null;
+                return self.notices.pop();
+            }
+
             /// The next notice only when it was raised at parse time.
             pub fn takeParseNotice(self: *Connection) ?ClientNotice {
                 return if (self.notices.parseTimeNext()) self.notices.pop() else null;
@@ -2359,6 +2377,7 @@ pub fn Store(comptime Raw: type) type {
                 const queued = self.notices.len;
                 self.queueNoticeAt(level, &notice.state, .{ notice.message, notice.detail, notice.hint, notice.context }, notice.parse_time);
                 if (comptime @hasField(MessageNotice, "position")) if (notice.position != 0 and self.notices.len > queued) self.notices.positionLast(notice.position);
+                if (comptime @hasField(MessageNotice, "after_rows")) if (notice.after_rows and self.notices.len > queued) self.notices.afterRowsLast();
 
             }
 
@@ -3024,6 +3043,12 @@ pub fn Store(comptime Raw: type) type {
                                 }
                                 // Deferred constraint triggers fire first (B11 wave 5).
                                 if (comptime @hasDecl(Raw, "fireDeferredTriggers")) self.db().fireDeferredTriggers(slot, result) catch |err| {
+                                    self.db().abort(slot);
+                                    self.endTransaction(false);
+                                    return err;
+                                };
+                                if (comptime @hasDecl(Raw, "touchedTemporaryObjects")) if (self.db().touchedTemporaryObjects(slot)) {
+                                    const err = self.described(error.UnsupportedStatement, "cannot PREPARE a transaction that has operated on temporary objects", .{});
                                     self.db().abort(slot);
                                     self.endTransaction(false);
                                     return err;

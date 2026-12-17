@@ -2512,6 +2512,8 @@ pub const Characteristics = struct {
     isolation: Isolation = .default,
     read_only: ?bool = null,
     deferrable: ?bool = null,
+    /// SET TRANSACTION SNAPSHOT 'id': the literal's text as written.
+    snapshot: ?[]const u8 = null,
 };
 
 /// A configuration parameter name: an identifier, or the special SQL forms

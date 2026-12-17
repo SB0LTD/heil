@@ -649,6 +649,9 @@ pub const Notice = struct {
     parse_time: bool = false,
     /// Statement position + 1 (0: none; scan.l's warnings).
     position: u32 = 0,
+    /// Raised once the statement's rows were produced (its AFTER
+    /// triggers): COPY (query) TO sends it after the data.
+    after_rows: bool = false,
 };
 
 

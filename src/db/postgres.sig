@@ -2157,6 +2157,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
         }
 
+        /// The queued notices raised before the statement's rows (all when
+        /// the session does not tell them apart).
+        fn writeNoticeBeforeRows(self: *const Self, db: *DB, w: *Writer) !void {
+            if (comptime @hasDecl(DB, "takeNoticeBeforeRows")) {
+                while (db.takeNoticeBeforeRows()) |notice| try self.writeOneNotice(w, notice);
+            } else try self.writeNotice(db, w);
+        }
+
         /// Every queued notice, in the order raised, with its fields.
         fn writeNotice(self: *const Self, db: *DB, w: *Writer) !void {
             if (comptime @hasDecl(DB, "takeNotice")) {
@@ -3023,6 +3031,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     // Rows past result_rows stream in result batches, one
                     // output buffer at a time (continueCopyOut).
                     try self.executeRows(db, query);
+                    try self.writeNoticeBeforeRows(db, w);
                     if (resultStreamActive(db)) {
                         self.copy.info = info;
                         self.result_response = .{ .kind = .copy, .copy_portal = portal_index };
@@ -3030,8 +3039,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         _ = try self.copyOutStream(db, query, w);
                         return;
                     }
-                } else try self.execute(db, query);
+                } else {
+                    try self.execute(db, query);
+                    try self.writeNoticeBeforeRows(db, w);
+                }
                 try self.copyOut(db, &info, w);
+                try self.writeNotice(db, w);
                 if (portal_index) |index| self.completeCopyPortal(index, self.result.row_count);
                 return;
             }
@@ -3142,6 +3155,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             };
             if (response.copy_portal) |index| self.completeCopyPortal(index, response.emitted);
             self.result_response = .{};
+            try self.writeNotice(db, w);
             return true;
         }
 

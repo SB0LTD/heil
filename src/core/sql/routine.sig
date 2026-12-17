@@ -3297,6 +3297,14 @@ pub fn Routines(comptime config: types.Config) type {
                     inline for (.{ "select", "insert", "update", "delete", "with", "values", "merge", "create", "drop", "alter", "truncate", "table", "call", "do", "lock", "set", "reset", "show" }) |word| {
                         if (c.is(word)) return true;
                     }
+                    // Utility statements PL/pgSQL passes to the SQL engine,
+                    // unless the word starts an assignment to a variable.
+                    inline for (.{ "analyze", "vacuum", "notify", "listen", "unlisten", "grant", "revoke", "comment", "reindex", "cluster", "discard", "refresh" }) |word| {
+                        if (c.is(word)) {
+                            const next = c.peek() catch return false;
+                            return next.kind != .symbol or next.symbol == .semicolon;
+                        }
+                    }
                     return false;
                 }
 
@@ -5512,7 +5520,7 @@ pub fn Routines(comptime config: types.Config) type {
                 fn sqlStatement(self: *Self, mode: Mode) Error!Signal {
                     const c = &self.cursor;
                     const begin = c.start();
-                    const dml_into = c.is("insert");
+                    const dml_into = c.is("insert") or c.is("merge");
                     var into_start: ?usize = null;
                     var into_end: usize = 0;
                     var strict = false;
