@@ -941,6 +941,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Start of stored source appended by view and policy expansion.
             /// Existing stored references use their original public path.
             stored_source_start: usize = 0,
+            /// CREATE TABLE's generation expressions (validateGenerated):
+            /// transformExpr's EXPR_KIND_GENERATED_COLUMN refusals, with
+            /// statement positions when the text is found in the statement.
+            generation_check: bool = false,
             /// Plan storage for general queries; null rejects subqueries.
             plans: ?*Plans = null,
             planning_plan:?*const Plan=null,
@@ -8570,15 +8574,19 @@ pub fn Binder(comptime config: types.Config) type {
             sub.source = column.expression.slice();
             const start = context.pool.len;
             const id = try P.parseExpression(sub.source, context.pool);
-            if (row_table != null) try generatedSubqueries(&sub, id);
+            // The expression's place in the CREATE statement (positions).
+            const base: ?usize = if (row_table != null and context.generation_check) std.mem.indexOf(u8, context.source, sub.source) else null;
+            if (row_table) |table| {
+                if (context.generation_check) try generatedExpressionWalk(context, &sub, id, base, id, table) else try generatedSubqueries(&sub, id);
+            }
             // A column DEFAULT at CREATE / ALTER (transformExpr with
             // EXPR_KIND_COLUMN_DEFAULT), positioned in the statement.
             if (row_table == null and source_owner == -1) try defaultExpressionWalk(context, &sub, id, std.mem.indexOf(u8, context.source, sub.source));
             const scope: Scope = if (row_table) |table| tableScope(&sub, table) else .{};
-            try typeExpr(&sub, &scope, id);
+            typeExpr(&sub, &scope, id) catch |err| return shiftedPosition(context, err, base);
             const assigned = try assignment(&sub, id, column);
             if (row_table) |table| {
-                try generatedReferences(&sub, assigned, table);
+                generatedReferences(&sub, assigned, table) catch |err| return shiftedPosition(context, err, base);
                 try simplifyGenerated(&sub, assigned);
                 if (!immutableGenerated(&sub, assigned)) return fail(context, error.InvalidObjectDefinition).message("generation expression is not immutable", .{}).raise();
             }
@@ -8636,6 +8644,62 @@ pub fn Binder(comptime config: types.Config) type {
             } else markStoredSources(context, n.b, owner);
         }
 
+        /// An error raised while binding an expression text of its own:
+        /// its position moves to where the text starts in the statement.
+        fn shiftedPosition(context: *const Context, err: Error, base: ?usize) Error {
+            const start = base orelse return err;
+            const report = context.report orelse return err;
+            if (report.describes(err) and report.position != 0) report.position += @intCast(start);
+            return err;
+        }
+
+        /// What a generation expression may not contain, in transformExpr's
+        /// order (EXPR_KIND_GENERATED_COLUMN): a subquery as it is met, a
+        /// system column other than tableoid, an aggregate, window or
+        /// set-returning call after its arguments. `base` is where the
+        /// text starts in the statement, when found there.
+        fn generatedExpressionWalk(context: *const Context, sub: *const Context, id: u16, base: ?usize, root: u16, table: usize) Error!void {
+            if (id == none) return;
+            const n = sub.node(id);
+            const Raise = struct {
+                fn at(c: *const Context, b: ?usize, err: Error, offset: usize, comptime text: []const u8, args: anytype) Error {
+                    return (if (b) |start| failAt(c, err, start + offset) else fail(c, err)).message(text, args).raise();
+                }
+            };
+            switch (n.kind) {
+                // A sublink's location is its own start (`(SELECT ...)`, EXISTS).
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    const placed: ?usize = if (id == root and n.kind != .in_subquery) base else null;
+                    return Raise.at(context, placed, error.UnsupportedStatement, 0, "cannot use subquery in column generation expression", .{});
+                },
+                .column => if (n.name.len != 0) {
+                    const name = toName(sub, n.name);
+                    const entry = &context.tables[table];
+                    var user_column = false;
+                    for (entry.columns[0..entry.column_count]) |*column| user_column = user_column or types.same(column.name.slice(), name.slice());
+                    if (!user_column) for ([_][]const u8{ "ctid", "xmin", "cmin", "xmax", "cmax" }) |system| {
+                        if (types.same(name.slice(), system))
+                            return Raise.at(context, base, error.InvalidColumnReference, identStart(if (n.qualifier.len != 0) n.qualifier else n.name), "cannot use system column \"{s}\" in column generation expression", .{system});
+                    };
+                },
+                else => {},
+            }
+            try generatedExpressionWalk(context, sub, n.a, base, root, table);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = sub.node(item).next) try generatedExpressionWalk(context, sub, item, base, root, table);
+            } else try generatedExpressionWalk(context, sub, n.b, base, root, table);
+            try generatedExpressionWalk(context, sub, n.c, base, root, table);
+            const call = n.kind == .aggregate or n.kind == .function;
+            if (!call or n.name.len == 0) return;
+            const name = toName(sub, n.name);
+            if (n.window != none) return Raise.at(context, base, error.WindowingError, callStart(n), "window functions are not allowed in column generation expressions", .{});
+            if (n.kind == .aggregate or P.builtinAggregateName(name.slice()))
+                return Raise.at(context, base, error.GroupingError, callStart(n), "aggregate functions are not allowed in column generation expressions", .{});
+            if (setReturningName(name.slice()))
+                return Raise.at(context, base, error.UnsupportedStatement, callStart(n), "set-returning functions are not allowed in column generation expressions", .{});
+        }
+
         fn generatedSubqueries(context: *const Context, id: u16) Error!void {
             if (id == none) return;
             const n = context.node(id);
@@ -8652,10 +8716,12 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return;
             const n = context.node(id);
             // transformColumnRef / check_nested_generated (42P17).
-            if (n.kind == .row_constructor and n.star and n.level == 0) return fail(context, error.InvalidObjectDefinition).message("cannot use whole-row variable in column generation expression", .{})
+            // Positioned at the reference in the expression's own text
+            // (bindExpressionText moves it into the statement).
+            if (n.kind == .row_constructor and n.star and n.level == 0) return failAt(context, error.InvalidObjectDefinition, identStart(n.name)).message("cannot use whole-row variable in column generation expression", .{})
                 .detail("This would cause the generated column to depend on its own value.", .{}).raise();
             if (n.kind == .column and n.level == 0 and n.relation == 0 and context.tables[table].columns[n.column].default_kind == .generated)
-                return fail(context, error.InvalidObjectDefinition).message("cannot use generated column \"{s}\" in column generation expression", .{context.tables[table].columns[n.column].name.slice()})
+                return failAt(context, error.InvalidObjectDefinition, identStart(if (n.qualifier.len != 0) n.qualifier else n.name)).message("cannot use generated column \"{s}\" in column generation expression", .{context.tables[table].columns[n.column].name.slice()})
                     .detail("A generated column cannot reference another generated column.", .{}).raise();
             try generatedReferences(context, n.a, table);
             try generatedReferences(context, n.c, table);
@@ -21795,8 +21861,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// caller-owned table storage, before the CREATE transaction publishes.
         pub fn validateGenerated(context: *const Context, index: usize) Error!void {
             const entry = &context.tables[index];
+            var checked = context.*;
+            checked.generation_check = true;
             for (entry.columns[0..entry.column_count], 0..) |*column, position| {
-                if (column.default_kind == .generated) _ = try bindExpressionText(context, column, index, storedSource(index, position));
+                if (column.default_kind == .generated) _ = try bindExpressionText(&checked, column, index, storedSource(index, position));
             }
             try validateDiscardedRows(context);
         }
