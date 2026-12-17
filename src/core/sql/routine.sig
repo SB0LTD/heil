@@ -1841,6 +1841,12 @@ pub fn Routines(comptime config: types.Config) type {
                         var quoted_value: lexer.Quoted = undefined;
                         if (cursor.current.kind == .string) {
                             quoted_value = cursor.current.quoted();
+                        } else if (cursor.symbol(.minus) or cursor.symbol(.plus)) {
+                            // A signed number (def_arg NumericOnly).
+                            const start = cursor.current.start;
+                            try cursor.advance();
+                            if (cursor.current.kind != .integer and cursor.current.kind != .decimal) return error.Syntax;
+                            quoted_value = .{ .start = start, .end = cursor.current.end, .len = cursor.current.end - start, .form = .standard };
                         } else {
                             // A bare word or number stands for its text.
                             quoted_value = .{ .start = cursor.current.start, .end = cursor.current.end, .len = cursor.current.end - cursor.current.start, .form = .standard };

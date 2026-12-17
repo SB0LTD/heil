@@ -2396,7 +2396,11 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 var current: Tuples = start orelse .{ .start = @intCast(self.work.ref_low), .count = 1, .width = 0 };
                 var early = self.earlyAvailable(p.where, p.source_count - 1) and self.prefixJoinsSafe(p);
-                for (p.sources[0..p.source_count]) |source| if (source.join == .left or source.join == .right or source.join == .full) { early = false; break; };
+                // A LEFT JOIN never nulls an earlier stage, and its
+                // null-extended rows are judged when they are made, so WHERE
+                // conjuncts may still prune early; a RIGHT or FULL join's
+                // unmatched inner rows null the stages before it.
+                for (p.sources[0..p.source_count]) |source| if (source.join == .right or source.join == .full) { early = false; break; };
                 const catalog_predicate = self.catalogJoinPredicate(p);
                 for (p.sources[0..p.source_count], 0..) |*source, stage| {
                     if (start != null and stage < 2) continue;
@@ -4617,6 +4621,7 @@ pub fn Exec(comptime config: types.Config) type {
                 const windowed = if (self.windowing) |w| first == 0 and w.plan == p else false;
                 const rows = if (windowed) try self.windowSource(source, self.windowing.?.window) else try self.sourceRows(source, source_outer, false, first, none);
                 var current = try self.leafTuples(p, first, rows);
+                if (generalPrune(p, first)) current = try self.pruneTuples(p, ctx, tuple_rows, current, first);
                 var next = first + 1;
                 while (next <= last) {
                     const end: usize = if (p.sources[next].group_end != none) p.sources[next].group_end else next;
@@ -4625,6 +4630,35 @@ pub fn Exec(comptime config: types.Config) type {
                     next = end + 1;
                 }
                 return current;
+            }
+
+            /// WHERE conjuncts over the outermost join list's items so far
+            /// can reject a tuple as soon as it is formed, unless a RIGHT or
+            /// FULL join could null-extend those items later (a conjunct
+            /// such as `x IS NULL` could accept those rows). A LEFT join's
+            /// null-extended items keep their nulls. The full WHERE still
+            /// runs on the result.
+            fn generalPrune(p: *const B.Plan, first: usize) bool {
+                if (first != 0 or p.where == none) return false;
+                for (p.sources[0..p.source_count]) |item| if (item.join == .right or item.join == .full) return false;
+                return true;
+            }
+
+            /// Keeps the tuples whose WHERE conjuncts over items 0..last
+            /// pass, compacted in place; a range at the workspace top gives
+            /// back what it no longer uses.
+            fn pruneTuples(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, tuples: Tuples, last: usize) Error!Tuples {
+                const width: usize = tuples.width;
+                var kept: u32 = 0;
+                for (0..tuples.count) |index| {
+                    try self.session.checkpoint();
+                    self.setTuple(p, ctx, tuple_rows, tuples, index);
+                    if (!try self.earlyKeepWithin(ctx, p.where, 0, last, false)) continue;
+                    if (kept != index) @memcpy(self.work.refs[tuples.start + kept * width ..][0..width], self.work.refs[tuples.start + index * width ..][0..width]);
+                    kept += 1;
+                }
+                if (tuples.start + tuples.count * width == self.work.ref_low) self.work.ref_low = tuples.start + kept * width;
+                return .{ .start = tuples.start, .count = kept, .width = tuples.width };
             }
 
             fn leafTuples(self: *Query, p: *const B.Plan, slot: usize, rows: List) Error!Tuples {
@@ -4720,6 +4754,7 @@ pub fn Exec(comptime config: types.Config) type {
                     matched = try self.refs(right.count);
                     @memset(self.work.refs[matched..][0..right.count], 0);
                 }
+                const prune = !lateral and generalPrune(p, first);
                 var out: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = width };
                 for (0..left.count) |li| {
                     var any = false;
@@ -4741,9 +4776,13 @@ pub fn Exec(comptime config: types.Config) type {
                         if (source.on != none and (try E.truth(ctx, source.on)) != true) continue;
                         any = true;
                         if (tracks) self.work.refs[matched + ri] = 1;
+                        if (prune and !try self.earlyKeepWithin(ctx, p.where, 0, end, false)) continue;
                         try self.emitPair(&out, left, li, right, ri, j);
                     }
-                    if (!any and outer_join) try self.emitPair(&out, left, li, right, null, j);
+                    if (!any and outer_join) {
+                        if (prune) self.setTuple(p, ctx, tuple_rows, left, li);
+                        if (!prune or try self.earlyKeepWithin(ctx, p.where, 0, end, false)) try self.emitPair(&out, left, li, right, null, j);
+                    }
                 }
                 if (tracks) for (0..right.count) |ri| {
                     if (self.work.refs[matched + ri] == 0) try self.emitPair(&out, left, null, right, ri, j);
@@ -6253,12 +6292,24 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn prefixOperandSafe(self:*const Query,id:u16) bool {
                 const node=self.pool.nodes[id];
-                return node.kind==.int_literal or (node.kind==.column and node.level==0 and value_module.integral(node.ty));
+                return node.kind==.int_literal or (node.kind==.column and node.level==0 and (value_module.integral(node.ty) or node.ty==.oid));
             }
             fn prefixOnSafe(self:*const Query,id:u16) bool {
                 if(id==none) return true;
                 const node=self.pool.nodes[id];
                 if(node.kind==.and_op or node.kind==.or_op) return self.prefixOnSafe(node.a) and self.prefixOnSafe(node.b);
+                // A column of this query against a list of literals of its
+                // type (`contype IN ('p','u')`) cannot fail.
+                if(node.kind==.in_list) {
+                    const column=self.pool.nodes[node.a];
+                    if(column.kind!=.column or column.level!=0) return false;
+                    var item=node.b;
+                    while(item!=none) : (item=self.pool.nodes[item].next) switch(self.pool.nodes[item].kind) {
+                        .int_literal,.text_literal,.bool_literal=>{},
+                        else=>return false,
+                    };
+                    return true;
+                }
                 if(node.kind!=.binary) return false;
                 return switch(node.op) {
                     .eq,.ne,.lt,.le,.gt,.ge=>self.prefixOperandSafe(node.a) and self.prefixOperandSafe(node.b),
