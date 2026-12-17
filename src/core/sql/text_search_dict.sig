@@ -170,6 +170,9 @@ pub const Definition = struct {
 /// The dictionaries and files the caller's catalog holds.
 pub const Catalog = struct {
     ptr: *anyopaque,
+    /// A configuration of the user's own by name: its map and OID (null:
+    /// a built-in or none).
+    config: *const fn (ptr: *anyopaque, name: []const u8, out: *Mapping) Error!?u32,
     /// The dictionary with this OID (false: none). Built-ins are not asked.
     dictionary: *const fn (ptr: *anyopaque, oid: u32, out: *Definition) Error!bool,
     /// regdictionaryin of a name (the thesaurus' Dictionary option); null

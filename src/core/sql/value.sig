@@ -328,16 +328,21 @@ pub const SequenceHook = struct {
     /// of sequence `oid`, null when it reads as NULLs (no such visible
     /// sequence, no SELECT on it, another session's temporary sequence).
     sequence_data: ?*const fn (ptr: *anyopaque, oid: u32) ?SequenceState = null,
-    /// Text search objects of the user's own (types lane round 5): a
-    /// configuration's map by name (null: a built-in or none; strict
-    /// reports 42704), a dictionary's template and options, a
-    /// dictionary's OID by name, and a file of the text search data
-    /// directory read whole.
-    text_search_config: ?*const fn (ptr: *anyopaque, name: []const u8, out: *text_search_dict.Mapping) Error!?u32 = null,
-    text_search_dictionary: ?*const fn (ptr: *anyopaque, oid: u32, out: *text_search_dict.Definition) Error!bool = null,
-    text_search_dictionary_oid: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
-    text_search_file: ?*const fn (ptr: *anyopaque, name: []const u8, extension: []const u8, purpose: text_search_dict.FilePurpose, out: []u8) Error![]const u8 = null,
 };
+
+/// The Database's text search catalog (types lane round 5): the user's own
+/// configurations and dictionaries and the text search data files, asked
+/// through catalog_text (.text_search_catalog) so the hook table keeps its
+/// size; null outside a Database.
+pub fn textSearchCatalog(session: *const Session) ?text_search_dict.Catalog {
+    const hook = session.sequences orelse return null;
+    const text_fn = hook.catalog_text orelse return null;
+    var catalog: text_search_dict.Catalog = undefined;
+    const len = (text_fn(hook.ptr, .text_search_catalog, 0, 0, 0, std.mem.asBytes(&catalog)) catch return null) orelse return null;
+    if (len != @sizeOf(text_search_dict.Catalog)) return null;
+    catalog.report = session.report;
+    return catalog;
+}
 
 /// A sequence's current state as `SELECT last_value, is_called FROM seq`
 /// reads it (pg_get_sequence_data).
@@ -503,6 +508,9 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
     // pg_basetype(regtype) (types lane round 5): the type under a domain
     // chain, its OID as 4 little-endian bytes; null for no type.
     domain_base_type,
+    // The text search catalog (types lane round 5): a
+    // text_search_dict.Catalog written as its bytes (textSearchCatalog).
+    text_search_catalog,
     // pg_identify_object(_as_address): type, schema, name, identity,
     // address names and arguments, NUL-terminated (0x1f between list
     // elements).

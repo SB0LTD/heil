@@ -1906,23 +1906,15 @@ pub fn Eval(comptime config: types.Config) type {
         /// The map and dictionary catalog of a text search configuration
         /// of the user's own; false when there is none (or no hook).
         pub fn userTextSearchConfig(ctx: *const Context, name: []const u8, out: *text_search_dict.UserConfig) Error!bool {
-            const hook = ctx.session.sequences orelse return false;
-            const lookup = hook.text_search_config orelse return false;
-            if ((try lookup(hook.ptr, name, &out.mapping)) == null) return false;
-            out.registry = .{ .catalog = (textSearchCatalog(ctx)) orelse return false };
+            const ts_catalog = textSearchCatalog(ctx) orelse return false;
+            if ((try ts_catalog.config(ts_catalog.ptr, name, &out.mapping)) == null) return false;
+            out.registry = .{ .catalog = ts_catalog };
             return true;
         }
 
         /// The dictionaries' view of the Database (null without the hooks).
         pub fn textSearchCatalog(ctx: *const Context) ?text_search_dict.Catalog {
-            const hook = ctx.session.sequences orelse return null;
-            return .{
-                .ptr = hook.ptr,
-                .dictionary = hook.text_search_dictionary orelse return null,
-                .dictionary_oid = hook.text_search_dictionary_oid orelse return null,
-                .read = hook.text_search_file orelse return null,
-                .report = ctx.session.report,
-            };
+            return value_module.textSearchCatalog(ctx.session);
         }
 
         fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {

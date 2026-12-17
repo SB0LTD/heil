@@ -3645,9 +3645,6 @@ pub fn Database(comptime config: Config) type {
         privilege_scratch: PrivilegeScratch = .{},
         large_pages: ?large_object_pages.Pages = null,
         large_object_files: ?LargeObjectFiles = null,
-        /// $sharedir/tsearch_data: where text search dictionaries read
-        /// their files (setTextSearchData).
-        text_search_data: []const u8 = "tsearch_data",
         /// Sequence slots (Config.sequences); values are non-transactional.
         seqs: [config.sequences]Q.Seq = @splat(.{}),
         /// A checkpoint image being written from this snapshot (its commit
@@ -4057,10 +4054,10 @@ pub fn Database(comptime config: Config) type {
 
         /// The directory of PostgreSQL's text search data files
         /// ($sharedir/tsearch_data: *.dict, *.affix, *.syn, *.ths, *.stop),
-        /// read through the file streams of setLargeObjectFiles.
-        pub fn setTextSearchData(self: *Self, directory: []const u8) void {
-            self.text_search_data = directory;
-        }
+        /// a path the file streams of setLargeObjectFiles resolve (no
+        /// inline Database bytes: the embedder maps it to its share
+        /// directory).
+        const text_search_data = "tsearch_data";
 
         /// current_setting / set_config of caller-owned parameters: `show`
         /// writes the value (null: unknown name); `set` applies it (false:
@@ -21557,6 +21554,13 @@ pub fn Database(comptime config: Config) type {
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
                 .domain_base_type => return self.domainBaseType(object, snap, out),
+                .text_search_catalog => {
+                    const catalog = self.textSearchCatalog();
+                    const bytes = std.mem.asBytes(&catalog);
+                    if (out.len < bytes.len) return error.TextCapacity;
+                    @memcpy(out[0..bytes.len], bytes);
+                    return bytes.len;
+                },
                 .object_identity => return self.identifyObject(classoid, object, sub, snap, out),
                 .object_address => return self.objectAddress(object, snap, out),
                 .event_object => return self.eventObject(classoid, object, out),
@@ -23750,7 +23754,7 @@ pub fn Database(comptime config: Config) type {
                     return self.raiseWith(error.InvalidParameterValue).message("invalid text search configuration file name \"{s}\"", .{name}).raise();
             }
             var path_buffer: [1024]u8 = undefined;
-            const path = std.fmt.bufPrint(&path_buffer, "{s}/{s}.{s}", .{ self.text_search_data, name, extension }) catch return error.NameCapacity;
+            const path = std.fmt.bufPrint(&path_buffer, "{s}/{s}.{s}", .{ text_search_data, name, extension }) catch return error.NameCapacity;
             const what = switch (purpose) {
                 .dictionary => "dictionary",
                 .affix => "affix",
@@ -23790,6 +23794,7 @@ pub fn Database(comptime config: Config) type {
         fn textSearchCatalog(self: *Self) TSD.Catalog {
             return .{
                 .ptr = self,
+                .config = &textSearchConfigHook,
                 .dictionary = &textSearchDictionaryHook,
                 .dictionary_oid = &textSearchDictionaryOidHook,
                 .read = &textSearchFileHook,
@@ -32375,7 +32380,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_function = &largeObjectFunctionCall, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .object_visible = &objectVisible, .relation_size = &relationSize, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .hash_partition_satisfies = &postgresHashPartitionSatisfies, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData, .text_search_config = &textSearchConfigHook, .text_search_dictionary = &textSearchDictionaryHook, .text_search_dictionary_oid = &textSearchDictionaryOidHook, .text_search_file = &textSearchFileHook };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_function = &largeObjectFunctionCall, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .object_visible = &objectVisible, .relation_size = &relationSize, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .hash_partition_satisfies = &postgresHashPartitionSatisfies, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .reg_lookup = &postgresRegLookup, .reg_name = &postgresRegName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();

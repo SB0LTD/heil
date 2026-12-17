@@ -3212,10 +3212,9 @@ pub fn Binder(comptime config: types.Config) type {
         fn userTextSearchConfig(context: *const Context, name: []const u8) Error!void {
             _ = Io.TextSearch.configByName(name) catch |err| {
                 if (err != error.UndefinedObject) return err;
-                const hook = context.session.sequences orelse return err;
-                const lookup = hook.text_search_config orelse return err;
+                const ts_catalog = value.textSearchCatalog(context.session) orelse return err;
                 var mapping: text_search_dict.Mapping = undefined;
-                if ((try lookup(hook.ptr, name, &mapping)) == null) return err;
+                if ((try ts_catalog.config(ts_catalog.ptr, name, &mapping)) == null) return err;
             };
         }
 
