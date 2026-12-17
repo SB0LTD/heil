@@ -707,7 +707,24 @@ fn typesLaneRound4() !void {
     try says("SELECT 'abc' ~~ 'a%' ESCAPE 'x'", "syntax error at or near \"ESCAPE\"", null, null);
     try says("SELECT 'abc' !~~* 'a%' escape 'x'", "syntax error at or near \"escape\"", null, null);
     try row("SELECT 'abc' ~~ 'a%', 'abc' LIKE 'a!%' ESCAPE '!', 'a%' ~~ 'a\\%'", "t|f|t");
+    // The builtin provider's PG_UNICODE_FAST (pg_unicode_fast): full case
+    // mapping, title case, Final_Sigma, full case folding and Unicode
+    // classes (collate.utf8 regression texts).
+    try says("CREATE COLLATION r4_bad (provider = builtin, locale = 'unicode')", "invalid locale name \"unicode\" for builtin provider", null, null);
+    try exec("CREATE COLLATION r4_fast (provider = builtin, locale = 'PG_UNICODE_FAST')");
+    try row("SELECT colllocale, collprovider, collencoding FROM pg_collation WHERE collname = 'r4_fast'", "PG_UNICODE_FAST|b|6");
+    try row("SELECT oid, colllocale FROM pg_collation WHERE collname = 'pg_unicode_fast'", "812|PG_UNICODE_FAST");
+    try row("SELECT lower('\u{e1}bc s\u{df}s \u{df}ss D\u{c9}F' COLLATE pg_unicode_fast), initcap('\u{e1}bc s\u{df}s \u{df}ss D\u{c9}F' COLLATE pg_unicode_fast), upper('\u{e1}bc s\u{df}s \u{df}ss D\u{c9}F' COLLATE r4_fast)", "\u{e1}bc s\u{df}s \u{df}ss d\u{e9}f|\u{c1}bc S\u{df}s Ssss D\u{e9}f|\u{c1}BC SSSS SSSS D\u{c9}F");
+    try row("SELECT lower('\u{1c4}xx\u{1c4} \u{1c6}xx\u{1c5} \u{1c5}xx\u{1c6}' COLLATE pg_unicode_fast), initcap('\u{1c4}xx\u{1c4} \u{1c6}xx\u{1c5} \u{1c5}xx\u{1c6}' COLLATE pg_unicode_fast), upper('\u{1c4}xx\u{1c4} \u{1c6}xx\u{1c5} \u{1c5}xx\u{1c6}' COLLATE pg_unicode_fast)", "\u{1c6}xx\u{1c6} \u{1c6}xx\u{1c6} \u{1c6}xx\u{1c6}|\u{1c5}xx\u{1c6} \u{1c5}xx\u{1c6} \u{1c5}xx\u{1c6}|\u{1c4}XX\u{1c4} \u{1c4}XX\u{1c4} \u{1c4}XX\u{1c4}");
+    try row("SELECT initcap(U&'\\039B\\03BB 1a \\FF11a' COLLATE pg_unicode_fast), initcap('\u{2c65}\u{23a}' COLLATE pg_unicode_fast), length(convert_to(lower('\u{23a}\u{23a}\u{23a}' COLLATE pg_unicode_fast), 'UTF8')), upper('\u{fb03}' COLLATE pg_unicode_fast)", "\u{39b}\u{3bb} 1a \u{ff11}a|\u{23a}\u{2c65}|9|FFI");
+    try row("SELECT lower(U&'\\0391\\03A3' COLLATE pg_unicode_fast), lower(U&'\\0391\\03A3\\0030' COLLATE pg_unicode_fast), lower(U&'\\0391\\0343\\03A3\\0343' COLLATE pg_unicode_fast), lower(U&'\\0391\\0345\\03A3\\0345' COLLATE pg_unicode_fast)", "\u{3b1}\u{3c2}|\u{3b1}\u{3c2}0|\u{3b1}\u{343}\u{3c2}\u{343}|\u{3b1}\u{345}\u{3c2}\u{345}");
+    try row("SELECT lower(U&'\\03A3' COLLATE pg_unicode_fast), lower(U&'\\0030\\03A3' COLLATE pg_unicode_fast), lower(U&'\\0391\\03A3\\0391' COLLATE pg_unicode_fast), lower(U&'\\0391\\0343\\03A3\\0343\\0391' COLLATE pg_unicode_fast), lower(U&'\\0300\\03A3' COLLATE pg_unicode_fast)", "\u{3c3}|0\u{3c3}|\u{3b1}\u{3c3}\u{3b1}|\u{3b1}\u{343}\u{3c3}\u{343}\u{3b1}|\u{300}\u{3c3}");
+    try row("SELECT casefold(U&'AbCd 123 #$% \\0131iI\\0130 \\1E9E \\00DF \\01C4\\01C5\\01C6 \\03A3\\03C3\\03C2' COLLATE pg_unicode_fast)", "abcd 123 #$% \u{131}iii\u{307} ss ss \u{1c6}\u{1c6}\u{1c6} \u{3c3}\u{3c3}\u{3c3}");
+    try row("SELECT '=' !~ '[[:punct:]]' COLLATE pg_unicode_fast, '=' ~ '[[:punct:]]' COLLATE pg_c_utf8, '!' ~ '[[:punct:]]' COLLATE pg_unicode_fast, '\u{d67}' ~ '\\d' COLLATE pg_unicode_fast, '\u{d67}' ~ '\\d' COLLATE pg_c_utf8, regexp_like('\u{d67}', '^[[:alnum:]]$' COLLATE pg_unicode_fast)", "t|t|t|t|f|t");
+    try row("SELECT 'x\u{394}b' ~* '[\u{3b3}-\u{3bb}]' COLLATE pg_unicode_fast, 'b' < 'B' COLLATE pg_unicode_fast, 'a' < '\u{e9}' COLLATE r4_fast", "t|f|t");
+    try exec("DROP COLLATION r4_fast");
 }
+
 
 
 

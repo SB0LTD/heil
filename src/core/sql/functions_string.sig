@@ -12,6 +12,7 @@
 //! initcap (unicode_case.sig); ASCII maps as asc_toupper does.
 const types = @import("types.sig");
 const unicode_case = @import("unicode_case.sig");
+const full_case = @import("unicode_full_case.sig");
 const Error = types.Error;
 
 pub const Control = ?*types.ExecutionControl;
@@ -239,81 +240,127 @@ pub fn mapCaseCtype(text: []const u8, mode: Case, c_ctype: bool, out: *Out, cont
     }
 }
 
-/// lower / upper / initcap / casefold under the builtin provider's
-/// C.UTF-8 locale (pg_c_utf8; unicode_case.c with simple mappings):
-/// Unicode simple case mapping; initcap's word characters are letters and
-/// the ASCII digits (POSIX-compatible classes); casefold is the simple
-/// case folding (lower, except the folds below).
-pub fn mapCaseBuiltin(text: []const u8, mode: Case, fold: bool, out: *Out, control: Control) Error!void {
-    var in_word = false;
+/// lower / upper / initcap / casefold under the builtin provider
+/// (unicode_case.c's convert_case over Unicode 16 tables): C.UTF-8
+/// (pg_c_utf8, `full` false) uses the simple mappings, initcap upper-cases
+/// the first character of a word and words are runs of letters and the
+/// ASCII digits (POSIX-compatible classes); PG_UNICODE_FAST (`full`) uses
+/// the full mappings of SpecialCasing.txt (without its language-sensitive
+/// entries) and CaseFolding.txt, title-cases the first character of a
+/// word, counts every Nd digit as a word character, and lowers capital
+/// sigma to final sigma where the Final_Sigma condition holds.
+pub fn mapCaseUnicode(text: []const u8, mode: Case, fold: bool, full: bool, out: *Out, control: Control) Error!void {
+    const Kind = enum { lower, upper, title, fold };
+    var bounds: WordBounds = .{ .text = text, .posix = !full };
+    const titling = mode == .initcap and !fold;
+    var boundary: usize = if (titling) bounds.next() else 0;
     var at: usize = 0;
     while (at < text.len) {
         const character = decodeAt(text, at);
         for (0..character.width) |_| try tick(control);
         if (!character.valid) {
             try out.append(text[at..][0..character.width]);
-            in_word = false;
             at += character.width;
             continue;
         }
         const cp = character.cp;
-        const mapped = if (fold) simpleFold(cp) else switch (mode) {
-            .lower => unicode_case.toLower(cp),
-            .upper => unicode_case.toUpper(cp),
-            .initcap => if (in_word) unicode_case.toLower(cp) else unicode_case.toUpper(cp),
+        var kind: Kind = if (fold) .fold else switch (mode) {
+            .lower => .lower,
+            .upper => .upper,
+            .initcap => .lower,
         };
-        in_word = if (mapped < 0x80)
-            (mapped >= 'A' and mapped <= 'Z') or (mapped >= 'a' and mapped <= 'z') or (mapped >= '0' and mapped <= '9')
-        else
-            unicode_case.highAlpha(mapped) and !decimalDigit(mapped);
-        try encodeTo(mapped, out);
+        if (titling and at == boundary) {
+            kind = if (full) .title else .upper;
+            boundary = bounds.next();
+        }
+        if (cp < 0x80) {
+            const byte: u8 = @intCast(cp);
+            try out.byte(if (kind == .upper or kind == .title) asciiUpper(byte) else asciiLower(byte));
+            at += character.width;
+            continue;
+        }
+        if (full) if (full_case.special(cp)) |entry| {
+            if (!entry.final_sigma or finalSigma(text, at)) {
+                const seq = switch (kind) {
+                    .lower => &entry.lower,
+                    .upper => &entry.upper,
+                    .title => &entry.title,
+                    .fold => &entry.fold,
+                };
+                for (seq.cps[0..seq.len]) |item| try encodeTo(item, out);
+                at += character.width;
+                continue;
+            }
+        };
+        try encodeTo(full_case.mapped(switch (kind) {
+            .lower => &full_case.lower_runs,
+            .upper => &full_case.upper_runs,
+            .title => &full_case.title_runs,
+            .fold => &full_case.fold_runs,
+        }, cp), out);
         at += character.width;
     }
 }
 
-/// First code points of the runs of ten Nd (decimal digit) characters
-/// above ASCII, Unicode 16 (U+1D7CE..U+1D7FF are five runs).
-const digit_runs = [_]u32{ 0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x10d40, 0x11066, 0x110f0, 0x11136, 0x111d0, 0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x116d0, 0x11730, 0x118e0, 0x11950, 0x11bf0, 0x11c50, 0x11d50, 0x11da0, 0x11f50, 0x16130, 0x16a60, 0x16ac0, 0x16b50, 0x16d70, 0x1ccf0, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e5f1, 0x1e950, 0x1fbf0 };
-
-/// A non-ASCII decimal digit (not a word character of POSIX-compatible
-/// classes, whose digits are 0-9).
-fn decimalDigit(cp: u32) bool {
-    for (digit_runs) |first| if (cp >= first and cp < first + 10) return true;
-    return false;
+/// lower / upper / initcap / casefold under pg_c_utf8 (simple mappings).
+pub fn mapCaseBuiltin(text: []const u8, mode: Case, fold: bool, out: *Out, control: Control) Error!void {
+    return mapCaseUnicode(text, mode, fold, false, out, control);
 }
 
-/// CaseFolding.txt's C and S mappings where they differ from the simple
+/// initcap's word boundaries under the builtin provider (initcap_wbnext):
+/// every offset where a run of alphanumeric characters starts or ends.
+const WordBounds = struct {
+    text: []const u8,
+    posix: bool,
+    offset: usize = 0,
+    started: bool = false,
+    previous: bool = false,
 
-/// lower-case mapping.
-fn simpleFold(cp: u32) u32 {
-    return switch (cp) {
-        0x00b5 => 0x03bc, // micro sign
-        0x0130 => 0x0130, // only a full (and Turkic) folding
-        0x017f => 0x0073, // long s
-        0x0345, 0x1fbe => 0x03b9, // ypogegrammeni, prosgegrammeni
-        0x03c2 => 0x03c3, // final sigma
-        0x03d0 => 0x03b2,
-        0x03d1 => 0x03b8,
-        0x03d5 => 0x03c6,
-        0x03d6 => 0x03c0,
-        0x03f0 => 0x03ba,
-        0x03f1 => 0x03c1,
-        0x03f5 => 0x03b5,
-        0x1e9b => 0x1e61,
-        0x1e9e => 0x00df, // capital sharp s
-        // Cherokee folds to its capitals.
-        0x13f8...0x13fd => cp - 8,
-        0xab70...0xabbf => cp - 0xab70 + 0x13a0,
-        0x1c80 => 0x0432,
-        0x1c81 => 0x0434,
-        0x1c82 => 0x043e,
-        0x1c83 => 0x0441,
-        0x1c84, 0x1c85 => 0x0442,
-        0x1c86 => 0x044a,
-        0x1c87 => 0x0463,
-        0x1c88 => 0xa64b,
-        else => unicode_case.toLower(cp),
-    };
+    fn next(self: *WordBounds) usize {
+        while (self.offset < self.text.len) {
+            const character = decodeAt(self.text, self.offset);
+            const alnum = character.valid and unicodeAlnum(character.cp, self.posix);
+            if (!self.started or alnum != self.previous) {
+                const start = self.offset;
+                self.started = true;
+                self.offset += character.width;
+                self.previous = alnum;
+                return start;
+            }
+            self.offset += character.width;
+        }
+        return self.text.len;
+    }
+};
+
+/// pg_u_isalnum: Alphabetic, or a digit (POSIX-compatible: 0-9 only;
+/// otherwise every Nd character).
+fn unicodeAlnum(cp: u32, posix: bool) bool {
+    if (full_case.inRanges(&full_case.alphabetic, cp)) return true;
+    if (posix) return cp >= '0' and cp <= '9';
+    return full_case.inRanges(&full_case.decimal_digit, cp);
+}
+
+/// The Final_Sigma condition at `offset`: a cased letter before it and
+/// none after it, case-ignorable characters skipped (unicode_case.c).
+fn finalSigma(text: []const u8, offset: usize) bool {
+    var i = offset;
+    const preceded = while (i > 0) {
+        i -= 1;
+        if (text[i] & 0xc0 == 0x80) continue;
+        const cp = decodeAt(text, i).cp;
+        if (full_case.inRanges(&full_case.case_ignorable, cp)) continue;
+        break full_case.inRanges(&full_case.cased, cp);
+    } else false;
+    if (!preceded) return false;
+    var j = offset + decodeAt(text, offset).width;
+    while (j < text.len) {
+        const character = decodeAt(text, j);
+        j += character.width;
+        if (full_case.inRanges(&full_case.case_ignorable, character.cp)) continue;
+        return !full_case.inRanges(&full_case.cased, character.cp);
+    }
+    return true;
 }
 
 /// text_substring: characters [start, start+count) intersected with

@@ -38,12 +38,12 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             cells: [7]V.Cell = undefined,
             count: usize = 0,
             any_null: bool = false,
-            /// The input collation's ctype is C (B11 wave 6, collations).
-            ascii: bool = false,
+            /// The input collation's ctype: C (B11 wave 6, collations) or PG_UNICODE_FAST.
+            base: regex.Flags = .{},
         };
 
         fn arguments(ctx: *const E.Context, n: *const ast.Node, args: *Args) Error!void {
-            args.ascii = n.input_ctype == .c;
+            args.base = .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast };
             var item = n.b;
             while (item != none) : (item = node(ctx, item).next) {
                 if (args.count == args.cells.len) return error.UndefinedFunction;
@@ -96,8 +96,8 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
 
         /// parse_re_flags; `global_name` set refuses `g` (22023).
         /// `refuse_global` names the function that takes no `g`.
-        fn options(ctx: *const E.Context, cell: ?*const V.Cell, refuse_global: ?[]const u8, ascii: bool) Error!struct { flags: regex.Flags, global: bool } {
-            const parsed = try regex.parseOptionsReported(if (cell) |given| given.text.slice() else "", .{ .ascii = ascii }, refuse_global, ctx.session.report);
+        fn options(ctx: *const E.Context, cell: ?*const V.Cell, refuse_global: ?[]const u8, base: regex.Flags) Error!struct { flags: regex.Flags, global: bool } {
+            const parsed = try regex.parseOptionsReported(if (cell) |given| given.text.slice() else "", base, refuse_global, ctx.session.report);
             return .{ .flags = parsed.flags, .global = parsed.global };
         }
 
@@ -182,7 +182,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             var m: M = .{};
             switch (n.func) {
                 .regexp_match => {
-                    const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, "regexp_match()", args.ascii);
+                    const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, "regexp_match()", args.base);
                     try compile(ctx, &m, pattern, parsed.flags);
                     if (!try m.match(subject, 0, true, control)) return .null_value;
                     return matchArray(ctx, &m, subject);
@@ -190,7 +190,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 .substring_regex, .substring_similar => {
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
                     const expression = if (n.func == .substring_similar) try regex.similarToRegexReported(pattern, args.cells[2].text.slice(), &converted, ctx.session.report) else pattern;
-                    try compile(ctx, &m, expression, .{ .ascii = args.ascii });
+                    try compile(ctx, &m, expression, args.base);
                     if (!try m.match(subject, 0, m.groups() > 0, control)) return .null_value;
                     const capture = m.caps[if (m.groups() > 0) 1 else 0];
                     if (capture.start < 0) return .null_value;
@@ -198,7 +198,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 },
                 .regexp_replace => return replace(ctx, &m, &args),
                 .regexp_split_to_array => {
-                    const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, "regexp_split_to_array()", args.ascii);
+                    const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, "regexp_split_to_array()", args.base);
                     try compile(ctx, &m, pattern, parsed.flags);
                     // Count the pieces, then write them.
                     var scan: Scan = .{ .m = &m, .subject = subject, .control = control, .groups = false, .global = true, .split = true, .start = 0 };
@@ -271,7 +271,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                 .regexp_count => "regexp_count()",
                 .regexp_instr => "regexp_instr()",
                 else => "regexp_substr()",
-            }, args.ascii);
+            }, args.base);
             try compile(ctx, m, pattern, parsed.flags);
             const groups = m.groups();
             // Groups only when a subexpression is asked for and exists.
@@ -376,7 +376,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
                     return error.InvalidParameterValue;
                 }
             }
-            const parsed = try options(ctx, flags_cell, null, args.ascii);
+            const parsed = try options(ctx, flags_cell, null, args.base);
             // Without N, the `g` option means every occurrence.
             if (args.count <= 4) occurrence = if (parsed.global) 0 else 1;
             try compile(ctx, m, pattern, parsed.flags);
@@ -423,7 +423,7 @@ pub fn RegexEval(comptime config: types.Config, comptime E: type) type {
             const subject = textOf(&args.cells[0]);
             var m: M = .{};
             const split = n.func == .regexp_split_to_table;
-            const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, if (split) "regexp_split_to_table()" else null, args.ascii);
+            const parsed = try options(ctx, if (args.count == 3) &args.cells[2] else null, if (split) "regexp_split_to_table()" else null, args.base);
             try compile(ctx, &m, args.cells[1].text.slice(), parsed.flags);
             var scan: Scan = .{ .m = &m, .subject = subject, .control = control, .groups = !split, .global = split or parsed.global, .split = split, .start = 0 };
             var from: usize = 0;

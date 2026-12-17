@@ -1466,7 +1466,7 @@ pub fn Eval(comptime config: types.Config) type {
                         if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
                         // bpchar ~ text reads the padded value (bpcharregexeq).
                         const bytes = if (subject == .bpchar) subject.bpchar.slice() else subject.text.slice();
-                        return try regexMatch(ctx, bytes, pattern.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c }) != n.negated;
+                        return try regexMatch(ctx, bytes, pattern.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
                     }
                     if (n.op == .eq or n.op == .ne or n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge or n.op == .is_distinct or n.op == .is_not_distinct) {
                         // Column operands compare in place, without a cell copy.
@@ -1560,7 +1560,7 @@ pub fn Eval(comptime config: types.Config) type {
                         if (value == .null_value) return null;
                         if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
                         const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
-                        return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c }) != n.negated;
+                        return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
                     }
                     const escape_text: []const u8 = if (n.c == none) "\\" else escape.text.slice();
                     try validateLikeEscape(escape_text);
@@ -2318,7 +2318,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const options = if (options_id != none) try eval(ctx, options_id) else V.Cell{ .text = .{} };
                     if (subject == .null_value or pattern == .null_value or options == .null_value) return .null_value;
                     if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
-                    const parsed = try regex.parseOptionsReported(options.text.slice(), .{ .ascii = n.input_ctype == .c }, "regexp_like()", ctx.session.report);
+                    const parsed = try regex.parseOptionsReported(options.text.slice(), .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }, "regexp_like()", ctx.session.report);
 
                     return .{ .boolean = try regexMatch(ctx, subject.text.slice(), pattern.text.slice(), parsed.flags) };
                 },

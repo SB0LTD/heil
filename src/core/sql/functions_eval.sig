@@ -108,8 +108,9 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             const ascii = n.input_ctype == .c;
             switch (n.func) {
                 .quote_ident, .quote_literal => try strings.quoteSql(textOf(&cells[0]), n.func == .quote_ident, ctx.session.quote_all_identifiers, out, control),
-                .lower, .casefold, .upper, .initcap => if (n.input_ctype == .builtin_utf8)
-                    try strings.mapCaseBuiltin(textOf(&cells[0]), if (n.func == .upper) .upper else if (n.func == .initcap) .initcap else .lower, n.func == .casefold, out, control)
+                .lower, .casefold, .upper, .initcap => if (n.input_ctype == .builtin_utf8 or n.input_ctype == .unicode_fast)
+                    try strings.mapCaseUnicode(textOf(&cells[0]), if (n.func == .upper) .upper else if (n.func == .initcap) .initcap else .lower, n.func == .casefold, n.input_ctype == .unicode_fast, out, control)
+
                 else
                     try strings.mapCaseCtype(textOf(&cells[0]), if (n.func == .upper) .upper else if (n.func == .initcap) .initcap else .lower, ascii, out, control),
 

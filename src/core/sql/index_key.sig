@@ -531,7 +531,7 @@ pub fn Keys(comptime config: types.Config) type {
                             .utf8 => false,
                             .c => true,
                             // pg_c_utf8's mapping runs in the evaluator.
-                            .indeterminate, .builtin_utf8 => return false,
+                            .indeterminate, .builtin_utf8, .unicode_fast => return false,
                         };
 
                         if (!self.emit(pool, source, argument, depth, nesting + 1)) return false;

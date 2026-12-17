@@ -45,6 +45,7 @@
 //! the caller's workspace are 54000.
 const types = @import("types.sig");
 const unicode_case = @import("unicode_case.sig");
+const full_case = @import("unicode_full_case.sig");
 const stack_guard = @import("stack_guard.sig");
 const Error = types.Error;
 
@@ -68,6 +69,10 @@ pub const Flags = struct {
     /// no non-ASCII character is in a class, has a case variant or is a
     /// word character (PG_REGEX_STRATEGY_C).
     ascii: bool = false,
+    /// The builtin PG_UNICODE_FAST ctype (PG_REGEX_STRATEGY_BUILTIN without
+    /// POSIX compatibility): digits are every Nd character, letters the
+    /// Alphabetic ones, punctuation the P categories (no symbols).
+    unicode: bool = false,
 };
 
 /// parse_re_flags: the option letters of the regexp functions over `base`.
@@ -299,6 +304,19 @@ fn highClassHas(class: Class, c: u32) bool {
         .graph => unicode_case.highGraph(c),
         .cntrl => c <= 0x9f,
         .ascii, .blank, .digit, .xdigit => false,
+    };
+}
+
+/// Membership of a non-ASCII character in a class under PG_UNICODE_FAST
+/// (pg_u_isdigit / isalpha / isalnum / ispunct without POSIX
+/// compatibility); the other classes are C.UTF-8's.
+fn unicodeClassHas(class: Class, c: u32) bool {
+    return switch (class) {
+        .digit => full_case.inRanges(&full_case.decimal_digit, c),
+        .alpha => full_case.inRanges(&full_case.alphabetic, c),
+        .alnum, .word => full_case.inRanges(&full_case.alphabetic, c) or full_case.inRanges(&full_case.decimal_digit, c),
+        .punct => full_case.inRanges(&full_case.punctuation, c),
+        else => highClassHas(class, c),
     };
 }
 
@@ -731,7 +749,9 @@ pub fn Regex(comptime states: usize) type {
                 var class = class_in;
                 if (self.flags.icase and (class == .lower or class == .upper)) class = .alpha;
                 for (0..128) |c| {
-                    if (classHas(class, @intCast(c)) != complement) addAscii(set, @intCast(c));
+                    // ASCII symbols are no punctuation under PG_UNICODE_FAST.
+                    const member = if (self.flags.unicode and class == .punct) full_case.inRanges(&full_case.punctuation, @intCast(c)) else classHas(class, @intCast(c));
+                    if (member != complement) addAscii(set, @intCast(c));
                 }
                 const bit = @as(u16, 1) << @intCast(@intFromEnum(class));
                 if (complement) set.not_classes |= bit else set.classes |= bit;
@@ -1702,7 +1722,7 @@ pub fn Regex(comptime states: usize) type {
                     for (0..class_names.len) |class_index| {
                         const bit = @as(u16, 1) << @intCast(class_index);
                         if (set.classes & bit == 0 and set.not_classes & bit == 0) continue;
-                        const member = !self.flags.ascii and highClassHas(@enumFromInt(class_index), cp);
+                        const member = !self.flags.ascii and if (self.flags.unicode) unicodeClassHas(@enumFromInt(class_index), cp) else highClassHas(@enumFromInt(class_index), cp);
                         if ((set.classes & bit != 0 and member) or (set.not_classes & bit != 0 and !member)) {
                             hit = true;
                             break;
@@ -1727,7 +1747,9 @@ pub fn Regex(comptime states: usize) type {
 
         fn wordIs(self: *const Self, cp: ?u32) bool {
             const c = cp orelse return false;
+            if (self.flags.unicode and c >= 128) return unicodeClassHas(.word, c);
             return if (self.flags.ascii) asciiWordChar(c) else wordChar(c);
+
         }
 
         fn holds(self: *const Self, assertion: Assertion, text: []const u8, at: usize) bool {

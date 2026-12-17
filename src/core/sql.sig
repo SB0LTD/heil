@@ -12556,9 +12556,9 @@ pub fn Database(comptime config: Config) type {
                         _ = self.messages.begin(error.WrongObjectType).message("invalid locale name \"{s}\" for builtin provider", .{name});
                         return error.WrongObjectType;
                     },
-                    // PG_UNICODE_FAST's full case mapping (honest gap).
-                    .unsupported => return error.UnsupportedStatement,
+                    .unicode_fast => kind = .unicode_fast,
                     .c => {},
+
                     .c_utf8 => {
                         // builtin_validate_locale's canonical spelling.
                         locale = "C.UTF-8";

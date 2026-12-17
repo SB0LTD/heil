@@ -57,6 +57,10 @@ pub const Ctype = enum(u8) {
     /// The builtin provider's C.UTF-8 (pg_c_utf8): code point order,
     /// Unicode simple case mapping and folding, POSIX-compatible classes.
     builtin_utf8 = 3,
+    /// The builtin provider's PG_UNICODE_FAST (pg_unicode_fast): code
+    /// point order, Unicode full case mapping, title case and full case
+    /// folding, Unicode (not POSIX-compatible) classes.
+    unicode_fast = 4,
 };
 
 pub const none_oid: u32 = 0;
@@ -67,6 +71,8 @@ pub const ucs_basic_oid: u32 = 962;
 pub const c_utf8_oid: u32 = 12359;
 /// pg_c_utf8: the builtin provider's C.UTF-8 locale (pg_collation.dat).
 pub const pg_c_utf8_oid: u32 = 811;
+/// pg_unicode_fast: the builtin provider's PG_UNICODE_FAST locale.
+pub const pg_unicode_fast_oid: u32 = 812;
 /// User collations take OIDs from here (catalog_objects.first_oid).
 pub const first_user_oid: u32 = 16384;
 /// Node.collation of a collatable value without a collation (strength
@@ -76,21 +82,21 @@ pub const no_collation: u32 = 0xffff_fffe;
 
 /// Supported built-in collations (pg_collation.dat plus the libc C.utf8
 /// row initdb imports on the reference cluster), as parallel arrays.
-pub const oids = [_]u32{ 100, 950, 951, 962, 12359, 811 };
-pub const names = [_][]const u8{ "default", "C", "POSIX", "ucs_basic", "C.utf8", "pg_c_utf8" };
+pub const oids = [_]u32{ 100, 950, 951, 962, 12359, 811, 812 };
+pub const names = [_][]const u8{ "default", "C", "POSIX", "ucs_basic", "C.utf8", "pg_c_utf8", "pg_unicode_fast" };
 /// generate_collation_name spellings (quote_identifier).
-pub const sql_names = [_][]const u8{ "\"default\"", "\"C\"", "\"POSIX\"", "ucs_basic", "\"C.utf8\"", "pg_c_utf8" };
-pub const builtin_ctypes = [_]Ctype{ .utf8, .c, .c, .c, .utf8, .builtin_utf8 };
+pub const sql_names = [_][]const u8{ "\"default\"", "\"C\"", "\"POSIX\"", "ucs_basic", "\"C.utf8\"", "pg_c_utf8", "pg_unicode_fast" };
+pub const builtin_ctypes = [_]Ctype{ .utf8, .c, .c, .c, .utf8, .builtin_utf8, .unicode_fast };
 /// pg_collation.collprovider, collencoding, collcollate / collctype (libc
 /// only), colllocale (builtin only) and collversion.
-pub const builtin_providers = [_]u8{ 'd', 'c', 'c', 'b', 'c', 'b' };
-pub const builtin_encodings = [_]i32{ -1, -1, -1, 6, 6, 6 };
-pub const builtin_libc = [_][]const u8{ "", "C", "POSIX", "", "C.utf8", "" };
-pub const builtin_locales = [_][]const u8{ "", "", "", "C", "", "C.UTF-8" };
-pub const builtin_versions = [_][]const u8{ "", "", "", "1", "", "1" };
+pub const builtin_providers = [_]u8{ 'd', 'c', 'c', 'b', 'c', 'b', 'b' };
+pub const builtin_encodings = [_]i32{ -1, -1, -1, 6, 6, 6, 6 };
+pub const builtin_libc = [_][]const u8{ "", "C", "POSIX", "", "C.utf8", "", "" };
+pub const builtin_locales = [_][]const u8{ "", "", "", "C", "", "C.UTF-8", "PG_UNICODE_FAST" };
+pub const builtin_versions = [_][]const u8{ "", "", "", "1", "", "1", "1" };
 
-/// Built-in collations of PostgreSQL 18 that are not supported here.
-const foreign = [_][]const u8{ "pg_unicode_fast", "unicode" };
+/// Built-in collations of PostgreSQL 18 that are not supported here (ICU).
+const foreign = [_][]const u8{"unicode"};
 
 
 /// The index of a supported built-in collation OID.
@@ -236,15 +242,15 @@ pub fn libcVersion(collate: []const u8) ?[]const u8 {
 
 /// builtin_validate_locale: "C", "C.UTF-8" (or "C.UTF8", stored as
 /// "C.UTF-8") or "PG_UNICODE_FAST" (exact). C.UTF-8 is pg_c_utf8: code
-/// point order and Unicode simple case mapping, which the glibc C.UTF-8
-/// tables (unicode_case.sig) implement; PG_UNICODE_FAST's full case
-/// mapping and title case are not built (0A000).
-pub const BuiltinLocale = enum { invalid, c, c_utf8, unsupported };
+/// point order and Unicode simple case mapping; PG_UNICODE_FAST is
+/// pg_unicode_fast: code point order and Unicode full case mapping
+/// (unicode_full_case.sig).
+pub const BuiltinLocale = enum { invalid, c, c_utf8, unicode_fast };
 
 pub fn builtinLocale(name: []const u8) BuiltinLocale {
     if (types.same(name, "C")) return .c;
     if (types.same(name, "C.UTF-8") or types.same(name, "C.UTF8")) return .c_utf8;
-    if (types.same(name, "PG_UNICODE_FAST")) return .unsupported;
+    if (types.same(name, "PG_UNICODE_FAST")) return .unicode_fast;
     return .invalid;
 }
 
@@ -285,6 +291,7 @@ pub fn flagsCtype(flags: u32) Ctype {
     const stored = (flags >> 8) & 0xff;
     if (stored == @intFromEnum(Ctype.c)) return .c;
     if (stored == @intFromEnum(Ctype.builtin_utf8)) return .builtin_utf8;
+    if (stored == @intFromEnum(Ctype.unicode_fast)) return .unicode_fast;
     return .utf8;
 }
 
@@ -359,6 +366,8 @@ pub fn validPayload(flags: u32, text: []const u8) bool {
     return switch (builtinLocale(l)) {
         .c => ctype == .c,
         .c_utf8 => ctype == .builtin_utf8 and types.same(l, "C.UTF-8"),
+        .unicode_fast => ctype == .unicode_fast,
+
         else => false,
     };
 
