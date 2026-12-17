@@ -23839,7 +23839,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn dropTable(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!usize {
-            try self.checkNotInUse(index);
+            try self.checkNotInUse(index, "DROP TABLE");
             try checkPendingLatePrimary(&self.tables[index]);
             try self.fenceBankPlacement(slot, false);
             try self.lockTable(slot, index, .access_exclusive);
@@ -23922,7 +23922,7 @@ pub fn Database(comptime config: Config) type {
         /// truncate entry per table covers all latest rows. Commit stamps
         /// those marks, and abort or ROLLBACK TO clears them.
         noinline fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
-            for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index);
+            for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index, "TRUNCATE");
             for (truncate.tables[0..truncate.count]) |index| try self.lockTable(slot, index, .access_exclusive);
             var current = snap;
             current.csn = self.csn;
@@ -23985,7 +23985,7 @@ pub fn Database(comptime config: Config) type {
             // bank-aware copy and a record of the destination slot) and says so.
             if (S.heterogeneousBanks(self.tables[0..])) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
-            if (alter.command != .create_view) try self.checkNotInUse(alter.table);
+            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command == .create_index) "CREATE INDEX" else "ALTER TABLE");
             const source = &self.tables[alter.table];
             try checkPendingLatePrimary(source);
             var primary = false;
@@ -26836,7 +26836,9 @@ pub fn Database(comptime config: Config) type {
             if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
             if (hooked) {
                 if (try self.ruleSkips(update.table, '2', &cells, old_cells, snap)) return false;
+                const settled = table.versions[old].hasDeletion();
                 if (!try self.beforeRow(update.table, routine_catalog.tg_update, &cells, old_cells, &update.values, snap)) return false;
+                if (!settled and table.versions[old].hasDeletion()) return self.triggeredChange("updated");
                 if (!secured_row) try D.finishRow(ctx, table, unchecked, &cells);
             }
             if (secured_row) {
@@ -26940,13 +26942,22 @@ pub fn Database(comptime config: Config) type {
             }
             if (self.rowHooks(delete.table, routine_catalog.tg_delete, '4', snap)) {
                 if (try self.ruleSkips(delete.table, '4', null, old_cells, snap)) return 0;
+                const settled = table.versions[goal].hasDeletion();
                 if (!try self.beforeRow(delete.table, routine_catalog.tg_delete, null, old_cells, null, snap)) return 0;
+                if (!settled and table.versions[goal].hasDeletion()) return self.triggeredChange("deleted");
             }
             try self.referencedChange(slot, delete.table, old_cells, null, snap);
             // A self-referencing CASCADE of this statement already deleted it.
             if (table.versions[goal].hasDeletion()) return 1;
             try self.placeDelete(slot, delete.table, goal, snap);
             return 1;
+        }
+
+        /// ExecUpdate / ExecDelete's TM_SelfModified by a later command: a
+        /// BEFORE trigger's statements changed the row being changed (27000).
+        fn triggeredChange(self: *Self, verb: []const u8) Error {
+            return self.raiseWith(error.TriggeredDataChangeViolation).message("tuple to be {s} was already modified by an operation triggered by the current command", .{verb})
+                .hint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.", .{}).raise();
         }
 
         fn placeDelete(self: *Self, slot: u16, table_index: usize, goal: u32, snap: Snapshot) Error!void {
@@ -33918,6 +33929,15 @@ pub fn Database(comptime config: Config) type {
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const id = try P.parseExpressionAt(text, 0, text.len, pool);
+            // A BEFORE row trigger's NEW has no system columns yet (42P17).
+            if (trigger and row and events & tg.tg_before != 0) for (pool.nodes[mark.len..pool.len]) |*n| {
+                if (n.kind != .column or n.qualifier.len == 0 or !types.same(identName(text, n.qualifier).slice(), "new")) continue;
+                const column_name = identName(text, n.name);
+                for ([_][]const u8{ "tableoid", "ctid", "xmin", "cmin", "xmax", "cmax" }) |system| {
+                    if (types.same(column_name.slice(), system))
+                        return self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW system columns", .{}).raise();
+                }
+            };
             // A statement trigger's WHEN names no NEW / OLD (round 2).
             if (trigger and !row) for (pool.nodes[mark.len..pool.len]) |*n| {
                 if (n.kind != .column or n.qualifier.len == 0) continue;
@@ -37040,13 +37060,18 @@ pub fn Database(comptime config: Config) type {
         /// DDL on a table a suspended statement uses (55006, PostgreSQL's
         /// "cannot DROP TABLE ... because it is being used by active
         /// queries in this session").
-        fn checkNotInUse(self: *Self, index: usize) Error!void {
+        fn checkNotInUse(self: *Self, index: usize, verb: []const u8) Error!void {
             if (index >= config.tables) return;
             // An open streamed cursor of this session reads it (another
             // session's waits for the table lock its transaction holds).
-            if (self.cursorStreamOn(index, self.sessionState().id)) return error.ObjectInUse;
+            if (self.cursorStreamOn(index, self.sessionState().id)) return self.inUse(index, verb);
             if (self.nested_depth == 0) return;
-            if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return error.ObjectInUse;
+            if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return self.inUse(index, verb);
+        }
+
+        /// CheckTableNotInUse's words (55006).
+        fn inUse(self: *Self, index: usize, verb: []const u8) Error {
+            return self.raiseWith(error.ObjectInUse).message("cannot {s} \"{s}\" because it is being used by active queries in this session", .{ verb, self.tables[index].name.slice() }).raise();
         }
 
         /// Suspends the running statement for a nested one: saves its state

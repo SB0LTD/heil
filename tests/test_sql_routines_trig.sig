@@ -877,6 +877,39 @@ fn roundTwoTriggers() !void {
     try run("DROP FUNCTION trg_same()");
 }
 
+/// Round 2 leftovers (routines lane): BEFORE triggers' NEW system
+/// columns, rows a trigger already modified, DDL on a table in use.
+fn roundTwoLeftovers() !void {
+    try run("CREATE TABLE trg_main (a int, b int)");
+    try run("CREATE FUNCTION trg_noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN new; END $$");
+    try failsWith("CREATE TRIGGER e9 BEFORE INSERT OR UPDATE ON trg_main FOR EACH ROW WHEN (new.tableoid <> 0) EXECUTE FUNCTION trg_noop()", error.InvalidObjectDefinition, "BEFORE trigger's WHEN condition cannot reference NEW system columns");
+    try run("CREATE TABLE parent (aid int, val1 text, bcnt int NOT NULL DEFAULT 0)");
+    try run("CREATE TABLE child (bid int, aid int, val1 text)");
+    try run("CREATE FUNCTION parent_upd_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF old.val1 <> new.val1 THEN DELETE FROM child WHERE child.aid = new.aid AND child.val1 = new.val1; END IF; RETURN new; END $$");
+    try run("CREATE TRIGGER parent_upd_trig BEFORE UPDATE ON parent FOR EACH ROW EXECUTE FUNCTION parent_upd_func()");
+    try run("CREATE FUNCTION parent_del_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DELETE FROM child WHERE aid = old.aid; RETURN old; END $$");
+    try run("CREATE TRIGGER parent_del_trig BEFORE DELETE ON parent FOR EACH ROW EXECUTE FUNCTION parent_del_func()");
+    try run("CREATE FUNCTION child_ins_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE parent SET bcnt = bcnt + 1 WHERE aid = new.aid; RETURN new; END $$");
+    try run("CREATE TRIGGER child_ins_trig AFTER INSERT ON child FOR EACH ROW EXECUTE FUNCTION child_ins_func()");
+    try run("CREATE FUNCTION child_del_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE parent SET bcnt = bcnt - 1 WHERE aid = old.aid; RETURN old; END $$");
+    try run("CREATE TRIGGER child_del_trig AFTER DELETE ON child FOR EACH ROW EXECUTE FUNCTION child_del_func()");
+    try run("INSERT INTO parent VALUES (1, 'a', 0)");
+    try run("INSERT INTO child VALUES (10, 1, 'b')");
+    try returns("SELECT * FROM parent", "1|a|1");
+    try failsWith("UPDATE parent SET val1 = 'b' WHERE aid = 1", error.TriggeredDataChangeViolation, "tuple to be updated was already modified by an operation triggered by the current command");
+    try returns("SELECT * FROM parent", "1|a|1");
+    try failsWith("DELETE FROM parent WHERE aid = 1", error.TriggeredDataChangeViolation, "tuple to be deleted was already modified by an operation triggered by the current command");
+    try returns("SELECT * FROM parent", "1|a|1");
+    try returns("SELECT * FROM child", "10|1|b");
+    try run("CREATE TABLE trigger_ddl_table (col1 int, col2 int)");
+    try run("CREATE FUNCTION trigger_ddl_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ALTER TABLE trigger_ddl_table ADD PRIMARY KEY (col1); RETURN new; END $$");
+    try run("CREATE TRIGGER trigger_ddl_func BEFORE INSERT ON trigger_ddl_table FOR EACH ROW EXECUTE FUNCTION trigger_ddl_func()");
+    try failsWith("INSERT INTO trigger_ddl_table VALUES (1, 42)", error.ObjectInUse, "cannot ALTER TABLE \"trigger_ddl_table\" because it is being used by active queries in this session");
+    try run("CREATE OR REPLACE FUNCTION trigger_ddl_func() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CREATE INDEX ON trigger_ddl_table (col2); RETURN new; END $$");
+    try failsWith("INSERT INTO trigger_ddl_table VALUES (1, 42)", error.ObjectInUse, "cannot CREATE INDEX \"trigger_ddl_table\" because it is being used by active queries in this session");
+    try returns("SELECT count(*) FROM trigger_ddl_table", "0");
+}
+
 pub fn main() !void {
     try schemaStatements();
     try dynamicStatements();
@@ -890,5 +923,6 @@ pub fn main() !void {
     try copyTriggers();
     try setReturning();
     try roundTwoTriggers();
+    try roundTwoLeftovers();
     std.debug.print("routines-trig: {d} assertions, {d} records replayed\n", .{ assertions, records_applied });
 }
