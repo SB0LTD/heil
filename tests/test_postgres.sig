@@ -1770,6 +1770,53 @@ fn detachedPrimaryKeys() !void {
     try check(context.primary_key_cache_hits == 2);
     try check(try context.runPrimaryKey(&store.database, after, &old_key, &s.result));
     try check(s.result.row_count == 0);
+
+    // A detached statement Describe of an untyped parameter binds in the
+    // read context, never in the Database's node pool: a writer holding
+    // the store parses there at the same time (a regression run bound a
+    // shorter statement's text with the writer's identifiers).
+    p.* = Packet.init('P');
+    p.string("typed");
+    p.string("SELECT id, $1 AS other FROM pk WHERE id=8");
+    p.number16(0);
+    try tags(store_output[0..(try storeSend(s, db, p)).written], "1");
+    const shared_nodes = store.database.workspace.nodes.len;
+    const shared_first = store.database.workspace.nodes.nodes[0];
+    p.* = Packet.init('D');
+    p.byte('S');
+    p.string("typed");
+    db.read_context = context;
+    db.running_statement = true;
+    const described = store_output[0..(try storeSend(s, db, p)).written];
+    db.read_context = null;
+    db.running_statement = false;
+    try tags(described, "tT");
+    try check(store.database.workspace.nodes.len == shared_nodes);
+    try check(std.mem.eql(u8, std.mem.asBytes(&store.database.workspace.nodes.nodes[0]), std.mem.asBytes(&shared_first)));
+    var described_frames: Frames = .{ .bytes = described };
+    const parameters = (try described_frames.next()).?;
+    try check(std.mem.readInt(u16, parameters.body[0..2], .big) == 1 and std.mem.readInt(u32, parameters.body[2..6], .big) == 25);
+    // The same for a statement without parameters (psql's \gdesc): the
+    // reactor takes its Describe detached.
+    p.* = Packet.init('P');
+    p.string("plain");
+    p.string("SELECT 1 AS x, id FROM pk");
+    p.number16(0);
+    try tags(store_output[0..(try storeSend(s, db, p)).written], "1");
+    const plain_nodes = store.database.workspace.nodes.len;
+    const plain_first = store.database.workspace.nodes.nodes[0];
+    p.* = Packet.init('D');
+    p.byte('S');
+    p.string("plain");
+    try check(s.detachedCandidate(p.slice()) != null);
+    db.read_context = context;
+    db.running_statement = true;
+    const plain = store_output[0..(try storeSend(s, db, p)).written];
+    db.read_context = null;
+    db.running_statement = false;
+    try tags(plain, "tT");
+    try check(store.database.workspace.nodes.len == plain_nodes);
+    try check(std.mem.eql(u8, std.mem.asBytes(&store.database.workspace.nodes.nodes[0]), std.mem.asBytes(&plain_first)));
 }
 
 fn commandTag(bytes: []const u8, wanted: []const u8) !void {

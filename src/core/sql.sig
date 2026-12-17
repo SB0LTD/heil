@@ -2493,6 +2493,24 @@ pub fn Database(comptime config: Config) type {
                 try self.prepareMode(db,source,snapshot,true,null);
                 try self.describeResult(result);
             }
+            /// Database.describeParameters for a detached read: the
+            /// statement's parameter types and row description, bound in
+            /// this context's own workspace. The Database's node pool and
+            /// session belong to the writer holding the store, which may be
+            /// parsing into them at the same time.
+            pub fn describeParameters(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,oids:[]u32,scratch:[]u8,result:*Result) Error!void {
+                if (oids.len > scratch.len) return error.ProgramLimitExceeded;
+                const list: []Type = @as([*]Type, @ptrCast(scratch.ptr))[0..oids.len];
+                for (oids, list) |oid, *ty| ty.* = if (oid == 0) .unknown else if (types.typeFromOid(oid)) |data_type| types.typeOfData(data_type) else .unknown;
+                const params: B.Parameters = .{ .count = oids.len, .inferred = list };
+                defer self.prepared=null;
+                try self.prepareMode(db,source,snapshot,true,&params);
+                try self.describeResult(result);
+                for (oids, list) |*oid, ty| {
+                    if (oid.* != 0) continue;
+                    oid.* = if (ty == .unknown) types.typeOid(.text) else types.typeOid(types.dataTypeOf(ty));
+                }
+            }
             fn prepareMode(self:*Context,db:*const Self,source:[]const u8,snapshot:Snapshot,describe_only:bool,params:?*const B.Parameters) Error!void {
                 self.last_result_reused = false;
                 self.statementStarts();

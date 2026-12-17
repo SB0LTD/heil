@@ -2863,6 +2863,15 @@ pub fn Store(comptime Raw: type) type {
             pub fn describeParameters(self: *Connection, source: []const u8, oids: []u32, scratch: []u8, result: *Result) !void {
                 if (comptime !@hasDecl(Raw, "describeParameters")) return error.UnsupportedStatement;
                 if (self.id == 0) return error.InvalidConnection;
+                // A detached read (the reactor's shared gate, beside a writer
+                // holding the store) describes in its own read context, as
+                // describe() does: the Database's workspace is the writer's.
+                // The reactor takes a statement Describe without parameters
+                // detached (psql's \gdesc); it parsed into the shared pool.
+                if (comptime @hasDecl(Raw, "ReadContext")) if (self.read_context) |context| {
+                    if (self.failed or !self.detachedTransactionState() or self.pending.active) return error.InvalidParameterValue;
+                    return context.describeParameters(&self.store.database, source, .{ .csn = self.store.database.csn }, oids, scratch, result);
+                };
                 const raw = self.db();
                 const command = try raw.control(source);
                 if (command != .none) {
