@@ -19451,7 +19451,9 @@ pub fn Exec(comptime config: types.Config) type {
             const row_scratch = row_scratch_rows.get(0);
             var key_memo: KeyMemo = .{};
             const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = row_scratch, .memo = if (top_k and !column_order and query.order_count <= KeyMemo.width) &key_memo else null };
-            const stable: StableSorter = .{ .base = &sorter };
+            // A bounded ORDER BY's rows went to a heap (top_k past twice
+            // its bound).
+            var heaped = false;
             // `indices` hold live slots of a current projection, not versions.
             var slot_rows = false;
             if (query.limit != 0) switch (try candidates(&ctx, table, query.key, snap)) {
@@ -19568,7 +19570,21 @@ pub fn Exec(comptime config: types.Config) type {
                                         _ = try E.eval(&ctx, key.expr);
                                     };
                                 }
-                                try sort_module.offerTopK(indices[0..@intCast(query.limit)], &found, version, &stable);
+                                // PostgreSQL's Sort under a LIMIT (sort.sig
+                                // heapifyBounded): whole until twice the
+                                // bound, then a bounded heap.
+                                const bound: usize = @intCast(query.limit);
+                                if (!heaped and 2 * bound < indices.len) {
+                                    indices[found] = version;
+                                    found += 1;
+                                    if (found > 2 * bound) {
+                                        found = try sort_module.heapifyBounded(indices[0..found], bound, &sorter);
+                                        heaped = true;
+                                    }
+                                } else {
+                                    heaped = true;
+                                    try sort_module.offerTopK(indices[0..bound], &found, version, &sorter);
+                                }
                             } else {
                                 if (found == indices.len) return work.shortOf(.matched_rows, indices.len);
                                 indices[found] = version;
@@ -19596,10 +19612,8 @@ pub fn Exec(comptime config: types.Config) type {
                         _ = try E.eval(&ctx, key.expr);
                     }
                 };
-                if (top_k) {
-                    var inline_scratch: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
-                    const scratch = if (config.external_workspace) work.refs[index_capacity..][0..index_capacity] else inline_scratch[0..];
-                    _ = try sort_module.mergeSort(indices[0..found], scratch[0..found], &stable);
+                if (top_k and heaped) {
+                    try sort_module.popSortHeap(indices[0..found], &sorter);
                 } else sorting: {
                     // Abbreviated first keys of a stored column in the
                     // matched list's scratch half, when they fit: the same

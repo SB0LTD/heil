@@ -47,6 +47,43 @@ pub fn offerTopKSlot(items: []u32, used: *usize, candidate: u32, context: anytyp
     return removed;
 }
 
+/// PostgreSQL's bounded sort (tuplesort.c, a Sort under LIMIT): once more
+/// than twice the bound's tuples have arrived, make_bounded_heap offers them
+/// in arrival order to a heap of `bound` (the first fill it, a later one
+/// equal to or above the root is discarded, else it replaces the root);
+/// later tuples go the same way. offerTopK is that heap with the caller's
+/// plain comparator. Fewer tuples are sorted whole by pgSort instead.
+/// Heapifies items (in arrival order) in place; returns the heap's size.
+pub fn heapifyBounded(items: []u32, bound: usize, context: anytype) types.Error!usize {
+    var used: usize = 0;
+    for (0..items.len) |at| try offerTopK(items[0..bound], &used, items[at], context);
+    return used;
+}
+
+/// sort_bounded_heap: pops the root (the largest) into the slot the heap
+/// gives up at its end until one entry is left, so the kept tuples end up
+/// ascending with ties in the heap's order.
+pub fn popSortHeap(items: []u32, context: anytype) types.Error!void {
+    var count = items.len;
+    while (count > 1) {
+        const top = items[0];
+        count -= 1;
+        // tuplesort_heap_delete_top: the last entry sifts down from the root.
+        const moving = items[count];
+        var hole: usize = 0;
+        while (true) {
+            var child = 2 * hole + 1;
+            if (child >= count) break;
+            if (child + 1 < count and try context.order(items[child + 1], items[child]) > 0) child += 1;
+            if (try context.order(moving, items[child]) >= 0) break;
+            items[hole] = items[child];
+            hole = child;
+        }
+        items[hole] = moving;
+        items[count] = top;
+    }
+}
+
 /// PostgreSQL's in-memory sort (src/include/lib/sort_template.h, the qsort
 /// tuplesort runs over its tuples): insertion sort below 7 items, a presorted
 /// check, median-of-three (ninther above 40) pivots and Bentley-McIlroy
