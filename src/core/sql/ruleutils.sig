@@ -299,6 +299,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
             using_names: [max_using]Name = undefined,
             using_len: usize = 0,
             unique_using: bool = false,
+            /// A FROM subquery's width is not known yet (its stars are
+            /// expanded by its own analysis): the first scope pass.
+            partial: bool = false,
         };
 
         /// A star-expanded target column: its name (FigureColname).
@@ -311,6 +314,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
         source: []const u8,
         expanded: [max_expanded]Expanded = undefined,
         expanded_len: usize = 0,
+        /// The view's stored column names: its top block's stars expand
+        /// to the columns it had when it was created (PostgreSQL expands
+        /// them in CREATE VIEW), not to columns added since.
+        view_root: u16 = none,
+        view_names: ?*const ResultNames = null,
 
         /// A missing link (none, or past the pool) reads as a NULL constant
         /// node instead of indexing out of the pool: a deparse of a tree
@@ -474,7 +482,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             // join's own columns are the unqualified ones.
             for (scope.rtes[0..scope.count]) |*rte| rte.cols_visible = false;
             for (scope.tops[0..scope.top_count]) |top| scope.rtes[top].cols_visible = true;
-            try self.assignUsingNames(scope);
+            self.assignUsingNames(scope) catch |err| if (!scope.partial) return err;
         }
 
         /// Items `first`..`end` - 1 as one left-deep join tree; a
@@ -540,6 +548,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (item.alias) |alias| rte.refname = self.ident(alias);
             rte.display = uniqueName(scope, rte.refname);
             rte.width = try self.rteWidth(&rte);
+            if ((rte.kind == .query or rte.kind == .cte) and rte.width == 0) scope.partial = true;
             const at: u8 = @intCast(scope.count);
             try addRte(scope, rte);
             scope.item_rte[index] = at;
@@ -688,7 +697,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (rte.kind != .join) continue;
                 const merged = self.usingCount(scope, @intCast(at)) catch 0;
                 for (0..merged) |k| {
-                    if ((self.joinSource(scope, @intCast(at), k) catch return) == null) scope.unique_using = true;
+                    if ((try self.joinSource(scope, @intCast(at), k)) == null) scope.unique_using = true;
                 }
             }
             for (scope.tops[0..scope.top_count]) |top| try self.setUsingNames(scope, top);
@@ -910,7 +919,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             return switch (n.kind) {
                 .column => blk: {
                     // A star-expanded column keeps its name aside.
-                    scratch.* = if (n.name.len == 0 and !n.star) self.expanded[@intCast(n.integer)].name else self.ident(n.name);
+                    scratch.* = if (n.name.len == 0 and !n.star and n.integer >= 0 and n.integer < self.expanded_len) self.expanded[@intCast(n.integer)].name else self.ident(n.name);
                     break :blk scratch.slice();
                 },
                 .cast => if (n.distinct or n.a == none) "?column?" else blk: {
@@ -1512,6 +1521,21 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         if (self.expanded_len == max_expanded) return error.StatementTooComplex;
                         var scratch: Name = .{};
                         const info = try self.columnOf(scope, @intCast(at), column, &scratch);
+                        if (index == self.view_root) if (self.view_names) |names| {
+                            // A column added since: past the stored ones, or
+                            // before the column the next stored name is (a
+                            // renamed view column keeps its place).
+                            if (block.count >= names.count) continue;
+                            const wanted = names.name(names.ptr, block.count);
+                            if (!std.mem.eql(u8, wanted, info.name)) {
+                                var later = false;
+                                var other: Name = .{};
+                                for (column + 1..limit) |next| {
+                                    if (std.mem.eql(u8, (try self.columnOf(scope, @intCast(at), next, &other)).name, wanted)) later = true;
+                                }
+                                if (later) continue;
+                            }
+                        };
                         self.expanded[self.expanded_len] = .{};
                         const length = @min(info.name.len, config.name_bytes);
                         @memcpy(self.expanded[self.expanded_len].name.bytes[0..length], info.name[0..length]);
@@ -2666,7 +2690,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// pg_get_viewdef's text of the query block `index`: the view's
         /// SELECT with its output column names, ending with ';'.
         pub fn view(env: *const Env, pool: *Ast.Pool, source: []const u8, index: u16, result_names: *const ResultNames, flags: Flags, out: *Out) Error!void {
-            var self: Self = .{ .env = env, .pool = pool, .source = source };
+            var self: Self = .{ .env = env, .pool = pool, .source = source, .view_root = index, .view_names = result_names };
             try self.query(index, null, false);
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags };
             try self.printQuery(&printer, index, null, false, result_names, true, 0);
