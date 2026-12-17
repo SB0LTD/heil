@@ -784,6 +784,18 @@ fn views() !void {
     try expect(names, "");
     try check(db.tableCount() == 0);
     try sameState(&[_][]const u8{ view_probes[3], view_probes[4] });
+    // Views that read each other (CREATE OR REPLACE VIEW closed the loop,
+    // lock.sql): DROP ... CASCADE drops each once instead of recursing
+    // around the cycle until the stack overflowed.
+    try run("CREATE TABLE cy (a INT)");
+    try run("CREATE VIEW cy2 (a) AS SELECT a FROM cy");
+    try run("CREATE VIEW cy3 AS SELECT a FROM cy2");
+    try run("CREATE OR REPLACE VIEW cy2 AS SELECT a FROM cy3");
+    try run("DROP VIEW cy3 CASCADE");
+    try expect(names, "");
+    try run("DROP TABLE cy");
+    try check(db.tableCount() == 0);
+    try sameState(&[_][]const u8{names});
 }
 
 /// Config.expansion_bytes bounds the statement plus its view texts.

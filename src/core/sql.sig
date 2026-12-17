@@ -27364,6 +27364,24 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn dropTable(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!usize {
+            return self.dropTableIn(slot, index, cascade, snap, null);
+        }
+
+        /// The tables a cascading drop is inside of, innermost first.
+        const DropChain = struct { index: usize, outer: ?*const DropChain };
+
+        fn dropping(chain: ?*const DropChain, index: usize) bool {
+            var at = chain;
+            while (at) |link| : (at = link.outer) if (link.index == index) return true;
+            return false;
+        }
+
+        /// dropTable inside the cascading drops of `chain`: a dependent
+        /// already being dropped further out (views that read each other
+        /// after CREATE OR REPLACE VIEW) is not dropped again, as
+        /// findDependentObjects visits each object once.
+        fn dropTableIn(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot, chain: ?*const DropChain) Error!usize {
+            const link: DropChain = .{ .index = index, .outer = chain };
             try self.checkNotInUse(index, "DROP TABLE");
             try checkPendingLatePrimary(&self.tables[index]);
             try self.fenceBankPlacement(slot, false);
@@ -27384,10 +27402,10 @@ pub fn Database(comptime config: Config) type {
             for (relations[0..relation_count]) |found| {
                 if (found.kind == 'S' or found.slot == index) continue;
                 const other = &self.tables[found.slot];
-                if (other.pending_drop) continue;
+                if (other.pending_drop or dropping(chain, found.slot)) continue;
                 // Partitions are part of their table: dropped with it.
                 if (other.parent == table.oid and other.partition.bound != .none) {
-                    _ = try self.dropTable(slot, found.slot, true, snap);
+                    _ = try self.dropTableIn(slot, found.slot, true, snap, &link);
                     continue;
                 }
                 var depends = S.inheritsFrom(other, table.oid);
@@ -27397,7 +27415,7 @@ pub fn Database(comptime config: Config) type {
                 if ((depends or references) and !cascade) return self.dropRestricted(index, relations[0..relation_count]);
                 if (depends) {
                     self.noteCascade("{f}", .{self.relationLabel(other)});
-                    _ = try self.dropTable(slot, found.slot, true, snap);
+                    _ = try self.dropTableIn(slot, found.slot, true, snap, &link);
                 } else if (references) {
                     for (other.constraints[0..other.constraint_count]) |*constraint| {
                         if (constraint.kind == .foreign and constraint.ref_oid == table.oid) self.noteCascade("constraint {s} on {f}", .{ constraint.name.slice(), self.relationLabel(other) });
