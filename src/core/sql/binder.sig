@@ -5094,14 +5094,18 @@ pub fn Binder(comptime config: types.Config) type {
             return nestedAggregate(context, n.b, level);
         }
 
-        /// The smallest query level of the columns `id` reads in its own
-        /// expression tree (sub-selects excluded), or no_level.
+        /// The smallest query level of the columns `id` reads, or no_level.
+        /// A sub-select counts with the enclosing columns it reads (its
+        /// correlation parameters, one block further out), as PostgreSQL's
+        /// check_agg_arguments_walker counts a sublink's outer Vars:
+        /// max((select ... where i.k = o.k)) belongs to o's block.
         fn minimumLevel(context: *const Context, id: u16) u8 {
             if (id == none) return no_level;
             const n = context.node(id);
             switch (n.kind) {
                 .column, .catalog_tableoid => return n.level,
-                .scalar_subquery, .exists_subquery, .in_subquery => return no_level,
+                .scalar_subquery, .exists_subquery => return sublinkLevel(context, @intCast(n.integer)),
+                .in_subquery => return @min(minimumLevel(context, n.a), sublinkLevel(context, @intCast(n.integer))),
                 else => {},
             }
             var level = @min(minimumLevel(context, n.a), minimumLevel(context, n.c));
@@ -5109,6 +5113,20 @@ pub fn Binder(comptime config: types.Config) type {
                 var item = n.b;
                 while (item != none) : (item = context.node(item).next) level = @min(level, minimumLevel(context, item));
             } else level = @min(level, minimumLevel(context, n.b));
+            return level;
+        }
+
+        /// The smallest enclosing level a sub-select's plan reads, seen from
+        /// the block holding the sublink (no_level when it reads none or
+        /// its references overflowed the parameter list).
+        fn sublinkLevel(context: *const Context, plan_id: u16) u8 {
+            if (plan_id == none) return no_level;
+            const sub = &plansOf(context).items[plan_id];
+            if (sub.param_count == param_overflow) return no_level;
+            var level: u8 = no_level;
+            for (sub.params[0..sub.param_count]) |param| if (param.level >= 1) {
+                level = @min(level, param.level - 1);
+            };
             return level;
         }
 

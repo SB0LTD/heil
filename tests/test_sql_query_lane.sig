@@ -217,6 +217,12 @@ fn outerAggregates() !void {
     try rows("SELECT b, EXISTS (SELECT 1 FROM fd HAVING max(g.a) > 2) FROM g GROUP BY b ORDER BY b", &.{ "1|f", "2|t" });
     try rows("SELECT b, (SELECT count(*) + sum(g.a) FROM fd WHERE fd.id = g.b) FROM g GROUP BY b ORDER BY b", &.{ "1|4", "2|4" });
     try rows("SELECT (SELECT max((SELECT f.v FROM fd f WHERE f.id = o.b)) FILTER (WHERE o.a < 3)) FROM g o", &.{"10"});
+    // A sublink argument counts with the enclosing columns it reads
+    // (check_agg_arguments_walker): max belongs to o's block, one row.
+    try rows("SELECT (SELECT max((SELECT f.v FROM fd f WHERE f.id = o.b))) FROM g o", &.{"20"});
+    try rows("SELECT (SELECT sum(DISTINCT (SELECT f.v FROM fd f WHERE f.id = o.b)) + count(*)) FROM g o", &.{"31"});
+    // A sublink reading only its own blocks leaves the aggregate local.
+    try rows("SELECT b, (SELECT count((SELECT f.v FROM fd f WHERE f.id = 2))) FROM g o ORDER BY b", &.{ "1|1", "1|1", "2|1" });
     try fails("SELECT b, (SELECT a) FROM g GROUP BY b", "subquery uses ungrouped column \"g.a\" from outer query", "a) FROM", null);
     try fails("SELECT (SELECT max(min(a)) FROM fd) FROM g", "aggregate function calls cannot be nested", "min", null);
     try fails("SELECT * FROM g WHERE (SELECT sum(g.a)) > 1", "aggregate functions are not allowed in WHERE", "sum", null);
