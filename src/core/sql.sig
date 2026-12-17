@@ -11886,7 +11886,9 @@ pub fn Database(comptime config: Config) type {
                 object.domain.base_oid = base.oid;
                 // An array of a user type (domain or enum): its array type.
                 if (definition.user_array) {
-                    if (types.isArray(object.domain.base) or object.domain.base == .record) return error.UnsupportedStatement;
+                    if (types.isArray(object.domain.base)) return error.UnsupportedStatement;
+                    // A composite's array keeps the composite as its typmod
+                    // (record[] columns carry their element type so).
                     object.domain.base = types.arrayType(object.domain.base) orelse return error.UnsupportedStatement;
                     object.domain.base_oid = base.oid + 1;
                     object.domain.collation = 0;

@@ -1056,6 +1056,19 @@ fn catalogAndArrayTypmod() !void {
     try expect("SELECT '{abcd}'::varchar(3)[]", "{abc}");
 }
 
+/// A domain over an array of a composite type (DefineDomain).
+fn compositeArrayDomain() !void {
+    reset();
+    try run("CREATE TYPE comptype AS (r float8, i float8)");
+    try run("CREATE DOMAIN dcomptypea AS comptype[] CHECK ((VALUE[1]).r <= (VALUE[1]).i)");
+    try run("CREATE TABLE dct (d1 dcomptypea)");
+    try run("INSERT INTO dct VALUES (ARRAY[ROW(1,2)::comptype])");
+    try rejectsSaying("INSERT INTO dct VALUES (ARRAY[ROW(2,1)::comptype])", error.CheckViolation, "value for domain dcomptypea violates check constraint \"dcomptypea_check\"", null, "SELECT count(*) FROM dct", "1");
+    try expect("SELECT (d1[1]).r, d1 FROM dct", "1|{\"(1,2)\"}");
+    try expect("SELECT typbasetype = 'comptype[]'::regtype, typtype FROM pg_type WHERE typname = 'dcomptypea'", "t|d");
+    try sameState(&.{"SELECT d1 FROM dct"});
+}
+
 /// Typed tables (CREATE TABLE ... OF type; transformOfType).
 fn typedTables() !void {
     reset();
@@ -1205,6 +1218,7 @@ pub fn main() !void {
     try temporalPartitioned();
     try likeComments();
     try catalogAndArrayTypmod();
+    try compositeArrayDomain();
     try typedTables();
     try insertTargetBounds();
     try tableddlMessages();
