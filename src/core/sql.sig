@@ -1816,6 +1816,35 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// A view's stored text resolves names through public: a user
+        /// function call it names unqualified that the search path finds
+        /// in another schema is stored qualified, as its relations are.
+        fn viewRoutineQualifiers(db: *const Self, workspace: *Workspace, source: []const u8, temp_namespace: u32, snap: Snapshot) Error!void {
+            const pool = workspace.pool();
+            var path: [routine_path_capacity]u32 = undefined;
+            const path_len = db.routinePath(snap, &path);
+            for (pool.nodes[0..pool.len]) |*n| {
+                if (n.kind != .function or (n.func != .none and n.func != .routine) or n.qualifier.len != 0) continue;
+                const start = n.name.span.start - @intFromBool(n.name.quoted);
+                if (n.name.span.start >= source.len) continue;
+                const name = identName(source, n.name);
+                const home = for (path[0..path_len]) |namespace| {
+                    const found = for (db.objects.routines[0..db.objects.routines_end]) |*routine| {
+                        if (routine.live and routine.stamp.visible(snap) and routine.namespace == namespace and types.same(routine.name.slice(), name.slice())) break true;
+                    } else false;
+                    if (found) break namespace;
+                } else continue;
+                if (home == catalog_module.public_namespace or (temp_namespace != 0 and home == temp_namespace)) continue;
+                const known = for (workspace.view_qualifiers[0..workspace.view_qualifier_count]) |item| {
+                    if (item.at == start) break true;
+                } else false;
+                if (known) continue;
+                if (workspace.view_qualifier_count == config.view_qualifiers) return error.ProgramLimitExceeded;
+                workspace.view_qualifiers[workspace.view_qualifier_count] = .{ .at = start, .schema = db.namespaceName(home) };
+                workspace.view_qualifier_count += 1;
+            }
+        }
+
         fn expandRelations(db: *const Self, workspace: *Workspace, source: []const u8, snap: Snapshot, bound_statement: *A.Statement, role: u32, session: *const value_module.Session) Error![]const u8 {
             // Privileges and row security apply to roles other than superusers (B11 wave 3).
             const privileged = role == CO.bootstrap_role or db.catalog_objects.superuser(role, snap);
@@ -1835,6 +1864,7 @@ pub fn Database(comptime config: Config) type {
             workspace.temp_view_count = 0;
             const temp_namespace = db.ownTempNamespace();
             const pool = workspace.pool();
+            if (bound_statement.* == .create_view) try db.viewRoutineQualifiers(workspace, source, temp_namespace, snap);
             // Each appended query remembers the view and parent that introduced
             // it. A repeated sibling is legal; a repeated ancestor is recursive
             // expansion (42P17), not generic query-workspace exhaustion.
@@ -6471,7 +6501,8 @@ pub fn Database(comptime config: Config) type {
                     // right to become the owner (no giveaway).
                     if (!self.privilegedRole(snap)) {
                         if (self.databasePrivileges(self.session.role, snap) & CO.priv_create == 0) return self.denied("permission denied for database {s}", .{self.session.database});
-                        if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap)) return error.InsufficientPrivilege;
+                        if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap))
+                            return self.denied("must be able to SET ROLE \"{s}\"", .{self.catalog_objects.roleName(owner, snap) orelse ""});
                     }
                     try self.createSchema(slot, create.name, owner, snap);
                     // The elements are created by the schema's owner.
@@ -16010,17 +16041,21 @@ pub fn Database(comptime config: Config) type {
                 return null;
             }
             var setting: [32]u8 = undefined;
-            switch (role_password.kindOf(password)) {
-                .scram => {
-                    @memcpy(out[0..password.len], password);
-                    return out[0..password.len];
-                },
-                .md5 => {
-                    self.md5PasswordWarning();
-                    @memcpy(out[0..password.len], password);
-                    return out[0..password.len];
-                },
-                .plaintext => {},
+            const kind = role_password.kindOf(password);
+            if (kind != .plaintext) {
+                // encrypt_password: an already-encrypted secret of the
+                // empty password clears it, as the empty string does.
+                if (role_password.verifyPlaintext(password, role_name, "")) {
+                    self.notice(.notice).message("empty string is not a valid password, clearing password", .{}).send();
+                    return null;
+                }
+                if (password.len > role_password.max_encrypted_bytes)
+                    return self.raiseWith(error.InvalidParameterValue).message("encrypted password is too long", .{})
+                        .detail("Encrypted passwords must be no longer than {d} bytes.", .{role_password.max_encrypted_bytes}).raise();
+                if (password.len > out.len) return self.raiseWith(error.ProgramLimitExceeded).message("password is too long", .{}).raise();
+                if (kind == .md5) self.md5PasswordWarning();
+                @memcpy(out[0..password.len], password);
+                return out[0..password.len];
             }
             const method = setting[0..try self.settingText(null, "password_encryption", &setting)];
             if (types.same(method, "md5")) {
@@ -16096,6 +16131,8 @@ pub fn Database(comptime config: Config) type {
                 const group_name = objectName(source, group);
                 groups[index] = self.catalog_objects.roleByName(group_name.slice(), snap) orelse
                     return self.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{group_name.slice()}).raise();
+                if (groups[index] == CO.role_pg_database_owner)
+                    return self.raiseWith(error.InvalidParameterValue).message("role \"{s}\" cannot have explicit members", .{group_name.slice()}).raise();
                 // check_role_membership_authorization (AddRoleMems).
                 if (self.catalog_objects.superuser(groups[index], snap) and !superuser)
                     return self.raiseWith(error.InsufficientPrivilege).message("permission denied to grant role \"{s}\"", .{group_name.slice()})
@@ -16108,9 +16145,11 @@ pub fn Database(comptime config: Config) type {
             var members: [2 * CO.list_capacity]u32 = undefined;
             const member_count = spec.member_count + spec.admin_count;
             for (spec.members[0..spec.member_count], 0..) |member, index| {
+                try self.selfMember(source, name.slice(), member);
                 members[index] = try self.roleNamedIn(source, member, snap);
             }
             for (spec.admins[0..spec.admin_count], 0..) |member, index| {
+                try self.selfMember(source, name.slice(), member);
                 members[spec.member_count + index] = try self.roleNamedIn(source, member, snap);
             }
             var secret_buffer: [role_password.secret_bytes]u8 = undefined;
@@ -16154,6 +16193,14 @@ pub fn Database(comptime config: Config) type {
         fn roleAttributeDenied(self: *Self, comptime what: []const u8, comptime action: []const u8, comptime attribute: []const u8) Error {
             return self.raiseWith(error.InsufficientPrivilege).message("permission denied to " ++ what, .{})
                 .detail("Only roles with the " ++ attribute ++ " attribute may " ++ action ++ " " ++ attribute ++ " attribute.", .{}).raise();
+        }
+
+        /// AddRoleMems on the role being created: naming it as its own
+        /// member is a membership loop (0LP01).
+        fn selfMember(self: *Self, source: []const u8, role: []const u8, ident: CO.Ident) Error!void {
+            const name = objectName(source, ident);
+            if (std.mem.eql(u8, name.slice(), role))
+                return self.raiseWith(error.InvalidGrantOperation).message("role \"{s}\" is a member of role \"{s}\"", .{ role, role }).raise();
         }
 
         fn roleNamedIn(self: *Self, source: []const u8, ident: CO.Ident, snap: Snapshot) Error!u32 {
@@ -16482,7 +16529,13 @@ pub fn Database(comptime config: Config) type {
                 // required by the database system (2BP01).
                 if (oid == CO.bootstrap_role or CO.predefinedRole(oid))
                     return self.raiseWith(error.DependentObjects).message("cannot drop role {s} because it is required by the database system", .{objectName(source, ident).slice()}).raise();
-                if (!superuser and (actor & CO.role_createrole == 0 or self.catalog_objects.superuser(oid, snap) or !self.roleAdmin(self.session.role, oid, snap))) return error.InsufficientPrivilege;
+                // DropRole: the superuser check comes before the ADMIN one.
+                if (!superuser and self.catalog_objects.superuser(oid, snap))
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to drop role", .{})
+                        .detail("Only roles with the SUPERUSER attribute may drop roles with the SUPERUSER attribute.", .{}).raise();
+                if (!superuser and (actor & CO.role_createrole == 0 or !self.roleAdmin(self.session.role, oid, snap)))
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to drop role", .{})
+                        .detail("Only roles with the CREATEROLE attribute and the ADMIN option on role \"{s}\" may drop this role.", .{objectName(source, ident).slice()}).raise();
                 if (std.mem.indexOfScalar(u32, roles[0..count], oid) != null) continue;
                 roles[count] = oid;
                 count += 1;
@@ -16623,8 +16676,9 @@ pub fn Database(comptime config: Config) type {
                 roles_count += 1;
             }
             const new_owner = try self.reassignRoleNamed(source, spec.new_owner, latest);
-            if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, new_owner, true, latest))
-                return self.reassignDenied(new_owner, "to it", latest);
+            // PostgreSQL 16+: the receiving role needs SET (member_can_set_role).
+            if (!self.privilegedRole(latest) and !self.catalog_objects.membershipPath(self.session.role, new_owner, .set, latest))
+                return self.denied("must be able to SET ROLE \"{s}\"", .{self.catalog_objects.roleName(new_owner, latest) orelse ""});
             for (buffer[0..roles_count]) |role| if (role == CO.bootstrap_role or CO.predefinedRole(role)) return error.DependentObjects;
             for (buffer[0..roles_count]) |role| try self.checkLargeAclRole(slot, role, snap);
             try self.checkLargeAclRole(slot, new_owner, snap);
@@ -17654,7 +17708,10 @@ pub fn Database(comptime config: Config) type {
             return grant.privileges;
         }
 
-        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize, database, language: u32 };
+        const GrantTarget = union(enum) { relation: usize, sequence: usize, schema: usize, public_schema, user_type: usize, database, language: u32,
+            /// A system catalog or view: a superuser's grant keeps no ACL
+            /// (its rows are built-in), as pg_dump's non-initial privileges.
+            system_relation };
 
         /// GRANT / REVOKE privileges on tables, columns, sequences, schemas
         /// and types (PostgreSQL's ExecuteGrantStmt): GRANTED BY must be the
@@ -17741,6 +17798,7 @@ pub fn Database(comptime config: Config) type {
                     .user_type => |index| try self.grantType(slot, grant, index, grantees, revoke, snap),
                     .database => try self.grantDatabase(slot, grant, grantees, revoke, snap),
                     .language => |oid| try self.grantLanguage(slot, grant, oid, grantees, revoke, snap),
+                    .system_relation => {},
                     }
                 },
             }
@@ -17751,8 +17809,15 @@ pub fn Database(comptime config: Config) type {
         fn grantRelationTarget(self: *Self, slot: u16, source: []const u8, name: CO.Qualified, any_relation: bool, snap: Snapshot) Error!GrantTarget {
             const schema_name = if (name.has_schema) objectName(source, name.schema) else Name{};
             const relation_name = objectName(source, name.name);
-            const namespace = (try self.relationNamespace(self.session.role, if (name.has_schema) schema_name.slice() else null, relation_name.slice(), snap)) orelse return error.TableNotFound;
-            const found = self.catalog.findIn(namespace, relation_name.slice(), snap) orelse return error.TableNotFound;
+            const system = any_relation and self.catalog.findSystemView(if (name.has_schema) schema_name.slice() else null, relation_name.slice()) != null;
+            const namespace = (try self.relationNamespace(self.session.role, if (name.has_schema) schema_name.slice() else null, relation_name.slice(), snap)) orelse {
+                if (system and self.privilegedRole(snap)) return .system_relation;
+                return error.TableNotFound;
+            };
+            const found = self.catalog.findIn(namespace, relation_name.slice(), snap) orelse {
+                if (system and self.privilegedRole(snap)) return .system_relation;
+                return error.TableNotFound;
+            };
             if (found.kind == 'S') return .{ .sequence = found.slot };
             if (!any_relation) return error.WrongObjectType;
             try self.lockTable(slot, found.slot, .access_share);
@@ -18317,7 +18382,7 @@ pub fn Database(comptime config: Config) type {
             if (security.action != .owner and table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
             // RangeVarCallbackForAlterRelation: ownership, then the kind
             // the statement names (ALTER TABLE takes any relation).
-            if (!self.catalog_objects.ownsTable(self.session.role, oid, snap)) return error.InsufficientPrivilege;
+            try self.needOwner(table_slot, snap);
             if (security.relkind == 'S' or (security.relkind != 0 and security.relkind != table.relkind)) return error.WrongObjectType;
             const key: O.Object = .{ .kind = .relation, .target = oid };
             if (self.catalog_objects.pendingConflict(&key, snap)) |other| return self.objectPark(slot, other);
@@ -18359,8 +18424,9 @@ pub fn Database(comptime config: Config) type {
             var latest = snap;
             latest.csn = self.csn;
             if (self.privilegedRole(latest)) return;
-            if (!self.catalog_objects.membershipPath(self.session.role, new_owner, .set, latest)) return error.InsufficientPrivilege;
-            bindNamespaceCreate(self, new_owner, namespace, latest, true) catch return error.InsufficientPrivilege;
+            if (!self.catalog_objects.membershipPath(self.session.role, new_owner, .set, latest))
+                return self.denied("must be able to SET ROLE \"{s}\"", .{self.catalog_objects.roleName(new_owner, latest) orelse ""});
+            try bindNamespaceCreate(self, new_owner, namespace, latest, true);
         }
 
         /// ALTER SEQUENCE / TABLE ... OWNER TO on a sequence: its owner; a
@@ -18520,7 +18586,16 @@ pub fn Database(comptime config: Config) type {
                 .role => {
                     key.grantee = CO.class_authid;
                     key.target = self.catalog_objects.roleByName(objectName(source, comment.object.name).slice(), snap) orelse return error.UndefinedObject;
-                    if (!privileged and (self.actorFlags(snap) & CO.role_createrole == 0 or !self.roleAdmin(role, key.target, snap))) return error.InsufficientPrivilege;
+                    // check_object_ownership (OBJECT_ROLE).
+                    if (!privileged) {
+                        const role_name = objectName(source, comment.object.name);
+                        if (self.catalog_objects.superuser(key.target, snap))
+                            return self.raiseWith(error.InsufficientPrivilege).message("permission denied", .{}).detail("The current user must have the SUPERUSER attribute.", .{}).raise();
+                        if (self.actorFlags(snap) & CO.role_createrole == 0)
+                            return self.raiseWith(error.InsufficientPrivilege).message("permission denied", .{}).detail("The current user must have the CREATEROLE attribute.", .{}).raise();
+                        if (!self.roleAdmin(role, key.target, snap))
+                            return self.raiseWith(error.InsufficientPrivilege).message("permission denied", .{}).detail("The current user must have the ADMIN option on role \"{s}\".", .{role_name.slice()}).raise();
+                    }
                 },
                 .policy => {
                     const table_slot = try self.objectTable(slot, source, comment.on, .access_share, snap);
@@ -18957,6 +19032,18 @@ pub fn Database(comptime config: Config) type {
             if (!self.catalog_objects.tablePrivileges(self.session.role, self.tables[table_slot].oid, wanted, snap)) return self.relationDenied(table_slot);
         }
 
+        /// DROP INDEX: "must be owner of index" names the index the
+        /// statement drops (the one the bound extras no longer hold).
+        fn needIndexOwner(self: *const Self, alter: anytype, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            if (self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return;
+            for (table.indexes[0..table.index_count]) |*index| {
+                var kept = false;
+                for (alter.extras.indexes[0..alter.extras.index_count]) |*other| kept = kept or std.mem.eql(u8, index.name.slice(), other.name.slice());
+                if (!kept) return self.denied("must be owner of index {s}", .{index.name.slice()});
+            }
+        }
+
         fn needOwner(self: *const Self, table_slot: usize, snap: Snapshot) Error!void {
             if (!self.catalog_objects.ownsTable(self.session.role, self.tables[table_slot].oid, snap)) {
                 const table = &self.tables[table_slot];
@@ -19132,6 +19219,7 @@ pub fn Database(comptime config: Config) type {
                 .drop_table => |table_slot| try self.needOwner(table_slot, snap),
                 .drop_relation => |*drop| try self.needOwner(drop.slot, snap),
                 .alter_table => |alter| {
+                    if (alter.command == .drop_index) try self.needIndexOwner(alter, snap);
                     try self.needOwner(alter.table, snap);
                     const table = &self.tables[alter.table];
                     // A new composite column, or one changing type, needs
@@ -36935,7 +37023,7 @@ pub fn Database(comptime config: Config) type {
                         return err;
                     }) orelse {
                         if (drop.if_exists) return null;
-                        return error.UndefinedObject;
+                        return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{user.name.slice()}).raise();
                     };
                 }
                 // The first namespace of the path with this signature.
@@ -40710,6 +40798,7 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_comment => builder.message("unterminated /* comment at or near \"{s}\"", .{near}),
                 .select_into_here => builder.message("SELECT ... INTO is not allowed here", .{}),
                 .message => builder.message("{s}", .{pool.parse_message[0..pool.parse_message_len]}),
+                .missing_argument => builder.message("missing argument", .{}).hint("Use NONE to denote the missing argument of a unary operator.", .{}),
                 .numeric_junk => builder.message("trailing junk after numeric literal at or near \"{s}\"", .{near}),
                 .parameter_junk => builder.message("trailing junk after parameter at or near \"{s}\"", .{near}),
                 .invalid_hexadecimal => builder.message("invalid hexadecimal integer at or near \"{s}\"", .{near}),
@@ -40769,7 +40858,7 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             // A token the routine grammar rejected (round 2, routines lane).
             if (tokens.failure == .none) {
-                if (pool.syntax_kind == .token) self.syntaxFailure(source);
+                if (pool.syntax_kind != .none) self.syntaxFailure(source);
                 return;
             }
             pool.syntax_start = tokens.token_start;
@@ -40944,7 +41033,9 @@ pub fn Database(comptime config: Config) type {
                 switch (o.kind) {
                     .relation => if (o.owner == oid) if (self.visibleTableSlot(o.target, snap)) |slot|
                         self.dependentLine(&lines, "owner of {s} {s}", .{ relationKindName(self.tables[slot].relkind), self.tables[slot].name.slice() }),
-                    .acl, .column_acl => if (o.grantee == oid or (o.sub != 0 and o.owner == oid)) if (self.visibleTableSlot(o.target, snap)) |slot|
+                    // updateAclDependencies records no dependency on the
+                    // object's owner (its ownership one covers it).
+                    .acl, .column_acl => if ((o.grantee == oid or (o.sub != 0 and o.owner == oid)) and self.catalog_objects.owner(o.target, snap) != oid) if (self.visibleTableSlot(o.target, snap)) |slot|
                         self.dependentLine(&lines, "privileges for {s} {s}", .{ relationKindName(self.tables[slot].relkind), self.tables[slot].name.slice() }),
                     .sequence_acl => if (o.grantee == oid or (o.sub != 0 and o.owner == oid)) {
                         for (&self.seqs) |*seq| if (seq.live and seq.oid == o.target) self.dependentLine(&lines, "privileges for sequence {s}", .{seq.name.slice()});

@@ -5769,7 +5769,8 @@ pub fn Parser(comptime config: types.Config) type {
             var star = false;
             // An empty target list (PostgreSQL's opt_target_list): zero
             // result columns, run by the query engine.
-            const empty_targets = self.mode == .standard and self.tokens.dialect == .postgres and self.emptyTargetAhead();
+            // gram.y: `SELECT opt_all_clause opt_target_list`; DISTINCT needs targets.
+            const empty_targets = self.mode == .standard and self.tokens.dialect == .postgres and !out.distinct and self.emptyTargetAhead();
             if (empty_targets) self.pool.complex = true;
             while (!empty_targets) {
                 if (out.count == types.projectionColumns(config)) return self.over(.projection_columns, error.ColumnCapacity);

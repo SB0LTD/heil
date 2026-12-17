@@ -5356,7 +5356,7 @@ fn emptyTargetSelect(source: []const u8) bool {
     const first = tokenizer.next() catch return false;
     if (first.kind == .end or !keyword(source[first.start..first.end], "select")) return false;
     var next = tokenizer.next() catch return false;
-    if (keyword(source[next.start..next.end], "distinct") or keyword(source[next.start..next.end], "all")) next = tokenizer.next() catch return false;
+    if (keyword(source[next.start..next.end], "all")) next = tokenizer.next() catch return false;
     if (next.kind == .end) return true;
     const text = source[next.start..next.end];
     if (equal(text, ";")) return true;

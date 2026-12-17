@@ -29,6 +29,8 @@ pub const md5_bytes = 35;
 /// Longest plaintext password hashed here (PostgreSQL has no limit below
 /// its 1 GB text; RAMSQL bounds statement text far lower anyway).
 pub const max_password_bytes = 1024;
+/// MAX_ENCRYPTED_PASSWORD_LEN: a stored secret is at most this long.
+pub const max_encrypted_bytes = 512;
 
 pub const Kind = enum { plaintext, md5, scram };
 
@@ -64,11 +66,12 @@ pub fn parseScram(text: []const u8) ?Scram {
     const key_colon = std.mem.indexOfScalarPos(u8, rest, dollar + 1, ':') orelse return null;
     if (std.mem.indexOfScalarPos(u8, rest, key_colon + 1, ':') != null) return null;
     const count = rest[0..colon];
-    if (count.len == 0 or count.len > 10) return null;
+    if (count.len == 0) return null;
     var iterations: u64 = 0;
     for (count) |c| {
         if (c < '0' or c > '9') return null;
         iterations = iterations * 10 + (c - '0');
+        if (iterations > std.math.maxInt(i32)) return null;
     }
     if (iterations == 0 or iterations > std.math.maxInt(i32)) return null;
     var out: Scram = .{ .iterations = @intCast(iterations) };

@@ -2423,7 +2423,13 @@ const Parser = struct {
             // UNENCRYPTED PASSWORD is no longer supported (0A000).
             if (self.word("unencrypted")) return error.UnsupportedStatement;
             const encrypted = try self.take("encrypted");
-            if (try self.take("password")) {
+            // A password (or an encrypted secret) is checked against its
+            // own limits by the executor, not the inline text limit.
+            const text_limit = self.tokens.text_limit;
+            if (self.word("password")) self.tokens.text_limit = @max(text_limit, self.source.len);
+            const password = try self.take("password");
+            self.tokens.text_limit = text_limit;
+            if (password) {
                 if (out.password != .unchanged) return error.Syntax;
                 if (!encrypted and try self.take("null")) {
                     out.password = .null_value;

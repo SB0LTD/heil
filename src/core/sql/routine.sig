@@ -818,7 +818,11 @@ pub fn Routines(comptime config: types.Config) type {
             var out: OperatorName = .{ .start = cursor.start() };
             if (cursor.current.kind == .word or cursor.current.kind == .quoted_word) {
                 const next = try cursor.peek();
-                if (next.kind != .symbol or next.symbol != .dot) return error.Syntax;
+                // any_operator: ColId '.' any_operator (gram.y wants the dot).
+                if (next.kind != .symbol or next.symbol != .dot) {
+                    try cursor.advance();
+                    return error.Syntax;
+                }
                 out.schema = try cursor.identifier();
                 out.has_schema = true;
                 try cursor.expectSymbol(.dot);
@@ -859,8 +863,13 @@ pub fn Routines(comptime config: types.Config) type {
         fn operatorArgs(cursor: *Cursor, pool: anytype, out: *OperatorSignature) Error!void {
             try cursor.expectSymbol(.lparen);
             if (try cursor.take("none")) out.left_none = true else out.left = try typeOrUser(cursor, pool);
-            // `(type)`: "missing argument" (42601).
-            if (cursor.symbol(.rparen)) return error.Syntax;
+            // `(type)`: "missing argument" (42601) at the ")".
+            if (cursor.symbol(.rparen)) {
+                pool.syntax_kind = .missing_argument;
+                pool.syntax_start = cursor.current.start;
+                pool.syntax_end = cursor.current.end;
+                return error.Syntax;
+            }
             try cursor.expectSymbol(.comma);
             if (try cursor.take("none")) out.right_none = true else out.right = try typeOrUser(cursor, pool);
             try cursor.expectSymbol(.rparen);

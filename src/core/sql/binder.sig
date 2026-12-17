@@ -20285,9 +20285,10 @@ pub fn Binder(comptime config: types.Config) type {
             // A temporary table is owned like a permanent one (F531): its
             // owner record is never durable.
             // INHERITS / PARTITION OF need the parents' ownership, which
-            // the executor checks (checkPrivileges); AS and LIKE read
-            // other relations and stay superuser-only here.
-            if (create.as_query != none or create.like != null) return false;
+            // the executor checks (checkPrivileges); AS reads its sources
+            // with the creator's privileges (checked like a SELECT); LIKE
+            // stays superuser-only here.
+            if (create.like != null) return false;
             // Column defaults, CHECK and FOREIGN KEY need no ownership
             // model beyond the table's (privileges lane: REFERENCES is
             // checked after binding); owned sequences (SERIAL, identity)
@@ -21771,7 +21772,7 @@ pub fn Binder(comptime config: types.Config) type {
             // column usage by the engine (ddl-alter, wave 5).
             if (dependentViews(context, entry.oid)) for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .drop_column, .alter_type => out.view_check = true,
-                .rename_column, .rename_table => return error.UnsupportedStatement,
+                // RENAME is refused after its own checks (below).
                 else => {},
             };
             out.rewrite_source = context.source;
@@ -21920,6 +21921,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.family_target != null) {
                         if (outsideParentHasColumn(context, entry, context.tables[found.slot].oid, from.slice())) return fail(context, error.InvalidTableDefinition).message("cannot rename inherited column \"{s}\"", .{from.slice()}).raise();
                     }
+                    // Views keep their stored text: their tables keep column names.
+                    if (dependentViews(context, entry.oid)) return error.UnsupportedStatement;
                     // A NOT NULL constraint keeps the name it was created with.
                     freezeNotNullName(out.name, &out.columns[position]);
                     out.columns[position].name = to;
@@ -22202,6 +22205,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .rename_table => |ident| {
                     const name = toName(context, ident);
                     if (context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null) return relationExists(context, name.slice(), false);
+                    if (dependentViews(context, entry.oid)) return error.UnsupportedStatement;
                     for (out.columns[0..out.count]) |*column| freezeNotNullName(out.name, column);
                     // PostgreSQL keeps the index name `<old>_pkey`.
                     var primary = false;
@@ -24234,7 +24238,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (create.as_columns.len > plan.count) return fail(context, error.Syntax).message("too many column names were specified", .{}).raise();
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             const out = (try ddlSlot(context)).create();
-            out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as };
+            // The query's reads are checked like a SELECT's (column reads,
+            // relation privileges and row security); the new table is the
+            // creator's, as a plain CREATE TABLE's.
+            out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as, .plain_definition = true };
             bound.* = .{ .create_table = out };
             for (0..plan.count) |index| {
                 const typmod = if (plan.typmods[index] == ast.mysql_unsigned_sum_typmod) -1 else plan.typmods[index];
