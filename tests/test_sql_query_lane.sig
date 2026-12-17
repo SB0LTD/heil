@@ -264,6 +264,19 @@ fn havingAndIn() !void {
     try rows("SELECT count(*) FROM graph", &.{"3"});
 }
 
+fn unusedOutputs() !void {
+    // remove_unused_subquery_outputs: an unread, non-volatile output of a
+    // FROM sub-select is never computed, even a correlated sub-select or
+    // one that would return more than one row.
+    try rows("SELECT count(*) FROM (SELECT a, (SELECT b.a FROM g b) AS s FROM g) ss", &.{"3"});
+    try rows("SELECT count(*) FROM (WITH c AS (SELECT * FROM g) SELECT a, (SELECT c.a FROM c WHERE c.a >= g.a) AS s FROM g) ss", &.{"3"});
+    // Read outputs, DISTINCT and set operations still compute them.
+    try fails("SELECT s FROM (SELECT a, (SELECT b.a FROM g b) AS s FROM g) ss", "CardinalityViolation", null, null);
+    try fails("SELECT count(*) FROM (SELECT DISTINCT a, (SELECT b.a FROM g b) AS s FROM g) ss", "CardinalityViolation", null, null);
+    try fails("SELECT count(*) FROM (SELECT a FROM g UNION ALL SELECT (SELECT b.a FROM g b)) ss", "CardinalityViolation", null, null);
+    try rows("SELECT a, (SELECT max(b.a) FROM g b WHERE b.a < g.a) FROM g ORDER BY 1", &.{ "1|NULL", "2|1", "3|2" });
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -275,5 +288,6 @@ pub fn main() !void {
     try havingAndIn();
     try outerAggregates();
     try recursiveForms();
+    try unusedOutputs();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }

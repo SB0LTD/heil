@@ -17756,6 +17756,9 @@ pub fn Binder(comptime config: types.Config) type {
             if(n.kind==.scalar_subquery or n.kind==.exists_subquery or n.kind==.in_subquery) {
                 demandAll(context,@intCast(n.integer),changed);
                 if(n.kind==.in_subquery) try demandExpr(context,owner,n.a,changed);
+                if(context.plans) |plans| if(readsEvaluatingBlock(plans,@intCast(n.integer))) {
+                    for(plans.items[owner].sources[0..plans.items[owner].source_count]) |source| demandAll(context,source.plan,changed);
+                };
                 return;
             }
             if(n.kind==.case_expr) {
@@ -17791,6 +17794,69 @@ pub fn Binder(comptime config: types.Config) type {
             if(listOwner(n.kind)) {var item=n.b;while(item!=none):(item=context.node(item).next) try demandExpr(context,owner,item,changed);}
             else try demandExpr(context,owner,n.b,changed);
         }
+        /// The sub-select `plan_id` (or a set-operation branch of it) reads
+        /// columns of the block that evaluates it.
+        /// remove_unused_subquery_outputs: an output nobody reads need not
+        /// be computed unless it is volatile, also inside its sub-selects
+        /// (whose errors, such as more than one row, then never happen).
+        fn removableOutput(context:*const Context,id:u16,depth:u8) bool {
+            if(id==none) return true;
+            const n=context.node(id);
+            switch(n.kind) {
+                .function=>if(!ast.canRepeatFunction(n.func) and !immutableRoutine(context,n)) return false,
+                .scalar_subquery,.exists_subquery,.in_subquery=>if(!removablePlan(context,@intCast(n.integer),depth+1)) return false,
+                else=>{},
+            }
+            if(!removableOutput(context,n.a,depth) or !removableOutput(context,n.c,depth)) return false;
+            if(listOwner(n.kind)) {var item=n.b;while(item!=none):(item=context.node(item).next) if(!removableOutput(context,item,depth)) return false;return true;}
+            return removableOutput(context,n.b,depth);
+        }
+
+        fn aggregatesRemovable(context:*const Context,p:*const Plan,depth:u8) bool {
+            for(p.aggs[0..p.agg_count]) |agg| if(!removableOutput(context,agg.arg,depth) or !removableOutput(context,agg.filter,depth)) return false;
+            return true;
+        }
+
+        fn removablePlan(context:*const Context,plan_id:u16,depth:u8) bool {
+            if(plan_id==none) return true;
+            if(depth>8) return false;
+            const p=&plansOf(context).items[plan_id];
+            if(p.dml!=no_dml or p.locking) return false;
+            if(p.set_op!=.none) return removablePlan(context,p.left,depth) and removablePlan(context,p.right,depth);
+            for(p.targets[0..p.width]) |target| if(!removableOutput(context,target,depth)) return false;
+            for([_]u16{p.where,p.having}) |expression| if(!removableOutput(context,expression,depth)) return false;
+            for(p.keys[0..p.key_count]) |key| if(!removableOutput(context,key,depth)) return false;
+            if(!aggregatesRemovable(context,p,depth)) return false;
+            for(p.sources[0..p.source_count]) |source| {
+                if(!removableOutput(context,source.on,depth)) return false;
+                if(source.cte==no_cte and !removablePlan(context,source.plan,depth+1)) return false;
+            }
+            return true;
+        }
+
+        /// Every column `id` reads is one level up, and it holds no sub-select.
+        fn levelOneOnly(context:*const Context,id:u16) bool {
+            if(id==none) return true;
+            const n=context.node(id);
+            switch(n.kind) {
+                .column,.catalog_tableoid=>return n.level==1 and n.relation<config.relations,
+                .scalar_subquery,.exists_subquery,.in_subquery=>return false,
+                else=>{},
+            }
+            if(!levelOneOnly(context,n.a) or !levelOneOnly(context,n.c)) return false;
+            if(listOwner(n.kind)) {var item=n.b;while(item!=none):(item=context.node(item).next) if(!levelOneOnly(context,item)) return false;return true;}
+            return levelOneOnly(context,n.b);
+        }
+
+        fn readsEvaluatingBlock(plans:*const Plans,plan_id:u16) bool {
+            if(plan_id==none) return false;
+            const p=&plans.items[plan_id];
+            if(p.correlated or p.decor.count!=0) return true;
+            // A derived table of it is bound in the evaluating block's scope.
+            for(p.sources[0..p.source_count]) |source| if(source.cte==no_cte and readsEvaluatingBlock(plans,source.plan)) return true;
+            return p.set_op!=.none and (readsEvaluatingBlock(plans,p.left) or readsEvaluatingBlock(plans,p.right));
+        }
+
         fn planOutputDemand(context:*const Context,bound:*const Bound) Error!void {
             const plans=context.plans orelse return;
             // Correlation, windows and set operations retain conservative
@@ -17798,8 +17864,17 @@ pub fn Binder(comptime config: types.Config) type {
             // width, column numbering, bags or row cardinality.
             var conservative=bound.*!=.query;
             // A decorrelated block's keys read enclosing columns that no
-            // expression tree of its own names any more.
-            for(plans.items[0..plans.len]) |*p| conservative=conservative or p.correlated or p.decor.count!=0;
+            // expression tree of its own names any more. Blocks reading only
+            // the block right above them (known columns) keep demand: that
+            // block then reads every column of its FROM items
+            // (readsEvaluatingBlock), and its unused outputs still go
+            // (remove_unused_subquery_outputs).
+            for(plans.items[0..plans.len]) |*p| if(p.correlated or p.decor.count!=0) {
+                if(p.param_count==param_overflow or p.outer_refs==0xffff) {conservative=true;continue;}
+                if(p.param_count==0 and p.decor.count==0) {conservative=true;continue;}
+                for(p.params[0..p.param_count]) |param| conservative=conservative or param.level!=1 or param.relation>=config.relations;
+                for(p.decor.outer[0..p.decor.count]) |outer| conservative=conservative or !levelOneOnly(context,outer);
+            };
             // B11 composition plans keep every output (no demand pruning).
             for(plans.items[0..plans.len]) |*p| conservative=conservative or p.values!=none or p.general_join or p.limit_expr!=none or p.offset_expr!=none or p.with_ties or p.grouping_sets!=none or p.function!=none or p.unnest_column!=none or (p.source_count!=0 and p.sources[0].sample_method!=0);
             for(plans.ctes[0..plans.cte_len]) |*def| conservative=conservative or def.search or def.cycle or def.dml!=no_dml;
@@ -17817,7 +17892,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if(p.set_op!=.none) {demandAll(context,p.left,&changed);demandAll(context,p.right,&changed);continue;}
                     var planning=context.*;planning.planning_plan=p;const demand_context=&planning;
                     const barrier=p.window_count!=0;
-                    for(0..p.width) |i| if(barrier or p.distinct!=.none or !p.prunable[i]) demandOutput(context,owner,i,&changed);
+                    for(0..p.width) |i| if(barrier or p.distinct!=.none or (!p.prunable[i] and !(p.window_count==0 and aggregatesRemovable(context,p,0) and removableOutput(context,p.targets[i],0)))) demandOutput(context,owner,i,&changed);
                     for(p.order[0..p.order_count]) |key| demandOutput(context,owner,key.column,&changed);
                     for(p.sources[0..p.source_count]) |source| {
                         var materialized=false;
