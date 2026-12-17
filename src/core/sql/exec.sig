@@ -11,6 +11,7 @@ const expr = @import("expr.sig");
 const binder = @import("binder.sig");
 const value_module = @import("value.sig");
 const sort_module = @import("sort.sig");
+const grouping_order = @import("grouping_order.sig");
 const top_n = @import("top_n.sig");
 const stack_guard = @import("stack_guard.sig");
 const catalog = @import("catalog.sig");
@@ -747,6 +748,11 @@ pub fn Exec(comptime config: types.Config) type {
             series_range: ?*SeriesRange = null,
             /// The root block running a window: its first item's rows.
             windowing: ?Windowing = null,
+            /// A recursive WITH query read by one LIMIT block alone, which
+            /// needs only its first `cte_demand` rows (PostgreSQL's CTE scan
+            /// pulls the recursive union lazily): the iteration stops there.
+            cte_demand_id: u8 = B.no_cte,
+            cte_demand: u64 = 0,
 
             const Windowing = struct { plan: *const B.Plan, window: *Window };
 
@@ -2079,7 +2085,11 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     return list;
                 }
-                if (source.cte != B.no_cte) return self.materializeCte(source.cte, outer);
+                if (source.cte != B.no_cte) {
+                    var holder = outer;
+                    for (0..source.cte_up) |_| holder = (holder orelse break).outer orelse break;
+                    return self.materializeCte(source.cte, holder);
+                }
                 if (source.view) |view| {
                     const hook = self.work.views orelse return error.UnsupportedStatement;
                     var sink: RowSink = .{ .query = self, .list = .{ .start = @intCast(self.work.ref_low) }, .width = catalog.viewColumns(view).len, .source_index = source_index };
@@ -5690,6 +5700,64 @@ pub fn Exec(comptime config: types.Config) type {
                     return 0;
                 }
             };
+
+            /// PostgreSQL's sorted grouping-sets output order (grouping_order):
+            /// by chain, then the chain's keys ASC NULLS LAST with a key the
+            /// set omits after every value, then the set's place in its chain.
+            const SetSorter = struct {
+                query: *const Query,
+                width: usize,
+                set_cell: usize,
+                masks: []const u64,
+                plan: *const grouping_order.Order,
+                pub fn order(self: *const SetSorter, a: u32, b: u32) Error!i8 {
+                    try self.query.session.checkpoint();
+                    const held = self.query.work.cells;
+                    const sa: usize = @intCast(held[a + self.set_cell].integer);
+                    const sb: usize = @intCast(held[b + self.set_cell].integer);
+                    const ca = self.plan.chain[sa];
+                    const cb = self.plan.chain[sb];
+                    if (ca != cb) return if (ca < cb) -1 else 1;
+                    for (self.plan.keys[ca][0..self.plan.key_count[ca]]) |key| {
+                        const in_a = (self.masks[sa] >> @intCast(key)) & 1 != 0;
+                        const in_b = (self.masks[sb] >> @intCast(key)) & 1 != 0;
+                        if (!in_a and !in_b) continue;
+                        if (!in_a) return 1;
+                        if (!in_b) return -1;
+                        const x = &held[a + key];
+                        const y = &held[b + key];
+                        const null_x = x.* == .null_value;
+                        const null_y = y.* == .null_value;
+                        if (null_x and null_y) continue;
+                        if (null_x) return 1;
+                        if (null_y) return -1;
+                        const compared = V.compare(x, y);
+                        if (compared != 0) return compared;
+                    }
+                    const ra = self.plan.rank[sa];
+                    const rb = self.plan.rank[sb];
+                    return if (ra < rb) -1 else if (ra > rb) 1 else 0;
+                }
+            };
+
+            /// Sorts grouping-set records into PostgreSQL's output order;
+            /// false (records untouched) when the sets exceed its capacity.
+            fn sortSetRecords(self: *Query, p: *const B.Plan, masks: []const u64, records: []u32) Error!bool {
+                var sort_keys: [64]u8 = undefined;
+                var count: usize = 0;
+                for (p.order[0..p.order_count]) |key| {
+                    if (count == sort_keys.len) break;
+                    const node = &self.pool.nodes[p.targets[key.column]];
+                    sort_keys[count] = if (node.kind == .column and node.level == 0 and node.relation == group_relation and node.column < p.key_count) @intCast(node.column) else 0xff;
+                    count += 1;
+                }
+                var plan: grouping_order.Order = .{};
+                if (!try grouping_order.plan(masks, sort_keys[0..count], &plan)) return false;
+                const scratch = try self.refs(records.len);
+                const sorter: SetSorter = .{ .query = self, .width = p.key_count, .set_cell = p.key_count + p.agg_count, .masks = masks, .plan = &plan };
+                _ = try sort_module.mergeSort(records, self.work.refs[scratch..][0..records.len], &sorter);
+                return true;
+            }
 
             /// Every eligible aggregate can use exact published metadata.
             /// No computed/filter/distinct input is skipped. The caller proves
@@ -15634,13 +15702,19 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const order = try self.refs(n);
                 const scratch = try self.refs(n);
-                var out: List = .{ .start = @intCast(self.work.ref_low) };
                 const set_total: usize = if (p.grouping_sets != none) blk: {
                     var count: usize = 0;
                     var node_id = p.grouping_sets;
                     while (node_id != none) : (node_id = self.pool.nodes[node_id].next) count += 1;
                     break :blk count;
                 } else p.key_count + 1;
+                // Every set's groups: at most one per input row, plus the
+                // empty set's one.
+                const record_room = @mulWithOverflow(@as(usize, n) + 1, set_total);
+                if (record_room[1] != 0) return error.WorkspaceCapacity;
+                const records_at = try self.refs(record_room[0]);
+                const records = self.work.refs[records_at..][0..record_room[0]];
+                var group_total: usize = 0;
                 var set_node = p.grouping_sets;
                 for (0..set_total) |set| {
                     // Included keys (bit i: key i) and GROUPING()'s mask.
@@ -15651,10 +15725,6 @@ pub fn Exec(comptime config: types.Config) type {
                     } else {
                         const prefix = p.key_count - set;
                         for (0..prefix) |key| mask |= @as(u64, 1) << @intCast(key);
-                    }
-                    var omitted: u64 = 0;
-                    for (0..p.key_count) |key| {
-                        if ((mask >> @intCast(key)) & 1 == 0) omitted |= @as(u64, 1) << @intCast(p.key_count - 1 - key);
                     }
                     for (0..n) |index| self.work.refs[order + index] = @intCast(index);
                     if (mask != 0 and n > 1) {
@@ -15671,7 +15741,8 @@ pub fn Exec(comptime config: types.Config) type {
                             const sorter: MaskedKeySorter = .{ .query = self, .base = keys, .width = key_width, .mask = mask };
                             if (try sorter.order(self.work.refs[order + first], self.work.refs[order + end]) != 0) break;
                         }
-                        const group_row = try self.cells(p.key_count + p.agg_count);
+                        // The set index after the aggregates (SetSorter).
+                        const group_row = try self.cells(p.key_count + p.agg_count + 1);
                         for (0..p.key_count) |column| {
                             self.work.cells[group_row + column] = if (first < n and (mask >> @intCast(column)) & 1 != 0)
                                 self.work.cells[keys + self.work.refs[order + first] * key_width + column]
@@ -15680,13 +15751,46 @@ pub fn Exec(comptime config: types.Config) type {
                         for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
                             self.work.cells[group_row + p.key_count + index] = if (p.aggregate_required[index]) try self.aggregate(p, agg, tuples, order, first, end, outer) else .null_value;
                         }
-                        var group_ctx = self.context(outer);
-                        group_ctx.tuple[group_relation] = self.row(group_row);
-                        group_ctx.grouping_mask = omitted;
-                        if (try keep(&group_ctx, p.having, null)) try self.projectRow(p, &group_ctx, &out);
+                        self.work.cells[group_row + p.key_count + p.agg_count] = .{ .integer = @intCast(set) };
+                        if (group_total == records.len) return error.WorkspaceCapacity;
+                        records[group_total] = group_row;
+                        group_total += 1;
                         first = end;
                         if (mask == 0) break;
                     }
+                }
+                // Groups leave in PostgreSQL's order (chains, keys), then HAVING.
+                var masks: [grouping_order.capacity]u64 = undefined;
+                if (set_total <= masks.len) {
+                    var node_id = p.grouping_sets;
+                    for (0..set_total) |set| {
+                        if (p.grouping_sets != none) {
+                            masks[set] = @bitCast(self.pool.nodes[node_id].integer);
+                            node_id = self.pool.nodes[node_id].next;
+                        } else masks[set] = if (p.key_count - set == 64) ~@as(u64, 0) else (@as(u64, 1) << @as(u6, @intCast(p.key_count - set))) - 1;
+                    }
+                    if (group_total > 1) _ = try self.sortSetRecords(p, masks[0..set_total], records[0..group_total]);
+                }
+                var out: List = .{ .start = @intCast(self.work.ref_low) };
+                for (records[0..group_total]) |group_row| {
+                    try self.session.checkpoint();
+                    const set: usize = @intCast(self.work.cells[group_row + p.key_count + p.agg_count].integer);
+                    var mask: u64 = 0;
+                    if (set_total <= masks.len) mask = masks[set] else if (p.grouping_sets != none) {
+                        var node_id = p.grouping_sets;
+                        for (0..set) |_| node_id = self.pool.nodes[node_id].next;
+                        mask = @bitCast(self.pool.nodes[node_id].integer);
+                    } else for (0..p.key_count - set) |key| {
+                        mask |= @as(u64, 1) << @intCast(key);
+                    }
+                    var omitted: u64 = 0;
+                    for (0..p.key_count) |key| {
+                        if ((mask >> @intCast(key)) & 1 == 0) omitted |= @as(u64, 1) << @intCast(p.key_count - 1 - key);
+                    }
+                    var group_ctx = self.context(outer);
+                    group_ctx.tuple[group_relation] = self.row(group_row);
+                    group_ctx.grouping_mask = omitted;
+                    if (try keep(&group_ctx, p.having, null)) try self.projectRow(p, &group_ctx, &out);
                 }
                 return self.finish(p, out);
             }
@@ -15774,8 +15878,16 @@ pub fn Exec(comptime config: types.Config) type {
                     self.work.stream_stats.rollup_folded_leaves += leaves;
                 }
                 if(groups>1) {
-                    const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};
-                    _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);
+                    // ROLLUP's sets are its prefixes (the record holds the prefix).
+                    var masks:[grouping_order.capacity]u64=undefined;
+                    const sorted=p.key_count<grouping_order.capacity and blk:{
+                        for(0..p.key_count+1) |prefix| masks[prefix]=if(prefix==64) ~@as(u64,0) else (@as(u64,1)<<@as(u6,@intCast(prefix)))-1;
+                        break :blk try self.sortSetRecords(p,masks[0..p.key_count+1],self.work.refs[tickets..][0..groups]);
+                    };
+                    if(!sorted) {
+                        const scratch=try self.refs(groups);const sorter:GroupSorter=.{.query=self,.width=p.key_count};
+                        _=try sort_module.mergeSort(self.work.refs[tickets..][0..groups],self.work.refs[scratch..][0..groups],&sorter);
+                    }
                 }
                 var out:List=.{};
                 for(self.work.refs[tickets..][0..groups]) |at| {
@@ -15922,9 +16034,19 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 }
                 if (groups > 1) {
-                    const scratch = try self.refs(groups);
-                    const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
-                    _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
+                    var masks: [grouping_order.capacity]u64 = undefined;
+                    var set_count: usize = 0;
+                    var node_id = p.grouping_sets;
+                    while (node_id != none and set_count < masks.len) : (node_id = self.pool.nodes[node_id].next) {
+                        masks[set_count] = @bitCast(self.pool.nodes[node_id].integer);
+                        set_count += 1;
+                    }
+                    const sorted = node_id == none and try self.sortSetRecords(p, masks[0..set_count], self.work.refs[tickets..][0..groups]);
+                    if (!sorted) {
+                        const scratch = try self.refs(groups);
+                        const sorter: GroupSorter = .{ .query = self, .width = p.key_count };
+                        _ = try sort_module.mergeSort(self.work.refs[tickets..][0..groups], self.work.refs[scratch..][0..groups], &sorter);
+                    }
                 }
                 var out: List = .{};
                 for (self.work.refs[tickets..][0..groups]) |at| {
@@ -16408,7 +16530,8 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             }
             fn windowOutput(self:*Query,p:*const B.Plan,rows:List,outer:?*const E.Context) Error!List {
-                if(p.distinct!=.none) {
+                // Set-returning targets: ProjectSet over the WindowAggs, then the sort.
+                if(p.distinct!=.none or p.unnest_column!=none) {
                     const tuples:Tuples=.{.start=rows.start,.count=rows.count,.width=1};
                     return self.finish(p,try self.project(p,tuples,outer));
                 }
@@ -16592,6 +16715,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // the class, so no operator that reads a table otherwise.
                 if (self.gate) |gate| if (gate.plan == p) return self.joinedRows(p, outer);
                 if (outer != null and p.correlated) _ = try self.memoReady(p, outer, true);
+                self.noteCteDemand(p);
                 const rows = try self.coreBlock(p, outer);
                 // Nor does one the block recovered from by itself.
                 self.work.limit = .none;
@@ -16601,11 +16725,15 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn coreBlock(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 if (p.locking or p.carry) return self.lockedRows(p, outer);
+                if (p.window_count != 0) return self.windowCore(p, outer) catch |err| self.heldBy(.windows, err);
+                if (p.order_count != 0 and self.poolState() == .effects) {
+                    var late: LateSet = .empty;
+                    if (self.lateTargets(p, &late)) return self.lateProjection(p, outer, &late);
+                }
                 if (p.unnest_column != none and !p.grouped) {
                     const tuples = try self.join(p, outer);
                     return self.finish(p, try self.project(p, tuples, outer));
                 }
-                if (p.window_count != 0) return self.windowCore(p, outer) catch |err| self.heldBy(.windows, err);
                 if (p.grouping_sets != none) return self.groupingSets(p, outer) catch |err| self.heldBy(.groups, err);
                 if(p.rollup) {
                     if(comptime config.dimension_group_ids and S.compact_enabled) if(streamEligible(p) and self.repeatable() and !self.collectingPlan(p)) {
@@ -16936,6 +17064,72 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.finish(p, rows);
             }
 
+            const LateSet = @import("std").StaticBitSet(2 * types.projectionColumns(config));
+
+            /// make_sort_input_target: select-list items calling a volatile
+            /// function that no sort key reads are computed above the sort
+            /// and LIMIT, for the rows they keep only (nextval once per
+            /// returned row, in output order).
+            fn lateTargets(self: *const Query, p: *const B.Plan, late: *LateSet) bool {
+                if (p.grouped or p.distinct != .none or p.unnest_column != none or p.grouping_sets != none or p.rollup or
+                    p.locking or p.carry or p.width > late.capacity()) return false;
+                for (p.targets[0..p.width], 0..) |id, column| if (self.volatileTree(id)) late.set(column);
+                for (p.order[0..p.order_count]) |key| late.unset(key.column);
+                return late.count() != 0;
+            }
+
+            fn volatileTree(self: *const Query, id: u16) bool {
+                if (id == none) return false;
+                const n = &self.pool.nodes[id];
+                switch (n.kind) {
+                    .function => if (!ast.canRepeatFunction(n.func)) return true,
+                    // A subquery is its own block (PostgreSQL's SubPlan reads
+                    // its own volatility; kept in place here).
+                    .scalar_subquery, .exists_subquery, .in_subquery => return false,
+                    else => {},
+                }
+                if (self.volatileTree(n.a) or self.volatileTree(n.c)) return true;
+                switch (n.kind) {
+                    .in_list, .case_expr, .coalesce, .function, .row_constructor, .row_compare, .row_in => {
+                        var item = n.b;
+                        while (item != none) : (item = self.pool.nodes[item].next) if (self.volatileTree(item)) return true;
+                        return false;
+                    },
+                    else => return self.volatileTree(n.b),
+                }
+            }
+
+            /// The rows are projected without the late items, sorted and
+            /// cut to OFFSET / LIMIT; the late items then run for each kept
+            /// row against its input tuple (recovered from its cells'
+            /// position, as windowOutput does).
+            fn lateProjection(self: *Query, p: *const B.Plan, outer: ?*const E.Context, late: *const LateSet) Error!List {
+                const tuples = try self.join(p, outer);
+                var ctx = self.context(outer);
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
+                const amount = @mulWithOverflow(@as(usize, tuples.count), p.width);
+                if (amount[1] != 0) return error.WorkspaceCapacity;
+                const base = try self.cells(amount[0]);
+                var out: List = .{ .start = @intCast(self.work.ref_low) };
+                for (0..tuples.count) |index| {
+                    try self.session.checkpoint();
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    const target = base + index * p.width;
+                    for (p.targets[0..p.width], 0..) |id, column| self.work.cells[target + column] = if (late.isSet(column) or !p.required[column]) .null_value else try E.eval(&ctx, id);
+                    try self.push(&out, @intCast(target));
+                }
+                const selected = try self.finish(p, out);
+                for (self.handles(selected)) |at| {
+                    try self.session.checkpoint();
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, (at - base) / p.width);
+                    for (p.targets[0..p.width], 0..) |id, column| if (late.isSet(column) and p.required[column]) {
+                        self.work.cells[at + column] = try E.eval(&ctx, id);
+                    };
+                }
+                return selected;
+            }
+
             const Sink = struct { plan: *const B.Plan, groups: *Groups };
             const Reorder = struct { block: *const B.Plan, sub: u16 };
 
@@ -17259,7 +17453,32 @@ pub fn Exec(comptime config: types.Config) type {
                 return self.materializeCteBody(id, outer) catch |err| self.heldBy(.with_query, err);
             }
 
+            /// A block that reads only a recursive WITH query, unfiltered and
+            /// unsorted, and stops at LIMIT: the query's first rows suffice
+            /// when this block is its only reader (two references: this one
+            /// and the recursive term's).
+            fn noteCteDemand(self: *Query, p: *const B.Plan) void {
+                if (p.source_count != 1 or p.limit == 0xffffffffffffffff or p.where != none or p.grouped or p.window_count != 0 or
+                    p.order_count != 0 or p.distinct != .none or p.unnest_column != none or p.having != none or p.general_join) return;
+                const id = p.sources[0].cte;
+                if (id == B.no_cte) return;
+                const definition = &self.plans.ctes[id];
+                if (!definition.recursive or definition.references != 2) return;
+                if (self.work.ctes[id].state != .idle) return;
+                self.cte_demand_id = id;
+                self.cte_demand = p.offset +| p.limit;
+            }
+
+            fn resetNestedCtes(self: *Query, id: u8) void {
+                const definition = &self.plans.ctes[id];
+                for (definition.nested_first..definition.nested_end) |nested| {
+                    if (self.work.ctes[nested].state == .done) self.work.ctes[nested].state = .idle;
+                }
+            }
+
             fn materializeCteBody(self: *Query, id: u8, outer: ?*const E.Context) Error!List {
+                const demand: u64 = if (self.cte_demand_id == id) self.cte_demand else 0xffffffffffffffff;
+                self.cte_demand_id = B.no_cte;
                 const state = &self.work.ctes[id];
                 if (self.plans.ctes[id].dml != B.no_dml) return self.work.dml_rows[self.plans.ctes[id].dml];
                 switch (state.state) {
@@ -17269,12 +17488,15 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const definition = &self.plans.ctes[id];
                 const p = &self.plans.items[definition.plan];
-                if (p.correlated) {
+                // A correlated query runs for every outer row; a recursive
+                // one iterates afresh each time (PostgreSQL rescans it when
+                // its parameters change) and keeps no rows.
+                if (p.correlated and (!definition.recursive or definition.search or definition.cycle)) {
                     if (definition.recursive) return error.UnsupportedStatement;
                     return self.run(definition.plan, outer);
                 }
                 const width = p.count;
-                if (definition.search or definition.cycle) return self.searchCycleCte(id, outer);
+                if (definition.search or definition.cycle) return self.searchCycleCte(id, outer, demand);
                 if (!definition.recursive) {
                     const at = self.mark();
                     const list = try self.run(definition.plan, outer);
@@ -17289,10 +17511,11 @@ pub fn Exec(comptime config: types.Config) type {
                 var result = try self.persist(seed, width);
                 self.release(at);
                 var working = result;
-                while (true) {
+                while (result.count < demand) {
                     state.state = .iterating;
                     try self.session.checkpoint();
                     state.working = working;
+                    self.resetNestedCtes(id);
                     at = self.mark();
                     var step = try self.run(p.right, outer);
                     if (!p.set_all) step = try self.fresh(result, step, width);
@@ -17306,7 +17529,7 @@ pub fn Exec(comptime config: types.Config) type {
                     working = added;
                 }
                 state.rows = result;
-                state.state = .done;
+                state.state = if (p.correlated) .idle else .done;
                 return result;
             }
 
@@ -17318,7 +17541,7 @@ pub fn Exec(comptime config: types.Config) type {
             /// Marked rows are emitted but never expanded, so CYCLE ends on
             /// any finite graph; otherwise the workspace bounds the recursion
             /// (54000). Each iteration and ancestor step is a checkpoint.
-            fn searchCycleCte(self: *Query, id: u8, outer: ?*const E.Context) Error!List {
+            fn searchCycleCte(self: *Query, id: u8, outer: ?*const E.Context, demand: u64) Error!List {
                 const state = &self.work.ctes[id];
                 const definition = &self.plans.ctes[id];
                 const p = &self.plans.items[definition.plan];
@@ -17334,7 +17557,8 @@ pub fn Exec(comptime config: types.Config) type {
                 self.release(at);
                 self.selfHandles(definition, result);
                 var working = result;
-                while (true) {
+                while (result.count < demand) {
+                    self.resetNestedCtes(id);
                     state.state = .iterating;
                     try self.session.checkpoint();
                     at = self.mark();

@@ -1946,6 +1946,9 @@ pub fn Ast(comptime config: types.Config) type {
             natural: bool = false,
             /// LATERAL derived table: it sees the FROM items before it.
             lateral: bool = false,
+            /// `(a JOIN b ...) AS alias`: the derived table standing for an
+            /// aliased join (its items are hidden: errorMissingRTE).
+            join_alias: bool = false,
             /// This item starts a parenthesized right join operand that ends
             /// at item `group_end`; `join`/`on` join that whole group.
             group_end: u16 = none,

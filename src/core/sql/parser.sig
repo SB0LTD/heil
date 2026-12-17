@@ -5999,7 +5999,7 @@ pub fn Parser(comptime config: types.Config) type {
                 inner.item_count = count;
                 try self.pool.pushTarget(inner, .{ .star = true });
                 out.item_count = start;
-                var item: Ast.FromItem = .{ .join = kind, .query = index, .lateral = true };
+                var item: Ast.FromItem = .{ .join = kind, .query = index, .lateral = true, .join_alias = true };
                 try self.itemAliases(&item);
                 out.items[start] = item;
                 out.item_count = start + 1;

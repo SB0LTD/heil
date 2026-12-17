@@ -2498,10 +2498,13 @@ pub fn Eval(comptime config: types.Config) type {
                 .mysql_date_add => return mysqlDateAdd(ctx, n),
                 .mysql_last_insert_id => return .{ .numeric = Io.Numerics.fromInt(@intCast(ctx.session.mysql_last_insert_id)) },
                 .grouping => {
+                    // An enclosing block's GROUPING reads its grouped row's mask.
+                    var owner=ctx;
+                    for(0..n.level) |_| owner=owner.outer orelse return error.InternalError;
                     var value:i64=0;var item=n.b;
                     while(item!=none):(item=node(ctx,item).next) {
                         const shift:u6=@intCast(n.integer-1-node(ctx,item).integer);
-                        value=value*2+@as(i64,@intCast((ctx.grouping_mask>>shift)&1));
+                        value=value*2+@as(i64,@intCast((owner.grouping_mask>>shift)&1));
                     }
                     return .{.integer=value};
                 },
