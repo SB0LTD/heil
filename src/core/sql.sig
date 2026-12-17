@@ -12074,7 +12074,15 @@ pub fn Database(comptime config: Config) type {
         /// USAGE on a type a statement uses for a column, a routine
         /// argument or result, or a cast (aclcheck_error_type: 42501).
         fn needTypeUsage(self: *const Self, oid: u32, snap: Snapshot) Error!void {
-            if (!self.typeUsable(oid, self.session.role, snap)) return error.InsufficientPrivilege;
+            if (!self.typeUsable(oid, self.session.role, snap)) return self.typeDenied(oid);
+        }
+
+        /// aclcheck_error_type: "permission denied for type T" (42501).
+        noinline fn typeDenied(self: *const Self, oid: u32) Error {
+            var buffer: [type_text_bytes]u8 = undefined;
+            const len = (postgresTypeName(@ptrCast(@constCast(self)), oid, &buffer) catch null) orelse 0;
+            if (len == 0) return error.InsufficientPrivilege;
+            return self.denied("permission denied for type {s}", .{buffer[0..len]});
         }
 
         /// A composite, domain or enum column's type needs USAGE
