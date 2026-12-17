@@ -36917,6 +36917,17 @@ pub fn Database(comptime config: Config) type {
 
         /// The namespaces a routine reference searches: its schema (3F000
         /// when missing, 42501 without USAGE), else the search path.
+        /// Schemas an unqualified type name searches: the session's
+        /// temporary schema too (TypenameGetTypid), so a temporary table's
+        /// row type names a routine's argument.
+        fn typeSearch(self: *const Self, has_schema: bool, schema: V.Name, snap: Snapshot, out: *[relation_path_capacity]u32) Error!usize {
+            if (has_schema) {
+                out[0] = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
+                return 1;
+            }
+            return self.relationPath(snap, out);
+        }
+
         fn routineSearch(self: *const Self, has_schema: bool, schema: V.Name, snap: Snapshot, out: *[routine_path_capacity]u32) Error!usize {
             if (has_schema) {
                 out[0] = (try self.namespaceForUsage(self.session.role, schema.slice(), snap)) orelse return self.missingSchema(schema.slice());
@@ -37763,8 +37774,8 @@ pub fn Database(comptime config: Config) type {
 
         fn compositeOidFor(self: *const Self, user: *const R.UserType, snap: Snapshot, depended: bool) Error!?u32 {
             const name = user.name.slice();
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = try self.routineSearch(user.has_schema, user.schema, snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = try self.typeSearch(user.has_schema, user.schema, snap, &path);
             for (path[0..count]) |namespace| {
                 if (!self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
                     // A table's or view's row type (B11 wave 6, records lane).
@@ -37788,8 +37799,8 @@ pub fn Database(comptime config: Config) type {
         /// type another transaction is dropping is 40001.
         fn signatureUserOid(self: *const Self, user: *const R.UserType, snap: Snapshot, depended: bool) Error!?u32 {
             const name = user.name.slice();
-            var path: [routine_path_capacity]u32 = undefined;
-            const count = try self.routineSearch(user.has_schema, user.schema, snap, &path);
+            var path: [relation_path_capacity]u32 = undefined;
+            const count = try self.typeSearch(user.has_schema, user.schema, snap, &path);
             for (path[0..count]) |namespace| {
                 if (self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
                     for (&self.catalog_objects.items) |*object| {
