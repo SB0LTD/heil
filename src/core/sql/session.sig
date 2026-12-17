@@ -153,6 +153,20 @@ pub fn Sessions(comptime config: types.Config) type {
                 return false;
             }
 
+            /// public is the path's first schema after "$user" and pg_temp
+            /// (current_schema reads "public", as a detached read answers).
+            pub fn publicSchemaFirst(self: *const Values) bool {
+                var rest = self.search_path.slice();
+                while (rest.len != 0) {
+                    const end = indexOfSeparator(rest);
+                    var item = rest[0..end];
+                    if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') item = item[1 .. item.len - 1];
+                    if (item.len != 0 and !types.same(item, "$user") and !types.same(item, "pg_temp")) return types.same(item, "public");
+                    rest = if (end + 2 <= rest.len) rest[end + 2 ..] else rest[rest.len..];
+                }
+                return false;
+            }
+
             /// search_path lists only "$user", public, pg_catalog and pg_temp:
             /// the resolution detached reads implement (ddl-dml, wave 4).
             pub fn simplePath(self: *const Values) bool {

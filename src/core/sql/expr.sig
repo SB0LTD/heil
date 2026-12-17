@@ -844,9 +844,12 @@ pub fn Eval(comptime config: types.Config) type {
                     if (modifiedTypeName(first.text.slice())) |base| if (types.typeByName(base)) |data_type| return .{ .integer = types.typeOid(data_type) };
                     // A user type (composite lane).
                     if (ctx.session.sequences) |hook| if (hook.type_oid) |lookup| {
-                        const found = lookup(hook.ptr, first.text.slice()) catch |err| {
+                        const found = lookup(hook.ptr, first.text.slice()) catch |err| blk: {
                             if (n.func == .to_regtype) return .null_value;
-                            return err;
+                            // Not a user type: the catalog-only names and
+                            // typenameTypeId's message below.
+                            if (err != error.UndefinedObject) return err;
+                            break :blk null;
                         };
                         if (found) |oid| return .{ .integer = oid };
                     };
@@ -1773,9 +1776,10 @@ pub fn Eval(comptime config: types.Config) type {
                         const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
                         return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
                     }
-                    const escape_text: []const u8 = if (n.c == none) "\\" else escape.text.slice();
+                    const escape_text: []const u8 = if (n.c == none) "\\" else if (escape == .bytea) escape.bytea.slice() else escape.text.slice();
                     try validateLikeEscape(escape_text);
                     if (value == .null_value) return null;
+                    if (pattern == .bytea) return try likeMatch(value.bytea.slice(), pattern.bytea.slice(), escape_text, false, true, ctx.session.control) != n.negated;
                     if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
                     // bpchar LIKE text matches the padded value (bpcharlike).
                     const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
@@ -1844,7 +1848,10 @@ pub fn Eval(comptime config: types.Config) type {
                     var reader = A.Reader.init(args[1].array.slice());
                     var element: V.Cell = undefined;
                     while (reader.next(&element)) {
-                        if (element == .null_value) return error.NullValueNotAllowed;
+                        if (element == .null_value) {
+                            if (ctx.session.report) |report| _ = report.begin(error.NullValueNotAllowed).message("weight array may not contain nulls", .{});
+                            return error.NullValueNotAllowed;
+                        }
                         mask |= @as(u4, 1) << @intCast(try TS.weightCode(element.pg_internal_char));
                     }
                     try TS.editVector(args[0].tsvector.slice(), .{ .filter = mask }, &out);
@@ -1852,7 +1859,15 @@ pub fn Eval(comptime config: types.Config) type {
                 .array_to_tsvector => {
                     const total = A.textSlices(args[0].array.slice(), &list);
                     if (total > list.len) return error.ProgramLimitExceeded;
-                    try TS.vectorOfLexemes(list[0..total], &out);
+                    TS.vectorOfLexemes(list[0..total], &out) catch |err| {
+                        // array_to_tsvector's refusals (22004, 2200F).
+                        if (ctx.session.report) |report| switch (err) {
+                            error.NullValueNotAllowed => _ = report.begin(err).message("lexeme array may not contain nulls", .{}),
+                            error.ZeroLengthCharacterString => _ = report.begin(err).message("lexeme array may not contain empty strings", .{}),
+                            else => {},
+                        };
+                        return err;
+                    };
                 },
                 .tsvector_to_array => {
                     var vector: TS.Vector = .{};
@@ -2513,7 +2528,13 @@ pub fn Eval(comptime config: types.Config) type {
                     const scale: V.Cell = if (scale_id == none) .{ .integer = 0 } else try eval(ctx, scale_id);
                     if (argument == .null_value or scale == .null_value) return .null_value;
                     if (n.ty == .float8) return .{ .float8 = float_text.rint(argument.float8) };
-                    return .{ .numeric = try Io.Numerics.roundIn(&argument.numeric, @intCast(scale.integer), Io.spillRegion(ctx.session)) };
+                    return .{ .numeric = Io.Numerics.roundIn(&argument.numeric, @intCast(scale.integer), Io.spillRegion(ctx.session)) catch |err| {
+                        // round_var carried past the largest weight (make_result).
+                        if (err == error.NumericValueOutOfRange) if (ctx.session.report) |report| {
+                            _ = report.begin(err).message("value overflows numeric format", .{});
+                        };
+                        return err;
+                    } };
                 },
                 .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp, .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time => return clockValue(ctx, n.func, n.typmod),
                 .jsonb_typeof, .jsonb_array_length => {
@@ -2622,7 +2643,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .overlay, .to_hex => return builtins.Builtins(config, @This()).call(ctx, n),
                 .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2, .gcd, .lcm, .scale, .min_scale, .trim_scale,
                 .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial => return builtins.Builtins(config, @This()).call(ctx, n),
-                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => return builtins.Builtins(config, @This()).call(ctx, n),
+                .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .date_add, .date_subtract, .isfinite => return builtins.Builtins(config, @This()).call(ctx, n),
                 .tds_dateadd => {
                     const number = try eval(ctx, n.b);
                     const date = try eval(ctx, node(ctx, n.b).next);
@@ -2879,7 +2900,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .overlay, .to_hex, .power, .ln, .log, .log10, .exp, .mod, .div, .pi, .degrees, .radians, .cbrt, .sin, .cos, .sind, .cosd, .tan, .cot, .asin, .acos, .atan, .atan2,
                 .gcd, .lcm, .scale, .min_scale, .trim_scale, .width_bucket, .sinh, .cosh, .tanh, .asinh, .acosh, .atanh, .tand, .cotd, .asind, .acosd, .atand, .atan2d, .factorial,
                 .extract, .extract_tz, .date_part, .date_part_tz, .date_trunc, .date_trunc_tz, .date_bin, .age, .age_tz, .justify_days, .justify_hours, .justify_interval, .make_date,
-                .make_time, .make_timestamp, .make_timestamptz, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
+                .make_time, .make_timestamp, .make_timestamptz, .date_add, .date_subtract, .isfinite, .overlaps, .overlaps_tz, .to_date, .to_number, .to_timestamp, .normalize, .is_normalized => &builtins.Builtins(config, @This()).call,
                 .builtin_immutable, .builtin_stable, .builtin_volatile => &functions_builtin.Eval(config, @This()).call,
                 .array_constructor, .array_subscript, .array_any, .array_length, .cardinality, .array_ndims, .array_dims, .array_lower, .array_upper,
                 .array_append, .array_prepend, .array_cat, .array_to_string, .array_remove, .array_position, .array_positions, .array_replace, .trim_array, .array_fill,

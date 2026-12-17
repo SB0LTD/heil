@@ -51,6 +51,9 @@ pub fn Dml(comptime config: types.Config) type {
             cell = Io.applyTypmodIn(cell, types.typeOfData(column.data_type), column.typmod, Io.spillRegion(session)) catch |err| {
                 // bit(n) / bit varying(n): bit_in's length messages.
                 if (cell == .bits) if (session.report) |report| messages.describeTypmod(report, err, types.typeOfData(column.data_type), column.typmod, cell.bits.len);
+                // An infinite numeric fits no NUMERIC(p,s).
+                if (cell == .numeric and (cell.numeric.special == .pinf or cell.numeric.special == .ninf) and column.typmod >= 4 and err == error.NumericValueOutOfRange)
+                    if (session.report) |report| if (!report.describes(err)) messages.numericInfiniteOverflow(report, err, column.typmod);
                 return storeFailure(session, column, err);
             };
             // Without bound value memory a long value is TextCapacity here, as before.
@@ -77,13 +80,8 @@ pub fn Dml(comptime config: types.Config) type {
                 },
                 error.NumericValueOutOfRange, error.IntegerOverflow => switch (element) {
                     .numeric => if (column.typmod >= 4) {
-                        const precision: i32 = ((column.typmod - 4) >> 16) & 0xffff;
-                        const scale: i32 = (column.typmod - 4) & 0xffff;
-                        const digits = precision - scale;
                         _ = report.begin(err).message("numeric field overflow", .{});
-                        if (digits > 0) {
-                            report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, digits });
-                        } else report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
+                        messages.numericFieldDetail(report, column.typmod);
                     },
                     .smallint => _ = report.begin(err).message("smallint out of range", .{}),
                     .integer32 => _ = report.begin(err).message("integer out of range", .{}),

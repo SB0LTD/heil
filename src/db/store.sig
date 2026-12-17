@@ -1715,7 +1715,10 @@ pub fn Store(comptime Raw: type) type {
                     if (self.engine_session.listener != null) return false;
                 }
                 return self.detachedIdentity() and self.id!=0 and self.staged_sequence==0 and !self.staged_failed and !self.failed and self.detachedTransactionState() and
-                    self.settings.transaction_timeout_ms == 0 and !self.pending.active and !self.running_statement and self.read_context==null;
+                    self.settings.transaction_timeout_ms == 0 and !self.pending.active and !self.running_statement and self.read_context==null and
+                    // standard_conforming_strings off: its scanning and
+                    // escape warnings belong to the serialized path.
+                    !self.settings.nonstandard_strings;
             }
             /// Autocommit, or (PERF-05) an explicit READ COMMITTED block that
             /// has written nothing: its reads take a fresh snapshot each, so
@@ -1736,7 +1739,7 @@ pub fn Store(comptime Raw: type) type {
                 // A session with a temporary schema resolves names into it
                 // on the serialized path (B11 wave 5).
                 if (comptime has_engine_session) return self.engine_session.values.role == 0 and self.engine_session.sessionUser() == 10 and
-                    self.engine_session.values.simplePath() and
+                    self.engine_session.values.simplePath() and self.engine_session.values.publicSchemaFirst() and
                     (if (comptime @hasField(@TypeOf(self.engine_session), "temp_namespace")) self.engine_session.temp_namespace == 0 else true);
                 return true;
             }

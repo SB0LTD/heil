@@ -679,7 +679,7 @@ pub fn Ops(comptime digits: usize) type {
                 }
                 if (byte == '_') {
                     // PostgreSQL 16+: single underscores between digits.
-                    if (!seen_digit or previous_underscore or index + 1 == text.len or !types.digit(text[index + 1])) return error.InvalidTextRepresentation;
+                    if (!seen_digit or previous_underscore or !types.digit(text[index - 1]) or index + 1 == text.len or !types.digit(text[index + 1])) return error.InvalidTextRepresentation;
                     previous_underscore = true;
                     continue;
                 }

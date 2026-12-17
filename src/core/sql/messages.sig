@@ -474,16 +474,32 @@ pub noinline fn describeTypmod(report: *Report, err: Error, ty: types.Type, typm
             _ = report.begin(err).message("bit string length {d} does not match type bit({d})", .{ bits, typmod });
         },
         error.NumericValueOutOfRange, error.IntegerOverflow => if (ty == .numeric and typmod >= 4) {
-            const precision: i32 = ((typmod - 4) >> 16) & 0xffff;
-            const scale: i32 = (typmod - 4) & 0xffff;
-            const digits = precision - scale;
             _ = report.begin(err).message("numeric field overflow", .{});
-            if (digits > 0) {
-                report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, digits });
-            } else report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
+            numericFieldDetail(report, typmod);
         },
         else => {},
     }
+}
+
+/// apply_typmod's DETAIL for NUMERIC(p,s) (typmod + 4; s is an 11-bit
+/// signed field): "less than 10^(p-s)", or 1 when p equals s.
+pub fn numericFieldDetail(report: *Report, typmod: i32) void {
+    const raw = typmod - 4;
+    const precision: i32 = (raw >> 16) & 0xffff;
+    const scale: i32 = ((raw & 0x7ff) ^ 1024) - 1024;
+    const digits = precision - scale;
+    if (digits != 0) {
+        report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 10^{d}.", .{ precision, scale, digits });
+    } else report.print(.detail, "A field with precision {d}, scale {d} must round to an absolute value less than 1.", .{ precision, scale });
+}
+
+/// apply_typmod's refusal of an infinite value for NUMERIC(p,s).
+pub fn numericInfiniteOverflow(report: *Report, err: Error, typmod: i32) void {
+    const raw = typmod - 4;
+    const precision: i32 = (raw >> 16) & 0xffff;
+    const scale: i32 = ((raw & 0x7ff) ^ 1024) - 1024;
+    _ = report.begin(err).message("numeric field overflow", .{});
+    report.print(.detail, "A field with precision {d}, scale {d} cannot hold an infinite value.", .{ precision, scale });
 }
 
 /// pg_input_error_info's OUT parameters (all text).

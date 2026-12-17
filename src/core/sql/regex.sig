@@ -2293,6 +2293,10 @@ pub fn Matcher(comptime states: usize, comptime text_bytes: usize) type {
                 if (err == error.InvalidRegularExpression) if (report) |r| {
                     _ = r.begin(err).message("invalid regular expression: {s}", .{self.re.reason.text()});
                 };
+                // REG_ETOOBIG: the pattern outgrows the compiled program.
+                if (err == error.ProgramLimitExceeded) if (report) |r| {
+                    _ = r.begin(err).message("invalid regular expression: regular expression is too complex", .{});
+                };
                 return err;
             };
         }

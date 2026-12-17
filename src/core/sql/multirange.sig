@@ -15,6 +15,10 @@ const Error = types.Error;
 const DataType = types.DataType;
 const Type = types.Type;
 
+/// Node.integer of a multirange constructor called with VARIADIC (its one
+/// argument is an array of ranges; otherwise it is the argument count).
+pub const variadic_count: i64 = -1;
+
 /// The multirange type over a range type, and back.
 pub fn ofRange(range: DataType) ?DataType {
     if (types.userRangeIndex(range)) |index| return if (types.userMultirangeData(range)) null else types.userRangeData(types.user_range_subtypes[index], true);

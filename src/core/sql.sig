@@ -2326,7 +2326,8 @@ pub fn Database(comptime config: Config) type {
             /// capacity refusal.
             fn failed(self: *Context, err: Error, result_rows: usize) Error {
                 self.messageStorage();
-                if (err == error.Syntax and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
+                const scanned = err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.nodes.syntax_kind == .unsafe_unicode);
+                if (scanned and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
                 if (self.database) |db| Self.describeCondition(&self.messages, db, err);
                 Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
                 return err;
@@ -2673,18 +2674,22 @@ pub fn Database(comptime config: Config) type {
                 self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey,.enum_keys=&readEnumKeys,.enum_oid=&readEnumOid};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;
-                try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
+                try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0,.standard_strings=!self.session.nonstandard_strings},&parsed);
                 switch(parsed){.select,.query=>{},else=>return error.UnsupportedStatement}
                 const expanded=try Self.expandRelations(db,&self.workspace,source,snapshot,&parsed,self.session.role,&self.session);
                 try self.session.checkpoint();
                 for(self.workspace.nodes.queries[0..self.workspace.nodes.query_len]) |query| {
                     if(query.lock.strength!=.none) return error.UnsupportedStatement;
                 }
+                var notices: B.PendingNotices = .{};
                 const context:B.Context=.{.report=&self.messages,.source=expanded,.tables=db.tables[0..],.catalog=&db.catalog,.snapshot=snapshot,
                     .pool=&self.workspace.nodes,.legacy=false,.dialect=self.dialect,.session=&self.session,.plans=&self.workspace.plans,.describe_only=describe_only,.routines=&db.objects,.params=params,
-                    .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage}};
+                    .user_type_catalog=&db.catalog_objects,.stored_source_start=source.len,.namespace_usage=.{.ptr=db,.check=&Self.bindNamespaceUsage},.notices=&notices};
                 var bound: B.Bound = undefined;
                 try B.bindInto(&context, &parsed, &bound);
+                // A statement binding raises (precision WARNINGs and the
+                // like) runs serialized, where its notices are sent.
+                if (notices.count != 0) return error.UnsupportedStatement;
                 // Detached reads never mutate: no data-modifying WITH (B11).
                 if(self.workspace.plans.dml_len!=0) return error.UnsupportedStatement;
                 // A settings scan observes the installed connection state.
@@ -3516,13 +3521,28 @@ pub fn Database(comptime config: Config) type {
 
             /// Typed datetime conversions use the frozen zone. Named-zone
             /// input parsing can call the embedding's mutable resolver.
+            fn callArguments(nodes: []const ast.Node, first: u16) usize {
+                var count: usize = 0;
+                var item = first;
+                while (item != ast.none and item < nodes.len) : (item = nodes[item].next) count += 1;
+                return count;
+            }
+
             pub fn needsZoneResolver(self:*const Context) bool {
                 if (self.prepared) |plan| if (plan == .cached) return false;
                 const nodes = self.workspace.nodes.nodes[0..self.workspace.nodes.len];
                 for (nodes) |node| switch (node.kind) {
                     .at_zone => return true,
                     .text_literal => if (inputNeedsZoneResolver(node.ty)) return true,
-                    .function => if (node.func == .json_table_column and inputNeedsZoneResolver(node.cast_type)) return true,
+                    .function => switch (node.func) {
+                        .json_table_column => if (inputNeedsZoneResolver(node.cast_type)) return true,
+                        // A zone name argument (or a TZ field's dynamic
+                        // abbreviation) resolves through the resolver.
+                        .make_timestamptz => if (callArguments(nodes, node.b) == 7) return true,
+                        .to_timestamp => if (callArguments(nodes, node.b) == 2) return true,
+                        .date_add, .date_subtract, .date_trunc_tz => if (callArguments(nodes, node.b) == 3) return true,
+                        else => {},
+                    },
                     .cast => {
                         if (node.a == ast.none) {
                             if (inputNeedsZoneResolver(node.cast_type)) return true;
@@ -5776,12 +5796,13 @@ pub fn Database(comptime config: Config) type {
             while (try statements.next()) |part| {
                 count += 1;
                 self.parsePostgresEnvelope(part.slice(source)) catch |err| {
-                    if (err == error.Syntax) {
+                    const unsafe_unicode = err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode;
+                    if (err == error.Syntax or err == error.InvalidEscapeSequence or unsafe_unicode) {
                         // Positions count from the start of the whole Query.
                         self.syntaxFailure(part.slice(source));
                         if (self.messages.position != 0) self.messages.position += @intCast(part.start);
                     }
-                    if (err != error.UnsupportedStatement) return err;
+                    if (err != error.UnsupportedStatement or unsafe_unicode) return err;
                     unsupported = true;
                 };
             }

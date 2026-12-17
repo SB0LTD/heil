@@ -1205,7 +1205,13 @@ fn addCalendar(local: i64, months: i32, days: i32) Error!i64 {
         const day = @min(civil.day, monthLength(year, month));
         value = try checkedAdd(try checkedMul(dateOf(year, month, day), usecs_per_day), time);
     }
-    if (days != 0) value = try checkedAdd(value, try checkedMul(days, usecs_per_day));
+    if (days != 0) {
+        // Through the day number (date2j + days), so a span of days wider
+        // than the microsecond range still lands inside it.
+        const day_index = @divFloor(value, usecs_per_day);
+        const time = value - day_index * usecs_per_day;
+        value = try checkedAdd(try checkedMul(day_index + days, usecs_per_day), time);
+    }
     return value;
 }
 

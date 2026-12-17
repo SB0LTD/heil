@@ -62,7 +62,7 @@ pub fn owns(f: Fn) bool {
 // ---- hash functions --------------------------------------------------------
 
 /// The argument type family of a hash function.
-pub const HashKind = enum(u8) { int2, int4, int8, float4, float8, oid, char, name, text, bytea, bpchar, inet, macaddr, macaddr8, numeric, array, record, range, multirange, jsonb, uuid, time, timetz, interval, timestamp, pg_lsn, enumeration, aclitem };
+pub const HashKind = enum(u8) { int2, int4, int8, float4, float8, oid, char, name, text, bytea, bpchar, inet, macaddr, macaddr8, numeric, array, record, range, multirange, jsonb, uuid, time, timetz, interval, timestamp, pg_lsn, enumeration, aclitem, oidvector };
 
 pub const HashSpec = struct { kind: HashKind, extended: bool };
 
@@ -96,6 +96,7 @@ const hash_entries = [_]HashEntry{
     .{ .name = "pg_lsn_hash", .kind = .pg_lsn, .extended = "pg_lsn_hash_extended" },
     .{ .name = "hashenum", .kind = .enumeration, .extended = "hashenumextended" },
     .{ .name = "hash_aclitem", .kind = .aclitem, .extended = "hash_aclitem_extended" },
+    .{ .name = "hashoidvector", .kind = .oidvector, .extended = "hashoidvectorextended" },
 };
 
 pub fn hashLookup(name: []const u8) ?HashSpec {
@@ -141,6 +142,7 @@ pub fn hashParameter(kind: HashKind) ?ast.Type {
         .timestamp => .timestamp,
         .pg_lsn => .pg_lsn,
         .aclitem => .aclitem,
+        .oidvector => types.arrayType(.oid).?,
         .array, .record, .range, .multirange, .enumeration => null,
     };
 }
@@ -826,7 +828,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
         fn hashCall(ctx: *const E.Context, n: *const ast.Node, cell: *const V.Cell, seed: u64) Error!V.Cell {
             const spec = hashSpecOf(n);
             const ty = node(ctx, n.b).ty;
-            const value = try hashValue(ctx, cell, ty, seed, spec.extended);
+            const value = if (spec.kind == .oidvector) try oidvectorHash(cell, seed) else try hashValue(ctx, cell, ty, seed, spec.extended);
             if (spec.extended) return .{ .integer = @bitCast(value) };
             return .{ .integer = @as(i32, @bitCast(@as(u32, @truncate(value)))) };
         }
@@ -910,6 +912,22 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
 
         /// The extended hash of `cell` (a value of `ty`) under `seed`; its
         /// low 32 bits under seed 0 are the standard hash.
+        /// hashoidvector[extended]: hash_any over the vector's OIDs.
+        fn oidvectorHash(cell: *const V.Cell, seed: u64) Error!u64 {
+            if (cell.* == .null_value) return 0;
+            var buffer: [config.text_bytes]u8 = undefined;
+            var len: usize = 0;
+            var reader = V.Arrays.Reader.init(cell.array.slice());
+            var element: V.Cell = undefined;
+            while (reader.next(&element)) {
+                if (len + 4 > buffer.len) return error.TextCapacity;
+                const oid: u32 = if (element == .integer) @truncate(@as(u64, @bitCast(element.integer))) else 0;
+                std.mem.writeInt(u32, buffer[len..][0..4], oid, .little);
+                len += 4;
+            }
+            return hash.bytesExtended(buffer[0..len], seed);
+        }
+
         fn hashValue(ctx: *const E.Context, cell: *const V.Cell, ty: types.Type, seed: u64, extended: bool) Error!u64 {
             try ctx.session.checkpoint();
             switch (cell.*) {
