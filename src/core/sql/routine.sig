@@ -33,6 +33,7 @@ const catalog_objects = @import("catalog_objects.sig");
 const value_module = @import("value.sig");
 const messages = @import("messages.sig");
 const array_module = @import("array.sig");
+const polymorphic = @import("polymorphic.sig");
 const Error = types.Error;
 const Token = lexer.Token;
 
@@ -57,9 +58,21 @@ pub fn Routines(comptime config: types.Config) type {
 
         pub const internalBody = routine_catalog.internalBody;
 
+        /// The "any" and internal pseudo-types (aggregate signatures).
+        pub const any_oid: u32 = routine_catalog.any_oid;
+        pub const internal_oid: u32 = routine_catalog.internal_oid;
+
         pub const Kind = enum { create_function, create_procedure, drop_function, drop_procedure, call, do_block, create_trigger, drop_trigger, create_rule, drop_rule, alter_rule, grant_execute, revoke_execute, alter_function, alter_procedure,
             // B11 wave 5 (composite lane).
-            create_cast, drop_cast };
+            create_cast, drop_cast,
+            // Round 2 (routines lane): ALTER TRIGGER ... RENAME TO.
+            alter_trigger,
+            // Round 2 (routines lane): user aggregates.
+            create_aggregate, drop_aggregate, alter_aggregate,
+            // Round 2 (routines lane): user operators.
+            create_operator, drop_operator, alter_operator,
+            // ALTER OPERATOR FAMILY ... ADD / DROP members (round 2).
+            alter_opfamily };
 
         /// A byte range of the statement source.
         pub const Span = struct { start: usize = 0, end: usize = 0 };
@@ -69,7 +82,10 @@ pub fn Routines(comptime config: types.Config) type {
         pub const Arg = struct { name: Name = .{}, oid: u32 = 0, typmod: i32 = -1, mode: u8 = 'i', default: Span = .{},
             /// A user type name (B11 wave 5, composite lane): `oid` is 0
             /// until CREATE resolves it to a composite type.
-            user_type: UserType = .{} };
+            user_type: UserType = .{},
+            /// Where the parameter starts in the statement (round 2: the
+            /// error position of a signature error).
+            start: usize = 0 };
 
         /// A user type named in a DECLARE: its OID and where the name ends;
         /// the value type, typmod and domain of a domain or enum type
@@ -94,6 +110,9 @@ pub fn Routines(comptime config: types.Config) type {
             return mode == 'o' or mode == 'b' or mode == 't';
         }
 
+        /// Parameter-list errors of CREATE FUNCTION / PROCEDURE (42P13).
+        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch };
+
         pub const CreateRoutine = struct {
             replace: bool = false,
             procedure: bool = false,
@@ -103,6 +122,10 @@ pub fn Routines(comptime config: types.Config) type {
             /// Every declared parameter (RETURNS TABLE columns last).
             args: [config.routine_args]Arg = @splat(.{}),
             arg_count: usize = 0,
+            /// Why validateSignature refused the parameter list (42P13;
+            /// round 2: the Database words it) and the parameter at fault.
+            invalid: Invalid = .none,
+            invalid_arg: usize = 0,
             return_oid: u32 = routine_catalog.void_oid,
             return_typmod: i32 = -1,
             /// 0 SQL, 1 PL/pgSQL.
@@ -110,6 +133,9 @@ pub fn Routines(comptime config: types.Config) type {
             volatility: u8 = 'v',
             strict: bool = false,
             body: Text = .{},
+            /// 1 + the body's offset in the statement when it is dollar
+            /// quoted (its text as written; 0 otherwise), for positions.
+            body_at: usize = 0,
             /// B11 wave 4: RETURNS given, RETURNS SETOF / TABLE, RETURNS
             /// record, SECURITY DEFINER and SET clauses (`name=value`,
             /// NUL-terminated).
@@ -152,6 +178,9 @@ pub fn Routines(comptime config: types.Config) type {
 
         pub const DropRoutine = struct {
             procedure: bool = false,
+            /// DROP / ALTER / COMMENT ON AGGREGATE (round 2): the signature
+            /// may be `(*)` and hold ORDER BY; "any" and internal parse.
+            aggregate: bool = false,
             any_kind: bool = false,
             has_schema: bool = false,
             schema: Name = .{},
@@ -164,6 +193,145 @@ pub fn Routines(comptime config: types.Config) type {
             arg_count: usize = 0,
             /// User type names of `args` (0 OIDs until resolved; B11 wave 5).
             arg_users: [config.routine_args]UserType = @splat(.{}),
+        };
+
+        /// A support function named in CREATE AGGREGATE (round 2).
+        pub const AggregateFunc = struct { name: Name = .{}, schema: Name = .{}, has_schema: bool = false,
+            pub fn named(self: *const AggregateFunc) bool {
+                return self.name.len != 0;
+            }
+        };
+
+        /// CREATE [OR REPLACE] AGGREGATE (round 2, routines lane): the
+        /// definition list as PostgreSQL's DefineAggregate reads it.
+        pub const CreateAggregate = struct {
+            replace: bool = false,
+            has_schema: bool = false,
+            schema: Name = .{},
+            name: Name = .{},
+            /// The old syntax: no argument list, BASETYPE in the definition.
+            old_style: bool = false,
+            /// `(*)`: no inputs.
+            star: bool = false,
+            args: [config.routine_args]Arg = @splat(.{}),
+            arg_count: usize = 0,
+            /// ORDER BY was written: the arguments before it are direct
+            /// (an ordered-set aggregate).
+            ordered: bool = false,
+            direct_count: usize = 0,
+            sfunc: AggregateFunc = .{},
+            finalfunc: AggregateFunc = .{},
+            combinefunc: AggregateFunc = .{},
+            serialfunc: AggregateFunc = .{},
+            deserialfunc: AggregateFunc = .{},
+            msfunc: AggregateFunc = .{},
+            minvfunc: AggregateFunc = .{},
+            mfinalfunc: AggregateFunc = .{},
+            stype: Arg = .{},
+            has_stype: bool = false,
+            mstype: Arg = .{},
+            has_mstype: bool = false,
+            basetype: Arg = .{},
+            has_basetype: bool = false,
+            sspace: i32 = 0,
+            msspace: i32 = 0,
+            final_extra: bool = false,
+            mfinal_extra: bool = false,
+            /// 'r' read_only, 's' shareable, 'w' read_write; 0 unset.
+            final_modify: u8 = 0,
+            mfinal_modify: u8 = 0,
+            /// The INITCOND / MINITCOND strings (spans of the source,
+            /// decoded at CREATE).
+            initcond: ?lexer.Quoted = null,
+            minitcond: ?lexer.Quoted = null,
+            /// SORTOP: an operator symbol.
+            sortop: [8]u8 = @splat(0),
+            sortop_len: u8 = 0,
+            /// 's', 'r', 'u'; 0 unset; 'x' an unknown word (22023).
+            parallel: u8 = 0,
+            hypothetical: bool = false,
+            /// Attribute names PostgreSQL does not recognize (WARNINGs).
+            unknown: [8]Name = @splat(.{}),
+            unknown_count: usize = 0,
+        };
+
+        /// `[schema.]op` of an operator (round 2, routines lane).
+        pub const OperatorName = struct {
+            has_schema: bool = false,
+            schema: Name = .{},
+            name: Name = .{},
+            /// Where the name starts (error positions).
+            start: usize = 0,
+        };
+
+        /// `name (left | NONE, right | NONE)` of DROP / ALTER OPERATOR.
+        pub const OperatorSignature = struct {
+            op: OperatorName = .{},
+            left: Arg = .{},
+            right: Arg = .{},
+            left_none: bool = false,
+            right_none: bool = false,
+        };
+
+        /// A qualified function name of CREATE OPERATOR (no arguments).
+        pub const FunctionName = struct { has_schema: bool = false, schema: Name = .{}, name: Name = .{} };
+
+        /// CREATE OPERATOR name (definition) as DefineOperator reads it.
+        pub const CreateOperator = struct {
+            op: OperatorName = .{},
+            left: Arg = .{},
+            has_left: bool = false,
+            right: Arg = .{},
+            has_right: bool = false,
+            /// SETOF on an argument type: the error DefineOperator raises
+            /// after the WARNINGs of the attributes before it (their count).
+            setof_at: ?usize = null,
+            function: FunctionName = .{},
+            has_function: bool = false,
+            commutator: OperatorName = .{},
+            has_commutator: bool = false,
+            negator: OperatorName = .{},
+            has_negator: bool = false,
+            restrict: FunctionName = .{},
+            has_restrict: bool = false,
+            join: FunctionName = .{},
+            has_join: bool = false,
+            hashes: bool = false,
+            merges: bool = false,
+            /// Attribute names PostgreSQL does not recognize (WARNINGs).
+            unknown: [16]Name = @splat(.{}),
+            unknown_count: usize = 0,
+        };
+
+        pub const DropOperator = struct {
+            items: [4]OperatorSignature = @splat(.{}),
+            count: usize = 0,
+            if_exists: bool = false,
+            cascade: bool = false,
+        };
+
+        /// ALTER OPERATOR sig OWNER TO / SET SCHEMA / SET (options).
+        pub const AlterOperator = struct {
+            signature: OperatorSignature = .{},
+            action: enum { owner, set_schema, options } = .options,
+            owner: catalog_objects.Grantee = .{},
+            schema: Name = .{},
+            /// SET (RESTRICT = f | NONE, JOIN = ..., COMMUTATOR = op,
+            /// NEGATOR = op, MERGES [= bool], HASHES [= bool]).
+            update_restrict: bool = false,
+            restrict: ?FunctionName = null,
+            update_join: bool = false,
+            join: ?FunctionName = null,
+            commutator: ?OperatorName = null,
+            negator: ?OperatorName = null,
+            update_merges: bool = false,
+            merges: bool = false,
+            update_hashes: bool = false,
+            hashes: bool = false,
+            /// The first attribute in error: one that cannot change
+            /// (`fixed`) or an unknown one.
+            bad: Name = .{},
+            bad_fixed: bool = false,
         };
 
         pub const Call = struct {
@@ -263,6 +431,10 @@ pub fn Routines(comptime config: types.Config) type {
             new_table: Name = .{},
             row_variable: bool = false,
             repeated: u8 = 0,
+            /// Round 2: an event listed twice; the offset of the ON that
+            /// ends the list (PostgreSQL's "duplicate trigger events
+            /// specified at or near"), 0 when none.
+            duplicate_events: usize = 0,
             constraint: bool = false,
             deferrable: bool = false,
             initially_deferred: bool = false,
@@ -286,7 +458,12 @@ pub fn Routines(comptime config: types.Config) type {
         };
 
         /// ALTER RULE name ON table RENAME TO new_name.
-        pub const AlterRule = struct { name: Name = .{}, table: TableName = .{}, new_name: Name = .{} };
+        pub const AlterRule = struct { name: Name = .{}, table: TableName = .{}, new_name: Name = .{},
+            /// ALTER TABLE ... ENABLE / DISABLE TRIGGER (as .alter_trigger;
+            /// round 2): the new tgenabled ('O', 'D', 'R', 'A'), 0 for a
+            /// rename; an empty `name` is ALL / USER.
+            enable: u8 = 0,
+            if_exists: bool = false };
 
         pub const Statement = union(Kind) {
             create_function: CreateRoutine,
@@ -306,6 +483,14 @@ pub fn Routines(comptime config: types.Config) type {
             alter_procedure: AlterOwner,
             create_cast: CreateCast,
             drop_cast: DropCast,
+            alter_trigger: AlterRule,
+            create_aggregate: CreateAggregate,
+            drop_aggregate: DropRoutine,
+            alter_aggregate: AlterOwner,
+            create_operator: CreateOperator,
+            drop_operator: DropOperator,
+            alter_operator: AlterOperator,
+            alter_opfamily: AlterOpFamily,
         };
 
         // ---- tokens -------------------------------------------------------
@@ -415,6 +600,27 @@ pub fn Routines(comptime config: types.Config) type {
             }
         };
 
+        /// `ALTER TABLE [IF EXISTS] [ONLY] name {ENABLE [REPLICA | ALWAYS]
+        /// | DISABLE} TRIGGER` (the cursor at TABLE).
+        fn enableTriggerStatement(start: Cursor) Error!bool {
+            var cursor = start;
+            try cursor.advance();
+            if (cursor.is("if")) {
+                try cursor.advance();
+                if (!cursor.is("exists")) return false;
+                try cursor.advance();
+            }
+            if (cursor.is("only")) try cursor.advance();
+            _ = try tableName(&cursor);
+            if (cursor.is("disable")) {
+                try cursor.advance();
+            } else if (cursor.is("enable")) {
+                try cursor.advance();
+                if (cursor.is("replica") or cursor.is("always")) try cursor.advance();
+            } else return false;
+            return cursor.is("trigger");
+        }
+
         /// The statement kind of `source` from its leading words; null for
         /// every other statement.
         pub fn classify(source: []const u8) ?Kind {
@@ -423,8 +629,16 @@ pub fn Routines(comptime config: types.Config) type {
             if (cursor.is("alter")) {
                 cursor.advance() catch return null;
                 if (cursor.is("rule")) return .alter_rule;
+                if (cursor.is("trigger")) return .alter_trigger;
+                // ALTER TABLE [IF EXISTS] [ONLY] t ENABLE / DISABLE ... TRIGGER.
+                if (cursor.is("table")) {
+                    if (enableTriggerStatement(cursor) catch false) return .alter_trigger;
+                }
                 if (cursor.is("function")) return .alter_function;
+                if (cursor.is("aggregate")) return .alter_aggregate;
                 if (cursor.is("procedure")) return .alter_procedure;
+                if (cursor.is("operator") and plainOperator(cursor)) return .alter_operator;
+                if (cursor.is("operator") and opFamilyMembers(cursor)) return .alter_opfamily;
                 return null;
             }
             if (cursor.is("grant") or cursor.is("revoke")) {
@@ -473,7 +687,339 @@ pub fn Routines(comptime config: types.Config) type {
             if (cursor.is("constraint") and create) return .create_trigger;
             if (cursor.is("rule")) return if (create) .create_rule else .drop_rule;
             if (cursor.is("cast")) return if (create) .create_cast else .drop_cast;
+            if (cursor.is("aggregate")) return if (create) .create_aggregate else .drop_aggregate;
+            if (cursor.is("operator") and plainOperator(cursor)) return if (create) .create_operator else .drop_operator;
             return null;
+        }
+
+        /// OPERATOR not followed by CLASS / FAMILY (catalog_objects.sig
+        /// reads those).
+        fn plainOperator(cursor: Cursor) bool {
+            const next = cursor.peek() catch return false;
+            if (next.kind != .word) return true;
+            const word = next.raw(cursor.source);
+            return !types.keyword(word, "class") and !types.keyword(word, "family");
+        }
+
+        /// `OPERATOR FAMILY name USING method ADD | DROP` (the cursor at
+        /// OPERATOR): the member forms; the others are catalog objects.
+        fn opFamilyMembers(start: Cursor) bool {
+            var cursor = start;
+            cursor.advance() catch return false;
+            if (!cursor.is("family")) return false;
+            cursor.advance() catch return false;
+            while (!cursor.atEnd() and !cursor.is("using")) cursor.advance() catch return false;
+            if (cursor.atEnd()) return false;
+            cursor.advance() catch return false;
+            cursor.advance() catch return false;
+            return cursor.is("add") or cursor.is("drop");
+        }
+
+        /// One OPERATOR / FUNCTION item of ALTER OPERATOR FAMILY.
+        pub const OpFamilyMember = struct {
+            function: bool = false,
+            /// ADD STORAGE type (refused in ALTER OPERATOR FAMILY).
+            storage: bool = false,
+            number: i64 = 0,
+            /// OPERATOR's name; FUNCTION's function and argument types.
+            op: OperatorName = .{},
+            func: FunctionName = .{},
+            args: [3]Arg = @splat(.{}),
+            arg_count: usize = 0,
+            /// The (left [, right]) types; a count past 2 is an error.
+            types: [3]Arg = @splat(.{}),
+            type_count: usize = 0,
+            /// FOR ORDER BY sort family.
+            order_by: bool = false,
+            sort_family: FunctionName = .{},
+        };
+
+        pub const opfamily_members = 8;
+
+        /// ALTER OPERATOR FAMILY name USING method ADD | DROP items.
+        pub const AlterOpFamily = struct {
+            family: FunctionName = .{},
+            method: Name = .{},
+            drop: bool = false,
+            members: [opfamily_members]OpFamilyMember = undefined,
+            count: usize = 0,
+        };
+
+        /// `(type [, ...])`, at most three kept.
+        fn memberTypes(cursor: *Cursor, pool: anytype, out: []Arg, count: *usize) Error!void {
+            try cursor.expectSymbol(.lparen);
+            if (cursor.symbol(.rparen)) {
+                try cursor.advance();
+                return;
+            }
+            while (true) {
+                const typed = try typeOrUser(cursor, pool);
+                if (count.* < out.len) out[count.*] = typed;
+                count.* += 1;
+                if (!try cursor.takeSymbol(.comma)) break;
+            }
+            try cursor.expectSymbol(.rparen);
+        }
+
+        fn alterOpFamily(cursor: *Cursor, pool: anytype, out: *AlterOpFamily) Error!void {
+            try cursor.expect("alter");
+            try cursor.expect("operator");
+            try cursor.expect("family");
+            out.family = try functionName(cursor);
+            try cursor.expect("using");
+            out.method = try cursor.identifier();
+            if (try cursor.take("drop")) out.drop = true else try cursor.expect("add");
+            while (true) {
+                if (out.count == out.members.len) return error.ProgramLimitExceeded;
+                var m: OpFamilyMember = .{};
+                if (!out.drop and try cursor.take("storage")) {
+                    m.storage = true;
+                    m.types[0] = try typeOrUser(cursor, pool);
+                    out.members[out.count] = m;
+                    out.count += 1;
+                    if (!try cursor.takeSymbol(.comma)) break;
+                    continue;
+                }
+                if (try cursor.take("function")) m.function = true else try cursor.expect("operator");
+                if (cursor.current.kind != .integer) return error.Syntax;
+                m.number = std.math.cast(i64, cursor.current.integer) orelse return error.Syntax;
+                try cursor.advance();
+                if (!m.function) {
+                    if (!out.drop) m.op = try operatorName(cursor, pool);
+                    if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.types, &m.type_count);
+                    if (!out.drop and try cursor.take("for")) {
+                        if (!try cursor.take("search")) {
+                            try cursor.expect("order");
+                            try cursor.expect("by");
+                            m.order_by = true;
+                            m.sort_family = try functionName(cursor);
+                        }
+                    }
+                } else {
+                    if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.types, &m.type_count);
+                    if (!out.drop) {
+                        m.func = try functionName(cursor);
+                        if (cursor.symbol(.lparen)) try memberTypes(cursor, pool, &m.args, &m.arg_count);
+                        if (m.arg_count > m.args.len) return error.ProgramLimitExceeded;
+                    }
+                }
+                out.members[out.count] = m;
+                out.count += 1;
+                if (!try cursor.takeSymbol(.comma)) break;
+            }
+            try finish(cursor);
+        }
+
+        // ---- operators (round 2, routines lane) ---------------------------
+
+        /// `[schema.]op`: any operator token (scan.l's Op or a named one);
+        /// `=>` is not an operator name.
+        fn operatorName(cursor: *Cursor, pool: anytype) Error!OperatorName {
+            var out: OperatorName = .{ .start = cursor.start() };
+            if (cursor.current.kind == .word or cursor.current.kind == .quoted_word) {
+                const next = try cursor.peek();
+                if (next.kind != .symbol or next.symbol != .dot) return error.Syntax;
+                out.schema = try cursor.identifier();
+                out.has_schema = true;
+                try cursor.expectSymbol(.dot);
+            }
+            if (cursor.current.kind != .symbol) return error.Syntax;
+            switch (cursor.current.symbol) {
+                .comma, .lparen, .rparen, .semicolon, .dot, .lbracket, .rbracket, .colon, .cast => return syntaxNear(pool, cursor.current.start, cursor.current.end),
+                .eq => {
+                    const next = try cursor.peek();
+                    if (next.kind == .symbol and next.symbol == .gt and next.start == cursor.current.end) return syntaxNear(pool, cursor.current.start, next.end);
+                },
+                else => {},
+            }
+            const raw = cursor.lexeme();
+            if (raw.len > config.name_bytes) return error.NameCapacity;
+            @memcpy(out.name.bytes[0..raw.len], raw);
+            out.name.len = raw.len;
+            try cursor.advance();
+            return out;
+        }
+
+        /// gram.y's syntax error at the bytes [start, end) (the statement's
+        /// node pool carries it to the error report).
+        fn syntaxNear(pool: anytype, start: usize, end: usize) Error {
+            pool.syntax_kind = .token;
+            pool.syntax_start = start;
+            pool.syntax_end = end;
+            return error.Syntax;
+        }
+
+        fn functionName(cursor: *Cursor) Error!FunctionName {
+            var out: FunctionName = .{};
+            out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            return out;
+        }
+
+        /// `(left | NONE, right | NONE)`: PostgreSQL's oper_argtypes.
+        fn operatorArgs(cursor: *Cursor, pool: anytype, out: *OperatorSignature) Error!void {
+            try cursor.expectSymbol(.lparen);
+            if (try cursor.take("none")) out.left_none = true else out.left = try typeOrUser(cursor, pool);
+            // `(type)`: "missing argument" (42601).
+            if (cursor.symbol(.rparen)) return error.Syntax;
+            try cursor.expectSymbol(.comma);
+            if (try cursor.take("none")) out.right_none = true else out.right = try typeOrUser(cursor, pool);
+            try cursor.expectSymbol(.rparen);
+            if (out.left_none and out.right_none) return error.Syntax;
+        }
+
+        fn operatorSignature(cursor: *Cursor, pool: anytype) Error!OperatorSignature {
+            var out: OperatorSignature = .{ .op = try operatorName(cursor, pool) };
+            try operatorArgs(cursor, pool, &out);
+            return out;
+        }
+
+        fn createOperator(cursor: *Cursor, pool: anytype, out: *CreateOperator) Error!void {
+            try cursor.expect("create");
+            try cursor.expect("operator");
+            out.op = try operatorName(cursor, pool);
+            try cursor.expectSymbol(.lparen);
+            while (true) {
+                const key_token = cursor.current;
+                if (key_token.kind != .word and key_token.kind != .quoted_word) return error.Syntax;
+                const key = try cursor.anyIdentifier();
+                const k = key.slice();
+                // A quoted key is compared as written ("Leftarg" warns).
+                const known = key_token.kind == .word;
+                if (try cursor.takeSymbol(.eq)) {
+                    if (known and (eq(k, "leftarg") or eq(k, "rightarg"))) {
+                        if (try cursor.take("setof")) {
+                            if (out.setof_at == null) out.setof_at = out.unknown_count;
+                        }
+                        const typed = try typeOrUser(cursor, pool);
+                        if (eq(k, "leftarg")) {
+                            out.left = typed;
+                            out.has_left = true;
+                        } else {
+                            out.right = typed;
+                            out.has_right = true;
+                        }
+                    } else if (known and (eq(k, "function") or eq(k, "procedure"))) {
+                        out.function = try functionName(cursor);
+                        out.has_function = true;
+                    } else if (known and eq(k, "commutator")) {
+                        out.commutator = try operatorName(cursor, pool);
+                        out.has_commutator = true;
+                    } else if (known and eq(k, "negator")) {
+                        out.negator = try operatorName(cursor, pool);
+                        out.has_negator = true;
+                    } else if (known and eq(k, "restrict")) {
+                        out.restrict = try functionName(cursor);
+                        out.has_restrict = true;
+                    } else if (known and eq(k, "join")) {
+                        out.join = try functionName(cursor);
+                        out.has_join = true;
+                    } else if (known and eq(k, "hashes")) {
+                        out.hashes = try booleanValue(cursor);
+                    } else if (known and eq(k, "merges")) {
+                        out.merges = try booleanValue(cursor);
+                    } else if (known and (eq(k, "sort1") or eq(k, "sort2") or eq(k, "ltcmp") or eq(k, "gtcmp"))) {
+                        try skipDefinitionValue(cursor);
+                        out.merges = true;
+                    } else {
+                        try skipDefinitionValue(cursor);
+                        try noteUnknownOperator(out, key);
+                    }
+                } else if (known and eq(k, "hashes")) {
+                    out.hashes = true;
+                } else if (known and (eq(k, "merges") or eq(k, "sort1") or eq(k, "sort2") or eq(k, "ltcmp") or eq(k, "gtcmp"))) {
+                    out.merges = true;
+                } else try noteUnknownOperator(out, key);
+                if (try cursor.takeSymbol(.rparen)) break;
+                try cursor.expectSymbol(.comma);
+            }
+            try finish(cursor);
+        }
+
+        fn noteUnknownOperator(out: *CreateOperator, key: Name) Error!void {
+            if (out.unknown_count == out.unknown.len) return error.ProgramLimitExceeded;
+            out.unknown[out.unknown_count] = key;
+            out.unknown_count += 1;
+        }
+
+        fn dropOperator(cursor: *Cursor, pool: anytype, out: *DropOperator) Error!void {
+            try cursor.expect("drop");
+            try cursor.expect("operator");
+            if (try cursor.take("if")) {
+                try cursor.expect("exists");
+                out.if_exists = true;
+            }
+            while (true) {
+                if (out.count == out.items.len) return error.ProgramLimitExceeded;
+                out.items[out.count] = try operatorSignature(cursor, pool);
+                out.count += 1;
+                if (!try cursor.takeSymbol(.comma)) break;
+            }
+            if (try cursor.take("cascade")) {
+                out.cascade = true;
+            } else _ = try cursor.take("restrict");
+            try finish(cursor);
+        }
+
+        fn alterOperator(cursor: *Cursor, pool: anytype, out: *AlterOperator) Error!void {
+            try cursor.expect("alter");
+            try cursor.expect("operator");
+            out.signature = try operatorSignature(cursor, pool);
+            if (try cursor.take("owner")) {
+                try cursor.expect("to");
+                out.action = .owner;
+                out.owner = try executeRole(cursor);
+                return finish(cursor);
+            }
+            try cursor.expect("set");
+            if (try cursor.take("schema")) {
+                out.action = .set_schema;
+                out.schema = try cursor.identifier();
+                return finish(cursor);
+            }
+            try cursor.expectSymbol(.lparen);
+            while (true) {
+                const key_token = cursor.current;
+                if (key_token.kind != .word and key_token.kind != .quoted_word) return error.Syntax;
+                const key = try cursor.anyIdentifier();
+                const k = key.slice();
+                const known = key_token.kind == .word;
+                const has_value = try cursor.takeSymbol(.eq);
+                const none_value = has_value and cursor.is("none");
+                if (none_value) try cursor.advance();
+                if (known and (eq(k, "restrict") or eq(k, "join"))) {
+                    const value: ?FunctionName = if (!has_value or none_value) null else try functionName(cursor);
+                    if (eq(k, "restrict")) {
+                        out.update_restrict = true;
+                        out.restrict = value;
+                    } else {
+                        out.update_join = true;
+                        out.join = value;
+                    }
+                } else if (known and (eq(k, "commutator") or eq(k, "negator"))) {
+                    // defGetQualifiedName: a value is required.
+                    if (!has_value or none_value) return error.Syntax;
+                    const value = try operatorName(cursor, pool);
+                    if (eq(k, "commutator")) out.commutator = value else out.negator = value;
+                } else if (known and (eq(k, "merges") or eq(k, "hashes"))) {
+                    const value = if (has_value and !none_value) try booleanValue(cursor) else true;
+                    if (eq(k, "merges")) {
+                        out.update_merges = true;
+                        out.merges = value;
+                    } else {
+                        out.update_hashes = true;
+                        out.hashes = value;
+                    }
+                } else {
+                    if (has_value and !none_value) try skipDefinitionValue(cursor);
+                    if (out.bad.len == 0) {
+                        out.bad = key;
+                        out.bad_fixed = known and (eq(k, "leftarg") or eq(k, "rightarg") or eq(k, "function") or eq(k, "procedure"));
+                    }
+                }
+                if (try cursor.takeSymbol(.rparen)) break;
+                try cursor.expectSymbol(.comma);
+            }
+            try finish(cursor);
         }
 
         /// `(source AS target)` of CREATE / DROP CAST.
@@ -554,6 +1100,22 @@ pub fn Routines(comptime config: types.Config) type {
         /// lane: CREATE resolves it). No arrays of user types.
         fn typeOrUser(cursor: *Cursor, pool: anytype) Error!Arg {
             const before = cursor.*;
+            // A polymorphic pseudo-type (round 2, routines lane), optionally
+            // pg_catalog-qualified.
+            if (cursor.current.kind == .word) {
+                var probe = cursor.*;
+                if (probe.is("pg_catalog")) {
+                    try probe.advance();
+                    if (try probe.takeSymbol(.dot)) {} else probe = cursor.*;
+                }
+                if (probe.current.kind == .word) if (polymorphic.oidOfName(probe.lexeme())) |oid| {
+                    try probe.advance();
+                    if (!probe.symbol(.dot) and !probe.symbol(.lbracket) and !probe.symbol(.lparen)) {
+                        cursor.* = probe;
+                        return .{ .oid = oid };
+                    }
+                };
+            }
             if (typeAt(cursor, pool)) |typed| return typed else |err| {
                 if (before.current.kind != .word and before.current.kind != .quoted_word) return err;
                 cursor.* = before;
@@ -585,11 +1147,14 @@ pub fn Routines(comptime config: types.Config) type {
         /// `[IN | OUT | INOUT | VARIADIC] [name] type [{DEFAULT | =} expr]`
         /// (a DEFAULT only where `defaults` allows it: CREATE).
         fn argument(cursor: *Cursor, pool: anytype, named: bool, defaults: bool) Error!Arg {
+            const arg_start = cursor.start();
             var mode: u8 = 'i';
+            var explicit_mode = false;
             if (cursor.is("in") or cursor.is("out") or cursor.is("inout") or cursor.is("variadic")) {
                 const next = try cursor.peek();
                 if (next.kind == .word or next.kind == .quoted_word) {
                     mode = if (cursor.is("in")) 'i' else if (cursor.is("out")) 'o' else if (cursor.is("inout")) 'b' else 'v';
+                    explicit_mode = true;
                     try cursor.advance();
                 }
             }
@@ -600,10 +1165,20 @@ pub fn Routines(comptime config: types.Config) type {
                 const typed = typeOrUser(&probe, pool) catch null;
                 const alone = if (typed != null) (probe.symbol(.comma) or probe.symbol(.rparen) or probe.is("default") or probe.symbol(.eq)) else false;
                 if (!alone) name = try cursor.identifier();
+                // `name mode type` (PostgreSQL accepts the mode after the
+                // name too).
+                if (!alone and mode == 'i' and !explicit_mode and (cursor.is("in") or cursor.is("out") or cursor.is("inout") or cursor.is("variadic"))) {
+                    const next = try cursor.peek();
+                    if (next.kind == .word or next.kind == .quoted_word) {
+                        mode = if (cursor.is("in")) 'i' else if (cursor.is("out")) 'o' else if (cursor.is("inout")) 'b' else 'v';
+                        try cursor.advance();
+                    }
+                }
             }
             var out = try typeOrUser(cursor, pool);
             out.name = name;
             out.mode = mode;
+            out.start = arg_start;
             if (cursor.is("default") or cursor.symbol(.eq)) {
                 if (!defaults) return error.Syntax;
                 try cursor.advance();
@@ -629,29 +1204,41 @@ pub fn Routines(comptime config: types.Config) type {
         /// and unique output names, one VARIADIC array as the last input,
         /// DEFAULT only on inputs and on every input after the first one,
         /// and a result type that agrees with the OUT parameters.
+        fn invalidArg(out: *CreateRoutine, why: Invalid, index: usize) Error {
+            out.invalid = why;
+            out.invalid_arg = index;
+            return error.InvalidFunctionDefinition;
+        }
+
         fn validateSignature(out: *CreateRoutine) Error!void {
             const params = out.args[0..out.arg_count];
             var seen_default = false;
             var inputs: usize = 0;
             var last_input: usize = 0;
+            var variadic_seen = false;
             for (params, 0..) |arg, index| {
+                // interpret_function_parameter_list: nothing after VARIADIC
+                // but OUT parameters of a function.
+                if (variadic_seen and (inputMode(arg.mode) or out.procedure)) return invalidArg(out, .variadic_last, index);
+                if (arg.mode == 'v') variadic_seen = true;
+                if (arg.name.len != 0) for (params[0..index]) |other| {
+                    if (!types.same(other.name.slice(), arg.name.slice())) continue;
+                    if ((inputMode(arg.mode) and inputMode(other.mode)) or (outputMode(arg.mode) and outputMode(other.mode))) return invalidArg(out, .duplicate_name, index);
+                };
                 if (inputMode(arg.mode)) {
                     inputs += 1;
                     last_input = index;
-                    if (arg.default.end != 0) seen_default = true else if (seen_default) return error.InvalidFunctionDefinition;
-                } else if (arg.default.end != 0) return error.InvalidFunctionDefinition;
-                if (arg.name.len != 0) for (params[0..index]) |other| {
-                    if (!types.same(other.name.slice(), arg.name.slice())) continue;
-                    if ((inputMode(arg.mode) and inputMode(other.mode)) or (outputMode(arg.mode) and outputMode(other.mode))) return error.InvalidFunctionDefinition;
-                };
+                    if (arg.default.end != 0) seen_default = true else if (seen_default) return invalidArg(out, .default_order, index);
+                } else if (arg.default.end != 0) return invalidArg(out, .output_default, index);
             }
             for (params, 0..) |arg, index| {
                 if (arg.mode != 'v') continue;
-                if (index != last_input) return error.InvalidFunctionDefinition;
+                if (index != last_input) return invalidArg(out, .variadic_last, index);
                 // A user array type is checked at CREATE (domain-routines lane).
                 if (arg.user_type.named()) continue;
-                const data = types.typeFromOid(arg.oid) orelse return error.InvalidFunctionDefinition;
-                if (types.elementData(data) == null) return error.InvalidFunctionDefinition;
+                if (arg.oid == polymorphic.anyarray or arg.oid == polymorphic.anycompatiblearray) continue;
+                const data = types.typeFromOid(arg.oid) orelse return invalidArg(out, .variadic_array, index);
+                if (types.elementData(data) == null) return invalidArg(out, .variadic_array, index);
             }
             const outputs = out.outputCount();
             if (out.procedure) {
@@ -678,11 +1265,17 @@ pub fn Routines(comptime config: types.Config) type {
                 // A user type result and OUT parameter compare at CREATE,
                 // once resolved (B11 wave 6, domain-routines lane).
                 const deferred = out.return_user.named() and first.user_type.named();
-                if (!deferred and out.returns and !table and (out.record or out.return_oid != first.oid)) return error.InvalidFunctionDefinition;
+                if (!deferred and out.returns and !table and (out.record or out.return_oid != first.oid)) {
+                    for (params, 0..) |arg, index| if (outputMode(arg.mode)) return invalidArg(out, .result_mismatch, index);
+                }
                 out.return_oid = first.oid;
                 out.return_typmod = first.typmod;
             } else {
-                if (out.returns and !table and !out.record) return error.InvalidFunctionDefinition;
+                if (out.returns and !table and !out.record) {
+                    out.invalid = .result_mismatch;
+                    out.invalid_arg = std.math.maxInt(usize);
+                    return error.InvalidFunctionDefinition;
+                }
                 out.return_oid = routine_catalog.record_oid;
                 out.return_typmod = -1;
             }
@@ -760,7 +1353,13 @@ pub fn Routines(comptime config: types.Config) type {
                         out.return_oid = routine_catalog.record_oid;
                     } else {
                         const before = cursor.*;
-                        if (typeAt(cursor, pool)) |ret| {
+                        var poly_probe = cursor.*;
+                        const poly_ret: ?Arg = if (cursor.current.kind == .word) (typeOrUser(&poly_probe, pool) catch null) else null;
+                        if (poly_ret != null and polymorphic.isPolymorphic(poly_ret.?.oid)) {
+                            cursor.* = poly_probe;
+                            out.return_oid = poly_ret.?.oid;
+                            out.return_typmod = -1;
+                        } else if (typeAt(cursor, pool)) |ret| {
                             out.return_oid = ret.oid;
                             out.return_typmod = ret.typmod;
                         } else |err| {
@@ -832,6 +1431,7 @@ pub fn Routines(comptime config: types.Config) type {
                 } else if (try cursor.take("as")) {
                     if (body) return error.Syntax;
                     body = true;
+                    if (cursor.current.kind == .string and cursor.current.form == .dollar) out.body_at = cursor.current.start + 1;
                     out.body.len = try cursor.string(&out.body.bytes);
                     // AS 'obj_file', 'link_symbol' (C functions).
                     if (try cursor.takeSymbol(.comma)) {
@@ -959,8 +1559,9 @@ pub fn Routines(comptime config: types.Config) type {
         fn dropRoutine(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {
             out.* = .{};
             try cursor.expect("drop");
-            out.procedure = try cursor.take("procedure");
-            if (!out.procedure) try cursor.expect("function");
+            out.aggregate = try cursor.take("aggregate");
+            out.procedure = !out.aggregate and try cursor.take("procedure");
+            if (!out.procedure and !out.aggregate) try cursor.expect("function");
             if (cursor.is("if")) {
                 try cursor.advance();
                 try cursor.expect("exists");
@@ -976,8 +1577,9 @@ pub fn Routines(comptime config: types.Config) type {
         fn alterOwner(cursor: *Cursor, pool: anytype, out: *AlterOwner) Error!void {
             out.* = .{};
             try cursor.expect("alter");
-            out.routine.procedure = try cursor.take("procedure");
-            if (!out.routine.procedure) try cursor.expect("function");
+            out.routine.aggregate = try cursor.take("aggregate");
+            out.routine.procedure = !out.routine.aggregate and try cursor.take("procedure");
+            if (!out.routine.procedure and !out.routine.aggregate) try cursor.expect("function");
             out.routine.name = try qualifiedName(cursor, &out.routine.has_schema, &out.routine.schema);
             try routineSignature(cursor, pool, &out.routine);
             if (try cursor.take("owner")) {
@@ -1075,6 +1677,7 @@ pub fn Routines(comptime config: types.Config) type {
         }
 
         fn routineSignature(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {
+            if (out.aggregate) return aggregateSignature(cursor, pool, out);
             if (try cursor.takeSymbol(.lparen)) {
                 out.has_args = true;
                 if (!try cursor.takeSymbol(.rparen)) while (true) {
@@ -1092,6 +1695,249 @@ pub fn Routines(comptime config: types.Config) type {
                     if (try cursor.takeSymbol(.rparen)) break;
                     try cursor.expectSymbol(.comma);
                 };
+            }
+        }
+
+        /// An aggregate argument's type: `"any"` and `internal` beside the
+        /// types a function takes (round 2).
+        fn aggregateType(cursor: *Cursor, pool: anytype) Error!Arg {
+            if (cursor.current.kind == .quoted_word and std.mem.eql(u8, cursor.lexeme(), "any")) {
+                try cursor.advance();
+                return .{ .oid = any_oid };
+            }
+            if (cursor.is("internal")) {
+                try cursor.advance();
+                return .{ .oid = internal_oid };
+            }
+            return typeOrUser(cursor, pool);
+        }
+
+        /// `[IN | VARIADIC] [name] type` of an aggregate's argument list.
+        fn aggregateArgument(cursor: *Cursor, pool: anytype) Error!Arg {
+            const arg_start = cursor.start();
+            var mode: u8 = 'i';
+            if (cursor.is("in") or cursor.is("variadic")) {
+                const next = try cursor.peek();
+                if (next.kind == .word or next.kind == .quoted_word) {
+                    mode = if (cursor.is("in")) 'i' else 'v';
+                    try cursor.advance();
+                }
+            }
+            if (cursor.is("out") or cursor.is("inout")) return error.UnsupportedStatement;
+            var probe = cursor.*;
+            const typed = aggregateType(&probe, pool) catch null;
+            const alone = typed != null and (probe.symbol(.comma) or probe.symbol(.rparen) or probe.is("order"));
+            var name: Name = .{};
+            if (!alone) name = try cursor.identifier();
+            var arg = try aggregateType(cursor, pool);
+            arg.name = name;
+            arg.mode = mode;
+            arg.start = arg_start;
+            return arg;
+        }
+
+        /// `(*)`, `(args)`, `(args ORDER BY args)` or `(ORDER BY args)`.
+        fn aggregateArguments(cursor: *Cursor, pool: anytype, args: *[config.routine_args]Arg, count: *usize, star: *bool, ordered: *bool, direct: *usize) Error!void {
+            try cursor.expectSymbol(.lparen);
+            if (try cursor.takeSymbol(.star)) {
+                star.* = true;
+                return cursor.expectSymbol(.rparen);
+            }
+            if (try cursor.takeSymbol(.rparen)) return error.Syntax;
+            while (true) {
+                if (!ordered.* and try cursor.take("order")) {
+                    try cursor.expect("by");
+                    ordered.* = true;
+                    direct.* = count.*;
+                }
+                if (count.* == config.routine_args) return error.ColumnCapacity;
+                args[count.*] = try aggregateArgument(cursor, pool);
+                count.* += 1;
+                if (try cursor.takeSymbol(.rparen)) break;
+                if (cursor.is("order")) continue;
+                try cursor.expectSymbol(.comma);
+            }
+            // makeOrderedSetArgs: a VARIADIC last direct argument takes one
+            // VARIADIC aggregated argument of its type, kept once.
+            if (ordered.* and direct.* != 0 and args[direct.* - 1].mode == 'v') {
+                const last = &args[direct.* - 1];
+                if (count.* - direct.* != 1 or args[direct.*].mode != 'v' or args[direct.*].oid != last.oid) return error.Syntax;
+                count.* -= 1;
+            }
+        }
+
+        fn aggregateSignature(cursor: *Cursor, pool: anytype, out: *DropRoutine) Error!void {
+            var args: [config.routine_args]Arg = undefined;
+            var count: usize = 0;
+            var star = false;
+            var ordered = false;
+            var direct: usize = 0;
+            if (!cursor.symbol(.lparen)) return error.Syntax;
+            try aggregateArguments(cursor, pool, &args, &count, &star, &ordered, &direct);
+            out.has_args = true;
+            for (args[0..count]) |arg| {
+                out.args[out.arg_count] = arg.oid;
+                out.arg_users[out.arg_count] = arg.user_type;
+                out.arg_count += 1;
+            }
+        }
+
+        /// A support function name (`[schema.]name`).
+        fn aggregateFunc(cursor: *Cursor) Error!AggregateFunc {
+            var out: AggregateFunc = .{};
+            out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            return out;
+        }
+
+        /// CREATE [OR REPLACE] AGGREGATE name (args) (definition) or the old
+        /// form name (definition with BASETYPE).
+        fn createAggregate(cursor: *Cursor, pool: anytype, out: *CreateAggregate) Error!void {
+            try cursor.expect("create");
+            if (try cursor.take("or")) {
+                try cursor.expect("replace");
+                out.replace = true;
+            }
+            try cursor.expect("aggregate");
+            out.name = try qualifiedName(cursor, &out.has_schema, &out.schema);
+            // The new form has two parenthesized lists.
+            var probe = cursor.*;
+            if (!probe.symbol(.lparen)) return error.Syntax;
+            try probe.advance();
+            const word = probe.current.kind == .word or probe.current.kind == .quoted_word;
+            var old = false;
+            if (word) {
+                const next = try probe.peek();
+                old = next.kind == .symbol and next.symbol == .eq;
+            }
+            if (old) {
+                out.old_style = true;
+            } else try aggregateArguments(cursor, pool, &out.args, &out.arg_count, &out.star, &out.ordered, &out.direct_count);
+            try cursor.expectSymbol(.lparen);
+            while (true) {
+                const key_token = cursor.current;
+                if (key_token.kind != .word and key_token.kind != .quoted_word) return error.Syntax;
+                const key = try cursor.anyIdentifier();
+                // A quoted key is compared as written (PostgreSQL warns
+                // about "Sfunc").
+                const k = key.slice();
+                const quoted = key_token.kind == .quoted_word;
+                const known = !quoted;
+                if (try cursor.takeSymbol(.eq)) {
+                    if (known and (eq(k, "sfunc") or eq(k, "sfunc1"))) {
+                        out.sfunc = try aggregateFunc(cursor);
+                    } else if (known and (eq(k, "stype") or eq(k, "stype1"))) {
+                        out.stype = try aggregateType(cursor, pool);
+                        out.has_stype = true;
+                    } else if (known and eq(k, "basetype")) {
+                        if (cursor.current.kind == .string) {
+                            var buffer: [64]u8 = undefined;
+                            const len = try cursor.string(&buffer);
+                            if (types.same(buffer[0..len], "any")) {
+                                out.basetype = .{ .oid = any_oid };
+                            } else return error.UnsupportedStatement;
+                        } else out.basetype = try aggregateType(cursor, pool);
+                        out.has_basetype = true;
+                    } else if (known and (eq(k, "initcond") or eq(k, "initcond1") or eq(k, "minitcond"))) {
+                        var quoted_value: lexer.Quoted = undefined;
+                        if (cursor.current.kind == .string) {
+                            quoted_value = cursor.current.quoted();
+                        } else {
+                            // A bare word or number stands for its text.
+                            quoted_value = .{ .start = cursor.current.start, .end = cursor.current.end, .len = cursor.current.end - cursor.current.start, .form = .standard };
+                        }
+                        try cursor.advance();
+                        if (eq(k, "minitcond")) out.minitcond = quoted_value else out.initcond = quoted_value;
+                    } else if (known and eq(k, "finalfunc")) {
+                        out.finalfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "combinefunc")) {
+                        out.combinefunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "serialfunc")) {
+                        out.serialfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "deserialfunc")) {
+                        out.deserialfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "msfunc")) {
+                        out.msfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "minvfunc")) {
+                        out.minvfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "mfinalfunc")) {
+                        out.mfinalfunc = try aggregateFunc(cursor);
+                    } else if (known and eq(k, "mstype")) {
+                        out.mstype = try aggregateType(cursor, pool);
+                        out.has_mstype = true;
+                    } else if (known and (eq(k, "sspace") or eq(k, "msspace"))) {
+                        if (cursor.current.kind != .integer) return error.Syntax;
+                        const value: i32 = @intCast(@min(cursor.current.integer, std.math.maxInt(i32)));
+                        try cursor.advance();
+                        if (eq(k, "sspace")) out.sspace = value else out.msspace = value;
+                    } else if (known and (eq(k, "finalfunc_extra") or eq(k, "mfinalfunc_extra"))) {
+                        const value = try booleanValue(cursor);
+                        if (eq(k, "finalfunc_extra")) out.final_extra = value else out.mfinal_extra = value;
+                    } else if (known and (eq(k, "finalfunc_modify") or eq(k, "mfinalfunc_modify"))) {
+                        const word_value = try cursor.anyIdentifier();
+                        const mode: u8 = if (eq(word_value.slice(), "read_only")) 'r' else if (eq(word_value.slice(), "shareable")) 's' else if (eq(word_value.slice(), "read_write")) 'w' else return error.InvalidParameterValue;
+                        if (eq(k, "finalfunc_modify")) out.final_modify = mode else out.mfinal_modify = mode;
+                    } else if (known and eq(k, "sortop")) {
+                        // An operator symbol, or OPERATOR(schema.op).
+                        if (cursor.current.kind == .word and cursor.is("operator")) return error.UnsupportedStatement;
+                        const raw = cursor.current.whole(cursor.source);
+                        if (raw.len == 0 or raw.len > out.sortop.len) return error.Syntax;
+                        @memcpy(out.sortop[0..raw.len], raw);
+                        out.sortop_len = @intCast(raw.len);
+                        try cursor.advance();
+                    } else if (known and eq(k, "parallel")) {
+                        const word_value = try cursor.anyIdentifier();
+                        out.parallel = if (eq(word_value.slice(), "safe")) 's' else if (eq(word_value.slice(), "restricted")) 'r' else if (eq(word_value.slice(), "unsafe")) 'u' else 'x';
+                    } else if (known and eq(k, "hypothetical")) {
+                        out.hypothetical = try booleanValue(cursor);
+                    } else {
+                        try skipDefinitionValue(cursor);
+                        try noteUnknown(out, key);
+                    }
+                } else if (known and eq(k, "hypothetical")) {
+                    out.hypothetical = true;
+                } else if (known and (eq(k, "finalfunc_extra") or eq(k, "mfinalfunc_extra"))) {
+                    if (eq(k, "finalfunc_extra")) out.final_extra = true else out.mfinal_extra = true;
+                } else try noteUnknown(out, key);
+                if (try cursor.takeSymbol(.rparen)) break;
+                try cursor.expectSymbol(.comma);
+            }
+            try finish(cursor);
+        }
+
+        fn eq(a: []const u8, comptime b: []const u8) bool {
+            return std.mem.eql(u8, a, b);
+        }
+
+        fn noteUnknown(out: *CreateAggregate, key: Name) Error!void {
+            if (out.unknown_count == out.unknown.len) return error.ProgramLimitExceeded;
+            out.unknown[out.unknown_count] = key;
+            out.unknown_count += 1;
+        }
+
+        /// true / false / on / off / 1 / 0 (PostgreSQL's defGetBoolean).
+        fn booleanValue(cursor: *Cursor) Error!bool {
+            if (cursor.current.kind == .integer) {
+                const value = cursor.current.integer;
+                try cursor.advance();
+                if (value > 1) return error.InvalidParameterValue;
+                return value == 1;
+            }
+            const word_value = try cursor.anyIdentifier();
+            const text = word_value.slice();
+            if (eq(text, "true") or eq(text, "on")) return true;
+            if (eq(text, "false") or eq(text, "off")) return false;
+            return error.InvalidParameterValue;
+        }
+
+        /// One definition value of an unrecognized attribute: a word, a
+        /// qualified name, a type with brackets, a string or a number.
+        fn skipDefinitionValue(cursor: *Cursor) Error!void {
+            var depth: usize = 0;
+            while (!cursor.atEnd()) {
+                if (depth == 0 and (cursor.symbol(.comma) or cursor.symbol(.rparen))) return;
+                if (cursor.symbol(.lparen) or cursor.symbol(.lbracket)) depth += 1;
+                if ((cursor.symbol(.rparen) or cursor.symbol(.rbracket)) and depth > 0) depth -= 1;
+                try cursor.advance();
             }
         }
 
@@ -1332,6 +2178,7 @@ pub fn Routines(comptime config: types.Config) type {
                 try cursor.expect("of");
                 out.tgtype |= routine_catalog.tg_instead;
             } else try cursor.expect("after");
+            var duplicate = false;
             while (true) {
                 const bit: u8 = if (try cursor.take("insert")) routine_catalog.tg_insert else if (try cursor.take("delete")) routine_catalog.tg_delete else if (try cursor.take("truncate")) routine_catalog.tg_truncate else blk: {
                     try cursor.expect("update");
@@ -1343,10 +2190,15 @@ pub fn Routines(comptime config: types.Config) type {
                     };
                     break :blk routine_catalog.tg_update;
                 };
-                // An event listed twice is a syntax error in PostgreSQL.
-                if (out.tgtype & bit != 0) return error.Syntax;
+                // An event listed twice is a syntax error in PostgreSQL,
+                // reported at the ON after the list.
+                if (out.tgtype & bit != 0) duplicate = true;
                 out.tgtype |= bit;
                 if (!try cursor.take("or")) break;
+            }
+            if (duplicate) {
+                if (!cursor.is("on")) return error.Syntax;
+                out.duplicate_events = cursor.start() + 1;
             }
             try cursor.expect("on");
             out.table = try tableName(cursor);
@@ -1594,6 +2446,40 @@ pub fn Routines(comptime config: types.Config) type {
                     out.* = .{ .drop_rule = .{} };
                     try dropObject(&cursor, "rule", &out.drop_rule);
                 },
+                .alter_trigger => {
+                    out.* = .{ .alter_trigger = .{} };
+                    try cursor.expect("alter");
+                    if (try cursor.take("table")) {
+                        const target = &out.alter_trigger;
+                        if (try cursor.take("if")) {
+                            try cursor.expect("exists");
+                            target.if_exists = true;
+                        }
+                        _ = try cursor.take("only");
+                        target.table = try tableName(&cursor);
+                        if (try cursor.take("disable")) {
+                            target.enable = 'D';
+                        } else {
+                            try cursor.expect("enable");
+                            target.enable = if (try cursor.take("replica")) 'R' else if (try cursor.take("always")) 'A' else 'O';
+                        }
+                        try cursor.expect("trigger");
+                        if (!(try cursor.take("all")) and !(try cursor.take("user"))) target.name = try cursor.identifier();
+                        try finish(&cursor);
+                        return;
+                    }
+                    try cursor.expect("trigger");
+                    out.alter_trigger.name = try cursor.identifier();
+                    try cursor.expect("on");
+                    out.alter_trigger.table = try tableName(&cursor);
+                    // ALTER TRIGGER ... [NO] DEPENDS ON EXTENSION: no
+                    // extensions own triggers here.
+                    if (cursor.is("depends") or cursor.is("no")) return error.UnsupportedStatement;
+                    try cursor.expect("rename");
+                    try cursor.expect("to");
+                    out.alter_trigger.new_name = try cursor.identifier();
+                    try finish(&cursor);
+                },
                 .alter_rule => {
                     out.* = .{ .alter_rule = .{} };
                     try cursor.expect("alter");
@@ -1622,6 +2508,34 @@ pub fn Routines(comptime config: types.Config) type {
                     out.* = .{ .drop_cast = .{} };
                     try dropCast(&cursor, pool, &out.drop_cast);
                 },
+                .create_aggregate => {
+                    out.* = .{ .create_aggregate = .{} };
+                    try createAggregate(&cursor, pool, &out.create_aggregate);
+                },
+                .drop_aggregate => {
+                    out.* = .{ .drop_aggregate = .{} };
+                    try dropRoutine(&cursor, pool, &out.drop_aggregate);
+                },
+                .alter_aggregate => {
+                    out.* = .{ .alter_aggregate = .{} };
+                    try alterOwner(&cursor, pool, &out.alter_aggregate);
+                },
+                .create_operator => {
+                    out.* = .{ .create_operator = .{} };
+                    try createOperator(&cursor, pool, &out.create_operator);
+                },
+                .drop_operator => {
+                    out.* = .{ .drop_operator = .{} };
+                    try dropOperator(&cursor, pool, &out.drop_operator);
+                },
+                .alter_operator => {
+                    out.* = .{ .alter_operator = .{} };
+                    try alterOperator(&cursor, pool, &out.alter_operator);
+                },
+                .alter_opfamily => {
+                    out.* = .{ .alter_opfamily = .{} };
+                    try alterOpFamily(&cursor, pool, &out.alter_opfamily);
+                },
             }
         }
 
@@ -1640,10 +2554,18 @@ pub fn Routines(comptime config: types.Config) type {
                 .create_rule => .create_rule,
                 .drop_rule => .drop_rule,
                 .alter_rule => .alter_rule,
+                .alter_trigger => .alter_trigger,
                 .grant_execute => .grant,
                 .revoke_execute => .revoke,
                 .create_cast => .create_cast,
                 .drop_cast => .drop_cast,
+                .create_aggregate => .create_aggregate,
+                .drop_aggregate => .drop_aggregate,
+                .alter_aggregate => .alter_aggregate,
+                .create_operator => .create_operator,
+                .drop_operator => .drop_operator,
+                .alter_operator => .alter_operator,
+                .alter_opfamily => .alter_operator_family,
             };
         }
 
@@ -1941,6 +2863,11 @@ pub fn Routines(comptime config: types.Config) type {
         /// GET STACKED DIAGNOSTICS). RAISE and ASSERT fill one in the host
         /// (routineRaise) before raising; other errors are described from
         /// the conditions table (routineDiagnostics).
+        /// plpgsql.extra_warnings / extra_errors checks (plpgsql_extra_checks).
+        pub const extra_shadowed_variables: u8 = 1;
+        pub const extra_too_many_rows: u8 = 2;
+        pub const extra_strict_multi_assignment: u8 = 4;
+
         pub const Diagnostics = struct {
             active: bool = false,
             err: Error = error.RaiseException,
@@ -2049,6 +2976,12 @@ pub fn Routines(comptime config: types.Config) type {
                 routine_index: ?usize = null,
                 routine_oid: u32 = 0,
                 current: Current = .{},
+                /// `#print_strict_params on|off` of the body (null: the
+                /// plpgsql.print_strict_params setting decides).
+                print_strict: ?bool = null,
+                /// 1 + the body's offset in the CREATE statement (0: none),
+                /// for compile-time positions.
+                body_at: usize = 0,
 
                 /// Validates (`check`) or runs the routine body.
                 pub fn execute(self: *Self, mode: Mode) Error!void {
@@ -2062,7 +2995,7 @@ pub fn Routines(comptime config: types.Config) type {
                 }
 
                 fn executeBody(self: *Self, mode: Mode) Error!void {
-                    self.cursor = try Cursor.init(self.source, 0);
+                    self.cursor = try Cursor.init(self.source, self.compileOptions());
                     const name = try self.label();
                     if (!self.cursor.is("declare") and !self.cursor.is("begin")) return error.Syntax;
                     const signal = try self.block(mode, name, true);
@@ -2468,7 +3401,9 @@ pub fn Routines(comptime config: types.Config) type {
 
                 fn declaration(self: *Self, mode: Mode) Error!void {
                     const c = &self.cursor;
+                    const name_at = c.start();
                     const name = try c.identifier();
+                    if (mode == .check) try self.shadowCheck(name.slice(), name_at);
                     // ALIAS FOR and bound cursors (B11 wave 6).
                     if (c.is("alias")) return self.aliasDeclaration(name);
                     if (c.is("cursor") or c.is("scroll") or (c.is("no") and try self.nextWordIs("scroll"))) return self.cursorDeclaration(name, mode);
@@ -4172,6 +5107,182 @@ pub fn Routines(comptime config: types.Config) type {
                     return self.assertFailed(message);
                 }
 
+                /// STRICT INTO with no row (P0002) or several (P0003): the
+                /// statement form adds exec_stmt_execsql's HINT, EXECUTE none.
+                noinline fn strictFailure(self: *Self, err: Error, hint: bool, params: StrictParams) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = err, .state = if (err == error.NoDataFound) "P0002".* else "P0003".* };
+                    setText(&diag.message, if (err == error.NoDataFound) "query returned no rows" else "query returned more than one row");
+                    if (hint) setText(&diag.hint, "Make sure the query returns a single row, or use LIMIT 1.");
+                    if (self.print_strict orelse self.host.routinePrintStrictParams()) try self.strictDetail(params, &diag.detail);
+                    self.host.routineRaise(&diag);
+                    return err;
+                }
+
+                /// shadowed_variables (compile time): a declaration whose
+                /// name an outer block or a parameter already declares is
+                /// 42712 under extra_errors, else a WARNING.
+                fn shadowCheck(self: *Self, name: []const u8, name_at: usize) Error!void {
+                    const errors = self.host.routineExtraChecks(true);
+                    const warnings = self.host.routineExtraChecks(false);
+                    if ((errors | warnings) & extra_shadowed_variables == 0) return;
+                    const variables = &self.frame.variables;
+                    var shadows = false;
+                    for (variables.items[0..variables.count]) |*item| {
+                        if (types.same(item.name.slice(), name)) shadows = true;
+                    }
+                    if (!shadows) return;
+                    var diag: Diagnostics = .{ .active = true, .err = error.DuplicateAlias, .state = "42712".* };
+                    var writer: std.Io.Writer = .fixed(&diag.message.bytes);
+                    writer.print("variable \"{s}\" shadows a previously defined variable", .{name}) catch {};
+                    diag.message.len = writer.end;
+                    const at: ?usize = if (self.body_at != 0) self.body_at - 1 + name_at else null;
+                    if (errors & extra_shadowed_variables != 0) {
+                        self.host.routineRaiseAt(&diag, at);
+                        return error.DuplicateAlias;
+                    }
+                    self.host.routineNoticeAt(.warning, &diag, at);
+                }
+
+                /// strict_multi_assignment: an error (42804) under
+                /// extra_errors, else a WARNING.
+                fn multiAssignment(self: *Self, errors: u8) Error!void {
+                    const fatal = errors & extra_strict_multi_assignment != 0;
+                    var diag: Diagnostics = .{ .active = true, .err = error.TypeMismatch, .state = "42804".* };
+                    setText(&diag.message, "number of source and target fields in assignment does not match");
+                    setText(&diag.detail, if (fatal) "strict_multi_assignment check of extra_errors is active." else "strict_multi_assignment check of extra_warnings is active.");
+                    setText(&diag.hint, "Make sure the query returns the exact list of columns.");
+                    if (fatal) {
+                        self.host.routineRaise(&diag);
+                        return error.TypeMismatch;
+                    }
+                    self.host.routineNotice(.warning, &diag, true);
+                }
+
+                /// The parameters a STRICT failure's DETAIL lists: the
+                /// variables a static statement reads (the text outside
+                /// INTO), or the USING values of an EXECUTE.
+                const StrictParams = union(enum) {
+                    static: struct { begin: usize, end: usize, into_start: usize, into_end: usize },
+                    dynamic: struct { frame: *Frame, count: usize },
+                };
+
+                /// The compiler options before the body (pl_comp.c's
+                /// `#option`): `#print_strict_params on|off` is kept,
+                /// `#variable_conflict ...` and `#option dump` are accepted.
+                /// The offset after them.
+                fn compileOptions(self: *Self) usize {
+                    const text = self.source;
+                    var at: usize = 0;
+                    while (true) {
+                        while (at < text.len and std.ascii.isWhitespace(text[at])) at += 1;
+                        if (at + 1 < text.len and text[at] == '-' and text[at + 1] == '-') {
+                            while (at < text.len and text[at] != '\n') at += 1;
+                            continue;
+                        }
+                        if (at >= text.len or text[at] != '#') return at;
+                        const word_at = at + 1;
+                        var end = word_at;
+                        while (end < text.len and (types.letter(text[end]) or text[end] == '_')) end += 1;
+                        const word = text[word_at..end];
+                        at = end;
+                        while (at < text.len and (text[at] == ' ' or text[at] == '\t')) at += 1;
+                        var value_end = at;
+                        while (value_end < text.len and (types.letter(text[value_end]) or text[value_end] == '_')) value_end += 1;
+                        const value = text[at..value_end];
+                        if (types.same(word, "print_strict_params")) {
+                            if (types.same(value, "on")) self.print_strict = true else if (types.same(value, "off")) self.print_strict = false else return word_at - 1;
+                        } else if (!types.same(word, "variable_conflict") and !types.same(word, "option")) return word_at - 1;
+                        at = value_end;
+                    }
+                }
+
+                /// exec_get_query_params / format_preparedparamsdata_err:
+                /// `parameters: name = 'value', ...` (quotes doubled, NULL
+                /// bare), in declaration order.
+                fn strictDetail(self: *Self, params: StrictParams, out: *V.Text) Error!void {
+                    var writer: std.Io.Writer = .fixed(&out.bytes);
+                    const text_column: V.Column = .{ .data_type = .text };
+                    var listed: usize = 0;
+                    switch (params) {
+                        .static => |s| {
+                            const variables = &self.frame.variables;
+                            for (0..variables.count) |index| {
+                                const name = variables.items[index].name.slice();
+                                // An inner declaration hides an outer one.
+                                var hidden = false;
+                                for (index + 1..variables.count) |later| {
+                                    if (types.same(variables.items[later].name.slice(), name)) hidden = true;
+                                }
+                                if (hidden or name.len == 0) continue;
+                                const span = identifierIn(self.source, s.begin, s.into_start, name) orelse identifierIn(self.source, s.into_end, s.end, name) orelse continue;
+                                const cell = try self.host.routineEvaluate(self.frame, self.source, span.start, span.end, &text_column);
+                                writeParam(&writer, listed, name, cell);
+                                listed += 1;
+                            }
+                        },
+                        .dynamic => |d| {
+                            for (0..d.count) |index| {
+                                var name_bytes: [8]u8 = undefined;
+                                const name = std.fmt.bufPrint(&name_bytes, "${d}", .{index + 1}) catch unreachable;
+                                const cell = try self.host.routineEvaluate(d.frame, name, 0, name.len, &text_column);
+                                writeParam(&writer, listed, name, cell);
+                                listed += 1;
+                            }
+                        },
+                    }
+                    out.len = if (listed == 0) 0 else writer.end;
+                }
+
+                fn writeParam(writer: *std.Io.Writer, listed: usize, name: []const u8, cell: V.Cell) void {
+                    writer.writeAll(if (listed == 0) "parameters: " else ", ") catch return;
+                    writer.print("{s} = ", .{name}) catch return;
+                    if (cell != .text) {
+                        writer.writeAll("NULL") catch return;
+                        return;
+                    }
+                    writer.writeByte('\'') catch return;
+                    for (cell.text.slice()) |byte| {
+                        if (byte == '\'') writer.writeByte('\'') catch return;
+                        writer.writeByte(byte) catch return;
+                    }
+                    writer.writeByte('\'') catch return;
+                }
+
+                /// The first unqualified identifier `name` in source[start..end]
+                /// outside literals, quoted names and comments.
+                fn identifierIn(source: []const u8, start: usize, end: usize, name: []const u8) ?Span {
+                    var at = start;
+                    while (at < end) {
+                        const byte = source[at];
+                        if (byte == '\'' or byte == '"') {
+                            at += 1;
+                            while (at < end and source[at] != byte) at += 1;
+                            at += 1;
+                        } else if (byte == '-' and at + 1 < end and source[at + 1] == '-') {
+                            while (at < end and source[at] != '\n') at += 1;
+                        } else if (byte == '/' and at + 1 < end and source[at + 1] == '*') {
+                            at += 2;
+                            while (at + 1 < end and !(source[at] == '*' and source[at + 1] == '/')) at += 1;
+                            at += 2;
+                        } else if (byte == '$' and at + 1 < end and !types.digit(source[at + 1])) {
+                            // A dollar quote: $tag$ ... $tag$.
+                            var tag_end = at + 1;
+                            while (tag_end < end and source[tag_end] != '$') tag_end += 1;
+                            const tag = source[at..@min(tag_end + 1, end)];
+                            at = tag_end + 1;
+                            while (at < end and !std.mem.startsWith(u8, source[at..end], tag)) at += 1;
+                            at += tag.len;
+                        } else if (types.letter(byte) or byte == '_') {
+                            var word_end = at;
+                            while (word_end < end and (types.letter(source[word_end]) or types.digit(source[word_end]) or source[word_end] == '_' or source[word_end] == '$')) word_end += 1;
+                            const qualified = at > 0 and source[at - 1] == '.';
+                            if (!qualified and types.same(source[at..word_end], name)) return .{ .start = at, .end = word_end };
+                            at = word_end;
+                        } else at += 1;
+                    }
+                    return null;
+                }
+
                 noinline fn assertFailed(self: *Self, message: ?Span) Error {
                     var diag: Diagnostics = .{ .active = true, .err = error.AssertFailure, .state = "P0004".* };
                     setText(&diag.message, "assertion failed");
@@ -4310,25 +5421,48 @@ pub fn Routines(comptime config: types.Config) type {
                         self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
                         return .normal;
                     }
-                    return self.intoStatement(text, strict, targets[0..target_count]);
+                    return self.intoStatement(text, strict, targets[0..target_count], .{ .static = .{ .begin = begin, .end = end, .into_start = into_start.?, .into_end = into_end } });
                 }
 
                 /// sqlStatement's INTO: its row capture (columns x ~220
                 /// bytes) stays off the frame of every statement without one,
                 /// which nested calls and triggers run under.
-                noinline fn intoStatement(self: *Self, text: []const u8, strict: bool, targets: []const Target) Error!Signal {
+                noinline fn intoStatement(self: *Self, text: []const u8, strict: bool, targets: []const Target, params: StrictParams) Error!Signal {
                     const target_count = targets.len;
                     var capture: Capture = .{};
                     const rows = try self.spiStatement(self.frame, text, &capture);
                     self.frame.row_count = rows;
                     self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
-                    if (strict and capture.rows == 0) return error.NoDataFound;
-                    if (strict and capture.rows > 1) return error.TooManyRows;
+                    if (strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false, params);
+                    if (strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, true, params);
+                    // plpgsql.extra_warnings / extra_errors run-time checks.
+                    const errors = self.host.routineExtraChecks(true);
+                    const warnings = self.host.routineExtraChecks(false);
+                    if (!strict and capture.rows > 1 and (errors | warnings) & extra_too_many_rows != 0) {
+                        var diag: Diagnostics = .{ .active = true, .err = error.TooManyRows, .state = "P0003".* };
+                        setText(&diag.message, "query returned more than one row");
+                        setText(&diag.hint, "Make sure the query returns a single row, or use LIMIT 1.");
+                        if (errors & extra_too_many_rows != 0) {
+                            self.host.routineRaise(&diag);
+                            return error.TooManyRows;
+                        }
+                        self.host.routineNotice(.warning, &diag, true);
+                    }
                     const lone = targets[0];
                     // A composite variable takes the columns as its fields
                     // even from one record column (records lane: PostgreSQL
                     // assigns that record to the first field).
                     if (target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record) {
+                        if (lone.typmod > 0 and capture.rows != 0 and (errors | warnings) & extra_strict_multi_assignment != 0) {
+                            const item = &self.frame.variables.items[lone.index];
+                            if (item.typmod > 0) {
+                                const layout = value_module.compositeLayout(self.host.routineSession(), @intCast(item.typmod)) orelse return error.UndefinedObject;
+                                var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                                var count: usize = 0;
+                                while (fields.next()) |_| count += 1;
+                                if (count != capture.count) try self.multiAssignment(errors);
+                            }
+                        }
                         if (lone.typmod > 0 and capture.rows != 0) try self.ioRecordColumns(lone, &capture);
                         const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
                         // A record variable keeps the row's own shape.
@@ -4337,7 +5471,9 @@ pub fn Routines(comptime config: types.Config) type {
                         } else try self.storeCast(lone, row, .record);
                         return .normal;
                     }
-                    if (capture.count != target_count and !(capture.rows == 0)) return error.Syntax;
+                    // Missing columns leave NULL, extra ones are ignored,
+                    // unless strict_multi_assignment checks (exec_move_row).
+                    if (capture.count != target_count and capture.rows != 0 and (errors | warnings) & extra_strict_multi_assignment != 0) try self.multiAssignment(errors);
                     for (targets[0..target_count], 0..) |place, index| {
                         const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
                         try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);
@@ -4447,8 +5583,9 @@ pub fn Routines(comptime config: types.Config) type {
                     self.frame.row_count = rows;
                     if (parts.into) {
                         if (capture.count == 0) return error.Syntax;
-                        if (parts.strict and capture.rows == 0) return error.NoDataFound;
-                        if (parts.strict and capture.rows > 1) return error.TooManyRows;
+                        const params: StrictParams = .{ .dynamic = .{ .frame = &frame, .count = parts.using_count } };
+                        if (parts.strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false, params);
+                        if (parts.strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, false, params);
                         for (parts.targets[0..parts.target_count], 0..) |place, index| {
                             const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
                             try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);

@@ -1664,6 +1664,12 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     return false;
                 }
 
+                /// A live routine or trigger (COMMENT ON FUNCTION / TRIGGER).
+                pub fn objectClassLive(self: *const @This(), class: anytype, oid: u32) bool {
+                    for (&self.scratch.objects.objects) |*object| if (object.live and object.class == class and object.oid == oid) return true;
+                    return false;
+                }
+
                 /// A live rule (COMMENT ON RULE).
                 pub fn objectRuleLive(self: *const @This(), oid: u32) bool {
                     for (&self.scratch.objects.objects) |*object| if (object.live and object.class == .rule and object.oid == oid) return true;

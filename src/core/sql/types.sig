@@ -1809,7 +1809,23 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         3838 => return "event_trigger",
         else => {},
     }
-    const data_type = typeFromOid(oid) orelse return null;
+    const data_type = typeFromOid(oid) orelse return switch (oid) {
+        // Pseudo-types of routine and aggregate signatures (round 2).
+        2275 => "cstring",
+        2276 => "\"any\"",
+        2281 => "internal",
+        2283 => "anyelement",
+        2776 => "anynonarray",
+        3500 => "anyenum",
+        3831 => "anyrange",
+        4537 => "anymultirange",
+        4538 => "anycompatiblemultirange",
+        5077 => "anycompatible",
+        5078 => "anycompatiblearray",
+        5079 => "anycompatiblenonarray",
+        5080 => "anycompatiblerange",
+        else => null,
+    };
     return sqlTypeName(data_type);
 }
 
@@ -1884,7 +1900,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // DDL-objects lane.
     create_operator_family, alter_operator_family, drop_operator_family, create_operator_class, alter_operator_class, drop_operator_class, create_text_search_parser, alter_text_search_parser, drop_text_search_parser, create_text_search_template, alter_text_search_template, drop_text_search_template, create_text_search_dictionary, alter_text_search_dictionary, drop_text_search_dictionary, create_text_search_configuration, alter_text_search_configuration, drop_text_search_configuration, create_conversion, alter_conversion, drop_conversion, create_language, alter_language, drop_language,
     // Event triggers.
-    create_event_trigger, alter_event_trigger, drop_event_trigger };
+    create_event_trigger, alter_event_trigger, drop_event_trigger,
+    // Round 2 (routines lane).
+    alter_trigger, create_aggregate, drop_aggregate, alter_aggregate, create_operator, drop_operator, alter_operator };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;

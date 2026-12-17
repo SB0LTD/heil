@@ -37,6 +37,8 @@ const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
+const polymorphic = @import("polymorphic.sig");
+const aggregate_def = @import("aggregate_def.sig");
 const FB = @import("functions_builtin.sig");
 const FT = @import("functions_types.sig");
 const SD = @import("sequence_data.sig");
@@ -45,6 +47,7 @@ const IC = @import("index_catalog.sig");
 const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
 const RS = @import("rel_settings.sig");
+const operator_catalog = @import("operator_catalog.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -1327,6 +1330,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// aggregate (PostgreSQL's expression kind there), which a
             /// window call reports before check_agg_arguments runs.
             enclosing: Clause = .none,
+            /// The clause being bound, for the refusal of a set-returning
+            /// call outside a select list (round 2, routines lane).
+            srf_clause: SrfClause = .none,
         };
 
         /// The ParseExprKinds whose aggregate / window errors name them.
@@ -1381,6 +1387,41 @@ pub fn Binder(comptime config: types.Config) type {
                 .aggregate_argument => return failAt(context, error.GroupingError, callStart(n)).message("aggregate function calls cannot be nested", .{}).raise(),
                 else => |clause| return failAt(context, error.GroupingError, callStart(n)).message("aggregate functions are not allowed in {s}", .{clause.text()}).raise(),
             }
+        }
+
+        /// The clauses PostgreSQL names when it refuses a set-returning
+        /// call (check_srf_call_placement).
+        pub const SrfClause = enum(u8) { none, from, update, returning, values, limit, offset, where, having, join };
+
+        /// The clause of `scope` (or of an enclosing scope of its query
+        /// block) that set-returning calls are refused in.
+        fn srfClause(scope: *const Scope) SrfClause {
+            var at: ?*const Scope = scope;
+            while (at) |current| : (at = current.parent) {
+                if (current.srf_clause != .none) return current.srf_clause;
+                const up = current.parent orelse break;
+                if (up.plan != current.plan) break;
+            }
+            return .none;
+        }
+
+        /// Where set-returning call `n` is counted, or its refusal (0A000)
+        /// in PostgreSQL's words when the clause is known.
+        fn setCallSlot(context: *const Context, scope: *const Scope, n: *const ast.Node) Error!*u8 {
+            if (scope.set_calls) |seen| return seen;
+            const at = identStart(n.name);
+            return switch (srfClause(scope)) {
+                .none => error.UnsupportedStatement,
+                .from => failAt(context, error.UnsupportedStatement, at).message("set-returning functions must appear at top level of FROM", .{}).raise(),
+                .update => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in UPDATE", .{}).raise(),
+                .returning => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in RETURNING", .{}).raise(),
+                .values => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in VALUES", .{}).raise(),
+                .limit => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in LIMIT", .{}).raise(),
+                .offset => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in OFFSET", .{}).raise(),
+                .where => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in WHERE", .{}).raise(),
+                .having => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in HAVING", .{}).raise(),
+                .join => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in JOIN conditions", .{}).raise(),
+            };
         }
 
         pub const SortKey = struct { column: u16, descending: bool, nulls_first: bool };
@@ -1501,7 +1542,12 @@ pub fn Binder(comptime config: types.Config) type {
             json_set,
             // pg_event_trigger_dropped_objects / ddl_commands: `function`
             // is the call, its `integer` 0 / 1.
-            event_objects };
+            event_objects,
+            // ROWS FROM (f1(...), f2(...), ...) (round 2, routines lane):
+            // `function` heads integer nodes naming each function's plan;
+            // their rows are zipped, the shorter NULL-padded.
+            rows_from };
+
 
         /// A bound query block of the general engine (design §4.9). Its
         /// materialized rows are `width` cells: the `count` visible output
@@ -3144,13 +3190,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// (PostgreSQL's ProjectSet): not inside CASE / COALESCE or an
         /// aggregate (0A000), and not nested in another one's arguments
         /// (0A000 here; PostgreSQL stacks ProjectSet nodes).
-        fn collectSetCalls(context: *const Context, id: u16, p: *Plan, conditional: bool) Error!void {
+        fn collectSetCalls(context: *const Context, id: u16, p: *Plan, conditional: SetCallGuard) Error!void {
             if (id == none) return;
             const n = context.node(id);
             switch (n.kind) {
                 .function => {
                     if (ast.selectSetCall(n)) {
-                        if (conditional) return error.UnsupportedStatement;
+                        // PostgreSQL's words (round 2, routines lane).
+                        if (conditional != .none) return failAt(context, error.UnsupportedStatement, identStart(n.name)).message("set-returning functions are not allowed in {s}", .{@tagName(conditional)}).hint("You might be able to move the set-returning function into a LATERAL FROM item.", .{}).raise();
                         var item = n.b;
                         while (item != none) : (item = context.node(item).next) {
                             if (setCallIn(context, item) != none) return error.UnsupportedStatement;
@@ -3165,20 +3212,23 @@ pub fn Binder(comptime config: types.Config) type {
                     try collectSetCalls(context, n.a, p, conditional);
                 },
                 .case_expr => {
-                    try collectSetCalls(context, n.a, p, true);
+                    const guard: SetCallGuard = if (conditional != .none) conditional else .CASE;
+                    try collectSetCalls(context, n.a, p, guard);
                     var arm = n.b;
                     while (arm != none) : (arm = context.node(arm).next) {
-                        try collectSetCalls(context, context.node(arm).a, p, true);
-                        try collectSetCalls(context, context.node(arm).b, p, true);
+                        try collectSetCalls(context, context.node(arm).a, p, guard);
+                        try collectSetCalls(context, context.node(arm).b, p, guard);
                     }
-                    try collectSetCalls(context, n.c, p, true);
+                    try collectSetCalls(context, n.c, p, guard);
                 },
                 .coalesce, .in_list, .row_constructor, .row_compare, .row_in => {
-                    try collectSetCalls(context, n.a, p, conditional or n.kind == .coalesce);
+                    const guard: SetCallGuard = if (conditional == .none and n.kind == .coalesce) .COALESCE else conditional;
+                    try collectSetCalls(context, n.a, p, guard);
                     var item = n.b;
-                    while (item != none) : (item = context.node(item).next) try collectSetCalls(context, item, p, conditional or n.kind == .coalesce);
+                    while (item != none) : (item = context.node(item).next) try collectSetCalls(context, item, p, guard);
                 },
-                .aggregate => if (setCallIn(context, n.a) != none or setCallIn(context, n.c) != none) return error.UnsupportedStatement,
+                .aggregate => if (setCallIn(context, n.a) != none or setCallIn(context, n.c) != none)
+                    return failAt(context, error.UnsupportedStatement, identStart(context.node(if (setCallIn(context, n.a) != none) setCallIn(context, n.a) else setCallIn(context, n.c)).name)).message("{s} function calls cannot contain set-returning function calls", .{if (n.window != none) "window" else "aggregate"}).hint("You might be able to move the set-returning function into a LATERAL FROM item.", .{}).raise(),
                 .scalar_subquery, .exists_subquery => {},
                 .in_subquery => try collectSetCalls(context, n.a, p, conditional),
                 else => {
@@ -3188,6 +3238,10 @@ pub fn Binder(comptime config: types.Config) type {
                 },
             }
         }
+
+        /// Where a select-list set-returning call is refused (its clause
+        /// name in PostgreSQL's message).
+        const SetCallGuard = enum { none, CASE, COALESCE };
 
         /// generate_series / unnest / generate_subscripts called in an
         /// expression: set-returning built-ins of a select list (ProjectSet;
@@ -3204,7 +3258,7 @@ pub fn Binder(comptime config: types.Config) type {
             const subscripts = types.same(name.slice(), "generate_subscripts");
             if (!series and !unnest and !subscripts) return false;
             if (n.window != none) return overNotWindow(context, n);
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             if (series) {
                 const kind = try bindSeriesArguments(context, scope, n);
                 n.ty = kind.ty;
@@ -3231,7 +3285,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// in-progress ids (the column keeps the call's name).
         fn snapshotXipCall(context: *const Context, scope: *const Scope, n: *ast.Node, name: []const u8) Error!bool {
             if (n.window != none) return error.WindowingError;
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             var inner = n.*;
             inner.next = none;
             const inner_id = try context.pool.add(inner);
@@ -3252,7 +3306,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.qualifier.len == 0 or !types.same(toName(context, n.qualifier).slice(), "information_schema")) return false;
             if (!types.same(toName(context, n.name).slice(), "_pg_expandarray")) return false;
             if (n.window != none) return overNotWindow(context, n);
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             if (n.star or n.distinct or n.c != none or n.order != none or n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
             try typeExpr(context, scope, n.b);
             const argument = context.node(n.b).ty;
@@ -3273,7 +3327,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// privilege_type text, is_grantable bool), one per privilege.
         fn aclExplodeCall(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
             if (n.window != none) return overNotWindow(context, n);
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             if (n.star or n.distinct or n.c != none or n.order != none or n.b == none or context.node(n.b).next != none) return error.UndefinedFunction;
             try typeExpr(context, scope, n.b);
             // Not planned NULL: aclexplode(NULL) is no row, not a NULL one.
@@ -4025,6 +4079,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .uuid_extract_timestamp => return builtinSignature(context, n, args[0..count], &[_]T{.uuid}, .timestamptz),
                 .pg_sleep => return builtinSignature(context, n, args[0..count], &[_]T{.float8}, .void),
                 .pg_sleep_for => return builtinSignature(context, n, args[0..count], &[_]T{.interval}, .void),
+                .timeofday => return builtinSignature(context, n, args[0..count], &[_]T{}, .text),
                 .pg_sleep_until => return builtinSignature(context, n, args[0..count], &[_]T{.timestamptz}, .void),
                 .txid_current, .txid_current_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .int8),
                 .pg_current_xact_id, .pg_current_xact_id_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .xid8),
@@ -4472,6 +4527,50 @@ pub fn Binder(comptime config: types.Config) type {
             return builder.hint("To use the hypothetical-set aggregate {s}, the number of hypothetical direct arguments (here {d}) must match the number of ordering columns (here {d}).", .{ name.slice(), direct.len, key_count }).raise();
         }
 
+        /// A user ordered-set or hypothetical-set aggregate (round 2,
+        /// routines lane) whose support functions are orderedsetaggs.c's
+        /// (ordered_set_transition[_multi] and a *_final function): it runs
+        /// as that built-in algorithm. Other user ordered-set aggregates
+        /// are 0A000; .none when no user aggregate has the name.
+        fn userOrderedSet(context: *const Context, n: *const ast.Node) Error!ast.Agg {
+            const set = context.routines orelse return .none;
+            var single: [1]u32 = .{catalog.public_namespace};
+            const path = try callPath(context, n, &single);
+            const name = toName(context, n.name);
+            var named = false;
+            for (set.routines[0..set.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name.slice())) continue;
+                if (routineHidden(set, index, path, context.snapshot)) continue;
+                const def = aggregate_def.decode(routine.body.slice()) catch continue;
+                if (def.kind == 'n') continue;
+                named = true;
+                const transition = builtinName(def.transfn);
+                if (!types.same(transition, "ordered_set_transition") and !types.same(transition, "ordered_set_transition_multi")) continue;
+                const final = builtinName(def.finalfn);
+                const table = [_]struct { name: []const u8, agg: ast.Agg, hypothetical: bool }{
+                    .{ .name = "percentile_disc_final", .agg = .percentile_disc, .hypothetical = false },
+                    .{ .name = "percentile_cont_float8_final", .agg = .percentile_cont, .hypothetical = false },
+                    .{ .name = "percentile_cont_interval_final", .agg = .percentile_cont, .hypothetical = false },
+                    .{ .name = "mode_final", .agg = .mode, .hypothetical = false },
+                    .{ .name = "rank_final", .agg = .hypothetical_rank, .hypothetical = true },
+                    .{ .name = "dense_rank_final", .agg = .hypothetical_dense_rank, .hypothetical = true },
+                    .{ .name = "percent_rank_final", .agg = .hypothetical_percent_rank, .hypothetical = true },
+                    .{ .name = "cume_dist_final", .agg = .hypothetical_cume_dist, .hypothetical = true },
+                };
+                for (table) |entry| {
+                    if (types.same(final, entry.name) and entry.hypothetical == (def.kind == 'h')) return entry.agg;
+                }
+            }
+            return if (named) error.UnsupportedStatement else .none;
+        }
+
+        /// pg_proc's name of built-in function `oid` ("" if none).
+        fn builtinName(oid: u32) []const u8 {
+            if (oid == 0) return "";
+            for (catalog.builtin_callbacks) |callback| if (callback.oid == oid) return callback.name;
+            return "";
+        }
+
         /// `f(direct...) WITHIN GROUP (ORDER BY key...)` (B11, after
         /// orderedsetaggs.c): percentile_cont(float8) over float8 or interval
         /// keys, percentile_disc(float8) and mode() over any sortable key,
@@ -4481,7 +4580,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// they read grouped columns only (42803). OVER is 0A000.
         fn typeOrderedSet(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             if (n.window != none) return error.UnsupportedStatement;
-            const kind = orderedSetName(context, n);
+            var kind = orderedSetName(context, n);
+            if (kind == .none) kind = try userOrderedSet(context, n);
             if (kind == .none) {
                 if (aggregateKind(context, n) == .none) return error.UndefinedFunction;
                 return failAt(context, error.WrongObjectType, identStart(n.name)).message("{s} is not an ordered-set aggregate, so it cannot have WITHIN GROUP", .{toName(context, n.name).slice()}).raise();
@@ -4597,6 +4697,243 @@ pub fn Binder(comptime config: types.Config) type {
             n.b = none;
             n.ty = result;
             n.typmod = -1;
+            n.constant = false;
+            if (scope.saw_aggregate) |flag| flag.* = true;
+        }
+
+        /// The search path of a routine call `n` (bindRoutineCall's).
+        fn callPath(context: *const Context, n: *const ast.Node, single: *[1]u32) Error![]const u32 {
+            if (n.qualifier.len != 0) {
+                single[0] = try qualifierNamespace(context, n.qualifier);
+                return single;
+            }
+            if (context.stored_source_start != 0 and n.name.span.start >= context.stored_source_start) return single;
+            if (context.routine_path_known) return context.routine_path;
+            return if (publicLookup(context, n.name)) single else &.{};
+        }
+
+        /// A visible user aggregate (pg_proc kind 'a') named like call `n`
+        /// on its path (round 2, routines lane).
+        fn userAggregateNamed(context: *const Context, n: *const ast.Node) bool {
+            const set = context.routines orelse return false;
+            var single: [1]u32 = .{catalog.public_namespace};
+            const path = callPath(context, n, &single) catch return false;
+            if (path.len == 0) return false;
+            const name = toName(context, n.name);
+            for (set.routines[0..set.routines_end]) |*routine| {
+                if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name.slice())) continue;
+                if (std.mem.indexOfScalar(u32, path, routine.namespace) != null) return true;
+            }
+            return false;
+        }
+
+        /// How well a user aggregate's inputs take the call's arguments
+        /// (func_get_detail, positional; VARIADIC expands; "any" takes
+        /// anything, polymorphic inputs must agree): the exact-match score,
+        /// null when it is no candidate.
+        fn userAggregateMatch(routine: *const RC.Routine, arg_types: []const ast.Type, unknown: []const bool, resolver: *polymorphic.Resolver) ?usize {
+            const params = routine.arg_oids[0..routine.arg_count];
+            const variadic = routine.variadic();
+            if (variadic) {
+                if (arg_types.len < params.len) return null;
+            } else if (arg_types.len != params.len) return null;
+            var score: usize = 0;
+            resolver.* = .{};
+            for (arg_types, unknown, 0..) |ty, untyped, position| {
+                var param = params[@min(position, params.len - 1)];
+                // VARIADIC: the trailing arguments are elements.
+                if (variadic and position + 1 >= params.len) {
+                    if (param == polymorphic.anyarray) {
+                        param = polymorphic.anyelement;
+                    } else if (param == polymorphic.anycompatiblearray) {
+                        param = polymorphic.anycompatible;
+                    } else if (param != routine_catalog.any_oid) {
+                        const data = types.typeFromOid(param) orelse return null;
+                        const element = types.elementType(types.typeOfData(data)) orelse return null;
+                        param = types.typeOid(types.dataTypeOf(element));
+                    }
+                }
+                if (param == routine_catalog.any_oid) continue;
+                if (polymorphic.isPolymorphic(param)) {
+                    if (!resolver.add(param, .{ .ty = ty, .typmod = -1, .unknown = untyped or ty == .unknown })) return null;
+                    continue;
+                }
+                const data = types.typeFromOid(param) orelse return null;
+                const declared = types.typeOfData(data);
+                if (untyped or ty == .unknown) continue;
+                if (ty == declared) {
+                    score += 2;
+                    continue;
+                }
+                if (!value.castable(ty, declared, .implicit)) return null;
+            }
+            if (!resolver.consistent()) return null;
+            if (resolver.enforce() != .none) return null;
+            return score;
+        }
+
+        /// A user aggregate call (round 2, routines lane): the visible
+        /// aggregate of that name whose inputs take the arguments; they
+        /// are converted to the input types and run, with any ORDER BY
+        /// keys, through the collecting aggregate path (Exec calls the
+        /// support functions through the routine hook). n.integer is the
+        /// routine slot. `windowed`: a call with OVER, typed as a window
+        /// aggregate whose frame rows go through the same hook.
+        fn typeUserAggregate(context: *const Context, scope: *const Scope, n: *ast.Node, windowed: bool) Error!void {
+            if (!windowed and !scope.aggregates) return error.GroupingError;
+            if ((n.window != none) != windowed or n.within_group) return error.UnsupportedStatement;
+            var inner = scope.*;
+            inner.windows = false;
+            if (windowed) {
+                inner.inside_window = true;
+            } else {
+                inner.aggregates = false;
+                inner.window_error = if (scope.inside_window) error.WindowingError else error.GroupingError;
+            }
+            const set = context.routines orelse return error.UndefinedFunction;
+            var single: [1]u32 = .{catalog.public_namespace};
+            const path = try callPath(context, n, &single);
+            var arg_types: [config.routine_args]ast.Type = undefined;
+            var unknown: [config.routine_args]bool = undefined;
+            var values: [config.routine_args]u16 = undefined;
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (count == config.routine_args) return error.UndefinedFunction;
+                try typeExpr(context, &inner, item);
+                const kind = context.node(item).kind;
+                values[count] = item;
+                arg_types[count] = context.node(item).ty;
+                unknown[count] = kind == .text_literal or kind == .null_literal or context.node(item).ty == .unknown;
+                count += 1;
+            }
+            if (n.star and count != 0) return error.Syntax;
+            const name = toName(context, n.name);
+            var best: ?usize = null;
+            var best_score: usize = 0;
+            var ambiguous = false;
+            var resolver: polymorphic.Resolver = .{};
+            var best_resolver: polymorphic.Resolver = .{};
+            var ordered_named = false;
+            for (set.routines[0..set.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name.slice())) continue;
+                if (routineHidden(set, index, path, context.snapshot)) continue;
+                // An ordered-set aggregate needs WITHIN GROUP (42809).
+                const def = aggregate_def.decode(routine.body.slice()) catch continue;
+                if (def.kind != 'n') {
+                    ordered_named = true;
+                    continue;
+                }
+                const score = userAggregateMatch(routine, arg_types[0..count], unknown[0..count], &resolver) orelse continue;
+                if (best == null or score > best_score) {
+                    best = index;
+                    best_score = score;
+                    best_resolver = resolver;
+                    ambiguous = false;
+                } else if (score == best_score) ambiguous = true;
+            }
+            const chosen = best orelse {
+                if (ordered_named) return failAt(context, error.WrongObjectType, identStart(n.name)).message("WITHIN GROUP is required for ordered-set aggregate {s}", .{name.slice()}).raise();
+                return error.UndefinedFunction;
+            };
+            if (ambiguous) return error.AmbiguousFunction;
+            const routine = &set.routines[chosen];
+            // The arguments, converted to the input types; VARIADIC ones
+            // (not "any") become ARRAY[...] as in a function call.
+            var tail: u16 = none;
+            var array_node: u16 = none;
+            var element_tail: u16 = none;
+            const params = routine.arg_oids[0..routine.arg_count];
+            const variadic = routine.variadic();
+            const last_param = if (params.len != 0) params[params.len - 1] else 0;
+            n.b = none;
+            for (values[0..count], 0..) |value_id, position| {
+                const spread = variadic and position + 1 >= params.len;
+                var param = params[@min(position, params.len - 1)];
+                if (spread) {
+                    if (param == polymorphic.anyarray) {
+                        param = polymorphic.anyelement;
+                    } else if (param == polymorphic.anycompatiblearray) {
+                        param = polymorphic.anycompatible;
+                    } else if (param != routine_catalog.any_oid) {
+                        const element = types.elementType(types.typeOfData(types.typeFromOid(param) orelse return error.UndefinedFunction)) orelse return error.UndefinedFunction;
+                        param = types.typeOid(types.dataTypeOf(element));
+                    }
+                }
+                var bound = value_id;
+                if (param == routine_catalog.any_oid) {
+                    if (context.node(value_id).ty == .unknown) try coerce(context, value_id, .text);
+                } else if (polymorphic.isPolymorphic(param)) {
+                    var failure: polymorphic.Failure = .none;
+                    const resolved = best_resolver.resolve(param, &failure) orelse return error.TypeMismatch;
+                    bound = try convert(context, value_id, resolved.ty, resolved.typmod, .implicit);
+                } else {
+                    const declared = types.typeOfData(types.typeFromOid(param) orelse return error.UndefinedFunction);
+                    bound = try convert(context, value_id, declared, -1, .implicit);
+                }
+                context.node(bound).next = none;
+                if (spread and last_param != routine_catalog.any_oid) {
+                    if (array_node == none) {
+                        var array_ty: ast.Type = undefined;
+                        if (polymorphic.isPolymorphic(last_param)) {
+                            var failure: polymorphic.Failure = .none;
+                            array_ty = (best_resolver.resolve(last_param, &failure) orelse return error.TypeMismatch).ty;
+                        } else array_ty = types.typeOfData(types.typeFromOid(last_param).?);
+                        array_node = try context.pool.add(.{ .kind = .function, .func = .array_constructor, .name = n.name, .ty = array_ty, .typmod = -1, .constant = false });
+                        if (tail == none) n.b = array_node else context.node(tail).next = array_node;
+                        tail = array_node;
+                    }
+                    if (element_tail == none) context.node(array_node).b = bound else context.node(element_tail).next = bound;
+                    element_tail = bound;
+                    continue;
+                }
+                if (tail == none) n.b = bound else context.node(tail).next = bound;
+                tail = bound;
+            }
+            const value_count: usize = if (array_node != none) params.len else count;
+            // The result type.
+            var result: ast.Type = undefined;
+            var result_typmod: i32 = -1;
+            if (polymorphic.isPolymorphic(routine.return_oid)) {
+                var failure: polymorphic.Failure = .none;
+                const resolved = best_resolver.resolve(routine.return_oid, &failure) orelse return error.TypeMismatch;
+                result = resolved.ty;
+                result_typmod = resolved.typmod;
+            } else {
+                const data = types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
+                result = types.typeOfData(data);
+            }
+            if (windowed) {
+                // A window aggregate: the arguments stay in n.b, evaluated
+                // at each frame row (FILTER too).
+                if (n.c != none) {
+                    var filter_scope = inner;
+                    filter_scope.aggregates = false;
+                    try typeExpr(context, &filter_scope, n.c);
+                    try booleanArgument(context, n.c);
+                }
+                try typeWindowSpec(context, scope, &context.pool.windows[n.window]);
+                n.func = .window_call;
+                n.agg = .user;
+                n.ty = result;
+                n.typmod = result_typmod;
+                n.integer = @intCast(chosen);
+                n.constant = false;
+                return;
+            }
+            try aggregateInput(context, &inner, n, value_count);
+            if (n.c != none) {
+                inner.window_error = error.WindowingError;
+                try typeExpr(context, &inner, n.c);
+                try booleanArgument(context, n.c);
+            }
+            n.kind = .aggregate;
+            n.agg = .user;
+            n.a = n.b;
+            n.b = none;
+            n.ty = result;
+            n.typmod = result_typmod;
+            n.integer = @intCast(chosen);
             n.constant = false;
             if (scope.saw_aggregate) |flag| flag.* = true;
         }
@@ -4849,7 +5186,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Collection / ordered-set aggregates type elsewhere; as
                 // window functions they are not provided (0A000).
                 .array_agg, .string_agg, .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg,
-                .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg => return error.UnsupportedStatement,
+                .percentile_cont, .percentile_disc, .mode, .hypothetical_rank, .hypothetical_dense_rank, .hypothetical_percent_rank, .hypothetical_cume_dist, .range_agg, .range_intersect_agg, .xmlagg, .user => return error.UnsupportedStatement,
                 .none => unreachable,
             };
         }
@@ -5143,6 +5480,8 @@ pub fn Binder(comptime config: types.Config) type {
             const ranking=rankWindowName(context,n) or tile;
             const offset_window=offsetWindowName(context,n);
             const value_window=valueWindowName(context,n);
+            // A user aggregate as a window function (round 2, routines lane).
+            if(!value_window and !offset_window and !ranking and n.func==.none and aggregateKind(context,n)==.none and userAggregateNamed(context,n)) return typeUserAggregate(context,scope,n,true);
             if(value_window) {
                 try typeValueArguments(context,&inner,n);
             } else if(offset_window) {
@@ -5285,7 +5624,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.kind != .function or n.func != .routine or !n.boolean) return;
             const node_id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
             if (context.table_function == node_id) return;
-            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            const seen = try setCallSlot(context, scope, n);
             seen.* +|= 1;
         }
 
@@ -5430,7 +5769,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // json[b]_populate_record: one value of the base's type.
                     if (!JS.returnsSet(f) and JS.shape(f) == .composite) return;
                     if (!JS.returnsSet(f) or JS.shape(f) == .coldef) return error.UnsupportedStatement;
-                    const seen = scope.set_calls orelse return error.UnsupportedStatement;
+                    const seen = try setCallSlot(context, scope, n);
                     seen.* +|= 1;
                     return;
                 }
@@ -5478,7 +5817,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // Aggregate ORDER BY is not implemented for window functions;
                 // elsewhere ORDER BY needs an aggregate (42809).
                 if (n.window != none) return error.UnsupportedStatement;
-                if (aggregateKind(context, n) == .none) return error.WrongObjectType;
+                if (aggregateKind(context, n) == .none and !userAggregateNamed(context, n)) return error.WrongObjectType;
             }
             if(n.window!=none) return typeWindow(context,scope,n);
             if(valueWindowName(context,n)) {try typeValueArguments(context,scope,n);return error.WrongObjectType;}
@@ -5507,6 +5846,11 @@ pub fn Binder(comptime config: types.Config) type {
             const agg = aggregateKind(context, n);
             if (agg != .none) {
                 try typeAggregate(context, scope, n, agg);
+                return outerLevelAggregate(context, scope, n);
+            }
+            // A user aggregate (round 2, routines lane).
+            if (n.func == .none and userAggregateNamed(context, n)) {
+                try typeUserAggregate(context, scope, n, false);
                 return outerLevelAggregate(context, scope, n);
             }
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
@@ -6088,7 +6432,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr => {
                     if (ast.setFunction(n.func)) {
                         // Only inside a select-list target (exec expands it).
-                        const seen = scope.set_calls orelse return error.UnsupportedStatement;
+                        const seen = try setCallSlot(context, scope, n);
                         seen.* +|= 1;
                     }
                     try typeRegexFunction(context, n, count);
@@ -6097,7 +6441,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => try typeTextSearchUtility(context, n, count),
                 .json_query_function, .is_json, .json_constructor => return error.UnsupportedStatement, // bound before the arguments
                 .jsonb_path_query => {
-                    const seen = scope.set_calls orelse return error.UnsupportedStatement;
+                    const seen = try setCallSlot(context, scope, n);
                     seen.* +|= 1;
                     try typeJsonFunction(context, n, count);
                 },
@@ -9109,6 +9453,208 @@ pub fn Binder(comptime config: types.Config) type {
             return err;
         }
 
+        // ---- user operators (round 2, routines lane) ----------------------
+
+        /// The text of a user operator node (`n.text`: its name in the
+        /// statement, one past its start).
+        fn userOperatorName(context: *const Context, n: *const ast.Node) []const u8 {
+            if (n.text.start == 0 or n.text.start - 1 + n.text.len > context.source.len) return "";
+            return context.source[n.text.start - 1 ..][0..n.text.len];
+        }
+
+        /// The pg_type OID of a typed operand (pg_typeof's rules).
+        fn operandOid(context: *const Context, id: u16) u32 {
+            const operand = context.node(id);
+            if (operand.nominal != 0) return operand.nominal;
+            if (operand.ty == .unknown) return 705;
+            if (types.enumType(operand.ty) and outputTypmod(context, id) > 0)
+                return @as(u32, @intCast(outputTypmod(context, id))) + @intFromBool(operand.ty != .enum_value);
+            return types.typeOid(types.dataTypeOf(operand.ty));
+        }
+
+        /// How a declared operator input takes an operand: 2 exact, 1 an
+        /// unknown literal, 0 an implicit coercion, null not at all.
+        fn operatorInputScore(context: *const Context, declared: u32, operand: u32, operand_ty: ast.Type) ?u8 {
+            if (declared == operand) return 2;
+            if (operand == 705) return 1;
+            const typed = routineValueType(context, declared, -1) orelse return null;
+            if (typed.scalarUser()) return null;
+            if (value.castable(operand_ty, typed.ty, .implicit)) return 0;
+            return null;
+        }
+
+        /// A built-in operator symbol's ast.Op (the forms an operator's
+        /// function may be bound as).
+        fn builtinOperatorOp(name: []const u8, unary: bool) ?ast.Op {
+            const table = [_]struct { []const u8, ast.Op }{
+                .{ "=", .eq }, .{ "<>", .ne }, .{ "<", .lt }, .{ "<=", .le }, .{ ">", .gt }, .{ ">=", .ge },
+                .{ "+", .add }, .{ "-", .sub }, .{ "*", .mul }, .{ "/", .div }, .{ "%", .mod },
+            };
+            if (unary) {
+                if (std.mem.eql(u8, name, "-")) return .neg;
+                if (std.mem.eql(u8, name, "+")) return .pos;
+                return null;
+            }
+            for (table) |entry| if (std.mem.eql(u8, entry[0], name)) return entry[1];
+            return null;
+        }
+
+        /// A user operator (CREATE OPERATOR; round 2, routines lane):
+        /// oper_select_candidate over the visible operators of the name on
+        /// the search path (exact inputs first, then unknown literals, then
+        /// implicit coercions); the node becomes a call of its function.
+        fn typeUserOperator(context: *const Context, scope: *const Scope, id: u16) Error!void {
+            const n = context.node(id);
+            const binary = n.kind == .binary;
+            try typeExpr(context, scope, n.a);
+            if (binary) try typeExpr(context, scope, n.b);
+            const name = userOperatorName(context, n);
+            const left_id: u16 = if (binary) n.a else none;
+            const right_id: u16 = if (binary) n.b else n.a;
+            const left_oid: u32 = if (binary) operandOid(context, left_id) else 0;
+            const right_oid = operandOid(context, right_id);
+            const objects = compositeCatalog(context) orelse return userOperatorMissing(context, n, left_oid, right_oid);
+            var single: [1]u32 = .{catalog.public_namespace};
+            // OPERATOR(schema.op): only that schema.
+            if (n.qualifier.len != 0) single[0] = try qualifierNamespace(context, n.qualifier);
+            const path: []const u32 = if (n.qualifier.len != 0 or !context.routine_path_known) &single else context.routine_path;
+            var best: ?usize = null;
+            var best_score: u32 = 0;
+            var best_rank: usize = 0;
+            var ties: usize = 0;
+            for (&objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or !catalog_objects.Objects(config).visible(o, context.snapshot)) continue;
+                if (!std.mem.eql(u8, o.name.slice(), name)) continue;
+                const rank = std.mem.indexOfScalar(u32, path, o.target) orelse continue;
+                if ((o.grantee != 0) != binary) continue;
+                var score: u32 = 0;
+                if (binary) score += @as(u32, operatorInputScore(context, o.grantee, left_oid, context.node(left_id).ty) orelse continue) * 4;
+                score += operatorInputScore(context, @bitCast(o.sub), right_oid, context.node(right_id).ty) orelse continue;
+                // An earlier schema's operator of the same inputs hides it.
+                if (best) |chosen| {
+                    const other = &objects.items[chosen];
+                    if (other.grantee == o.grantee and other.sub == o.sub) {
+                        if (rank < best_rank) {
+                            best = index;
+                            best_rank = rank;
+                        }
+                        continue;
+                    }
+                }
+                if (best == null or score > best_score) {
+                    best = index;
+                    best_score = score;
+                    best_rank = rank;
+                    ties = 0;
+                } else if (score == best_score) ties += 1;
+            }
+            const chosen = best orelse return userOperatorMissing(context, n, left_oid, right_oid);
+            var signature_buffer: [256]u8 = undefined;
+            if (ties != 0) {
+                _ = failAt(context, error.AmbiguousFunction, n.text.start - 1).message("operator is not unique: {s}", .{operatorSignature(name, left_oid, right_oid, &signature_buffer)})
+                    .hint("Could not choose a best candidate operator. You might need to add explicit type casts.", .{});
+                return error.AmbiguousFunction;
+            }
+            const o = &objects.items[chosen];
+            const info = catalog_objects.decodeOperatorInfo(o.textSlice()) orelse catalog_objects.OperatorInfo{};
+            if (info.code == 0) {
+                _ = failAt(context, error.UndefinedFunction, n.text.start - 1).message("operator is only a shell: {s}", .{operatorSignature(name, o.grantee, @bitCast(o.sub), &signature_buffer)});
+                return error.UndefinedFunction;
+            }
+            const declared = [2]u32{ o.grantee, @bitCast(o.sub) };
+            const operands = [2]u16{ left_id, right_id };
+            const first: usize = if (binary) 0 else 1;
+            // A user function.
+            if (context.routines) |set| if (set.routineByOid(info.code, context.snapshot)) |index| {
+                const routine = &set.routines[index];
+                if (polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count]) or routine.retset) return error.UnsupportedStatement;
+                var head: u16 = none;
+                var tail: u16 = none;
+                for (first..2) |position| {
+                    const typed = routineValueType(context, declared[position], -1) orelse return error.UndefinedFunction;
+                    const bound = if (typed.scalarUser()) try userArgument(context, operands[position], &typed) else try convert(context, operands[position], typed.ty, -1, .implicit);
+                    context.node(bound).next = none;
+                    if (tail == none) head = bound else context.node(tail).next = bound;
+                    tail = bound;
+                }
+                const returned = routineValueType(context, routine.return_oid, routine.return_typmod) orelse return error.UnsupportedStatement;
+                n.kind = .function;
+                n.func = .routine;
+                n.integer = @intCast(index);
+                n.a = none;
+                n.b = head;
+                n.c = none;
+                n.name = .{};
+                n.ty = returned.ty;
+                n.typmod = if (returned.scalarUser()) returned.typmod else routine.return_typmod;
+                if (returned.scalarUser()) {
+                    n.nominal = returned.domain;
+                    n.nominal_array = returned.kind == .domain_array;
+                }
+                n.symmetric = false;
+                n.boolean = false;
+                n.constant = false;
+                return;
+            };
+            // A built-in operator's function: that operator.
+            for (operator_catalog.functions) |op| if (op.function_oid == info.code) {
+                const which = builtinOperatorOp(op.name, op.left == 0) orelse return error.UnsupportedStatement;
+                for (first..2) |position| {
+                    const typed = routineValueType(context, declared[position], -1) orelse return error.UndefinedFunction;
+                    const bound = try convert(context, operands[position], typed.ty, -1, .implicit);
+                    if (position == 0) n.a = bound else if (binary) n.b = bound else n.a = bound;
+                }
+                n.op = which;
+                return typeExpr(context, scope, id);
+            };
+            // Another built-in function, by name.
+            for (catalog.builtin_callbacks) |callback| if (callback.oid == info.code) {
+                const func = builtinFunction(callback.name);
+                if (func == .none) return error.UnsupportedStatement;
+                var head: u16 = none;
+                var tail: u16 = none;
+                for (first..2) |position| {
+                    const typed = routineValueType(context, declared[position], -1) orelse return error.UndefinedFunction;
+                    const bound = try convert(context, operands[position], typed.ty, -1, .implicit);
+                    context.node(bound).next = none;
+                    if (tail == none) head = bound else context.node(tail).next = bound;
+                    tail = bound;
+                }
+                n.kind = .function;
+                n.func = func;
+                n.a = none;
+                n.b = head;
+                n.name = .{};
+                return typeExpr(context, scope, id);
+            };
+            return error.UnsupportedStatement;
+        }
+
+        /// op_signature_string.
+        fn operatorSignature(name: []const u8, left: u32, right: u32, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            if (left != 0) writer.print("{s} ", .{operandTypeName(left)}) catch {};
+            writer.print("{s} {s}", .{ name, operandTypeName(right) }) catch {};
+            return out[0..writer.end];
+        }
+
+        fn operandTypeName(oid: u32) []const u8 {
+            if (oid == 705) return "unknown";
+            if (types.typeFromOid(oid)) |data| return types.sqlTypeName(data);
+            return types.regtypeName(oid) orelse "-";
+        }
+
+        /// op_error's 42883 for a user operator name no operator takes.
+        fn userOperatorMissing(context: *const Context, n: *const ast.Node, left: u32, right: u32) Error {
+            const name = userOperatorName(context, n);
+            var signature_buffer: [256]u8 = undefined;
+            const builder = failAt(context, error.UndefinedFunction, n.text.start - 1).message("operator does not exist: {s}", .{operatorSignature(name, left, right, &signature_buffer)});
+            if (left != 0) {
+                _ = builder.hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
+            } else _ = builder.hint("No operator matches the given name and argument type. You might need to add an explicit type cast.", .{});
+            return error.UndefinedFunction;
+        }
+
         /// format_type_be's name of a bound type (`unknown` for an untyped
         /// literal).
         fn typeDisplayName(ty: ast.Type) []const u8 {
@@ -9441,6 +9987,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .aggregate => n.constant = false,
                 .scalar_subquery, .exists_subquery, .in_subquery => try typeSubquery(context, scope, n),
                 .unary => {
+                    if (n.op == .user_operator) return typeUserOperator(context, scope, id);
                     try typeExpr(context, scope, n.a);
                     const ty = context.node(n.a).ty;
                     if (ty == .mysql_bigint_unsigned) {
@@ -9476,6 +10023,7 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = isConstant(context, n.a);
                 },
                 .binary => {
+                    if (n.op == .user_operator) return typeUserOperator(context, scope, id);
                     if (rowWise(context, n)) return bindRowCompare(context, scope, id);
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
@@ -9488,6 +10036,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (try geometryOperator(context, n)) return;
                     if (try multirangeOperator(context, n)) return;
                     switch (n.op) {
+                        .user_operator => unreachable,
                         .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct => {
                             try comparable(context, &n.a, &n.b);
                             // xid has only = and <> (modular arithmetic).
@@ -11667,6 +12216,7 @@ pub fn Binder(comptime config: types.Config) type {
             var out: Returning = .{ .output = list.output };
             if (list.targets.len == 0) return out;
             var scope = tableScope(context, index);
+            scope.srf_clause = .returning;
             if (table_alias) |name| {
                 scope.rels[0].name = toName(context, name);
                 scope.rels[0].aliased = true;
@@ -12255,6 +12805,23 @@ pub fn Binder(comptime config: types.Config) type {
                     const current = context.node(link.*);
                     if (current.kind == .column and current.star and current.qualifier.len != 0) {
                         const next = current.next;
+                        // `row(new.*)` / `row(v.*)`: a routine variable's
+                        // fields (round 2, routines lane).
+                        if (try variableStar(context, scope, current)) |star| {
+                            if (star.count == 0) {
+                                link.* = next;
+                                continue;
+                            }
+                            var last: u16 = none;
+                            for (0..star.count) |index| {
+                                const field_id = try variableStarItem(context, star, index);
+                                if (last == none) link.* = field_id else context.node(last).next = field_id;
+                                last = field_id;
+                            }
+                            context.node(last).next = next;
+                            link = &context.node(last).next;
+                            continue;
+                        }
                         try bindStarRow(context, scope, current);
                         const first = current.b;
                         if (first == none) {
@@ -13279,7 +13846,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindSelect(context: *const Context, select: *const Ast.Select) Error!Select {
-            const scope = try scopeFor(context, select.from);
+            var scope = try scopeFor(context, select.from);
             // FOR ... OF names a FROM item (42P01 otherwise; single-table locking).
             if (select.lock.strength != .none and select.lock.of_set) {
                 if (scope.rel_count == 0) return error.TableNotFound;
@@ -13354,7 +13921,9 @@ pub fn Binder(comptime config: types.Config) type {
                     out.non_null_columns.set(out.count);
                 out.count += 1;
             }
+            scope.srf_clause = .where;
             out.where = try bindWhere(context, &scope, select.where);
+            scope.srf_clause = .none;
             if (out.table) |index| out.key = primaryKey(context, &context.tables[index], out.where);
             for (select.order[0..select.order_count]) |*key| {
                 var id = key.expr;
@@ -13680,6 +14249,8 @@ pub fn Binder(comptime config: types.Config) type {
             var candidate: RC.Match = undefined;
             for (set.routines[0..set.routines_end], 0..) |*routine, index| {
                 if (!routine.live or !routine.stamp.visible(context.snapshot)) continue;
+                // Aggregates are bound as aggregates (round 2).
+                if (routine.kind == 'a') continue;
                 if (!types.same(routine.name.slice(), name.slice())) continue;
                 if (routineHidden(set, index, path, context.snapshot)) continue;
                 const param_count = RC.callParams(routine, false, &params);
@@ -13714,11 +14285,34 @@ pub fn Binder(comptime config: types.Config) type {
             // A domain or enum result (B11 wave 6, domain-routines lane):
             // the domain's value type and typmod (RowDescription reports
             // them; pg_typeof names the domain), an enum's own type.
-            const returned = routineValueType(context, routine.return_oid, routine.return_typmod);
+            // Polymorphic signatures (round 2, routines lane): resolve the
+            // inputs' and the result's concrete types from the arguments.
+            const poly = polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count]);
+            var resolver: polymorphic.Resolver = .{};
+            if (poly) {
+                const chosen_count = RC.callParams(routine, false, &params);
+                for (params[0..chosen_count], 0..) |param, param_at| {
+                    if (!polymorphic.isPolymorphic(param.oid)) continue;
+                    const slot = best_match.slots[param_at];
+                    if (slot == RC.default_slot) continue;
+                    if (slot == RC.expanded_slot) {
+                        const element: u32 = if (param.oid == polymorphic.anyarray) polymorphic.anyelement else polymorphic.anycompatible;
+                        for (supplied[best_match.expand_from..count]) |arg| _ = resolver.add(element, RC.polyArg(arg));
+                    } else _ = resolver.add(param.oid, RC.polyArg(supplied[slot]));
+                }
+                resolver.noteResult(routine.return_oid);
+                for (routine.out_oids[0..routine.out_count]) |oid| resolver.noteResult(oid);
+                _ = resolver.consistent();
+                const failure = resolver.enforce();
+                if (failure != .none) return polyFailure(context, &resolver, failure);
+            }
+            var poly_returned: ?routine_types.ValueType = null;
+            if (poly and polymorphic.isPolymorphic(routine.return_oid)) poly_returned = try polyValueType(context, &resolver, routine.return_oid);
+            const returned = poly_returned orelse routineValueType(context, routine.return_oid, routine.return_typmod);
             const scalar_user = if (returned) |typed| typed.scalarUser() else false;
-            const composite_result = RC.userTypeOid(routine.return_oid) and !scalar_user;
+            const composite_result = (RC.userTypeOid(routine.return_oid) or (poly_returned != null and poly_returned.?.ty == .record)) and !scalar_user;
             const record_result = !from and (routine.return_oid == routine_catalog.record_oid or composite_result);
-            const result: types.DataType = if (routine.return_oid == routine_catalog.record_oid) (if (from) .text else .record) else if (composite_result) .record else if (scalar_user) types.dataTypeOf(returned.?.ty) else types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
+            const result: types.DataType = if (routine.return_oid == routine_catalog.record_oid) (if (from) .text else .record) else if (composite_result) .record else if (scalar_user or poly_returned != null) types.dataTypeOf(returned.?.ty) else types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
             // A void routine's value is the void type (B11 wave 5): NULL from
             // a SQL body, an empty value from PL/pgSQL, as in PostgreSQL.
             // One bound argument per input, in parameter order: converted
@@ -13727,7 +14321,7 @@ pub fn Binder(comptime config: types.Config) type {
             var head: u16 = none;
             var tail: u16 = none;
             for (0..routine.arg_count) |input| {
-                const typed = routineValueType(context, routine.arg_oids[input], -1) orelse return error.UndefinedFunction;
+                const typed = if (poly and polymorphic.isPolymorphic(routine.arg_oids[input])) try polyValueType(context, &resolver, routine.arg_oids[input]) else routineValueType(context, routine.arg_oids[input], -1) orelse return error.UndefinedFunction;
                 const to = typed.ty;
                 const slot = best_match.slots[input];
                 const bound: u16 = if (slot == RC.default_slot)
@@ -13759,7 +14353,11 @@ pub fn Binder(comptime config: types.Config) type {
             n.func = .routine;
             n.integer = @intCast(chosen);
             n.ty = types.typeOfData(result);
-            n.typmod = if (result == .record) (if (composite_result) @as(i32, @intCast(routine.return_oid)) else -1) else if (scalar_user) returned.?.typmod else routine.return_typmod;
+            n.typmod = if (poly_returned) |typed| typed.typmod else if (result == .record) (if (composite_result) @as(i32, @intCast(routine.return_oid)) else -1) else if (scalar_user) returned.?.typmod else routine.return_typmod;
+            // The routine hook binds a polymorphic body with the arguments'
+            // types (Node.symmetric marks such a call; it is BETWEEN's flag
+            // and unused by function nodes).
+            n.symmetric = poly;
             if (scalar_user and !from) {
                 n.nominal = returned.?.domain;
                 n.nominal_array = returned.?.kind == .domain_array;
@@ -13772,6 +14370,8 @@ pub fn Binder(comptime config: types.Config) type {
             // A record result runs through the routine hook too (an inlined
             // body yields one column).
             if (record_result) return;
+            // A polymorphic body is bound per call by the routine hook.
+            if (poly) return;
             for (context.inline_calls) |entry| {
                 if (entry.node == node_id and entry.routine == chosen) {
                     n.c = try bindInlineBody(context, routine, entry, from);
@@ -13780,7 +14380,38 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
-        /// The value type of routine signature type `oid` (B11 wave 6,
+        /// The concrete value type of polymorphic signature type `oid`
+        /// (round 2, routines lane).
+        fn polyValueType(context: *const Context, resolver: *const polymorphic.Resolver, oid: u32) Error!routine_types.ValueType {
+            var failure: polymorphic.Failure = .none;
+            const resolved = resolver.resolve(oid, &failure) orelse return polyFailure(context, resolver, if (failure == .none) .unknown_family1 else failure);
+            return polymorphic.valueType(resolved);
+        }
+
+        /// The resolver of a bound polymorphic call: its arguments are
+        /// one per input, already of the resolved types.
+        fn callResolver(context: *const Context, routine: *const RC.Routine, call: *const ast.Node) polymorphic.Resolver {
+            var args: [config.routine_args]polymorphic.Arg = @splat(.{});
+            var item = call.b;
+            var position: usize = 0;
+            while (item != none and position < routine.arg_count) : ({
+                item = context.node(item).next;
+                position += 1;
+            }) {
+                const arg = context.node(item);
+                args[position] = polymorphic.known(arg.ty, arg.typmod);
+            }
+            return polymorphic.fromInputs(routine.arg_oids[0..position], args[0..position]);
+        }
+
+        noinline fn polyFailure(context: *const Context, resolver: *const polymorphic.Resolver, failure: polymorphic.Failure) Error {
+            return switch (failure) {
+                .no_array, .no_range, .no_multirange => fail(context, error.UndefinedObject).message("{s} {s}", .{ polymorphic.failureMessage(failure), typeDisplayName(resolver.failedElement()) }).raise(),
+                else => fail(context, error.TypeMismatch).message("{s}", .{polymorphic.failureMessage(failure)}).raise(),
+            };
+        }
+
+        /// The value type of the routine signature type `oid` (B11 wave 6,
         /// domain-routines lane): a domain's value type and typmod with the
         /// domain, an enum's own type, a composite type's record.
         fn routineValueType(context: *const Context, oid: u32, typmod: i32) ?routine_types.ValueType {
@@ -14398,6 +15029,21 @@ pub fn Binder(comptime config: types.Config) type {
                     return bindWholeRow(context, scope, n, s, level, index);
                 }
             }
+            // `new.*` / `v.*` of a routine variable in an expression: a row
+            // of its fields (round 2, routines lane).
+            if (try variableStar(context, scope, n)) |star| {
+                var head: u16 = none;
+                var last: u16 = none;
+                for (0..star.count) |index| {
+                    const field_id = try variableStarItem(context, star, index);
+                    if (last == none) head = field_id else context.node(last).next = field_id;
+                    last = field_id;
+                }
+                const next = n.next;
+                const name = n.name;
+                n.* = .{ .kind = .row_constructor, .b = head, .next = next, .name = name };
+                return bindRecordValue(context, scope, nodeIndex(context, n));
+            }
             return error.TableNotFound;
         }
 
@@ -14790,7 +15436,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindValuesBlock(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
             const id = try newPlan(context);
-            var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env };
+            var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .srf_clause = .values };
             const width = q.count;
             var targets: [config.columns]ast.Type = @splat(.unknown);
             var typmods: [config.columns]i32 = @splat(-1);
@@ -15344,6 +15990,7 @@ pub fn Binder(comptime config: types.Config) type {
                 inner.aggregates = false;
                 inner.windows = false;
                 inner.saw_aggregate = null;
+                inner.srf_clause = if (is_limit) .limit else .offset;
                 try typeExpr(context, &inner, id);
                 if (referencesLevel(context, id, 0)) return error.InvalidColumnReference;
                 // A correlated sublink would need this level's row (0A000).
@@ -15814,7 +16461,8 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn registerAgg(context: *const Context, p: *Plan, id: u16) Error!usize {
             const n = context.node(id);
-            const variant: u8 = if (jsonAggregate(n.agg)) @intCast(n.integer & 3) else 0;
+            // A user aggregate's variant is its routine slot (round 2).
+            const variant: u8 = if (jsonAggregate(n.agg)) @intCast(n.integer & 3) else if (n.agg == .user) @intCast(n.integer) else 0;
             for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
                 if (agg.kind == n.agg and agg.variant == variant and agg.distinct == n.distinct and sameExpr(context, agg.arg, n.a) and sameExpr(context, agg.filter, n.c)) return index;
             }
@@ -17201,11 +17849,12 @@ pub fn Binder(comptime config: types.Config) type {
         /// after the function, or the table alias; ORDINALITY adds a bigint
         /// `ordinality` column.
         fn bindTableFunction(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
+            if (context.node(item.function).next != none) return bindRowsFrom(context, scope, item, env);
             if (context.node(item.function).func == .json_table) return bindJsonTable(context, scope, item, env);
             if (context.node(item.function).func == .xmltable) return bindXmlTable(context, scope, item, env);
             const plans = plansOf(context);
             const id = try newPlan(context);
-            var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
+            var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env, .srf_clause = .from };
             const call = context.node(item.function);
             if (call.window != none) return error.WindowingError;
             const name = toName(context, item.name);
@@ -17438,6 +18087,68 @@ pub fn Binder(comptime config: types.Config) type {
             return id;
         }
 
+        /// ROWS FROM with several functions (nodeFunctionscan): each binds
+        /// as a function in FROM of its own; the plan's columns are theirs
+        /// in order, then ORDINALITY.
+        fn bindRowsFrom(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
+            const plans = plansOf(context);
+            var children: [rows_from_functions]u16 = undefined;
+            var count: usize = 0;
+            var call = item.function;
+            while (call != none) {
+                const next = context.node(call).next;
+                context.node(call).next = none;
+                if (count == children.len) return overList(context, "functions of a ROWS FROM", children.len, error.StatementTooComplex);
+                var single = item.*;
+                single.function = call;
+                single.name = context.node(call).name;
+                if (call != item.function) single.schema = if (context.node(call).qualifier.len != 0) context.node(call).qualifier else null;
+                single.ordinality = false;
+                single.alias = null;
+                single.column_aliases = none;
+                children[count] = try bindTableFunction(context, scope, &single, env);
+                count += 1;
+                call = next;
+            }
+            const id = try newPlan(context);
+            const p = &plans.items[id];
+            var head: u16 = none;
+            var tail: u16 = none;
+            var column: usize = 0;
+            for (children[0..count]) |child_id| {
+                const marker = try context.pool.add(.{ .kind = .int_literal, .integer = child_id, .ty = .int4 });
+                if (tail == none) head = marker else context.node(tail).next = marker;
+                tail = marker;
+                const child = &plans.items[child_id];
+                try roomColumns(context, p, column + child.count + 1);
+                for (0..child.count) |position| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = child.tys[position], .typmod = child.typmods[position], .constant = true });
+                    p.names[column] = child.names[position];
+                    p.tys[column] = child.tys[position];
+                    p.typmods[column] = child.typmods[position];
+                    column += 1;
+                }
+                inheritOuter(p, child);
+            }
+            p.function = head;
+            p.series = .rows_from;
+            p.ordinality = item.ordinality;
+            p.count = column;
+            if (item.ordinality) {
+                try roomColumns(context, p, column + 1);
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
+                p.names[column] = literalName("ordinality");
+                p.tys[column] = .int8;
+                p.typmods[column] = -1;
+                p.count += 1;
+            }
+            p.width = p.count;
+            return id;
+        }
+
+        /// The functions one ROWS FROM zips (a stack array of plan ids).
+        pub const rows_from_functions = 16;
+
         /// A user routine's FROM plan (B11 wave 4): its result columns are
         /// the OUT / TABLE parameters (named after them), else one column
         /// named after the function (or the table alias); ORDINALITY adds
@@ -17465,10 +18176,15 @@ pub fn Binder(comptime config: types.Config) type {
             } else {
                 const columns: usize = if (routine.out_count != 0) routine.out_count else 1;
                 try roomColumns(context, p, columns + @intFromBool(item.ordinality));
+                // Polymorphic result columns (round 2): resolved from the
+                // bound (converted) arguments.
+                var resolver: polymorphic.Resolver = .{};
+                const poly = polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count]);
+                if (poly) resolver = callResolver(context, routine, context.node(item.function));
                 for (0..columns) |column| {
                     const oid = if (routine.out_count != 0) routine.out_oids[column] else routine.return_oid;
                     const typmod = if (routine.out_count != 0) routine.out_typmods[column] else routine.return_typmod;
-                    const typed = routineValueType(context, oid, typmod) orelse return error.UnsupportedStatement;
+                    const typed = if (poly and polymorphic.isPolymorphic(oid)) try polyValueType(context, &resolver, oid) else routineValueType(context, oid, typmod) orelse return error.UnsupportedStatement;
                     p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = typed.ty, .typmod = typed.typmod, .constant = true });
                     p.tys[column] = typed.ty;
                     p.typmods[column] = typed.typmod;
@@ -17691,7 +18407,11 @@ pub fn Binder(comptime config: types.Config) type {
                 on = try bindNaturalClause(context, scope, item, k, last);
             } else if (item.using.len != 0) {
                 on = try bindUsingClause(context, scope, item, k, last);
-            } else if (item.on != none) on = try bindCondition(context, scope, item.on, .join_condition);
+            } else if (item.on != none) {
+                scope.srf_clause = .join;
+                defer scope.srf_clause = .none;
+                on = try bindCondition(context, scope, item.on, .join_condition);
+            }
             p.sources[k].on = on;
             if (p.sources[k].table) |table| if ((item.join == .inner or item.join == .left) and last == k and !p.general_join) {
                 p.sources[k].probe = joinProbe(context, table, on, k);
@@ -18354,7 +19074,7 @@ pub fn Binder(comptime config: types.Config) type {
                     scope.set_calls = null;
                     if (star_calls != 0) {
                         if (q.lock.strength != .none) return lockingRefused(context, q.lock.strength, "is not allowed with set-returning functions in the target list");
-                        try collectSetCalls(context, context.node(target.expr).a, p, false);
+                        try collectSetCalls(context, context.node(target.expr).a, p, .none);
                         if (p.unnest_column == none) p.unnest_column = @intCast(p.count);
                     }
                     for (0..width) |index| try addTarget(context, p, try recordStarField(context, &scope, target.expr, index), try recordStarName(context, &scope, target.expr, index));
@@ -18367,7 +19087,7 @@ pub fn Binder(comptime config: types.Config) type {
                 scope.set_calls = null;
                 if (set_calls != 0) {
                     if (q.lock.strength != .none) return lockingRefused(context, q.lock.strength, "is not allowed with set-returning functions in the target list");
-                    try collectSetCalls(context, target.expr, p, false);
+                    try collectSetCalls(context, target.expr, p, .none);
                     if (p.unnest_column == none) p.unnest_column = @intCast(p.count);
                 }
                 const name = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
@@ -18381,6 +19101,7 @@ pub fn Binder(comptime config: types.Config) type {
                 where_scope.windows = false;
                 where_scope.saw_aggregate = null;
                 where_scope.set_calls = null;
+                where_scope.srf_clause = .where;
                 p.where = try bindWhere(context, &where_scope, q.where);
             }
             if (p.source_count == 1 and !p.general_join and p.sources[0].sample_method == 0 and !p.sources[0].lateral) if (p.sources[0].table) |table| {
@@ -18396,6 +19117,8 @@ pub fn Binder(comptime config: types.Config) type {
                 scope.windows=false;
                 scope.clause = .having;
                 defer scope.clause = .none;
+                scope.srf_clause = .having;
+                defer scope.srf_clause = .none;
                 try typeExpr(context, &scope, q.having);
                 try booleanArgument(context, q.having);
                 p.having = q.having;
@@ -18828,6 +19551,27 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     win.deferred_arg=try cloneTree(context,n.b);
                     try lowerWindowTree(context,p,input,win.deferred_arg);
+                } else if(win.kind==.aggregate and n.agg==.user) {
+                    // A user aggregate (round 2, routines lane): its
+                    // arguments and FILTER evaluated at each frame row, the
+                    // routine slot in the aggregate's variant.
+                    win.offset_repeatable=repeatableWindowInput(context,n.c) and repeatableFrameInput(context,spec.start.offset) and repeatableFrameInput(context,spec.end.offset);
+                    var item=n.b;var last:u16=none;
+                    while(item!=none) : (item=context.node(item).next) {
+                        win.offset_repeatable=win.offset_repeatable and repeatableWindowInput(context,item);
+                        const cloned=try cloneTree(context,item);context.node(cloned).next=none;
+                        try lowerWindowTree(context,p,input,cloned);
+                        if(last==none) win.deferred_arg=cloned else context.node(last).next=cloned;
+                        last=cloned;
+                    }
+                    win.aggregate=.{.kind=.user,.arg=none,.filter=none,.distinct=false,.arg_ty=if(n.b==none) .unknown else context.node(n.b).ty,.ty=n.ty,.variant=@intCast(n.integer),.typmod=n.typmod};
+                    if(n.c!=none) {win.deferred_filter=try cloneTree(context,n.c);try lowerWindowTree(context,p,input,win.deferred_filter);}
+                    switch(win.frame) {
+                        .full=>{win.frame=.rows;win.start=.{.kind=.unbounded_preceding};win.end=.{.kind=.unbounded_following};},
+                        .rows_prefix=>{win.frame=.rows;win.start=.{.kind=.unbounded_preceding};win.end=.{.kind=.current_row};},
+                        .default=>{if(spec.order_count==0){win.frame=.rows;win.end=.{.kind=.unbounded_following};}else win.frame=.range;},
+                        else=>{},
+                    }
                 } else if(win.kind==.aggregate and (n.agg==.array_agg or n.agg==.string_agg)) {
                     // B11 wave 4: array_agg / string_agg over the frame rows,
                     // evaluated lazily; every frame uses the bounded resolver.
@@ -19971,7 +20715,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // Where the value starts, before typing rewrites it
                         // (a `v.*` becomes its row).
                         const start = expressionStart(context, assigned);
+                        scope.srf_clause = .update;
                         try typeExpr(context, &scope, assigned);
+                        scope.srf_clause = .none;
                         out.values[column] = assignment(context, assigned, &entry.columns[column]) catch |err| {
                             if (start) |offset| if (context.report) |report| {
                                 if (report.describes(err) and report.position == 0 and !(context.stored_source_start != 0 and offset >= context.stored_source_start)) report.at(offset);

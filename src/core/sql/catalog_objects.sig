@@ -87,6 +87,11 @@ pub const class_collation: u32 = 3456;
 pub const class_rewrite: u32 = 2618;
 /// pg_event_trigger (COMMENT ON EVENT TRIGGER).
 pub const class_event_trigger: u32 = event_trigger.class_oid;
+/// pg_proc and pg_trigger (COMMENT ON FUNCTION / TRIGGER, round 2).
+pub const class_proc: u32 = 1255;
+pub const class_trigger: u32 = 2620;
+/// pg_operator (round 2, routines lane: user operators).
+pub const class_operator: u32 = 2617;
 pub const large_object_privileges = priv_select | priv_update;
 /// The owner has implicit SELECT and UPDATE until an ACL is materialized.
 pub const large_object_explicit_acl: u32 = 1 << 31;
@@ -161,7 +166,70 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// and evtenabled in `flags` (event_trigger.packFlags) and the WHEN
     /// TAG IN list in text (upper case, comma separated).
     event_trigger = 122,
+    /// A user operator (pg_operator row; round 2, routines lane): name,
+    /// namespace (`target`), owner, left type (`grantee`, 0 prefix),
+    /// right type (`sub`), result type (`flags`, 0 for a shell),
+    /// grant_flags bit 0 oprcanmerge, bit 1 oprcanhash, and text the
+    /// OperatorInfo OIDs.
+    operator = 130,
+    /// Members of a user operator family (pg_amop / pg_amproc; round 2,
+    /// routines lane): family (`target`), left type (`grantee`), right
+    /// type (`sub`), strategy / support number (`flags`); an operator's
+    /// grant_flags bit 0 FOR ORDER BY, text its operator and sort family
+    /// OIDs, a function's text its OID.
+    amop = 131,
+    amproc = 132,
     _ };
+
+pub fn encodeMember(words: []const u32, out: []u8) usize {
+    for (words, 0..) |word, index| std.mem.writeInt(u32, out[index * 4 ..][0..4], word, .little);
+    return words.len * 4;
+}
+
+pub fn memberWord(bytes: []const u8, index: usize) u32 {
+    return std.mem.readInt(u32, bytes[index * 4 ..][0..4], .little);
+}
+
+/// pg_operator's function links of a user operator (Object text).
+pub const OperatorInfo = struct { code: u32 = 0, commutator: u32 = 0, negator: u32 = 0, restrict: u32 = 0, join: u32 = 0 };
+pub const operator_info_bytes: usize = 20;
+pub const operator_merges: u32 = 1;
+pub const operator_hashes: u32 = 2;
+
+pub fn encodeOperatorInfo(info: OperatorInfo, out: *[operator_info_bytes]u8) void {
+    const words = [_]u32{ info.code, info.commutator, info.negator, info.restrict, info.join };
+    for (words, 0..) |word, index| std.mem.writeInt(u32, out[index * 4 ..][0..4], word, .little);
+}
+
+pub fn decodeOperatorInfo(bytes: []const u8) ?OperatorInfo {
+    if (bytes.len != operator_info_bytes) return null;
+    return .{
+        .code = std.mem.readInt(u32, bytes[0..4], .little),
+        .commutator = std.mem.readInt(u32, bytes[4..8], .little),
+        .negator = std.mem.readInt(u32, bytes[8..12], .little),
+        .restrict = std.mem.readInt(u32, bytes[12..16], .little),
+        .join = std.mem.readInt(u32, bytes[16..20], .little),
+    };
+}
+
+/// validOperatorName (pg_operator.c).
+pub fn validOperatorName(name: []const u8) bool {
+    if (name.len == 0 or name.len >= 64) return false;
+    for (name) |byte| if (!lexer.operatorChar(byte)) return false;
+    for (0..name.len -| 1) |index| {
+        if ((name[index] == '/' and name[index + 1] == '*') or (name[index] == '-' and name[index + 1] == '-')) return false;
+    }
+    if (name.len > 1 and (name[name.len - 1] == '+' or name[name.len - 1] == '-')) {
+        const special = for (name[0 .. name.len - 1]) |byte| {
+            switch (byte) {
+                '~', '!', '@', '#', '^', '&', '|', '`', '?', '%' => break true,
+                else => {},
+            }
+        } else false;
+        if (!special) return false;
+    }
+    return !(name.len == 2 and name[0] == '!' and name[1] == '=');
+}
 
 /// Kind numbers of the DDL-objects lane.
 pub const first_ddl_kind: u8 = @intFromEnum(Kind.opfamily);
@@ -890,7 +958,14 @@ pub const CommentTarget = enum { table, view, materialized_view, sequence, index
     collation,
     /// COMMENT ON RULE name ON table (rules lane).
     rule,
-    event_trigger };
+    event_trigger,
+    /// COMMENT ON FUNCTION / PROCEDURE / ROUTINE name[(args)] and ON
+    /// TRIGGER name ON table (round 2, routines lane).
+    function, procedure, routine, trigger,
+    /// COMMENT ON AGGREGATE name(args) (round 2, routines lane).
+    aggregate,
+    /// COMMENT ON OPERATOR name (left | NONE, right) (round 2, routines lane).
+    operator };
 pub const Comment = struct {
     large_object: u32 = 0,
     target: CommentTarget = .table,
@@ -898,6 +973,9 @@ pub const Comment = struct {
     column: Ident = .{},
     /// COMMENT ON POLICY name ON table.
     on: Qualified = .{},
+    /// A routine's `name[(args)]` as source offsets (function targets).
+    routine_start: usize = 0,
+    routine_end: usize = 0,
     /// IS NULL removes the comment.
     has_text: bool = false,
     text: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
@@ -2878,6 +2956,53 @@ const Parser = struct {
             out.object = .{ .name = try self.ident() };
             try self.expect("on");
             out.on = try self.qualified();
+        } else if (self.word("function") or self.word("procedure") or self.word("routine") or self.word("aggregate")) {
+            out.target = if (self.word("function")) .function else if (self.word("procedure")) .procedure else if (self.word("aggregate")) .aggregate else .routine;
+            try self.advance();
+            out.routine_start = self.current.start - self.current.prefix;
+            out.object = try self.qualified();
+            if (self.symbol(.lparen)) {
+                var depth: usize = 0;
+                while (!self.atEnd()) {
+                    if (self.symbol(.lparen)) depth += 1;
+                    if (self.symbol(.rparen)) {
+                        depth -= 1;
+                        if (depth == 0) {
+                            out.routine_end = self.current.end;
+                            try self.advance();
+                            break;
+                        }
+                    }
+                    try self.advance();
+                }
+                if (depth != 0) return error.Syntax;
+            } else out.routine_end = out.routine_start;
+            if (out.routine_end == out.routine_start) out.routine_end = self.current.start;
+        } else if (postgres and self.word("operator")) {
+            // name (left | NONE, right): DROP OPERATOR's signature.
+            out.target = .operator;
+            try self.advance();
+            out.routine_start = self.current.start - self.current.prefix;
+            var depth: usize = 0;
+            while (!self.atEnd()) {
+                if (self.symbol(.lparen)) depth += 1;
+                if (self.symbol(.rparen)) {
+                    if (depth == 0) return error.Syntax;
+                    depth -= 1;
+                    if (depth == 0) {
+                        out.routine_end = self.current.end;
+                        try self.advance();
+                        break;
+                    }
+                }
+                try self.advance();
+            }
+            if (depth != 0 or out.routine_end == 0) return error.Syntax;
+        } else if (try self.take("trigger")) {
+            out.target = .trigger;
+            out.object = .{ .name = try self.ident() };
+            try self.expect("on");
+            out.on = try self.qualified();
         } else if (try self.take("rule")) {
             out.target = .rule;
             out.object = .{ .name = try self.ident() };
@@ -3127,7 +3252,7 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger;
+        kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger or kind == .operator or kind == .amop or kind == .amproc;
 }
 
 /// Kinds whose objects carry a unique name.
@@ -3307,7 +3432,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
-                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger => a.oid == b.oid,
+                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger, .operator, .amop, .amproc => a.oid == b.oid,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
                 // Grant rows and memberships are keyed by their grantor too
                 // (sub: 0 for the owner / legacy rows, else the grantor).
@@ -3895,7 +4020,7 @@ pub fn Objects(comptime config: types.Config) type {
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or
-                (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger);
+                (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
         }
@@ -3921,7 +4046,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .extension => o.oid >= first_oid and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 // DDL-objects lane: keyed by OID (the rest of the version
                 // travels in op 70 only).
-                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language => o.oid >= first_oid,
+                .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .operator, .amop, .amproc => o.oid >= first_oid,
                 .event_trigger => o.oid >= first_oid and o.target == 0 and o.grantee != 0 and o.sub == 0,
                 .statistics => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub >= -1 and o.sub <= 10000,
                 .publication_table, .publication_schema => o.oid != 0 and o.target != 0 and o.grantee != 0 and o.sub == 0,
@@ -3946,7 +4071,7 @@ pub fn Objects(comptime config: types.Config) type {
                 .role_settings => o.oid == 0 and o.sub == 0,
                 .comment => o.oid == 0 and o.target != 0 and o.sub >= 0 and switch (o.grantee) {
                     class_relation => true,
-                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation, class_rewrite, class_event_trigger => o.sub == 0,
+                    class_namespace, class_authid, class_fdw, class_server, class_publication, class_policy, class_large_object, class_collation, class_rewrite, class_event_trigger, class_proc, class_trigger, class_operator => o.sub == 0,
                     else => false,
                 },
                 _ => false,
@@ -4075,6 +4200,11 @@ pub fn Objects(comptime config: types.Config) type {
                     o.grant_flags & ~@as(u32, 1) == 0 and o.role_count == 0 and o.split == 0,
                 .language => has_name and o.owner != 0 and o.target == 0 and o.grant_flags & ~@as(u32, 1) == 0 and o.role_count == 0 and o.split == 0,
                 .event_trigger => has_name and o.owner != 0 and event_trigger.validFlags(o.flags) and o.grant_flags == 0 and o.role_count == 0 and o.split == 0,
+                // Round 2 (routines lane): a user operator.
+                .operator => has_name and o.owner != 0 and o.target != 0 and o.sub != 0 and o.grant_flags & ~(operator_merges | operator_hashes) == 0 and
+                    o.role_count == 0 and o.split == 0 and validOperatorName(o.name.slice()) and decodeOperatorInfo(o.textSlice()) != null,
+                .amop => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags <= 1 and o.role_count == 0 and o.split == 0 and o.text_len == 8,
+                .amproc => !has_name and o.owner != 0 and o.target != 0 and o.flags != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and o.text_len == 4,
                 _ => false,
             };
             if (!valid) return error.InvalidChangeRecord;
@@ -4656,6 +4786,9 @@ pub fn Objects(comptime config: types.Config) type {
                             class_policy => self.liveOid(.policy, target),
                             class_event_trigger => self.liveOid(.event_trigger, target),
                             class_rewrite => ctx.objectRuleLive(target),
+                            class_proc => ctx.objectClassLive(.routine, target),
+                            class_trigger => ctx.objectClassLive(.trigger, target),
+                            class_operator => self.liveOid(.operator, target),
                             class_collation => collation_module.builtinIndex(target) != null or self.liveOid(.collation, target),
                             class_large_object => blk: {
                                 for (&self.items) |*entry| {

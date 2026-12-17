@@ -137,7 +137,9 @@ const guc_catalog = @import("sql/guc_catalog.sig");
 const guc_flags = @import("sql/guc_flags.sig");
 const ssi_module = @import("sql/ssi.sig");
 const routine_catalog = @import("sql/routine_catalog.sig");
+const aggregate_def = @import("sql/aggregate_def.sig");
 const routine_types = @import("sql/routine_types.sig");
+const polymorphic = @import("sql/polymorphic.sig");
 const routine_module = @import("sql/routine.sig");
 const nested_module = @import("sql/nested.sig");
 const xml_eval_module = @import("sql/xml_eval.sig");
@@ -2029,6 +2031,11 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             workspace.expansion_used = length;
+            // A user aggregate call (round 2) needs the general engine.
+            if (length == 0 and pool.complex and bound_statement.* == .select) {
+                const top = bound_statement.select;
+                bound_statement.* = .{ .query = top };
+            }
             if (length == 0) return source;
             if (bound_statement.* == .select) {
                 const top = bound_statement.select;
@@ -2077,6 +2084,8 @@ pub fn Database(comptime config: Config) type {
                     path_len = 1;
                 } else path_len = db.routinePath(snap, &path);
                 for (db.objects.routines[0..db.objects.routines_end], 0..) |*routine, index| {
+                    // A user aggregate (round 2) is bound by the general engine.
+                    if (routine.kind == 'a' and routine.live and routine.stamp.visible(snap) and types.same(routine.name.slice(), name.slice())) pool.complex = true;
                     if (!routine.live or routine.language != 0 or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name.slice())) continue;
                     if (std.mem.indexOfScalar(u32, path[0..path_len], routine.namespace) == null) continue;
                     const body_text = inlineBody(routine) orelse continue;
@@ -3669,6 +3678,9 @@ pub fn Database(comptime config: Config) type {
         routine_frame: ?*R.Frame = null,
         routine_depth: usize = 0,
         routine_nested: usize = 0,
+        /// The resolved argument types of the next polymorphic routine
+        /// call (round 2, routines lane; Session.routines.polymorphic).
+        poly_pending: PolyPending = .{},
         /// The last RAISE / ASSERT description, until a handler takes it
         /// (B11 wave 4: SQLSTATE, SQLERRM, GET STACKED DIAGNOSTICS).
         routine_diag: R.Diagnostics = .{},
@@ -8442,9 +8454,9 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
                 if (!routine.live or routine.namespace != drop.oid or !routine.stamp.visible(current)) continue;
                 for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
-                    if (trigger.live and trigger.function_oid == routine.oid and trigger.stamp.visible(current)) try self.dropObject(slot, .trigger, position, current);
+                    if (trigger.live and trigger.function_oid == routine.oid and trigger.stamp.visible(current)) try self.dropObjectGone(slot, .trigger, position, current);
                 }
-                try self.dropObject(slot, .routine, index, current);
+                try self.dropObjectGone(slot, .routine, index, current);
             }
             // Its collations' dependents elsewhere go first (B11 wave 6).
             for (&self.catalog_objects.items) |*o| {
@@ -11348,6 +11360,1250 @@ pub fn Database(comptime config: Config) type {
             };
             if (!self.privilegedRole(snap) and !self.ownsType(source, snap) and !self.ownsType(destination, snap)) return error.InsufficientPrivilege;
             try self.dropObject(slot, .cast, index, snap);
+        }
+
+        // ---- user aggregates (round 2, routines lane) ---------------------
+
+        /// A support function CREATE AGGREGATE resolved (lookup_agg_function).
+        const AggregateSupport = struct { oid: u32 = 0, routine: ?usize = null, result: u32 = 0, strict: bool = false, retset: bool = false };
+
+        /// format_type_be of an aggregate signature type ("any" quoted).
+        fn aggregateTypeName(self: *const Self, oid: u32, out: *[type_text_bytes]u8) []const u8 {
+            if (oid == R.any_oid) return "\"any\"";
+            if (polymorphic.isPolymorphic(oid)) return polymorphic.nameOf(oid);
+            if (oid == 2275) return "cstring";
+            return self.signatureTypeName(oid, out) catch "???";
+        }
+
+        /// can_coerce_type and check_generic_type_consistency of one
+        /// candidate's parameters against the declared input types (no
+        /// VARIADIC expansion, as lookup_agg_function): the number of
+        /// exact matches, null when it is no candidate. A polymorphic input
+        /// matches only the same pseudo-type, and binds its family to
+        /// itself (a concrete argument of the family then conflicts).
+        fn aggregateSupportMatch(params: []const u32, inputs: []const u32) ?usize {
+            if (params.len != inputs.len) return null;
+            var exact: usize = 0;
+            var resolver: polymorphic.Resolver = .{};
+            var self_bound = [2]bool{ false, false };
+            var concrete_bound = [2]bool{ false, false };
+            for (params, inputs) |param, input| {
+                const pseudo_input = polymorphic.isPolymorphic(input) or input == R.any_oid or input == R.internal_oid;
+                if (param == input) {
+                    exact += 1;
+                    if (polymorphic.family1(param)) self_bound[0] = true;
+                    if (polymorphic.family2(param)) self_bound[1] = true;
+                    continue;
+                }
+                if (param == R.any_oid) continue;
+                if (pseudo_input) return null;
+                if (polymorphic.isPolymorphic(param)) {
+                    const data = types.typeFromOid(input) orelse return null;
+                    if (!resolver.add(param, polymorphic.known(types.typeOfData(data), -1))) return null;
+                    concrete_bound[if (polymorphic.family1(param)) 0 else 1] = true;
+                    continue;
+                }
+                if (ruleutils_types.implicitCast(input, param) == .none) return null;
+            }
+            if ((self_bound[0] and concrete_bound[0]) or (self_bound[1] and concrete_bound[1])) return null;
+            if (!resolver.consistent()) return null;
+            return exact;
+        }
+
+        /// lookup_agg_function: the function `func` names that takes
+        /// `inputs` (built-ins of pg_catalog, then the search path); 42883
+        /// when none does, 42804 when an argument needs a run-time coercion.
+        /// The result type is the candidate's, resolved from the concrete
+        /// inputs when polymorphic.
+        noinline fn aggregateSupport(self: *Self, func: *const R.AggregateFunc, inputs: []const u32, snap: Snapshot) Error!AggregateSupport {
+            const name = func.name.slice();
+            var best: AggregateSupport = .{};
+            var best_params: [config.routine_args + 1]u32 = undefined;
+            var best_count: usize = 0;
+            var best_exact: usize = 0;
+            var found = false;
+            const catalog_visible = !func.has_schema or types.same(func.schema.slice(), "pg_catalog");
+            if (catalog_visible) {
+                for (catalog_module.builtin_callbacks) |callback| {
+                    if (!types.same(callback.name, name)) continue;
+                    const exact = aggregateSupportMatch(callback.args, inputs) orelse continue;
+                    if (found and exact <= best_exact) continue;
+                    best = .{ .oid = callback.oid, .result = callback.result, .strict = callback.strict };
+                    @memcpy(best_params[0..callback.args.len], callback.args);
+                    best_count = callback.args.len;
+                    best_exact = exact;
+                    found = true;
+                }
+                for (operator_catalog.functions) |op| {
+                    if (!types.same(op.function_name, name)) continue;
+                    const pair = [2]u32{ op.left, op.right };
+                    const params: []const u32 = if (op.left == 0) pair[1..] else &pair;
+                    const exact = aggregateSupportMatch(params, inputs) orelse continue;
+                    if (found and exact <= best_exact) continue;
+                    best = .{ .oid = op.function_oid, .result = op.result, .strict = op.strict };
+                    @memcpy(best_params[0..params.len], params);
+                    best_count = params.len;
+                    best_exact = exact;
+                    found = true;
+                }
+            }
+            var path: [routine_path_capacity]u32 = undefined;
+            const path_len = if (func.has_schema and catalog_visible) 0 else try self.routineSearch(func.has_schema, func.schema, snap, &path);
+            for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.kind != 'f' or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name)) continue;
+                if (self.routineHidden(index, path[0..path_len], snap)) continue;
+                const exact = aggregateSupportMatch(routine.args(), inputs) orelse continue;
+                if (found and exact <= best_exact) continue;
+                best = .{ .oid = routine.oid, .routine = index, .result = routine.return_oid, .strict = routine.strict, .retset = routine.retset };
+                @memcpy(best_params[0..routine.arg_count], routine.args());
+                best_count = routine.arg_count;
+                best_exact = exact;
+                found = true;
+            }
+            if (!found) {
+                _ = self.raiseWith(error.UndefinedFunction);
+                const report = &self.messages;
+                report.print(.message, "function ", .{});
+                if (func.has_schema) report.appendPrint(.message, "{s}.", .{func.schema.slice()});
+                report.appendPrint(.message, "{s}(", .{name});
+                for (inputs, 0..) |oid, position| {
+                    if (position != 0) report.append(.message, ", ");
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    report.append(.message, self.aggregateTypeName(oid, &type_name));
+                }
+                report.append(.message, ") does not exist");
+                return error.UndefinedFunction;
+            }
+            // enforce_generic_type_consistency: the candidate's polymorphic
+            // parameters take the concrete inputs' types.
+            var resolver: polymorphic.Resolver = .{};
+            for (best_params[0..best_count], inputs) |param, input| {
+                if (!polymorphic.isPolymorphic(param) or param == input) continue;
+                const data = types.typeFromOid(input) orelse continue;
+                _ = resolver.add(param, polymorphic.known(types.typeOfData(data), -1));
+            }
+            _ = resolver.consistent();
+            _ = resolver.enforce();
+            var true_types: [config.routine_args + 1]u32 = undefined;
+            var coerced = false;
+            for (best_params[0..best_count], inputs, 0..) |param, input, position| {
+                var actual = param;
+                var failure: polymorphic.Failure = .none;
+                if (polymorphic.isPolymorphic(param) and param != input) {
+                    if (resolver.resolve(param, &failure)) |arg| actual = polymorphic.typeOidOf(arg);
+                }
+                true_types[position] = actual;
+                if (actual != input and actual != R.any_oid and ruleutils_types.implicitCast(input, actual) != .binary) coerced = true;
+            }
+            if (coerced) {
+                _ = self.raiseWith(error.TypeMismatch);
+                const report = &self.messages;
+                report.print(.message, "function {s}(", .{name});
+                for (true_types[0..best_count], 0..) |oid, position| {
+                    if (position != 0) report.append(.message, ", ");
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    report.append(.message, self.aggregateTypeName(oid, &type_name));
+                }
+                report.append(.message, ") requires run-time type coercion");
+                return error.TypeMismatch;
+            }
+            if (best.retset) return self.raiseWith(error.TypeMismatch).message("function {s} returns a set", .{name}).raise();
+            if (polymorphic.isPolymorphic(best.result)) {
+                var failure: polymorphic.Failure = .none;
+                if (resolver.resolve(best.result, &failure)) |arg| best.result = polymorphic.typeOidOf(arg);
+            }
+            return best;
+        }
+
+        /// `return type of <what> function name is not type` (42804).
+        noinline fn aggregateReturnMismatch(self: *Self, what: []const u8, func: *const R.AggregateFunc, expected: u32) Error {
+            var type_name: [type_text_bytes]u8 = undefined;
+            return self.raiseWith(error.TypeMismatch).message("return type of {s} function {s} is not {s}", .{ what, func.name.slice(), self.aggregateTypeName(expected, &type_name) }).raise();
+        }
+
+        fn aggregateDefinitionError(self: *Self, comptime text: []const u8) Error {
+            return self.raiseWith(error.InvalidFunctionDefinition).message(text, .{}).raise();
+        }
+
+        /// The type an aggregate signature names: "any", internal, a
+        /// built-in or polymorphic type, or a user type.
+        fn aggregateArgOid(self: *Self, arg: *const R.Arg, snap: Snapshot) Error!u32 {
+            if (!arg.user_type.named()) return arg.oid;
+            const oid = (try self.signatureUserOid(&arg.user_type, snap, true)) orelse {
+                // A pg_type name such as `_int8` (the old spellings).
+                if (!arg.user_type.has_schema or types.same(arg.user_type.schema.slice(), "pg_catalog")) if (types.typeByCatalogName(arg.user_type.name.slice())) |data| {
+                    const named = if (arg.user_type.array) types.arrayData(data) orelse return error.UndefinedObject else data;
+                    return types.typeOid(named);
+                };
+                return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{arg.user_type.name.slice()}).raise();
+            };
+            return oid;
+        }
+
+        // ---- user operators (round 2, routines lane) ----------------------
+        // pg_operator rows of CREATE OPERATOR live in the catalog objects
+        // (CO.Kind.operator): Config-sized storage, no Database bytes.
+
+        /// An operator a reference names: a built-in (index null), a user
+        /// operator (its object), or a shell this statement makes (`shell`).
+        const OperatorTarget = struct {
+            oid: u32 = 0,
+            index: ?usize = null,
+            shell: ?usize = null,
+            builtin: bool = false,
+            name: []const u8 = "",
+            owner: u32 = CO.bootstrap_role,
+            result: u32 = 0,
+            commutator: u32 = 0,
+            negator: u32 = 0,
+            defined: bool = true,
+        };
+
+        /// A shell operator CREATE OPERATOR makes for a commutator or
+        /// negator not yet defined (OperatorShellMake).
+        const OperatorShell = struct { name: R.OperatorName, namespace: u32, left: u32, right: u32 };
+
+        fn operatorInfo(o: *const O.Object) CO.OperatorInfo {
+            return CO.decodeOperatorInfo(o.textSlice()) orelse .{};
+        }
+
+        fn userOperatorTarget(self: *const Self, index: usize) OperatorTarget {
+            const o = &self.catalog_objects.items[index];
+            const info = operatorInfo(o);
+            return .{ .oid = o.oid, .index = index, .name = o.name.slice(), .owner = o.owner, .result = o.flags, .commutator = info.commutator, .negator = info.negator, .defined = info.code != 0 };
+        }
+
+        /// The user operator `name` (left, right) of `namespace`.
+        fn userOperatorIn(self: *const Self, namespace: u32, name: []const u8, left: u32, right: u32, snap: Snapshot) ?usize {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or o.target != namespace or !O.visible(o, snap)) continue;
+                if (o.grantee == left and @as(u32, @bitCast(o.sub)) == right and std.mem.eql(u8, o.name.slice(), name)) return index;
+            }
+            return null;
+        }
+
+        /// OperatorLookup: the operator `name` taking exactly (left, right),
+        /// shells included: pg_catalog's first, then the named schema or
+        /// the search path.
+        fn operatorLookup(self: *const Self, name: *const R.OperatorName, left: u32, right: u32, snap: Snapshot) Error!?OperatorTarget {
+            const text = name.name.slice();
+            const catalog_named = name.has_schema and types.same(name.schema.slice(), "pg_catalog");
+            if (!name.has_schema or catalog_named) for (&operator_catalog.operators) |*op| {
+                if (op.left == left and op.right == right and std.mem.eql(u8, op.name, text))
+                    return .{ .oid = op.oid, .builtin = true, .name = op.name, .result = op.result, .commutator = op.commutator, .negator = op.negator };
+            };
+            if (catalog_named) return null;
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = try self.routineSearch(name.has_schema, name.schema, snap, &path);
+            for (path[0..count]) |namespace| {
+                if (self.userOperatorIn(namespace, text, left, right, snap)) |index| return self.userOperatorTarget(index);
+            }
+            return null;
+        }
+
+        /// get_opname.
+        fn operatorNameOf(self: *const Self, oid: u32, snap: Snapshot) []const u8 {
+            for (&operator_catalog.operators) |*op| if (op.oid == oid) return op.name;
+            const index = self.catalog_objects.byOid(.operator, oid, snap) orelse return "";
+            return self.catalog_objects.items[index].name.slice();
+        }
+
+        /// op_signature_string: `left name right` (no left for a prefix
+        /// operator), the name as written.
+        fn operatorSignatureText(self: *const Self, name: *const R.OperatorName, left: u32, right: u32, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            var buffer: [type_text_bytes]u8 = undefined;
+            if (left != 0) writer.print("{s} ", .{self.aggregateTypeName(left, &buffer)}) catch {};
+            if (name.has_schema) writer.print("{s}.", .{name.schema.slice()}) catch {};
+            writer.writeAll(name.name.slice()) catch {};
+            writer.print(" {s}", .{self.aggregateTypeName(right, &buffer)}) catch {};
+            return out[0..writer.end];
+        }
+
+        /// NameListToString of an operator name.
+        fn operatorNameText(name: *const R.OperatorName, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            if (name.has_schema) writer.print("{s}.", .{name.schema.slice()}) catch {};
+            writer.writeAll(name.name.slice()) catch {};
+            return out[0..writer.end];
+        }
+
+        fn functionNameText(func: *const R.FunctionName, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            if (func.has_schema) writer.print("{s}.", .{func.schema.slice()}) catch {};
+            writer.writeAll(func.name.slice()) catch {};
+            return out[0..writer.end];
+        }
+
+        const OperatorFunction = struct { oid: u32, result: u32, routine: ?usize = null };
+
+        /// LookupFuncName with exact argument types: pg_catalog's built-ins
+        /// first, then the user functions of the schema or search path;
+        /// 42883 unless `missing_ok`.
+        fn exactFunction(self: *Self, func: *const R.FunctionName, args: []const u32, snap: Snapshot, missing_ok: bool) Error!?OperatorFunction {
+            const name = func.name.slice();
+            const catalog_named = func.has_schema and types.same(func.schema.slice(), "pg_catalog");
+            if (!func.has_schema or catalog_named) {
+                for (catalog_module.builtin_callbacks) |callback| {
+                    if (types.same(callback.name, name) and std.mem.eql(u32, callback.args, args)) return .{ .oid = callback.oid, .result = callback.result };
+                }
+                for (operator_catalog.functions) |op| {
+                    if (!types.same(op.function_name, name)) continue;
+                    const pair = [2]u32{ op.left, op.right };
+                    const params: []const u32 = if (op.left == 0) pair[1..] else &pair;
+                    if (std.mem.eql(u32, params, args)) return .{ .oid = op.function_oid, .result = op.result };
+                }
+            }
+            if (!catalog_named) {
+                var path: [routine_path_capacity]u32 = undefined;
+                const path_len = try self.routineSearch(func.has_schema, func.schema, snap, &path);
+                for (path[0..path_len]) |namespace| {
+                    for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                        if (!routine.live or routine.kind != 'f' or routine.namespace != namespace or !routine.stamp.visible(snap) or !types.same(routine.name.slice(), name)) continue;
+                        if (std.mem.eql(u32, routine.args(), args)) return .{ .oid = routine.oid, .result = routine.return_oid, .routine = index };
+                    }
+                }
+            }
+            if (missing_ok) return null;
+            _ = self.raiseWith(error.UndefinedFunction);
+            const report = &self.messages;
+            report.print(.message, "function ", .{});
+            if (func.has_schema) report.appendPrint(.message, "{s}.", .{func.schema.slice()});
+            report.appendPrint(.message, "{s}(", .{name});
+            for (args, 0..) |oid, position| {
+                if (position != 0) report.append(.message, ", ");
+                var type_name: [type_text_bytes]u8 = undefined;
+                report.append(.message, self.aggregateTypeName(oid, &type_name));
+            }
+            report.append(.message, ") does not exist");
+            return error.UndefinedFunction;
+        }
+
+        /// ValidateRestrictionEstimator / ValidateJoinEstimator.
+        fn operatorEstimator(self: *Self, func: *const R.FunctionName, comptime join: bool, snap: Snapshot) Error!u32 {
+            const restrict_args = [_]u32{ R.internal_oid, 26, R.internal_oid, 23 };
+            const join_args = [_]u32{ R.internal_oid, 26, R.internal_oid, 21, R.internal_oid };
+            var text_buffer: [2 * config.name_bytes + 2]u8 = undefined;
+            const text = functionNameText(func, &text_buffer);
+            const found: OperatorFunction = if (!join) (try self.exactFunction(func, &restrict_args, snap, false)).? else blk: {
+                const five = try self.exactFunction(func, &join_args, snap, true);
+                const four = try self.exactFunction(func, join_args[0..4], snap, true);
+                if (five != null and four != null) return self.raiseWith(error.AmbiguousFunction).message("join estimator function {s} has multiple matches", .{text}).raise();
+                break :blk five orelse four orelse (try self.exactFunction(func, &join_args, snap, false)).?;
+            };
+            const what = if (join) "join" else "restriction";
+            if (found.result != 701) return self.raiseWith(error.InvalidObjectDefinition).message("{s} estimator function {s} must return type float8", .{ what, text }).raise();
+            if (found.routine != null and !self.privilegedRole(snap)) return self.denied("must be superuser to specify a non-built-in {s} estimator function", .{what});
+            return found.oid;
+        }
+
+        fn operatorTypeUsage(self: *const Self, oid: u32, snap: Snapshot) Error!void {
+            if (self.typeUsable(oid, self.session.role, snap)) return;
+            var buffer: [type_text_bytes]u8 = undefined;
+            return self.denied("permission denied for type {s}", .{self.aggregateTypeName(oid, &buffer)});
+        }
+
+        /// object_ownercheck for an operator.
+        fn operatorOwner(self: *const Self, owner: u32, snap: Snapshot) bool {
+            return self.privilegedRole(snap) or self.catalog_objects.memberOf(self.session.role, owner, true, snap);
+        }
+
+        fn operatorDefinitionError(self: *Self, comptime format: []const u8, args: anytype) Error {
+            return self.raiseWith(error.InvalidFunctionDefinition).message(format, args).raise();
+        }
+
+        /// OperatorValidateParams.
+        fn operatorValidateParams(self: *Self, left: u32, right: u32, result: u32, commutator: bool, negator: bool, restrict: bool, join: bool, merges: bool, hashes: bool) Error!void {
+            if (left == 0 or right == 0) {
+                if (commutator) return self.operatorDefinitionError("only binary operators can have commutators", .{});
+                if (join) return self.operatorDefinitionError("only binary operators can have join selectivity", .{});
+                if (merges) return self.operatorDefinitionError("only binary operators can merge join", .{});
+                if (hashes) return self.operatorDefinitionError("only binary operators can hash", .{});
+            }
+            if (result != 16) {
+                if (negator) return self.operatorDefinitionError("only boolean operators can have negators", .{});
+                if (restrict) return self.operatorDefinitionError("only boolean operators can have restriction selectivity", .{});
+                if (join) return self.operatorDefinitionError("only boolean operators can have join selectivity", .{});
+                if (merges) return self.operatorDefinitionError("only boolean operators can merge join", .{});
+                if (hashes) return self.operatorDefinitionError("only boolean operators can hash", .{});
+            }
+        }
+
+        /// QualifiedNameGetCreationNamespace (no CREATE check).
+        fn operatorCreationNamespace(self: *Self, has_schema: bool, schema: V.Name, snap: Snapshot) Error!u32 {
+            if (has_schema) return namespaceFor(&self.catalog, schema.slice(), snap) orelse error.UndefinedSchema;
+            var path: [routine_path_capacity]u32 = undefined;
+            if (self.routinePath(snap, &path) == 0) return error.UndefinedSchema;
+            return path[0];
+        }
+
+        /// get_other_operator: the commutator or negator `other` names,
+        /// taking (left, right); null when it names the operator being
+        /// defined; else a shell this statement makes (CREATE on its
+        /// schema), OID `next_oid` + its position in `shells`.
+        fn otherOperator(self: *Self, other: *const R.OperatorName, left: u32, right: u32, own: *const OperatorShell, shells: *[2]OperatorShell, shell_count: *usize, next_oid: u32, snap: Snapshot) Error!?OperatorTarget {
+            if (try self.operatorLookup(other, left, right, snap)) |found| return found;
+            const other_namespace = try self.operatorCreationNamespace(other.has_schema, other.schema, snap);
+            for (shells[0..shell_count.*], 0..) |*shell, at| {
+                if (shell.namespace == other_namespace and shell.left == left and shell.right == right and std.mem.eql(u8, shell.name.name.slice(), other.name.slice()))
+                    return .{ .oid = next_oid + @as(u32, @intCast(at)), .shell = at, .name = shell.name.name.slice(), .owner = self.session.role, .defined = false };
+            }
+            if (std.mem.eql(u8, other.name.slice(), own.name.name.slice()) and other_namespace == own.namespace and left == own.left and right == own.right) return null;
+            try bindNamespaceCreate(self, self.session.role, other_namespace, snap, true);
+            if (!CO.validOperatorName(other.name.slice())) return self.raiseWith(error.InvalidName).message("\"{s}\" is not a valid operator name", .{other.name.slice()}).raise();
+            const at = shell_count.*;
+            if (at == shells.len) return error.ProgramLimitExceeded;
+            shells[at] = .{ .name = other.*, .namespace = other_namespace, .left = left, .right = right };
+            shell_count.* += 1;
+            return .{ .oid = next_oid + @as(u32, @intCast(at)), .shell = at, .name = shells[at].name.name.slice(), .owner = self.session.role, .defined = false };
+        }
+
+        /// One link UpdateOperatorLinks sets on `target` (the commutator
+        /// or negator of `base`): 42P13 when it is another operator's
+        /// already or the result types differ. Whether the row changes;
+        /// built-in rows are read-only here (0A000).
+        fn operatorLink(self: *Self, found: *OperatorTarget, base: u32, base_name: []const u8, result: u32, comptime negator: bool, snap: Snapshot) Error!bool {
+            const what = if (negator) "negator" else "commutator";
+            const link = if (negator) &found.negator else &found.commutator;
+            var changed = false;
+            if (link.* != base) {
+                if (link.* != 0) return self.operatorDefinitionError("{s} operator {s} is already the {s} of operator {s}", .{ what, found.name, what, self.operatorNameOf(link.*, snap) });
+                link.* = base;
+                changed = true;
+            }
+            if (result != 0 and found.result != 0 and result != found.result)
+                return self.operatorDefinitionError("{s} operator {s} does not return the same data type as operator {s}", .{ what, found.name, base_name });
+            if (changed and found.builtin) return error.UnsupportedStatement;
+            return changed;
+        }
+
+        /// The operator `oid` (a built-in or a user operator).
+        fn operatorByOid(self: *const Self, oid: u32, snap: Snapshot) ?OperatorTarget {
+            for (&operator_catalog.operators) |*op| if (op.oid == oid)
+                return .{ .oid = op.oid, .builtin = true, .name = op.name, .result = op.result, .commutator = op.commutator, .negator = op.negator };
+            const index = self.catalog_objects.byOid(.operator, oid, snap) orelse return null;
+            return self.userOperatorTarget(index);
+        }
+
+        fn setOperatorInfo(object: *O.Object, info: CO.OperatorInfo) Error!void {
+            var bytes: [CO.operator_info_bytes]u8 = undefined;
+            CO.encodeOperatorInfo(info, &bytes);
+            if (bytes.len > object.text.len) return error.TextCapacity;
+            @memcpy(object.text[0..bytes.len], &bytes);
+            object.text_len = @intCast(bytes.len);
+        }
+
+        /// Rewrites user operator `index` with `target`'s links.
+        fn operatorRelink(self: *Self, slot: u16, index: usize, links: OperatorTarget, snap: Snapshot) Error!void {
+            const current = &self.catalog_objects.items[index];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+            var next = current.*;
+            var info = operatorInfo(current);
+            info.commutator = links.commutator;
+            info.negator = links.negator;
+            try setOperatorInfo(&next, info);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// The links of a commutator and negator UpdateOperatorLinks
+        /// rewrites (one row may be both).
+        fn operatorLinks(self: *Self, commutator: *?OperatorTarget, negator: *?OperatorTarget, base: u32, name: []const u8, result: u32, snap: Snapshot) Error![2]bool {
+            var changed: [2]bool = .{ false, false };
+            if (commutator.*) |*found| if (found.oid != base) {
+                changed[0] = try self.operatorLink(found, base, name, result, false, snap);
+            };
+            if (negator.*) |*found| {
+                if (commutator.*) |other| if (other.oid == found.oid) {
+                    found.commutator = other.commutator;
+                };
+                changed[1] = try self.operatorLink(found, base, name, result, true, snap);
+            }
+            return changed;
+        }
+
+        /// Writes the rows operatorLinks changed (after the base row).
+        fn operatorLinkWrites(self: *Self, slot: u16, commutator: ?OperatorTarget, negator: ?OperatorTarget, changed: [2]bool, snap: Snapshot) Error!void {
+            const same = commutator != null and negator != null and commutator.?.oid == negator.?.oid;
+            if (changed[0] and !same) if (commutator.?.index) |index| try self.operatorRelink(slot, index, commutator.?, snap);
+            if (changed[1] or (same and changed[0])) if (negator.?.index) |index| try self.operatorRelink(slot, index, negator.?, snap);
+        }
+
+        /// CREATE OPERATOR (DefineOperator, then OperatorCreate).
+        noinline fn createOperator(self: *Self, slot: u16, definition: *const R.CreateOperator, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            const owner = self.session.role;
+            if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+            const namespace = try self.routineCreateNamespace(definition.op.has_schema, definition.op.schema, snap);
+            const warned = definition.setof_at orelse definition.unknown_count;
+            for (definition.unknown[0..warned]) |key| self.notice(.warning).message("operator attribute \"{s}\" not recognized", .{key.slice()}).send();
+            if (definition.setof_at != null) return self.operatorDefinitionError("SETOF type not allowed for operator argument", .{});
+            if (!definition.has_function) return self.operatorDefinitionError("operator function must be specified", .{});
+            const left: u32 = if (definition.has_left) try self.aggregateArgOid(&definition.left, snap) else 0;
+            const right: u32 = if (definition.has_right) try self.aggregateArgOid(&definition.right, snap) else 0;
+            if (left == 0 and right == 0) return self.operatorDefinitionError("operator argument types must be specified", .{});
+            if (right == 0) return self.raiseWith(error.InvalidFunctionDefinition).message("operator right argument type must be specified", .{}).detail("Postfix operators are not supported.", .{}).raise();
+            if (left != 0) try self.operatorTypeUsage(left, snap);
+            try self.operatorTypeUsage(right, snap);
+            const pair = [2]u32{ left, right };
+            const inputs: []const u32 = if (left == 0) pair[1..] else &pair;
+            const function = (try self.exactFunction(&definition.function, inputs, snap, false)).?;
+            var text_buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+            if (function.routine) |index| if (!self.canExecuteRoutine(&self.objects.routines[index], snap))
+                return self.denied("permission denied for function {s}", .{functionNameText(&definition.function, &text_buffer)});
+            try self.operatorTypeUsage(function.result, snap);
+            const restrict: u32 = if (definition.has_restrict) try self.operatorEstimator(&definition.restrict, false, snap) else 0;
+            const join: u32 = if (definition.has_join) try self.operatorEstimator(&definition.join, true, snap) else 0;
+            // OperatorCreate.
+            const name = definition.op.name.slice();
+            if (!CO.validOperatorName(name)) return self.raiseWith(error.InvalidName).message("\"{s}\" is not a valid operator name", .{name}).raise();
+            const result = function.result;
+            const existing = self.userOperatorIn(namespace, name, left, right, latest);
+            var old: CO.OperatorInfo = .{};
+            if (existing) |index| {
+                const current = &self.catalog_objects.items[index];
+                if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+                if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+                old = operatorInfo(current);
+                if (old.code != 0) return self.raiseWith(error.DuplicateFunction).message("operator {s} already exists", .{name}).raise();
+                if (current.owner != owner) return self.denied("must be owner of operator {s}", .{name});
+            }
+            if (self.oid_counter + 3 >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
+            const next_oid = change_log.first_oid + self.oid_counter;
+            const own: OperatorShell = .{ .name = definition.op, .namespace = namespace, .left = left, .right = right };
+            var shells: [2]OperatorShell = undefined;
+            var shell_count: usize = 0;
+            var commutator: ?OperatorTarget = null;
+            var self_commutator = false;
+            if (definition.has_commutator) {
+                commutator = try self.otherOperator(&definition.commutator, right, left, &own, &shells, &shell_count, next_oid, snap);
+                if (commutator) |found| {
+                    if (!self.operatorOwner(found.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&definition.commutator, &text_buffer)});
+                } else self_commutator = true;
+            }
+            var negator: ?OperatorTarget = null;
+            if (definition.has_negator) {
+                negator = try self.otherOperator(&definition.negator, left, right, &own, &shells, &shell_count, next_oid, snap);
+                const found = negator orelse return self.operatorDefinitionError("operator cannot be its own negator", .{});
+                if (!self.operatorOwner(found.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&definition.negator, &text_buffer)});
+                if (existing != null and found.index == existing) return self.operatorDefinitionError("operator cannot be its own negator", .{});
+            }
+            const base_oid: u32 = if (existing) |index| self.catalog_objects.items[index].oid else next_oid + @as(u32, @intCast(shell_count));
+            // The shell being filled in, named as its own commutator.
+            if (commutator) |found| if (existing != null and found.index == existing) {
+                commutator = null;
+                self_commutator = true;
+            };
+            var commutator_oid: u32 = if (self_commutator) base_oid else if (commutator) |found| found.oid else 0;
+            var negator_oid: u32 = if (negator) |found| found.oid else 0;
+            if (old.commutator != 0) {
+                if (commutator_oid == 0) {
+                    commutator_oid = old.commutator;
+                    if (old.commutator == base_oid) self_commutator = true else commutator = self.operatorByOid(old.commutator, latest);
+                } else if (old.commutator != commutator_oid)
+                    return self.operatorDefinitionError("commutator operator {s} is already the commutator of operator {s}", .{ self.operatorNameOf(old.commutator, latest), name });
+            }
+            if (old.negator != 0) {
+                if (negator_oid == 0) {
+                    negator_oid = old.negator;
+                    negator = self.operatorByOid(old.negator, latest);
+                } else if (old.negator != negator_oid)
+                    return self.operatorDefinitionError("negator operator {s} is already the negator of operator {s}", .{ self.operatorNameOf(old.negator, latest), name });
+            }
+            try self.operatorValidateParams(left, right, result, commutator_oid != 0, negator_oid != 0, restrict != 0, join != 0, definition.merges, definition.hashes);
+            // UpdateOperatorLinks: the other rows point back at this one.
+            const changed = try self.operatorLinks(&commutator, &negator, base_oid, name, result, latest);
+            try self.reserveWrites(slot, shell_count + 6);
+            for (shells[0..shell_count], 0..) |*shell, at| {
+                var info: CO.OperatorInfo = .{};
+                if (commutator) |found| if (found.shell == at) {
+                    info.commutator = found.commutator;
+                    info.negator = found.negator;
+                };
+                if (negator) |found| if (found.shell == at) {
+                    info.commutator = found.commutator;
+                    info.negator = found.negator;
+                };
+                var object: O.Object = .{ .kind = .operator, .target = shell.namespace, .owner = owner, .name = shell.name.name, .grantee = shell.left, .sub = @bitCast(shell.right) };
+                try setOperatorInfo(&object, info);
+                _ = try self.objectInsert(slot, &object, true, snap);
+                if (object.oid != next_oid + @as(u32, @intCast(at))) return error.InvalidChangeRecord;
+            }
+            var object: O.Object = .{ .kind = .operator, .target = namespace, .owner = owner, .name = definition.op.name, .grantee = left, .sub = @bitCast(right), .flags = result,
+                .grant_flags = (if (definition.merges) CO.operator_merges else 0) | (if (definition.hashes) CO.operator_hashes else 0) };
+            try setOperatorInfo(&object, .{ .code = function.oid, .commutator = commutator_oid, .negator = negator_oid, .restrict = restrict, .join = join });
+            if (existing) |index| {
+                object.oid = base_oid;
+                self.objectDelete(slot, index, snap);
+                _ = try self.objectInsert(slot, &object, false, snap);
+            } else {
+                _ = try self.objectInsert(slot, &object, true, snap);
+                if (object.oid != base_oid) return error.InvalidChangeRecord;
+            }
+            try self.operatorLinkWrites(slot, commutator, negator, changed, snap);
+        }
+
+        // ---- ALTER OPERATOR FAMILY ... ADD / DROP (round 2, routines) ----
+
+        /// amstrategies / amsupport / amoptsprocnum and the capability
+        /// flags opclasscmds.c consults, per index access method.
+        const OpFamilyLimits = struct { strategies: i64, support: i64, options: i64, order: bool = false, hash: bool = false, order_by_op: bool = false };
+
+        fn opFamilyLimits(method: u32) OpFamilyLimits {
+            if (method == catalog_module.btree_access_method) return .{ .strategies = 5, .support = 6, .options = 5, .order = true };
+            if (method == catalog_module.hash_access_method) return .{ .strategies = 1, .support = 3, .options = 3, .hash = true };
+            // gist, brin, spgist, gin: amstrategies 0 (any number).
+            if (method == 783) return .{ .strategies = 32767, .support = 12, .options = 10, .order_by_op = true };
+            if (method == 3580) return .{ .strategies = 32767, .support = 15, .options = 5 };
+            if (method == 4000) return .{ .strategies = 32767, .support = 7, .options = 7, .order_by_op = true };
+            return .{ .strategies = 32767, .support = 7, .options = 7 };
+        }
+
+        /// An OpFamilyMember of opclasscmds.c.
+        const FamilyMember = struct { function: bool, number: i64, left: u32 = 0, right: u32 = 0, object: u32 = 0, sort_family: u32 = 0 };
+
+        /// get_opfamily_oid: the visible user family `name` of `method`.
+        fn opFamilyNamed(self: *Self, name: *const R.FunctionName, method: u32, snap: Snapshot) Error!?usize {
+            if (name.has_schema) {
+                const namespace = (try self.namespaceForUsage(self.session.role, name.schema.slice(), snap)) orelse
+                    return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.schema.slice()}).raise();
+                return self.ddlObjectIn(.opfamily, namespace, name.name.slice(), method, snap);
+            }
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(snap, &path);
+            for (path[0..count]) |namespace| {
+                if (self.ddlObjectIn(.opfamily, namespace, name.name.slice(), method, snap)) |index| return index;
+            }
+            return null;
+        }
+
+        /// FOR ORDER BY's btree family: pg_catalog's (first on the path),
+        /// then the user families.
+        fn sortFamilyOid(self: *Self, name: *const R.FunctionName, snap: Snapshot) Error!u32 {
+            if (!name.has_schema or types.same(name.schema.slice(), "pg_catalog")) {
+                for (index_operator_catalog.btree_families) |family| if (types.same(family.name, name.name.slice())) return family.oid;
+            }
+            const index = (try self.opFamilyNamed(name, catalog_module.btree_access_method, snap)) orelse return self.opFamilyMissing(name, "btree");
+            return self.catalog_objects.items[index].oid;
+        }
+
+        fn opFamilyMissing(self: *Self, name: *const R.FunctionName, method_name: []const u8) Error {
+            var text: [2 * config.name_bytes + 2]u8 = undefined;
+            return self.raiseWith(error.UndefinedObject).message("operator family \"{s}\" does not exist for access method \"{s}\"", .{ functionNameText(name, &text), method_name }).raise();
+        }
+
+        /// processTypesSpec: (left [, right]); one type is both.
+        fn opFamilyTypes(self: *Self, item: *const R.OpFamilyMember, member: *FamilyMember, snap: Snapshot) Error!void {
+            if (item.type_count == 0) return;
+            member.left = try self.aggregateArgOid(&item.types[0], snap);
+            member.right = if (item.type_count > 1) try self.aggregateArgOid(&item.types[1], snap) else member.left;
+            if (item.type_count > 2) return self.raiseWith(error.Syntax).message("one or two argument types must be specified", .{}).raise();
+        }
+
+        /// A member's type: catalog pseudo-types (internal) too.
+        fn memberArgOid(self: *Self, arg: *const R.Arg, snap: Snapshot) Error!u32 {
+            if (arg.user_type.named() and !arg.user_type.array and (!arg.user_type.has_schema or types.same(arg.user_type.schema.slice(), "pg_catalog"))) {
+                for (catalog_module.builtin_pseudo_types) |pseudo| if (types.same(pseudo.name, arg.user_type.name.slice())) return pseudo.oid;
+            }
+            return self.aggregateArgOid(arg, snap);
+        }
+
+        fn badMember(self: *Self, comptime format: []const u8, args: anytype) Error {
+            return self.raiseWith(error.InvalidObjectDefinition).message(format, args).raise();
+        }
+
+        /// assignProcTypes: the support-function checks of the method.
+        fn opFamilyProcTypes(self: *Self, member: *FamilyMember, limits: OpFamilyLimits, args: []const u32, result: u32) Error!void {
+            const internal: u32 = catalog_module.internal_type_oid;
+            const void_oid: u32 = 2278;
+            const n = member.number;
+            if (n == limits.options) {
+                if (member.left != member.right) return self.badMember("left and right associated data types for operator class options parsing functions must match", .{});
+                if (result != void_oid or args.len != 1 or args[0] != internal)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("invalid operator class options parsing function", .{})
+                        .hint("Valid signature of operator class options parsing function is {s}.", .{"(internal) RETURNS void"}).raise();
+            } else if (limits.order) {
+                if (n == 1) {
+                    if (args.len != 2) return self.badMember("ordering comparison functions must have two arguments", .{});
+                    if (result != 23) return self.badMember("ordering comparison functions must return integer", .{});
+                    if (member.left == 0) member.left = args[0];
+                    if (member.right == 0) member.right = args[1];
+                } else if (n == 2) {
+                    if (args.len != 1 or args[0] != internal) return self.badMember("ordering sort support functions must accept type \"internal\"", .{});
+                    if (result != void_oid) return self.badMember("ordering sort support functions must return void", .{});
+                } else if (n == 3) {
+                    if (args.len != 5) return self.badMember("ordering in_range functions must have five arguments", .{});
+                    if (result != 16) return self.badMember("ordering in_range functions must return boolean", .{});
+                    if (member.left == 0) member.left = args[0];
+                    if (member.right == 0) member.right = args[2];
+                } else if (n == 4) {
+                    if (args.len != 1) return self.badMember("ordering equal image functions must have one argument", .{});
+                    if (result != 16) return self.badMember("ordering equal image functions must return boolean", .{});
+                    if (member.left != member.right) return self.badMember("ordering equal image functions must not be cross-type", .{});
+                } else if (n == 6) {
+                    if (args.len != 1 or args[0] != internal) return self.badMember("btree skip support functions must accept type \"internal\"", .{});
+                    if (result != void_oid) return self.badMember("btree skip support functions must return void", .{});
+                    if (member.left != member.right) return self.badMember("btree skip support functions must not be cross-type", .{});
+                }
+            } else if (limits.hash) {
+                if (n == 1) {
+                    if (args.len != 1) return self.badMember("hash function 1 must have one argument", .{});
+                    if (result != 23) return self.badMember("hash function 1 must return integer", .{});
+                } else if (n == 2) {
+                    if (args.len != 2) return self.badMember("hash function 2 must have two arguments", .{});
+                    if (result != 20) return self.badMember("hash function 2 must return bigint", .{});
+                }
+                if (args.len != 0) {
+                    if (member.left == 0) member.left = args[0];
+                    if (member.right == 0) member.right = args[0];
+                }
+            }
+            if (member.left == 0 or member.right == 0) return self.badMember("associated data types must be specified for index support function", .{});
+        }
+
+        /// addFamilyMember: one number per (left, right) per statement.
+        fn addFamilyMember(self: *Self, members: []const FamilyMember, member: FamilyMember) Error!void {
+            for (members) |old| {
+                if (old.function != member.function or old.number != member.number or old.left != member.left or old.right != member.right) continue;
+                var left: [type_text_bytes]u8 = undefined;
+                var right: [type_text_bytes]u8 = undefined;
+                return self.badMember("{s} number {d} for ({s},{s}) appears more than once", .{ if (member.function) "function" else "operator", member.number, self.aggregateTypeName(member.left, &left), self.aggregateTypeName(member.right, &right) });
+            }
+        }
+
+        /// The family's visible pg_amop / pg_amproc row for `member`.
+        fn familyMemberRow(self: *const Self, family: u32, member: FamilyMember, snap: Snapshot) ?usize {
+            const kind: CO.Kind = if (member.function) .amproc else .amop;
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != kind or o.target != family or !O.visible(o, snap)) continue;
+                if (o.grantee == member.left and @as(u32, @bitCast(o.sub)) == member.right and o.flags == member.number) return index;
+            }
+            return null;
+        }
+
+        fn opFamilyMethod(self: *const Self, family: u32, snap: Snapshot) u32 {
+            for (&self.catalog_objects.items) |*o| if (o.kind == .opfamily and o.oid == family and O.visible(o, snap)) return o.grantee;
+            return 0;
+        }
+
+        /// AlterOpFamily / AlterOpFamilyAdd / AlterOpFamilyDrop.
+        noinline fn alterOpFamilyMembers(self: *Self, slot: u16, alter: *const R.AlterOpFamily, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            const method_name = alter.method.slice();
+            const method: u32 = for (catalog_module.access_methods) |am| {
+                if (am.kind == 'i' and types.same(am.name, method_name)) break am.oid;
+            } else return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{method_name}).raise();
+            const limits = opFamilyLimits(method);
+            const family_index = (try self.opFamilyNamed(&alter.family, method, latest)) orelse return self.opFamilyMissing(&alter.family, method_name);
+            if (!self.privilegedRole(snap)) return self.denied("must be superuser to alter an operator family", .{});
+            const family = &self.catalog_objects.items[family_index];
+            if (O.pendingOf(family, snap)) |other| return self.objectPark(slot, other);
+            const family_oid = family.oid;
+            const family_owner = family.owner;
+            var members: [R.opfamily_members]FamilyMember = undefined;
+            var count: usize = 0;
+            for (alter.members[0..alter.count]) |*item| {
+                if (item.storage) return self.raiseWith(error.Syntax).message("STORAGE cannot be specified in ALTER OPERATOR FAMILY", .{}).raise();
+                var member: FamilyMember = .{ .function = item.function, .number = item.number };
+                const limit = if (item.function) limits.support else limits.strategies;
+                if (item.number <= 0 or item.number > limit)
+                    return self.badMember("invalid {s} number {d}, must be between 1 and {d}", .{ if (item.function) "function" else "operator", item.number, limit });
+                if (alter.drop) {
+                    if (item.type_count == 0) return error.Syntax;
+                    try self.opFamilyTypes(item, &member, latest);
+                } else if (!item.function) {
+                    if (item.type_count == 0) return self.raiseWith(error.Syntax).message("operator argument types must be specified in ALTER OPERATOR FAMILY", .{}).raise();
+                    if (item.type_count != 2) return error.Syntax;
+                    const signature: R.OperatorSignature = .{ .op = item.op, .left = item.types[0], .right = item.types[1] };
+                    const operator = (try self.operatorWithArgs(&signature, false, latest)).?;
+                    if (item.order_by) {
+                        member.sort_family = try self.sortFamilyOid(&item.sort_family, latest);
+                    }
+                    // assignOperTypes.
+                    if (member.sort_family != 0) {
+                        if (!limits.order_by_op) return self.badMember("access method \"{s}\" does not support ordering operators", .{method_name});
+                    } else if (operator.result != 16) return self.badMember("index search operators must return boolean", .{});
+                    member.object = operator.oid;
+                    member.left = try self.aggregateArgOid(&item.types[0], latest);
+                    member.right = try self.aggregateArgOid(&item.types[1], latest);
+                } else {
+                    var args: [3]u32 = undefined;
+                    for (item.args[0..item.arg_count], 0..) |*arg, at| args[at] = try self.memberArgOid(arg, latest);
+                    const function = (try self.exactFunction(&item.func, args[0..item.arg_count], latest, false)).?;
+                    member.object = function.oid;
+                    try self.opFamilyTypes(item, &member, latest);
+                    try self.opFamilyProcTypes(&member, limits, args[0..item.arg_count], function.result);
+                }
+                try self.addFamilyMember(members[0..count], member);
+                members[count] = member;
+                count += 1;
+            }
+            var family_text: [2 * config.name_bytes + 2]u8 = undefined;
+            const family_name = functionNameText(&alter.family, &family_text);
+            // storeOperators then storeProcedures (dropOperators /
+            // dropProcedures): operators are checked first.
+            var rows: [R.opfamily_members]usize = undefined;
+            for ([_]bool{ false, true }) |functions| {
+                for (members[0..count], 0..) |member, at| {
+                    if (member.function != functions) continue;
+                    const existing = self.familyMemberRow(family_oid, member, latest);
+                    var left: [type_text_bytes]u8 = undefined;
+                    var right: [type_text_bytes]u8 = undefined;
+                    const noun = if (functions) "function" else "operator";
+                    if (alter.drop) {
+                        const index = existing orelse return self.raiseWith(error.UndefinedObject).message("{s} {d}({s},{s}) does not exist in operator family \"{s}\"", .{ noun, member.number, self.aggregateTypeName(member.left, &left), self.aggregateTypeName(member.right, &right), family_name }).raise();
+                        if (O.pendingOf(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
+                        rows[at] = index;
+                    } else if (existing != null) {
+                        return self.raiseWith(error.DuplicateObject).message("{s} {d}({s},{s}) already exists in operator family \"{s}\"", .{ noun, member.number, self.aggregateTypeName(member.left, &left), self.aggregateTypeName(member.right, &right), family_name }).raise();
+                    }
+                }
+            }
+            try self.reserveWrites(slot, count);
+            for (members[0..count], 0..) |member, at| {
+                if (alter.drop) {
+                    self.objectDelete(slot, rows[at], snap);
+                    continue;
+                }
+                var object: O.Object = .{ .kind = if (member.function) .amproc else .amop, .target = family_oid, .owner = family_owner, .grantee = member.left, .sub = @bitCast(member.right), .flags = @intCast(member.number), .grant_flags = @intFromBool(member.sort_family != 0) };
+                const words = [2]u32{ member.object, member.sort_family };
+                object.text_len = @intCast(CO.encodeMember(if (member.function) words[0..1] else &words, &object.text));
+                _ = try self.objectInsert(slot, &object, true, snap);
+            }
+        }
+
+        /// LookupOperWithArgs: 42601 for a postfix signature, 42883 (or
+        /// null with `missing_ok`) when no operator takes the types.
+        fn operatorWithArgs(self: *Self, signature: *const R.OperatorSignature, missing_ok: bool, snap: Snapshot) Error!?OperatorTarget {
+            const left: u32 = if (signature.left_none) 0 else try self.aggregateArgOid(&signature.left, snap);
+            if (signature.right_none) return self.raiseWith(error.Syntax).message("postfix operators are not supported", .{}).raise();
+            const right = try self.aggregateArgOid(&signature.right, snap);
+            if (try self.operatorLookup(&signature.op, left, right, snap)) |found| return found;
+            if (missing_ok) return null;
+            var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+            return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{self.operatorSignatureText(&signature.op, left, right, &buffer)}).raise();
+        }
+
+        /// DROP OPERATOR [IF EXISTS] sig [, ...] (RemoveOperatorById clears
+        /// the commutator's and negator's links to it).
+        noinline fn dropOperator(self: *Self, slot: u16, drop: *const R.DropOperator, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            var found: [4]?usize = @splat(null);
+            var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+            for (drop.items[0..drop.count], 0..) |*item, at| {
+                const named = (try self.operatorWithArgs(item, drop.if_exists, latest)) orelse {
+                    self.notice(.notice).message("operator {s} does not exist, skipping", .{operatorNameText(&item.op, &buffer)}).send();
+                    continue;
+                };
+                if (!self.operatorOwner(named.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&item.op, &buffer)});
+                const index = named.index orelse {
+                    var left_buffer: [type_text_bytes]u8 = undefined;
+                    var right_buffer: [type_text_bytes]u8 = undefined;
+                    const left_text = if (item.left_none) "NONE" else self.aggregateTypeName(try self.aggregateArgOid(&item.left, snap), &left_buffer);
+                    const right_text = self.aggregateTypeName(try self.aggregateArgOid(&item.right, snap), &right_buffer);
+                    return self.raiseWith(error.DependentObjects).message("cannot drop operator {s}({s},{s}) because it is required by the database system", .{ named.name, left_text, right_text }).raise();
+                };
+                const current = &self.catalog_objects.items[index];
+                if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+                if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+                found[at] = index;
+            }
+            for (found[0..drop.count], 0..) |entry, at| {
+                const index = entry orelse continue;
+                // The same operator named twice is dropped once.
+                if (std.mem.indexOfScalar(?usize, found[0..at], index) != null) continue;
+                try self.removeOperator(slot, index, found[0..drop.count], snap);
+            }
+        }
+
+        /// RemoveOperatorById: clears the links of its commutator and
+        /// negator (those not dropped too, `dropped`), then deletes the
+        /// operator and its comment.
+        fn removeOperator(self: *Self, slot: u16, index: usize, dropped: []const ?usize, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            const info = operatorInfo(&self.catalog_objects.items[index]);
+            const own_oid = self.catalog_objects.items[index].oid;
+            try self.reserveWrites(slot, 5);
+            for ([_]u32{ info.commutator, info.negator }, 0..) |link, which| {
+                if (link == 0 or link == own_oid) continue;
+                if (which == 1 and link == info.commutator) continue;
+                const other = self.catalog_objects.byOid(.operator, link, latest) orelse continue;
+                if (std.mem.indexOfScalar(?usize, dropped, other) != null) continue;
+                var links = self.userOperatorTarget(other);
+                if (link == info.commutator) links.commutator = 0;
+                if (link == info.negator) links.negator = 0;
+                try self.operatorRelink(slot, other, links, snap);
+            }
+            self.objectDelete(slot, index, snap);
+            try self.dropObjectsOf(slot, own_oid, snap);
+        }
+
+        /// getObjectDescription of a user operator: `operator name(left,right)`.
+        fn operatorDescription(self: *const Self, o: *const O.Object, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            var buffer: [type_text_bytes]u8 = undefined;
+            writer.print("operator {s}(", .{o.name.slice()}) catch {};
+            writer.writeAll(if (o.grantee == 0) "NONE" else self.aggregateTypeName(o.grantee, &buffer)) catch {};
+            writer.print(",{s})", .{self.aggregateTypeName(@bitCast(o.sub), &buffer)}) catch {};
+            return out[0..writer.end];
+        }
+
+        /// The operators whose function is routine `oid` (pg_depend's
+        /// oprcode reference): 2BP01 naming the first, or with CASCADE
+        /// dropped (a NOTICE each).
+        fn dropRoutineOperators(self: *Self, slot: u16, routine: *const RC.Routine, cascade: bool, snap: Snapshot) Error!void {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or !O.visible(o, snap)) continue;
+                const info = operatorInfo(o);
+                if (info.code != routine.oid) continue;
+                if (O.pendingOf(o, snap)) |other| return self.objectPark(slot, other);
+                var described: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+                const description = self.operatorDescription(o, &described);
+                var text: [2 * type_text_bytes]u8 = undefined;
+                if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{self.procedureText(routine, &text)})
+                    .detail("{s} depends on function {s}", .{ description, self.procedureText(routine, &text) }).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.notice(.notice).message("drop cascades to {s}", .{description}).send();
+                try self.removeOperator(slot, index, &.{}, snap);
+            }
+        }
+
+        /// ALTER OPERATOR sig OWNER TO / SET SCHEMA / SET (...).
+        noinline fn alterOperator(self: *Self, slot: u16, source: []const u8, alter: *const R.AlterOperator, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return error.UnsupportedStatement;
+            var latest = snap;
+            latest.csn = self.csn;
+            const found = (try self.operatorWithArgs(&alter.signature, false, latest)).?;
+            var name_buffer: [2 * config.name_bytes + 2]u8 = undefined;
+            const index = found.index orelse {
+                if (!self.privilegedRole(snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&alter.signature.op, &name_buffer)});
+                return error.UnsupportedStatement;
+            };
+            const current = &self.catalog_objects.items[index];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+            var next = current.*;
+            switch (alter.action) {
+                .owner => {
+                    const new_owner = try self.objectRole(source, alter.owner, latest);
+                    if (new_owner == current.owner) return;
+                    if (!self.privilegedRole(snap)) {
+                        if (!self.operatorOwner(current.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&alter.signature.op, &name_buffer)});
+                        if (!self.catalog_objects.membershipPath(self.session.role, new_owner, .set, snap))
+                            return self.denied("must be able to SET ROLE \"{s}\"", .{self.catalog_objects.roleName(new_owner, latest) orelse ""});
+                        try bindNamespaceCreate(self, new_owner, current.target, snap, true);
+                    }
+                    if (self.catalog_objects.pendingReference(new_owner, snap)) |other| return self.objectPark(slot, other);
+                    next.owner = new_owner;
+                },
+                .set_schema => {
+                    const namespace = (try self.namespaceForUsage(self.session.role, alter.schema.slice(), snap)) orelse return error.UndefinedSchema;
+                    if (namespace != catalog_module.public_namespace and namespace < change_log.first_oid) return error.UnsupportedStatement;
+                    if (!self.operatorOwner(current.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&alter.signature.op, &name_buffer)});
+                    if (!self.privilegedRole(snap)) try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
+                    if (namespace == current.target) return;
+                    const right: u32 = @bitCast(current.sub);
+                    if (self.userOperatorIn(namespace, current.name.slice(), current.grantee, right, latest) != null)
+                        return self.raiseWith(error.PrimaryKeyViolation).message("duplicate key value violates unique constraint \"pg_operator_oprname_l_r_n_index\"", .{})
+                            .detail("Key (oprname, oprleft, oprright, oprnamespace)=({s}, {d}, {d}, {d}) already exists.", .{ current.name.slice(), current.grantee, right, namespace }).raise();
+                    next.target = namespace;
+                },
+                .options => return self.alterOperatorOptions(slot, index, alter, latest, snap),
+            }
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// AlterOperator: SET (RESTRICT, JOIN, COMMUTATOR, NEGATOR, MERGES,
+        /// HASHES).
+        fn alterOperatorOptions(self: *Self, slot: u16, index: usize, alter: *const R.AlterOperator, latest: Snapshot, snap: Snapshot) Error!void {
+            if (alter.bad.len != 0) {
+                if (alter.bad_fixed) return self.raiseWith(error.Syntax).message("operator attribute \"{s}\" cannot be changed", .{alter.bad.slice()}).raise();
+                return self.raiseWith(error.Syntax).message("operator attribute \"{s}\" not recognized", .{alter.bad.slice()}).raise();
+            }
+            const current = self.catalog_objects.items[index];
+            const name = current.name.slice();
+            const left = current.grantee;
+            const right: u32 = @bitCast(current.sub);
+            var info = operatorInfo(&current);
+            if (!self.operatorOwner(current.owner, snap)) return self.denied("must be owner of operator {s}", .{name});
+            const restrict: u32 = if (alter.restrict) |*func| try self.operatorEstimator(func, false, snap) else 0;
+            const join: u32 = if (alter.join) |*func| try self.operatorEstimator(func, true, snap) else 0;
+            var commutator: ?OperatorTarget = null;
+            if (alter.commutator) |*other| commutator = try self.operatorReference(other, right, left, latest);
+            var negator: ?OperatorTarget = null;
+            if (alter.negator) |*other| {
+                const found = try self.operatorReference(other, left, right, latest);
+                if (found.oid == current.oid) return self.operatorDefinitionError("operator cannot be its own negator", .{});
+                negator = found;
+            }
+            const fixed = "operator attribute \"{s}\" cannot be changed if it has already been set";
+            if (commutator) |found| if (info.commutator != 0 and found.oid != info.commutator) return self.operatorDefinitionError(fixed, .{"commutator"});
+            if (negator) |found| if (info.negator != 0 and found.oid != info.negator) return self.operatorDefinitionError(fixed, .{"negator"});
+            if (alter.update_merges and current.grant_flags & CO.operator_merges != 0 and !alter.merges) return self.operatorDefinitionError(fixed, .{"merges"});
+            if (alter.update_hashes and current.grant_flags & CO.operator_hashes != 0 and !alter.hashes) return self.operatorDefinitionError(fixed, .{"hashes"});
+            try self.operatorValidateParams(left, right, current.flags, commutator != null, negator != null, restrict != 0, join != 0, alter.merges, alter.hashes);
+            if (alter.update_restrict) info.restrict = restrict;
+            if (alter.update_join) info.join = join;
+            if (commutator) |found| info.commutator = found.oid;
+            if (negator) |found| info.negator = found.oid;
+            var next = current;
+            if (alter.update_merges) next.grant_flags = if (alter.merges) next.grant_flags | CO.operator_merges else next.grant_flags & ~CO.operator_merges;
+            if (alter.update_hashes) next.grant_flags = if (alter.hashes) next.grant_flags | CO.operator_hashes else next.grant_flags & ~CO.operator_hashes;
+            const changed = try self.operatorLinks(&commutator, &negator, current.oid, name, current.flags, latest);
+            try setOperatorInfo(&next, info);
+            try self.reserveWrites(slot, 6);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+            try self.operatorLinkWrites(slot, commutator, negator, changed, snap);
+        }
+
+        /// ValidateOperatorReference: a defined operator the user owns.
+        fn operatorReference(self: *Self, name: *const R.OperatorName, left: u32, right: u32, snap: Snapshot) Error!OperatorTarget {
+            var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+            const found = (try self.operatorLookup(name, left, right, snap)) orelse
+                return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{self.operatorSignatureText(name, left, right, &buffer)}).raise();
+            if (!found.defined) return self.raiseWith(error.UndefinedFunction).message("operator is only a shell: {s}", .{self.operatorSignatureText(name, left, right, &buffer)}).raise();
+            if (!self.operatorOwner(found.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(name, &buffer)});
+            return found;
+        }
+
+        /// pg_operator rows of the user operators (shells: no function, no
+        /// result).
+        fn userOperatorRows(self: *const Self, snapshot: Snapshot, sink: anytype) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .operator or !O.visible(o, snapshot)) continue;
+                const info = operatorInfo(o);
+                try sink.add(&.{
+                    intCell(o.oid), nameCell(o.name.slice()), intCell(o.target), intCell(o.owner),
+                    .{ .pg_internal_char = if (o.grantee == 0) 'l' else 'b' }, boolCell(o.grant_flags & CO.operator_merges != 0), boolCell(o.grant_flags & CO.operator_hashes != 0),
+                    intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))), intCell(o.flags), intCell(info.commutator), intCell(info.negator),
+                    .{ .regproc = info.code }, .{ .regproc = info.restrict }, .{ .regproc = info.join },
+                });
+            }
+        }
+
+        /// CREATE [OR REPLACE] AGGREGATE (DefineAggregate / AggregateCreate):
+        /// a pg_proc row of kind 'a' whose body is its pg_aggregate data
+        /// (aggregate_def.sig), logged as a routine.
+        noinline fn createAggregate(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateAggregate, snap: Snapshot) Error!void {
+            for (definition.unknown[0..definition.unknown_count]) |key| self.notice(.warning).message("aggregate attribute \"{s}\" not recognized", .{key.slice()}).send();
+            if (!definition.has_stype) return self.aggregateDefinitionError("aggregate stype must be specified");
+            if (!definition.sfunc.named()) return self.aggregateDefinitionError("aggregate sfunc must be specified");
+            if (definition.msfunc.named()) {
+                if (!definition.has_mstype) return self.aggregateDefinitionError("aggregate mstype must be specified when msfunc is specified");
+                if (!definition.minvfunc.named()) return self.aggregateDefinitionError("aggregate minvfunc must be specified when msfunc is specified");
+            } else {
+                if (definition.minvfunc.named()) return self.aggregateDefinitionError("aggregate minvfunc must not be specified without msfunc");
+                if (definition.mfinalfunc.named()) return self.aggregateDefinitionError("aggregate mfinalfunc must not be specified without msfunc");
+                if (definition.mfinal_extra) return self.aggregateDefinitionError("aggregate mfinalfunc_extra must not be specified without msfunc");
+                if (definition.mfinal_modify != 0) return self.aggregateDefinitionError("aggregate mfinalfunc_modify must not be specified without msfunc");
+                if (definition.has_mstype) return self.aggregateDefinitionError("aggregate mstype must not be specified without msfunc");
+                if (definition.msspace != 0) return self.aggregateDefinitionError("aggregate msspace must not be specified without msfunc");
+                if (definition.minitcond != null) return self.aggregateDefinitionError("aggregate minitcond must not be specified without msfunc");
+            }
+            if (definition.serialfunc.named() != definition.deserialfunc.named()) return self.aggregateDefinitionError("must specify both or neither of serialization and deserialization functions");
+            if (definition.hypothetical and !definition.ordered) return self.aggregateDefinitionError("only ordered-set aggregates can be hypothetical");
+            // The input types.
+            var inputs: [config.routine_args]u32 = undefined;
+            var input_count: usize = 0;
+            var variadic = false;
+            if (definition.old_style) {
+                if (!definition.has_basetype) return self.aggregateDefinitionError("aggregate input type must be specified");
+                const base = try self.aggregateArgOid(&definition.basetype, snap);
+                if (base != R.any_oid) {
+                    inputs[0] = base;
+                    input_count = 1;
+                }
+            } else {
+                if (definition.has_basetype) return self.aggregateDefinitionError("basetype is redundant with aggregate input type specification");
+                for (definition.args[0..definition.arg_count], 0..) |*arg, position| {
+                    inputs[position] = try self.aggregateArgOid(arg, snap);
+                    if (arg.mode == 'v') variadic = true;
+                }
+                input_count = definition.arg_count;
+            }
+            const args = inputs[0..input_count];
+            const direct: usize = if (definition.ordered) definition.direct_count else 0;
+            const kind: u8 = if (definition.hypothetical) 'h' else if (definition.ordered) 'o' else 'n';
+            var stype_arg = definition.stype;
+            const transtype = try self.aggregateArgOid(&stype_arg, snap);
+            if (transtype == tg.void_oid or transtype == tg.trigger_oid or transtype == tg.record_oid or transtype == R.any_oid) {
+                var type_name: [type_text_bytes]u8 = undefined;
+                return self.raiseWith(error.InvalidFunctionDefinition).message("aggregate transition data type cannot be {s}", .{self.aggregateTypeName(transtype, &type_name)}).raise();
+            }
+            if (definition.parallel == 'x') return self.raiseWith(error.InvalidParameterValue).message("parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE", .{}).raise();
+            if (polymorphic.signatureDetail(transtype, args)) |detail|
+                return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine transition data type", .{}).detail("{s}", .{detail}).raise();
+            var def: aggregate_def.Definition = .{ .kind = kind, .direct = @intCast(direct), .final_extra = definition.final_extra, .mfinal_extra = definition.mfinal_extra, .transtype = transtype };
+            def.parallel = if (definition.parallel != 0) definition.parallel else 'u';
+            // The transition function: the state, then the aggregated inputs.
+            var fn_args: [config.routine_args + 1]u32 = undefined;
+            fn_args[0] = transtype;
+            // A merged VARIADIC ordered-set argument is also the aggregated one.
+            const aggregated = if (kind != 'n' and direct == args.len and args.len != 0) args[args.len - 1 ..] else args[direct..];
+            @memcpy(fn_args[1..][0..aggregated.len], aggregated);
+            const transfn = try self.aggregateSupport(&definition.sfunc, fn_args[0 .. aggregated.len + 1], snap);
+            if (transfn.result != transtype) return self.aggregateReturnMismatch("transition", &definition.sfunc, transtype);
+            def.transfn = transfn.oid;
+            if (kind == 'n' and transfn.strict and definition.initcond == null) {
+                if (args.len < 1 or ruleutils_types.implicitCast(args[0], transtype) != .binary)
+                    return self.aggregateDefinitionError("must not omit initial value when transition function is strict and transition type is not compatible with input type");
+            }
+            var mtrans_strict = false;
+            if (definition.msfunc.named()) {
+                var mstype_arg = definition.mstype;
+                const mtranstype = try self.aggregateArgOid(&mstype_arg, snap);
+                def.mtranstype = mtranstype;
+                fn_args[0] = mtranstype;
+                const mtransfn = try self.aggregateSupport(&definition.msfunc, fn_args[0 .. aggregated.len + 1], snap);
+                if (mtransfn.result != mtranstype) return self.aggregateReturnMismatch("transition", &definition.msfunc, mtranstype);
+                if (kind == 'n' and mtransfn.strict and definition.minitcond == null) {
+                    if (args.len < 1 or ruleutils_types.implicitCast(args[0], mtranstype) != .binary)
+                        return self.aggregateDefinitionError("must not omit initial value when transition function is strict and transition type is not compatible with input type");
+                }
+                mtrans_strict = mtransfn.strict;
+                def.mtransfn = mtransfn.oid;
+                const minvfn = try self.aggregateSupport(&definition.minvfunc, fn_args[0 .. aggregated.len + 1], snap);
+                if (minvfn.result != mtranstype) return self.aggregateReturnMismatch("inverse transition", &definition.minvfunc, mtranstype);
+                if (minvfn.strict != mtrans_strict) return self.aggregateDefinitionError("strictness of aggregate's forward and inverse transition functions must match");
+                def.minvtransfn = minvfn.oid;
+                def.mtransspace = definition.msspace;
+            }
+            // The final function: the state, then every argument with
+            // FINALFUNC_EXTRA (else the direct ones of an ordered-set one).
+            var finaltype = transtype;
+            fn_args[0] = transtype;
+            @memcpy(fn_args[1..][0..args.len], args);
+            const final_count: usize = if (definition.final_extra) args.len + 1 else direct + 1;
+            if (definition.finalfunc.named()) {
+                const finalfn = try self.aggregateSupport(&definition.finalfunc, fn_args[0..final_count], snap);
+                if (definition.final_extra and finalfn.strict) return self.aggregateDefinitionError("final function with extra arguments must not be declared STRICT");
+                finaltype = finalfn.result;
+                def.finalfn = finalfn.oid;
+            }
+            if (polymorphic.signatureDetail(finaltype, args)) |detail|
+                return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine result data type", .{}).detail("{s}", .{detail}).raise();
+            if (finaltype == R.internal_oid and std.mem.indexOfScalar(u32, args, R.internal_oid) == null)
+                return self.raiseWith(error.InvalidFunctionDefinition).message("unsafe use of pseudo-type \"internal\"", .{}).detail("A function returning \"internal\" must have at least one \"internal\" argument.", .{}).raise();
+            if (definition.msfunc.named()) {
+                var mfinaltype = def.mtranstype;
+                if (definition.mfinalfunc.named()) {
+                    fn_args[0] = def.mtranstype;
+                    const mfinal_count: usize = if (definition.mfinal_extra) args.len + 1 else direct + 1;
+                    const mfinalfn = try self.aggregateSupport(&definition.mfinalfunc, fn_args[0..mfinal_count], snap);
+                    if (definition.mfinal_extra and mfinalfn.strict) return self.aggregateDefinitionError("final function with extra arguments must not be declared STRICT");
+                    mfinaltype = mfinalfn.result;
+                    def.mfinalfn = mfinalfn.oid;
+                }
+                if (mfinaltype != finaltype) {
+                    var moving_name: [type_text_bytes]u8 = undefined;
+                    var plain_name: [type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.TypeMismatch).message("moving-aggregate implementation returns type {s}, but plain implementation returns type {s}", .{ self.aggregateTypeName(mfinaltype, &moving_name), self.aggregateTypeName(finaltype, &plain_name) }).raise();
+                }
+            }
+            if (definition.combinefunc.named()) {
+                const pair = [2]u32{ transtype, transtype };
+                const combinefn = try self.aggregateSupport(&definition.combinefunc, &pair, snap);
+                if (combinefn.result != transtype) return self.aggregateReturnMismatch("combine", &definition.combinefunc, transtype);
+                if (transtype == R.internal_oid and combinefn.strict) {
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.InvalidFunctionDefinition).message("combine function with transition type {s} must not be declared STRICT", .{self.aggregateTypeName(transtype, &type_name)}).raise();
+                }
+                def.combinefn = combinefn.oid;
+            }
+            if (definition.serialfunc.named()) {
+                if (transtype != R.internal_oid) return self.aggregateDefinitionError("serialization functions may be specified only when the aggregate transition data type is internal");
+                const one = [1]u32{R.internal_oid};
+                const serialfn = try self.aggregateSupport(&definition.serialfunc, &one, snap);
+                if (serialfn.result != types.typeOid(.bytea)) return self.aggregateReturnMismatch("serialization", &definition.serialfunc, types.typeOid(.bytea));
+                def.serialfn = serialfn.oid;
+                const two = [2]u32{ types.typeOid(.bytea), R.internal_oid };
+                const deserialfn = try self.aggregateSupport(&definition.deserialfunc, &two, snap);
+                if (deserialfn.result != R.internal_oid) return self.aggregateReturnMismatch("deserialization", &definition.deserialfunc, R.internal_oid);
+                def.deserialfn = deserialfn.oid;
+            }
+            if (definition.sortop_len != 0 and args.len != 1) return self.aggregateDefinitionError("sort operator can only be specified for single-argument aggregates");
+            def.final_modify = if (definition.final_modify != 0) definition.final_modify else if (kind == 'n') 'r' else 'w';
+            def.mfinal_modify = if (definition.mfinal_modify != 0) definition.mfinal_modify else if (kind == 'n') 'r' else 'w';
+            def.transspace = definition.sspace;
+            // The initial values: the INITCOND text as written.
+            var initval_buffer: [config.text_bytes]u8 = undefined;
+            var minitval_buffer: [config.text_bytes]u8 = undefined;
+            if (definition.initcond) |quoted| def.initval = try aggregateInitText(source, quoted, &initval_buffer);
+            if (definition.minitcond) |quoted| def.minitval = try aggregateInitText(source, quoted, &minitval_buffer);
+            // The pg_proc row.
+            const namespace = try self.routineCreateNamespace(definition.has_schema, definition.schema, snap);
+            var built: RC.Routine = .{ .name = definition.name, .kind = 'a', .language = routine_catalog.aggregate_language, .volatility = 'i', .strict = false, .return_oid = finaltype, .return_typmod = -1 };
+            var plain = true;
+            for (args, 0..) |oid, position| {
+                built.arg_oids[position] = oid;
+                if (!definition.old_style) {
+                    const arg = &definition.args[position];
+                    built.arg_names[position] = arg.name;
+                    built.arg_modes[position] = arg.mode;
+                    built.param_modes[position] = arg.mode;
+                    if (arg.mode != 'i') plain = false;
+                }
+            }
+            built.arg_count = args.len;
+            built.param_count = if (plain) 0 else args.len;
+            if (variadic and kind != 'n' and args[args.len - 1] != R.any_oid) return self.aggregateDefinitionError("a variadic ordered-set aggregate must use VARIADIC type ANY");
+            const length = aggregate_def.encode(&def, &built.body.bytes) orelse return error.TextCapacity;
+            built.body.len = length;
+            const name = definition.name.slice();
+            if (self.objects.routineWriter(namespace, name, args, snap)) |other| return self.waitObject(slot, other);
+            const existing = self.objects.findRoutine(namespace, name, args, snap);
+            if (existing) |index| {
+                const old = &self.objects.routines[index];
+                if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("function \"{s}\" already exists with same argument types", .{name}).raise();
+                if (!self.ownsRoutine(old, snap)) return error.InsufficientPrivilege;
+                if (old.kind != 'a') return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
+                if (old.return_oid != built.return_oid) {
+                    var drop_text: [2 * type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change return type of existing function", .{}).hint("Use DROP AGGREGATE {s} first.", .{self.procedureText(old, &drop_text)}).raise();
+                }
+                const old_def = aggregate_def.decode(old.body.slice()) catch return error.InvalidChangeRecord;
+                if (old_def.kind != kind) {
+                    const shown = switch (old_def.kind) {
+                        'o' => "an ordered-set aggregate",
+                        'h' => "a hypothetical-set aggregate",
+                        else => "an ordinary aggregate function",
+                    };
+                    return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is {s}.", .{ name, shown }).raise();
+                }
+                if (old_def.direct != def.direct) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change number of direct arguments of an aggregate function", .{}).raise();
+            }
+            const owner = if (existing) |old| self.objects.routines[old].owner else self.session.role;
+            try self.checkLargeAclRole(slot, owner, snap);
+            const acl: RC.ExecuteAcl = if (existing) |old| self.objects.routines[old].acl else try self.newRoutineAcl(slot, owner, namespace, snap);
+            try self.reserveWrites(slot, 2);
+            const index = try self.objectSlot(.routine);
+            const oid = if (existing) |old| self.objects.routines[old].oid else try self.takeOid();
+            if (existing) |old| try self.dropObject(slot, .routine, old, snap);
+            const item = &self.objects.routines[index];
+            item.* = built;
+            item.oid = oid;
+            item.namespace = namespace;
+            item.owner = owner;
+            item.acl = acl;
+            self.createdObject(slot, .routine, index, snap);
+        }
+
+        /// An INITCOND value's text (a string constant decoded; a bare word
+        /// or number as written).
+        fn aggregateInitText(source: []const u8, quoted: lexer.Quoted, out: []u8) Error![]const u8 {
+            if (quoted.len > out.len) return error.TextCapacity;
+            lexer.decodeQuoted(source, quoted, out);
+            return out[0..quoted.len];
         }
 
         /// Whether a live table other than `except` (and none this
@@ -14363,6 +15619,7 @@ pub fn Database(comptime config: Config) type {
             return switch (o.kind) {
                 .ts_dict, .ts_config => o.grantee == oid,
                 .opclass => @as(u32, @bitCast(o.sub)) == oid,
+                .amop, .amproc => o.target == oid,
                 else => false,
             };
         }
@@ -14422,7 +15679,7 @@ pub fn Database(comptime config: Config) type {
                 for (&self.catalog_objects.items) |*o| {
                     if (!O.visible(o, latest) or o.xmax.epoch != 0 or !ddlDependent(o, oid)) continue;
                     dependents += 1;
-                    if (o.kind == .opclass) continue;
+                    if (o.kind == .opclass or o.kind == .amop or o.kind == .amproc) continue;
                     var buffer: [3 * config.name_bytes + 64]u8 = undefined;
                     var other: [3 * config.name_bytes + 64]u8 = undefined;
                     const dropped = self.ddlDescription(&self.catalog_objects.items[index], &other);
@@ -15434,7 +16691,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].owner = owner;
             self.objects.routines[next].acl = acl;
@@ -15629,12 +16886,12 @@ pub fn Database(comptime config: Config) type {
         fn dropRoutineAt(self: *Self, slot: u16, index: usize, snap: Snapshot) Error!void {
             const oid = self.objects.routines[index].oid;
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
-                if (trigger.live and trigger.function_oid == oid and trigger.stamp.visible(snap)) try self.dropObject(slot, .trigger, position, snap);
+                if (trigger.live and trigger.function_oid == oid and trigger.stamp.visible(snap)) try self.dropObjectGone(slot, .trigger, position, snap);
             }
             for (self.objects.casts[0..self.objects.casts_end], 0..) |*cast, position| {
                 if (cast.live and cast.function == oid and cast.stamp.visible(snap)) try self.dropObject(slot, .cast, position, snap);
             }
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
         }
 
         /// DROP of a collation the roles own: its remaining dependents
@@ -17198,6 +18455,63 @@ pub fn Database(comptime config: Config) type {
                     if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
                     key.grantee = CO.class_policy;
                     key.target = self.catalog_objects.items[index].oid;
+                },
+                .function, .procedure, .routine, .aggregate => {
+                    // The signature parses as DROP's (round 2, routines lane).
+                    const prefix = if (comment.target == .procedure) "DROP PROCEDURE " else if (comment.target == .aggregate) "DROP AGGREGATE " else "DROP FUNCTION ";
+                    const spec = std.mem.trim(u8, source[comment.routine_start..comment.routine_end], " \t\r\n");
+                    var buffer: [16 + 2 * config.routine_args * (config.name_bytes + 16) + 2 * config.name_bytes + 8]u8 = undefined;
+                    if (spec.len > buffer.len - prefix.len) return error.NameCapacity;
+                    @memcpy(buffer[0..prefix.len], prefix);
+                    @memcpy(buffer[prefix.len..][0..spec.len], spec);
+                    var parsed: R.Statement = undefined;
+                    try R.parse(buffer[0 .. prefix.len + spec.len], self.workspace.pool(), &parsed);
+                    const drop = switch (parsed) {
+                        .drop_function, .drop_procedure, .drop_aggregate => |*value| value,
+                        else => return error.Syntax,
+                    };
+                    var target_drop = drop.*;
+                    target_drop.any_kind = comment.target == .routine;
+                    const index = (try self.findRoutineTarget(slot, &target_drop, snap)) orelse {
+                        try self.routineMissing(&target_drop);
+                        return error.UndefinedFunction;
+                    };
+                    const routine = &self.objects.routines[index];
+                    if (!self.ownsRoutine(routine, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of {s} {s}", .{ if (routine.kind == 'p') "procedure" else "function", routine.name.slice() }).raise();
+                    key.grantee = CO.class_proc;
+                    key.target = routine.oid;
+                },
+                .operator => {
+                    // The signature parses as DROP OPERATOR's (round 2,
+                    // routines lane); comments on built-in operators are
+                    // not kept.
+                    const prefix = "DROP OPERATOR ";
+                    const spec = std.mem.trim(u8, source[comment.routine_start..comment.routine_end], " \t\r\n");
+                    var buffer: [16 + 4 * config.name_bytes + 64]u8 = undefined;
+                    if (spec.len > buffer.len - prefix.len) return error.NameCapacity;
+                    @memcpy(buffer[0..prefix.len], prefix);
+                    @memcpy(buffer[prefix.len..][0..spec.len], spec);
+                    var parsed: R.Statement = undefined;
+                    try R.parse(buffer[0 .. prefix.len + spec.len], self.workspace.pool(), &parsed);
+                    if (parsed != .drop_operator or parsed.drop_operator.count != 1) return error.Syntax;
+                    var latest = snap;
+                    latest.csn = self.csn;
+                    const found = (try self.operatorWithArgs(&parsed.drop_operator.items[0], false, latest)).?;
+                    var name_buffer: [2 * config.name_bytes + 2]u8 = undefined;
+                    if (!self.operatorOwner(found.owner, snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&parsed.drop_operator.items[0].op, &name_buffer)});
+                    if (found.index == null) return error.UnsupportedStatement;
+                    key.grantee = CO.class_operator;
+                    key.target = found.oid;
+                },
+                .trigger => {
+                    const table_slot = try self.objectTable(slot, source, comment.on, .access_share, snap);
+                    const table = &self.tables[table_slot];
+                    const trigger_name = objectName(source, comment.object.name);
+                    const index = self.objects.findTrigger(table.oid, trigger_name.slice(), snap) orelse
+                        return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ trigger_name.slice(), table.name.slice() }).raise();
+                    if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
+                    key.grantee = CO.class_trigger;
+                    key.target = self.objects.triggers[index].oid;
                 },
                 .rule => {
                     const table_slot = try self.objectTable(slot, source, comment.on, .access_share, snap);
@@ -19899,7 +21213,44 @@ pub fn Database(comptime config: Config) type {
             return writer.len;
         }
 
+        /// print_function_arguments of an aggregate (round 2): `*` is not
+        /// printed here (psql does that), ORDER BY before the aggregated
+        /// arguments of an ordered-set aggregate, whose merged VARIADIC
+        /// argument prints twice.
+        fn aggregateArguments(self: *const Self, routine: *const RC.Routine, writer: *CatalogTextWriter) Error!void {
+            const def = aggregate_def.decode(routine.body.slice()) catch return error.InvalidChangeRecord;
+            const order_at: usize = if (def.kind != 'n') def.direct else std.math.maxInt(usize);
+            var printed: usize = 0;
+            var position: usize = 0;
+            while (position < routine.arg_count) : (position += 1) {
+                if (printed == order_at) {
+                    if (printed != 0) writer.add(" ");
+                    writer.add("ORDER BY ");
+                } else if (printed != 0) writer.add(", ");
+                if (routine.arg_modes[position] == 'v') writer.add("VARIADIC ");
+                const name = routine.arg_names[position].slice();
+                if (name.len != 0) {
+                    writer.ident(name);
+                    writer.add(" ");
+                }
+                var type_name: [type_text_bytes]u8 = undefined;
+                writer.add(self.aggregateTypeName(routine.arg_oids[position], &type_name));
+                printed += 1;
+                if (printed == order_at and position + 1 == routine.arg_count) {
+                    if (printed != 0) writer.add(" ");
+                    writer.add("ORDER BY ");
+                    if (routine.arg_modes[position] == 'v') writer.add("VARIADIC ");
+                    if (name.len != 0) {
+                        writer.ident(name);
+                        writer.add(" ");
+                    }
+                    writer.add(self.aggregateTypeName(routine.arg_oids[position], &type_name));
+                }
+            }
+        }
+
         fn routineArguments(self: *const Self, routine: *const RC.Routine, defaults: bool, writer: *CatalogTextWriter) Error!void {
+            if (routine.kind == 'a') return self.aggregateArguments(routine, writer);
             const procedure = routine.kind == 'p';
             const declared = if (routine.param_count != 0) routine.param_count else routine.arg_count;
             var input: usize = 0;
@@ -22633,7 +23984,14 @@ pub fn Database(comptime config: Config) type {
             if (view == .pg_seclabel or view == .pg_shseclabel or view == .pg_seclabels) return true;
             // Index comparisons use the store's typed comparator, with no
             // separately registered support-procedure routines.
-            if (view == .pg_amproc) return true;
+            // User families' members (ALTER OPERATOR FAMILY ... ADD).
+            if (view == .pg_amproc) {
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .amproc or !O.visible(o, snapshot)) continue;
+                    try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))), intCell(o.flags), .{ .regproc = CO.memberWord(o.textSlice(), 0) } });
+                }
+                return true;
+            }
             if (view == .pg_amop) {
                 for (index_operator_catalog.btree_strategies) |entry| {
                     try sink.add(&.{
@@ -22641,6 +23999,28 @@ pub fn Database(comptime config: Config) type {
                         intCell(entry.number), .{ .pg_internal_char = 's' }, intCell(entry.operator),
                         intCell(catalog_module.btree_access_method), intCell(0),
                     });
+                }
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .amop or !O.visible(o, snapshot)) continue;
+                    const sort = CO.memberWord(o.textSlice(), 1);
+                    try sink.add(&.{
+                        intCell(o.oid), intCell(o.target), intCell(o.grantee), intCell(@as(u32, @bitCast(o.sub))),
+                        intCell(o.flags), .{ .pg_internal_char = if (sort != 0) 'o' else 's' }, intCell(CO.memberWord(o.textSlice(), 0)),
+                        intCell(self.opFamilyMethod(o.target, snapshot)), intCell(sort),
+                    });
+                }
+                return true;
+            }
+            if (view == .pg_aggregate) {
+                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                    if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(snapshot)) continue;
+                    const def = aggregate_def.decode(routine.body.slice()) catch continue;
+                    try sink.add(&.{ .{ .regproc = routine.oid }, .{ .pg_internal_char = def.kind }, intCell(def.direct), .{ .regproc = def.transfn },
+                        .{ .regproc = def.finalfn }, .{ .regproc = def.combinefn }, .{ .regproc = def.serialfn }, .{ .regproc = def.deserialfn },
+                        .{ .regproc = def.mtransfn }, .{ .regproc = def.minvtransfn }, .{ .regproc = def.mfinalfn }, boolCell(def.final_extra),
+                        boolCell(def.mfinal_extra), .{ .pg_internal_char = def.final_modify }, .{ .pg_internal_char = def.mfinal_modify }, intCell(def.sortop),
+                        intCell(def.transtype), intCell(def.transspace), intCell(def.mtranstype), intCell(def.mtransspace),
+                        if (def.initval) |text| try E.textCell(text) else .null_value, if (def.minitval) |text| try E.textCell(text) else .null_value });
                 }
                 return true;
             }
@@ -22702,6 +24082,7 @@ pub fn Database(comptime config: Config) type {
                         .{ .regproc = op.function_oid }, .{ .regproc = 0 }, .{ .regproc = 0 },
                     });
                 }
+                try self.userOperatorRows(snapshot, sink);
                 return true;
             }
             if (view == .pg_opclass or view == .pg_opfamily) {
@@ -25937,7 +27318,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn dropTable(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!usize {
-            try self.checkNotInUse(index);
+            try self.checkNotInUse(index, "DROP TABLE");
             try checkPendingLatePrimary(&self.tables[index]);
             try self.fenceBankPlacement(slot, false);
             try self.lockTable(slot, index, .access_exclusive);
@@ -26067,7 +27448,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         noinline fn truncateTables(self: *Self, slot: u16, truncate: *const B.Truncate, snap: Snapshot) Error!void {
-            for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index);
+            for (truncate.tables[0..truncate.count]) |index| try self.checkNotInUse(index, "TRUNCATE");
             for (truncate.tables[0..truncate.count]) |index| try self.lockTable(slot, index, .access_exclusive);
             var current = snap;
             current.csn = self.csn;
@@ -26121,7 +27502,7 @@ pub fn Database(comptime config: Config) type {
             // bank-aware copy and a record of the destination slot) and says so.
             if (S.heterogeneousBanks(self.tables[0..])) return self.raiseWith(error.UnsupportedStatement)
                 .message("ALTER TABLE is not supported while integral version banks are configured", .{}).raise();
-            if (alter.command != .create_view) try self.checkNotInUse(alter.table);
+            if (alter.command != .create_view) try self.checkNotInUse(alter.table, if (alter.command == .create_index) "CREATE INDEX" else "ALTER TABLE");
             const source = &self.tables[alter.table];
             try checkPendingLatePrimary(source);
             if (alter.command == .alter_table) try self.tableRewriteEvent(slot, alter, source, snap);
@@ -26164,6 +27545,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.partition_default) |default| try self.lockTable(slot, default, .access_exclusive);
             // Views using a dropped or retyped column, and foreign keys of
             // other tables referencing a dropped column (ddl-alter, wave 5).
+            try self.alterTriggerColumns(slot, alter, snap);
             if (alter.view_check) try self.alterViewCheck(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
@@ -26500,6 +27882,73 @@ pub fn Database(comptime config: Config) type {
                 S.pruneRow(copy, @intCast(row), kept);
             }
             return fill;
+        }
+
+        /// Triggers with an UPDATE OF list on `alter.table` (round 2,
+        /// routines lane): a dropped listed column is 2BP01 naming every
+        /// dependent trigger in creation order (CASCADE drops them); the
+        /// others get their column numbers renumbered past dropped ones.
+        noinline fn alterTriggerColumns(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            var moved: [config.columns]u16 = @splat(std.math.maxInt(u16));
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin == S.added_column) continue;
+                moved[origin] = @intCast(column);
+            }
+            var list: [config.triggers]u8 = undefined;
+            const count = self.objects.tableTriggers(source.oid, snap, &list);
+            // Creation (OID) order, as PostgreSQL's dependency scan reports.
+            if (count == 0) return;
+            for (1..count) |index| {
+                var at = index;
+                while (at > 0 and self.objects.triggers[list[at - 1]].oid > self.objects.triggers[list[at]].oid) : (at -= 1) std.mem.swap(u8, &list[at - 1], &list[at]);
+            }
+            var dropped_column: ?usize = null;
+            for (list[0..count]) |position| {
+                const trigger = &self.objects.triggers[position];
+                for (trigger.columns[0..trigger.column_count]) |column| {
+                    if (moved[column] == std.math.maxInt(u16) and dropped_column == null) dropped_column = column;
+                }
+            }
+            if (dropped_column) |column| if (!alter.drop_cascade) {
+                const column_name = source.columns[column].name.slice();
+                var detail: ExtensionDetail = .{};
+                for (list[0..count]) |position| {
+                    const trigger = &self.objects.triggers[position];
+                    var uses = false;
+                    for (trigger.columns[0..trigger.column_count]) |listed| uses = uses or listed == column;
+                    if (!uses) continue;
+                    const line = std.fmt.bufPrint(detail.bytes[detail.len..], "{s}trigger {s} on {f} depends on column {s} of {f}", .{ if (detail.len != 0) "\n" else "", trigger.name.slice(), self.relationLabel(source), column_name, self.relationLabel(source) }) catch break;
+                    detail.len += line.len;
+                }
+                return self.raiseWith(error.DependentObjects).message("cannot drop column {s} of {f} because other objects depend on it", .{ column_name, self.relationLabel(source) })
+                    .detail("{s}", .{detail.slice()})
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+            };
+            for (list[0..count]) |position| {
+                const trigger = &self.objects.triggers[position];
+                if (trigger.column_count == 0) continue;
+                var gone = false;
+                var same = true;
+                for (trigger.columns[0..trigger.column_count]) |column| {
+                    if (moved[column] == std.math.maxInt(u16)) gone = true else if (moved[column] != column) same = false;
+                }
+                if (!gone and same) continue;
+                if (self.objects.triggerWriter(source.oid, trigger.name.slice(), snap)) |other| return self.waitObject(slot, other);
+                if (gone) {
+                    self.noteCascade("trigger {s} on {f}", .{ trigger.name.slice(), self.relationLabel(source) });
+                    try self.dropObjectGone(slot, .trigger, position, snap);
+                    continue;
+                }
+                try self.reserveWrites(slot, 2);
+                const index = try self.objectSlot(.trigger);
+                const copy = self.objects.triggers[position];
+                try self.dropObject(slot, .trigger, position, snap);
+                const item = &self.objects.triggers[index];
+                item.* = copy;
+                for (item.columns[0..item.column_count]) |*column| column.* = @intCast(moved[column.*]);
+                self.createdObject(slot, .trigger, index, snap);
+            }
         }
 
         /// Views reading `alter.table` that use a column this ALTER drops
@@ -29172,7 +30621,7 @@ pub fn Database(comptime config: Config) type {
             self.session.engine = &self.session_hook;
             // random() / setseed() (B11 wave 7, functions lane).
             self.session.prng = &self.sessionState().prng;
-            self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
+            self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition, .polymorphic = &routineHookPolymorphic, .aggregate = &routineHookAggregate };
             self.session.routines = &self.routine_hook;
             self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_keys = &enumKeysHook, .enum_oid = &enumOidHook };
             self.session.domains = &self.domain_hook;
@@ -29936,7 +31385,9 @@ pub fn Database(comptime config: Config) type {
             if (hooked or secured_row) try D.updatedRowDeferred(ctx, table, &update.values, unchecked, old_cells, &cells) else try D.updatedRow(ctx, table, &update.values, unchecked, old_cells, &cells);
             if (hooked) {
                 if (try self.ruleSkips(update.table, '2', &cells, old_cells, snap)) return false;
+                const settled = table.versions[old].hasDeletion();
                 if (!try self.beforeRow(update.table, routine_catalog.tg_update, &cells, old_cells, &update.values, snap)) return false;
+                if (!settled and table.versions[old].hasDeletion()) return self.triggeredChange("updated");
                 if (!secured_row) try D.finishRow(ctx, table, unchecked, &cells);
             }
             if (secured_row) {
@@ -30041,13 +31492,22 @@ pub fn Database(comptime config: Config) type {
             }
             if (self.rowHooks(delete.table, routine_catalog.tg_delete, '4', snap)) {
                 if (try self.ruleSkips(delete.table, '4', null, old_cells, snap)) return 0;
+                const settled = table.versions[goal].hasDeletion();
                 if (!try self.beforeRow(delete.table, routine_catalog.tg_delete, null, old_cells, null, snap)) return 0;
+                if (!settled and table.versions[goal].hasDeletion()) return self.triggeredChange("deleted");
             }
             try self.referencedChange(slot, delete.table, old_cells, null, snap);
             // A self-referencing CASCADE of this statement already deleted it.
             if (table.versions[goal].hasDeletion()) return 1;
             try self.placeDelete(slot, delete.table, goal, snap);
             return 1;
+        }
+
+        /// ExecUpdate / ExecDelete's TM_SelfModified by a later command: a
+        /// BEFORE trigger's statements changed the row being changed (27000).
+        fn triggeredChange(self: *Self, verb: []const u8) Error {
+            return self.raiseWith(error.TriggeredDataChangeViolation).message("tuple to be {s} was already modified by an operation triggered by the current command", .{verb})
+                .hint("Consider using an AFTER trigger instead of a BEFORE trigger to propagate changes to other rows.", .{}).raise();
         }
 
         fn placeDelete(self: *Self, slot: u16, table_index: usize, goal: u32, snap: Snapshot) Error!void {
@@ -33495,7 +34955,18 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            _ = try P.parseExpressionAt(source, start, end, pool);
+            _ = P.parseExpressionAt(source, start, end, pool) catch |err| {
+                // PL/pgSQL expressions are `SELECT expr`: FROM, WHERE and
+                // the rest of a query may follow (round 2).
+                if (err != error.Syntax) return err;
+                poolRestore(pool, mark);
+                const prefix = "SELECT ";
+                var buffer: [config.routine_bytes + prefix.len]u8 = undefined;
+                if (end - start > config.routine_bytes) return err;
+                @memcpy(buffer[0..prefix.len], prefix);
+                @memcpy(buffer[prefix.len..][0 .. end - start], source[start..end]);
+                _ = P.parse(buffer[0 .. prefix.len + end - start], pool, .standard) catch return err;
+            };
         }
 
         /// Syntax of a statement inside a routine body.
@@ -33521,7 +34992,13 @@ pub fn Database(comptime config: Config) type {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
-            const id = try P.parseExpressionAt(source, start, end, pool);
+            const id = P.parseExpressionAt(source, start, end, pool) catch |err| {
+                // `expr FROM ... WHERE ...`: the expression is a query
+                // (exec_eval_expr runs `SELECT expr`; round 2).
+                if (err != error.Syntax) return err;
+                poolRestore(pool, mark);
+                return self.routineQueryValue(frame, source[start..end], goal, ty);
+            };
             // An expression that reads tables runs as `SELECT expr`, like
             // PL/pgSQL's exec_eval_expr (B11 wave 4).
             for (pool.nodes[mark.len..pool.len]) |*n| {
@@ -33788,6 +35265,19 @@ pub fn Database(comptime config: Config) type {
             // The client's ErrorResponse when no handler catches it.
             _ = self.raiseWith(diag.err).state(&diag.state).field(.message, diag.message.slice()).field(.detail, diag.detail.slice()).field(.hint, diag.hint.slice())
                 .schema(diag.schema.slice()).table(diag.table.slice()).column(diag.column.slice()).datatype(diag.datatype.slice()).constraint(diag.constraint.slice());
+        }
+
+        /// A compile-time error of a routine body at statement offset `at`.
+        pub fn routineRaiseAt(self: *Self, diag: *const R.Diagnostics, at: ?usize) void {
+            self.routineRaise(diag);
+            if (at) |offset| _ = self.amendFailure(diag.err).position(offset);
+        }
+
+        /// A compile-time WARNING of a routine body (notices carry no
+        /// statement position here, so `at` is not sent).
+        pub fn routineNoticeAt(self: *Self, level: messages.Level, diag: *const R.Diagnostics, at: ?usize) void {
+            _ = at;
+            self.notice(level).field(.message, diag.message.slice()).state(&diag.state).send();
         }
 
         /// RAISE DEBUG / LOG / INFO / NOTICE / WARNING: a notice with the
@@ -34277,7 +35767,13 @@ pub fn Database(comptime config: Config) type {
             // that filled the pool and failed must not leave it full for the
             // next DO, CALL or CREATE FUNCTION (B12 wave 7, LIM-01).
             self.workspace.pool().reset();
-            try R.parse(source, self.workspace.pool(), &statement_value);
+            R.parse(source, self.workspace.pool(), &statement_value) catch |err| {
+                if (err == error.InvalidFunctionDefinition) switch (statement_value) {
+                    .create_function, .create_procedure => |*definition| if (definition.invalid != .none) return self.invalidSignature(definition),
+                    else => {},
+                };
+                return err;
+            };
             const kind: R.Kind = statement_value;
             if (self.txs[slot].read_only and kind != .call and kind != .do_block) return error.ReadOnlyTransaction;
             const saved_result = self.routine_result;
@@ -34295,10 +35791,19 @@ pub fn Database(comptime config: Config) type {
                 .create_rule => |*definition| try self.createRule(slot, source, definition, snap),
                 .drop_rule => |*drop| try self.dropRule(slot, drop, snap),
                 .alter_rule => |*alter| try self.renameRule(slot, alter, snap),
+                .alter_trigger => |*alter| if (alter.enable != 0) try self.enableTriggers(slot, alter, snap) else try self.renameTrigger(slot, alter, snap),
                 .create_cast => |*definition| try self.createCast(slot, definition, snap),
                 .drop_cast => |*drop| try self.dropCast(slot, drop, snap),
+                .create_aggregate => |*definition| try self.createAggregate(slot, source, definition, snap),
+                .drop_aggregate => |*drop| try self.dropRoutine(slot, drop, snap),
+                .alter_aggregate => |*change| try self.alterRoutineOwner(slot, source, change, snap),
+                .create_operator => |*definition| try self.createOperator(slot, definition, snap),
+                .drop_operator => |*drop| try self.dropOperator(slot, drop, snap),
+                .alter_operator => |*alter| try self.alterOperator(slot, source, alter, snap),
+                .alter_opfamily => |*alter| try self.alterOpFamilyMembers(slot, alter, snap),
             }
             self.outcome = .{ .affected = 0, .command = R.command(kind), .noop = kind == .call or kind == .do_block };
+            if (statement_value == .alter_trigger and statement_value.alter_trigger.enable != 0) self.outcome.command = .alter_table;
             // A top-level CALL's output row (B11 wave 4).
             if (kind == .call and self.call_returned.count != 0 and self.routine_frame == null) {
                 self.outcome.returning = self.call_returned;
@@ -34686,6 +36191,7 @@ pub fn Database(comptime config: Config) type {
             var built: RC.Routine = .{};
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
+            try self.polymorphicSignature(&built);
             const args = built.args();
             const name = definition.name.slice();
             if (self.objects.routineWriter(namespace, name, args, snap)) |other| return self.waitObject(slot, other);
@@ -34695,17 +36201,25 @@ pub fn Database(comptime config: Config) type {
                 if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("{s} \"{s}\" already exists with same argument types", .{ if (kind == 'p') "procedure" else "function", name }).raise();
                 const old = &self.objects.routines[index];
                 if (!self.ownsRoutine(old, snap)) return error.InsufficientPrivilege;
-                if (old.kind != kind) return error.WrongObjectType;
+                if (old.kind != kind) return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
                 // PostgreSQL: the result type (OUT parameters included),
                 // input names and existing defaults stay (42P13).
-                if (old.return_oid != built.return_oid or old.return_typmod != built.return_typmod or old.retset != built.retset or old.out_count != built.out_count) return error.InvalidFunctionDefinition;
-                for (0..old.out_count) |position| {
-                    if (old.out_oids[position] != built.out_oids[position] or !types.same(old.out_names[position].slice(), built.out_names[position].slice())) return error.InvalidFunctionDefinition;
+                var drop_text: [2 * type_text_bytes]u8 = undefined;
+                const drop_kind = if (kind == 'p') "PROCEDURE" else "FUNCTION";
+                if (old.return_oid != built.return_oid or old.return_typmod != built.return_typmod or old.retset != built.retset) {
+                    return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change return type of existing function", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
                 }
+                var row_differs = old.out_count != built.out_count;
+                for (0..@min(old.out_count, built.out_count)) |position| {
+                    if (old.out_oids[position] != built.out_oids[position] or !types.same(old.out_names[position].slice(), built.out_names[position].slice())) row_differs = true;
+                }
+                if (row_differs) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change return type of existing function", .{}).detail("Row type defined by OUT parameters is different.", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
                 for (0..old.arg_count) |position| {
-                    if (!types.same(old.arg_names[position].slice(), built.arg_names[position].slice())) return error.InvalidFunctionDefinition;
+                    const old_name = old.arg_names[position].slice();
+                    if (old_name.len != 0 and !types.same(old_name, built.arg_names[position].slice()))
+                        return self.raiseWith(error.InvalidFunctionDefinition).message("cannot change name of input parameter \"{s}\"", .{old_name}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
                 }
-                if (built.default_count < old.default_count) return error.InvalidFunctionDefinition;
+                if (built.default_count < old.default_count) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot remove parameter defaults from existing function", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
             }
             const owner = if (existing) |old| self.objects.routines[old].owner else self.session.role;
             try self.checkLargeAclRole(slot, owner, snap);
@@ -34715,7 +36229,6 @@ pub fn Database(comptime config: Config) type {
             if (built.return_oid == tg.trigger_oid or built.return_oid == tg.event_trigger_oid) try self.triggerFunctionCheck(&built);
             try self.validateDefaults(&built);
             try self.validateSettings(&built);
-            if (self.sessionState().values.check_function_bodies) try self.validateRoutine(&built, snap);
             const acl: RC.ExecuteAcl = if (existing) |old| self.objects.routines[old].acl else try self.newRoutineAcl(slot, owner, namespace, snap);
             try self.reserveWrites(slot, 2);
             const index = try self.objectSlot(.routine);
@@ -34728,6 +36241,14 @@ pub fn Database(comptime config: Config) type {
             item.owner = owner;
             item.acl = acl;
             self.createdObject(slot, .routine, index, snap);
+            // ProcedureCreate validates after the row is in (CCI): a body
+            // may call the routine itself (round 2, routines lane). A
+            // failure undoes the statement.
+            if (self.sessionState().values.check_function_bodies) {
+                var after = snap;
+                after.cid += 1;
+                try self.validateRoutine(&self.objects.routines[index], after, definition.body_at);
+            }
         }
 
         /// The catalog version of a parsed CREATE FUNCTION / PROCEDURE:
@@ -34805,6 +36326,63 @@ pub fn Database(comptime config: Config) type {
             item.setting_count = definition.setting_count;
         }
 
+        /// format_procedure: `name(type,type)` (no spaces), for HINTs.
+        fn procedureText(self: *const Self, routine: *const RC.Routine, out: *[2 * type_text_bytes]u8) []const u8 {
+            var at: usize = 0;
+            const name = routine.name.slice();
+            const head = @min(name.len, out.len - 2);
+            @memcpy(out[0..head], name[0..head]);
+            at = head;
+            out[at] = '(';
+            at += 1;
+            for (routine.arg_oids[0..routine.arg_count], 0..) |oid, position| {
+                var type_name: [type_text_bytes]u8 = undefined;
+                const shown = self.signatureTypeName(oid, &type_name) catch "?";
+                if (at + shown.len + 2 > out.len) break;
+                if (position != 0) {
+                    out[at] = ',';
+                    at += 1;
+                }
+                @memcpy(out[at..][0..shown.len], shown);
+                at += shown.len;
+            }
+            out[at] = ')';
+            return out[0 .. at + 1];
+        }
+
+        /// A parameter-list error of CREATE FUNCTION / PROCEDURE in
+        /// PostgreSQL's words, at the parameter (round 2, routines lane).
+        noinline fn invalidSignature(self: *Self, definition: *const R.CreateRoutine) Error {
+            const args = definition.args[0..definition.arg_count];
+            const at = if (definition.invalid_arg < args.len) args[definition.invalid_arg].start else 0;
+            const builder = self.raiseWith(error.InvalidFunctionDefinition);
+            switch (definition.invalid) {
+                .default_order => return builder.message("input parameters after one with a default value must also have defaults", .{}).position(at).raise(),
+                .output_default => return builder.message("only input parameters can have default values", .{}).position(at).raise(),
+                .duplicate_name => return builder.message("parameter name \"{s}\" used more than once", .{args[definition.invalid_arg].name.slice()}).position(at).raise(),
+                .variadic_last => return builder.message("VARIADIC parameter must be the last {s}parameter", .{if (definition.procedure) "" else "input "}).position(at).raise(),
+                .variadic_array => return builder.message("VARIADIC parameter must be an array", .{}).position(at).raise(),
+                .result_mismatch => {
+                    if (definition.invalid_arg >= args.len) return builder.message("function result type must be record because of OUT parameters", .{}).raise();
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    const shown = self.signatureTypeName(args[definition.invalid_arg].oid, &type_name) catch "record";
+                    return builder.message("function result type must be {s} because of OUT parameters", .{shown}).raise();
+                },
+                .none => return error.InvalidFunctionDefinition,
+            }
+        }
+
+        /// check_valid_polymorphic_signature (round 2, routines lane): a
+        /// polymorphic result or OUT parameter needs an input of its family
+        /// to be deduced from (42P13).
+        fn polymorphicSignature(self: *Self, item: *const RC.Routine) Error!void {
+            const inputs = item.arg_oids[0..item.arg_count];
+            if (polymorphic.signatureDetail(item.return_oid, inputs)) |detail|
+                return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine result data type", .{}).detail("{s}", .{detail}).raise();
+            for (item.out_oids[0..item.out_count]) |oid| if (polymorphic.signatureDetail(oid, inputs)) |detail|
+                return self.raiseWith(error.InvalidFunctionDefinition).message("cannot determine result data type", .{}).detail("{s}", .{detail}).raise();
+        }
+
         /// DEFAULT expressions are analyzed at CREATE as in PostgreSQL:
         /// no column (42703), subquery (0A000) or aggregate (42803); the
         /// value must convert to the parameter by assignment (42804), and
@@ -34812,6 +36390,8 @@ pub fn Database(comptime config: Config) type {
         fn validateDefaults(self: *Self, item: *const RC.Routine) Error!void {
             var frame: R.Frame = .{};
             for (item.arg_count - item.default_count..item.arg_count) |input| {
+                // A polymorphic parameter's DEFAULT takes the call's type.
+                if (polymorphic.isPolymorphic(item.arg_oids[input])) continue;
                 const text = item.defaultText(input);
                 const column = self.columnOfOid(item.arg_oids[input], item.arg_typmods[input]);
                 const pool = self.workspace.pool();
@@ -35021,7 +36601,7 @@ pub fn Database(comptime config: Config) type {
             return routine.body.slice();
         }
 
-        fn validateRoutine(self: *Self, definition: *const RC.Routine, snap: Snapshot) Error!void {
+        fn validateRoutine(self: *Self, definition: *const RC.Routine, snap: Snapshot, body_at: usize) Error!void {
             var frame: R.Frame = .{};
             const plpgsql = definition.language == 1;
             try self.routineFrame(&frame, definition);
@@ -35035,6 +36615,7 @@ pub fn Database(comptime config: Config) type {
                 if (event) try eventVariableNames(&frame);
                 var interpreter: Interp = .{ .host = self, .source = definition.body.slice(), .frame = &frame, .purpose = purpose, .void_result = definition.return_oid == tg.void_oid or event or definition.out_count != 0 or definition.retset, .retset = definition.retset };
                 interpreter.output_count = definition.out_count;
+                interpreter.body_at = body_at;
                 return interpreter.execute(.check);
             }
             return self.validateSql(definition, &frame, snap);
@@ -35048,7 +36629,9 @@ pub fn Database(comptime config: Config) type {
         fn validateSql(self: *Self, definition: *const RC.Routine, frame: *R.Frame, snap: Snapshot) Error!void {
             const text_body = definition.body.slice();
             var statements: R.Statements = .{ .source = text_body };
-            const analyzable = true;
+            // A polymorphic body is parsed only (check_sql_fn_retval waits
+            // for the call's types, as PostgreSQL's validator does).
+            const analyzable = !polymorphic.anyPolymorphic(definition.arg_oids[0..definition.arg_count]);
             var final_type: ?types.Type = null;
             var final_typmod: i32 = -1;
             var final_types: [config.routine_args]types.Type = @splat(.unknown);
@@ -35128,11 +36711,12 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             if (definition.kind == 'p' or definition.return_oid == tg.void_oid) return;
-            if (!final_seen) return error.InvalidFunctionDefinition;
+            const final_statement = "Function's final statement must be SELECT or INSERT/UPDATE/DELETE/MERGE RETURNING.";
+            if (!final_seen) return self.returnMismatch(definition, final_statement, .{});
             if (!analyzable) return;
             // The final statement returns one column of the result type
             // (an assignment-coercible one).
-            const result = final_type orelse return error.InvalidFunctionDefinition;
+            const result = final_type orelse return self.returnMismatch(definition, final_statement, .{});
             // A composite result: one record column, or one column per
             // field, each assignment-coercible (composite lane).
             if (self.typeOfOid(definition.return_oid) == .record and !(final_count == 1 and result == .record)) {
@@ -35140,21 +36724,33 @@ pub fn Database(comptime config: Config) type {
                 var fields: CO.CompositeFields = .{ .bytes = layout };
                 var position: usize = 0;
                 while (fields.next()) |field| : (position += 1) {
-                    if (position == final_count) return error.InvalidFunctionDefinition;
+                    if (position == final_count) return self.returnMismatch(definition, "Final statement returns too few columns.", .{});
                     const field_type = self.typeOfOid(field.oid);
                     const column = final_types[position];
                     if (column != field_type and column != .unknown and !value_module.castable(column, field_type, .assignment) and !(value_module.integral(column) and value_module.integral(field_type)))
-                        return error.InvalidFunctionDefinition;
+                        return self.returnMismatch(definition, "Final statement returns {s} instead of {s} at column {d}.", .{ typeDisplayName(column), typeDisplayName(field_type), position + 1 });
                 }
-                if (position != final_count) return error.InvalidFunctionDefinition;
+                if (position != final_count) return self.returnMismatch(definition, "Final statement returns too many columns.", .{});
                 return;
             }
-            if (final_count != 1) return error.InvalidFunctionDefinition;
+            if (final_count != 1) return self.returnMismatch(definition, "Final statement must return exactly one column.", .{});
             const wanted = self.typeOfOid(definition.return_oid);
             // An enum result takes no other enum type (domain-routines lane).
             if (types.enumType(wanted) and result == wanted and final_typmod > 0 and final_typmod != self.typmodOfOid(definition.return_oid, -1)) return error.InvalidFunctionDefinition;
             if (result != wanted and result != .unknown and !value_module.castable(result, wanted, .assignment) and !(value_module.integral(result) and value_module.integral(wanted)))
-                return error.InvalidFunctionDefinition;
+                return self.returnMismatch(definition, "Actual return type is {s}.", .{typeDisplayName(result)});
+        }
+
+        fn typeDisplayName(ty: types.Type) []const u8 {
+            if (ty == .unknown) return "unknown";
+            return types.sqlTypeName(types.dataTypeOf(ty));
+        }
+
+        /// check_sql_fn_retval's 42P13 (round 2, routines lane).
+        noinline fn returnMismatch(self: *Self, definition: *const RC.Routine, comptime detail: []const u8, args: anytype) Error {
+            var type_name: [type_text_bytes]u8 = undefined;
+            const shown = self.signatureTypeName(definition.return_oid, &type_name) catch "record";
+            return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown}).detail(detail, args).raise();
         }
 
         /// DROP FUNCTION / PROCEDURE: the routine with the given argument
@@ -35216,7 +36812,12 @@ pub fn Database(comptime config: Config) type {
                 if (found) |index| if (self.objects.routines[index].stamp.deleterOther(snap)) |other| return self.waitObject(slot, other);
             }
             if (found) |index| {
-                if (!drop.any_kind and (self.objects.routines[index].kind == 'p') != drop.procedure) return error.WrongObjectType;
+                const kind = self.objects.routines[index].kind;
+                // LookupFuncWithArgs (round 2): AGGREGATE names an aggregate;
+                // FUNCTION accepts one (DROP refuses it).
+                if (drop.aggregate) {
+                    if (kind != 'a') return self.notAggregate(drop);
+                } else if (!drop.any_kind and (kind == 'p') != drop.procedure) return error.WrongObjectType;
             }
             return found;
         }
@@ -35448,7 +37049,7 @@ pub fn Database(comptime config: Config) type {
             try acl.assignGraph(graph);
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].acl = acl;
             self.createdObject(slot, .routine, next, snap);
@@ -35483,7 +37084,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
             self.objects.routines[next] = old.*;
             self.objects.routines[next].owner = owner;
             self.objects.routines[next].acl = acl;
@@ -35550,7 +37151,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.reserveWrites(slot, 2);
             const next = try self.objectSlot(.routine);
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
             self.objects.routines[next] = updated;
             self.createdObject(slot, .routine, next, snap);
         }
@@ -35579,11 +37180,17 @@ pub fn Database(comptime config: Config) type {
         fn dropRoutine(self: *Self, slot: u16, drop: *const R.DropRoutine, snap: Snapshot) Error!void {
             const index = (try self.findRoutineTarget(slot, drop, snap)) orelse return self.routineMissing(drop);
             const routine = &self.objects.routines[index];
+            // RemoveObjects: DROP FUNCTION of an aggregate (round 2).
+            if (routine.kind == 'a' and !drop.aggregate and !drop.any_kind) {
+                var text: [2 * type_text_bytes]u8 = undefined;
+                return self.raiseWith(error.WrongObjectType).message("{s} is an aggregate function", .{self.procedureTextSpaced(routine, &text)}).hint("Use DROP AGGREGATE to drop aggregate functions.", .{}).raise();
+            }
             if (!self.ownsRoutine(routine, snap)) return error.InsufficientPrivilege;
+            try self.dropRoutineOperators(slot, routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
                 if (!trigger.live or trigger.function_oid != routine.oid or !trigger.stamp.visible(snap)) continue;
                 if (!drop.cascade) return error.DependentObjects;
-                try self.dropObject(slot, .trigger, position, snap);
+                try self.dropObjectGone(slot, .trigger, position, snap);
             }
             // Casts the function implements (composite lane).
             for (self.objects.casts[0..self.objects.casts_end], 0..) |*cast, position| {
@@ -35591,7 +37198,7 @@ pub fn Database(comptime config: Config) type {
                 if (!drop.cascade) return error.DependentObjects;
                 try self.dropObject(slot, .cast, position, snap);
             }
-            try self.dropObject(slot, .routine, index, snap);
+            try self.dropObjectGone(slot, .routine, index, snap);
         }
 
         /// A routine argument value and its type (an untyped literal stays
@@ -35890,7 +37497,8 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const args: [*]V.Cell = @ptrCast(@alignCast(args_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
-            const routine = &self.objects.routines[index];
+            var poly_local: RC.Routine = undefined;
+            const routine = self.hookRoutine(index, &poly_local);
             if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             for (0..count) |position| {
@@ -35907,7 +37515,8 @@ pub fn Database(comptime config: Config) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const given: [*]const V.Cell = @ptrCast(@alignCast(args_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
-            const routine = &self.objects.routines[index];
+            var poly_local: RC.Routine = undefined;
+            const routine = self.hookRoutine(index, &poly_local);
             if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             var args: [config.routine_args]V.Cell = undefined;
@@ -35988,6 +37597,235 @@ pub fn Database(comptime config: Config) type {
             return emit(sink, &row);
         }
 
+        /// A polymorphic call's argument types, kept until the hook runs.
+        pub const PolyPending = struct {
+            routine: usize = std.math.maxInt(usize),
+            count: u8 = 0,
+            args: [config.routine_args]polymorphic.Arg = @splat(.{}),
+        };
+
+        fn routineHookPolymorphic(ptr: *anyopaque, index: usize, types_ptr: *const anyopaque, count: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const given: [*]const polymorphic.Arg = @ptrCast(@alignCast(types_ptr));
+            const used = @min(count, config.routine_args);
+            self.poly_pending = .{ .routine = index, .count = @intCast(used) };
+            @memcpy(self.poly_pending.args[0..used], given[0..used]);
+        }
+
+        /// The concrete type of aggregate signature type `oid` for one call
+        /// (polymorphic: resolved from the inputs).
+        fn aggregateCallType(oid: u32, resolver: *const polymorphic.Resolver) ?polymorphic.Arg {
+            if (polymorphic.isPolymorphic(oid)) {
+                var failure: polymorphic.Failure = .none;
+                return resolver.resolve(oid, &failure);
+            }
+            const data = types.typeFromOid(oid) orelse return null;
+            return polymorphic.known(types.typeOfData(data), -1);
+        }
+
+        /// One step of a user aggregate (Session.routines.aggregate; round
+        /// 2, routines lane), after PostgreSQL's advance_transition_function
+        /// and finalize_aggregate: a strict transition function skips rows
+        /// with a NULL input and takes the first input as the state when
+        /// there is no initial value; a strict final function gives NULL
+        /// for a NULL state.
+        fn routineHookAggregate(ptr: *anyopaque, index: usize, step: u8, args_ptr: *const anyopaque, count: usize, types_ptr: *const anyopaque, type_count: usize, out_ptr: *anyopaque) Error!void {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            const given: [*]const V.Cell = @ptrCast(@alignCast(args_ptr));
+            const input_types: [*]const polymorphic.Arg = @ptrCast(@alignCast(types_ptr));
+            const out: *V.Cell = @ptrCast(@alignCast(out_ptr));
+            if (index >= config.routines) return error.UndefinedFunction;
+            const routine = &self.objects.routines[index];
+            if (routine.kind != 'a') return error.UndefinedFunction;
+            if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
+            const def = aggregate_def.decode(routine.body.slice()) catch return error.InvalidChangeRecord;
+            const inputs = @min(type_count, routine.arg_count);
+            const resolver = polymorphic.fromInputs(routine.arg_oids[0..inputs], input_types[0..inputs]);
+            const state_type = aggregateCallType(def.transtype, &resolver) orelse return error.UnsupportedStatement;
+            // The support function's argument types: the state, then the inputs.
+            var call_types: [config.routine_args + 1]polymorphic.Arg = undefined;
+            call_types[0] = state_type;
+            // Window steps 4, 6, 7 and 8 run on the moving state (mstype).
+            if (step == 4 or step >= 6) call_types[0] = aggregateCallType(def.mtranstype, &resolver) orelse return error.UnsupportedStatement;
+            for (0..@min(type_count, config.routine_args)) |position| call_types[1 + position] = input_types[position];
+            switch (step) {
+                // Window aggregates (round 2, routines lane): step 3 is
+                // initialize_peragg's choice of moving-aggregate mode
+                // (given[0]: the frame head can move and the inputs are
+                // not volatile); bit 0 moving, bit 1 strict transition.
+                3 => {
+                    const head_moves = given[0] == .boolean and given[0].boolean;
+                    const moving = def.minvtransfn != 0 and ((def.mfinal_modify == 'r' and def.final_modify != 'r') or head_moves);
+                    if ((if (moving) def.mfinal_modify else def.final_modify) != 'r') {
+                        var text: [2 * type_text_bytes]u8 = undefined;
+                        return self.raiseWith(error.UnsupportedStatement).message("aggregate function {s} does not support use as a window function", .{self.procedureText(routine, &text)}).raise();
+                    }
+                    const strict = self.aggregateSupportStrict(if (moving) def.mtransfn else def.transfn);
+                    if (moving and strict != self.aggregateSupportStrict(def.minvtransfn))
+                        return self.raiseWith(error.InvalidFunctionDefinition).message("strictness of aggregate's forward and inverse transition functions must match", .{}).raise();
+                    out.* = .{ .integer = @as(i64, @intFromBool(moving)) | (@as(i64, @intFromBool(strict)) << 1) };
+                },
+                // The moving state's initial value (aggminitval).
+                4 => {
+                    const text = def.minitval orelse {
+                        out.* = .null_value;
+                        return;
+                    };
+                    const cell = try E.textCell(text);
+                    out.* = try E.cast(cell, .text, call_types[0].ty, call_types[0].typmod, &self.session);
+                },
+                // The transition, moving transition and inverse transition
+                // functions themselves (the caller applies strictness).
+                5 => try self.aggregateSupportCall(def.transfn, given[0..count], call_types[0..count], out),
+                6 => try self.aggregateSupportCall(def.mtransfn, given[0..count], call_types[0..count], out),
+                7 => try self.aggregateSupportCall(def.minvtransfn, given[0..count], call_types[0..count], out),
+                8 => {
+                    if (def.mfinalfn == 0) {
+                        out.* = given[0];
+                        return;
+                    }
+                    const final_count: usize = if (def.mfinal_extra) count else 1;
+                    if (self.aggregateSupportStrict(def.mfinalfn)) for (given[0..final_count]) |cell| if (cell == .null_value) {
+                        out.* = .null_value;
+                        return;
+                    };
+                    try self.aggregateSupportCall(def.mfinalfn, given[0..final_count], call_types[0..final_count], out);
+                },
+                0 => {
+                    const text = def.initval orelse {
+                        out.* = .null_value;
+                        return;
+                    };
+                    const cell = try E.textCell(text);
+                    out.* = try E.cast(cell, .text, state_type.ty, state_type.typmod, &self.session);
+                },
+                1 => {
+                    const strict = self.aggregateSupportStrict(def.transfn);
+                    if (strict) {
+                        for (given[1..count]) |cell| if (cell == .null_value) {
+                            out.* = given[0];
+                            return;
+                        };
+                        if (given[0] == .null_value) {
+                            out.* = if (def.initval == null and count > 1) given[1] else .null_value;
+                            return;
+                        }
+                    }
+                    try self.aggregateSupportCall(def.transfn, given[0..count], call_types[0..count], out);
+                },
+                else => {
+                    if (def.finalfn == 0) {
+                        out.* = given[0];
+                        return;
+                    }
+                    const final_count: usize = if (def.final_extra) count else 1 + @as(usize, def.direct);
+                    // A strict final function is skipped when any of its
+                    // arguments is NULL (the extra ones always are).
+                    if (self.aggregateSupportStrict(def.finalfn)) for (given[0..final_count]) |cell| if (cell == .null_value) {
+                        out.* = .null_value;
+                        return;
+                    };
+                    try self.aggregateSupportCall(def.finalfn, given[0..final_count], call_types[0..final_count], out);
+                },
+            }
+        }
+
+        fn aggregateSupportStrict(self: *const Self, oid: u32) bool {
+            if (self.objects.routineByOid(oid, self.routine_snap)) |index| return self.objects.routines[index].strict;
+            for (catalog_module.builtin_callbacks) |callback| if (callback.oid == oid) return callback.strict;
+            for (operator_catalog.functions) |op| if (op.function_oid == oid) return op.strict;
+            return true;
+        }
+
+        /// Calls an aggregate support function by OID: a user routine
+        /// through the routine hook (its polymorphic types noted first), a
+        /// built-in through its SQL body (routine_catalog.internalBody;
+        /// internal-state built-ins are 0A000).
+        noinline fn aggregateSupportCall(self: *Self, oid: u32, args: []const V.Cell, arg_types: []const polymorphic.Arg, out: *V.Cell) Error!void {
+            if (self.objects.routineByOid(oid, self.routine_snap)) |index| {
+                const routine = &self.objects.routines[index];
+                if (routine.arg_count != args.len) return error.UndefinedFunction;
+                if (polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count])) routineHookPolymorphic(self, index, arg_types.ptr, arg_types.len);
+                return routineHookDefaults(self, index, args.ptr, args.len, 0, out);
+            }
+            var params: []const u32 = &.{};
+            var pair: [2]u32 = undefined;
+            var result: u32 = 0;
+            var strict = true;
+            var symbol: []const u8 = "";
+            for (catalog_module.builtin_callbacks) |callback| if (callback.oid == oid) {
+                params = callback.args;
+                result = callback.result;
+                strict = callback.strict;
+                symbol = callback.source orelse callback.name;
+                break;
+            } else for (operator_catalog.functions) |op| if (op.function_oid == oid) {
+                pair = .{ op.left, op.right };
+                params = if (op.left == 0) pair[1..] else &pair;
+                result = op.result;
+                strict = op.strict;
+                symbol = op.function_name;
+                break;
+            };
+            const sql_body = routine_catalog.internalBody(symbol) orelse return error.UnsupportedStatement;
+            if (params.len != args.len) return error.UndefinedFunction;
+            if (strict) for (args) |cell| if (cell == .null_value) {
+                out.* = .null_value;
+                return;
+            };
+            var local: RC.Routine = .{ .kind = 'f', .language = R.internal_language, .volatility = 'i', .strict = strict };
+            const resolver = polymorphic.fromInputs(params, arg_types);
+            for (params, 0..) |param, position| {
+                // "any" and polymorphic parameters take the argument's type.
+                const concrete = if (param == R.any_oid) arg_types[position] else aggregateCallType(param, &resolver) orelse return error.UnsupportedStatement;
+                local.arg_oids[position] = polymorphic.typeOidOf(concrete);
+                local.arg_typmods[position] = concrete.typmod;
+            }
+            local.arg_count = params.len;
+            const returned = aggregateCallType(result, &resolver) orelse return error.UnsupportedStatement;
+            local.return_oid = polymorphic.typeOidOf(returned);
+            local.return_typmod = returned.typmod;
+            try local.body.set(symbol);
+            var frame: R.Frame = .{};
+            try self.routineFrame(&frame, &local);
+            for (args, 0..) |cell, position| frame.cells[position] = cell;
+            const column = self.columnOfOid(local.return_oid, local.return_typmod);
+            out.* = (try self.sqlFunctionExpression(&frame, sql_body, &column)) orelse return error.UnsupportedStatement;
+        }
+
+        /// The routine a hook runs: for a pending polymorphic call, a copy
+        /// whose polymorphic argument, OUT and result types are the
+        /// concrete ones (PostgreSQL plans a polymorphic body per call
+        /// signature); else the catalog slot itself.
+        fn hookRoutine(self: *Self, index: usize, local: *RC.Routine) *const RC.Routine {
+            const routine = &self.objects.routines[index];
+            const pending = self.poly_pending;
+            self.poly_pending.routine = std.math.maxInt(usize);
+            if (pending.routine != index) return routine;
+            if (!polymorphic.anyPolymorphic(routine.arg_oids[0..routine.arg_count])) return routine;
+            const count = @min(@as(usize, pending.count), routine.arg_count);
+            const resolver = polymorphic.fromInputs(routine.arg_oids[0..count], pending.args[0..count]);
+            local.* = routine.*;
+            var failure: polymorphic.Failure = .none;
+            for (local.arg_oids[0..local.arg_count], local.arg_typmods[0..local.arg_count]) |*oid, *typmod| {
+                if (!polymorphic.isPolymorphic(oid.*)) continue;
+                const resolved = resolver.resolve(oid.*, &failure) orelse continue;
+                oid.* = polymorphic.typeOidOf(resolved);
+                typmod.* = resolved.typmod;
+            }
+            for (local.out_oids[0..local.out_count], local.out_typmods[0..local.out_count]) |*oid, *typmod| {
+                if (!polymorphic.isPolymorphic(oid.*)) continue;
+                const resolved = resolver.resolve(oid.*, &failure) orelse continue;
+                oid.* = polymorphic.typeOidOf(resolved);
+                typmod.* = resolved.typmod;
+            }
+            if (polymorphic.isPolymorphic(local.return_oid)) if (resolver.resolve(local.return_oid, &failure)) |resolved| {
+                local.return_oid = polymorphic.typeOidOf(resolved);
+                local.return_typmod = resolved.typmod;
+            };
+            return local;
+        }
+
         fn routineHookCall(ptr: *anyopaque, index: usize, args_ptr: *const anyopaque, count: usize, out_ptr: *anyopaque) Error!void {
             return routineHookDefaults(ptr, index, args_ptr, count, 0, out_ptr);
         }
@@ -35999,7 +37837,8 @@ pub fn Database(comptime config: Config) type {
             const given: [*]const V.Cell = @ptrCast(@alignCast(args_ptr));
             const out: *V.Cell = @ptrCast(@alignCast(out_ptr));
             if (index >= config.routines) return error.UndefinedFunction;
-            const routine = &self.objects.routines[index];
+            var poly_local: RC.Routine = undefined;
+            const routine = self.hookRoutine(index, &poly_local);
             if (!self.canExecuteRoutine(routine, self.routine_snap)) return self.routineDenied(routine);
             if (count != routine.arg_count) return error.UndefinedFunction;
             var args: [config.routine_args]V.Cell = undefined;
@@ -36852,6 +38691,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn triggerMatches(trigger: *const RC.Trigger, timing: u8, row: bool, event: u8) bool {
+            // ALTER TABLE ... DISABLE TRIGGER (sessions run as origin).
+            if (!trigger.fires(false)) return false;
             const kind = trigger.tgtype;
             if ((kind & tg.tg_row != 0) != row) return false;
             if (kind & event == 0) return false;
@@ -37319,28 +39160,69 @@ pub fn Database(comptime config: Config) type {
         /// CREATE [OR REPLACE] TRIGGER (AccessExclusive on the table; the
         /// function must exist, take no arguments and return trigger).
         fn createTrigger(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateTrigger, snap: Snapshot) Error!void {
+            if (definition.duplicate_events != 0)
+                return self.raiseWith(error.Syntax).message("duplicate trigger events specified at or near \"{s}\"", .{source[definition.duplicate_events - 1 ..][0..2]}).position(definition.duplicate_events - 1).raise();
             const table_index = try self.namedTable(&definition.table, snap);
             try self.lockTable(slot, table_index, .access_exclusive);
             const table = &self.tables[table_index];
             const kind = definition.tgtype;
             const row = kind & tg.tg_row != 0;
-            if (table.relkind == 'm' or table.relkind == 'S') return error.WrongObjectType;
+            const transitions = definition.old_table.len != 0 or definition.new_table.len != 0;
+            // CreateTriggerFiringOn's relation-kind checks, in PostgreSQL's
+            // words (round 2, routines lane).
+            const relname = table.name.slice();
+            switch (table.relkind) {
+                'v' => {
+                    if (kind & tg.tg_instead == 0 and row)
+                        return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a view", .{relname}).detail("Views cannot have row-level BEFORE or AFTER triggers.", .{}).raise();
+                    if (kind & tg.tg_truncate != 0)
+                        return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a view", .{relname}).detail("Views cannot have TRUNCATE triggers.", .{}).raise();
+                    if (transitions)
+                        return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a view", .{relname}).detail("Triggers on views cannot have transition tables.", .{}).raise();
+                },
+                'm', 'S', 'i', 'I', 'c' => return self.raiseWith(error.WrongObjectType).message("relation \"{s}\" cannot have triggers", .{relname}).detail("This operation is not supported for {s}.", .{switch (table.relkind) {
+                    'm' => "materialized views",
+                    'S' => "sequences",
+                    'c' => "composite types",
+                    else => "indexes",
+                }}).raise(),
+                else => if (kind & tg.tg_instead != 0)
+                    return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a {s}", .{ relname, if (table.relkind == 'p') "partitioned table" else "table" }).detail("Tables cannot have INSTEAD OF triggers.", .{}).raise(),
+            }
+            if (transitions and row and table.relkind == 'p')
+                return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is a partitioned table", .{relname}).detail("ROW triggers with transition tables are not supported on partitioned tables.", .{}).raise();
+            if (kind & tg.tg_truncate != 0 and row)
+                return self.raiseWith(error.UnsupportedStatement).message("TRUNCATE FOR EACH ROW triggers are not supported", .{}).raise();
+            if (kind & tg.tg_instead != 0) {
+                if (!row) return self.raiseWith(error.UnsupportedStatement).message("INSTEAD OF triggers must be FOR EACH ROW", .{}).raise();
+                if (definition.when.end != definition.when.start) return self.raiseWith(error.UnsupportedStatement).message("INSTEAD OF triggers cannot have WHEN conditions", .{}).raise();
+                if (definition.column_count != 0) return self.raiseWith(error.UnsupportedStatement).message("INSTEAD OF triggers cannot have column lists", .{}).raise();
+            }
             // REFERENCING transition tables (T212, B11 wave 5): PostgreSQL's
             // checks in its order.
-            const transitions = definition.old_table.len != 0 or definition.new_table.len != 0;
+            if (definition.row_variable)
+                return self.raiseWith(error.UnsupportedStatement).message("ROW variable naming in the REFERENCING clause is not supported", .{}).hint("Use OLD TABLE or NEW TABLE for naming transition tables.", .{}).raise();
             if (transitions) {
-                if (table.relkind == 'v') return error.WrongObjectType;
-                if (row and table.parent != 0) return error.UnsupportedStatement;
-                if (kind & (tg.tg_before | tg.tg_instead) != 0) return error.InvalidObjectDefinition;
-                if (kind & tg.tg_truncate != 0) return error.UnsupportedStatement;
+                if (row and table.parent != 0 and table.partition.bound != .none)
+                    return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is a partition", .{relname}).detail("ROW triggers with transition tables are not supported on partitions.", .{}).raise();
+                if (row and table.parent != 0)
+                    return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is an inheritance child", .{relname}).detail("ROW triggers with transition tables are not supported on inheritance children.", .{}).raise();
+                if (kind & (tg.tg_before | tg.tg_instead) != 0)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("transition table name can only be specified for an AFTER trigger", .{}).raise();
+                if (kind & tg.tg_truncate != 0)
+                    return self.raiseWith(error.UnsupportedStatement).message("TRUNCATE triggers with transition tables are not supported", .{}).raise();
                 const events = kind & (tg.tg_insert | tg.tg_delete | tg.tg_update);
-                if (@popCount(events) > 1) return error.UnsupportedStatement;
-                if (definition.column_count != 0) return error.UnsupportedStatement;
-                if (definition.row_variable) return error.UnsupportedStatement;
-                if (definition.old_table.len != 0 and events & (tg.tg_delete | tg.tg_update) == 0) return error.InvalidObjectDefinition;
-                if (definition.new_table.len != 0 and events & (tg.tg_insert | tg.tg_update) == 0) return error.InvalidObjectDefinition;
+                if (@popCount(events) > 1)
+                    return self.raiseWith(error.UnsupportedStatement).message("transition tables cannot be specified for triggers with more than one event", .{}).raise();
+                if (definition.column_count != 0)
+                    return self.raiseWith(error.UnsupportedStatement).message("transition tables cannot be specified for triggers with column lists", .{}).raise();
+                if (definition.old_table.len != 0 and events & (tg.tg_delete | tg.tg_update) == 0)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("OLD TABLE can only be specified for a DELETE or UPDATE trigger", .{}).raise();
+                if (definition.new_table.len != 0 and events & (tg.tg_insert | tg.tg_update) == 0)
+                    return self.raiseWith(error.InvalidObjectDefinition).message("NEW TABLE can only be specified for an INSERT or UPDATE trigger", .{}).raise();
                 if (definition.repeated != 0) return error.InvalidObjectDefinition;
-                if (definition.old_table.len != 0 and definition.new_table.len != 0 and types.same(definition.old_table.slice(), definition.new_table.slice())) return error.InvalidObjectDefinition;
+                if (definition.old_table.len != 0 and definition.new_table.len != 0 and types.same(definition.old_table.slice(), definition.new_table.slice()))
+                    return self.raiseWith(error.InvalidObjectDefinition).message("OLD TABLE name and NEW TABLE name cannot be the same", .{}).raise();
             }
             // A constraint trigger's FROM table (tgconstrrelid).
             var constraint_relid: u32 = 0;
@@ -37352,11 +39234,6 @@ pub fn Database(comptime config: Config) type {
             // INSTEAD OF triggers are row triggers of views without column
             // lists or WHEN (B11 wave 4); views have no BEFORE / AFTER row
             // triggers (42809, 0A000 as PostgreSQL).
-            if (kind & tg.tg_instead != 0) {
-                if (table.relkind != 'v') return error.WrongObjectType;
-                if (!row or definition.column_count != 0 or definition.when.end != definition.when.start) return error.UnsupportedStatement;
-            } else if (table.relkind == 'v' and row) return error.WrongObjectType;
-            if (kind & tg.tg_truncate != 0 and row) return error.UnsupportedStatement;
             // The TRIGGER privilege (owners hold it; privileges lane).
             if (!self.catalog_objects.tablePrivileges(self.session.role, table.oid, CO.priv_trigger, snap)) return error.InsufficientPrivilege;
             var columns: [config.columns]S.ColumnNumber = undefined;
@@ -37366,6 +39243,8 @@ pub fn Database(comptime config: Config) type {
                     if (types.same(column.name.slice(), column_name.slice())) found = index;
                 }
                 columns[position] = @intCast(found orelse return error.ColumnNotFound);
+                for (columns[0..position]) |earlier| if (earlier == columns[position])
+                    return self.raiseWith(error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column_name.slice()}).raise();
             }
             var function: ?usize = null;
             var path: [routine_path_capacity]u32 = undefined;
@@ -37377,14 +39256,16 @@ pub fn Database(comptime config: Config) type {
             }
             const routine_index = function orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[routine_index];
-            if (routine.return_oid != tg.trigger_oid or routine.kind != 'f') return error.InvalidObjectDefinition;
+            if (routine.return_oid != tg.trigger_oid or routine.kind != 'f')
+                return self.raiseWith(error.InvalidObjectDefinition).message("function {s} must return type trigger", .{routine.name.slice()}).raise();
             if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const when = source[definition.when.start..definition.when.end];
             if (when.len > config.routine_bytes) return error.TextCapacity;
             if (when.len != 0) try self.validateRecordCondition(table_index, when, kind, row, true);
             if (self.objects.triggerWriter(table.oid, definition.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const existing = self.objects.findTrigger(table.oid, definition.name.slice(), snap);
-            if (existing != null and !definition.replace) return error.DuplicateObject;
+            if (existing != null and !definition.replace)
+                return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ definition.name.slice(), relname }).raise();
             try self.reserveWrites(slot, 2);
             const index = try self.objectSlot(.trigger);
             const oid = try self.takeOid();
@@ -37410,6 +39291,22 @@ pub fn Database(comptime config: Config) type {
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const id = try P.parseExpressionAt(text, 0, text.len, pool);
+            // A BEFORE row trigger's NEW has no system columns yet (42P17).
+            if (trigger and row and events & tg.tg_before != 0) for (pool.nodes[mark.len..pool.len]) |*n| {
+                if (n.kind != .column or n.qualifier.len == 0 or !types.same(identName(text, n.qualifier).slice(), "new")) continue;
+                const column_name = identName(text, n.name);
+                for ([_][]const u8{ "tableoid", "ctid", "xmin", "cmin", "xmax", "cmax" }) |system| {
+                    if (types.same(column_name.slice(), system))
+                        return self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW system columns", .{}).raise();
+                }
+            };
+            // A statement trigger's WHEN names no NEW / OLD (round 2).
+            if (trigger and !row) for (pool.nodes[mark.len..pool.len]) |*n| {
+                if (n.kind != .column or n.qualifier.len == 0) continue;
+                const qualifier = identName(text, n.qualifier);
+                if (types.same(qualifier.slice(), "new") or types.same(qualifier.slice(), "old"))
+                    return self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{}).raise();
+            };
             var frame: R.Frame = .{};
             frame.variables.record_table = &self.tables[table_index];
             frame.variables.node_low = mark.len;
@@ -37429,8 +39326,13 @@ pub fn Database(comptime config: Config) type {
             if (!row and (uses_new or uses_old)) return error.InvalidObjectDefinition;
             const inserts = if (trigger) events & tg.tg_insert != 0 else events == '3';
             const deletes = if (trigger) events & tg.tg_delete != 0 else events == '4';
-            if (inserts and uses_old) return error.InvalidObjectDefinition;
-            if (deletes and uses_new) return error.InvalidObjectDefinition;
+            if (!trigger) {
+                if (inserts and uses_old) return error.InvalidObjectDefinition;
+                if (deletes and uses_new) return error.InvalidObjectDefinition;
+                return;
+            }
+            if (inserts and uses_old) return self.raiseWith(error.InvalidObjectDefinition).message("INSERT trigger's WHEN condition cannot reference OLD values", .{}).raise();
+            if (deletes and uses_new) return self.raiseWith(error.InvalidObjectDefinition).message("DELETE trigger's WHEN condition cannot reference NEW values", .{}).raise();
         }
 
         /// A table or view named by a trigger / rule statement.
@@ -37456,7 +39358,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ drop.name.slice(), self.tables[table_index].name.slice() }).raise();
             };
-            try self.dropObject(slot, .trigger, index, snap);
+            try self.dropObjectGone(slot, .trigger, index, snap);
         }
 
         // ---- rules ------------------------------------------------------------
@@ -37713,6 +39615,68 @@ pub fn Database(comptime config: Config) type {
             item.where = copy.where;
             item.action = copy.action;
             self.createdObject(slot, .rule, index, snap);
+        }
+
+        /// ALTER TABLE t ENABLE [REPLICA | ALWAYS] / DISABLE TRIGGER name |
+        /// ALL | USER (EnableDisableTrigger): each trigger gets a new
+        /// version with its tgenabled (round 2, routines lane).
+        fn enableTriggers(self: *Self, slot: u16, alter: *const R.AlterRule, snap: Snapshot) Error!void {
+            const table_index = self.namedTable(&alter.table, snap) catch |err| {
+                if (err == error.TableNotFound and alter.if_exists) return;
+                return err;
+            };
+            try self.lockTable(slot, table_index, .share_row_exclusive);
+            const table = &self.tables[table_index];
+            if (!self.privilegedRole(snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of table {s}", .{table.name.slice()}).raise();
+            const every = alter.name.len == 0;
+            var list: [config.triggers]u8 = undefined;
+            const count = self.objects.tableTriggers(table.oid, snap, &list);
+            var found = false;
+            for (list[0..count]) |position| {
+                const trigger = &self.objects.triggers[position];
+                if (!every and !types.same(trigger.name.slice(), alter.name.slice())) continue;
+                found = true;
+                if (trigger.enabled == alter.enable) continue;
+                if (self.objects.triggerWriter(table.oid, trigger.name.slice(), snap)) |other| return self.waitObject(slot, other);
+                try self.reserveWrites(slot, 2);
+                const index = try self.objectSlot(.trigger);
+                const copy = self.objects.triggers[position];
+                try self.dropObject(slot, .trigger, position, snap);
+                const item = &self.objects.triggers[index];
+                item.* = copy;
+                item.enabled = alter.enable;
+                self.createdObject(slot, .trigger, index, snap);
+            }
+            if (!every and !found)
+                return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ alter.name.slice(), table.name.slice() }).raise();
+        }
+
+        /// ALTER TRIGGER ... ON table RENAME TO (renametrig): the trigger
+        /// keeps its OID, function and definition under the new name (round
+        /// 2, routines lane).
+        fn renameTrigger(self: *Self, slot: u16, alter: *const R.AlterRule, snap: Snapshot) Error!void {
+            const table_index = try self.namedTable(&alter.table, snap);
+            try self.lockTable(slot, table_index, .access_exclusive);
+            const table = &self.tables[table_index];
+            const name = alter.name.slice();
+            const new_name = alter.new_name.slice();
+            if (self.objects.triggerWriter(table.oid, name, snap)) |other| return self.waitObject(slot, other);
+            if (self.objects.triggerWriter(table.oid, new_name, snap)) |other| return self.waitObject(slot, other);
+            if (!self.privilegedRole(snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of {s} {s}", .{ if (table.relkind == 'v') "view" else "table", table.name.slice() }).raise();
+            if (self.objects.findTrigger(table.oid, new_name, snap) != null)
+                return self.raiseWith(error.DuplicateObject).message("trigger \"{s}\" for relation \"{s}\" already exists", .{ new_name, table.name.slice() }).raise();
+            const old = self.objects.findTrigger(table.oid, name, snap) orelse
+                return self.raiseWith(error.UndefinedObject).message("trigger \"{s}\" for table \"{s}\" does not exist", .{ name, table.name.slice() }).raise();
+            try self.reserveWrites(slot, 2);
+            const index = try self.objectSlot(.trigger);
+            const copy = self.objects.triggers[old];
+            try self.dropObject(slot, .trigger, old, snap);
+            const item = &self.objects.triggers[index];
+            item.* = copy;
+            item.name = alter.new_name;
+            self.createdObject(slot, .trigger, index, snap);
         }
 
         // ---- rule actions (B11 wave 4) ---------------------------------------
@@ -38018,7 +39982,7 @@ pub fn Database(comptime config: Config) type {
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
                 if (!trigger.live or trigger.table_oid != oid or !trigger.stamp.visible(snap)) continue;
                 if (trigger.stamp.deleterOther(snap)) |other| return self.waitObject(slot, other);
-                try self.dropObject(slot, .trigger, index, snap);
+                try self.dropObjectGone(slot, .trigger, index, snap);
             }
             for (self.objects.rules[0..self.objects.rules_end], 0..) |*rule, index| {
                 if (!rule.live or rule.table_oid != oid or !rule.stamp.visible(snap)) continue;
@@ -38026,6 +39990,24 @@ pub fn Database(comptime config: Config) type {
                 try self.dropRuleComment(slot, rule.oid, snap);
                 try self.dropObject(slot, .rule, index, snap);
             }
+        }
+
+        /// Drops a routine or trigger for good: its COMMENT goes first
+        /// (round 2; CREATE OR REPLACE keeps the OID and the comment).
+        fn dropObjectGone(self: *Self, slot: u16, class: tg.Class, index: usize, snap: Snapshot) Error!void {
+            const comment_class: u32 = switch (class) {
+                .routine => CO.class_proc,
+                .trigger => CO.class_trigger,
+                else => 0,
+            };
+            if (comment_class != 0) {
+                const comment: O.Object = .{ .kind = .comment, .grantee = comment_class, .target = self.objects.oidOf(class, index) };
+                if (self.catalog_objects.findKey(&comment, snap)) |found| {
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, found, snap);
+                }
+            }
+            return self.dropObject(slot, class, index, snap);
         }
 
         /// A dropped rule's COMMENT goes with it.
@@ -38640,10 +40622,14 @@ pub fn Database(comptime config: Config) type {
             var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize) };
             while (true) {
                 const token = tokens.next() catch break;
-                if (token.kind == .end) return;
+                if (token.kind == .end) break;
             }
-            if (tokens.failure == .none) return;
             const pool = self.workspace.pool();
+            // A token the routine grammar rejected (round 2, routines lane).
+            if (tokens.failure == .none) {
+                if (pool.syntax_kind == .token) self.syntaxFailure(source);
+                return;
+            }
             pool.syntax_start = tokens.token_start;
             pool.syntax_end = source.len;
             pool.syntax_kind = switch (tokens.failure) {
@@ -38868,19 +40854,59 @@ pub fn Database(comptime config: Config) type {
         /// DROP FUNCTION / PROCEDURE / ROUTINE of no such routine:
         /// `function f(integer, text) does not exist` (42883), or its
         /// NOTICE with IF EXISTS.
+        /// `function name(types) is not an aggregate` (42809, round 2).
+        noinline fn notAggregate(self: *Self, drop: *const R.DropRoutine) Error {
+            _ = self.raiseWith(error.WrongObjectType);
+            const report = &self.messages;
+            report.print(.message, "function {s}(", .{drop.name.slice()});
+            for (drop.args[0..drop.arg_count], 0..) |oid, position| {
+                if (position != 0) report.append(.message, ", ");
+                var type_name: [type_text_bytes]u8 = undefined;
+                report.append(.message, self.aggregateTypeName(oid, &type_name));
+            }
+            report.append(.message, ") is not an aggregate");
+            return error.WrongObjectType;
+        }
+
+        /// format_procedure with spaces (`name(integer, text)`).
+        fn procedureTextSpaced(self: *const Self, routine: *const RC.Routine, out: *[2 * type_text_bytes]u8) []const u8 {
+            var at: usize = 0;
+            const name = routine.name.slice();
+            const head = @min(name.len, out.len - 2);
+            @memcpy(out[0..head], name[0..head]);
+            at = head;
+            out[at] = '(';
+            at += 1;
+            for (routine.arg_oids[0..routine.arg_count], 0..) |oid, position| {
+                var type_name: [type_text_bytes]u8 = undefined;
+                const shown = self.aggregateTypeName(oid, &type_name);
+                if (at + shown.len + 3 > out.len) break;
+                if (position != 0) {
+                    @memcpy(out[at..][0..2], ", ");
+                    at += 2;
+                }
+                @memcpy(out[at..][0..shown.len], shown);
+                at += shown.len;
+            }
+            out[at] = ')';
+            return out[0 .. at + 1];
+        }
+
         noinline fn routineMissing(self: *Self, drop: *const R.DropRoutine) Error!void {
-            const kind = if (drop.procedure) "procedure" else if (drop.any_kind) "routine" else "function";
+            const kind = if (drop.aggregate) "aggregate" else if (drop.procedure) "procedure" else if (drop.any_kind) "routine" else "function";
             _ = self.raiseWith(error.UndefinedFunction);
             const report = &self.messages;
             report.print(.message, "{s} ", .{kind});
             if (drop.has_schema) report.appendPrint(.message, "{s}.", .{drop.schema.slice()});
             report.append(.message, drop.name.slice());
-            if (drop.has_args) {
+            if (drop.aggregate and drop.arg_count == 0) {
+                report.append(.message, "(*)");
+            } else if (drop.has_args) {
                 report.append(.message, "(");
                 for (drop.args[0..drop.arg_count], 0..) |oid, position| {
                     if (position != 0) report.append(.message, ", ");
                     var type_name: [type_text_bytes]u8 = undefined;
-                    report.append(.message, self.signatureTypeName(oid, &type_name) catch "?");
+                    report.append(.message, self.aggregateTypeName(oid, &type_name));
                 }
                 report.append(.message, ")");
             }
@@ -40025,6 +42051,34 @@ pub fn Database(comptime config: Config) type {
             return self.raisedState();
         }
 
+        /// plpgsql.print_strict_params (default off): a STRICT INTO
+        /// failure's DETAIL lists the statement's parameters.
+        pub fn routinePrintStrictParams(self: *Self) bool {
+            var buffer: [16]u8 = undefined;
+            const length = self.settingText(self.routine_slot, "plpgsql.print_strict_params", &buffer) catch return false;
+            const value = buffer[0..length];
+            inline for (.{ "on", "true", "t", "yes", "y", "1" }) |word| {
+                if (types.keyword(value, word)) return true;
+            }
+            return false;
+        }
+
+        /// plpgsql.extra_errors (`errors`) or extra_warnings: the checks
+        /// named ("all", "none", or a comma list), as R.extra_* bits.
+        pub fn routineExtraChecks(self: *Self, errors: bool) u8 {
+            var buffer: [96]u8 = undefined;
+            const length = self.settingText(self.routine_slot, if (errors) "plpgsql.extra_errors" else "plpgsql.extra_warnings", &buffer) catch return 0;
+            var bits: u8 = 0;
+            var words = std.mem.tokenizeAny(u8, buffer[0..length], ", \t");
+            while (words.next()) |word| {
+                if (types.keyword(word, "all")) bits = R.extra_shadowed_variables | R.extra_too_many_rows | R.extra_strict_multi_assignment
+                else if (types.keyword(word, "shadowed_variables")) bits |= R.extra_shadowed_variables
+                else if (types.keyword(word, "too_many_rows")) bits |= R.extra_too_many_rows
+                else if (types.keyword(word, "strict_multi_assignment")) bits |= R.extra_strict_multi_assignment;
+            }
+            return bits;
+        }
+
         /// plpgsql.check_asserts (default on): off skips ASSERT.
         pub fn routineCheckAsserts(self: *Self) bool {
             var buffer: [16]u8 = undefined;
@@ -40717,13 +42771,18 @@ pub fn Database(comptime config: Config) type {
         /// DDL on a table a suspended statement uses (55006, PostgreSQL's
         /// "cannot DROP TABLE ... because it is being used by active
         /// queries in this session").
-        fn checkNotInUse(self: *Self, index: usize) Error!void {
+        fn checkNotInUse(self: *Self, index: usize, verb: []const u8) Error!void {
             if (index >= config.tables) return;
             // An open streamed cursor of this session reads it (another
             // session's waits for the table lock its transaction holds).
-            if (self.cursorStreamOn(index, self.sessionState().id)) return error.ObjectInUse;
+            if (self.cursorStreamOn(index, self.sessionState().id)) return self.inUse(index, verb);
             if (self.nested_depth == 0) return;
-            if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return error.ObjectInUse;
+            if (self.nested_use[index / 64] & (@as(u64, 1) << @intCast(index % 64)) != 0) return self.inUse(index, verb);
+        }
+
+        /// CheckTableNotInUse's words (55006).
+        fn inUse(self: *Self, index: usize, verb: []const u8) Error {
+            return self.raiseWith(error.ObjectInUse).message("cannot {s} \"{s}\" because it is being used by active queries in this session", .{ verb, self.tables[index].name.slice() }).raise();
         }
 
         /// Suspends the running statement for a nested one: saves its state
@@ -41192,9 +43251,11 @@ pub fn Database(comptime config: Config) type {
                     @memcpy(argtypes[at..][0..length], digits[digits.len - length ..]);
                     at += length;
                 }
-                const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language) operator_catalog.internal_language_oid else catalog_module.plpgsql_language_oid;
+                // An aggregate is LANGUAGE internal with prosrc aggregate_dummy.
+                const aggregate = routine.kind == 'a';
+                const language = if (routine.language == 0) catalog_module.sql_language_oid else if (routine.language == R.internal_language or aggregate) operator_catalog.internal_language_oid else catalog_module.plpgsql_language_oid;
                 const acl = if (sink.referencesColumn(12)) try self.routineAcl(routine, snapshot, sink.valueBytes()) else .null_value;
-                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
+                try procRowWith(sink, &.{ intCell(routine.oid), nameCell(routine.name.slice()), intCell(routine.namespace), .{ .pg_internal_char = routine.kind }, intCell(language), .{ .pg_internal_char = routine.volatility }, boolCell(routine.strict), intCell(@intCast(routine.arg_count)), intCell(routine.return_oid), nameCell(argtypes[0..at]), nameCell(if (aggregate) "aggregate_dummy" else routine.body.slice()), intCell(routine.owner), acl }, routine.retset, routine.security_definer, if (sink.referencesColumn(16)) try routineConfig(routine) else .null_value, routine);
             }
         }
 
@@ -41213,7 +43274,7 @@ pub fn Database(comptime config: Config) type {
             _ = view;
             for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
                 if (!trigger.live or !trigger.stamp.visible(snapshot)) continue;
-                try sink.add(&.{ intCell(trigger.oid), intCell(trigger.table_oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = 'O' }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(0),
+                try sink.add(&.{ intCell(trigger.oid), intCell(trigger.table_oid), nameCell(trigger.name.slice()), intCell(trigger.function_oid), intCell(trigger.tgtype), .{ .pg_internal_char = trigger.enabled }, boolCell(false), intCell(@intCast(trigger.nargs)), intCell(0),
                     intCell(trigger.constraint_relid), intCell(trigger.constraint_oid), boolCell(trigger.deferrable), boolCell(trigger.initially_deferred),
                     if (trigger.old_table.len != 0) nameCell(trigger.old_table.slice()) else .null_value, if (trigger.new_table.len != 0) nameCell(trigger.new_table.slice()) else .null_value });
             }
