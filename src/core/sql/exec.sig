@@ -17522,6 +17522,12 @@ pub fn Exec(comptime config: types.Config) type {
             fn subqueryBody(ptr: *anyopaque, ctx: *const E.Context, id: u16) Error!V.Cell {
                 try stack_guard.check();
                 const self: *Query = @ptrCast(@alignCast(ptr));
+                // The asking expression's text is the one the subquery was
+                // bound against: a row-security policy's (MERGE's checks
+                // read policy text kept beside the statement's).
+                const statement_source = self.source;
+                self.source = ctx.source;
+                defer self.source = statement_source;
                 const n = &self.pool.nodes[id];
                 const plan_id: u16 = @intCast(n.integer);
                 const p = &self.plans.items[plan_id];
