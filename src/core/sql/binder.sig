@@ -9886,7 +9886,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// does not exist: text - integer`, with their HINT; an argument's
         /// own error (described first) is kept.
         noinline fn unresolvedCall(context: *const Context, id: u16, err: Error) Error {
-            if (err != error.UndefinedFunction) return err;
+            const not_unique = err == error.AmbiguousFunction and context.node(id).kind == .function;
+            if (err != error.UndefinedFunction and !not_unique) return err;
             const report = context.report orelse return err;
             if (report.active and report.err == err) return err;
             const n = context.node(id);
@@ -9915,6 +9916,12 @@ pub fn Binder(comptime config: types.Config) type {
                             continue;
                         }
                         report.append(.message, typeDisplayName(argument.ty));
+                    }
+                    // ParseFuncOrColumn's FUNCDETAIL_MULTIPLE (42725).
+                    if (not_unique) {
+                        report.append(.message, ") is not unique");
+                        _ = builder.hint("Could not choose a best candidate function. You might need to add explicit type casts.", .{});
+                        return err;
                     }
                     report.append(.message, ") does not exist");
                     _ = builder.hint("No function matches the given name and argument types. You might need to add explicit type casts.", .{});

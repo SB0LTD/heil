@@ -32938,6 +32938,12 @@ pub fn Database(comptime config: Config) type {
                 }
                 const cell: Cell = if (field) |text| Io.parse(types.typeOfData(column.data_type), column.typmod, text, &self.session) catch |err| {
                     if (options.on_error_ignore and messages.softInputState(err) != null) return self.copySkipRow(slot, table_index, options, at, column.name.slice(), field);
+                    // varchar(n) / char(n) lengths name the typmod (an array's
+                    // element type's too).
+                    if (!self.messages.describes(err) and err == error.StringDataRightTruncation) {
+                        const column_type = types.typeOfData(column.data_type);
+                        messages.describeTypmod(&self.messages, err, types.elementType(column_type) orelse column_type, column.typmod, 0);
+                    }
                     if (!self.messages.describes(err)) messages.describeInput(&self.messages, err, types.typeOfData(column.data_type), text);
                     self.copyContext(err, table_index, at, .column, column.name.slice(), text);
                     described.* = true;
