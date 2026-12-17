@@ -15539,6 +15539,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (column == plan.count) return error.InvalidFunctionDefinition;
                         const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                         try inlineColumn(context, plan_id, column, typed.ty, typed.typmod);
+                        if (typed.ty != .record and !types.enumType(typed.ty)) try inlineFieldTypmod(context, plan_id, column, typed.ty, typed.typmod);
                     }
                     if (column != plan.count) return error.InvalidFunctionDefinition;
                 }
@@ -15589,6 +15590,21 @@ pub fn Binder(comptime config: types.Config) type {
                 plan.targets[column] = try convert(context, plan.targets[column], target, -1, .assignment);
                 plan.tys[column] = target;
             } else try castColumn(context, plan_id, column, target);
+        }
+
+        /// coerce_fn_result_column: an inlined composite result's field
+        /// keeps its declared typmod (numeric(35,6) rounds the body's value).
+        fn inlineFieldTypmod(context: *const Context, plan_id: u16, column: usize, target: ast.Type, typmod: i32) Error!void {
+            const plan = &plansOf(context).items[plan_id];
+            if (plan.set_op == .none and typmod >= 0 and plan.typmods[column] != typmod and plan.tys[column] == target) {
+                const id = plan.targets[column];
+                const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target, .implicit_coercion = true });
+                context.node(cast_id).constant = isConstant(context, id);
+                castCollation(context, cast_id, id);
+                try context.pool.raise(cast_id, id);
+                plan.targets[column] = cast_id;
+                plan.typmods[column] = typmod;
+            }
         }
 
         fn namedArguments(context: *const Context, n: *const ast.Node) bool {
@@ -19615,7 +19631,7 @@ pub fn Binder(comptime config: types.Config) type {
                     p.tys[column] = typed.ty;
                     p.typmods[column] = typed.typmod;
                     // One column takes the alias's name, else its parameter's or the function's.
-                    p.names[column] = if (columns == 1 and item.alias != null) toName(context, item.alias.?) else if (routine.out_count != 0 and routine.out_names[column].len != 0) routine.out_names[column] else if (columns == 1) name else literalName("column");
+                    p.names[column] = if (columns == 1 and item.alias != null) toName(context, item.alias.?) else if (routine.out_count != 0 and routine.out_names[column].len != 0) routine.out_names[column] else if (columns == 1) name else try valuesName(column + 1);
                 }
                 p.count = columns;
             }
