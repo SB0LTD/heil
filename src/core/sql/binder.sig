@@ -16830,6 +16830,10 @@ pub fn Binder(comptime config: types.Config) type {
                 if (referencesLevel(context, id, 0)) return error.InvalidColumnReference;
                 // A correlated sublink would need this level's row (0A000).
                 if (correlatedSublink(context, id)) return error.UnsupportedStatement;
+                // transformLimitClause: a bare NULL constant count of FETCH
+                // FIRST ... WITH TIES (2201W, no position).
+                if (is_limit and q.with_ties and context.node(id).kind == .null_literal)
+                    return fail(context, error.InvalidRowCountInLimit).message("row count cannot be null in FETCH FIRST ... WITH TIES clause", .{}).raise();
                 const ty = context.node(id).ty;
                 if (ty == .unknown) {
                     try coerce(context, id, .int8);

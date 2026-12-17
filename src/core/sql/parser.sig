@@ -5352,7 +5352,6 @@ pub fn Parser(comptime config: types.Config) type {
                     block.limit_present = true;
                     if (!(try self.takeWord("FIRST"))) try self.expectWord("NEXT");
                     block.limit = 1;
-                    const null_count = self.isWord("NULL");
                     if (self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.lparen) or self.current.kind == .decimal or
                         (self.mode == .standard and (self.current.kind == .parameter or self.isWord("NULL")))) try self.countClause(&block.limit, &block.negative_limit, &block.limit_expr);
                     if (!(try self.takeWord("ROW"))) try self.expectWord("ROWS");
@@ -5360,8 +5359,6 @@ pub fn Parser(comptime config: types.Config) type {
                         self.ties_at = self.tokenStart();
                         try self.advance();
                         try self.expectWord("TIES");
-                        // gram.y's select_limit: a NULL constant count (22004).
-                        if (null_count) return self.plainSyntaxMessage("row count cannot be null in FETCH FIRST ... WITH TIES clause", .{});
                         block.with_ties = true;
                         self.pool.complex = true;
                     } else try self.expectWord("ONLY");
