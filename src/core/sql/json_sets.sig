@@ -113,6 +113,13 @@ pub fn valueType(f: SetFn) ast.Type {
 /// jsonb_populate_record_valid).
 pub const proc_oids = [_]u32{ 3219, 3465, 3255, 3256, 3208, 3932, 3258, 3259, 3931, 3957, 3490, 3491, 3204, 3205, 3209, 3475, 3960, 3961, 6160 };
 
+/// A composite field's type: a composite array's field is record[]
+/// (typmod 2287) with the element type's OID in its typmod.
+pub fn fieldType(oid: u32, typmod: i32) @TypeOf(types.oidType(0, 0)) {
+    if (oid == types.record_array_oid and typmod > 0) return .{ .ty = types.arrayType(.record).?, .typmod = typmod };
+    return types.oidType(oid, typmod);
+}
+
 pub fn Rows(comptime config: types.Config, comptime E: type) type {
     const V = types.Values(config);
     const Io = value_module.Io(config);
@@ -275,7 +282,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
             while (fields.next()) |field| : (width += 1) {
                 if (width == tys.len) return error.ColumnCapacity;
-                const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                const typed = fieldType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 tys[width] = typed.ty;
                 typmods[width] = typed.typmod;
                 field_names[width] = .{};
@@ -558,7 +565,13 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
         fn fromText(ctx: *const E.Context, bytes: []const u8, ty: ast.Type, typmod: i32) Error!V.Cell {
             const cell = try textValue(ctx, bytes);
             if (ty == .text and typmod < 0) return cell;
-            return Io.applyTypmod(try E.cast(cell, .text, ty, -1, ctx.session), ty, typmod);
+            // A composite (or composite array) type is named by the typmod.
+            if (ty == .record or types.recordArray(ty)) return E.cast(cell, .text, ty, typmod, ctx.session);
+            return Io.applyTypmod(try E.cast(cell, .text, ty, -1, ctx.session), ty, typmod) catch |err| {
+                // The input function's typmod coercion (character(n) ...).
+                if (ctx.session.report) |report| messages.describeTypmod(report, err, types.elementType(ty) orelse ty, typmod, 0);
+                return err;
+            };
         }
 
         fn expectedArray(ctx: *const E.Context, key: []const u8) Error {
@@ -573,6 +586,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             if (ty == .jsonb) return jsonbCell(ctx, bytes, at);
             var text: V.Text = .{};
             var out: J.Text = .{ .bytes = &text.bytes };
+            if (ty == .record and typmod > 0) return compositeField(ctx, bytes, at, @intCast(typmod));
             if (types.isArray(ty) and tag != .string) {
                 if (tag != .array) return expectedArray(ctx, key);
                 var dims: ArrayDims = .{};
@@ -580,10 +594,11 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 // makeMdArrayResult: a dimension of length 0 is an empty array.
                 if (dims.empty()) return fromText(ctx, "{}", ty, typmod);
                 var literal: ArrayLiteral = .{};
-                try binaryArrayLiteral(bytes, at, &literal);
+                try binaryArrayLiteral(ctx, bytes, at, &literal, types.elementType(ty).?, typmod, dims.ndims, 1);
                 return fromText(ctx, literal.slice(), ty, typmod);
             }
-            if (tag == .string) {
+            // A json column keeps the value's JSON text (a string quoted).
+            if (tag == .string and ty != .json) {
                 try out.append(jsonb.stringAt(bytes, at));
             } else try J.render(bytes, at, &out);
             text.len = out.len;
@@ -604,6 +619,18 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 @memcpy(value.bytes[0..buffer.len], buffer.bytes[0..buffer.len]);
                 return .{ .jsonb = value };
             }
+            if (ty == .record and typmod > 0) {
+                // populate_composite: an object's fields, a string through
+                // record_in.
+                if (first == '"') {
+                    var out: J.Buffer = .{};
+                    _ = try J.rawText(text, start, end, &out, ctx.session.control);
+                    return fromText(ctx, out.bytes[0..out.len], ty, typmod);
+                }
+                var buffer: J.Buffer = .{};
+                try J.rawToJsonb(text, start, end, &buffer, ctx.session.control);
+                return compositeField(ctx, buffer.bytes[0..buffer.len], 0, @intCast(typmod));
+            }
             if (types.isArray(ty) and first != '"') {
                 if (first != '[') return expectedArray(ctx, key);
                 var buffer: J.Buffer = .{};
@@ -612,7 +639,10 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 try arrayShape(ctx, &dims, buffer.bytes[0..buffer.len], 0, 1, key);
                 if (dims.empty()) return fromText(ctx, "{}", ty, typmod);
                 var literal: ArrayLiteral = .{};
-                try binaryArrayLiteral(buffer.bytes[0..buffer.len], 0, &literal);
+                const element = types.elementType(ty).?;
+                if (element == .json) {
+                    try rawArrayLiteral(text[start..end], ctx, &literal, dims.ndims, 1);
+                } else try binaryArrayLiteral(ctx, buffer.bytes[0..buffer.len], 0, &literal, element, typmod, dims.ndims, 1);
                 return fromText(ctx, literal.slice(), ty, typmod);
             }
             var out: J.Buffer = .{};
@@ -689,9 +719,58 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             }
         };
 
+        /// populate_composite of a field: a JSONB object's fields as a
+        /// value of composite type `oid`, a string through record_in.
+        fn compositeField(ctx: *const E.Context, bytes: []const u8, at: usize, oid: u32) Error!V.Cell {
+            const tag: jsonb.Tag = @enumFromInt(bytes[at]);
+            switch (tag) {
+                .object => {},
+                .string => return fromText(ctx, jsonb.stringAt(bytes, at), .record, @intCast(oid)),
+                else => return describe(ctx, error.InvalidParameterValue, "cannot call populate_composite on {s}", .{if (tag == .array) "an array" else "a scalar"}),
+            }
+            try checkpoint(ctx);
+            const layout = value_module.compositeLayout(ctx.session, oid) orelse return error.UndefinedObject;
+            var tys: [config.columns]ast.Type = undefined;
+            var typmods: [config.columns]i32 = undefined;
+            var keys: [config.columns][]const u8 = undefined;
+            var domains: [config.columns]u32 = undefined;
+            var width: usize = 0;
+            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+            while (fields.next()) |field| : (width += 1) {
+                if (width == tys.len) return error.ColumnCapacity;
+                const typed = fieldType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                tys[width] = typed.ty;
+                typmods[width] = typed.typmod;
+                keys[width] = field.name;
+                domains[width] = field.domain;
+            }
+            const columns: Columns = .{ .tys = tys[0..width], .typmods = typmods[0..width], .names = &.{}, .keys = keys[0..width], .domains = domains[0..width] };
+            var row: [config.columns]V.Cell = undefined;
+            for (row[0..width]) |*cell| cell.* = .null_value;
+            try fillBinary(ctx, bytes, at, row[0..width], columns);
+            try checkDomains(ctx, row[0..width], columns);
+            var out: V.Text = .{};
+            var builder = try Io.recordBuilder(&out, oid, ctx.session);
+            errdefer builder.discard();
+            for (row[0..width], 0..) |*cell, index| try builder.append(types.dataTypeOf(tys[index]), typmods[index], cell);
+            try Io.finishRecord(&builder, ctx.session);
+            return .{ .record = out };
+        }
+
+        fn quoted(out: *ArrayLiteral, data: []const u8) Error!void {
+            try out.add("\"");
+            for (data) |c| {
+                if (c == '"' or c == '\\') try out.add("\\");
+                try out.add(&.{c});
+            }
+            try out.add("\"");
+        }
+
         /// A JSON array as an array input literal ({...}, nested arrays as
-        /// nested braces, strings quoted, null as NULL).
-        fn binaryArrayLiteral(bytes: []const u8, at: usize, out: *ArrayLiteral) Error!void {
+        /// nested braces down to `ndims`, deeper values elements, strings
+        /// quoted, null as NULL). Elements of json / jsonb arrays keep
+        /// their JSON text; composite elements populate_composite.
+        fn binaryArrayLiteral(ctx: *const E.Context, bytes: []const u8, at: usize, out: *ArrayLiteral, element: ast.Type, typmod: i32, ndims: usize, depth: usize) Error!void {
             try out.add("{");
             var members = jsonb.Members.init(bytes, at);
             var first = true;
@@ -699,21 +778,40 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 if (!first) try out.add(",");
                 first = false;
                 const tag: jsonb.Tag = @enumFromInt(bytes[member.value]);
-                switch (tag) {
-                    .null_value => try out.add("NULL"),
-                    .array => try binaryArrayLiteral(bytes, member.value, out),
-                    else => {
-                        var text: V.Text = .{};
-                        var rendered: J.Text = .{ .bytes = &text.bytes };
-                        if (tag == .string) try rendered.append(jsonb.stringAt(bytes, member.value)) else try J.render(bytes, member.value, &rendered);
-                        try out.add("\"");
-                        for (text.bytes[0..rendered.len]) |c| {
-                            if (c == '"' or c == '\\') try out.add("\\");
-                            try out.add(&.{c});
-                        }
-                        try out.add("\"");
-                    },
+                if (tag == .null_value) {
+                    try out.add("NULL");
+                } else if (tag == .array and depth < ndims) {
+                    try binaryArrayLiteral(ctx, bytes, member.value, out, element, typmod, ndims, depth + 1);
+                } else if (element == .record and typmod > 0 and tag != .string) {
+                    const record = try compositeField(ctx, bytes, member.value, @intCast(typmod));
+                    const shown = try E.cast(record, .record, .text, -1, ctx.session);
+                    try quoted(out, shown.text.slice());
+                } else {
+                    var text: V.Text = .{};
+                    var rendered: J.Text = .{ .bytes = &text.bytes };
+                    if (tag == .string and element != .json and element != .jsonb) try rendered.append(jsonb.stringAt(bytes, member.value)) else try J.render(bytes, member.value, &rendered);
+                    try quoted(out, text.bytes[0..rendered.len]);
                 }
+            }
+            try out.add("}");
+        }
+
+        /// binaryArrayLiteral over raw JSON text for a json[] column: each
+        /// element keeps its text as written.
+        fn rawArrayLiteral(text: []const u8, ctx: *const E.Context, out: *ArrayLiteral, ndims: usize, depth: usize) Error!void {
+            try out.add("{");
+            var root: J.RawIterator.Root = .scalar;
+            var items = try J.RawIterator.init(text, ctx.session.control, &root);
+            var first = true;
+            while (try items.next()) |item| {
+                if (!first) try out.add(",");
+                first = false;
+                const c = text[item.start];
+                if (c == 'n') {
+                    try out.add("NULL");
+                } else if (c == '[' and depth < ndims) {
+                    try rawArrayLiteral(text[item.start..item.end], ctx, out, ndims, depth + 1);
+                } else try quoted(out, text[item.start..item.end]);
             }
             try out.add("}");
         }

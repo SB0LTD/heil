@@ -3753,7 +3753,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const oid: u32 = @intCast(call.typmod);
                     var fields = rowFields(context, oid) orelse return error.UndefinedObject;
                     while (fields.next()) |field| : (column += 1) {
-                        const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                        const typed = JS.fieldType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                         try jsonSetColumn(context, p, column, literalName(field.name), typed.ty, typed.typmod);
                     }
                 },
@@ -17321,6 +17321,13 @@ pub fn Binder(comptime config: types.Config) type {
             return builder.position(at).raise();
         }
 
+        /// transformJsonFuncExpr / transformJsonTableColumn: OMIT QUOTES
+        /// with WITH [CONDITIONAL] WRAPPER (42601, at the function or the
+        /// column).
+        noinline fn quotesWithWrapper(context: *const Context, at: ast.Ident) Error {
+            return fail(context, error.Syntax).message("SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used", .{}).position(identStart(at)).raise();
+        }
+
         /// CheckDuplicateColumnOrPathNames' 42710 at the later name.
         noinline fn duplicateJsonTableName(context: *const Context, ident: ast.Ident) Error {
             return fail(context, error.DuplicateAlias).message("duplicate JSON_TABLE column or path name: {s}", .{toName(context, ident).slice()}).position(identStart(ident)).raise();
@@ -17376,7 +17383,7 @@ pub fn Binder(comptime config: types.Config) type {
                             .empty_array, .empty_object => if (!formatted) return invalidJsonBehavior(context, at == 1, n.name, .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
                             else => return invalidJsonBehavior(context, at == 1, n.name, if (formatted) .formatted else .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
                         };
-                        if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return error.Syntax;
+                        if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return quotesWithWrapper(context, n.name);
                     },
                 }
                 if (spec.kind != .ordinality and n.a != none) {
@@ -17557,12 +17564,17 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &[_]T{ .oid, .boolean, .boolean, .text }, .xml, true);
                     n.constant = false;
                 },
-                .query_to_xml, .query_to_xmlschema, .query_to_xml_and_xmlschema, .cursor_to_xmlschema => {
+                .query_to_xml, .query_to_xmlschema, .query_to_xml_and_xmlschema => {
                     try bindSignature(context, n, &[_]T{ .text, .boolean, .boolean, .text }, .xml, true);
                     n.constant = false;
                 },
+                // pg_proc: cursor_to_xml[schema](cursor refcursor, ...).
+                .cursor_to_xmlschema => {
+                    try bindSignature(context, n, &[_]T{ .refcursor, .boolean, .boolean, .text }, .xml, true);
+                    n.constant = false;
+                },
                 .cursor_to_xml => {
-                    try bindSignature(context, n, &[_]T{ .text, .int4, .boolean, .boolean, .text }, .xml, true);
+                    try bindSignature(context, n, &[_]T{ .refcursor, .int4, .boolean, .boolean, .text }, .xml, true);
                     n.constant = false;
                 },
                 .schema_to_xml, .schema_to_xmlschema, .schema_to_xml_and_xmlschema => {
@@ -17690,7 +17702,7 @@ pub fn Binder(comptime config: types.Config) type {
                     .empty_array, .empty_object => if (n.integer != 2) return invalidJsonBehavior(context, at == 1, null, .scalar, function_name, if (at == 1) spec.on_error_at else spec.on_empty_at),
                     else => return invalidJsonBehavior(context, at == 1, null, if (n.integer == 2) .formatted else .scalar, function_name, if (at == 1) spec.on_error_at else spec.on_empty_at),
                 };
-                if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return error.Syntax;
+                if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return quotesWithWrapper(context, n.name);
             }
             if (column.star) try bindJsonReturningUserType(context, column);
             const ty = column.cast_type;
