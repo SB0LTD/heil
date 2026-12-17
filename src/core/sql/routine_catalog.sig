@@ -217,6 +217,16 @@ const internal_operators = [_]Internal{
     .{ .symbol = "smaller", .body = "SELECT least($1, $2)" },
 };
 const internal_routines = [_]Internal{
+    // Round 4 (ddl lane): type I/O functions a base type names (CREATE
+    // TYPE reads its representation from them; a direct call relabels).
+    .{ .symbol = "int4in", .body = "SELECT $1" },    .{ .symbol = "int4out", .body = "SELECT $1" },
+    .{ .symbol = "int8in", .body = "SELECT $1" },    .{ .symbol = "int8out", .body = "SELECT $1" },
+    .{ .symbol = "textin", .body = "SELECT $1" },    .{ .symbol = "textout", .body = "SELECT $1" },
+    .{ .symbol = "boolin", .body = "SELECT $1" },    .{ .symbol = "boolout", .body = "SELECT $1" },
+    .{ .symbol = "varcharin", .body = "SELECT $1" }, .{ .symbol = "varcharout", .body = "SELECT $1" },
+    .{ .symbol = "varcharsend", .body = "SELECT $1" }, .{ .symbol = "varcharrecv", .body = "SELECT $1" },
+    .{ .symbol = "lower", .body = "SELECT lower($1)" },
+    .{ .symbol = "hashint4", .body = "SELECT hashint4($1::int4)" },
     .{ .symbol = "numeric_add", .body = "SELECT $1 + $2" }, .{ .symbol = "numeric_sub", .body = "SELECT $1 - $2" },
     .{ .symbol = "numeric_mul", .body = "SELECT $1 * $2" }, .{ .symbol = "numeric_div", .body = "SELECT $1 / $2" },
     .{ .symbol = "numeric_mod", .body = "SELECT $1 % $2" }, .{ .symbol = "numeric_eq", .body = "SELECT $1 = $2" },
@@ -834,7 +844,10 @@ pub fn Catalog(comptime config: types.Config) type {
             typmod: i32 = -1,
             /// A domain value's domain (or domain array type) OID; 0 for
             /// others (B11 wave 6, domain-routines lane).
-            nominal: u32 = 0 };
+            nominal: u32 = 0,
+            /// User base types this argument's type converts to by an
+            /// implicit pg_cast entry (round 4, ddl lane); 0 ends the list.
+            implicit_to: [4]u32 = @splat(0) };
 
         pub const default_slot: u8 = 0xff;
         pub const expanded_slot: u8 = 0xfe;
@@ -1017,6 +1030,7 @@ pub fn Catalog(comptime config: types.Config) type {
             if (arg.nominal != 0) return arg.nominal;
             if (arg.ty == .record) return types.recordTypeOid(arg.typmod);
             if (types.enumType(arg.ty)) return if (arg.typmod > 0) @as(u32, @intCast(arg.typmod)) + @intFromBool(arg.ty != .enum_value) else 0;
+            if (types.userBaseType(arg.ty)) return if (arg.typmod > 0) types.userBaseOid(types.dataTypeOf(arg.ty), arg.typmod) else 0;
             return types.typeOid(types.dataTypeOf(arg.ty));
         }
 
@@ -1047,6 +1061,16 @@ pub fn Catalog(comptime config: types.Config) type {
                     if (arg.ty != typed.ty or arg.typmod != typed.typmod) return false;
                     exact.* += 2;
                     return true;
+                },
+                // A base type takes itself, or a type with an implicit cast
+                // to it (round 4, ddl lane).
+                .base_type, .base_array => {
+                    if (arg.ty == typed.ty and arg.typmod == typed.typmod) {
+                        exact.* += 2;
+                        return true;
+                    }
+                    for (arg.implicit_to) |target| if (target != 0 and target == oid) return true;
+                    return false;
                 },
                 .domain, .domain_array => {
                     // A domain over an enum or composite type takes values

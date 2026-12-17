@@ -182,6 +182,12 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// OIDs, a function's text its OID.
     amop = 131,
     amproc = 132,
+    /// A user base type (CREATE TYPE name [(INPUT = ..., OUTPUT = ...)];
+    /// round 4, ddl lane): name, namespace (`target`), owner, `flags`
+    /// base_type_defined once the full definition replaced the shell; text
+    /// the array name, then the BaseInfo payload (base_info_bytes and the
+    /// DEFAULT text). Takes two OIDs: the type and its array type.
+    base_type = 133,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
@@ -421,7 +427,78 @@ pub fn publicationRelationKind(kind: u8) bool {
 }
 
 pub fn userType(kind: Kind) bool {
-    return kind == .domain or kind == .enum_type or kind == .composite_type or rangeKind(kind);
+    return kind == .domain or kind == .enum_type or kind == .composite_type or rangeKind(kind) or kind == .base_type;
+}
+
+/// A base type object's flags bit: the full definition (not a shell).
+pub const base_type_defined: u32 = 1;
+
+/// pg_type columns of a user base type (DefineType; round 4, ddl lane).
+/// `repr`: the built-in value type its I/O functions read and write.
+pub const BaseInfo = struct {
+    repr: types.DataType = .integer32,
+    len: i16 = -1,
+    byval: bool = false,
+    alignment: u8 = 'i',
+    storage: u8 = 'p',
+    category: u8 = 'U',
+    preferred: bool = false,
+    delimiter: u8 = ',',
+    input: u32 = 0,
+    output: u32 = 0,
+    receive: u32 = 0,
+    send: u32 = 0,
+    typmod_in: u32 = 0,
+    typmod_out: u32 = 0,
+    analyze: u32 = 0,
+    subscript: u32 = 0,
+    element: u32 = 0,
+    collatable: bool = false,
+};
+pub const base_info_bytes: usize = 47;
+
+pub fn encodeBaseInfo(info: BaseInfo, out: *[base_info_bytes]u8) void {
+    const std_mem = @import("std").mem;
+    out[0] = @intFromEnum(info.repr);
+    std_mem.writeInt(i16, out[1..3], info.len, .little);
+    out[3] = @intFromBool(info.byval);
+    out[4] = info.alignment;
+    out[5] = info.storage;
+    out[6] = info.category;
+    out[7] = @intFromBool(info.preferred);
+    out[8] = info.delimiter;
+    out[9] = @intFromBool(info.collatable);
+    const words = [_]u32{ info.input, info.output, info.receive, info.send, info.typmod_in, info.typmod_out, info.analyze, info.subscript, info.element };
+    for (words, 0..) |word, index| std_mem.writeInt(u32, out[11 + index * 4 ..][0..4], word, .little);
+}
+
+pub fn decodeBaseInfo(bytes: []const u8) ?BaseInfo {
+    if (bytes.len < base_info_bytes) return null;
+    const std_mem = @import("std").mem;
+    const repr: types.DataType = @enumFromInt(bytes[0]);
+    if (types.userBaseData(repr) == null) return null;
+    var words: [9]u32 = undefined;
+    for (&words, 0..) |*word, index| word.* = std_mem.readInt(u32, bytes[11 + index * 4 ..][0..4], .little);
+    return .{
+        .repr = repr,
+        .len = std_mem.readInt(i16, bytes[1..3], .little),
+        .byval = bytes[3] != 0,
+        .alignment = bytes[4],
+        .storage = bytes[5],
+        .category = bytes[6],
+        .preferred = bytes[7] != 0,
+        .delimiter = bytes[8],
+        .collatable = bytes[9] != 0,
+        .input = words[0],
+        .output = words[1],
+        .receive = words[2],
+        .send = words[3],
+        .typmod_in = words[4],
+        .typmod_out = words[5],
+        .analyze = words[6],
+        .subscript = words[7],
+        .element = words[8],
+    };
 }
 
 /// A range or multirange type object (range types lane).
@@ -1092,6 +1169,25 @@ pub const CreateRange = struct {
     /// attribute ... not recognized"), empty when none.
     unknown: Span = .{},
 };
+/// CREATE TYPE name [( attribute [= value] [, ...] )] (DefineType; round 4,
+/// ddl lane): `body` spans the parenthesized list, empty for a shell type
+/// (baseAttributes reads it).
+pub const CreateBase = struct { name: Qualified = .{}, body: Span = .{} };
+
+/// One attribute of a base type definition: its name token (`quoted`: a
+/// quoted identifier, never recognized) and its value's source text (len
+/// 0: none; `string`: one string literal, quotes excluded).
+pub const BaseAttribute = struct { name: Span = .{}, quoted: bool = false, value: Span = .{}, string: bool = false };
+pub const base_attribute_capacity: usize = 32;
+
+/// The attributes of CREATE TYPE name (...) whose list `body` spans.
+pub fn baseAttributes(source: []const u8, body: Span, out: []BaseAttribute) Error!usize {
+    var p: Parser = .{ .tokens = .{ .source = source[0 .. body.start + body.len], .text_limit = source.len, .dialect = .postgres }, .source = source, .name_bytes = lexer.identifier_bytes };
+    p.tokens.position = body.start;
+    try p.advance();
+    return p.baseList(out);
+}
+
 /// One ALTER TYPE attribute action (B11 wave 6, records lane): ADD
 /// ATTRIBUTE (`type_span`: the attribute name and its type), DROP ATTRIBUTE
 /// [IF EXISTS], ALTER ATTRIBUTE ... [SET DATA] TYPE (`type_span`: the type)
@@ -1110,7 +1206,9 @@ pub const AttributeAction = struct {
 /// `new_label`, `neighbor`; string literals decoded at execution).
 pub const AlterType = struct {
     name: Qualified = .{},
-    form: enum { attributes, rename, owner, schema, add_value, rename_value } = .attributes,
+    /// set_options: ALTER TYPE name SET (attribute = value, ...) of a base
+    /// type (round 4, ddl lane), its list's span in `label` (start, len).
+    form: enum { attributes, rename, owner, schema, add_value, rename_value, set_options } = .attributes,
     actions: [list_capacity]AttributeAction = @splat(.{}),
     count: usize = 0,
     new_name: Ident = .{},
@@ -1185,6 +1283,9 @@ pub const Statement = union(enum) {
     create_composite: CreateComposite,
     /// Range types lane.
     create_range: CreateRange,
+    /// Round 4 (ddl lane): CREATE TYPE name (a shell type) and CREATE TYPE
+    /// name (attribute = value, ...) (a base type).
+    create_base: CreateBase,
     drop_type: DropTypes,
     create_collation: CreateCollation,
     alter_collation: AlterCollation,
@@ -2028,11 +2129,60 @@ const Parser = struct {
 
     fn createType(self: *Parser) Error!Statement {
         const name = try self.qualified();
+        // A shell type, or a base type's attribute list (round 4, ddl lane).
+        if (self.atEnd()) {
+            try self.finish();
+            return .{ .create_base = .{ .name = name } };
+        }
+        if (self.symbol(.lparen)) {
+            const start = self.current.start;
+            var scratch: [base_attribute_capacity]BaseAttribute = undefined;
+            _ = try self.baseList(&scratch);
+            const body: Span = .{ .start = start, .len = self.current.start - start };
+            try self.finish();
+            return .{ .create_base = .{ .name = name, .body = body } };
+        }
         if (!try self.take("as")) return error.UnsupportedStatement;
         if (try self.take("enum")) return .{ .create_enum = .{ .name = name, .labels = try self.enumBody() } };
         if (try self.take("range")) return .{ .create_range = try self.rangeBody(name) };
         if (!self.symbol(.lparen)) return error.UnsupportedStatement;
         return .{ .create_composite = .{ .name = name, .fields = try self.compositeBody() } };
+    }
+
+    /// `( attribute [= value] [, ...] )` of a base type (def_list); the
+    /// parser is left after the closing parenthesis.
+    fn baseList(self: *Parser, out: []BaseAttribute) Error!usize {
+        try self.expectSymbol(.lparen);
+        var count: usize = 0;
+        while (true) {
+            if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+            if (count == out.len) return error.ProgramLimitExceeded;
+            var attribute: BaseAttribute = .{ .name = .{ .start = self.current.start, .len = self.current.end - self.current.start }, .quoted = self.current.kind == .quoted_word };
+            try self.advance();
+            if (try self.takeSymbol(.eq)) {
+                const first = self.current;
+                const start = self.current.start;
+                var end = start;
+                var depth: usize = 0;
+                var tokens: usize = 0;
+                while (self.current.kind != .end) {
+                    if (depth == 0 and (self.symbol(.comma) or self.symbol(.rparen))) break;
+                    if (self.symbol(.lparen) or self.symbol(.lbracket)) depth += 1;
+                    if ((self.symbol(.rparen) or self.symbol(.rbracket)) and depth > 0) depth -= 1;
+                    end = self.current.end;
+                    tokens += 1;
+                    try self.advance();
+                }
+                if (tokens == 0) return error.Syntax;
+                attribute.string = tokens == 1 and first.kind == .string;
+                attribute.value = .{ .start = start, .len = end - start };
+            }
+            out[count] = attribute;
+            count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.expectSymbol(.rparen);
+        return count;
     }
 
     /// The option list of CREATE TYPE ... AS RANGE (range types lane):
@@ -2131,6 +2281,15 @@ const Parser = struct {
             return out;
         }
         if (try self.take("set")) {
+            if (self.symbol(.lparen)) {
+                const start = self.current.start;
+                var scratch: [base_attribute_capacity]BaseAttribute = undefined;
+                _ = try self.baseList(&scratch);
+                out.form = .set_options;
+                out.label = .{ .start = start, .end = self.current.start, .len = self.current.start - start };
+                try self.finish();
+                return out;
+            }
             if (!try self.take("schema")) return error.UnsupportedStatement;
             out.form = .schema;
             out.new_name = try self.ident();
@@ -3393,6 +3552,18 @@ pub fn Objects(comptime config: types.Config) type {
             }
 
             /// A range type's pg_range facts (range types lane).
+            /// A base type's pg_type columns (null: a shell type).
+            pub fn baseInfo(self: *const Object) ?BaseInfo {
+                if (self.kind != .base_type or self.flags & base_type_defined == 0) return null;
+                return decodeBaseInfo(self.text[self.split..self.text_len]);
+            }
+
+            /// A base type's DEFAULT text (empty: none).
+            pub fn baseDefault(self: *const Object) []const u8 {
+                if (self.baseInfo() == null) return "";
+                return self.text[self.split + base_info_bytes .. self.text_len];
+            }
+
             pub fn rangeInfo(self: *const Object) RangeInfo {
                 return decodeRangeInfo(self.text[self.split..self.text_len]) orelse .{};
             }
@@ -3468,7 +3639,7 @@ pub fn Objects(comptime config: types.Config) type {
             return switch (a.kind) {
                 .role, .policy, .fdw, .server, .publication, .statistics => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
-                .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => a.oid == b.oid and a.target == b.target,
+                .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
                 .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger, .operator, .amop, .amproc => a.oid == b.oid,
                 .large_object_default_acl => a.target == b.target and a.grantee == b.grantee,
@@ -4057,7 +4228,7 @@ pub fn Objects(comptime config: types.Config) type {
             const raw = try cursor.int(u8);
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
-                raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or
+                raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
@@ -4079,7 +4250,7 @@ pub fn Objects(comptime config: types.Config) type {
             const ok = switch (o.kind) {
                 .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
-                .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
+                .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 // B11 wave 7 (functions lane): oid, schema.
                 .extension => o.oid >= first_oid and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 // DDL-objects lane: keyed by OID (the rest of the version
@@ -4229,6 +4400,11 @@ pub fn Objects(comptime config: types.Config) type {
                 .range_type, .multirange_type => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.split != 0 and o.split <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.arrayName()) and
                     if (o.kind == .range_type) decodeRangeInfo(o.text[o.split..o.text_len]) != null else o.text_len - o.split == multirange_info_bytes,
+                // Round 4 (ddl lane): a shell or base type; the array name,
+                // then (once defined) the BaseInfo payload and DEFAULT text.
+                .base_type => has_name and o.owner != 0 and o.flags & ~base_type_defined == 0 and o.grant_flags == 0 and o.role_count == 0 and
+                    o.split != 0 and o.split <= config.name_bytes and o.text[0] == '_' and !types.same(o.name.slice(), o.arrayName()) and
+                    if (o.flags & base_type_defined != 0) decodeBaseInfo(o.text[o.split..o.text_len]) != null else o.text_len == o.split,
                 // Collations (wave 6): the payload a CREATE COLLATION stores.
                 .collation => has_name and o.owner != 0 and o.grant_flags == 0 and o.role_count == 0 and o.split == 0 and
                     collation_module.validPayload(o.flags, o.textSlice()),
@@ -4560,7 +4736,7 @@ pub fn Objects(comptime config: types.Config) type {
             }
 
             fn typeLive(self: *const Overlay, oid: u32) bool {
-                return self.liveOid(.domain, oid) or self.liveOid(.enum_type, oid) or self.liveOid(.composite_type, oid) or self.liveOid(.range_type, oid);
+                return self.liveOid(.domain, oid) or self.liveOid(.enum_type, oid) or self.liveOid(.composite_type, oid) or self.liveOid(.range_type, oid) or self.liveOid(.base_type, oid);
             }
 
             /// A live range type (range types lane: range table columns).
@@ -4804,7 +4980,7 @@ pub fn Objects(comptime config: types.Config) type {
                     .server => {
                         if (!self.liveOid(.fdw, target)) return error.ChangeRecordConflict;
                     },
-                    .domain, .enum_type, .composite_type, .collation, .range_type, .multirange_type => {
+                    .domain, .enum_type, .composite_type, .collation, .range_type, .multirange_type, .base_type => {
                         if ((target != 2200 and target < first_oid) or !ctx.objectSchemaLive(target)) return error.ChangeRecordConflict;
                         // A version-2 domain's user base type (domains lane).
                         if (v.kind == .domain and v.base_oid >= first_oid and (v.base_oid == v.oid or

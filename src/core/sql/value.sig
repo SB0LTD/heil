@@ -1829,6 +1829,8 @@ pub fn Io(comptime config: types.Config) type {
         }
 
         pub fn parse(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            // A user base type reads its representation (round 4, ddl lane).
+            if (types.userBaseType(ty)) return parse(types.userBaseReprType(ty), -1, input, session);
             const cell: V.Cell = switch (ty) {
                 .int2, .int4, .int8 => .{ .integer = blk: {
                     const value = try expr.parseInteger(input, if (ty == .int2) .int4 else ty);
@@ -1950,6 +1952,7 @@ pub fn Io(comptime config: types.Config) type {
                     const text = try textIn(out.slice(), session);
                     break :blk if (ty == .tsvector) V.Cell{ .tsvector = text } else V.Cell{ .tsquery = text };
                 },
+                .ub_int4, .ub_int8, .ub_text, .ub_bool => unreachable,
                 // int2vectorin / oidvectorin: elements separated by spaces.
                 _ => if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod)
                     return vectorIn(typmod == ast.oidvector_typmod, input, session)
@@ -2057,6 +2060,7 @@ pub fn Io(comptime config: types.Config) type {
         /// -1 to the input function and then applies the explicit length
         /// coercion, so VARCHAR/CHAR truncate here instead of raising 22001.
         pub fn parseCast(ty: Type, typmod: i32, input: []const u8, session: *const Session) Error!V.Cell {
+            if (types.userBaseType(ty)) return parse(types.userBaseReprType(ty), -1, input, session);
             // An enum's typmod is its type (domains lane).
             if (types.enumType(ty)) return parse(ty, typmod, input, session);
             if (ty == .varchar or ty == .bpchar) {
@@ -2065,6 +2069,27 @@ pub fn Io(comptime config: types.Config) type {
             }
             // interval_in reads a bare number in the typmod's last field.
             return applyTypmodExplicitIn(try parse(ty, if (ty == .interval) typmod else -1, input, session), ty, typmod, spillRegion(session));
+        }
+
+        /// A cast to or from a user base type (round 4, ddl lane): the
+        /// binder allows only a user cast's relabeling (WITHOUT FUNCTION)
+        /// or I/O conversion. Values of one representation stay as they
+        /// are; between an integer and a float representation of one width
+        /// the bits are reinterpreted (binary coercion).
+        noinline fn castBase(cell: V.Cell, from: Type, to: Type, session: *const Session) Error!V.Cell {
+            const source = types.userBaseReprType(from);
+            const target = types.userBaseReprType(to);
+            if (source == target) return cell;
+            switch (cell) {
+                .integer => |value| {
+                    if (source == .int4 and target == .float4) return .{ .float4 = @bitCast(@as(i32, @truncate(value))) };
+                    if (source == .int8 and target == .float8) return .{ .float8 = @bitCast(value) };
+                },
+                .float4 => |value| if (source == .float4 and target == .int4) return .{ .integer = @as(i32, @bitCast(value)) },
+                .float8 => |value| if (source == .float8 and target == .int8) return .{ .integer = @as(i64, @bitCast(value)) },
+                else => {},
+            }
+            return cast(cell, source, target, -1, session);
         }
 
         /// A CHAR(n)/VARCHAR(n) value of `bytes` coerced to `typmod`.
@@ -2401,6 +2426,7 @@ pub fn Io(comptime config: types.Config) type {
         pub fn cast(cell: V.Cell, from: Type, to: Type, typmod: i32, session: *const Session) Error!V.Cell {
             if (cell == .null_value) return .null_value;
             if (from == to and typmod < 0) return cell;
+            if (types.userBaseType(from) or types.userBaseType(to)) return castBase(cell, from, to, session);
             if (cell == .pg_internal_char) {
                 if (to == .int4) return .{ .integer = @as(i8, @bitCast(cell.pg_internal_char)) };
                 if (to == .bpchar) return characterCell(&.{cell.pg_internal_char}, .bpchar, typmod, .explicit);
@@ -2471,7 +2497,7 @@ pub fn Io(comptime config: types.Config) type {
                 .aclitem => return error.UnsupportedStatement,
                 // void_in ignores its input (I/O conversion from a string).
                 .void => V.Cell{ .text = .{} },
-                .record, .enum_value => unreachable,
+                .record, .enum_value, .ub_int4, .ub_int8, .ub_text, .ub_bool => unreachable,
                 .pg_internal_char => switch (cell) {
                     .integer => |value| blk: {
                         if (value < -128 or value > 127) return error.NumericValueOutOfRange;

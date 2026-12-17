@@ -2650,12 +2650,16 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.ty == .unknown) {
                 intervalLiteralTypmod(n, target, typmod);
                 // An enum type's identity reads the literal (domains lane).
-                if (types.enumType(target)) n.typmod = typmod;
+                if (types.enumType(target) or types.userBaseType(target)) n.typmod = typmod;
                 try coerce(context, id, target);
                 return id;
             }
             // Another enum type converts to none (domains lane).
             if (types.enumType(target) and n.ty == target and typmod > 0 and outputTypmod(context, id) > 0 and outputTypmod(context, id) != typmod)
+                return if (mode == .assignment) error.TypeMismatch else error.UndefinedFunction;
+            // Neither does another user base type, nor a built-in one
+            // without a user cast (round 4, ddl lane).
+            if ((types.userBaseType(target) or types.userBaseType(n.ty)) and !(n.ty == target and (typmod <= 0 or outputTypmod(context, id) == typmod)))
                 return if (mode == .assignment) error.TypeMismatch else error.UndefinedFunction;
             if (n.ty == target and typmod < 0) return id;
             if (types.enumType(target) and n.ty == target) return id;
@@ -10641,7 +10645,7 @@ pub fn Binder(comptime config: types.Config) type {
                         n.next = next;
                         return;
                     }
-                    if (n.cast_type == .unknown and !try bindDomainCast(context, n) and !try bindEnumCast(context, n) and !try bindRangeCast(context, n)) {
+                    if (n.cast_type == .unknown and !try bindDomainCast(context, n) and !try bindEnumCast(context, n) and !try bindRangeCast(context, n) and !try bindBaseCast(context, n)) {
                         // `x::name[]` (records lane): an array of a composite type.
                         if (n.star) return bindCompositeArrayCast(context, scope, id);
                         if (try bindCompositeCast(context, scope, id)) return;
@@ -10691,6 +10695,14 @@ pub fn Binder(comptime config: types.Config) type {
                     const from = context.node(n.a).ty;
                     // Between enums only the same type (42846).
                     if (types.enumType(target) and from == target and outputTypmod(context, n.a) > 0 and outputTypmod(context, n.a) != n.typmod) return error.CannotCoerce;
+                    // A user base type converts only by a user cast (round 4,
+                    // ddl lane): find_coercion_pathway found none (42846).
+                    if ((types.userBaseType(target) or types.userBaseType(from)) and from != .unknown and !(from == target and outputTypmod(context, n.a) == n.typmod)) {
+                        var from_buffer: [64]u8 = undefined;
+                        var to_buffer: [64]u8 = undefined;
+                        const builder = if (n.text.start != 0 and n.text.end == 0) failAt(context, error.CannotCoerce, n.text.start - 1) else fail(context, error.CannotCoerce);
+                        return builder.message("cannot cast type {s} to {s}", .{ castTypeName(context, from, outputTypmod(context, n.a), &from_buffer), castTypeName(context, target, n.typmod, &to_buffer) }).raise();
+                    }
                     if (from == .unknown) {
                         intervalLiteralTypmod(context.node(n.a), target, n.typmod);
                         // An untyped literal is read as the enum's label.
@@ -11667,7 +11679,9 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     const inner = figure(context, n.a, buffer);
                     if (inner.strength > 1) break :blk inner;
-                    if (n.domain_cast or n.enum_cast or n.range_cast or n.flat_record_cast or ((n.cast_type == .record or types.recordArray(n.cast_type)) and n.name.len != 0)) {
+                    if (n.domain_cast or n.enum_cast or n.range_cast or n.flat_record_cast or ((n.cast_type == .record or types.recordArray(n.cast_type)) and n.name.len != 0) or
+                        (types.userBaseType(n.cast_type) and n.name.len != 0))
+                    {
                         buffer.* = toName(context, n.name);
                         break :blk .{ .name = buffer.slice(), .strength = 1 };
                     }
@@ -12490,7 +12504,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A record's typmod is its composite type OID (composite lane),
             // a record[]'s its element's (records lane); an enum's (or its
             // array's) is its enum type (domains lane).
-            if (n.ty == .record or types.recordArray(n.ty) or types.enumType(n.ty)) return n.typmod;
+            if (n.ty == .record or types.recordArray(n.ty) or types.enumType(n.ty) or types.userBaseType(n.ty)) return n.typmod;
             // A user range value's typmod is its range type (range types
             // lane), else an operand's of the same type.
             if (types.userRangeType(n.ty)) {
@@ -13442,6 +13456,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn valueTypeOid(ty: ast.Type, typmod: i32) ?u32 {
             if (ty == .unknown) return null;
             if (ty == .record) return if (typmod > 0) @intCast(typmod) else null;
+            if (types.userBaseType(ty)) return if (typmod > 0) types.userBaseOid(types.dataTypeOf(ty), typmod) else null;
             return types.typeOid(types.dataTypeOf(ty));
         }
 
@@ -13465,7 +13480,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .assignment => 'a',
                 .implicit => 'i',
             })) return if (mode == .assignment) error.TypeMismatch else error.UndefinedFunction;
-            const target_typmod: i32 = if (target == .record) typmod else -1;
+            const target_typmod: i32 = if (target == .record or types.userBaseType(target)) typmod else -1;
             switch (cast.method) {
                 'f' => {
                     const routine_index = for (set.routines[0..set.routines_end], 0..) |*routine, position| {
@@ -13785,6 +13800,16 @@ pub fn Binder(comptime config: types.Config) type {
                 column.typmod = @intCast(found.oid);
                 return;
             }
+            // A base type column (round 4, ddl lane): its representation's
+            // value type with the type's OID as typmod (a shell: 42704).
+            if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .base_type, true)) |index| {
+                const object = &compositeCatalog(context).?.items[index];
+                const info = object.baseInfo() orelse return fail(context, error.UndefinedObject).message("type \"{s}\" is only a shell", .{object.name.slice()}).raise();
+                const data = types.userBaseData(info.repr).?;
+                column.data_type = if (definition.user_array) types.arrayData(data) orelse return error.UnsupportedStatement else data;
+                column.typmod = @intCast(object.oid);
+                return;
+            }
             // An enum column: enum_value with the type's OID as typmod.
             if (try userTypeLookup(context, definition.user_type, definition.user_type_schema, .enum_type, true)) |index| {
                 column.data_type = if (definition.user_array) types.arrayData(.enum_value).? else .enum_value;
@@ -14053,6 +14078,38 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// A cast to a user base type (round 4, ddl lane): its value type
+        /// with the type's OID as typmod (`[]`: its array type). A shell
+        /// type is no type yet (typenameType: 42704).
+        fn bindBaseCast(context: *const Context, n: *ast.Node) Error!bool {
+            if (context.dialect != .postgres or n.name.len == 0) return false;
+            const user_types = compositeCatalog(context) orelse return false;
+            const index = (try userTypeLookup(context, n.name, n.qualifier, .base_type, true)) orelse return false;
+            const object = &user_types.items[index];
+            const info = object.baseInfo() orelse return fail(context, error.UndefinedObject).message("type \"{s}\" is only a shell", .{object.name.slice()}).raise();
+            var ty = types.typeOfData(types.userBaseData(info.repr).?);
+            if (n.star) ty = types.arrayType(ty) orelse return error.UnsupportedStatement;
+            n.cast_type = ty;
+            n.typmod = @intCast(object.oid);
+            return true;
+        }
+
+        /// A user base type's name (`name[]` for its array type), else
+        /// the value type's SQL name.
+        fn castTypeName(context: *const Context, ty: ast.Type, typmod: i32, out: *[64]u8) []const u8 {
+            if (types.userBaseType(ty) and typmod > 0) if (compositeCatalog(context)) |user_types| {
+                if (user_types.byOid(.base_type, @intCast(typmod), context.snapshot)) |index| {
+                    const name = user_types.items[index].name.slice();
+                    if (!types.isArray(ty)) return name;
+                    const len = @min(name.len, out.len - 2);
+                    @memcpy(out[0..len], name[0..len]);
+                    @memcpy(out[len..][0..2], "[]");
+                    return out[0 .. len + 2];
+                }
+            };
+            return typeNameText(ty, out);
+        }
+
         /// Whether user type OID `oid` is a domain's array type.
         fn domainArrayType(context: *const Context, oid: u32) bool {
             const user_types = compositeCatalog(context) orelse return false;
@@ -14135,6 +14192,7 @@ pub fn Binder(comptime config: types.Config) type {
                         user_types.byName(.composite_type, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.range_type, candidate, name.slice(), context.snapshot) != null or
                         user_types.byName(.multirange_type, candidate, name.slice(), context.snapshot) != null or
+                        user_types.byName(.base_type, candidate, name.slice(), context.snapshot) != null or
                         tableRowTypeIn(context, candidate, name.slice()) != null) break :blk candidate;
                 }
                 break :blk catalog.public_namespace;
@@ -14152,6 +14210,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (user_types.byName(.enum_type, namespace, name.slice(), context.snapshot) != null) return null;
             // Composite casts bind in any expression (composite lane).
             if (user_types.byName(.composite_type, namespace, name.slice(), context.snapshot) != null) return null;
+            // Base and shell types bind in any expression (round 4, ddl lane).
+            if (user_types.byName(.base_type, namespace, name.slice(), context.snapshot) != null) return null;
             if (user_types.userTypeNameTaken(namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;
             // A table's row type (B11 wave 6, records lane).
             if (tableRowTypeIn(context, namespace, name.slice()) != null) return null;
@@ -14600,6 +14660,16 @@ pub fn Binder(comptime config: types.Config) type {
                 supplied[position].typmod = value_node.typmod;
                 supplied[position].unknown = value_node.ty == .unknown;
                 supplied[position].nominal = value_node.nominal;
+                // Implicit user casts to base types (round 4, ddl lane).
+                if (valueTypeOid(value_node.ty, value_node.typmod)) |source| {
+                    var found: usize = 0;
+                    for (set.casts[0..set.casts_end]) |*cast| {
+                        if (found == supplied[position].implicit_to.len) break;
+                        if (!cast.live or !cast.stamp.visible(context.snapshot) or cast.source != source or !cast.applies('i')) continue;
+                        supplied[position].implicit_to[found] = cast.target;
+                        found += 1;
+                    }
+                }
             }
             var best: ?usize = null;
             var best_match: RC.Match = .{};
@@ -14791,7 +14861,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// implicitly to the value type (an untyped literal read as it), then
         /// CoerceToDomain for a domain (B11 wave 6, domain-routines lane).
         fn userArgument(context: *const Context, id: u16, typed: *const routine_types.ValueType) Error!u16 {
-            const identity = types.enumType(typed.ty) or typed.ty == .record or types.recordArray(typed.ty);
+            const identity = types.enumType(typed.ty) or typed.ty == .record or types.recordArray(typed.ty) or types.userBaseType(typed.ty);
             const converted = try convert(context, id, typed.ty, if (identity) typed.typmod else -1, .implicit);
             if (typed.domain == 0) return converted;
             // A value of the domain itself needs no second check.
