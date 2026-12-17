@@ -2399,7 +2399,57 @@ fn objectIdentities() !void {
     try run("DROP SCHEMA oi_s CASCADE");
 }
 
+/// sql_drop with pg_event_trigger_dropped_objects, ddl_command_end with
+/// pg_event_trigger_ddl_commands, and table_rewrite with its table and
+/// reason (event_trigger.c): the lists are the catalog's difference over
+/// the firing command.
+fn eventObjectLists() !void {
+    try run("CREATE TABLE evd_log (n INTEGER, object_type TEXT, schema_name TEXT, object_name TEXT, object_identity TEXT, address_names TEXT[], original BOOLEAN, normal BOOLEAN)");
+    try run("CREATE SEQUENCE evd_seq");
+    try run("CREATE FUNCTION evd_drop() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO evd_log SELECT nextval('evd_seq'), object_type, schema_name, object_name, object_identity, address_names, original, normal FROM pg_event_trigger_dropped_objects(); END $$");
+    try run("CREATE TABLE evd_cmd (n INTEGER, command_tag TEXT, object_type TEXT, object_identity TEXT)");
+    try run("CREATE FUNCTION evd_end() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO evd_cmd SELECT nextval('evd_seq'), command_tag, object_type, object_identity FROM pg_event_trigger_ddl_commands(); END $$");
+    try failsMessage("SELECT * FROM pg_event_trigger_dropped_objects()", error.ObjectNotInPrerequisiteState, "pg_event_trigger_dropped_objects() can only be called in a sql_drop event trigger function");
+    try failsMessage("SELECT * FROM pg_event_trigger_ddl_commands()", error.ObjectNotInPrerequisiteState, "pg_event_trigger_ddl_commands() can only be called in an event trigger function");
+    // pg_event_trigger_table_rewrite_oid / _reason are longer than this
+    // configuration's 32-byte names; the rewrite trigger below raises.
+    try run("CREATE EVENT TRIGGER evd_sql_drop ON sql_drop EXECUTE PROCEDURE evd_drop()");
+    try run("CREATE EVENT TRIGGER evd_ddl_end ON ddl_command_end WHEN TAG IN ('CREATE TABLE', 'CREATE SCHEMA', 'CREATE FUNCTION') EXECUTE PROCEDURE evd_end()");
+    try run("CREATE SCHEMA evd_s");
+    try run("CREATE TABLE evd_s.\"t two\" (a INTEGER)");
+    try run("CREATE FUNCTION evd_s.f(INTEGER) RETURNS INTEGER LANGUAGE sql AS 'SELECT $1'");
+    try run("CREATE TABLE evd_lone (a INTEGER)");
+    try expect("SELECT command_tag, object_type, object_identity FROM evd_cmd ORDER BY n", "CREATE SCHEMA|schema|evd_s;CREATE TABLE|table|evd_s.\"t two\";CREATE FUNCTION|function|evd_s.f(integer);CREATE TABLE|table|public.evd_lone");
+    // A drop of nothing fires no sql_drop.
+    try run("DROP TABLE IF EXISTS evd_missing");
+    try expect("SELECT count(*) FROM evd_log", "0");
+    try run("DROP TABLE evd_lone");
+    try expect("SELECT object_type, schema_name, object_name, object_identity, address_names, original, normal FROM evd_log ORDER BY n", "table|public|evd_lone|public.evd_lone|{public,evd_lone}|t|f;type|public|evd_lone|public.evd_lone|{public.evd_lone}|f|f;type|public|_evd_lone|public.evd_lone[]|{public.evd_lone[]}|f|f");
+    try run("DELETE FROM evd_log");
+    try run("DROP SCHEMA evd_s CASCADE");
+    try expect("SELECT object_type, object_name, object_identity, original, normal FROM evd_log ORDER BY n", "schema|evd_s|evd_s|t|f;table|t two|evd_s.\"t two\"|f|t;type|t two|evd_s.\"t two\"|f|f;type|_t two|evd_s.\"t two\"[]|f|f;function|NULL|evd_s.f(integer)|f|t");
+    try run("DROP EVENT TRIGGER evd_sql_drop");
+    try run("DROP EVENT TRIGGER evd_ddl_end");
+    // table_rewrite: ALTER COLUMN TYPE that rewrites rows, not widenings.
+    try run("CREATE TABLE evd_rw (id INTEGER, foo DOUBLE PRECISION, amount NUMERIC(10,4), label VARCHAR(10))");
+    try run("CREATE FUNCTION evd_no_rewrite() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'rewrite of %', tg_tag; END $$");
+    try run("CREATE EVENT TRIGGER evd_rewrite ON table_rewrite EXECUTE PROCEDURE evd_no_rewrite()");
+    try failsMessage("ALTER TABLE evd_rw ALTER COLUMN foo TYPE NUMERIC", error.RaiseException, "rewrite of ALTER TABLE");
+    try run("ALTER TABLE evd_rw ALTER COLUMN amount TYPE NUMERIC(12,4)");
+    try run("ALTER TABLE evd_rw ALTER COLUMN label TYPE VARCHAR(20)");
+    try run("ALTER TABLE evd_rw ALTER COLUMN label TYPE TEXT");
+    try run("ALTER TABLE evd_rw ADD COLUMN baz INTEGER DEFAULT 0");
+    try fails("ALTER TABLE evd_rw ALTER COLUMN amount TYPE NUMERIC(12,2)", error.RaiseException);
+    try run("DROP EVENT TRIGGER evd_rewrite");
+    try run("DROP TABLE evd_rw, evd_log, evd_cmd");
+    try run("DROP FUNCTION evd_drop()");
+    try run("DROP FUNCTION evd_end()");
+    try run("DROP FUNCTION evd_no_rewrite()");
+    try run("DROP SEQUENCE evd_seq");
+}
+
 pub fn main() !void {
+    try eventObjectLists();
     try objectIdentities();
     try viewPolicies();
     try objectDescriptions();

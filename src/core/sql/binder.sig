@@ -1367,7 +1367,10 @@ pub fn Binder(comptime config: types.Config) type {
             transition,
             // JSON set-returning functions and string_to_table (B11 wave
             // 7, functions lane): `function` is the json_set_call.
-            json_set };
+            json_set,
+            // pg_event_trigger_dropped_objects / ddl_commands: `function`
+            // is the call, its `integer` 0 / 1.
+            event_objects };
 
         /// A bound query block of the general engine (design §4.9). Its
         /// materialized rows are `width` cells: the `count` visible output
@@ -3744,6 +3747,8 @@ pub fn Binder(comptime config: types.Config) type {
                     try builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .record);
                     n.typmod = -1;
                 },
+                .pg_event_trigger_table_rewrite_oid => return builtinSignature(context, n, args[0..count], &[_]T{}, .oid),
+                .pg_event_trigger_table_rewrite_reason => return builtinSignature(context, n, args[0..count], &[_]T{}, .int4),
                 .pg_get_object_address => {
                     try builtinSignature(context, n, args[0..count], &[_]T{ .text, types.arrayType(.text).?, types.arrayType(.text).? }, .record);
                     n.typmod = -1;
@@ -15438,6 +15443,14 @@ pub fn Binder(comptime config: types.Config) type {
                 try bindSignature(context, call, &.{types.arrayType(.aclitem).?}, .oid, true);
                 series = .acl_explode;
                 ty = .oid;
+            } else if (context.dialect == .postgres and !call.name.quoted and (types.same(name.slice(), "pg_event_trigger_dropped_objects") or types.same(name.slice(), "pg_event_trigger_ddl_commands")) and
+                (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
+            {
+                if (call.star or call.distinct or call.c != none or call.order != none or call.b != none) return error.UndefinedFunction;
+                call.integer = @intFromBool(types.same(name.slice(), "pg_event_trigger_ddl_commands"));
+                call.ty = .record;
+                series = .event_objects;
+                ty = .oid;
             } else if (context.dialect == .postgres and types.same(name.slice(), "pg_options_to_table") and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
             {
@@ -15576,6 +15589,19 @@ pub fn Binder(comptime config: types.Config) type {
                     p.typmods[column] = -1;
                 }
                 p.count = names.len;
+            }
+            if (series == .event_objects) {
+                const dropped = [_]FB.RecordField{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 }, .{ .name = "original", .ty = .boolean }, .{ .name = "normal", .ty = .boolean }, .{ .name = "is_temporary", .ty = .boolean }, .{ .name = "object_type", .ty = .text }, .{ .name = "schema_name", .ty = .text }, .{ .name = "object_name", .ty = .text }, .{ .name = "object_identity", .ty = .text }, .{ .name = "address_names", .ty = comptime types.arrayType(.text).? }, .{ .name = "address_args", .ty = comptime types.arrayType(.text).? } };
+                const commands = [_]FB.RecordField{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 }, .{ .name = "command_tag", .ty = .text }, .{ .name = "object_type", .ty = .text }, .{ .name = "schema_name", .ty = .text }, .{ .name = "object_identity", .ty = .text }, .{ .name = "in_extension", .ty = .boolean }, .{ .name = "command", .ty = .text } };
+                const fields: []const FB.RecordField = if (context.node(item.function).integer == 0) &dropped else &commands;
+                try roomColumns(context, p, fields.len);
+                for (fields, 0..) |field, column| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
+                    p.names[column] = literalName(field.name);
+                    p.tys[column] = field.ty;
+                    p.typmods[column] = -1;
+                }
+                p.count = fields.len;
             }
             if (series == .options_to_table) {
                 try roomColumns(context, p, 2);

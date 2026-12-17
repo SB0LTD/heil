@@ -83,6 +83,8 @@ pub const Fn = enum(u8) {
     pg_describe_object,
     // Object identities (objectaddress.c): records.
     pg_identify_object, pg_identify_object_as_address, pg_get_object_address,
+    // table_rewrite event trigger state (event_trigger.c).
+    pg_event_trigger_table_rewrite_oid, pg_event_trigger_table_rewrite_reason,
     _,
 };
 
@@ -135,6 +137,8 @@ const entries = [_]Entry{
     .{ .name = "pg_identify_object", .f = .pg_identify_object },
     .{ .name = "pg_identify_object_as_address", .f = .pg_identify_object_as_address },
     .{ .name = "pg_get_object_address", .f = .pg_get_object_address },
+    .{ .name = "pg_event_trigger_table_rewrite_oid", .f = .pg_event_trigger_table_rewrite_oid },
+    .{ .name = "pg_event_trigger_table_rewrite_reason", .f = .pg_event_trigger_table_rewrite_reason },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -175,7 +179,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
-        .pg_settings_get_flags, .pg_describe_object, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address => 's',
+        .pg_settings_get_flags, .pg_describe_object, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
 }
@@ -724,7 +728,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             if (args.any_null or args.count != 3) return .null_value;
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
-            var buffer: [config.text_bytes]u8 = undefined;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
             var parts: [6][]const u8 = @splat("");
             var known = false;
             if (cells[0].integer >= 0 and cells[0].integer <= 0xffffffff and cells[1].integer >= 0 and cells[1].integer <= 0xffffffff) {
@@ -780,7 +784,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             if (args.any_null or args.count != 3) return .null_value;
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
             const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
-            var buffer: [config.text_bytes]u8 = undefined;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
             var length: usize = 2;
             const object_type = textOf(&cells[0]);
             if (object_type.len + 3 > buffer.len) return error.TextCapacity;
@@ -892,6 +896,14 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_identify_object => return identifyObject(ctx, n, false),
                 .pg_identify_object_as_address => return identifyObject(ctx, n, true),
                 .pg_get_object_address => return objectAddress(ctx, n),
+                .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+                    var buffer: [8]u8 = undefined;
+                    const which: u32 = @intFromBool(f == .pg_event_trigger_table_rewrite_reason);
+                    _ = (try text_fn(hook.ptr, .event_rewrite, 0, which, 0, &buffer)) orelse return .null_value;
+                    return .{ .integer = if (which == 0) std.mem.readInt(u32, buffer[0..4], .little) else std.mem.readInt(i32, buffer[0..4], .little) };
+                },
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),

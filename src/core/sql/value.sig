@@ -413,7 +413,12 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
     object_identity,
     // pg_get_object_address: the encoded input in `out` (its length as
     // the object argument), answered with classid, objid, objsubid.
-    object_address };
+    object_address,
+    // pg_event_trigger_dropped_objects (classid 0) / ddl_commands (1):
+    // row `object` of the firing command, null past the last.
+    event_object,
+    // pg_event_trigger_table_rewrite_oid (classid 0) / _reason (1).
+    event_rewrite };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,

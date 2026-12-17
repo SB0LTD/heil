@@ -1690,6 +1690,9 @@ pub fn Routines(comptime config: types.Config) type {
             /// FOUND's variable index.
             found: usize = 0,
             row_count: usize = 0,
+            /// An event trigger function's firing state (Database.EventState):
+            /// pg_event_trigger_dropped_objects and its siblings read it.
+            event: ?*const anyopaque = null,
             eframe: E.Frame = undefined,
 
             pub fn evalFrame(self: *Frame) *const E.Frame {

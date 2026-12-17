@@ -284,6 +284,9 @@ pub const StatementOptions = struct {
     /// statement per item and fires them once for the whole list.
     event_start: bool = true,
     event_end: bool = true,
+    /// The catalog before a DROP list's first item: sql_drop's dropped
+    /// objects and ddl_command_end's commands span the whole list.
+    event_before: ?storage.Snapshot = null,
 };
 
 /// Ends the running statement's transaction for a COMMIT / ROLLBACK inside a
@@ -7924,6 +7927,7 @@ pub fn Database(comptime config: Config) type {
             const head = source[0..list.head_end];
             const tail = source[list.tail_start..];
             var item_options = options;
+            if (item_options.event_before == null) item_options.event_before = self.routineSnapshot(slot, false);
             var started = false;
             var failure: ?Error = null;
             // An object named twice is dropped once: PostgreSQL collects the
@@ -18272,6 +18276,8 @@ pub fn Database(comptime config: Config) type {
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
                 .object_identity => return self.identifyObject(classoid, object, sub, snap, out),
                 .object_address => return self.objectAddress(object, snap, out),
+                .event_object => return self.eventObject(classoid, object, out),
+                .event_rewrite => return self.eventRewrite(classoid, out),
             };
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
@@ -18460,6 +18466,12 @@ pub fn Database(comptime config: Config) type {
         /// arguments (an empty schema or name is NULL); null for an object
         /// this catalog does not know.
         noinline fn identifyObject(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8) Error!?usize {
+            return self.identifyObjectAs(classoid, oid, sub, snap, out, false);
+        }
+
+        /// identifyObject; `raw_name` writes the name field unquoted
+        /// (pg_event_trigger_dropped_objects' object_name).
+        noinline fn identifyObjectAs(self: *Self, classoid: u32, oid: u32, sub: i32, snap: Snapshot, out: []u8, raw_name: bool) Error!?usize {
             var w: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             switch (classoid) {
                 CO.class_relation => {
@@ -18495,7 +18507,7 @@ pub fn Database(comptime config: Config) type {
                     identityEnd(&w);
                     w.add(schema);
                     identityEnd(&w);
-                    w.ident(identity.name);
+                    if (raw_name) w.add(identity.name) else w.ident(identity.name);
                     identityEnd(&w);
                     w.ident(schema);
                     w.add(".");
@@ -18512,6 +18524,7 @@ pub fn Database(comptime config: Config) type {
                         w.add("\x1f");
                         w.add(column);
                     }
+                    identityEnd(&w);
                     identityEnd(&w);
                 },
                 1255 => {
@@ -18577,12 +18590,50 @@ pub fn Database(comptime config: Config) type {
                             break true;
                         }
                     } else false;
+                    // A relation's row type and its array type.
+                    const row_relation = row_types.relationOfRowType(oid) orelse row_types.relationOfArrayType(oid);
+                    if (!found) if (row_relation) |relation| {
+                        var primary: Name = undefined;
+                        const identity = self.relationIdentity(relation, &primary) orelse return null;
+                        const schema_name = self.namespaceName(identity.namespace);
+                        const array = row_types.relationOfArrayType(oid) != null;
+                        w.add("type");
+                        identityEnd(&w);
+                        w.add(schema_name);
+                        identityEnd(&w);
+                        var type_name: [config.name_bytes + 1]u8 = undefined;
+                        var type_len: usize = 0;
+                        if (array) {
+                            type_name[0] = '_';
+                            type_len = 1;
+                        }
+                        const copied = @min(identity.name.len, type_name.len - type_len);
+                        @memcpy(type_name[type_len..][0..copied], identity.name[0..copied]);
+                        type_len += copied;
+                        if (raw_name) w.add(type_name[0..type_len]) else w.ident(type_name[0..type_len]);
+                        identityEnd(&w);
+                        const identity_at = w.len;
+                        w.ident(schema_name);
+                        w.add(".");
+                        w.ident(identity.name);
+                        if (array) w.add("[]");
+                        const identity_end = w.len;
+                        identityEnd(&w);
+                        var copy: [type_text_bytes]u8 = undefined;
+                        const length = @min(copy.len, identity_end - identity_at);
+                        @memcpy(copy[0..length], out[identity_at..][0..length]);
+                        w.add(copy[0..length]);
+                        identityEnd(&w);
+                        identityEnd(&w);
+                        if (w.shortened) return error.TextCapacity;
+                        return w.len;
+                    };
                     if (!found) typname = builtinTypname(oid) orelse return null;
                     w.add("type");
                     identityEnd(&w);
                     w.add(schema);
                     identityEnd(&w);
-                    w.ident(typname);
+                    if (raw_name) w.add(typname) else w.ident(typname);
                     identityEnd(&w);
                     const identity_at = w.len;
                     if (!try self.qualifiedTypeName(oid, &w)) return null;
@@ -18625,7 +18676,9 @@ pub fn Database(comptime config: Config) type {
                     w.add(noun);
                     identityEnd(&w);
                     identityEnd(&w);
-                    if (!large) w.ident(name);
+                    if (!large) {
+                        if (raw_name) w.add(name) else w.ident(name);
+                    }
                     identityEnd(&w);
                     if (large) w.add(name) else w.ident(name);
                     identityEnd(&w);
@@ -18805,7 +18858,7 @@ pub fn Database(comptime config: Config) type {
         /// (classid, objid, objsubid) of the object, written as three
         /// little-endian 32-bit words over the input in `out`.
         noinline fn objectAddress(self: *Self, input_len: u32, snap: Snapshot, out: []u8) Error!?usize {
-            var copy: [config.text_bytes]u8 = undefined;
+            var copy: [@max(config.text_bytes, 2048)]u8 = undefined;
             if (input_len > out.len or input_len > copy.len) return error.TextCapacity;
             @memcpy(copy[0..input_len], out[0..input_len]);
             const input = try AddressInput.decode(copy[0..input_len]);
@@ -24524,6 +24577,7 @@ pub fn Database(comptime config: Config) type {
             if (alter.command != .create_view) try self.checkNotInUse(alter.table);
             const source = &self.tables[alter.table];
             try checkPendingLatePrimary(source);
+            if (alter.command == .alter_table) try self.tableRewriteEvent(slot, alter, source, snap);
             var primary = false;
             for (alter.columns[0..alter.count]) |*column| primary = primary or column.primary_key;
             for (alter.constraints[0..alter.constraint_count]) |*constraint| primary = primary or constraint.kind == .primary;
@@ -31272,9 +31326,15 @@ pub fn Database(comptime config: Config) type {
             self.session.params = null;
             if (kind != null) {
                 const tag = self.eventTag(text, null);
-                if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap);
+                var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
+                if (tag != null) state.before = self.routineSnapshot(slot, false);
+                if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
                 try self.routineBody(slot, text, snap, self.routine_result orelse return error.UnsupportedStatement);
-                if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_end, name, self.routineSnapshot(slot, false));
+                if (tag) |name| {
+                    state.after = self.routineSnapshot(slot, false);
+                    if (ET.dropping(name)) try self.fireEventTriggers(slot, .sql_drop, name, state.after, &state);
+                    try self.fireEventTriggers(slot, .ddl_command_end, name, state.after, &state);
+                }
                 return 0;
             }
             var parsed = try P.parse(text, self.workspace.pool(), .standard);
@@ -31287,9 +31347,15 @@ pub fn Database(comptime config: Config) type {
             frame.variables.node_low = 0;
             frame.variables.node_high = self.workspace.pool().len;
             const tag = self.eventTag(text, &parsed);
-            if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap);
+            var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
+            if (tag != null) state.before = self.routineSnapshot(slot, false);
+            if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
             const rows = try self.subStatement(slot, text, &parsed, snap, capture, read_only, staging, portal);
-            if (tag) |name| try self.fireEventTriggers(slot, .ddl_command_end, name, self.routineSnapshot(slot, false));
+            if (tag) |name| {
+                state.after = self.routineSnapshot(slot, false);
+                if (ET.dropping(name)) try self.fireEventTriggers(slot, .sql_drop, name, state.after, &state);
+                try self.fireEventTriggers(slot, .ddl_command_end, name, state.after, &state);
+            }
             try self.deferredCheck(slot, start, true, true);
             return rows;
         }
@@ -33521,9 +33587,346 @@ pub fn Database(comptime config: Config) type {
         /// (EventTriggerDDLCommandStart / End).
         fn eventStatement(self: *Self, slot: u16, source: []const u8, parsed: *const A.Statement, routine: bool, snap: Snapshot, result: *Result, body_options: BodyOptions, options: StatementOptions) Error!void {
             const tag = if (options.mode == .standard and (options.event_start or options.event_end)) self.eventTag(source, if (routine) null else parsed) else null;
-            if (tag) |name| if (options.event_start and !options.@"resume") try self.fireEventTriggers(slot, .ddl_command_start, name, snap);
+            var state: EventState = .{ .event = .ddl_command_start, .tag = tag orelse "" };
+            // The statement's snapshot reads the catalog before its own writes.
+            if (tag != null) state.before = options.event_before orelse snap;
+            if (tag) |name| if (options.event_start and !options.@"resume") try self.fireEventTriggers(slot, .ddl_command_start, name, snap, &state);
             if (routine) try self.routineBody(slot, source, snap, result) else try self.body(slot, source, parsed, snap, result, body_options);
-            if (tag) |name| if (options.event_end) try self.fireEventTriggers(slot, .ddl_command_end, name, self.routineSnapshot(slot, false));
+            if (tag) |name| if (options.event_end) {
+                state.after = self.routineSnapshot(slot, false);
+                // sql_drop after a command that dropped objects (EventTriggerSQLDrop).
+                if (ET.dropping(name)) try self.fireEventTriggers(slot, .sql_drop, name, state.after, &state);
+                try self.fireEventTriggers(slot, .ddl_command_end, name, state.after, &state);
+            };
+        }
+
+        /// The firing state of an event trigger (EventTriggerQueryState):
+        /// the command's tag and the catalog before and after it, so its
+        /// dropped objects and its commands are read as the difference of
+        /// the two snapshots, and a table_rewrite's table and reason.
+        const EventState = struct {
+            event: ET.Event,
+            tag: []const u8,
+            before: Snapshot = .{ .csn = 0 },
+            after: Snapshot = .{ .csn = 0 },
+            rewrite_oid: u32 = 0,
+            rewrite_reason: i32 = 0,
+        };
+
+        /// One object of an event trigger's lists.
+        const EventHit = struct {
+            classid: u32,
+            objid: u32,
+            sub: i32 = 0,
+            original: bool = false,
+            normal: bool = false,
+            temporary: bool = false,
+            tag: []const u8 = "",
+        };
+
+        /// Walks a list to its `want`th object.
+        const EventCursor = struct {
+            want: usize,
+            seen: usize = 0,
+            hit: ?EventHit = null,
+
+            fn visit(self: *EventCursor, hit: EventHit) bool {
+                if (self.seen == self.want) {
+                    self.hit = hit;
+                    return true;
+                }
+                self.seen += 1;
+                return false;
+            }
+        };
+
+        /// The state of the event trigger function running now, if any.
+        fn currentEvent(self: *const Self) ?*const EventState {
+            const frame = self.routine_frame orelse return null;
+            const state = frame.event orelse return null;
+            return @ptrCast(@alignCast(state));
+        }
+
+        noinline fn eventProtocol(self: *Self, function: []const u8, what: []const u8) Error {
+            return self.raiseWith(error.ObjectNotInPrerequisiteState).message("{s} can only be called in {s}", .{ function, what }).state("39P03").raise();
+        }
+
+        /// pg_event_trigger_dropped_objects (which 0) and
+        /// pg_event_trigger_ddl_commands (which 1): row `index`.
+        noinline fn eventObject(self: *Self, which: u32, index: u32, out: []u8) Error!?usize {
+            const state = self.currentEvent();
+            if (which == 0) {
+                if (state == null or state.?.event != .sql_drop) return self.eventProtocol("pg_event_trigger_dropped_objects()", "a sql_drop event trigger function");
+            } else {
+                if (state == null) return self.eventProtocol("pg_event_trigger_ddl_commands()", "an event trigger function");
+                if (state.?.event != .ddl_command_end) return null;
+            }
+            return self.eventObjectOf(state.?, which, index, out);
+        }
+
+        /// pg_event_trigger_table_rewrite_oid (which 0) / _reason (1).
+        noinline fn eventRewrite(self: *Self, which: u32, out: []u8) Error!?usize {
+            const state = self.currentEvent();
+            if (state == null or state.?.event != .table_rewrite)
+                return self.eventProtocol(if (which == 0) "pg_event_trigger_table_rewrite_oid()" else "pg_event_trigger_table_rewrite_reason()", "a table_rewrite event trigger function");
+            if (out.len < 4) return error.TextCapacity;
+            if (which == 0) std.mem.writeInt(u32, out[0..4], state.?.rewrite_oid, .little) else std.mem.writeInt(i32, out[0..4], state.?.rewrite_reason, .little);
+            return 4;
+        }
+
+        /// Row `index` of a list: classid, objid, objsubid (12 bytes), the
+        /// flags byte (original, normal, temporary), the identity fields
+        /// and, for commands, the command tag.
+        noinline fn eventObjectOf(self: *Self, state: *const EventState, which: u32, index: u32, out: []u8) Error!?usize {
+            var cursor: EventCursor = .{ .want = index };
+            if (which == 0) try self.walkDropped(state, &cursor) else try self.walkCommands(state, &cursor);
+            const hit = cursor.hit orelse return null;
+            if (out.len < 13) return error.TextCapacity;
+            std.mem.writeInt(u32, out[0..4], hit.classid, .little);
+            std.mem.writeInt(u32, out[4..8], hit.objid, .little);
+            std.mem.writeInt(i32, out[8..12], hit.sub, .little);
+            out[12] = @as(u8, @intFromBool(hit.original)) | (@as(u8, @intFromBool(hit.normal)) << 1) | (@as(u8, @intFromBool(hit.temporary)) << 2);
+            // Dropped objects are read as they were before the command.
+            const snap = if (which == 0) state.before else state.after;
+            const saved = self.seq_snap;
+            self.seq_snap = snap;
+            defer self.seq_snap = saved;
+            var length: usize = 13;
+            if (try self.identifyObjectAs(hit.classid, hit.objid, hit.sub, snap, out[13..], which == 0)) |written| {
+                length += written;
+            } else {
+                // Unknown now: type only, the rest NULL.
+                const fallback = "\x00\x00\x00\x00\x00\x00";
+                if (length + fallback.len > out.len) return error.TextCapacity;
+                @memcpy(out[length..][0..fallback.len], fallback);
+                length += fallback.len;
+            }
+            if (which == 1) {
+                if (length + hit.tag.len + 1 > out.len) return error.TextCapacity;
+                @memcpy(out[length..][0..hit.tag.len], hit.tag);
+                length += hit.tag.len;
+                out[length] = 0;
+                length += 1;
+            }
+            return length;
+        }
+
+        fn relationOfFound(self: *const Self, found: K.Found) struct { oid: u32, namespace: u32, relkind: u8 } {
+            if (found.kind == 'S') {
+                const seq = &self.seqs[found.slot];
+                return .{ .oid = seq.oid, .namespace = seq.namespace, .relkind = 'S' };
+            }
+            const table = &self.tables[found.slot];
+            return .{ .oid = table.oid, .namespace = table.namespace, .relkind = table.relkind };
+        }
+
+        /// A dropped relation, then its row types, indexes, triggers,
+        /// rules and policies (dependents of an automatic kind).
+        fn visitDroppedRelation(self: *Self, state: *const EventState, found: K.Found, original: bool, normal: bool, cursor: *EventCursor) bool {
+            const relation = self.relationOfFound(found);
+            const temporary = self.temporaryNamespace(relation.namespace);
+            if (cursor.visit(.{ .classid = CO.class_relation, .objid = relation.oid, .original = original, .normal = normal, .temporary = temporary })) return true;
+            if (row_types.hasRowType(relation.relkind)) {
+                if (cursor.visit(.{ .classid = 1247, .objid = row_types.rowTypeOf(relation.oid), .temporary = temporary })) return true;
+                if (cursor.visit(.{ .classid = 1247, .objid = row_types.arrayTypeOf(relation.oid), .temporary = temporary })) return true;
+            }
+            if (found.kind != 'S') {
+                var entries = IndexEntries.init(&self.tables[found.slot]);
+                while (entries.next()) |entry| {
+                    if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .temporary = temporary })) return true;
+                }
+            }
+            for (&self.objects.triggers) |*item| {
+                if (item.oid != 0 and item.table_oid == relation.oid and item.stamp.visible(state.before) and !item.stamp.visible(state.after) and
+                    cursor.visit(.{ .classid = 2620, .objid = item.oid, .temporary = temporary })) return true;
+            }
+            for (&self.objects.rules) |*item| {
+                if (item.oid != 0 and item.table_oid == relation.oid and item.stamp.visible(state.before) and !item.stamp.visible(state.after) and
+                    cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .temporary = temporary })) return true;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .policy and o.target == relation.oid and O.visible(o, state.before) and !O.visible(o, state.after) and
+                    cursor.visit(.{ .classid = CO.class_policy, .objid = o.oid, .temporary = temporary })) return true;
+            }
+            return false;
+        }
+
+        /// The catalog class of a catalog object kind with an identity.
+        fn eventObjectClass(kind: CO.Kind) ?u32 {
+            return switch (kind) {
+                .event_trigger => ET.class_oid,
+                .fdw => CO.class_fdw,
+                .server => CO.class_server,
+                .publication => CO.class_publication,
+                .extension => 3079,
+                .collation => CO.class_collation,
+                .domain, .enum_type, .composite_type, .range_type, .multirange_type => 1247,
+                else => null,
+            };
+        }
+
+        /// The objects a command dropped (pg_event_trigger_dropped_objects):
+        /// each dropped schema then the objects in it, then the other
+        /// dropped relations, routines, catalog objects, triggers and
+        /// rules, as visible before the command and not after it.
+        noinline fn walkDropped(self: *Self, state: *const EventState, cursor: *EventCursor) Error!void {
+            var dropped: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.relationDiff(state.before, state.after, false, &dropped);
+            const schemas = dropped[0..count];
+            for (schemas) |schema| {
+                if (schema.kind != 'n') continue;
+                const namespace: u32 = @intCast(schema.slot);
+                if (cursor.visit(.{ .classid = CO.class_namespace, .objid = namespace, .original = true, .temporary = self.temporaryNamespace(namespace) })) return;
+                for (schemas) |found| {
+                    if (found.kind == 'n' or self.relationOfFound(found).namespace != namespace) continue;
+                    if (self.visitDroppedRelation(state, found, false, true, cursor)) return;
+                }
+                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                    if (routine.oid == 0 or routine.namespace != namespace or !routine.stamp.visible(state.before) or routine.stamp.visible(state.after)) continue;
+                    if (cursor.visit(.{ .classid = 1255, .objid = routine.oid, .normal = true })) return;
+                }
+                for (&self.catalog_objects.items) |*o| {
+                    if (!CO.userType(o.kind) or o.target != namespace or !O.visible(o, state.before) or O.visible(o, state.after)) continue;
+                    if (cursor.visit(.{ .classid = 1247, .objid = o.oid, .normal = true })) return;
+                    if (cursor.visit(.{ .classid = 1247, .objid = o.oid + 1 })) return;
+                }
+            }
+            const inDropped = struct {
+                fn check(list: []const K.Found, namespace: u32) bool {
+                    for (list) |found| if (found.kind == 'n' and found.slot == namespace) return true;
+                    return false;
+                }
+            }.check;
+            for (schemas) |found| {
+                if (found.kind == 'n' or inDropped(schemas, self.relationOfFound(found).namespace)) continue;
+                if (self.visitDroppedRelation(state, found, true, false, cursor)) return;
+            }
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (routine.oid == 0 or inDropped(schemas, routine.namespace) or !routine.stamp.visible(state.before) or routine.stamp.visible(state.after)) continue;
+                if (cursor.visit(.{ .classid = 1255, .objid = routine.oid, .original = true, .temporary = self.temporaryNamespace(routine.namespace) })) return;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                const class = eventObjectClass(o.kind) orelse continue;
+                if (!O.visible(o, state.before) or O.visible(o, state.after)) continue;
+                if (class == 1247 and inDropped(schemas, o.target)) continue;
+                if (cursor.visit(.{ .classid = class, .objid = o.oid, .original = true })) return;
+                if (class == 1247 and cursor.visit(.{ .classid = 1247, .objid = o.oid + 1 })) return;
+            }
+            // Policies, triggers and rules of relations that remain.
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .policy or !O.visible(o, state.before) or O.visible(o, state.after) or self.visibleTableSlot(o.target, state.after) == null) continue;
+                if (cursor.visit(.{ .classid = CO.class_policy, .objid = o.oid, .original = true })) return;
+            }
+            for (&self.objects.triggers) |*item| {
+                if (item.oid == 0 or !item.stamp.visible(state.before) or item.stamp.visible(state.after) or self.visibleTableSlot(item.table_oid, state.after) == null) continue;
+                if (cursor.visit(.{ .classid = 2620, .objid = item.oid, .original = true })) return;
+            }
+            for (&self.objects.rules) |*item| {
+                if (item.oid == 0 or !item.stamp.visible(state.before) or item.stamp.visible(state.after) or self.visibleTableSlot(item.table_oid, state.after) == null) continue;
+                if (cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .original = true })) return;
+            }
+        }
+
+        /// The objects a command created or changed
+        /// (pg_event_trigger_ddl_commands at ddl_command_end): schemas and
+        /// relations (a new table's indexes and sequences under their own
+        /// CREATE tags), routines and catalog objects with versions the
+        /// command wrote.
+        noinline fn walkCommands(self: *Self, state: *const EventState, cursor: *EventCursor) Error!void {
+            var changed: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.relationDiff(state.after, state.before, true, &changed);
+            const creating = state.tag.len > 7 and types.same(state.tag[0..7], "CREATE ");
+            for (changed[0..count]) |found| {
+                if (found.kind != 'n') continue;
+                if (cursor.visit(.{ .classid = CO.class_namespace, .objid = @intCast(found.slot), .tag = state.tag })) return;
+            }
+            // Owned sequences first, as CREATE TABLE creates them first.
+            for ([_]bool{ true, false }) |sequences| for (changed[0..count]) |found| {
+                if (found.kind == 'n' or (found.kind == 'S') != sequences) continue;
+                const relation = self.relationOfFound(found);
+                const tag: []const u8 = if (creating and found.kind == 'S' and !types.same(state.tag, "CREATE SEQUENCE")) "CREATE SEQUENCE" else state.tag;
+                if (cursor.visit(.{ .classid = CO.class_relation, .objid = relation.oid, .tag = tag })) return;
+                if (found.kind == 'S' or !creating or types.same(state.tag, "CREATE INDEX")) continue;
+                var entries = IndexEntries.init(&self.tables[found.slot]);
+                while (entries.next()) |entry| {
+                    if (cursor.visit(.{ .classid = CO.class_relation, .objid = entry.oid, .tag = "CREATE INDEX" })) return;
+                }
+            };
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (routine.oid == 0 or !routine.stamp.visible(state.after) or routine.stamp.visible(state.before)) continue;
+                if (cursor.visit(.{ .classid = 1255, .objid = routine.oid, .tag = state.tag })) return;
+            }
+            for (&self.catalog_objects.items) |*o| {
+                const class = eventObjectClass(o.kind) orelse (if (o.kind == .policy) CO.class_policy else continue);
+                if (!O.visible(o, state.after) or O.visible(o, state.before)) continue;
+                if (cursor.visit(.{ .classid = class, .objid = o.oid, .tag = state.tag })) return;
+            }
+            for (&self.objects.triggers) |*item| {
+                if (item.oid == 0 or !item.stamp.visible(state.after) or item.stamp.visible(state.before)) continue;
+                if (cursor.visit(.{ .classid = 2620, .objid = item.oid, .tag = state.tag })) return;
+            }
+            for (&self.objects.rules) |*item| {
+                if (item.oid == 0 or !item.stamp.visible(state.after) or item.stamp.visible(state.before)) continue;
+                if (cursor.visit(.{ .classid = CO.class_rewrite, .objid = item.oid, .tag = state.tag })) return;
+            }
+        }
+
+        /// ATColumnChangeRequiresRewrite for a column retyped without
+        /// USING: same-type typmod widenings (numeric precision at the
+        /// same scale, varchar / varbit length, temporal precision), the
+        /// binary-coercible varchar -> text and text -> varchar, and
+        /// timestamp <-> timestamptz under a UTC session zone keep the
+        /// stored values.
+        fn typeChangeRewrites(self: *const Self, old: types.DataType, old_mod: i32, new: types.DataType, new_mod: i32) bool {
+            if (old == new) {
+                if (old_mod == new_mod) return false;
+                return switch (old) {
+                    .numeric => blk: {
+                        if (new_mod == -1) break :blk false;
+                        if (old_mod == -1) break :blk true;
+                        const old_precision = (old_mod - 4) >> 16;
+                        const old_scale = (old_mod - 4) & 0xffff;
+                        const new_precision = (new_mod - 4) >> 16;
+                        const new_scale = (new_mod - 4) & 0xffff;
+                        break :blk !(new_scale == old_scale and new_precision >= old_precision);
+                    },
+                    .varchar, .varbit, .timestamp, .timestamptz, .time, .timetz, .interval => !(new_mod == -1 or (old_mod != -1 and new_mod >= old_mod)),
+                    else => true,
+                };
+            }
+            if (old == .varchar and new == .text) return false;
+            if (old == .text and new == .varchar and new_mod == -1) return false;
+            if ((old == .timestamp and new == .timestamptz) or (old == .timestamptz and new == .timestamp)) {
+                const zone = &self.session.zone;
+                return !(zone.kind == .utc or (zone.kind == .fixed and zone.offset == 0));
+            }
+            return true;
+        }
+
+        /// table_rewrite before ALTER TABLE rewrites a table's rows
+        /// (reason AT_REWRITE_COLUMN_REWRITE = 4), when some table_rewrite
+        /// trigger exists.
+        noinline fn tableRewriteEvent(self: *Self, slot: u16, alter: *const B.AlterTable, source: *const S.Table, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return;
+            const any = for (&self.catalog_objects.items) |*o| {
+                if (o.used and o.kind == .event_trigger and ET.flagsEvent(o.flags) == .table_rewrite) break true;
+            } else false;
+            if (!any) return;
+            var reason: i32 = 0;
+            for (alter.rewrites[0..alter.count], 0..) |id, column| {
+                if (id == ast.none) continue;
+                const origin = alter.sources[column];
+                if (alter.rewrite_spans[column].len != 0 or origin == S.added_column or origin >= source.column_count) {
+                    reason |= 4;
+                    continue;
+                }
+                const old = &source.columns[origin];
+                const new = &alter.columns[column];
+                if (self.typeChangeRewrites(old.data_type, old.typmod, new.data_type, new.typmod)) reason |= 4;
+            }
+            if (reason == 0) return;
+            var state: EventState = .{ .event = .table_rewrite, .tag = "ALTER TABLE", .before = snap, .after = snap, .rewrite_oid = source.oid, .rewrite_reason = reason };
+            try self.fireEventTriggers(slot, .table_rewrite, "ALTER TABLE", snap, &state);
         }
 
         /// The command tag of a DDL statement when some event trigger
@@ -33552,7 +33955,7 @@ pub fn Database(comptime config: Config) type {
         /// as EventTriggerCommonSetup: none with event_triggers off;
         /// session_replication_role replica fires REPLICA and ALWAYS ones,
         /// otherwise ORIGIN and ALWAYS ones.
-        noinline fn fireEventTriggers(self: *Self, slot: u16, event: ET.Event, tag: []const u8, snap: Snapshot) Error!void {
+        noinline fn fireEventTriggers(self: *Self, slot: u16, event: ET.Event, tag: []const u8, snap: Snapshot, state: *EventState) Error!void {
             _ = slot;
             const enabled_text = self.knownSettingText("event_triggers");
             if (enabled_text.len != 0 and (enabled_text[0] == 'f' or enabled_text[0] == 'F' or enabled_text[0] == 'n' or enabled_text[0] == 'N' or enabled_text[0] == '0' or
@@ -33574,14 +33977,20 @@ pub fn Database(comptime config: Config) type {
                 count += 1;
             }
             if (count == 0) return;
+            state.event = event;
+            // sql_drop fires only when the command dropped something.
+            if (event == .sql_drop) {
+                var probe: [@max(config.text_bytes, 2048)]u8 = undefined;
+                if ((try self.eventObjectOf(state, 0, 0, &probe)) == null) return;
+            }
             const saved_outcome = self.outcome;
             defer self.outcome = saved_outcome;
-            for (chosen[0..count]) |index| try self.callEventTrigger(self.catalog_objects.items[index].grantee, event, tag, snap);
+            for (chosen[0..count]) |index| try self.callEventTrigger(self.catalog_objects.items[index].grantee, event, tag, snap, state);
         }
 
         /// Runs an event trigger's function with TG_EVENT and TG_TAG; its
         /// statements run nested in the firing command.
-        fn callEventTrigger(self: *Self, function_oid: u32, event: ET.Event, tag: []const u8, snap: Snapshot) Error!void {
+        fn callEventTrigger(self: *Self, function_oid: u32, event: ET.Event, tag: []const u8, snap: Snapshot, state: *const EventState) Error!void {
             try stack_guard.check();
             const function = self.objects.routineByOid(function_oid, snap) orelse return error.UndefinedFunction;
             const routine = &self.objects.routines[function];
@@ -33602,6 +34011,7 @@ pub fn Database(comptime config: Config) type {
             const first = frame.found + 1;
             frame.cells[first] = textValue(ET.eventName(event));
             frame.cells[first + 1] = textValue(tag);
+            frame.event = state;
             var interpreter: Interp = .{ .host = self, .source = routine.body.slice(), .frame = &frame, .purpose = .function, .void_result = true, .routine_index = function, .routine_oid = routine.oid };
             try interpreter.execute(.run);
         }
