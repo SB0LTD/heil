@@ -31558,7 +31558,12 @@ pub fn Database(comptime config: Config) type {
                         for (constraint.keyColumns(), constraint.refColumns()) |column, key| {
                             if (updated[column] == .null_value or V.compare(&updated[column], &old[key]) != 0) still = false;
                         }
-                        if (still) return error.ForeignKeyViolation;
+                        // ri_setdefault's ri_restrict: the key is still
+                        // referenced (round 6 ddl: PostgreSQL's report).
+                        if (still) {
+                            const referenced = self.visibleTableSlot(constraint.ref_oid, snap) orelse return error.ForeignKeyViolation;
+                            return self.referencedViolation(&self.tables[referenced], child, constraint, old, false);
+                        }
                         var prior_row: E.Row = undefined;
                         S.copyVersionRow(child, goal, &prior_row);
                         if (!try self.referentialRow(child_index, tg.tg_update, &updated, &prior_row, goal, snap)) continue;

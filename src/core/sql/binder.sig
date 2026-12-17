@@ -23272,6 +23272,13 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn bindAlter(context: *const Context, alter: *const Ast.AlterTable, bound: *Bound) Error!void {
             const wanted = toName(context, alter.table.name);
+            // A pg_catalog relation (pg_catalog is searched first):
+            // RangeVarCallbackForAlterRelation's 42501 without
+            // allow_system_table_mods (round 6 ddl).
+            if (context.family_target == null) if (viewOf(context, alter.table.schema, alter.table.name)) |view| {
+                if (std.mem.startsWith(u8, @tagName(view), "pg_"))
+                    return fail(context, error.InsufficientPrivilege).message("permission denied: \"{s}\" is a system catalog", .{wanted.slice()}).raise();
+            };
             const namespace = relationPathNamespace(context, alter.table.schema, alter.table.name) catch |err| {
                 if (err == error.UndefinedSchema or err == error.TableNotFound) {
                     const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
