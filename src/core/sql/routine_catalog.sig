@@ -227,6 +227,10 @@ const internal_routines = [_]Internal{
     .{ .symbol = "numeric_smaller", .body = "SELECT least($1, $2)" },
     // Round 2 (routines lane): CREATE OPERATOR's factorial.
     .{ .symbol = "numeric_fac", .body = "SELECT factorial($1)" },
+    // geo_selfuncs.c: the geometric estimators' constant selectivities.
+    .{ .symbol = "contsel", .body = "SELECT 0.001::float8" },       .{ .symbol = "contjoinsel", .body = "SELECT 0.001::float8" },
+    .{ .symbol = "areasel", .body = "SELECT 0.005::float8" },       .{ .symbol = "areajoinsel", .body = "SELECT 0.005::float8" },
+    .{ .symbol = "positionsel", .body = "SELECT 0.1::float8" },     .{ .symbol = "positionjoinsel", .body = "SELECT 0.1::float8" },
     .{ .symbol = "texteq", .body = "SELECT $1 = $2" },          .{ .symbol = "textne", .body = "SELECT $1 <> $2" },
     .{ .symbol = "booleq", .body = "SELECT $1 = $2" },          .{ .symbol = "boolne", .body = "SELECT $1 <> $2" },
     .{ .symbol = "text_lt", .body = "SELECT $1 < $2" },         .{ .symbol = "text_le", .body = "SELECT $1 <= $2" },

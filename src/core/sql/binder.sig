@@ -8235,16 +8235,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// Binds a column's DEFAULT or generation text (its own source) into
         /// the statement pool; generation expressions see the row (relation 0).
         pub fn generatedColumnDependencies(context: *const Context, table: usize) Error![config.columns]bool {
-            const start = context.pool.len;
-            defer context.pool.len = start;
-            const id = try P.parseExpression(context.source, context.pool);
-            const scope = tableScope(context, table);
-            try typeExpr(context, &scope, id);
-            var columns: [config.columns]bool = @splat(false);
-            for (context.pool.nodes[start..context.pool.len]) |node| {
-                if (node.kind == .column and node.ty != .unknown and node.column < columns.len) columns[node.column] = true;
-            }
-            return columns;
+            // The column references as written: binding again would look
+            // functions up on the reader's search path, where the ones the
+            // expression calls need not be found.
+            const entry = &context.tables[table];
+            return textColumns(context, context.source, entry.columns[0..entry.column_count]);
         }
 
         fn storedSource(table: usize, column: usize) i64 {
@@ -8264,7 +8259,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (row_table) |table| {
                 try generatedReferences(&sub, assigned, table);
                 try simplifyGenerated(&sub, assigned);
-                if (!immutableGenerated(&sub, assigned)) return error.InvalidObjectDefinition;
+                if (!immutableGenerated(&sub, assigned)) return fail(context, error.InvalidObjectDefinition).message("generation expression is not immutable", .{}).raise();
             }
             // Store an index, never a pointer into temporary CREATE metadata.
             for (context.pool.nodes[start..context.pool.len]) |*n| {
@@ -8289,7 +8284,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn generatedSubqueries(context: *const Context, id: u16) Error!void {
             if (id == none) return;
             const n = context.node(id);
-            switch (n.kind) { .scalar_subquery, .exists_subquery, .in_subquery => return error.UnsupportedStatement, else => {} }
+            switch (n.kind) { .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement).message("cannot use subquery in column generation expression", .{}).raise(), else => {} }
             try generatedSubqueries(context, n.a);
             try generatedSubqueries(context, n.c);
             if (listOwner(n.kind)) {
@@ -8301,7 +8296,12 @@ pub fn Binder(comptime config: types.Config) type {
         fn generatedReferences(context: *const Context, id: u16, table: usize) Error!void {
             if (id == none) return;
             const n = context.node(id);
-            if (n.kind == .column and n.level == 0 and n.relation == 0 and context.tables[table].columns[n.column].default_kind == .generated) return error.InvalidObjectDefinition;
+            // transformColumnRef / check_nested_generated (42P17).
+            if (n.kind == .row_constructor and n.star and n.level == 0) return fail(context, error.InvalidObjectDefinition).message("cannot use whole-row variable in column generation expression", .{})
+                .detail("This would cause the generated column to depend on its own value.", .{}).raise();
+            if (n.kind == .column and n.level == 0 and n.relation == 0 and context.tables[table].columns[n.column].default_kind == .generated)
+                return fail(context, error.InvalidObjectDefinition).message("cannot use generated column \"{s}\" in column generation expression", .{context.tables[table].columns[n.column].name.slice()})
+                    .detail("A generated column cannot reference another generated column.", .{}).raise();
             try generatedReferences(context, n.a, table);
             try generatedReferences(context, n.c, table);
             if (listOwner(n.kind)) {
@@ -21306,12 +21306,15 @@ pub fn Binder(comptime config: types.Config) type {
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // "cannot specify USING when altering type of generated column" (42611).
-            if (column.default_kind == .generated and change.using.len != 0) return error.InvalidColumnDefinition;
+            if (column.default_kind == .generated and change.using.len != 0)
+                return fail(context, error.InvalidColumnDefinition).message("cannot specify USING when altering type of generated column", .{})
+                    .detail("Column \"{s}\" is a generated column.", .{column_name}).raise();
             // "cannot alter type of a column used by a generated column" (0A000).
             for (out.columns[0..out.count], 0..) |*other, at| {
                 if (at == position or other.default_kind != .generated) continue;
                 const seen = try textColumns(context, other.expression.slice(), out.columns[0..out.count]);
-                if (seen[position]) return error.UnsupportedStatement;
+                if (seen[position]) return fail(context, error.UnsupportedStatement).message("cannot alter type of a column used by a generated column", .{})
+                    .detail("Column \"{s}\" is used by generated column \"{s}\".", .{ column_name, other.name.slice() }).raise();
             }
             var definition: Ast.ColumnDef = .{ .type_name = change.type_name, .typmod = change.typmod, .user_type = change.user_type, .user_type_schema = change.user_type_schema, .user_array = change.user_array };
             var target = column.*;
@@ -21501,6 +21504,12 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 at += 1;
             }
+            // A partitioned table's key columns after it move down (a key
+            // column itself is refused before).
+            const partition = &out.extras.partition;
+            for (partition.keys[0..partition.key_count]) |*key| if (key.* != S.expression_key and key.* > position) {
+                key.* -= 1;
+            };
             var column = position;
             while (column + 1 < out.count) : (column += 1) {
                 out.columns[column] = out.columns[column + 1];
@@ -21677,7 +21686,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A partitioned table takes ALTER COLUMN TYPE (it recurses into
             // its partitions); other changes keep their relkind check.
             var type_only = alter.actions.len != 0;
-            for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and (action.* == .alter_type or action.* == .add_column or action.* == .rename_column);
+            for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and (action.* == .alter_type or action.* == .add_column or action.* == .rename_column or action.* == .drop_column);
             var only_legacy_options = true;
             var sets_defaults = alter.actions.len != 0;
             var has_legacy_options = false;

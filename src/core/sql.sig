@@ -36471,6 +36471,16 @@ pub fn Database(comptime config: Config) type {
                     // only as an output column) (42P13).
                     if (resolved.language == 0) if (sqlPseudoArgument(&arg.user_type, R.outputMode(arg.mode))) |shown|
                         return self.raiseWith(error.InvalidFunctionDefinition).message("SQL functions cannot have arguments of type {s}", .{shown}).raise();
+                    // A LANGUAGE internal function takes `internal` (a
+                    // selectivity estimator's planner arguments).
+                    if (resolved.language == R.internal_language and !arg.user_type.array and types.same(arg.user_type.name.slice(), "internal") and
+                        (!arg.user_type.has_schema or types.same(arg.user_type.schema.slice(), "pg_catalog")))
+                    {
+                        arg.oid = 2281;
+                        arg.typmod = -1;
+                        arg.user_type = .{};
+                        continue;
+                    }
                     return error.UndefinedObject;
                 };
                 // interpret_function_parameter_list: USAGE on the type.
@@ -37157,7 +37167,11 @@ pub fn Database(comptime config: Config) type {
                 // FUNCTION accepts one (DROP refuses it).
                 if (drop.aggregate) {
                     if (kind != 'a') return self.notAggregate(drop);
-                } else if (!drop.any_kind and (kind == 'p') != drop.procedure) return error.WrongObjectType;
+                } else if (!drop.any_kind and (kind == 'p') != drop.procedure) {
+                    // LookupFuncWithArgs (42809).
+                    var text: [2 * type_text_bytes]u8 = undefined;
+                    return self.raiseWith(error.WrongObjectType).message("{s} is not a {s}", .{ self.procedureTextSpaced(&self.objects.routines[index], &text), if (drop.procedure) "procedure" else "function" }).raise();
+                }
             }
             return found;
         }
@@ -37572,6 +37586,47 @@ pub fn Database(comptime config: Config) type {
 
         /// CALL: the visible procedure whose parameters accept the
         /// arguments (42809 when only a function matches), then its body.
+        fn builtinAggregateName(name: []const u8) bool {
+            for ([_][]const u8{ "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "array_agg", "string_agg", "json_agg", "jsonb_agg", "stddev", "variance" }) |aggregate| {
+                if (types.same(name, aggregate)) return true;
+            }
+            return false;
+        }
+
+        /// ExecuteCallStmt's lookup failures (LookupFuncName /
+        /// func_get_detail): no procedure takes the arguments (42883), or
+        /// a function does (42809).
+        noinline fn callMissing(self: *Self, source: []const u8, call: *const R.Call, args: []const Argument, function: bool) Error {
+            _ = self.raiseWith(if (function) error.WrongObjectType else error.UndefinedFunction);
+            const report = &self.messages;
+            if (!function) report.print(.message, "procedure ", .{}) else report.print(.message, "", .{});
+            if (call.has_schema) report.appendPrint(.message, "{s}.", .{call.schema.slice()});
+            report.append(.message, call.name.slice());
+            report.append(.message, "(");
+            for (args, 0..) |arg, position| {
+                if (position != 0) report.append(.message, ", ");
+                if (call.names[position].len != 0) report.appendPrint(.message, "{s} => ", .{call.names[position].slice()});
+                if (arg.unknown) {
+                    report.append(.message, "unknown");
+                    continue;
+                }
+                var type_name: [type_text_bytes]u8 = undefined;
+                const oid = if (arg.nominal != 0) arg.nominal else types.typeOid(types.dataTypeOf(arg.ty));
+                report.append(.message, self.aggregateTypeName(oid, &type_name));
+            }
+            report.append(.message, if (function) ") is not a procedure" else ") does not exist");
+            // The callee's name follows CALL.
+            var at: usize = 0;
+            while (at < source.len and std.ascii.isWhitespace(source[at])) at += 1;
+            if (at + 4 <= source.len and std.ascii.eqlIgnoreCase(source[at..][0..4], "call")) at += 4;
+            while (at < source.len and std.ascii.isWhitespace(source[at])) at += 1;
+            if (function) {
+                report.print(.hint, "To call a function, use SELECT.", .{});
+            } else report.print(.hint, "No procedure matches the given name and argument types. You might need to add explicit type casts.", .{});
+            report.at(at);
+            return if (function) error.WrongObjectType else error.UndefinedFunction;
+        }
+
         noinline fn callProcedure(self: *Self, slot: u16, source: []const u8, call: *const R.Call, snap: Snapshot) Error!void {
             _ = slot;
             var path: [routine_path_capacity]u32 = undefined;
@@ -37610,7 +37665,13 @@ pub fn Database(comptime config: Config) type {
                     ambiguous = false;
                 } else if (!RC.betterMatch(&best_match, &candidate)) ambiguous = true;
             }
-            const chosen = best orelse return if (function) error.WrongObjectType else error.UndefinedFunction;
+            const chosen = best orelse {
+                // A built-in function or aggregate of that name is no
+                // procedure either.
+                const catalog_named = !call.has_schema or types.same(call.schema.slice(), "pg_catalog");
+                if (!function and catalog_named) function = binder_module.builtinFunction(name) != .none or builtinAggregateName(name);
+                return self.callMissing(source, call, args[0..call.arg_count], function);
+            };
             if (ambiguous) return error.AmbiguousFunction;
             const routine = &self.objects.routines[chosen];
             if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);

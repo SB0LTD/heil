@@ -1842,6 +1842,12 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
         }
     }
     if (input.len == 1 and input[0] == '-') return 0;
+    // pg_catalog's types qualified (psql's 'pg_catalog.trigger'::regtype).
+    const qualifier = "pg_catalog.";
+    if (input.len > qualifier.len and std.ascii.eqlIgnoreCase(input[0..qualifier.len], qualifier)) {
+        const rest = input[qualifier.len..];
+        if (std.mem.indexOfScalar(u8, rest, '.') == null and rest[0] != '"') return regtypeInput(rest);
+    }
     if (keyword(input, "unknown")) return 705;
     if (keyword(input, "regclass")) return 2205;
     if (keyword(input, "anyarray")) return catalog_anyarray_oid;
