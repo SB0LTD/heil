@@ -132,6 +132,11 @@ fn special(c: u8) bool {
     };
 }
 
+fn hasBackslash(text: []const u8) bool {
+    for (text) |c| if (c == '\\') return true;
+    return false;
+}
+
 fn digit(c: u8) bool {
     return c >= '0' and c <= '9';
 }
@@ -423,6 +428,8 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                     } else return error.Syntax,
                     '"' => .string,
                     '0'...'9' => .number,
+                    // scan.l: a backslash starts a non-quoted string (xnq).
+                    '\\' => .ident,
                     else => if (special(c)) return error.Syntax else .ident,
                 };
                 switch (tok) {
@@ -456,7 +463,21 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                     },
                     .ident => {
                         self.at = start;
-                        while (self.at < self.text.len and !special(self.text[self.at])) self.at += 1;
+                        while (self.at < self.text.len) {
+                            const b = self.text[self.at];
+                            if (b == '\\') {
+                                if (self.at + 1 >= self.text.len) return self.failAtEnd(.unexpected_backslash);
+                                self.at += 2;
+                                // \u{XXXXXX}: the braces belong to the escape.
+                                if (self.text[self.at - 1] == 'u' and self.at < self.text.len and self.text[self.at] == '{') {
+                                    while (self.at < self.text.len and self.text[self.at] != '}') self.at += 1;
+                                    if (self.at < self.text.len) self.at += 1;
+                                }
+                                continue;
+                            }
+                            if (special(b)) break;
+                            self.at += 1;
+                        }
                     },
                     else => self.at = start + width,
                 }
@@ -1033,6 +1054,13 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                             },
                             .ident => {
                                 const name = self.raw();
+                                if (hasBackslash(name)) {
+                                    // Escapes in a non-quoted key decode like a quoted one.
+                                    var node = try self.decodeString(self.current.start - 1, self.current.end + 1);
+                                    node.kind = .key;
+                                    try self.next();
+                                    return self.path.add(node);
+                                }
                                 try self.next();
                                 if (self.current.tok == .lparen) return self.methodCall(name);
                                 const data = try self.path.store(name);
@@ -1084,6 +1112,8 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
                         }
                     },
                     .time, .time_tz, .timestamp, .timestamp_tz => if (self.current.tok != .rparen) {
+                        // opt_datetime_precision is an unsigned INT_P.
+                        if (self.current.tok == .minus or self.current.tok == .plus) return error.Syntax;
                         node.a = try self.signedInteger();
                     },
                     else => {},
@@ -1411,6 +1441,10 @@ pub fn Engine(comptime config: types.Config) type {
             vars: ?[]const u8 = null,
             lax: bool = true,
             ignore_structural: bool = true,
+            /// executeJsonPath without a result list (lax exists): the
+            /// root's items are only counted (executeUnaryArithmExpr skips
+            /// non-numeric operands then).
+            discard_results: bool = false,
             array_size: i64 = -1,
             /// Computed values (literals, arithmetic, item methods) while a
             /// frame emits them; released by that frame.
@@ -1444,6 +1478,7 @@ pub fn Engine(comptime config: types.Config) type {
         pub fn canonical(text: []const u8, out: []u8, control: ?*types.ExecutionControl) Error![]const u8 {
             var path: P = undefined;
             try path.parse(text, control);
+            if (checkRegexes(&path) != null) return error.InvalidRegularExpression;
             var printed: P.Out = .{ .bytes = out };
             try path.print(&printed, config.numeric_digits);
             return out[0..printed.len];
@@ -1925,6 +1960,7 @@ pub fn Engine(comptime config: types.Config) type {
 
         fn unaryApply(unary: *Unary, operand: Item) Error!void {
             const ctx = unary.ctx;
+            if (tagOf(operand) != .number and ctx.discard_results and unary.node.next == none and unary.node == &ctx.path.nodes[ctx.path.root]) return;
             if (tagOf(operand) != .number) return fail(ctx, error.SqlJsonNumberNotFound, "operand of unary jsonpath operator {s} is not a numeric value", .{if (unary.node.kind == .plus) "+" else "-"});
             if (unary.node.kind == .plus) {
                 unary.found = try next(ctx, unary.node, operand, unary.sink) or unary.found;
@@ -2554,19 +2590,44 @@ pub fn Engine(comptime config: types.Config) type {
         /// jspConvertRegexFlags maps them: i case-insensitive, q literal,
         /// otherwise `.` stops at newlines unless s, m anchors at them, and
         /// x is 0A000.
-        fn likeRegex(ctx: *Context, node: *const Node, item: Item) Error!Tri {
-            var flags: regex.Flags = .{ .icase = node.flags & 1 != 0 };
-            if (node.flags & 16 != 0) {
+        fn regexFlags(bits: u8) regex.Flags {
+            var flags: regex.Flags = .{ .icase = bits & 1 != 0 };
+            if (bits & 16 != 0) {
                 flags.quote = true;
                 flags.ere = true;
                 flags.bre = true;
             } else {
-                if (node.flags & 8 != 0) return error.UnsupportedStatement;
-                flags.nlstop = node.flags & 2 == 0;
-                flags.nlanch = node.flags & 4 != 0;
+                flags.nlstop = bits & 2 == 0;
+                flags.nlanch = bits & 4 != 0;
             }
+            return flags;
+        }
+
+        /// makeItemLikeRegex: jsonpath_in compiles every like_regex
+        /// pattern, so a malformed one is an input error (2201B); returns
+        /// the first malformed pattern's reason.
+        fn checkRegexes(path: *const P) ?regex.Reason {
+            for (path.nodes[0..path.len]) |*node| {
+                if (node.kind != .like_regex) continue;
+                var re: regex.Regex(config.regex_states) = .{};
+                re.compile(path.bytes(node), regexFlags(node.flags), config.expr_depth) catch |err| {
+                    if (err == error.InvalidRegularExpression) return re.reason;
+                };
+            }
+            return null;
+        }
+
+        /// The reason a parsed path's like_regex pattern is malformed.
+        pub noinline fn regexReason(text: []const u8) ?regex.Reason {
+            var path: P = undefined;
+            path.parse(text, null) catch return null;
+            return checkRegexes(&path);
+        }
+
+        fn likeRegex(ctx: *Context, node: *const Node, item: Item) Error!Tri {
+            if (node.flags & 16 == 0 and node.flags & 8 != 0) return error.UnsupportedStatement;
             var matcher: regex.Matcher(config.regex_states, config.text_bytes) = .{};
-            try matcher.compile(ctx.path.bytes(node), flags, config.expr_depth);
+            try matcher.compile(ctx.path.bytes(node), regexFlags(node.flags), config.expr_depth);
             const at = mark(ctx);
             defer release(ctx, at);
             const left = collect(ctx, node.a, item, true) catch |err| return if (suppressible(err)) .unknown else err;

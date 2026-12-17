@@ -833,6 +833,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             display: [300]u8 = undefined,
             display_len: usize = 0,
             found: bool = false,
+            oid: i64 = 0,
 
             fn nameSlice(self: *const Relation) []const u8 {
                 return self.name[0..self.name_len];
@@ -881,7 +882,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             var query_buffer: [400]u8 = undefined;
             var number_buffer: [24]u8 = undefined;
             const text = std.fmt.bufPrint(&query_buffer, "SELECT c.relname::text, n.nspname::text, c.oid::regclass::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = {s}", .{integerText(oid, &number_buffer)}) catch return error.TextCapacity;
-            var result: Relation = .{};
+            var result: Relation = .{ .oid = oid };
             try query(ctx, text, .{ .context = &result, .columns = &Relation.columns, .row = &Relation.row });
             if (!result.found) return error.TableNotFound;
             return result;
@@ -1106,12 +1107,67 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             try w.add("</xsd:simpleType>\n");
         }
 
+        /// A domain-typed column of a relation (its type's name and
+        /// schema; the shape's type is the domain's base type).
+        const DomainColumn = struct {
+            index: usize = 0,
+            name: [64]u8 = undefined,
+            name_len: usize = 0,
+            schema: [64]u8 = undefined,
+            schema_len: usize = 0,
+
+            fn nameSlice(self: *const DomainColumn) []const u8 {
+                return self.name[0..self.name_len];
+            }
+            fn schemaSlice(self: *const DomainColumn) []const u8 {
+                return self.schema[0..self.schema_len];
+            }
+            fn same(self: *const DomainColumn, other: *const DomainColumn) bool {
+                return std.mem.eql(u8, self.nameSlice(), other.nameSlice()) and std.mem.eql(u8, self.schemaSlice(), other.schemaSlice());
+            }
+        };
+
+        /// Types already in a schema's type collection.
+        const Seen = struct {
+            tys: [256]bool = @splat(false),
+            domains: [16]DomainColumn = undefined,
+            domain_count: usize = 0,
+        };
+
+        /// map_sql_type_to_xml_name of a domain: Domain.db.schema.name.
+        fn domainName(ctx: *const E.Context, w: *Writer, domain: *const DomainColumn) Error!void {
+            try multipart(w, &.{ "Domain", ctx.session.database, domain.schemaSlice(), domain.nameSlice() });
+        }
+
         /// map_sql_typecoll_to_xmlschema_types: each distinct column type
-        /// once, in order of first use (`seen` carries over across tables).
-        fn typeCollection(ctx: *const E.Context, w: *Writer, tys: []const types.Type, seen: *[256]bool) Error!void {
-            for (tys) |ty| {
-                if (seen[@intFromEnum(ty)]) continue;
-                seen[@intFromEnum(ty)] = true;
+        /// once, in order of first use (`seen` carries over across tables),
+        /// then the base types of domains not yet listed.
+        fn typeCollection(ctx: *const E.Context, w: *Writer, shape: *const ShapeSink, seen: *Seen) Error!void {
+            for (shape.tys[0..shape.count], 0..) |ty, index| {
+                if (shape.domainOf(index)) |domain| {
+                    const known = for (seen.domains[0..seen.domain_count]) |*other| {
+                        if (other.same(domain)) break true;
+                    } else false;
+                    if (known) continue;
+                    if (seen.domain_count == seen.domains.len) return error.ProgramLimitExceeded;
+                    seen.domains[seen.domain_count] = domain.*;
+                    seen.domain_count += 1;
+                    try w.add("<xsd:simpleType name=\"");
+                    try domainName(ctx, w, domain);
+                    try w.add("\">\n  <xsd:restriction base=\"");
+                    try typeName(ctx, w, ty);
+                    try w.add("\"/>\n</xsd:simpleType>\n\n");
+                    continue;
+                }
+                if (seen.tys[@intFromEnum(ty)]) continue;
+                seen.tys[@intFromEnum(ty)] = true;
+                try schemaType(ctx, w, ty);
+                try w.add("\n");
+            }
+            for (shape.domains[0..shape.domain_count]) |*domain| {
+                const ty = shape.tys[domain.index];
+                if (seen.tys[@intFromEnum(ty)]) continue;
+                seen.tys[@intFromEnum(ty)] = true;
                 try schemaType(ctx, w, ty);
                 try w.add("\n");
             }
@@ -1122,6 +1178,13 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             count: usize = 0,
             names: [config.columns]V.Name = undefined,
             tys: [config.columns]types.Type = undefined,
+            domains: [16]DomainColumn = undefined,
+            domain_count: usize = 0,
+
+            fn domainOf(self: *const ShapeSink, index: usize) ?*const DomainColumn {
+                for (self.domains[0..self.domain_count]) |*domain| if (domain.index == index) return domain;
+                return null;
+            }
 
             fn columns(raw: *anyopaque, count: usize, names_raw: *const anyopaque, tys: [*]const types.Type, _: [*]const i32) Error!void {
                 const self: *ShapeSink = @ptrCast(@alignCast(raw));
@@ -1139,14 +1202,49 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
 
         fn queryShape(ctx: *const E.Context, text: []const u8, shape: *ShapeSink) Error!void {
             shape.count = 0;
+            shape.domain_count = 0;
             try query(ctx, text, .{ .context = shape, .columns = &ShapeSink.columns, .row = &ShapeSink.row });
+        }
+
+        /// A relation's column shape with its domain-typed columns.
+        fn relationShape(ctx: *const E.Context, rel: *const Relation, shape: *ShapeSink) Error!void {
+            var buffer: [400]u8 = undefined;
+            try queryShape(ctx, try selectAll(rel, &buffer), shape);
+            const Domains = struct {
+                shape: *ShapeSink,
+                index: usize = 0,
+
+                fn columns(_: *anyopaque, _: usize, _: *const anyopaque, _: [*]const types.Type, _: [*]const i32) Error!void {}
+
+                fn row(raw: *anyopaque, cells_raw: *const anyopaque) Error!void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    const cells: [*]const V.Cell = @ptrCast(@alignCast(cells_raw));
+                    defer self.index += 1;
+                    if (cells[0] == .null_value) return;
+                    const target = self.shape;
+                    if (target.domain_count == target.domains.len) return error.ProgramLimitExceeded;
+                    const name = textArgument(&cells[0]);
+                    const schema = textArgument(&cells[1]);
+                    if (name.len > 64 or schema.len > 64) return error.NameCapacity;
+                    var domain: DomainColumn = .{ .index = self.index, .name_len = name.len, .schema_len = schema.len };
+                    @memcpy(domain.name[0..name.len], name);
+                    @memcpy(domain.schema[0..schema.len], schema);
+                    target.domains[target.domain_count] = domain;
+                    target.domain_count += 1;
+                }
+            };
+            var number_buffer: [24]u8 = undefined;
+            var text_buffer: [480]u8 = undefined;
+            const text = std.fmt.bufPrint(&text_buffer, "SELECT CASE WHEN t.typtype = 'd' THEN t.typname::text END, n.nspname::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid = a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace WHERE a.attrelid = {s} AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum", .{integerText(rel.oid, &number_buffer)}) catch return error.TextCapacity;
+            var sink_state: Domains = .{ .shape = shape };
+            try query(ctx, text, .{ .context = &sink_state, .columns = &Domains.columns, .row = &Domains.row });
         }
 
         /// map_sql_table_to_xmlschema (`rel` null for a query or cursor).
         fn tableSchema(ctx: *const E.Context, w: *Writer, shape: *const ShapeSink, rel: ?*const Relation, options: Options) Error!void {
             try xsdStart(w, options.targetns);
-            var seen: [256]bool = @splat(false);
-            try typeCollection(ctx, w, shape.tys[0..shape.count], &seen);
+            var seen: Seen = .{};
+            try typeCollection(ctx, w, shape, &seen);
             var row_type: Small = .{};
             var table_type: Small = .{};
             if (rel) |r| {
@@ -1166,7 +1264,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 try w.add("    <xsd:element name=\"");
                 try w.name(shape.names[index].slice(), true, false);
                 try w.add("\" type=\"");
-                try typeName(ctx, w, shape.tys[index]);
+                if (shape.domainOf(index)) |domain| try domainName(ctx, w, domain) else try typeName(ctx, w, shape.tys[index]);
                 try w.add(if (options.nulls) "\" nillable=\"true\"></xsd:element>\n" else "\" minOccurs=\"0\"></xsd:element>\n");
             }
             try w.add("  </xsd:sequence>\n</xsd:complexType>\n\n");
@@ -1212,12 +1310,11 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
 
         /// The type collection of every relation in `oids` (one query shape
         /// at a time).
-        fn relationsTypes(ctx: *const E.Context, w: *Writer, work: *const Work, oids: []const u32, seen: *[256]bool) Error!void {
+        fn relationsTypes(ctx: *const E.Context, w: *Writer, work: *const Work, oids: []const u32, seen: *Seen) Error!void {
             for (oids) |oid| {
                 const rel = try relation(ctx, oid);
-                var buffer: [400]u8 = undefined;
-                try queryShape(ctx, try selectAll(&rel, &buffer), work.shape);
-                try typeCollection(ctx, w, work.shape.tys[0..work.shape.count], seen);
+                try relationShape(ctx, &rel, work.shape);
+                try typeCollection(ctx, w, work.shape, seen);
             }
         }
 
@@ -1247,7 +1344,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             const nsp = try schemaOid(ctx, schema);
             try xsdStart(w, options.targetns);
             const oids = try schemaTables(ctx, nsp, work.oids);
-            var seen: [256]bool = @splat(false);
+            var seen: Seen = .{};
             try relationsTypes(ctx, w, work, oids, &seen);
             try schemaTypes(ctx, w, schema, oids, options);
             try w.add("</xsd:schema>");
@@ -1256,7 +1353,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
         /// database_to_xmlschema_internal.
         fn databaseSchema(ctx: *const E.Context, w: *Writer, work: *const Work, options: Options) Error!void {
             try xsdStart(w, options.targetns);
-            var seen: [256]bool = @splat(false);
+            var seen: Seen = .{};
             try relationsTypes(ctx, w, work, try oidQuery(ctx, database_tables_query, work.oids), &seen);
             // map_sql_catalog_to_xmlschema_types.
             try w.add("<xsd:complexType name=\"");
@@ -1316,8 +1413,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 },
                 .table_to_xmlschema, .table_to_xml_and_xmlschema => {
                     const rel = try relation(ctx, args[0].integer);
-                    var buffer: [400]u8 = undefined;
-                    try queryShape(ctx, try selectAll(&rel, &buffer), work.shape);
+                    try relationShape(ctx, &rel, work.shape);
                     try tableSchema(ctx, &w, work.shape, &rel, options);
                     if (which == .table_to_xml_and_xmlschema) {
                         const schema_text = w.slice();

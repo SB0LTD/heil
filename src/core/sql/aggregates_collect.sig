@@ -203,7 +203,8 @@ pub fn Collect(comptime config: types.Config) type {
 
         fn jsonAggInto(out: *json_build.Out, rows: Rows, arg_ty: Type, jsonb: bool, session: *const Session) Error!void {
             try out.byte('[');
-            const structured = json_build.category(arg_ty) == .array;
+            // json_agg_transfn: arrays and composites start a new line.
+            const structured = json_build.category(arg_ty) == .array or json_build.category(arg_ty) == .composite;
             for (0..rows.handles.len) |index| {
                 try poll(session);
                 const cell = rows.at(index, 0);
