@@ -40,6 +40,7 @@ const regex = @import("regex.sig");
 const text_search_dict = @import("text_search_dict.sig");
 const unicode_case = @import("unicode_case.sig");
 const flat_record = @import("flat_record.sig");
+const encoding_module = @import("encoding.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -2759,7 +2760,17 @@ pub fn Eval(comptime config: types.Config) type {
                     if (operand == .jsonb) {
                         tag = operand.jsonb.slice()[0];
                     } else {
-                        const bytes = if (operand == .bpchar) operand.bpchar.slice() else operand.text.slice();
+                        const bytes = switch (operand) {
+                            .bpchar => |*text| text.slice(),
+                            .bytea => |*text| text.slice(),
+                            else => operand.text.slice(),
+                        };
+                        // bytea is converted from UTF8 first (convert_from).
+                        if (operand == .bytea) if (encoding_module.verify(encoding_module.utf8, bytes)) |failure| {
+                            var list: [64]u8 = undefined;
+                            if (ctx.session.report) |report| _ = report.begin(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"UTF8\": {s}", .{encoding_module.byteList(bytes[failure.at..][0..failure.len], &list)});
+                            return error.CharacterNotInRepertoire;
+                        };
                         const inspected = J.inspectJson(bytes, ctx.session.control) catch |err| switch (err) {
                             error.InvalidTextRepresentation => return .{ .boolean = n.integer & 8 != 0 },
                             else => return err,

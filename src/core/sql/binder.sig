@@ -4624,7 +4624,11 @@ pub fn Binder(comptime config: types.Config) type {
                     return if (kind == .range_agg) multirangeOfType(first).? else first;
                 },
                 .json_agg, .jsonb_agg => {
-                    if (first == .unknown) return error.TypeMismatch;
+                    // JSON_ARRAYAGG's value is text when untyped
+                    // (transformJsonValueExpr); json_agg(unknown) is 42804.
+                    if (first == .unknown and isJsonConstructorName(context, n)) {
+                        try coerce(context, args[0], .text);
+                    } else if (first == .unknown) return error.TypeMismatch;
                     return if (kind == .json_agg) .json else .jsonb;
                 },
                 .json_object_agg, .jsonb_object_agg => {
@@ -6031,8 +6035,9 @@ pub fn Binder(comptime config: types.Config) type {
                 try typeExpr(context, scope, n.b);
                 if (context.node(n.b).ty == .unknown) try coerce(context, n.b, .text);
                 switch (context.node(n.b).ty) {
-                    .text, .varchar, .bpchar, .name, .json, .jsonb => {},
-                    else => return error.TypeMismatch,
+                    // bytea: its UTF8 text (transformJsonParseArg).
+                    .text, .varchar, .bpchar, .name, .json, .jsonb, .bytea => {},
+                    else => |ty| return fail(context, error.TypeMismatch).message("cannot use type {s} in IS JSON predicate", .{types.sqlTypeName(types.dataTypeOf(ty))}).raise(),
                 }
                 n.ty = .boolean;
                 n.constant = isConstant(context, n.b);
@@ -11038,6 +11043,20 @@ pub fn Binder(comptime config: types.Config) type {
                         inner.ty = target;
                         inner.constant = true;
                     } else try typeExpr(context, scope, n.a);
+                    if (target == .json and n.integer & 1 != 0 and context.node(n.a).ty == .bytea) {
+                        // bytea FORMAT JSON (transformJsonValueExpr): the
+                        // UTF8 bytes read as JSON text, as JSON(bytea FORMAT
+                        // JSON [ENCODING UTF8]) does.
+                        n.kind = .function;
+                        n.func = .json_constructor;
+                        n.b = n.a;
+                        n.a = none;
+                        n.integer = 3 | 16 | 32 | (if (n.integer & 2 != 0) @as(i64, 64) else 0);
+                        n.ty = .json;
+                        n.typmod = -1;
+                        n.constant = false;
+                        return;
+                    }
                     const reg = context.node(n.a).reg;
                     if (target == .text and reg != .none) {
                         // regclass/regtype output: the relation or type name.
@@ -18616,6 +18635,8 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindJsonTableMembers(context: *const Context, inner: *Scope, p: *Plan, first: u16, count: *usize, path_names: []V.Name, path_name_count: *usize, depth: usize) Error!void {
+            // One FOR ORDINALITY column per column list (transformJsonTableColumns).
+            var ordinality_found = false;
             var entry = first;
             while (entry != none) : (entry = context.node(entry).next) {
                 const n = context.node(entry);
@@ -18650,7 +18671,10 @@ pub fn Binder(comptime config: types.Config) type {
                 // A domain-typed column (its value type, the domain checked).
                 if (n.star and spec.kind != .ordinality) try bindJsonReturningUserType(context, n);
                 switch (spec.kind) {
-                    .ordinality => {},
+                    .ordinality => {
+                        if (ordinality_found) return fail(context, error.Syntax).message("only one FOR ORDINALITY column is allowed", .{}).position(identStart(n.name)).raise();
+                        ordinality_found = true;
+                    },
                     .exists => {
                         if (spec.on_empty != .unspecified) return error.Syntax;
                         switch (spec.on_error) {
@@ -18879,6 +18903,15 @@ pub fn Binder(comptime config: types.Config) type {
             // RETURNING ... FORMAT JSON ENCODING (transformJsonOutput /
             // makeJsonEncoding).
             const flags_word: u64 = @bitCast(n.integer);
+            const returning_given = n.integer & 512 != 0;
+            // JSON_SERIALIZE() RETURNING a non-string type (42804).
+            if (returning_given and n.integer & 3 == 3 and n.integer & 16 == 0) switch (n.cast_type) {
+                .text, .varchar, .bpchar, .name, .bytea => {},
+                else => return fail(context, error.TypeMismatch).message("cannot use type {s} in RETURNING clause of JSON_SERIALIZE()", .{types.sqlTypeName(types.dataTypeOf(n.cast_type))}).hint("Try returning a string type or bytea.", .{}).raise(),
+            };
+            // checkJsonOutputFormat: an ENCODING for a non-bytea result.
+            if (n.integer & (128 | 1024) != 0 and n.cast_type != .bytea)
+                return fail(context, error.UnsupportedStatement).message("cannot set JSON encoding for non-bytea output types", .{}).position(@intCast(flags_word >> 32)).raise();
             if (n.integer & 384 != 0) {
                 const at: usize = @intCast(flags_word >> 32);
                 if (n.integer & 128 != 0) return fail(context, error.UnsupportedStatement).message("unsupported JSON encoding", .{}).hint("Only UTF8 JSON encoding is supported.", .{}).position(at).raise();
@@ -18891,6 +18924,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return fail(context, error.InvalidParameterValue).message("unrecognized JSON encoding: {s}", .{name_buffer[0..length]}).position(at).raise();
             }
+            var have_jsonb = false;
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
                 const entry = context.node(item);
@@ -18912,10 +18946,21 @@ pub fn Binder(comptime config: types.Config) type {
                         .unknown, .text, .varchar, .bpchar, .name, .json, .jsonb, .bytea => {},
                         else => return fail(context, error.TypeMismatch).message("cannot use non-string types with explicit FORMAT JSON clause", .{}).position(at).raise(),
                     }
-                    entry.integer = 0;
+                    // A jsonb value stays jsonb (transformJsonValueExpr).
+                    if (inner == .jsonb) entry.cast_type = .jsonb;
+                    // FORMAT JSON / ENCODING stay (a bytea value is read as
+                    // JSON text by the cast's binding).
+                    entry.integer &= 3;
                 }
                 try typeExpr(context, scope, item);
                 if (context.node(item).ty == .unknown) try coerce(context, item, .text);
+                if (context.node(item).ty == .jsonb) have_jsonb = true;
+            }
+            // transformJsonConstructorOutput: without RETURNING, JSON_OBJECT /
+            // JSON_ARRAY return jsonb when an argument is jsonb.
+            if (!returning_given and n.integer & 3 <= 1 and n.integer & 16 == 0 and have_jsonb) {
+                n.cast_type = .jsonb;
+                n.typmod = -1;
             }
             n.integer &= 0xff;
             switch (n.cast_type) {
@@ -18925,12 +18970,18 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.integer & 16 != 0) {
                 // JSON(): text / bytea (FORMAT JSON) / json / jsonb input.
                 const ty = context.node(n.b).ty;
-                if (n.integer & 64 != 0 and ty != .bytea) return fail(context, error.InvalidParameterValue).message("JSON ENCODING clause is only allowed for bytea input type", .{}).raise();
-                if (n.integer & 8 != 0 and (ty == .json or ty == .jsonb)) return fail(context, error.InvalidParameterValue).message("cannot use non-string types with WITH UNIQUE KEYS clause", .{}).raise();
+                // The ENCODING error points at FORMAT, WITH UNIQUE KEYS's at
+                // JSON(, a failed cast at the argument (transformJsonParseExpr).
+                const format_at: usize = @intCast(flags_word >> 32);
+                if (n.integer & 64 != 0 and ty != .bytea) return fail(context, error.InvalidParameterValue).message("JSON ENCODING clause is only allowed for bytea input type", .{}).position(format_at).raise();
+                if (n.integer & 8 != 0 and (ty == .json or ty == .jsonb)) return fail(context, error.InvalidParameterValue).message("cannot use non-string types with WITH UNIQUE KEYS clause", .{}).position(identStart(n.name)).raise();
                 switch (ty) {
                     .json, .jsonb, .text, .varchar, .bpchar => {},
                     .bytea => if (n.integer & 32 == 0) return error.CannotCoerce,
-                    else => return fail(context, error.CannotCoerce).message("cannot cast type {s} to json", .{types.sqlTypeName(types.dataTypeOf(ty))}).raise(),
+                    else => {
+                        const builder = fail(context, error.CannotCoerce).message("cannot cast type {s} to json", .{types.sqlTypeName(types.dataTypeOf(ty))});
+                        return if (expressionStart(context, n.b)) |at| builder.position(at).raise() else builder.raise();
+                    },
                 }
             } else if (n.integer & 3 == 3) switch (context.node(n.b).ty) {
                 .json, .jsonb, .text, .varchar, .bpchar => {},

@@ -8075,13 +8075,14 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         /// A RETURNING clause's FORMAT JSON [ENCODING]: constructor flag
-        /// bits 7 (unsupported encoding) / 8 (unrecognized), the offset the
-        /// binder's error points at from bit 32.
+        /// bits 7 (unsupported encoding) / 8 (unrecognized) / 10 (ENCODING
+        /// UTF8), the offset the binder's error points at from bit 32.
         fn jsonReturningFormat(self: *Self) Error!i64 {
             const info = try self.jsonFormatInfo();
             return switch (info.encoding) {
                 .unsupported => 128 | (@as(i64, @intCast(info.format_at)) << 32),
                 .unrecognized => 256 | (@as(i64, @intCast(info.encoding_at)) << 32),
+                .utf8 => 1024 | (@as(i64, @intCast(info.format_at)) << 32),
                 else => 0,
             };
         }
@@ -8158,13 +8159,12 @@ pub fn Parser(comptime config: types.Config) type {
         /// A constructor value [FORMAT JSON] (a FORMAT JSON value is read
         /// as json).
         fn jsonValueArgument(self: *Self) Error!u16 {
-            const start = self.current.start;
             const value_node = try self.expression();
             const info = try self.jsonFormatInfo();
             if (info.encoding == .unsupported or info.encoding == .unrecognized) return error.Syntax;
-            // `integer`: bit 0 FORMAT JSON, bit 1 ENCODING, the value's
+            // `integer`: bit 0 FORMAT JSON, bit 1 ENCODING, FORMAT's
             // offset from bit 8 (the binder's checks point at it).
-            if (info.present) return self.pool.add(.{ .kind = .cast, .cast_type = .json, .a = value_node, .integer = 1 | (@as(i64, @intFromBool(info.encoding != .none)) << 1) | (@as(i64, @intCast(start)) << 8) });
+            if (info.present) return self.pool.add(.{ .kind = .cast, .cast_type = .json, .a = value_node, .integer = 1 | (@as(i64, @intFromBool(info.encoding != .none)) << 1) | (@as(i64, @intCast(info.format_at)) << 8) });
             return value_node;
         }
 
@@ -8203,9 +8203,11 @@ pub fn Parser(comptime config: types.Config) type {
             defer self.leave();
             const argument = try self.expression();
             var flags: i64 = 3 | 16;
+            const format_at = self.current.start;
             if (try self.takeRaw("format")) {
                 if (!try self.takeRaw("json")) return error.Syntax;
-                flags |= 32;
+                // FORMAT's offset from bit 32 (the ENCODING error points at it).
+                flags |= 32 | (@as(i64, @intCast(format_at)) << 32);
                 if (try self.takeRaw("encoding")) {
                     if (!try self.takeRaw("utf8")) return error.Syntax;
                     flags |= 64;
@@ -8277,7 +8279,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const type_spec = try self.typeName();
                 node.cast_type = type_spec.ty;
                 node.typmod = type_spec.typmod;
-                flags |= try self.jsonReturningFormat();
+                // Bit 9: RETURNING given (else the binder derives it).
+                flags |= 512 | try self.jsonReturningFormat();
             }
             try self.expectSymbol(.rparen);
             node.b = list.head;

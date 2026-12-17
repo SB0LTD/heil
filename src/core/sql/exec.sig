@@ -14989,7 +14989,10 @@ pub fn Exec(comptime config: types.Config) type {
                 if (cell == .null_value or agg.ty == .json or agg.ty == .jsonb) return cell;
                 if (agg.ty == .bytea) return .{ .bytea = cell.text };
                 const converted = try Io.cast(cell, .json, agg.ty, -1, self.session);
-                return Io.applyTypmod(converted, agg.ty, agg.typmod);
+                return Io.applyTypmod(converted, agg.ty, agg.typmod) catch |err| {
+                    if (self.session.report) |report| if (!report.describes(err)) @import("messages.sig").describeTypmod(report, err, agg.ty, agg.typmod, 0);
+                    return err;
+                };
             }
 
             fn finishAggregate(self: *Query, agg: *const B.Agg, acc: *const Accumulator) Error!V.Cell {

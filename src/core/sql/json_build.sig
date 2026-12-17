@@ -117,9 +117,12 @@ pub fn JsonBuild(comptime config: types.Config) type {
             // PostgreSQL; its text form is not that (T133, wave 5).
             if (types.pseudoRecord(ty)) return error.UnsupportedStatement;
             const kind = category(ty);
+            // jsonb is JSONTYPE_JSON for a json result (json_categorize_type).
             if (key) switch (kind) {
-                .array, .json, .composite => return error.InvalidParameterValue,
-                .jsonb => if (jsonb) return error.InvalidParameterValue,
+                .array, .json, .composite, .jsonb => {
+                    if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message("key value must be scalar, not array, composite, or json", .{});
+                    return error.InvalidParameterValue;
+                },
                 else => {},
             };
             switch (kind) {
