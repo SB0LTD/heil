@@ -1503,7 +1503,11 @@ pub fn Routines(comptime config: types.Config) type {
                 } else if (try cursor.take("as")) {
                     if (body) return error.Syntax;
                     body = true;
-                    if (cursor.current.kind == .string and cursor.current.form == .dollar) out.body_at = cursor.current.start + 1;
+                    // The body's statement offset (+1) when it is the text as
+                    // written: dollar quoting, or '' quoting without a
+                    // doubled quote (function_parse_error_transpose).
+                    if (cursor.current.kind == .string and (cursor.current.form == .dollar or
+                        (cursor.current.form == .standard and cursor.current.len == cursor.current.end - cursor.current.start))) out.body_at = cursor.current.start + 1;
                     out.body.len = try cursor.string(&out.body.bytes);
                     // AS 'obj_file', 'link_symbol' (C functions).
                     if (try cursor.takeSymbol(.comma)) {
@@ -1564,6 +1568,9 @@ pub fn Routines(comptime config: types.Config) type {
                 const expression = std.mem.trim(u8, cursor.source[begin..end], " \t\r\n");
                 if (expression.len == 0) return error.Syntax;
                 if (expression.len + 7 > out.body.bytes.len) return error.TextCapacity;
+                // `SELECT ` stands before the expression as written.
+                const expression_at = @intFromPtr(expression.ptr) - @intFromPtr(cursor.source.ptr);
+                if (expression_at >= 7) out.body_at = expression_at - 7 + 1;
                 @memcpy(out.body.bytes[0..7], "SELECT ");
                 @memcpy(out.body.bytes[7..][0..expression.len], expression);
                 out.body.len = expression.len + 7;
@@ -1644,6 +1651,7 @@ pub fn Routines(comptime config: types.Config) type {
             if (statements.len > out.body.bytes.len) return error.TextCapacity;
             @memcpy(out.body.bytes[0..statements.len], statements);
             out.body.len = statements.len;
+            out.body_at = @intFromPtr(statements.ptr) - @intFromPtr(cursor.source.ptr) + 1;
         }
 
         /// The value text of `SET name FROM CURRENT` until CREATE replaces

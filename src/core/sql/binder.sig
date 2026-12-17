@@ -10595,7 +10595,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .param => {
                     // `$n` of a routine body is its n-th parameter (B11 wave 3).
                     if (context.variables) |variables| if (variables.covers(context.pool, n)) {
-                        if (n.integer < 1 or n.integer > variables.parameters) return error.UndefinedParameter;
+                        if (n.integer < 1 or n.integer > variables.parameters) return noParameter(context, n);
                         const index: usize = @intCast(n.integer - 1);
                         const item = &variables.items[index];
                         bindVariableNode(n, 0, index, 0, item.ty, item.typmod);

@@ -38704,6 +38704,10 @@ pub fn Database(comptime config: Config) type {
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
             try self.polymorphicSignature(&built);
+            // interpret_AS_clause: a RETURN / BEGIN ATOMIC body is analyzed
+            // now, so its arguments need real types (42P13).
+            if (definition.sql_body and polymorphic.anyPolymorphic(built.arg_oids[0..built.arg_count]))
+                return self.raiseWith(error.InvalidFunctionDefinition).message("SQL function with unquoted function body cannot have polymorphic arguments", .{}).raise();
             const args = built.args();
             const name = definition.name.slice();
             if (self.objects.routineWriter(namespace, name, args, snap)) |other| return self.waitObject(slot, other);
@@ -39157,7 +39161,7 @@ pub fn Database(comptime config: Config) type {
                 interpreter.body_at = body_at;
                 return interpreter.execute(.check);
             }
-            return self.validateSql(definition, &frame, snap);
+            return self.validateSql(definition, &frame, snap, body_at);
         }
 
         /// The statements of a SQL routine body (PostgreSQL's
@@ -39165,7 +39169,7 @@ pub fn Database(comptime config: Config) type {
         /// analyzed, also after a utility statement (which does not run:
         /// a later statement naming a table it creates is 42P01, as in
         /// PostgreSQL 18).
-        fn validateSql(self: *Self, definition: *const RC.Routine, frame: *R.Frame, snap: Snapshot) Error!void {
+        fn validateSql(self: *Self, definition: *const RC.Routine, frame: *R.Frame, snap: Snapshot, body_at: usize) Error!void {
             const text_body = definition.body.slice();
             var statements: R.Statements = .{ .source = text_body };
             // A polymorphic body is parsed only (check_sql_fn_retval waits
@@ -39184,12 +39188,24 @@ pub fn Database(comptime config: Config) type {
                 final_type = null;
                 final_typmod = -1;
                 final_count = 0;
+                // function_parse_error_transpose: a body as written in the
+                // statement keeps its errors' positions there.
+                const shift: ?usize = if (body_at != 0) body_at - 1 + span.start else null;
                 if (R.classify(text) != null) {
                     var routine: R.Statement = undefined;
                     try R.parse(text, self.workspace.pool(), &routine);
                     continue;
                 }
-                var parsed = try P.parse(text, self.workspace.pool(), .standard);
+                var parsed = P.parse(text, self.workspace.pool(), .standard) catch |err| {
+                    if (shift) |offset| {
+                        const pool = self.workspace.pool();
+                        if (pool.syntax_kind != .none) {
+                            pool.syntax_start += offset;
+                            pool.syntax_end += offset;
+                        }
+                    }
+                    return err;
+                };
                 switch (parsed) {
                     .control, .copy => return error.UnsupportedStatement,
                     .select, .query, .insert, .update, .delete, .merge => {},
@@ -39211,7 +39227,12 @@ pub fn Database(comptime config: Config) type {
                 const ddl_mark = self.ddl.len;
                 defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
-                try B.bindInto(&context, &parsed, &bound);
+                B.bindInto(&context, &parsed, &bound) catch |err| {
+                    if (shift) |offset| if (self.messages.describes(err) and self.messages.position != 0) {
+                        self.messages.position += @intCast(offset);
+                    };
+                    return err;
+                };
                 self.routine_frame = saved_frame;
                 switch (bound) {
                     .query => |root| {
@@ -39304,7 +39325,10 @@ pub fn Database(comptime config: Config) type {
         noinline fn returnMismatch(self: *Self, definition: *const RC.Routine, comptime detail: []const u8, args: anytype) Error {
             var type_name: [type_text_bytes]u8 = undefined;
             const shown = self.signatureTypeName(definition.return_oid, &type_name) catch "record";
-            return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown}).detail(detail, args).raise();
+            // sql_function_parse_error_callback's CONTEXT line.
+            var context_text: [config.name_bytes + 16]u8 = undefined;
+            const context = std.fmt.bufPrint(&context_text, "SQL function \"{s}\"", .{definition.name.slice()}) catch "";
+            return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown}).detail(detail, args).field(.context, context).raise();
         }
 
         /// DROP FUNCTION / PROCEDURE: the routine with the given argument
