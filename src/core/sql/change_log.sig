@@ -142,7 +142,7 @@
 //!   INCLUDE columns, the dependency count and the partition key column are
 //!   u16. After a version-10 definition, op 12 / op 105 sources are u16 too
 //!   (0xffff: added, then its fill value; 0xfffe: rewritten, then the old
-//!   column u16). Written only when a number does not fit a byte: more than
+//!   column u16, or 0xffff for an added column the rewrite computes). Written only when a number does not fit a byte: more than
 //!   255 columns, constraints, indexes or dependencies, a referenced column
 //!   past 255, or an ALTER source at or past the byte sentinels (255 for op
 //!   12, 254 for op 105); every other definition keeps versions 1-9 byte for
@@ -932,10 +932,18 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .foreign => {
                         try writer.int(u32, constraint.ref_oid);
                         for (constraint.refColumns()) |column| try writer.number(wide, column);
-                        try writer.int(u8, @intFromEnum(constraint.on_delete));
+                        // Bit 7: a temporal (PERIOD) key (tableddl lane).
+                        // Bit 6: ON DELETE SET ... (columns), a u8 per key
+                        // column after on_update (1: set).
+                        const listed = constraint.hasSetColumns();
+                        try writer.int(u8, @intFromEnum(constraint.on_delete) | @as(u8, if (constraint.period == 'f') 0x80 else 0) | @as(u8, if (listed) 0x40 else 0));
                         try writer.int(u8, @intFromEnum(constraint.on_update));
+                        if (listed) for (constraint.operators[0..constraint.column_count]) |operator| try writer.int(u8, @intFromBool(operator == .overlap));
                     },
-                    .exclusion => for (constraint.operators[0..constraint.column_count]) |operator| try writer.int(u8, @intFromEnum(operator)),
+                    .exclusion => for (constraint.operators[0..constraint.column_count], 0..) |operator, position| {
+                        const period: u8 = if (position != 0) 0 else switch (constraint.period) { 'p' => 0x10, 'u' => 0x20, else => 0 };
+                        try writer.int(u8, @intFromEnum(operator) | period);
+                    },
                     else => {},
                 }
             }
@@ -1147,8 +1155,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try encodeDefinitionWith(writer, table, wide, {});
             for (sources, 0..) |origin, column| {
                 if (rewritten[column]) {
+                    // An added column the rewrite computes (ADD COLUMN ...
+                    // AS IDENTITY / GENERATED): 0xfe then 0xff, no fill.
                     try writer.number(wide, if (wide) 0xfffe else 0xfe);
-                    try writer.number(wide, origin);
+                    try writer.number(wide, sourceCode(wide, origin));
                     continue;
                 }
                 try writer.number(wide, sourceCode(wide, origin));
@@ -2536,16 +2546,38 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (column >= config.columns) return error.InvalidChangeRecord;
                             referenced.* = @intCast(column);
                         }
-                        const on_delete = try reader.int(u8);
+                        var on_delete = try reader.int(u8);
                         const on_update = try reader.int(u8);
+                        if (on_delete & 0x80 != 0) {
+                            if (constraint.column_count < 2) return error.InvalidChangeRecord;
+                            constraint.period = 'f';
+                            on_delete &= 0x7f;
+                        }
+                        if (on_delete & 0x40 != 0) {
+                            on_delete &= 0x3f;
+                            var any = false;
+                            for (constraint.operators[0..constraint.column_count]) |*operator| {
+                                const flag = try reader.int(u8);
+                                if (flag > 1) return error.InvalidChangeRecord;
+                                operator.* = if (flag == 1) .overlap else .equal;
+                                any = any or flag == 1;
+                            }
+                            if (!any or (on_delete != 3 and on_delete != 4)) return error.InvalidChangeRecord;
+                        }
                         if (on_delete > 4 or on_update > 4) return error.InvalidChangeRecord;
                         constraint.on_delete = @enumFromInt(on_delete);
                         constraint.on_update = @enumFromInt(on_update);
                     },
                     .exclusion => {
                         if (constraint.column_count == 0 or text_len != 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
-                        for (constraint.operators[0..constraint.column_count]) |*operator| {
-                            const code = try reader.int(u8);
+                        for (constraint.operators[0..constraint.column_count], 0..) |*operator, position| {
+                            var code = try reader.int(u8);
+                            // WITHOUT OVERLAPS keys (tableddl lane).
+                            if (position == 0 and code & 0x30 != 0) {
+                                if (code & 0x30 == 0x30 or constraint.column_count < 2) return error.InvalidChangeRecord;
+                                constraint.period = if (code & 0x10 != 0) 'p' else 'u';
+                                code &= 0x0f;
+                            }
                             if (code < 1 or code > 2) return error.InvalidChangeRecord;
                             operator.* = @enumFromInt(code);
                         }
@@ -3367,6 +3399,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             var origin = try reader.number(wide);
                             if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
                                 origin = try reader.number(wide);
+                                if (origin == @as(u16, if (wide) 0xffff else 0xff)) {
+                                    sources[position] = S.added_column;
+                                    rewritten[position] = true;
+                                    continue;
+                                }
                                 if (origin >= vt.column_count or used[origin]) return error.ChangeRecordConflict;
                                 used[origin] = true;
                                 sources[position] = @intCast(origin);
@@ -3920,6 +3957,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         noinline fn replayAlterTable(db: anytype, reader: *Reader, tag: u8, csn: u64, row: *V.Row, region: *types.ValueBytes) Error!void {
             const table = try tableByOid(db, try reader.int(u32));
+            // The record's op 157 (if any) carries the table's whole
+            // settings list after the ALTER (tableddl lane: RESET can
+            // empty it).
+            try db.rel_options.set(table.oid, &.{}, db.liveTables());
             var definition: Definition = .{ .oid = table.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
             try decodeDefinition(reader, &definition);
             const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);
@@ -3933,7 +3974,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (0..definition.count) |position| {
                 const origin = try reader.number(wide);
                 if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
-                    sources[position] = @intCast(try reader.number(wide));
+                    const old = try reader.number(wide);
+                    sources[position] = if (old == @as(u16, if (wide) 0xffff else 0xff)) S.added_column else @intCast(old);
                     layout[position] = S.added_column;
                     continue;
                 }

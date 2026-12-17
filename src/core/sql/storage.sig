@@ -740,7 +740,9 @@ pub fn Storage(comptime config: types.Config) type {
             ref_columns: [key_capacity]ColumnNumber = @splat(0),
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
-            /// EXCLUDE: operator of each key column.
+            /// EXCLUDE: operator of each key column. FOREIGN KEY: `.overlap`
+            /// marks a column of ON DELETE SET NULL / SET DEFAULT (columns)
+            /// (all `.equal`: no list, every key column).
             operators: [key_capacity]ExclusionOperator = @splat(.equal),
             /// ADD ... NOT VALID CHECK / FOREIGN KEY whose existing rows
             /// were not checked (pg_constraint.convalidated false) until
@@ -760,6 +762,23 @@ pub fn Storage(comptime config: types.Config) type {
             /// (pg_constraint.conislocal false; coninhcount is derived from
             /// the current parents). Definition format 11, flag bit 7.
             inherited: bool = false,
+            /// An EXCLUDE constraint that is a PRIMARY KEY ('p') or UNIQUE
+            /// ('u') constraint WITHOUT OVERLAPS (PostgreSQL 18; tableddl
+            /// lane): its last column is the period (operator `&&`), the
+            /// others `=`. Change log: bit 4 / 5 of the first operator byte.
+            period: u8 = 0,
+
+            /// ON DELETE SET NULL / SET DEFAULT sets key column `position`.
+            pub fn setsColumn(self: *const Constraint, position: usize) bool {
+                var listed = false;
+                for (self.operators[0..self.column_count]) |operator| listed = listed or operator == .overlap;
+                return !listed or self.operators[position] == .overlap;
+            }
+
+            pub fn hasSetColumns(self: *const Constraint) bool {
+                for (self.operators[0..self.column_count]) |operator| if (operator == .overlap) return true;
+                return false;
+            }
 
             pub fn keyColumns(self: *const Constraint) []const ColumnNumber {
                 return self.columns[0..self.column_count];

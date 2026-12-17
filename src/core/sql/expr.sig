@@ -607,6 +607,71 @@ pub fn Eval(comptime config: types.Config) type {
             return Acl.catalogDefaults(name, privileges, public, ctx.session.value_bytes);
         }
 
+        /// enum_first / enum_last / enum_range (enum.c): the type's values
+        /// in sort order; each value returned must be safe to use (a label
+        /// this transaction added to an older type is 55P04).
+        fn enumFunction(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const hook = ctx.session.domains orelse return error.UnsupportedStatement;
+            const list = hook.enum_keys orelse return error.UnsupportedStatement;
+            const type_oid: u32 = @intCast(n.integer);
+            var keys: [2048]u64 = undefined;
+            const count = try list(hook.ptr, type_oid, &keys);
+            // Bounds of enum_range(lower, upper): NULL is open.
+            var lower: ?u64 = null;
+            var upper: ?u64 = null;
+            if (n.func == .enum_range and n.b != none and node(ctx, n.b).next != none) {
+                const bounds = [2]u16{ n.b, node(ctx, n.b).next };
+                for (bounds, 0..) |id, at| {
+                    const value = try eval(ctx, id);
+                    const key: ?u64 = switch (value) {
+                        .null_value => null,
+                        .enum_value => |enum_value| enum_value.key,
+                        .text => |text| try hook.enum_key(hook.ptr, type_oid, text.slice()),
+                        else => return error.TypeMismatch,
+                    };
+                    if (at == 0) lower = key else upper = key;
+                }
+            }
+            var first: usize = 0;
+            var end: usize = count;
+            if (lower) |key| {
+                while (first < count and keys[first] < key) first += 1;
+            }
+            if (upper) |key| {
+                end = first;
+                while (end < count and keys[end] <= key) end += 1;
+            }
+            const Safe = struct {
+                fn check(h: *const value_module.DomainHook, oid: u32, key: u64) Error!void {
+                    var label: [256]u8 = undefined;
+                    const used = try h.enum_label(h.ptr, oid, key, &label);
+                    _ = try h.enum_key(h.ptr, oid, label[0..used]);
+                }
+            };
+            switch (n.func) {
+                .enum_first, .enum_last => {
+                    if (count == 0) return .null_value;
+                    const key = if (n.func == .enum_first) keys[0] else keys[count - 1];
+                    try Safe.check(hook, type_oid, key);
+                    return .{ .enum_value = .{ .type_oid = type_oid, .key = key } };
+                },
+                else => {
+                    const total = if (end > first) end - first else 0;
+                    var result: V.Text = .{};
+                    var writer = try V.Arrays.Writer.begin(&result, &.{
+                        .element = .enum_value, .ndim = if (total == 0) 0 else 1,
+                        .dims = .{ @intCast(total), 0, 0, 0, 0, 0 },
+                    });
+                    for (keys[first..first + total]) |key| {
+                        try Safe.check(hook, type_oid, key);
+                        const cell: V.Cell = .{ .enum_value = .{ .type_oid = type_oid, .key = key } };
+                        try writer.append(&cell);
+                    }
+                    return .{ .array = result };
+                },
+            }
+        }
+
         /// Discovery functions and regclass/regtype conversions (design Ã‚Â§4.10).
         fn currentSchemas(ctx: *const Context, implicit: bool) Error!V.Cell {
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
@@ -2353,6 +2418,7 @@ pub fn Eval(comptime config: types.Config) type {
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
                     return textCell(try regex.similarToRegex(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted));
                 },
+                .enum_first, .enum_last, .enum_range => return enumFunction(ctx, n),
                 .pg_typeof => {
                     // The argument is evaluated (its errors surface); its
                     // bound type is the result.

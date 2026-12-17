@@ -269,7 +269,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
         pool: *Ast.Pool,
         source: []const u8,
 
+        /// A missing link (none, or past the pool) reads as a NULL constant
+        /// node instead of indexing out of the pool: a deparse of a tree
+        /// with an absent optional part degrades, it does not panic.
+        threadlocal var absent: ast.Node = .{};
         fn node(self: *const Self, id: u16) *ast.Node {
+            if (id >= self.pool.nodes.len) {
+                absent = .{};
+                return &absent;
+            }
             return &self.pool.nodes[id];
         }
 

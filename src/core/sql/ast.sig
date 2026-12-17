@@ -13,6 +13,8 @@ const Error = types.Error;
 
 /// Absent child / end of a sibling list.
 pub const none: u16 = 0xffff;
+/// Bytes of a grammar-raised message (Pool.parse_message).
+pub const parse_message_bytes = 192;
 
 pub const Span = struct {
     start: usize = 0,
@@ -303,7 +305,9 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // `next`) and is the value of the last: evaluated in a loop, with the
     // operands in written order and every operator applied as written, so
     // an expression's depth counts nesting and not the length of a chain.
-    chain, chain_carry };
+    chain, chain_carry,
+    // enum_first / enum_last / enum_range (tableddl lane, enum.c).
+    enum_first, enum_last, enum_range };
 
 /// Nesting depth of JSON_TABLE NESTED PATH clauses (each level evaluates
 /// its own path on the stack); deeper is 54001.
@@ -867,7 +871,9 @@ pub const domain_constraints: usize = 16;
 pub fn Ast(comptime config: types.Config) type {
     return struct {
         /// What a syntax error was found at (scan.l / gram.y messages).
-        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, select_into_here, select_into_view, select_into_copy };
+        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, select_into_here, select_into_view, select_into_copy,
+            /// gram.y / parse analysis raised its own 42601 text (`parse_message`).
+            message };
 
         /// Operands a chain of AND, of OR, or of binary operators of one
         /// precedence may have and still parse as the left-deep tree it
@@ -944,6 +950,11 @@ pub fn Ast(comptime config: types.Config) type {
             syntax_start: usize = 0,
             syntax_end: usize = 0,
             syntax_kind: SyntaxKind = .none,
+            /// The text of a `.message` syntax failure (tableddl lane):
+            /// PostgreSQL's wording for a 42601 the grammar reports itself.
+            parse_message: [parse_message_bytes]u8 = undefined,
+            parse_message_len: u16 = 0,
+            parse_message_positioned: bool = true,
             /// Column-name lists of the statement (Config.statement_lists):
             /// CREATE TABLE AS, view, CTE, INSERT, COPY, ON CONFLICT and
             /// MERGE INSERT columns, constraint keys and referenced
@@ -1411,7 +1422,9 @@ pub fn Ast(comptime config: types.Config) type {
             owned_by: ?SequenceOwner = null,
         };
 
-        pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null };
+        pub const SequenceOwner = struct { table: TableRef = .{}, column: ?Ident = null,
+            /// OWNED BY one name other than NONE (42601 when bound).
+            invalid: bool = false };
 
         pub const ConstraintKind = enum { check, unique, primary, foreign, exclusion };
 
@@ -1438,6 +1451,10 @@ pub fn Ast(comptime config: types.Config) type {
             ref_columns: Run = .{},
             on_delete: ForeignAction = .no_action,
             on_update: ForeignAction = .no_action,
+            /// ON DELETE SET NULL / SET DEFAULT (columns) (Pool.namesOf); an
+            /// ON UPDATE action with a list records its offset (0A000).
+            set_columns: Run = .{},
+            update_set_columns_at: ?usize = null,
             /// MATCH FULL: a foreign key whose columns are all NULL or all
             /// non-NULL (MATCH SIMPLE is the default).
             match_full: bool = false,
@@ -1452,6 +1469,12 @@ pub fn Ast(comptime config: types.Config) type {
             /// Parser only: a table-level NOT NULL on this column (the
             /// callers turn it into a NotNullDef).
             not_null_column: ?Ident = null,
+            /// PRIMARY KEY / UNIQUE (..., last WITHOUT OVERLAPS) and FOREIGN
+            /// KEY (..., PERIOD last) REFERENCES t (..., PERIOD last)
+            /// (PostgreSQL 18 temporal keys; tableddl lane).
+            without_overlaps: bool = false,
+            period: bool = false,
+            ref_period: bool = false,
         };
 
         /// LIKE source [INCLUDING | EXCLUDING option ...] inside CREATE TABLE:
@@ -1464,6 +1487,7 @@ pub fn Ast(comptime config: types.Config) type {
             indexes: bool = false,
             identity: bool = false,
             generated: bool = false,
+            comments: bool = false,
         };
 
         pub const PartitionStrategy = enum { none, range, list, hash };
@@ -1557,9 +1581,23 @@ pub fn Ast(comptime config: types.Config) type {
             global_temp: bool = false,
             /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).
             on_commit: ?OnCommit = null,
+            /// CREATE UNLOGGED TABLE (relpersistence 'u'; tableddl lane).
+            unlogged: bool = false,
             /// WITH (storage_parameter [= value], ...) in written order.
             options: [rel_options]RelOption = undefined,
             option_count: u8 = 0,
+            /// CREATE TABLE name OF type [(elements)] [rest] (typed tables;
+            /// tableddl lane): the type, its offset, the element list
+            /// inside the parentheses and the clauses after it, as written.
+            /// The Database expands it into a column list.
+            of_type: ?TableRef = null,
+            of_head: usize = 0,
+            of_at: usize = 0,
+            of_elements: Span = .{},
+            of_rest: Span = .{},
+            /// The composite type OID a typed table is created OF (set by
+            /// the Database for the expanded statement; pg_class.reloftype).
+            of_type_oid: u32 = 0,
         };
 
         /// One storage parameter of CREATE TABLE ... WITH (...): an optional
@@ -1682,6 +1720,8 @@ pub fn Ast(comptime config: types.Config) type {
             options: sequence.Options = .{},
             /// CREATE TEMP SEQUENCE (F531).
             temporary: bool = false,
+            /// OWNED BY table.column | NONE (tableddl lane).
+            owned_by: ?SequenceOwner = null,
         };
 
         pub const Drop = struct { name: Ident, if_exists: bool = false, schema: ?Ident = null, cascade: bool = false, concurrently: bool = false };
@@ -2088,6 +2128,12 @@ pub fn Ast(comptime config: types.Config) type {
             drop_expression: struct { column: Ident, if_exists: bool = false },
             set_generated: struct { column: Ident, always: bool },
             restart_identity: struct { column: Ident, value: ?i64 = null },
+            /// ALTER COLUMN c SET sequence_option ... in an identity option
+            /// list (tableddl lane); RESTART and SET GENERATED in the same
+            /// list are their own actions.
+            identity_options: struct { column: Ident, options: sequence.Options },
+            /// ALTER COLUMN c SET EXPRESSION AS (expression) (PostgreSQL 17).
+            set_expression: struct { column: Ident, expression: Span },
             /// ALTER CONSTRAINT name [NOT] ENFORCED.
             alter_enforced: struct { name: Ident, enforced: bool },
             /// ALTER [COLUMN] c [SET DATA] TYPE t [COLLATE n] [USING expr]
@@ -2111,6 +2157,23 @@ pub fn Ast(comptime config: types.Config) type {
             add_not_null: NotNullDef,
             /// ALTER CONSTRAINT name [NO] INHERIT (a NOT NULL constraint).
             alter_inherit: struct { name: Ident, inherit: bool },
+            // Relation settings (tableddl lane, rel_settings.sig): SET
+            // LOGGED / UNLOGGED (true: UNLOGGED), SET / RESET (storage
+            // parameters) over AlterTable.options[first..][0..count],
+            // CLUSTER ON index / SET WITHOUT CLUSTER, REPLICA IDENTITY
+            // {DEFAULT | FULL | NOTHING | USING INDEX i} (kind d f n i),
+            // SET WITHOUT OIDS, and a column's SET / RESET (attribute
+            // options).
+            set_persistence: bool,
+            /// OF type / NOT OF (typed tables; tableddl lane).
+            of_type: TableRef,
+            not_of: void,
+            table_options: struct { reset: bool, first: u8, count: u8 },
+            cluster_on: Ident,
+            without_cluster,
+            replica_identity: struct { kind: u8, index: Ident = .{} },
+            without_oids,
+            column_settings: struct { column: Ident, reset: bool, first: u8, count: u8 },
         };
 
         /// SET STORAGE / SET COMPRESSION / SET STATISTICS (ddl-alter).
@@ -2142,6 +2205,10 @@ pub fn Ast(comptime config: types.Config) type {
             constraint_count: usize = 0,
             /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
             only: bool = false,
+            /// Storage parameters / attribute options of the actions
+            /// (table_options, column_settings), in written order.
+            options: [rel_options]RelOption = undefined,
+            option_count: u8 = 0,
             /// ATTACH PARTITION's FOR VALUES / DEFAULT.
             attach_bound: PartitionBound = .{},
         };

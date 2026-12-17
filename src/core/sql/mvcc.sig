@@ -328,6 +328,8 @@ pub fn Mvcc(comptime config: types.Config) type {
                         copy.pending_create = false;
                         S.releaseTypedRows(copy);
                         db.tables[entry.old].pending_drop = false;
+                        // Relation settings the ALTER recorded (tableddl lane).
+                        if (comptime @hasDecl(@TypeOf(db.*), "undoSettings")) db.undoSettings(entry.table, db.tables[entry.old].oid);
                     },
                     .alter_sequence => {
                         const copy = &db.seqs[entry.table];
@@ -452,6 +454,7 @@ pub fn Mvcc(comptime config: types.Config) type {
                         const old = &db.tables[entry.old];
                         old.pending_drop = false;
                         old.dead_csn = csn;
+                        if (comptime @hasDecl(@TypeOf(db.*), "undoSettings")) db.keepSettings(entry.table);
                         // The copy's own versions from statements before the
                         // ALTER have no write entries in this slot: publish
                         // them here. Later statements' entries follow.

@@ -127,6 +127,25 @@ fn rejects(source: []const u8, wanted: anyerror, probe: []const u8, unchanged: [
     try check(db.usage().transactions == 0 and db.usage().pending_versions == 0 and db.usage().table_locks == 0);
 }
 
+/// As `rejects`, and the error's message (and detail / hint when given)
+/// reads as PostgreSQL 18.7's.
+fn rejectsSaying(source: []const u8, wanted: anyerror, message: []const u8, extra: ?[]const u8, probe: []const u8, unchanged: []const u8) !void {
+    var result: DB.Result = .{};
+    var used: usize = 0;
+    if (db.executeChanges(source, &result, &record, &used, null, null)) |_| {
+        std.debug.print("accepted: {s}\n", .{source});
+        return error.InvalidStatementAccepted;
+    } else |err| {
+        if (err != wanted) std.debug.print("{s}: {s} (wanted {s})\n", .{ source, @errorName(err), @errorName(wanted) });
+        try check(err == wanted);
+        const report = db.errorReport(err) orelse return error.DdlAlterContractFailed;
+        try same(report.text(.message), message);
+        if (extra) |text| try same(if (report.text(.detail).len != 0) report.text(.detail) else report.text(.hint), text);
+    }
+    try check(used == 0);
+    try same(try query(&db, probe), unchanged);
+}
+
 fn statement(slot: u16, source: []const u8) !void {
     var result: DB.Result = .{};
     db.statement(slot, source, &result, .{}) catch |err| {
@@ -750,7 +769,462 @@ fn constraintsAndCollations() !void {
     try sameState(&.{"SELECT attname, attcollation FROM pg_attribute WHERE attrelid = 'k8'::regclass AND attnum > 0"});
 }
 
+// ---- Relation settings (tableddl lane) ----------------------------------------
+
+fn relationSettings() !void {
+    reset();
+    try run("CREATE UNLOGGED TABLE ul(a INT PRIMARY KEY, b TEXT)");
+    const persistence = "SELECT relname, relpersistence FROM pg_class WHERE relname IN ('ul', 'ul_pkey', 'lg') ORDER BY 1";
+    try expect(persistence, "ul|u;ul_pkey|u");
+    try sameState(&.{persistence});
+    try run("ALTER TABLE ul SET LOGGED");
+    try expect(persistence, "ul|p;ul_pkey|p");
+    try run("ALTER TABLE ul SET UNLOGGED");
+    try run("CREATE TABLE lg(x INT REFERENCES ul)");
+    try run("ALTER TABLE ul SET LOGGED");
+    try rejects("ALTER TABLE ul SET UNLOGGED", error.InvalidTableDefinition, persistence, "lg|p;ul|p;ul_pkey|p");
+    // Storage parameters: SET merges, RESET removes, both validated.
+    const options = "SELECT reloptions FROM pg_class WHERE relname = 'ul'";
+    try run("ALTER TABLE ul SET (fillfactor = 50, autovacuum_enabled = false)");
+    try expect(options, "{fillfactor=50,autovacuum_enabled=false}");
+    try run("ALTER TABLE ul SET (fillfactor = 70)");
+    try expect(options, "{fillfactor=70,autovacuum_enabled=false}");
+    try rejects("ALTER TABLE ul SET (security_barrier = off)", error.InvalidParameterValue, options, "{fillfactor=70,autovacuum_enabled=false}");
+    try rejects("ALTER TABLE ul SET (fillfactor = 5)", error.InvalidParameterValue, options, "{fillfactor=70,autovacuum_enabled=false}");
+    try run("ALTER TABLE ul RESET (fillfactor)");
+    try expect(options, "{autovacuum_enabled=false}");
+    try sameState(&.{ options, persistence });
+    try run("ALTER TABLE ul RESET (autovacuum_enabled)");
+    try expect(options, "NULL");
+    try sameState(&.{options});
+    // Rolled back with its transaction.
+    const tx = try db.begin();
+    try statement(tx, "ALTER TABLE ul SET (fillfactor = 20)");
+    try same(try rows(tx, options), "{fillfactor=20}");
+    db.abort(tx);
+    try expect(options, "NULL");
+    // CLUSTER ON and REPLICA IDENTITY.
+    try run("CREATE INDEX ul_b ON ul(b)");
+    const clustered = "SELECT c.relname, i.indisclustered, i.indisreplident FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = 'ul'::regclass ORDER BY 1";
+    try run("ALTER TABLE ul CLUSTER ON ul_b");
+    try expect(clustered, "ul_b|t|f;ul_pkey|f|f");
+    try run("ALTER TABLE ul SET WITHOUT CLUSTER, REPLICA IDENTITY USING INDEX ul_pkey");
+    try expect(clustered, "ul_b|f|f;ul_pkey|f|t");
+    try expect("SELECT relreplident FROM pg_class WHERE relname = 'ul'", "i");
+    try rejects("ALTER TABLE ul REPLICA IDENTITY USING INDEX ul_b", error.WrongObjectType, clustered, "ul_b|f|f;ul_pkey|f|t");
+    try rejects("ALTER TABLE ul CLUSTER ON nope", error.UndefinedObject, clustered, "ul_b|f|f;ul_pkey|f|t");
+    try run("ALTER TABLE ul REPLICA IDENTITY FULL, SET WITHOUT OIDS");
+    try expect("SELECT relreplident FROM pg_class WHERE relname = 'ul'", "f");
+    try sameState(&.{ clustered, "SELECT relreplident FROM pg_class WHERE relname = 'ul'" });
+    // Attribute options follow their column.
+    const attoptions = "SELECT attname, attoptions FROM pg_attribute WHERE attrelid = 'ul'::regclass AND attnum > 0 ORDER BY attnum";
+    try run("ALTER TABLE ul ALTER COLUMN b SET (n_distinct = 5, pg_attver = '0/1')");
+    try expect(attoptions, "a|NULL;b|{n_distinct=5}");
+    try rejects("ALTER TABLE ul ALTER COLUMN b SET (x.n_distinct = 1)", error.InvalidParameterValue, attoptions, "a|NULL;b|{n_distinct=5}");
+    try rejects("ALTER TABLE ul ALTER COLUMN b SET (nope = 1)", error.InvalidParameterValue, attoptions, "a|NULL;b|{n_distinct=5}");
+    try run("ALTER TABLE ul ADD COLUMN c INT");
+    try run("ALTER TABLE ul DROP COLUMN a CASCADE");
+    try expect(attoptions, "b|{n_distinct=5};c|NULL");
+    try sameState(&.{attoptions});
+    try run("ALTER TABLE ul ALTER COLUMN b RESET (n_distinct)");
+    try expect(attoptions, "b|NULL;c|NULL");
+    // Partitioned tables have no storage of their own.
+    try run("CREATE TABLE pt(a INT) PARTITION BY RANGE (a)");
+    try rejects("ALTER TABLE pt SET LOGGED", error.WrongObjectType, options, "NULL");
+    try rejects("ALTER TABLE pt SET (fillfactor = 50)", error.WrongObjectType, options, "NULL");
+    try rejects("CREATE UNLOGGED TABLE pu(a INT) PARTITION BY RANGE (a)", error.UnsupportedStatement, options, "NULL");
+}
+
+// ---- WITHOUT OVERLAPS keys (tableddl lane) -----------------------------------
+
+fn withoutOverlaps() !void {
+    reset();
+    const probe = "SELECT count(*) FROM pg_class WHERE relname LIKE 'tr%'";
+    try rejects("CREATE TABLE tr(v daterange, CONSTRAINT tr_pk PRIMARY KEY (v WITHOUT OVERLAPS))", error.Syntax, probe, "0");
+    try rejects("CREATE TABLE tr(id int4range, v TEXT, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.TypeMismatch, probe, "0");
+    try rejects("CREATE TABLE tr(id INT, v int4range, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))", error.UndefinedObject, probe, "0");
+    try run("CREATE TABLE tr(id int4range, v int4range, CONSTRAINT tr_pk PRIMARY KEY (id, v WITHOUT OVERLAPS))");
+    const definition = "SELECT contype, conperiod, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tr_pk'";
+    try expect(definition, "p|t|PRIMARY KEY (id, v WITHOUT OVERLAPS)");
+    try expect("SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = 'tr'::regclass AND attnum > 0 ORDER BY attnum", "id|t;v|t");
+    try expect("SELECT i.indisunique, i.indisprimary, i.indisexclusion, pg_get_indexdef(i.indexrelid) FROM pg_index i WHERE i.indrelid = 'tr'::regclass",
+        "t|t|t|CREATE UNIQUE INDEX tr_pk ON public.tr USING gist (id, v)");
+    try run("INSERT INTO tr VALUES ('[1,2)', '[1,5)'), ('[1,2)', '[5,9)'), ('[2,3)', '[1,5)')");
+    const rows_probe = "SELECT count(*) FROM tr";
+    try rejects("INSERT INTO tr VALUES ('[1,2)', '[4,6)')", error.ExclusionViolation, rows_probe, "3");
+    try rejects("INSERT INTO tr VALUES ('[3,4)', 'empty')", error.CheckViolation, rows_probe, "3");
+    try rejects("INSERT INTO tr VALUES ('[3,4)', NULL)", error.NotNullViolation, rows_probe, "3");
+    try sameState(&.{ definition, "SELECT * FROM tr ORDER BY 1, 2" });
+    // ADD CONSTRAINT over existing rows.
+    try run("CREATE TABLE tr2(id int4range, v int4range)");
+    try run("INSERT INTO tr2 VALUES ('[1,2)', '[1,5)'), ('[1,2)', '[3,9)')");
+    try rejects("ALTER TABLE tr2 ADD CONSTRAINT tr2_uq UNIQUE (id, v WITHOUT OVERLAPS)", error.ExclusionViolation, "SELECT count(*) FROM pg_constraint WHERE conname = 'tr2_uq'", "0");
+    try run("DELETE FROM tr2 WHERE v = '[3,9)'");
+    try run("ALTER TABLE tr2 ADD CONSTRAINT tr2_uq UNIQUE (id, v WITHOUT OVERLAPS)");
+    try expect("SELECT contype, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tr2_uq'", "u|UNIQUE (id, v WITHOUT OVERLAPS)");
+    try sameState(&.{"SELECT contype, conperiod FROM pg_constraint WHERE conname = 'tr2_uq'"});
+    // Temporal foreign keys: the referenced rows together cover the period.
+    try run("CREATE TABLE tf(id int4range, v int4range, pid int4range, CONSTRAINT tf_fk FOREIGN KEY (pid, PERIOD v) REFERENCES tr (id, PERIOD v))");
+    try expect("SELECT contype, conperiod, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'tf_fk'", "f|t|FOREIGN KEY (pid, PERIOD v) REFERENCES tr(id, PERIOD v)");
+    const count_tf = "SELECT count(*) FROM tf";
+    try run("INSERT INTO tf VALUES ('[1,2)', '[2,8)', '[1,2)')");
+    try rejects("INSERT INTO tf VALUES ('[2,3)', '[2,10)', '[1,2)')", error.ForeignKeyViolation, count_tf, "1");
+    try rejects("INSERT INTO tf VALUES ('[2,3)', '[2,4)', '[9,10)')", error.ForeignKeyViolation, count_tf, "1");
+    // NO ACTION: removing a covering row is refused, an uncovered one not.
+    try rejects("DELETE FROM tr WHERE id = '[1,2)' AND v = '[5,9)'", error.ForeignKeyViolation, rows_probe, "3");
+    try run("DELETE FROM tr WHERE id = '[2,3)'");
+    try sameState(&.{ "SELECT * FROM tf", "SELECT contype, conperiod FROM pg_constraint WHERE conname = 'tf_fk'" });
+    try rejects("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr (id, v))", error.InvalidForeignKey, probe, "4");
+    try rejects("CREATE TABLE tg(v int4range, pid int4range, FOREIGN KEY (pid, PERIOD v) REFERENCES tr ON DELETE CASCADE)", error.UnsupportedStatement, probe, "4");
+    // A multirange period: overlap is any component's; the empty
+    // multirange is refused like an empty range.
+    try run("CREATE TABLE tm(id int4range, v int4multirange)");
+    try run("INSERT INTO tm VALUES ('[1,2)', '{[1,3), [7,9)}'), ('[1,2)', '{[3,5)}')");
+    try run("ALTER TABLE tm ADD CONSTRAINT tm_uq UNIQUE (id, v WITHOUT OVERLAPS)");
+    try rejects("INSERT INTO tm VALUES ('[1,2)', '{[8,10)}')", error.ExclusionViolation, "SELECT count(*) FROM tm", "2");
+    try rejects("INSERT INTO tm VALUES ('[1,2)', '{}')", error.CheckViolation, "SELECT count(*) FROM tm", "2");
+    try run("INSERT INTO tm VALUES ('[1,2)', '{[5,7)}'), ('[2,3)', '{[1,9)}')");
+    try expect("SELECT count(*) FROM tm", "4");
+}
+
+// ---- Identity option lists and foreign key messages (tableddl lane) -----------
+
+fn identityOptionLists() !void {
+    reset();
+    try run("CREATE TABLE io(a INT GENERATED ALWAYS AS IDENTITY, b INT)");
+    try run("INSERT INTO io(b) VALUES (1)");
+    try run("ALTER TABLE io ALTER COLUMN a SET GENERATED BY DEFAULT SET INCREMENT BY 2 SET START WITH 100 RESTART");
+    try run("INSERT INTO io(b) VALUES (2), (3)");
+    try expect("SELECT a, b FROM io ORDER BY b", "1|1;100|2;102|3");
+    try expect("SELECT attidentity FROM pg_attribute WHERE attrelid = 'io'::regclass AND attname = 'a'", "d");
+    try run("ALTER TABLE io ALTER COLUMN a SET MAXVALUE 1000");
+    try expect("SELECT seqincrement, seqmax FROM pg_sequence", "2|1000");
+    try rejects("ALTER TABLE io ALTER COLUMN b SET INCREMENT BY 3", error.ObjectNotInPrerequisiteState, "SELECT seqincrement FROM pg_sequence", "2");
+    try sameState(&.{ "SELECT seqincrement, seqmax, seqstart FROM pg_sequence", "SELECT * FROM io ORDER BY b" });
+    // MATCH FULL mixing NULL and non-NULL key values.
+    try run("CREATE TABLE mp(a INT, b INT, PRIMARY KEY (a, b))");
+    try run("CREATE TABLE mf(a INT, b INT, CONSTRAINT mf_fk FOREIGN KEY (a, b) REFERENCES mp MATCH FULL)");
+    try rejects("INSERT INTO mf VALUES (NULL, 2)", error.ForeignKeyViolation, "SELECT count(*) FROM mf", "0");
+    try rejects("CREATE TABLE mx(a INET, b INT, FOREIGN KEY (a, b) REFERENCES mp)", error.TypeMismatch, "SELECT count(*) FROM mf", "0");
+    try rejects("CREATE TABLE mx(a INT REFERENCES io(zz))", error.ColumnNotFound, "SELECT count(*) FROM mf", "0");
+    // SET EXPRESSION AS: stored columns are computed again, virtual ones
+    // read the new expression.
+    try run("CREATE TABLE ge(a INT, s INT GENERATED ALWAYS AS (a * 2) STORED, v INT GENERATED ALWAYS AS (a + 1) VIRTUAL)");
+    try run("INSERT INTO ge(a) VALUES (1), (5)");
+    try run("ALTER TABLE ge ALTER COLUMN s SET EXPRESSION AS (a * 10)");
+    try run("ALTER TABLE ge ALTER COLUMN v SET EXPRESSION AS (a - 1)");
+    const generated = "SELECT a, s, v FROM ge ORDER BY a";
+    try expect(generated, "1|10|0;5|50|4");
+    try expect("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'ge'::regclass ORDER BY adnum", "(a * 10);(a - 1)");
+    try rejects("ALTER TABLE ge ALTER COLUMN a SET EXPRESSION AS (1)", error.ObjectNotInPrerequisiteState, generated, "1|10|0;5|50|4");
+    try sameState(&.{generated});
+}
+
+// ---- Messages: system columns, schemas, casts, FDWs, sequences (tableddl lane)
+
+/// Engine faults the regression replay hit: INSERT ... SELECT through
+/// subscripted targets (more targets than columns), and target lists
+/// longer than the build's columns.
+fn insertTargetBounds() !void {
+    reset();
+    try run("CREATE TABLE ia (id text, f int[])");
+    try run("INSERT INTO ia (f[1], f[2], id) SELECT '1', '2', 'x'");
+    try expect("SELECT id, f FROM ia", "x|{1,2}");
+    try rejects("INSERT INTO ia (f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]) SELECT 1, 2, 3, 4, 5, 6, 7, 8, 9", error.ColumnCapacity, "SELECT count(*) FROM ia", "1");
+    try sameState(&.{"SELECT id, f FROM ia"});
+}
+
+/// ADD COLUMN with identity or generation: existing rows take values.
+fn addComputedColumns() !void {
+    reset();
+    try run("CREATE TABLE itest13 (a int)");
+    try run("INSERT INTO itest13 VALUES (1), (2), (3)");
+    try run("ALTER TABLE itest13 ADD COLUMN b int GENERATED BY DEFAULT AS IDENTITY");
+    try expect("SELECT a, b FROM itest13 ORDER BY a", "1|1;2|2;3|3");
+    try run("INSERT INTO itest13 (a) VALUES (4)");
+    try expect("SELECT b FROM itest13 WHERE a = 4", "4");
+    try expect("SELECT attidentity, attnotnull FROM pg_attribute WHERE attrelid = 'itest13'::regclass AND attname = 'b'", "d|t");
+    try run("CREATE TABLE gtest25 (a int PRIMARY KEY)");
+    try run("INSERT INTO gtest25 VALUES (3), (4)");
+    try run("ALTER TABLE gtest25 ADD COLUMN b int GENERATED ALWAYS AS (a * 2) STORED, ALTER COLUMN b SET EXPRESSION AS (a * 3)");
+    try expect("SELECT a, b FROM gtest25 ORDER BY a", "3|9;4|12");
+    try rejects("ALTER TABLE gtest25 ADD COLUMN x int GENERATED ALWAYS AS (z * 4) STORED", error.ColumnNotFound, "SELECT a, b FROM gtest25 ORDER BY a", "3|9;4|12");
+    try run("ALTER TABLE gtest25 ADD COLUMN v int GENERATED ALWAYS AS (a * 10) VIRTUAL NOT NULL");
+    try expect("SELECT a, v FROM gtest25 ORDER BY a", "3|30;4|40");
+    try run("INSERT INTO gtest25 (a) VALUES (5)");
+    try expect("SELECT b, v FROM gtest25 WHERE a = 5", "15|50");
+    try sameState(&.{ "SELECT a, b FROM itest13 ORDER BY a", "SELECT * FROM gtest25 ORDER BY a" });
+    try run("INSERT INTO itest13 (a) VALUES (5)");
+    try expect("SELECT b FROM itest13 WHERE a = 5", "5");
+}
+
+/// ON DELETE SET NULL / SET DEFAULT (columns) (PostgreSQL 15).
+fn deleteSetColumns() !void {
+    reset();
+    try run("CREATE TABLE pk (tid int, id int, PRIMARY KEY (tid, id))");
+    try rejectsSaying("CREATE TABLE fk (tid int, id int, foo int, FOREIGN KEY (tid, id) REFERENCES pk ON DELETE SET NULL (bar))", error.ColumnNotFound, "column \"bar\" referenced in foreign key constraint does not exist", null, "SELECT count(*) FROM pg_class WHERE relname = 'fk'", "0");
+    try rejectsSaying("CREATE TABLE fk (tid int, id int, foo int, FOREIGN KEY (tid, id) REFERENCES pk ON DELETE SET NULL (foo))", error.InvalidForeignKey, "column \"foo\" referenced in ON DELETE SET action must be part of foreign key", null, "SELECT count(*) FROM pg_class WHERE relname = 'fk'", "0");
+    try rejectsSaying("CREATE TABLE fk (tid int, id int, foo int, FOREIGN KEY (tid, foo) REFERENCES pk ON UPDATE SET NULL (foo))", error.UnsupportedStatement, "a column list with SET NULL is only supported for ON DELETE actions", null, "SELECT count(*) FROM pg_class WHERE relname = 'fk'", "0");
+    try run("CREATE TABLE fk (tid int, id int, n int, d int DEFAULT 0, FOREIGN KEY (tid, n) REFERENCES pk ON DELETE SET NULL (n), FOREIGN KEY (tid, d) REFERENCES pk ON DELETE SET DEFAULT (d, d))");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'fk'::regclass ORDER BY conname COLLATE \"C\"", "FOREIGN KEY (tid, d) REFERENCES pk(tid, id) ON DELETE SET DEFAULT (d);FOREIGN KEY (tid, n) REFERENCES pk(tid, id) ON DELETE SET NULL (n)");
+    try expect("SELECT confdelsetcols::text FROM pg_constraint WHERE conrelid = 'fk'::regclass ORDER BY conname COLLATE \"C\"", "{4};{3}");
+    try run("INSERT INTO pk VALUES (1, 0), (1, 1), (1, 2)");
+    try run("INSERT INTO fk VALUES (1, 1, 1, NULL), (1, 2, NULL, 2)");
+    try run("DELETE FROM pk WHERE id = 1 OR id = 2");
+    try expect("SELECT tid, id, n, d FROM fk ORDER BY id", "1|1|NULL|NULL;1|2|NULL|0");
+    try sameState(&.{ "SELECT * FROM fk ORDER BY id", "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'fk'::regclass ORDER BY conname COLLATE \"C\"" });
+}
+
+/// Foreign key type pairs and messages (ATAddForeignKeyConstraint, RI triggers).
+fn foreignKeyForms() !void {
+    reset();
+    try run("CREATE TABLE pk (ptest1 numeric PRIMARY KEY)");
+    try run("INSERT INTO pk VALUES (1), (2.5)");
+    // integer widens implicitly to numeric: allowed, compared by value.
+    try run("CREATE TABLE fk (ftest1 int REFERENCES pk)");
+    try run("INSERT INTO fk VALUES (1)");
+    try rejectsSaying("INSERT INTO fk VALUES (2)", error.ForeignKeyViolation, "insert or update on table \"fk\" violates foreign key constraint \"fk_ftest1_fkey\"", "Key (ftest1)=(2) is not present in table \"pk\".", "SELECT count(*) FROM fk", "1");
+    try rejectsSaying("DELETE FROM pk WHERE ptest1 = 1", error.ForeignKeyViolation, "update or delete on table \"pk\" violates foreign key constraint \"fk_ftest1_fkey\" on table \"fk\"", "Key (ptest1)=(1) is still referenced from table \"fk\".", "SELECT count(*) FROM pk", "2");
+    // numeric does not coerce implicitly to integer.
+    try run("CREATE TABLE ipk (id int PRIMARY KEY)");
+    try rejectsSaying("CREATE TABLE nfk (n numeric REFERENCES ipk)", error.TypeMismatch, "foreign key constraint \"nfk_n_fkey\" cannot be implemented", "Key columns \"n\" of the referencing table and \"id\" of the referenced table are of incompatible types: numeric and integer.", "SELECT count(*) FROM pg_class WHERE relname = 'nfk'", "0");
+    try rejectsSaying("CREATE TABLE sfk (a int, CONSTRAINT c FOREIGN KEY (tableoid) REFERENCES ipk(id))", error.InvalidForeignKey, "system columns cannot be used in foreign keys", null, "SELECT count(*) FROM pg_class WHERE relname = 'sfk'", "0");
+    try rejectsSaying("CREATE TABLE sfk (a oid, CONSTRAINT c FOREIGN KEY (a) REFERENCES ipk(tableoid))", error.InvalidForeignKey, "system columns cannot be used in foreign keys", null, "SELECT count(*) FROM pg_class WHERE relname = 'sfk'", "0");
+    // A self reference finds the table's own PRIMARY KEY (columns).
+    try rejectsSaying("CREATE TABLE self (a int, b inet, c int, d inet, PRIMARY KEY (a, b), FOREIGN KEY (d, c) REFERENCES self)", error.TypeMismatch, "foreign key constraint \"self_d_c_fkey\" cannot be implemented", "Key columns \"d\" of the referencing table and \"a\" of the referenced table are of incompatible types: inet and integer.", "SELECT count(*) FROM pg_class WHERE relname = 'self'", "0");
+    try run("CREATE TABLE self (a int, b int, c int, d int, PRIMARY KEY (a, b), FOREIGN KEY (c, d) REFERENCES self)");
+    try expect("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'self'::regclass AND contype = 'f'", "FOREIGN KEY (c, d) REFERENCES self(a, b)");
+    // The key's side reports first (RI_ConstraintTrigger_a_ before _c_).
+    try run("INSERT INTO self VALUES (1, 1, 1, 1)");
+    try rejectsSaying("UPDATE self SET a = 3 WHERE a = 1", error.ForeignKeyViolation, "update or delete on table \"self\" violates foreign key constraint \"self_c_d_fkey\" on table \"self\"", "Key (a, b)=(1, 1) is still referenced from table \"self\".", "SELECT a FROM self", "1");
+}
+
+/// A table whose row type another table stores (find_composite_type_dependencies).
+fn rowTypeInUse() !void {
+    reset();
+    try run("CREATE TABLE attmp (initial int4)");
+    try run("CREATE TABLE attmp2 (tbl attmp)");
+    const probe = "SELECT count(*) FROM pg_attribute WHERE attrelid = 'attmp'::regclass AND attnum > 0";
+    try rejectsSaying("ALTER TABLE attmp ADD COLUMN b int4 DEFAULT 100", error.UnsupportedStatement, "cannot alter table \"attmp\" because column \"attmp2.tbl\" uses its row type", null, probe, "1");
+    try rejectsSaying("ALTER TABLE attmp ADD COLUMN e int GENERATED ALWAYS AS (initial) STORED", error.UnsupportedStatement, "cannot alter table \"attmp\" because column \"attmp2.tbl\" uses its row type", null, probe, "1");
+    try rejectsSaying("ALTER TABLE attmp ALTER COLUMN initial TYPE int8", error.UnsupportedStatement, "cannot alter table \"attmp\" because column \"attmp2.tbl\" uses its row type", null, probe, "1");
+    try run("CREATE TABLE at_tab1 (a int, b text)");
+    try run("CREATE TABLE at_tab3 (x int, y at_tab1[])");
+    try rejectsSaying("ALTER TABLE at_tab1 ALTER COLUMN b TYPE varchar", error.UnsupportedStatement, "cannot alter table \"at_tab1\" because column \"at_tab3.y\" uses its row type", null, "SELECT atttypid FROM pg_attribute WHERE attrelid = 'at_tab1'::regclass AND attname = 'b'", "25");
+}
+
+/// WITHOUT OVERLAPS keys and PERIOD foreign keys on partitioned tables.
+fn temporalPartitioned() !void {
+    reset();
+    try run("CREATE TABLE tpr (id int4range, valid_at daterange, name text, CONSTRAINT tpr_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)) PARTITION BY LIST (id)");
+    try run("CREATE TABLE tp1 PARTITION OF tpr FOR VALUES IN ('[1,2)', '[2,3)')");
+    try run("CREATE TABLE tp2 PARTITION OF tpr FOR VALUES IN ('[3,4)', '[4,5)')");
+    try run("INSERT INTO tpr (id, valid_at, name) VALUES ('[1,2)', daterange('2000-01-01', '2000-02-01'), 'one'), ('[1,2)', daterange('2000-02-01', '2000-03-01'), 'one'), ('[3,4)', daterange('2000-01-01', '2010-01-01'), 'three')");
+    try expect("SELECT id, valid_at FROM tp1 ORDER BY id, valid_at", "[1,2)|[2000-01-01,2000-02-01);[1,2)|[2000-02-01,2000-03-01)");
+    try expect("SELECT conname FROM pg_constraint WHERE contype = 'p' ORDER BY 1", "tp1_pkey;tp2_pkey;tpr_pk");
+    try rejectsSaying("INSERT INTO tpr VALUES ('[1,2)', daterange('2000-01-15', '2000-01-20'), 'x')", error.ExclusionViolation, "conflicting key value violates exclusion constraint \"tp1_pkey\"", "Key (id, valid_at)=([1,2), [2000-01-15,2000-01-20)) conflicts with existing key (id, valid_at)=([1,2), [2000-01-01,2000-02-01)).", "SELECT count(*) FROM tpr", "3");
+    try rejectsSaying("CREATE TABLE tbad (id int4range, valid_at daterange, CONSTRAINT tbad_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)) PARTITION BY LIST (valid_at)", error.UnsupportedStatement, "cannot match partition key to index on column \"valid_at\" using non-equal operator \"&&\"", null, "SELECT count(*) FROM pg_class WHERE relname = 'tbad'", "0");
+    // A PERIOD foreign key covered across the referenced rows of a partition.
+    try run("CREATE TABLE tfk (id int4range, valid_at daterange, parent_id int4range, CONSTRAINT tfk_fk FOREIGN KEY (parent_id, PERIOD valid_at) REFERENCES tpr (id, PERIOD valid_at))");
+    try run("INSERT INTO tfk VALUES ('[1,2)', daterange('2000-01-05', '2000-02-15'), '[1,2)')");
+    try rejectsSaying("INSERT INTO tfk VALUES ('[2,3)', daterange('2000-01-05', '2000-04-15'), '[1,2)')", error.ForeignKeyViolation, "insert or update on table \"tfk\" violates foreign key constraint \"tfk_fk\"", "Key (parent_id, valid_at)=([1,2), [2000-01-05,2000-04-15)) is not present in table \"tpr\".", "SELECT count(*) FROM tfk", "1");
+    try rejectsSaying("DELETE FROM tpr WHERE id = '[1,2)' AND valid_at = daterange('2000-02-01', '2000-03-01')", error.ForeignKeyViolation, "update or delete on table \"tpr\" violates foreign key constraint \"tfk_fk\" on table \"tfk\"", "Key (id, valid_at)=([1,2), [2000-02-01,2000-03-01)) is still referenced from table \"tfk\".", "SELECT count(*) FROM tpr", "3");
+    try run("DELETE FROM tpr WHERE id = '[3,4)'");
+    try expect("SELECT count(*) FROM tp2", "0");
+}
+
+/// LIKE ... INCLUDING COMMENTS / ALL: column comments follow by name.
+fn likeComments() !void {
+    reset();
+    try run("CREATE TABLE lsrc (a text, b int, PRIMARY KEY (a))");
+    try run("COMMENT ON COLUMN lsrc.a IS 'A'");
+    try run("COMMENT ON COLUMN lsrc.b IS 'B'");
+    try run("CREATE TABLE lall (x int, LIKE lsrc INCLUDING ALL)");
+    try run("CREATE TABLE lcom (LIKE lsrc INCLUDING COMMENTS)");
+    try run("CREATE TABLE lnone (LIKE lsrc INCLUDING ALL EXCLUDING COMMENTS)");
+    try expect("SELECT col_description('lall'::regclass, 1), col_description('lall'::regclass, 2), col_description('lall'::regclass, 3)", "NULL|A|B");
+    try expect("SELECT col_description('lcom'::regclass, 1), col_description('lcom'::regclass, 2)", "A|B");
+    try expect("SELECT count(*) FROM pg_description WHERE objoid = 'lnone'::regclass", "0");
+    try sameState(&.{"SELECT objsubid, description FROM pg_description WHERE objoid IN ('lall'::regclass, 'lcom'::regclass) ORDER BY objoid, objsubid"});
+}
+
+/// varchar(n)[] messages: the element type's typmod.
+fn catalogAndArrayTypmod() !void {
+    reset();
+    try run("CREATE TABLE vat (c varchar(3)[])");
+    try rejectsSaying("INSERT INTO vat VALUES ('{abcd}')", error.StringDataRightTruncation, "value too long for type character varying(3)", null, "SELECT count(*) FROM vat", "0");
+    try expect("SELECT '{abcd}'::varchar(3)[]", "{abc}");
+}
+
+/// A domain over an array of a composite type (DefineDomain).
+fn compositeArrayDomain() !void {
+    reset();
+    try run("CREATE TYPE comptype AS (r float8, i float8)");
+    try run("CREATE DOMAIN dcomptypea AS comptype[] CHECK ((VALUE[1]).r <= (VALUE[1]).i)");
+    try run("CREATE TABLE dct (d1 dcomptypea)");
+    try run("INSERT INTO dct VALUES (ARRAY[ROW(1,2)::comptype])");
+    try rejectsSaying("INSERT INTO dct VALUES (ARRAY[ROW(2,1)::comptype])", error.CheckViolation, "value for domain dcomptypea violates check constraint \"dcomptypea_check\"", null, "SELECT count(*) FROM dct", "1");
+    try expect("SELECT (d1[1]).r, d1 FROM dct", "1|{\"(1,2)\"}");
+    try expect("SELECT typbasetype = 'comptype[]'::regtype, typtype FROM pg_type WHERE typname = 'dcomptypea'", "t|d");
+    try sameState(&.{"SELECT d1 FROM dct"});
+}
+
+/// Typed tables (CREATE TABLE ... OF type; transformOfType).
+fn typedTables() !void {
+    reset();
+    const tables = "SELECT relname FROM pg_class WHERE relname LIKE 'person%' AND relkind = 'r' ORDER BY relname";
+    try rejectsSaying("CREATE TABLE ttable1 OF nothing", error.UndefinedObject, "type \"nothing\" does not exist", null, tables, "");
+    try run("CREATE TYPE person_type AS (id int, name text)");
+    try run("CREATE TABLE persons OF person_type");
+    try run("CREATE TABLE IF NOT EXISTS persons OF person_type");
+    try expect("SELECT reloftype = 'person_type'::regtype FROM pg_class WHERE relname = 'persons'", "t");
+    try run("INSERT INTO persons VALUES (1, 'test')");
+    try expect("SELECT id, name FROM persons", "1|test");
+    try rejectsSaying("CREATE TABLE personsx OF person_type (myname WITH OPTIONS NOT NULL)", error.ColumnNotFound, "column \"myname\" does not exist", null, tables, "persons");
+    try run("CREATE TABLE persons2 OF person_type (id WITH OPTIONS PRIMARY KEY, UNIQUE (name))");
+    try rejects("INSERT INTO persons2 VALUES (NULL, 'x')", error.NotNullViolation, tables, "persons;persons2");
+    try run("CREATE TABLE persons3 OF person_type (PRIMARY KEY (id), name NOT NULL DEFAULT '')");
+    try run("INSERT INTO persons3 (id) VALUES (4)");
+    try expect("SELECT id, name = '' FROM persons3", "4|t");
+    try rejectsSaying("CREATE TABLE persons4 OF person_type (name WITH OPTIONS NOT NULL, name WITH OPTIONS DEFAULT '')", error.DuplicateColumn,
+        "column \"name\" specified more than once", null, tables, "persons;persons2;persons3");
+    try run("CREATE TABLE stuff (id int)");
+    try rejectsSaying("CREATE TABLE persons5 OF stuff", error.WrongObjectType, "type stuff is the row type of another table",
+        "A typed table must use a stand-alone composite type created with CREATE TYPE.", tables, "persons;persons2;persons3");
+    try run("CREATE TYPE tt_enum_type AS ENUM ('a')");
+    try rejectsSaying("CREATE TABLE persons6 OF tt_enum_type", error.WrongObjectType, "type tt_enum_type is not a composite type", null, tables, "persons;persons2;persons3");
+    try sameState(&.{ tables, "SELECT id, name FROM persons", "SELECT relname, reloftype <> 0 FROM pg_class WHERE relname LIKE 'person%' AND relkind = 'r' ORDER BY 1" });
+    // Column changes are refused on a typed table.
+    try rejectsSaying("ALTER TABLE persons ADD COLUMN comment text", error.WrongObjectType, "cannot add column to typed table", null, tables, "persons;persons2;persons3");
+    try rejectsSaying("ALTER TABLE persons DROP COLUMN name", error.WrongObjectType, "cannot drop column from typed table", null, tables, "persons;persons2;persons3");
+    try rejectsSaying("ALTER TABLE persons RENAME COLUMN id TO num", error.WrongObjectType, "cannot rename column of typed table", null, tables, "persons;persons2;persons3");
+    try rejectsSaying("ALTER TABLE persons ALTER COLUMN name TYPE varchar", error.WrongObjectType, "cannot alter column type of typed table", null, tables, "persons;persons2;persons3");
+    try rejectsSaying("ALTER TABLE persons INHERIT stuff", error.WrongObjectType, "cannot change inheritance of typed table", null, tables, "persons;persons2;persons3");
+    // DROP TYPE: the typed tables depend on it.
+    try rejectsSaying("DROP TYPE person_type RESTRICT", error.DependentObjects, "cannot drop type person_type because other objects depend on it",
+        "table persons depends on type person_type\ntable persons2 depends on type person_type\ntable persons3 depends on type person_type", tables, "persons;persons2;persons3");
+    try run("DROP TYPE person_type CASCADE");
+    try expect(tables, "");
+    // ALTER TABLE ... OF / NOT OF (ATExecAddOf / ATExecDropOf).
+    try run("CREATE TYPE tt_t0 AS (x int, y numeric(8,2))");
+    try run("CREATE TABLE tt0 (x int NOT NULL, y numeric(8,2))");
+    try run("CREATE TABLE tt1 (x int, y bigint)");
+    try run("CREATE TABLE tt2 (x int, y numeric(9,2))");
+    try run("CREATE TABLE tt3 (y numeric(8,2), x int)");
+    try run("CREATE TABLE tt4 (x int)");
+    try run("CREATE TABLE tt5 (x int, y numeric(8,2), z int)");
+    try run("CREATE TABLE tt6 () INHERITS (tt0)");
+    const typed = "SELECT relname FROM pg_class WHERE reloftype <> 0 ORDER BY 1";
+    try run("ALTER TABLE tt0 OF tt_t0");
+    try rejectsSaying("ALTER TABLE tt1 OF tt_t0", error.TypeMismatch, "table \"tt1\" has different type for column \"y\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt2 OF tt_t0", error.TypeMismatch, "table \"tt2\" has different type for column \"y\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt3 OF tt_t0", error.TypeMismatch, "table has column \"y\" where type requires \"x\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt4 OF tt_t0", error.TypeMismatch, "table is missing column \"y\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt5 OF tt_t0", error.TypeMismatch, "table has extra column \"z\"", null, typed, "tt0");
+    try rejectsSaying("ALTER TABLE tt6 OF tt_t0", error.WrongObjectType, "typed tables cannot inherit", null, typed, "tt0");
+    try run("ALTER TABLE tt0 NOT OF");
+    try expect(typed, "");
+    try run("ALTER TABLE tt0 OF tt_t0");
+    try sameState(&.{ typed, tables });
+}
+
+fn tableddlMessages() !void {
+    reset();
+    const tables = "SELECT count(*) FROM pg_class WHERE relname LIKE 'm%'";
+    try rejectsSaying("CREATE TABLE mx(xmin INT)", error.DuplicateColumn, "column name \"xmin\" conflicts with a system column name", null, tables, "0");
+    try run("CREATE TABLE mt(a INT, b INT)");
+    try rejectsSaying("ALTER TABLE mt ADD COLUMN ctid INT", error.DuplicateColumn, "column name \"ctid\" conflicts with a system column name", null, tables, "1");
+    try rejectsSaying("ALTER TABLE mt RENAME COLUMN a TO tableoid", error.DuplicateColumn, "column name \"tableoid\" conflicts with a system column name", null, tables, "1");
+    try rejectsSaying("ALTER TABLE mt RENAME COLUMN a TO b", error.DuplicateColumn, "column \"b\" of relation \"mt\" already exists", null, tables, "1");
+    try rejectsSaying("DROP TRIGGER tg ON nosuch.mt", error.UndefinedSchema, "schema \"nosuch\" does not exist", null, tables, "1");
+    try run("DROP TRIGGER IF EXISTS tg ON nosuch.mt");
+    try run("DROP RULE IF EXISTS r ON missing_table");
+    try rejectsSaying("DROP CAST (text AS text)", error.UndefinedObject, "cast from type text to type text does not exist", null, tables, "1");
+    try run("DROP CAST IF EXISTS (text AS text)");
+    try rejectsSaying("DROP SERVER nosrv", error.UndefinedObject, "server \"nosrv\" does not exist", null, tables, "1");
+    try rejectsSaying("DROP FOREIGN DATA WRAPPER nofdw", error.UndefinedObject, "foreign-data wrapper \"nofdw\" does not exist", null, tables, "1");
+    try run("DROP SERVER IF EXISTS nosrv");
+    // CREATE SEQUENCE ... OWNED BY (process_owned_by).
+    const owned = "SELECT d.refobjid = 'mt'::regclass, d.refobjsubid, d.deptype FROM pg_depend d JOIN pg_class c ON c.oid = d.objid WHERE c.relname = 'ms' AND d.refclassid = 'pg_class'::regclass";
+    try rejectsSaying("CREATE SEQUENCE ms OWNED BY nobody", error.Syntax, "invalid OWNED BY option", "Specify OWNED BY table.column or OWNED BY NONE.", tables, "1");
+    try rejectsSaying("CREATE SEQUENCE ms OWNED BY mt.zz", error.ColumnNotFound, "column \"zz\" of relation \"mt\" does not exist", null, tables, "1");
+    try run("CREATE INDEX mt_idx ON mt(a)");
+    try rejectsSaying("CREATE SEQUENCE ms OWNED BY mt_idx.a", error.WrongObjectType, "sequence cannot be owned by relation \"mt_idx\"", "This operation is not supported for indexes.", tables, "2");
+    try run("CREATE SEQUENCE ms OWNED BY mt.b");
+    try expect(owned, "t|2|a");
+    try sameState(&.{ owned, tables });
+    // Dropping the table drops its owned sequence.
+    try run("DROP TABLE mt");
+    try expect("SELECT count(*) FROM pg_class WHERE relname IN ('ms', 'mt')", "0");
+    try run("CREATE SEQUENCE ms OWNED BY NONE");
+    try expect("SELECT count(*) FROM pg_class WHERE relname = 'ms'", "1");
+    // CREATE SCHEMA elements must not name another schema; IF NOT EXISTS
+    // takes none; AUTHORIZATION CURRENT_ROLE names the schema.
+    const schemas = "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'ns%'";
+    try rejectsSaying("CREATE SCHEMA nsa CREATE TABLE other.t (id INT)", error.InvalidSchemaDefinition, "CREATE specifies a schema (other) different from the one being created (nsa)", null, schemas, "0");
+    try rejectsSaying("CREATE SCHEMA nsa CREATE TABLE t (id INT) CREATE INDEX ON other.t (id)", error.InvalidSchemaDefinition, "CREATE specifies a schema (other) different from the one being created (nsa)", null, schemas, "0");
+    try rejectsSaying("CREATE SCHEMA IF NOT EXISTS nsa CREATE TABLE t (id INT)", error.UnsupportedStatement, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements", null, schemas, "0");
+    try run("CREATE ROLE nsr SUPERUSER");
+    try run("SET ROLE nsr");
+    try run("CREATE SCHEMA AUTHORIZATION CURRENT_ROLE CREATE TABLE nsr.t (id INT)");
+    try run("RESET ROLE");
+    try expect("SELECT n.nspname, pg_get_userbyid(n.nspowner) FROM pg_namespace n WHERE n.nspname = 'nsr'", "nsr|nsr");
+    try expect("SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'nsr'", "1");
+    // Enum functions and ALTER TYPE messages (enum.c).
+    try run("CREATE TYPE rainbow AS ENUM ('red', 'orange', 'yellow', 'green', 'blue', 'purple')");
+    try expect("SELECT enum_first(NULL::rainbow), enum_last('green'::rainbow)", "red|purple");
+    // A literal against an enum array reads as one of its labels.
+    try expect("SELECT 'red' = ANY ('{red,green,blue}'::rainbow[]), 'yellow' = ANY ('{red,green,blue}'::rainbow[])", "t|f");
+    try expect("SELECT 'blue' = ALL ('{blue,blue}'::rainbow[])", "t");
+    try expect("SELECT enum_range(NULL::rainbow)", "{red,orange,yellow,green,blue,purple}");
+    try expect("SELECT enum_range('orange'::rainbow, 'green'::rainbow)", "{orange,yellow,green}");
+    try expect("SELECT enum_range(NULL, 'green'::rainbow)", "{red,orange,yellow,green}");
+    try expect("SELECT enum_range('orange'::rainbow, NULL)", "{orange,yellow,green,blue,purple}");
+    try expect("SELECT enum_range('green'::rainbow, 'orange'::rainbow)", "{}");
+    try run("ALTER TYPE rainbow ADD VALUE 'indigo' BEFORE 'purple'");
+    try expect("SELECT enum_range('blue'::rainbow, NULL)", "{blue,indigo,purple}");
+    const labels = "SELECT count(*) FROM pg_enum";
+    try rejectsSaying("ALTER TYPE rainbow ADD VALUE 'x' AFTER 'zeus'", error.InvalidParameterValue, "\"zeus\" is not an existing enum label", null, labels, "7");
+    try rejectsSaying("ALTER TYPE rainbow ADD VALUE 'red'", error.DuplicateObject, "enum label \"red\" already exists", null, labels, "7");
+    try run("ALTER TYPE rainbow ADD VALUE IF NOT EXISTS 'red'");
+    try rejectsSaying("ALTER TYPE rainbow RENAME VALUE 'blue' TO 'green'", error.DuplicateObject, "enum label \"green\" already exists", null, labels, "7");
+    try rejectsSaying("ALTER TYPE rainbow ADD VALUE 'plutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutopluto'", error.InvalidName,
+        "invalid enum label \"plutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutoplutopluto\"", "Labels must be 63 bytes or less.", labels, "7");
+    try rejects("SELECT enum_first(NULL)", error.TypeMismatch, labels, "7");
+    // CREATE / ALTER DOMAIN messages (DefineDomain, AlterDomainDropConstraint).
+    try rejectsSaying("CREATE DOMAIN d_fail AS no_such_type", error.UndefinedObject, "type \"no_such_type\" does not exist", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS anyelement", error.TypeMismatch, "\"anyelement\" is not a valid base type for a domain", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail int4 COLLATE \"C\"", error.TypeMismatch, "collations are not supported by type integer", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int CONSTRAINT cc REFERENCES t(i)", error.Syntax, "foreign key constraints not possible for domains", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 NOT NULL NO INHERIT", error.Syntax, "not-null constraints for domains cannot be marked NO INHERIT", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 NOT NULL NULL", error.Syntax, "conflicting NULL/NOT NULL constraints", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 NOT NULL DEFAULT 3 DEFAULT 3", error.Syntax, "multiple default expressions", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 UNIQUE", error.Syntax, "unique constraints not possible for domains", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 PRIMARY KEY", error.Syntax, "primary key constraints not possible for domains", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 CONSTRAINT cc GENERATED BY DEFAULT AS IDENTITY", error.Syntax, "specifying GENERATED not supported for domains", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 CONSTRAINT cc CHECK (VALUE > 1) NO INHERIT", error.Syntax, "check constraints for domains cannot be marked NO INHERIT", null, labels, "7");
+    try rejectsSaying("CREATE DOMAIN d_fail AS int4 CONSTRAINT cc CHECK (VALUE > 1) DEFERRABLE", error.Syntax, "specifying constraint deferrability not supported for domains", null, labels, "7");
+    try run("CREATE DOMAIN con AS INT");
+    try rejectsSaying("ALTER DOMAIN con DROP CONSTRAINT nonexistent", error.UndefinedObject, "constraint \"nonexistent\" of domain \"con\" does not exist", null, labels, "7");
+    try run("ALTER DOMAIN con DROP CONSTRAINT IF EXISTS nonexistent");
+    try rejectsSaying("ALTER DOMAIN nodomain DROP CONSTRAINT x", error.UndefinedObject, "type \"nodomain\" does not exist", null, labels, "7");
+}
+
 pub fn main() !void {
+    try addComputedColumns();
+    try deleteSetColumns();
+    try foreignKeyForms();
+    try rowTypeInUse();
+    try temporalPartitioned();
+    try likeComments();
+    try catalogAndArrayTypmod();
+    try compositeArrayDomain();
+    try typedTables();
+    try insertTargetBounds();
+    try tableddlMessages();
+    try identityOptionLists();
+    try relationSettings();
+    try withoutOverlaps();
     try alterColumnType();
     try alterTypeTransactions();
     try craftedRewrites();

@@ -840,9 +840,13 @@ fn legacyAttributeOptions() !void {
     try rejects("ALTER TABLE a ALTER ctid SET (pg_attver=1)", error.UnsupportedStatement, probe, "1|10");
     try rejects("ALTER TABLE a ALTER id SET ()", error.Syntax, probe, "1|10");
     try rejects("ALTER TABLE a ALTER id RESET (pg_attver=1)", error.Syntax, probe, "1|10");
-    try rejects("ALTER TABLE a ALTER id SET (pg_attver=1, n_distinct=2)", error.UnsupportedStatement, probe, "1|10");
+    // Real attribute options are stored (attoptions, tableddl lane); the
+    // reserved key beside them is still ignored.
+    try run("ALTER TABLE a ALTER id SET (pg_attver=1, n_distinct=2)");
+    try expect("SELECT attoptions FROM pg_attribute WHERE attrelid='a'::regclass AND attname='id'", "{n_distinct=2}");
+    try run("ALTER TABLE a ALTER id RESET (n_distinct)");
     try rejects("ALTER TABLE a ALTER id SET (pg_attver=1+2)", error.Syntax, probe, "1|10");
-    try rejects("ALTER TABLE a ALTER id SET (\"PG_ATTVER\"=1)", error.UnsupportedStatement, probe, "1|10");
+    try rejects("ALTER TABLE a ALTER id SET (\"PG_ATTVER\"=1)", error.InvalidParameterValue, probe, "1|10");
     try rejects("ALTER TABLE a ADD COLUMN extra INT, ALTER missing SET (pg_attver=1)", error.ColumnNotFound, probe, "1|10");
     try run("ALTER TABLE a ALTER extra SET (pg_attver=1), ADD COLUMN extra INT DEFAULT 20");
     try expect(probe, "1|10|20");

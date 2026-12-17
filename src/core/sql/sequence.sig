@@ -12,6 +12,7 @@
 //! the shared state; values cached by a session that never uses them are gaps.
 const types = @import("types.sig");
 const exclusive = @import("exclusive.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 
 /// PostgreSQL SEQ_LOG_VALS.
@@ -63,29 +64,72 @@ fn typeBounds(oid: u32) Error![2]i64 {
     };
 }
 
+fn typeLabel(oid: u32) []const u8 {
+    return switch (oid) {
+        21 => "smallint",
+        23 => "integer",
+        else => "bigint",
+    };
+}
+
+/// PostgreSQL's init_params messages (22023), written into `report`.
+const Describe = struct {
+    report: ?*messages.Report,
+    identity: bool = false,
+
+    fn fail(self: Describe, comptime format: []const u8, args: anytype) Error {
+        const report = self.report orelse return error.InvalidParameterValue;
+        return report.begin(error.InvalidParameterValue).message(format, args).raise();
+    }
+
+    fn bounds(self: Describe, oid: u32) Error![2]i64 {
+        return typeBounds(oid) catch if (self.identity)
+            self.fail("identity column type must be smallint, integer, or bigint", .{})
+        else
+            self.fail("sequence type must be smallint, integer, or bigint", .{});
+    }
+
+    /// The range checks shared by CREATE and ALTER (init_params order).
+    fn check(self: Describe, out: *const Spec, limits: [2]i64, restart: ?i64) Error!void {
+        if (out.max < limits[0] or out.max > limits[1]) return self.fail("MAXVALUE ({d}) is out of range for sequence data type {s}", .{ out.max, typeLabel(out.type_oid) });
+        if (out.min < limits[0] or out.min > limits[1]) return self.fail("MINVALUE ({d}) is out of range for sequence data type {s}", .{ out.min, typeLabel(out.type_oid) });
+        if (out.min >= out.max) return self.fail("MINVALUE ({d}) must be less than MAXVALUE ({d})", .{ out.min, out.max });
+        if (out.start < out.min) return self.fail("START value ({d}) cannot be less than MINVALUE ({d})", .{ out.start, out.min });
+        if (out.start > out.max) return self.fail("START value ({d}) cannot be greater than MAXVALUE ({d})", .{ out.start, out.max });
+        if (restart) |value| {
+            if (value < out.min) return self.fail("RESTART value ({d}) cannot be less than MINVALUE ({d})", .{ value, out.min });
+            if (value > out.max) return self.fail("RESTART value ({d}) cannot be greater than MAXVALUE ({d})", .{ value, out.max });
+        }
+    }
+};
+
 /// PostgreSQL init_params: defaults by direction and type, then checks
 /// (22023 for a zero increment, CACHE below 1, MINVALUE >= MAXVALUE, START
 /// out of range or a bound outside the type). RESTART belongs to ALTER.
 pub fn resolve(options: Options) Error!Spec {
+    return resolveDescribed(options, null, false);
+}
+
+/// `resolve` describing a failure in `report` with PostgreSQL's message
+/// (`identity`: the options of an identity column).
+pub fn resolveDescribed(options: Options, report: ?*messages.Report, identity: bool) Error!Spec {
     if (options.duplicate_options) return error.Syntax;
     if (options.restart) return error.UnsupportedStatement;
+    const describe: Describe = .{ .report = report, .identity = identity };
     const oid: u32 = if (options.type_oid == 0) 20 else options.type_oid;
-    const bounds = try typeBounds(oid);
+    const bounds = try describe.bounds(oid);
     var out: Spec = .{ .type_oid = oid, .cycle = options.cycle };
     out.increment = options.increment orelse 1;
-    if (out.increment == 0) return error.InvalidParameterValue;
-    if (options.cache) |cache| {
-        if (cache < 1) return error.InvalidParameterValue;
-        out.cache = cache;
-    }
+    if (out.increment == 0) return describe.fail("INCREMENT must not be zero", .{});
     const ascending = out.increment > 0;
     out.max = if (options.max) |value| value else if (ascending) bounds[1] else -1;
     out.min = if (options.min) |value| value else if (ascending) 1 else bounds[0];
-    if (out.max < bounds[0] or out.max > bounds[1]) return error.InvalidParameterValue;
-    if (out.min < bounds[0] or out.min > bounds[1]) return error.InvalidParameterValue;
-    if (out.min >= out.max) return error.InvalidParameterValue;
     out.start = options.start orelse if (ascending) out.min else out.max;
-    if (out.start < out.min or out.start > out.max) return error.InvalidParameterValue;
+    try describe.check(&out, bounds, null);
+    if (options.cache) |cache| {
+        if (cache < 1) return describe.fail("CACHE ({d}) must be greater than zero", .{cache});
+        out.cache = cache;
+    }
     return out;
 }
 
@@ -97,34 +141,39 @@ pub fn resolve(options: Options) Error!Spec {
 pub const Altered = struct { spec: Spec, restart: ?i64 };
 
 pub fn alter(current: Spec, last_value: i64, options: Options) Error!Altered {
+    return alterDescribed(current, last_value, options, null, false);
+}
+
+pub fn alterDescribed(current: Spec, last_value: i64, options: Options, report: ?*messages.Report, identity: bool) Error!Altered {
     if (options.duplicate_options) return error.Syntax;
+    const describe: Describe = .{ .report = report, .identity = identity };
     var out = current;
     if (options.type_oid != 0) {
         const old_bounds = try typeBounds(current.type_oid);
-        const new_bounds = try typeBounds(options.type_oid);
+        const new_bounds = try describe.bounds(options.type_oid);
         out.type_oid = options.type_oid;
         if (current.max == old_bounds[1]) out.max = new_bounds[1];
         if (current.min == old_bounds[0]) out.min = new_bounds[0];
     }
     const bounds = try typeBounds(out.type_oid);
     if (options.increment) |increment| out.increment = increment;
-    if (out.increment == 0) return error.InvalidParameterValue;
+    if (out.increment == 0) return describe.fail("INCREMENT must not be zero", .{});
     const ascending = out.increment > 0;
     if (options.max) |value| out.max = value else if (options.no_max) out.max = if (ascending) bounds[1] else -1;
     if (options.min) |value| out.min = value else if (options.no_min) out.min = if (ascending) 1 else bounds[0];
-    if (out.max < bounds[0] or out.max > bounds[1]) return error.InvalidParameterValue;
-    if (out.min < bounds[0] or out.min > bounds[1]) return error.InvalidParameterValue;
-    if (out.min >= out.max) return error.InvalidParameterValue;
     if (options.start) |value| out.start = value;
-    if (out.start < out.min or out.start > out.max) return error.InvalidParameterValue;
     if (options.cycle_set) out.cycle = options.cycle;
+    const restart: ?i64 = if (options.restart) options.restart_value orelse out.start else null;
+    try describe.check(&out, bounds, restart);
     if (options.cache) |cache| {
-        if (cache < 1) return error.InvalidParameterValue;
+        if (cache < 1) return describe.fail("CACHE ({d}) must be greater than zero", .{cache});
         out.cache = cache;
     }
-    const restart: ?i64 = if (options.restart) options.restart_value orelse out.start else null;
+    // The current value must also lie within the new bounds (PostgreSQL
+    // checks last_value against them only through RESTART / START).
     const value = restart orelse last_value;
-    if (value < out.min or value > out.max) return error.InvalidParameterValue;
+    if (value < out.min) return describe.fail("RESTART value ({d}) cannot be less than MINVALUE ({d})", .{ value, out.min });
+    if (value > out.max) return describe.fail("RESTART value ({d}) cannot be greater than MAXVALUE ({d})", .{ value, out.max });
     return .{ .spec = out, .restart = restart };
 }
 
