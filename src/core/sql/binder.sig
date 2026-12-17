@@ -22355,6 +22355,35 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
+        /// RENAME COLUMN through a family: the first descendant (breadth
+        /// first, find_all_inheritors order) already having column `to`.
+        noinline fn renameChildConflict(context: *const Context, oid: u32, to: []const u8) Error!void {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            var queue: [config.tables]usize = undefined;
+            var queued: usize = 0;
+            var next: usize = 0;
+            var current = oid;
+            while (true) {
+                const first = queued;
+                for (slots[0..count]) |slot| {
+                    if (!S.inheritsFrom(&context.tables[slot], current) or queued == queue.len) continue;
+                    if (std.mem.indexOfScalar(usize, queue[0..queued], slot) != null) continue;
+                    var at = queued;
+                    while (at > first and context.tables[queue[at - 1]].oid > context.tables[slot].oid) : (at -= 1) queue[at] = queue[at - 1];
+                    queue[at] = slot;
+                    queued += 1;
+                }
+                if (next == queued) return;
+                const child = &context.tables[queue[next]];
+                next += 1;
+                for (child.columns[0..child.column_count]) |*column| {
+                    if (types.same(column.name.slice(), to)) return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ to, child.name.slice() }).raise();
+                }
+                current = child.oid;
+            }
+        }
+
         /// A visible view or materialized view that reads relation `oid`.
         fn dependentViews(context: *const Context, oid: u32) bool {
             var slots: [K.relation_rows]usize = undefined;
@@ -23231,6 +23260,9 @@ pub fn Binder(comptime config: types.Config) type {
                     const to = toName(context, rename.to);
                     const position = alterColumn(out, from.slice()) orelse return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{from.slice()}).raise();
                     if (context.dialect == .postgres) try systemColumnConflict(context, to.slice());
+                    // renameatt_internal renames the descendants first: a
+                    // child's conflict is reported before the parent's.
+                    if (context.family_target == null and !alter.only) try renameChildConflict(context, entry.oid, to.slice());
                     if (alterColumn(out, to.slice()) != null) return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ to.slice(), out.name.slice() }).raise();
                     // A member inheriting the column also from outside the
                     // renamed family keeps it (renameatt_internal, 42P16).

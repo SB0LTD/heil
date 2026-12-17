@@ -5589,6 +5589,36 @@ pub fn Parser(comptime config: types.Config) type {
                 self.isWord("LIMIT") or self.isWord("OFFSET") or self.isWord("FETCH");
         }
 
+        /// `((SELECT ...))` closing right after: a select_with_parens, not
+        /// an a_expr such as `(SELECT ...)::text[]` (ANY's argument).
+        fn parenthesizedQueryOnly(self: *Self) Error!bool {
+            const saved_tokens = self.tokens;
+            const saved_current = self.current;
+            const saved_peeked = self.peeked;
+            const saved_after = self.after_peek;
+            const saved_has = self.has_peek;
+            defer {
+                self.tokens = saved_tokens;
+                self.current = saved_current;
+                self.peeked = saved_peeked;
+                self.after_peek = saved_after;
+                self.has_peek = saved_has;
+            }
+            var depth: usize = 0;
+            while (self.isSymbol(.lparen)) {
+                depth += 1;
+                self.advance() catch return false;
+            }
+            if (!self.queryWord()) return false;
+            while (depth != 0) {
+                if (self.current.kind == .end) return false;
+                if (self.isSymbol(.lparen)) depth += 1 else if (self.isSymbol(.rparen)) depth -= 1;
+                self.advance() catch return false;
+            }
+            return self.isSymbol(.rparen) or self.isWord("UNION") or self.isWord("INTERSECT") or self.isWord("EXCEPT") or
+                self.isWord("ORDER") or self.isWord("LIMIT") or self.isWord("OFFSET") or self.isWord("FETCH");
+        }
+
         fn queryWord(self: *const Self) bool {
             return self.isWord("SELECT") or (self.mode == .standard and (self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE")));
         }
@@ -6851,7 +6881,7 @@ pub fn Parser(comptime config: types.Config) type {
             const generic = !comparisonOperator(op);
             const comparison_op = if (all and !generic) oppositeComparison(op) else op;
             var value: u16 = undefined;
-            if (self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE") or self.isSymbol(.lparen)) {
+            if (self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE") or (self.isSymbol(.lparen) and try self.parenthesizedQueryOnly())) {
                 const inner = try self.query();
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;

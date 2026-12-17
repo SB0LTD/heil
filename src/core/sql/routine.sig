@@ -649,6 +649,8 @@ pub fn Routines(comptime config: types.Config) type {
                 if (cursor.is("function")) return .alter_function;
                 if (cursor.is("aggregate")) return .alter_aggregate;
                 if (cursor.is("procedure")) return .alter_procedure;
+                // ALTER ROUTINE: a function or a procedure (any_kind).
+                if (cursor.is("routine")) return .alter_function;
                 if (cursor.is("operator") and plainOperator(cursor)) return .alter_operator;
                 if (cursor.is("operator") and opFamilyMembers(cursor)) return .alter_opfamily;
                 return null;
@@ -695,6 +697,7 @@ pub fn Routines(comptime config: types.Config) type {
             }
             if (cursor.is("function")) return if (create) .create_function else .drop_function;
             if (cursor.is("procedure")) return if (create) .create_procedure else .drop_procedure;
+            if (cursor.is("routine") and !create) return .drop_function;
             if (cursor.is("trigger")) return if (create) .create_trigger else .drop_trigger;
             if (cursor.is("constraint") and create) return .create_trigger;
             if (cursor.is("rule")) return if (create) .create_rule else .drop_rule;
@@ -1603,7 +1606,8 @@ pub fn Routines(comptime config: types.Config) type {
             try cursor.expect("drop");
             out.aggregate = try cursor.take("aggregate");
             out.procedure = !out.aggregate and try cursor.take("procedure");
-            if (!out.procedure and !out.aggregate) try cursor.expect("function");
+            out.any_kind = !out.procedure and !out.aggregate and try cursor.take("routine");
+            if (!out.procedure and !out.aggregate and !out.any_kind) try cursor.expect("function");
             if (cursor.is("if")) {
                 try cursor.advance();
                 try cursor.expect("exists");
@@ -1621,7 +1625,8 @@ pub fn Routines(comptime config: types.Config) type {
             try cursor.expect("alter");
             out.routine.aggregate = try cursor.take("aggregate");
             out.routine.procedure = !out.routine.aggregate and try cursor.take("procedure");
-            if (!out.routine.procedure and !out.routine.aggregate) try cursor.expect("function");
+            out.routine.any_kind = !out.routine.procedure and !out.routine.aggregate and try cursor.take("routine");
+            if (!out.routine.procedure and !out.routine.aggregate and !out.routine.any_kind) try cursor.expect("function");
             out.routine.name = try qualifiedName(cursor, &out.routine.has_schema, &out.routine.schema);
             try routineSignature(cursor, pool, &out.routine);
             if (try cursor.take("owner")) {
