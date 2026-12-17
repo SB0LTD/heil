@@ -381,6 +381,8 @@ pub const Symbol = enum {
     star_ge,
     // tsquery's prefix !! (tsquery_not; jsontext lane).
     bang_bang,
+    /// `^` exponentiation (PostgreSQL only; query lane).
+    caret,
 };
 
 pub const Token = struct {
@@ -800,6 +802,7 @@ pub const Tokenizer = struct {
             '+' => .plus,
             '/' => .slash,
             '%' => .percent,
+            '^' => if (self.dialect == .postgres and following != '@') .caret else return error.Syntax,
             '=' => .eq,
             '?' => if (following == '|') blk: {
                 const parallel = third == '|' and self.dialect == .postgres;

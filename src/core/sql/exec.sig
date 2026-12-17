@@ -14632,6 +14632,10 @@ pub fn Exec(comptime config: types.Config) type {
                         return self.jsonReturning(try C.objectAgg(sorted, node_ty(self, members[0]), node_ty(self, members[1]), agg.kind == .jsonb_object_agg, agg.variant & 2 != 0, self.session), agg);
                     },
                     .percentile_cont, .percentile_disc => {
+                        if (types.elementType(agg.ty)) |element| {
+                            if (direct_values[0] == .null_value or sorted.handles.len == 0) return .null_value;
+                            return C.percentileArray(sorted, &direct_values[0], agg.kind == .percentile_disc, element, self.session);
+                        }
                         const percentile = try C.fraction(&direct_values[0]) orelse return .null_value;
                         if (agg.kind == .percentile_disc) return C.percentileDisc(sorted, percentile);
                         return C.percentileCont(sorted, percentile, agg.ty);
@@ -15462,12 +15466,44 @@ pub fn Exec(comptime config: types.Config) type {
                 for(p.windowOrder(win)) |key| if(V.compare(&self.work.cells[a+key.column],&self.work.cells[b+key.column])!=0) return false;
                 return true;
             }
-            fn frameOffset(self:*Query,bound:Ast.FrameBound,outer:?*const E.Context) Error!u64 {
+            fn frameOffset(self:*Query,win:*const B.Window,starting:bool,outer:?*const E.Context) Error!u64 {
+                const bound=if(starting) win.start else win.end;
                 if(bound.offset==none) return 0;
                 var ctx=self.context(outer);const value=try E.eval(&ctx,bound.offset);
-                if(value==.null_value) return error.NullWindowFrameOffset;
-                if(value.integer<0) return error.InvalidWindowFrameOffset;
+                const which:[]const u8=if(starting) "starting" else "ending";
+                if(value==.null_value) {
+                    if(self.session.report) |report| _=report.begin(error.NullWindowFrameOffset).message("frame {s} offset must not be null",.{which});
+                    return error.NullWindowFrameOffset;
+                }
+                // RANGE offsets of other types are in_range's (rangeOffset).
+                if(value!=.integer) return 0;
+                if(value.integer<0) {
+                    if(self.session.report) |report| {
+                        if(win.frame==.range) _=report.begin(error.InvalidWindowFrameOffset).message("invalid preceding or following size in window function",.{})
+                        else _=report.begin(error.InvalidWindowFrameOffset).message("frame {s} offset must not be negative",.{which});
+                    }
+                    return error.InvalidWindowFrameOffset;
+                }
                 return @intCast(value.integer);
+            }
+            /// A RANGE bound's offset of a non-integer sort key (its in_range
+            /// type: float8, numeric or interval), or NULL for none.
+            fn rangeOffset(self:*Query,bound:Ast.FrameBound,outer:?*const E.Context) Error!V.Cell {
+                if(bound.offset==none) return .{.null_value={}};
+                var ctx=self.context(outer);
+                return E.eval(&ctx,bound.offset);
+            }
+            const RangeTest=@import("window_range.sig").InRange(V,Io);
+            /// in_range over a non-integer key, its 22013 described.
+            fn inRange(self:*Query,val:*const V.Cell,base:*const V.Cell,offset:*const V.Cell,sub:bool,less:bool) Error!bool {
+                return RangeTest.holds(val,base,offset,sub,less,self.session) catch |err| {
+                    if(self.session.report) |report| switch(err) {
+                        error.InvalidWindowFrameOffset=>_=report.begin(err).message("invalid preceding or following size in window function",.{}),
+                        error.DatetimeFieldOverflow=>if(base.*==.interval) {_=report.begin(err).message("interval out of range",.{});} else {_=report.begin(err).message("timestamp out of range",.{});},
+                        else=>{},
+                    };
+                    return err;
+                };
             }
             fn framePosition(kind:Ast.BoundKind,offset:u64,position:usize,first:usize,end:usize,ending:bool) usize {
                 var raw:i128=switch(kind){
@@ -15484,12 +15520,28 @@ pub fn Exec(comptime config: types.Config) type {
             fn frameSelected(index:usize,current:usize,peer_first:usize,peer_end:usize,exclude:Ast.Exclusion) bool {
                 return switch(exclude){.no_others=>true,.current_row=>index!=current,.group=>index<peer_first or index>=peer_end,.ties=>index==current or index<peer_first or index>=peer_end};
             }
-            fn rangePosition(self:*Query,p:*const B.Plan,win:*const B.Window,row_handles:[]const u32,bound:Ast.FrameBound,offset:u64,current:usize,
+            fn rangePosition(self:*Query,p:*const B.Plan,win:*const B.Window,row_handles:[]const u32,bound:Ast.FrameBound,offset:u64,offset_cell:*const V.Cell,current:usize,
                 first:usize,end:usize,nonnull_first:usize,nonnull_end:usize,peer_first:usize,peer_end:usize,ending:bool) Error!usize {
                 switch(bound.kind){.unbounded_preceding=>return first,.unbounded_following=>return end,.current_row=>return if(ending) peer_end else peer_first,else=>{}}
                 const key=&self.work.cells[row_handles[current]+p.windowOrder(win)[0].column];
                 if(key.*==.null_value) return if(ending) peer_end else peer_first;
                 const subtract=(bound.kind==.preceding)!=p.windowOrder(win)[0].descending;
+                if(key.*!=.integer) {
+                    // in_range (window_range.sig): the first row where the
+                    // start test holds, or where the end test stops holding.
+                    const descending=p.windowOrder(win)[0].descending;
+                    const less=if(ending) !descending else descending;
+                    var low=nonnull_first;var high=nonnull_end;
+                    while(low<high) {
+                        try self.session.checkpoint();self.work.stream_stats.window_range_probes+=1;
+                        const middle=low+(high-low)/2;
+                        const candidate=&self.work.cells[row_handles[middle]+p.windowOrder(win)[0].column];
+                        const inside=try self.inRange(candidate,key,offset_cell,subtract,less);
+                        const found=if(ending) !inside else inside;
+                        if(found) high=middle else low=middle+1;
+                    }
+                    return low;
+                }
                 const target=@as(i128,key.integer)+(if(subtract) -@as(i128,offset) else @as(i128,offset));
                 var left=nonnull_first;var right=nonnull_end;
                 while(left<right) {
@@ -15611,6 +15663,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if(amount[0]<=self.work.ref_high-self.work.ref_low) tree=try self.refs(amount[0]);
                 }
                 var first:usize=0;
+                var start_cell:V.Cell=.{.null_value={}};var end_cell:V.Cell=.{.null_value={}};
                 while(first<row_handles.len) {
                     if(first>=demand_end) break;
                     var end=first+1;
@@ -15624,6 +15677,15 @@ pub fn Exec(comptime config: types.Config) type {
                         self.work.refs[peers+group_count]=@intCast(end);
                     }
                     const range_offsets=win.frame==.range and (win.start.offset!=none or win.end.offset!=none);
+                    if(range_offsets and first==0) {
+                        start_cell=try self.rangeOffset(win.start,outer);end_cell=try self.rangeOffset(win.end,outer);
+                        // The offsets' own check, before any row (in_range's
+                        // first call in PostgreSQL).
+                        for([2]*const V.Cell{&start_cell,&end_cell}) |cell| if(cell.*!=.null_value and cell.*!=.integer and !RangeTest.validOffset(cell)) {
+                            if(self.session.report) |report| _=report.begin(error.InvalidWindowFrameOffset).message("invalid preceding or following size in window function",.{});
+                            return error.InvalidWindowFrameOffset;
+                        };
+                    }
                     var nonnull_first=first;var nonnull_end=end;
                     if(range_offsets) {
                         if(self.work.cells[row_handles[first]+p.windowOrder(win)[0].column]==.null_value) nonnull_first=self.work.refs[peers+1];
@@ -15664,10 +15726,10 @@ pub fn Exec(comptime config: types.Config) type {
                         const peer_first:usize=if(peer_needed) self.work.refs[peers+peer_index] else current;
                         const peer_end:usize=if(peer_needed) self.work.refs[peers+peer_index+1] else current+1;
                         const a=if(win.frame==.rows) framePosition(win.start.kind,start_offset,current,first,end,false) else if(range_offsets)
-                            try self.rangePosition(p,win,row_handles,win.start,start_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,false) else
+                            try self.rangePosition(p,win,row_handles,win.start,start_offset,&start_cell,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,false) else
                             self.work.refs[peers+framePosition(win.start.kind,start_offset,peer_index,0,group_count,false)];
                         const b=if(win.frame==.rows) framePosition(win.end.kind,end_offset,current,first,end,true) else if(range_offsets)
-                            try self.rangePosition(p,win,row_handles,win.end,end_offset,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,true) else
+                            try self.rangePosition(p,win,row_handles,win.end,end_offset,&end_cell,current,first,end,nonnull_first,nonnull_end,peer_first,peer_end,true) else
                             self.work.refs[peers+framePosition(win.end.kind,end_offset,peer_index,0,group_count,true)];
                         if(win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) {
                             self.work.cells[row_handles[current]+win.result]=try self.frameValue(win,row_handles,current,a,b,peer_first,peer_end,outer);
@@ -15774,8 +15836,8 @@ pub fn Exec(comptime config: types.Config) type {
                 const rows=try self.run(p.sources[0].plan,outer);
                 for(p.windows[0..p.window_count]) |*win| {
                     const scratch_mark=self.mark();defer self.release(scratch_mark);
-                    const start_offset=if(win.kind==.aggregate or win.kind==.lag or win.kind==.lead or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) try self.frameOffset(win.start,outer) else 0;
-                    const end_offset=if(win.kind==.aggregate or win.kind==.lag or win.kind==.lead or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) try self.frameOffset(win.end,outer) else 0;
+                    const start_offset=if(win.kind==.aggregate or win.kind==.lag or win.kind==.lead or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) try self.frameOffset(win,true,outer) else 0;
+                    const end_offset=if(win.kind==.aggregate or win.kind==.lag or win.kind==.lead or win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) try self.frameOffset(win,false,outer) else 0;
                     var order:[2 * config.window_keys]B.SortKey=undefined;var count:usize=0;
                     for(p.windowPartition(win)) |column| {order[count]=.{.column=column,.descending=false,.nulls_first=false};count+=1;}
                     for(p.windowOrder(win)) |key| {order[count]=key;count+=1;}

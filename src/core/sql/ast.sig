@@ -716,6 +716,9 @@ pub const Node = struct {
     negated: bool = false,
     /// BETWEEN SYMMETRIC; consumed by binding into ordinary comparisons.
     symmetric: bool = false,
+    /// A cast the binder inserted (implicit coercion), which
+    /// strip_implicit_coercions looks through (query lane).
+    implicit_coercion: bool = false,
     insensitive: bool = false,
     /// Constant subtree (no column reference); set by the binder.
     constant: bool = false,
@@ -1623,6 +1626,9 @@ pub fn Ast(comptime config: types.Config) type {
             check_option: u8 = 0,
             /// CREATE [OR REPLACE] TEMP VIEW (F531).
             temporary: bool = false,
+            /// CREATE RECURSIVE VIEW: `query` is makeRecursiveViewSelect's
+            /// WITH RECURSIVE name (columns) AS (text) SELECT columns FROM name.
+            recursive: bool = false,
             /// WITH (security_barrier, security_invoker ...) (B11 wave 6).
             view_options: ViewOptions = .{},
         };
@@ -1770,7 +1776,13 @@ pub fn Ast(comptime config: types.Config) type {
             expr: u16 = none,
             descending: bool = false,
             nulls_first: ?bool = null,
+            /// `USING op`: 1 + its index in `using_operators` (the binder
+            /// checks it against the key's type); fits the struct's padding.
+            using: u8 = 0,
         };
+
+        /// Operators ORDER BY ... USING may name (others are a syntax error).
+        pub const using_operators = [_][]const u8{ "<", ">", "*<", "*>", "~<~", "~>~", "=", "<>", "!=", "<=", ">=", "*=", "*<>", "*<=", "*>=", "~<=~", "~>=~", "+", "-", "*", "/", "%", "^", "@@", "@>", "<@", "&&", "||", "~", "!~", "~~", "!~~", "~*", "!~*", "#", "<<", ">>", "&", "|", "<->", "?", "@", "~=", "-|-", "&<", "&>" };
 
         pub const WindowKind=enum {aggregate,rank,dense_rank,row_number,lag,lead,percent_rank,cume_dist,ntile,first_value,last_value,nth_value};
         pub const Frame=enum {default,rows_prefix,full,rows,groups,range};
@@ -1778,6 +1790,8 @@ pub fn Ast(comptime config: types.Config) type {
         pub const FrameBound=struct {kind:BoundKind=.current_row,offset:u16=none};
         pub const Exclusion=enum {no_others,current_row,group,ties};
         pub const Window=struct {
+            /// The statement offset of the specification's `(` (its errors' position).
+            location:u32=0,
             definition:?Ident=null,base:?Ident=null,direct:bool=false,framed:bool=false,next:u16=none,
             partition_typed:bool=false,order_typed:bool=false,bounds_typed:bool=false,
             /// Keys live in the statement's Pool (partitionOf, orderOf).
@@ -1855,6 +1869,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// statement kind and the source offset of its first keyword.
             dml: DmlKind = .none,
             dml_start: usize = 0,
+            /// The data-modifying body sits below the statement's top
+            /// level: the binder reports PostgreSQL's 0A000 at the name.
+            dml_nested: bool = false,
             /// SEARCH {DEPTH|BREADTH} FIRST BY columns SET name.
             search: SearchClause = .{},
             /// CYCLE columns SET mark [TO value DEFAULT value] USING path.
@@ -1865,6 +1882,8 @@ pub fn Ast(comptime config: types.Config) type {
 
         pub const SearchClause = struct {
             present: bool = false,
+            /// Statement offset of SEARCH (its errors' position).
+            location: u32 = 0,
             breadth: bool = false,
             /// Column nodes (names only) linked by `next`.
             columns: u16 = none,
@@ -1873,6 +1892,8 @@ pub fn Ast(comptime config: types.Config) type {
 
         pub const CycleClause = struct {
             present: bool = false,
+            /// Statement offset of CYCLE (its errors' position).
+            location: u32 = 0,
             columns: u16 = none,
             mark: Ident = .{},
             /// TO / DEFAULT values (none: boolean true / false).

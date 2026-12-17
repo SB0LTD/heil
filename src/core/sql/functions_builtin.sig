@@ -40,6 +40,7 @@ const text_search_rewrite = @import("text_search_rewrite.sig");
 const messages = @import("messages.sig");
 const sequence_data = @import("sequence_data.sig");
 const catalog = @import("catalog.sig");
+const erf_module = @import("erf.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -90,6 +91,11 @@ pub const Fn = enum(u8) {
     pg_opfamily_is_visible, pg_opclass_is_visible, pg_operator_is_visible, pg_conversion_is_visible,
     pg_ts_config_is_visible, pg_ts_dict_is_visible, pg_ts_parser_is_visible, pg_ts_template_is_visible,
     pg_statistics_obj_is_visible, pg_collation_is_visible,
+    // erf / erfc (float.c; erf.sig) and the aggregate support functions
+    // the aggregates test calls directly: float8_accum,
+    // float8_regr_accum, float8_combine, float8_regr_combine (Youngs-
+    // Cramer states) and booland_statefunc / boolor_statefunc (query lane).
+    erf, erfc, float8_accum, float8_regr_accum, float8_combine, float8_regr_combine, booland_statefunc, boolor_statefunc,
     _,
 };
 
@@ -152,6 +158,10 @@ const entries = [_]Entry{
     .{ .name = "pg_ts_template_is_visible", .f = .pg_ts_template_is_visible },
     .{ .name = "pg_statistics_obj_is_visible", .f = .pg_statistics_obj_is_visible },
     .{ .name = "pg_collation_is_visible", .f = .pg_collation_is_visible },
+    .{ .name = "erf", .f = .erf },                         .{ .name = "erfc", .f = .erfc },
+    .{ .name = "float8_accum", .f = .float8_accum },       .{ .name = "float8_regr_accum", .f = .float8_regr_accum },
+    .{ .name = "float8_combine", .f = .float8_combine },   .{ .name = "float8_regr_combine", .f = .float8_regr_combine },
+    .{ .name = "booland_statefunc", .f = .booland_statefunc }, .{ .name = "boolor_statefunc", .f = .boolor_statefunc },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -716,6 +726,125 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return err;
         }
 
+        /// erf/erfc and the float8 / bool aggregate transition functions
+        /// (float.c float8_accum, float8_regr_accum, float8_combine,
+        /// float8_regr_combine; bool.c booland/boolor_statefunc). All strict.
+        noinline fn aggregateSupport(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            switch (f) {
+                .erf => return .{ .float8 = erf_module.erf(cells[0].float8) },
+                .erfc => return .{ .float8 = erf_module.erfc(cells[0].float8) },
+                .booland_statefunc => return .{ .boolean = cells[0].boolean and cells[1].boolean },
+                .boolor_statefunc => return .{ .boolean = cells[0].boolean or cells[1].boolean },
+                else => {},
+            }
+            const regr = f == .float8_regr_accum or f == .float8_regr_combine;
+            const width: usize = if (regr) 6 else 3;
+            const name: []const u8 = switch (f) {
+                .float8_accum => "float8_accum",
+                .float8_regr_accum => "float8_regr_accum",
+                .float8_combine => "float8_combine",
+                else => "float8_regr_combine",
+            };
+            var t: [6]f64 = undefined;
+            try float8State(ctx, &cells[0], width, name, &t);
+            var out: [6]f64 = t;
+            switch (f) {
+                .float8_accum => {
+                    const value = cells[1].float8;
+                    out[0] = t[0] + 1.0;
+                    out[1] = t[1] + value;
+                    if (t[0] > 0.0) {
+                        const tmp = value * out[0] - out[1];
+                        out[2] = t[2] + tmp * tmp / (out[0] * t[0]);
+                        if (std.math.isInf(out[1]) or std.math.isInf(out[2])) {
+                            if (!std.math.isInf(t[1]) and !std.math.isInf(value)) return error.NumericValueOutOfRange;
+                            out[2] = std.math.nan(f64);
+                        }
+                    } else if (std.math.isNan(value) or std.math.isInf(value)) out[2] = std.math.nan(f64);
+                },
+                .float8_regr_accum => {
+                    const y = cells[1].float8;
+                    const x = cells[2].float8;
+                    out[0] = t[0] + 1.0;
+                    out[1] = t[1] + x;
+                    out[3] = t[3] + y;
+                    if (t[0] > 0.0) {
+                        const tmp_x = x * out[0] - out[1];
+                        const tmp_y = y * out[0] - out[3];
+                        const scale = 1.0 / (out[0] * t[0]);
+                        out[2] = t[2] + tmp_x * tmp_x * scale;
+                        out[4] = t[4] + tmp_y * tmp_y * scale;
+                        out[5] = t[5] + tmp_x * tmp_y * scale;
+                        if (std.math.isInf(out[1]) or std.math.isInf(out[2]) or std.math.isInf(out[3]) or std.math.isInf(out[4]) or std.math.isInf(out[5])) {
+                            if ((std.math.isInf(out[1]) and !std.math.isInf(t[1]) and !std.math.isInf(x)) or
+                                (std.math.isInf(out[3]) and !std.math.isInf(t[3]) and !std.math.isInf(y)) or
+                                (std.math.isInf(out[2]) and !std.math.isInf(t[2])) or
+                                (std.math.isInf(out[4]) and !std.math.isInf(t[4])) or
+                                (std.math.isInf(out[5]) and !std.math.isInf(t[5]))) return error.NumericValueOutOfRange;
+                            if (std.math.isInf(out[2])) out[2] = std.math.nan(f64);
+                            if (std.math.isInf(out[4])) out[4] = std.math.nan(f64);
+                            if (std.math.isInf(out[5])) out[5] = std.math.nan(f64);
+                        }
+                    } else {
+                        if (std.math.isNan(x) or std.math.isInf(x)) {
+                            out[2] = std.math.nan(f64);
+                            out[5] = std.math.nan(f64);
+                        }
+                        if (std.math.isNan(y) or std.math.isInf(y)) {
+                            out[4] = std.math.nan(f64);
+                            out[5] = std.math.nan(f64);
+                        }
+                    }
+                },
+                else => {
+                    var u: [6]f64 = undefined;
+                    try float8State(ctx, &cells[1], width, name, &u);
+                    if (t[0] == 0.0) {
+                        out = u;
+                    } else if (u[0] != 0.0) {
+                        const count = t[0] + u[0];
+                        out[0] = count;
+                        out[1] = t[1] + u[1];
+                        if (std.math.isInf(out[1]) and !std.math.isInf(t[1]) and !std.math.isInf(u[1])) return error.NumericValueOutOfRange;
+                        const tmp_x = t[1] / t[0] - u[1] / u[0];
+                        out[2] = t[2] + u[2] + t[0] * u[0] * tmp_x * tmp_x / count;
+                        if (regr) {
+                            out[3] = t[3] + u[3];
+                            if (std.math.isInf(out[3]) and !std.math.isInf(t[3]) and !std.math.isInf(u[3])) return error.NumericValueOutOfRange;
+                            const tmp_y = t[3] / t[0] - u[3] / u[0];
+                            out[4] = t[4] + u[4] + t[0] * u[0] * tmp_y * tmp_y / count;
+                            out[5] = t[5] + u[5] + t[0] * u[0] * tmp_x * tmp_y / count;
+                        }
+                    }
+                },
+            }
+            var layout: array_module.Shape = .{ .element = .double, .ndim = 1 };
+            layout.dims[0] = @intCast(width);
+            var text: V.Text = .{};
+            var writer = try Io.arrayWriter(&text, &layout, ctx.session);
+            for (out[0..width]) |item| {
+                const cell: V.Cell = .{ .float8 = item };
+                try writer.append(&cell);
+            }
+            try Io.finishArray(&writer, ctx.session);
+            return .{ .array = text };
+        }
+
+        /// check_float8_array: a one-dimensional float8 array of `width`
+        /// non-NULL elements (XX000 otherwise).
+        fn float8State(ctx: *const E.Context, cell: *const V.Cell, width: usize, name: []const u8, out: *[6]f64) Error!void {
+            const shape = V.Arrays.shape(cell.array.slice());
+            if (shape.ndim != 1 or shape.dims[0] != width or shape.has_nulls)
+                return describe(ctx, error.InternalError, "{s}: expected {d}-element float8 array", .{ name, width });
+            var reader = V.Arrays.Reader.init(cell.array.slice());
+            var item: V.Cell = undefined;
+            var index: usize = 0;
+            while (reader.next(&item)) : (index += 1) out[index] = item.float8;
+        }
+
         fn describeHint(ctx: *const E.Context, err: Error, comptime format_text: []const u8, args: anytype, comptime hint_text: []const u8) Error {
             if (ctx.session.report) |report| _ = report.begin(err).message(format_text, args).hint(hint_text, .{});
             return err;
@@ -855,6 +984,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_column_size => return columnSize(ctx, n),
                 .ts_headline => return headlineCall(ctx, n),
                 .ts_rewrite => return rewriteCall(ctx, n),
+                .erf, .erfc, .float8_accum, .float8_regr_accum, .float8_combine, .float8_regr_combine, .booland_statefunc, .boolor_statefunc => return aggregateSupport(ctx, n, f),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
