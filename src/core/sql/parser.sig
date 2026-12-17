@@ -444,6 +444,21 @@ pub fn Parser(comptime config: types.Config) type {
             return true;
         }
 
+        /// `ORDER BY key USING op` (sortby's USING qual_all_Op): `<` sorts
+        /// ascending and `>` descending (the btree family's ordering
+        /// members); a record's `*<` / `*>` likewise. Defaults NULLS to
+        /// the direction's like DESC does. False when no USING follows.
+        fn orderUsing(self: *Self, key: *Ast.OrderKey) Error!bool {
+            if (!self.isWord("USING")) return false;
+            try self.advance();
+            if (try self.takeSymbol(.lt) or try self.takeSymbol(.star_lt)) return true;
+            if (try self.takeSymbol(.gt) or try self.takeSymbol(.star_gt)) {
+                key.descending = true;
+                return true;
+            }
+            return error.Syntax;
+        }
+
         fn expectSymbol(self: *Self, symbol: Symbol) Error!void {
             if (!try self.takeSymbol(symbol)) return error.Syntax;
         }
@@ -4448,7 +4463,7 @@ pub fn Parser(comptime config: types.Config) type {
                 while (true) {
                     if (block.order_count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
                     var key: Ast.OrderKey = .{ .expr = try self.expression() };
-                    if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    if (try self.takeWord("DESC")) key.descending = true else if (!try self.orderUsing(&key)) _ = try self.takeWord("ASC");
                     if (try self.takeWord("NULLS")) {
                         if (try self.takeWord("FIRST")) key.nulls_first = true else if (try self.takeWord("LAST")) key.nulls_first = false else return error.Syntax;
                     } else if (has_core_limit) {
@@ -7130,7 +7145,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const item = try self.expression();
                 try self.pool.raise(owner, item);
                 var key: Ast.OrderKey = .{ .expr = item };
-                if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                if (try self.takeWord("DESC")) key.descending = true else if (!try self.orderUsing(&key)) _ = try self.takeWord("ASC");
                 if (try self.takeWord("NULLS")) {
                     if (try self.takeWord("FIRST")) key.nulls_first = true else {
                         try self.expectWord("LAST");
@@ -7175,7 +7190,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (order_count==config.window_keys) return self.over(.window_keys, error.StatementTooComplex);
                         const item=try self.expression();try self.pool.raise(owner,item);
                         var key:Ast.OrderKey=.{.expr=item};
-                        if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");
+                        if(try self.takeWord("DESC")) key.descending=true else if(!try self.orderUsing(&key)) _=try self.takeWord("ASC");
                         if(try self.takeWord("NULLS")) {
                             if(try self.takeWord("FIRST")) key.nulls_first=true else {try self.expectWord("LAST");key.nulls_first=false;}
                         }
