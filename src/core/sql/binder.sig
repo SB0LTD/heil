@@ -25499,6 +25499,14 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.InvalidTableDefinition).message("cannot change data type of view column \"{s}\" from {s} to {s}", .{ before.name.slice(),
                             typeModText(types.typeOfData(before.data_type), before.typmod, &before_buffer), typeModText(types.typeOfData(after.data_type), after.typmod, &after_buffer) }).raise();
                     }
+                    // The same type: the same collation, too (42P16).
+                    if (before.collation != after.collation) {
+                        const from = collation.builtinIndex(before.collation);
+                        const to = collation.builtinIndex(after.collation);
+                        if (from != null and to != null)
+                            return fail(context, error.InvalidTableDefinition).message("cannot change collation of view column \"{s}\" from \"{s}\" to \"{s}\"", .{ before.name.slice(),
+                                collation.names[from.?], collation.names[to.?] }).raise();
+                    }
                 }
                 // Stored stars are currently expanded at read time. Until
                 // their projections are frozen, an added column must not

@@ -19469,7 +19469,10 @@ pub fn Database(comptime config: Config) type {
             const privileged = self.privilegedRole(snap);
             switch (comment.target) {
                 .table, .view, .materialized_view, .column => {
-                    const table_slot = try self.objectTable(slot, source, comment.object, .access_share, snap);
+                    const table_slot = self.objectTable(slot, source, comment.object, .access_share, snap) catch |err| switch (err) {
+                        error.TableNotFound => return self.commentMissingRelation(source, comment.object),
+                        else => return err,
+                    };
                     const table = &self.tables[table_slot];
                     const kind_ok = switch (comment.target) {
                         .table => table.relkind == 'r' or table.relkind == 'p',
@@ -35173,7 +35176,7 @@ pub fn Database(comptime config: Config) type {
             if (!reads) return;
             if (definition.extras.relkind == 'm') return error.UnsupportedStatement;
             self.notice(.notice).message("view \"{s}\" will be a temporary view", .{definition.name.slice()}).send();
-            if (definition.qualified) return error.InvalidTableDefinition;
+            if (definition.qualified) return self.raiseWith(error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
             const namespace = self.ownTempNamespace();
             if (namespace == 0) return error.UnsupportedStatement;
             if (self.catalog.findIn(namespace, definition.name.slice(), snap) != null) return error.TableExists;
