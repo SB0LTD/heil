@@ -1281,7 +1281,19 @@ pub fn parse(source: []const u8, comptime name_bytes: usize, comptime text_bytes
 }
 
 pub fn parseWithDialect(source: []const u8, comptime name_bytes: usize, comptime text_bytes: usize, dialect: types.Dialect) Error!?Statement {
+    var lookahead: lexer.Token = .{};
+    return parseLookahead(source, name_bytes, text_bytes, dialect, &lookahead);
+}
+
+/// parseWithDialect that leaves the token being read when a syntax error
+/// was found in `lookahead` (gram.y reports that token's position).
+pub fn parseLookahead(source: []const u8, comptime name_bytes: usize, comptime text_bytes: usize, dialect: types.Dialect, lookahead: *lexer.Token) Error!?Statement {
     var p: Parser = .{ .tokens = .{ .source = source, .text_limit = text_bytes, .dialect = dialect }, .source = source, .name_bytes = name_bytes };
+    defer lookahead.* = p.current;
+    return parseStatement(&p, source, dialect);
+}
+
+fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!?Statement {
     try p.advance();
     if (try p.take("create")) {
         if (dialect == .postgres and p.word("event")) return .{ .event_trigger = try p.eventTrigger(.create) };
@@ -2419,7 +2431,13 @@ const Parser = struct {
             // UNENCRYPTED PASSWORD is no longer supported (0A000).
             if (self.word("unencrypted")) return error.UnsupportedStatement;
             const encrypted = try self.take("encrypted");
-            if (try self.take("password")) {
+            // A password (or an encrypted secret) is checked against its
+            // own limits by the executor, not the inline text limit.
+            const text_limit = self.tokens.text_limit;
+            if (self.word("password")) self.tokens.text_limit = @max(text_limit, self.source.len);
+            const password = try self.take("password");
+            self.tokens.text_limit = text_limit;
+            if (password) {
                 if (out.password != .unchanged) return error.Syntax;
                 if (!encrypted and try self.take("null")) {
                     out.password = .null_value;

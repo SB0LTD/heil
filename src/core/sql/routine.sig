@@ -821,7 +821,11 @@ pub fn Routines(comptime config: types.Config) type {
             var out: OperatorName = .{ .start = cursor.start() };
             if (cursor.current.kind == .word or cursor.current.kind == .quoted_word) {
                 const next = try cursor.peek();
-                if (next.kind != .symbol or next.symbol != .dot) return error.Syntax;
+                // any_operator: ColId '.' any_operator (gram.y wants the dot).
+                if (next.kind != .symbol or next.symbol != .dot) {
+                    try cursor.advance();
+                    return error.Syntax;
+                }
                 out.schema = try cursor.identifier();
                 out.has_schema = true;
                 try cursor.expectSymbol(.dot);
@@ -862,8 +866,13 @@ pub fn Routines(comptime config: types.Config) type {
         fn operatorArgs(cursor: *Cursor, pool: anytype, out: *OperatorSignature) Error!void {
             try cursor.expectSymbol(.lparen);
             if (try cursor.take("none")) out.left_none = true else out.left = try typeOrUser(cursor, pool);
-            // `(type)`: "missing argument" (42601).
-            if (cursor.symbol(.rparen)) return error.Syntax;
+            // `(type)`: "missing argument" (42601) at the ")".
+            if (cursor.symbol(.rparen)) {
+                pool.syntax_kind = .missing_argument;
+                pool.syntax_start = cursor.current.start;
+                pool.syntax_end = cursor.current.end;
+                return error.Syntax;
+            }
             try cursor.expectSymbol(.comma);
             if (try cursor.take("none")) out.right_none = true else out.right = try typeOrUser(cursor, pool);
             try cursor.expectSymbol(.rparen);
@@ -2424,44 +2433,58 @@ pub fn Routines(comptime config: types.Config) type {
 
         /// Parses a routine statement (`classify` returned its kind).
         pub fn parse(source: []const u8, pool: anytype, out: *Statement) Error!void {
-            const kind = classify(source) orelse return error.Syntax;
             var cursor = try Cursor.init(source, 0);
+            parseAt(source, pool, out, &cursor) catch |err| {
+                // gram.y reports the lookahead token of a syntax error.
+                if (err == error.Syntax and pool.syntax_kind == .none) {
+                    if (cursor.atEnd()) {
+                        pool.syntax_kind = .end_of_input;
+                        pool.syntax_start = source.len;
+                        pool.syntax_end = source.len;
+                    } else return syntaxNear(pool, cursor.current.start - cursor.current.prefix, cursor.current.end + cursor.current.suffix);
+                }
+                return err;
+            };
+        }
+
+        fn parseAt(source: []const u8, pool: anytype, out: *Statement, cursor: *Cursor) Error!void {
+            const kind = classify(source) orelse return error.Syntax;
             switch (kind) {
                 .create_function, .create_procedure => {
                     out.* = if (kind == .create_function) .{ .create_function = .{} } else .{ .create_procedure = .{} };
-                    try createRoutine(&cursor, pool, if (kind == .create_function) &out.create_function else &out.create_procedure);
+                    try createRoutine(cursor, pool, if (kind == .create_function) &out.create_function else &out.create_procedure);
                 },
                 .drop_function, .drop_procedure => {
                     out.* = if (kind == .drop_function) .{ .drop_function = .{} } else .{ .drop_procedure = .{} };
-                    try dropRoutine(&cursor, pool, if (kind == .drop_function) &out.drop_function else &out.drop_procedure);
+                    try dropRoutine(cursor, pool, if (kind == .drop_function) &out.drop_function else &out.drop_procedure);
                 },
                 .alter_function, .alter_procedure => {
                     out.* = if (kind == .alter_function) .{ .alter_function = .{} } else .{ .alter_procedure = .{} };
-                    try alterOwner(&cursor, pool, if (kind == .alter_function) &out.alter_function else &out.alter_procedure);
+                    try alterOwner(cursor, pool, if (kind == .alter_function) &out.alter_function else &out.alter_procedure);
                 },
                 .call => {
                     out.* = .{ .call = .{} };
-                    try call(&cursor, &out.call);
+                    try call(cursor, &out.call);
                 },
                 .do_block => {
                     out.* = .{ .do_block = .{} };
-                    try doBlock(&cursor, &out.do_block);
+                    try doBlock(cursor, &out.do_block);
                 },
                 .create_trigger => {
                     out.* = .{ .create_trigger = .{} };
-                    try createTrigger(&cursor, &out.create_trigger);
+                    try createTrigger(cursor, &out.create_trigger);
                 },
                 .drop_trigger => {
                     out.* = .{ .drop_trigger = .{} };
-                    try dropObject(&cursor, "trigger", &out.drop_trigger);
+                    try dropObject(cursor, "trigger", &out.drop_trigger);
                 },
                 .create_rule => {
                     out.* = .{ .create_rule = .{} };
-                    try createRule(&cursor, &out.create_rule);
+                    try createRule(cursor, &out.create_rule);
                 },
                 .drop_rule => {
                     out.* = .{ .drop_rule = .{} };
-                    try dropObject(&cursor, "rule", &out.drop_rule);
+                    try dropObject(cursor, "rule", &out.drop_rule);
                 },
                 .alter_trigger => {
                     out.* = .{ .alter_trigger = .{} };
@@ -2473,7 +2496,7 @@ pub fn Routines(comptime config: types.Config) type {
                             target.if_exists = true;
                         }
                         _ = try cursor.take("only");
-                        target.table = try tableName(&cursor);
+                        target.table = try tableName(cursor);
                         if (try cursor.take("disable")) {
                             target.enable = 'D';
                         } else {
@@ -2482,20 +2505,20 @@ pub fn Routines(comptime config: types.Config) type {
                         }
                         try cursor.expect("trigger");
                         if (!(try cursor.take("all")) and !(try cursor.take("user"))) target.name = try cursor.identifier();
-                        try finish(&cursor);
+                        try finish(cursor);
                         return;
                     }
                     try cursor.expect("trigger");
                     out.alter_trigger.name = try cursor.identifier();
                     try cursor.expect("on");
-                    out.alter_trigger.table = try tableName(&cursor);
+                    out.alter_trigger.table = try tableName(cursor);
                     // ALTER TRIGGER ... [NO] DEPENDS ON EXTENSION: no
                     // extensions own triggers here.
                     if (cursor.is("depends") or cursor.is("no")) return error.UnsupportedStatement;
                     try cursor.expect("rename");
                     try cursor.expect("to");
                     out.alter_trigger.new_name = try cursor.identifier();
-                    try finish(&cursor);
+                    try finish(cursor);
                 },
                 .alter_rule => {
                     out.* = .{ .alter_rule = .{} };
@@ -2503,55 +2526,55 @@ pub fn Routines(comptime config: types.Config) type {
                     try cursor.expect("rule");
                     out.alter_rule.name = try cursor.identifier();
                     try cursor.expect("on");
-                    out.alter_rule.table = try tableName(&cursor);
+                    out.alter_rule.table = try tableName(cursor);
                     try cursor.expect("rename");
                     try cursor.expect("to");
                     out.alter_rule.new_name = try cursor.identifier();
-                    try finish(&cursor);
+                    try finish(cursor);
                 },
                 .grant_execute => {
                     out.* = .{ .grant_execute = .{} };
-                    try executeGrant(&cursor, pool, &out.grant_execute, false);
+                    try executeGrant(cursor, pool, &out.grant_execute, false);
                 },
                 .revoke_execute => {
                     out.* = .{ .revoke_execute = .{} };
-                    try executeGrant(&cursor, pool, &out.revoke_execute, true);
+                    try executeGrant(cursor, pool, &out.revoke_execute, true);
                 },
                 .create_cast => {
                     out.* = .{ .create_cast = .{} };
-                    try createCast(&cursor, pool, &out.create_cast);
+                    try createCast(cursor, pool, &out.create_cast);
                 },
                 .drop_cast => {
                     out.* = .{ .drop_cast = .{} };
-                    try dropCast(&cursor, pool, &out.drop_cast);
+                    try dropCast(cursor, pool, &out.drop_cast);
                 },
                 .create_aggregate => {
                     out.* = .{ .create_aggregate = .{} };
-                    try createAggregate(&cursor, pool, &out.create_aggregate);
+                    try createAggregate(cursor, pool, &out.create_aggregate);
                 },
                 .drop_aggregate => {
                     out.* = .{ .drop_aggregate = .{} };
-                    try dropRoutine(&cursor, pool, &out.drop_aggregate);
+                    try dropRoutine(cursor, pool, &out.drop_aggregate);
                 },
                 .alter_aggregate => {
                     out.* = .{ .alter_aggregate = .{} };
-                    try alterOwner(&cursor, pool, &out.alter_aggregate);
+                    try alterOwner(cursor, pool, &out.alter_aggregate);
                 },
                 .create_operator => {
                     out.* = .{ .create_operator = .{} };
-                    try createOperator(&cursor, pool, &out.create_operator);
+                    try createOperator(cursor, pool, &out.create_operator);
                 },
                 .drop_operator => {
                     out.* = .{ .drop_operator = .{} };
-                    try dropOperator(&cursor, pool, &out.drop_operator);
+                    try dropOperator(cursor, pool, &out.drop_operator);
                 },
                 .alter_operator => {
                     out.* = .{ .alter_operator = .{} };
-                    try alterOperator(&cursor, pool, &out.alter_operator);
+                    try alterOperator(cursor, pool, &out.alter_operator);
                 },
                 .alter_opfamily => {
                     out.* = .{ .alter_opfamily = .{} };
-                    try alterOpFamily(&cursor, pool, &out.alter_opfamily);
+                    try alterOpFamily(cursor, pool, &out.alter_opfamily);
                 },
             }
         }

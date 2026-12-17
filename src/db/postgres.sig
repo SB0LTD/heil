@@ -2735,6 +2735,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             // binding (compaction may move `s`: read it after).
                             if (!self.heapEnsure(s.count)) return self.capacityError(.heap);
                             const source = self.statementSource(s);
+                            // Errors point into the statement's text.
+                            self.messageQuery(source, 0);
                             if (!utilityStatement(source)) try db.describeParameters(source, self.statementOids(s), self.heapTail()[0..s.count], &self.result);
                             if (self.describesRows()) try self.description(w, null) else try w.empty('n');
                         } else if (!nulls_fit) {
@@ -2765,6 +2767,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             }
                         }
                         if (@hasDecl(DB, "describe")) {
+                            // Errors point into the statement's text, as far
+                            // as the portal's rendering keeps it.
+                            self.messageQuery(self.portalSource(p), 0);
+                            self.message_limit = p.shared;
                             try self.describeOnly(db, self.portalSource(p));
                             if (self.describesRows()) try self.description(w, p) else try w.empty('n');
                         } else if (word(self.portalSource(p), "select")) {
@@ -4141,7 +4147,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             @memcpy(tail[0..source.len], source);
             const oids = oidView(tail[oid_at..][0 .. total * 4]);
             for (oids, 0..) |*oid, index| oid.* = if (index < count) read32(declared[4 * index ..][0..4]) else 0;
-            if (unknown) try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            if (unknown) {
+                // check_variable_parameters: a parameter the statement never
+                // names and the client left untyped has no type (42P18).
+                for (oids, 1..) |oid, n| {
+                    if (oid != 0 or referencesParameter(source, n)) continue;
+                    if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.IndeterminateDatatype).message("could not determine data type of parameter ${d}", .{n});
+                    return error.IndeterminateDatatype;
+                }
+                try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            }
             // StorePreparedStatement: a named statement shares PREPARE's
             // namespace (42P05) and shows in pg_prepared_statements.
             if (comptime @hasDecl(DB, "registerStatement")) {
@@ -5342,6 +5357,15 @@ fn scan(source: []const u8, values: ?[]const []const u8, w: ?*Writer, single: ?*
     }
     if (w) |out| try out.append(source[copied..]);
     return highest;
+}
+/// Whether the statement names parameter `$n`.
+fn referencesParameter(source: []const u8, n: usize) bool {
+    var tokenizer: sql.Tokenizer = .{ .source = source, .text_limit = source.len };
+    while (true) {
+        const token = tokenizer.next() catch return true;
+        if (token.kind == .end) return false;
+        if (token.kind == .parameter and token.integer > 0 and @as(usize, @intCast(token.integer)) == n) return true;
+    }
 }
 /// A byte that can continue a word, number, string or quoted identifier.
 fn tokenByte(c: u8) bool {

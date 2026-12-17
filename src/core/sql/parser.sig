@@ -1109,10 +1109,15 @@ pub fn Parser(comptime config: types.Config) type {
         fn statementInto(self: *Self, dest: *Ast.Statement) Error!void {
             if (self.mode == .standard) {
                 // A bad escape its scan meets is the statement parser's to
-                // report, at its position (scan.l).
-                const object = catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect) catch |err| switch (err) {
+                // report, at its position (scan.l); a syntax error is at the
+                // catalog statement's lookahead token.
+                var lookahead: lexer.Token = .{};
+                const object = catalog_objects.parseLookahead(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect, &lookahead) catch |err| switch (err) {
                     error.InvalidEscapeSequence => null,
-                    else => return err,
+                    else => {
+                        if (err == error.Syntax and (lookahead.kind != .end or lookahead.start != 0)) self.current = lookahead;
+                        return err;
+                    },
                 };
                 if (object) |found| { dest.* = .{ .catalog_object = found }; return; }
             }
@@ -5845,8 +5850,8 @@ pub fn Parser(comptime config: types.Config) type {
             }
             var star = false;
             // An empty target list (PostgreSQL's opt_target_list): a
-            // zero-column row per input row.
-            const no_targets = self.mode == .standard and self.tokens.dialect == .postgres and self.emptyTargetList();
+            // zero-column row per input row. gram.y: DISTINCT needs targets.
+            const no_targets = self.mode == .standard and self.tokens.dialect == .postgres and !out.distinct and self.emptyTargetList();
             if (no_targets) self.pool.complex = true;
             while (!no_targets) {
                 if (out.count == types.projectionColumns(config)) return self.over(.projection_columns, error.ColumnCapacity);
@@ -5913,7 +5918,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn emptyTargetList(self: *const Self) bool {
             if (self.current.kind == .end) return true;
             if (self.isSymbol(.semicolon) or self.isSymbol(.rparen)) return true;
-            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH" }) |word| {
+            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "INTO" }) |word| {
                 if (self.isWord(word)) return true;
             }
             return false;

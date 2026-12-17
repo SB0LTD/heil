@@ -939,7 +939,9 @@ pub fn Ast(comptime config: types.Config) type {
             // U&'...' with standard_conforming_strings off (0A000).
             unsafe_unicode,
             /// gram.y / parse analysis raised its own 42601 text (`parse_message`).
-            message };
+            message,
+            /// gram.y's oper_argtypes `(type)`: "missing argument" and its hint.
+            missing_argument };
 
         /// Operands a chain of AND, of OR, or of binary operators of one
         /// precedence may have and still parse as the left-deep tree it
