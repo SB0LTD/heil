@@ -18941,12 +18941,17 @@ pub fn Database(comptime config: Config) type {
         /// would pick, the restriction to its grant options with warnings,
         /// then the change for every grantee. Returns false when nothing
         /// was asked (no privileges).
-        fn changeAcl(self: *Self, acl: *AclRules.Acl, grant: *const CO.Grant, privileges: u32, all: u32, all_privileges: bool, grantees: []const u32, revoke: bool, owner: u32, grantor_acl: *const AclRules.Acl, extra: u32, name: []const u8, column: ?[]const u8, latest: Snapshot) Error!void {
+        fn changeAcl(self: *Self, acl: *AclRules.Acl, grant: *const CO.Grant, privileges: u32, all: u32, all_privileges: bool, grantees: []const u32, revoke: bool, owner: u32, grantor_acl: *const AclRules.Acl, extra: u32, noun: []const u8, name: []const u8, column: ?[]const u8, latest: Snapshot) Error!void {
             const superuser = self.catalog_objects.superuser(self.session.role, latest);
             const roles = self.inheritedRoles(self.session.role, latest);
             const grantor = AclRules.selectBestGrantor(grantor_acl, roles, privileges, owner, superuser);
-            const restricted = try AclRules.restrictAndCheck(!revoke, grantor.options, all_privileges, privileges,
-                self.grantorHolds(grantor_acl, grantor.role, owner, all, extra, latest));
+            const restricted = AclRules.restrictAndCheck(!revoke, grantor.options, all_privileges, privileges,
+                self.grantorHolds(grantor_acl, grantor.role, owner, all, extra, latest)) catch |err| {
+                // restrict_and_check_grant: aclcheck_error(ACLCHECK_NO_PRIV).
+                if (err != error.InsufficientPrivilege) return err;
+                if (column) |column_name| return self.denied("permission denied for column \"{s}\" of relation \"{s}\"", .{ column_name, name });
+                return self.denied("permission denied for {s} {s}", .{ noun, name });
+            };
             self.grantWarning(restricted.warning, name, column);
             var scratch: AclRules.Scratch = .{ .copy = .{ .items = &self.privilege_scratch.copy }, .pending = &self.privilege_scratch.pending };
             for (grantees) |grantee| {
@@ -18975,7 +18980,7 @@ pub fn Database(comptime config: Config) type {
             if (privileges != 0) {
                 var acl: AclRules.Acl = .{ .items = &scratch.work };
                 try acl.copyFrom(&relation);
-                try self.changeAcl(&acl, grant, privileges, CO.table_privileges, grant.all_privileges, grantees, revoke, owner, &relation, extra, table.name.slice(), null, latest);
+                try self.changeAcl(&acl, grant, privileges, CO.table_privileges, grant.all_privileges, grantees, revoke, owner, &relation, extra, relationKindName(table.relkind), table.name.slice(), null, latest);
                 try self.storeAcl(slot, &acl, .acl, oid, owner, snap, latest);
             }
             const implied = if (revoke) privileges & CO.column_privileges else 0;
@@ -19027,7 +19032,7 @@ pub fn Database(comptime config: Config) type {
             var merged: AclRules.Acl = .{ .items = &scratch.merged };
             try merged.copyFrom(relation);
             for (acl.entries()) |entry| _ = try merged.append(entry);
-            try self.changeAcl(&acl, grant, privileges, CO.column_privileges, privileges == CO.column_privileges, grantees, revoke, owner, &merged, extra & CO.column_privileges, table_name, column_name, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.column_privileges, privileges == CO.column_privileges, grantees, revoke, owner, &merged, extra & CO.column_privileges, "column", table_name, column_name, latest);
             numberAcl(&acl);
             for (scratch.columns[0..scratch.column_count]) |*state| {
                 state.bytes[2 * column] = 0;
@@ -19132,7 +19137,7 @@ pub fn Database(comptime config: Config) type {
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
             const extra = self.catalog_objects.predefinedPrivileges(self.session.role, latest) & CO.priv_select;
-            try self.changeAcl(&acl, grant, privileges, CO.sequence_privileges, grant.all_privileges, grantees, revoke, owner, &before, extra, seq.name.slice(), null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.sequence_privileges, grant.all_privileges, grantees, revoke, owner, &before, extra, "sequence", seq.name.slice(), null, latest);
             try self.storeAcl(slot, &acl, .sequence_acl, seq.oid, owner, snap, latest);
         }
 
@@ -19149,7 +19154,7 @@ pub fn Database(comptime config: Config) type {
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
             const extra = self.catalog_objects.predefinedPrivileges(self.session.role, latest) & CO.priv_usage;
-            try self.changeAcl(&acl, grant, privileges, CO.schema_privileges, grant.all_privileges, grantees, revoke, owner, &before, extra, name, null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.schema_privileges, grant.all_privileges, grantees, revoke, owner, &before, extra, "schema", name, null, latest);
             try self.storeAcl(slot, &acl, .schema_acl, namespace, owner, snap, latest);
         }
 
@@ -19182,7 +19187,7 @@ pub fn Database(comptime config: Config) type {
             try self.loadAcl(&acl, .database_acl, CO.database_target, CO.database_owner, latest);
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
-            try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, CO.database_owner, &before, 0, self.session.database, null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, CO.database_owner, &before, 0, "database", self.session.database, null, latest);
             try self.storeAcl(slot, &acl, .database_acl, CO.database_target, CO.database_owner, snap, latest);
         }
 
@@ -19211,7 +19216,7 @@ pub fn Database(comptime config: Config) type {
             try self.loadAcl(&acl, .database_acl, oid, CO.bootstrap_role, latest);
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
-            try self.changeAcl(&acl, grant, privileges, CO.priv_usage, grant.all_privileges, grantees, revoke, CO.bootstrap_role, &before, 0, languageName(oid), null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.priv_usage, grant.all_privileges, grantees, revoke, CO.bootstrap_role, &before, 0, "language", languageName(oid), null, latest);
             try self.storeAcl(slot, &acl, .database_acl, oid, CO.bootstrap_role, snap, latest);
         }
 
@@ -19240,7 +19245,7 @@ pub fn Database(comptime config: Config) type {
             try self.loadAcl(&acl, .type_acl, object.oid, object.owner, latest);
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
-            try self.changeAcl(&acl, grant, privileges, CO.type_privileges, grant.all_privileges, grantees, revoke, object.owner, &before, 0, object.name.slice(), null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.type_privileges, grant.all_privileges, grantees, revoke, object.owner, &before, 0, if (object.kind == .domain) "domain" else "type", object.name.slice(), null, latest);
             try self.storeAcl(slot, &acl, .type_acl, object.oid, object.owner, snap, latest);
         }
 
