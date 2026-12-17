@@ -1088,7 +1088,13 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn statementInto(self: *Self, dest: *Ast.Statement) Error!void {
             if (self.mode == .standard) {
-                if (try catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect)) |object| { dest.* = .{ .catalog_object = object }; return; }
+                var lookahead: lexer.Token = .{};
+                const object = catalog_objects.parseLookahead(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect, &lookahead) catch |err| {
+                    // The syntax error is at the catalog statement's token.
+                    if (err == error.Syntax and (lookahead.kind != .end or lookahead.start != 0)) self.current = lookahead;
+                    return err;
+                };
+                if (object) |value| { dest.* = .{ .catalog_object = value }; return; }
             }
             if (self.tokens.dialect == .mysql and try self.takeRaw("replace")) {
                 _ = try self.takeWord("INTO");
@@ -5761,7 +5767,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             var star = false;
-            while (true) {
+            // An empty target list (PostgreSQL's opt_target_list): zero
+            // result columns, run by the query engine.
+            const empty_targets = self.mode == .standard and self.tokens.dialect == .postgres and self.emptyTargetAhead();
+            if (empty_targets) self.pool.complex = true;
+            while (!empty_targets) {
                 if (out.count == types.projectionColumns(config)) return self.over(.projection_columns, error.ColumnCapacity);
                 if (out.count == config.columns) self.pool.complex = true;
                 var target: Ast.Target = .{};
@@ -5820,6 +5830,15 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             return index;
+        }
+
+        /// The token after SELECT [DISTINCT | ALL] ends an empty target list.
+        fn emptyTargetAhead(self: *const Self) bool {
+            if (self.current.kind == .end or self.isSymbol(.semicolon) or self.isSymbol(.rparen)) return true;
+            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "INTO" }) |word| {
+                if (self.isWord(word)) return true;
+            }
+            return false;
         }
 
         fn fromList(self: *Self, out: *Ast.Select) Error!void {
