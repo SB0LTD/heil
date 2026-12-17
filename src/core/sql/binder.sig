@@ -512,7 +512,14 @@ pub fn Binder(comptime config: types.Config) type {
             if (q.item_count + 1 > config.relations) return over(context, .relations, error.StatementTooComplex);
             var sources = context.*;
             sources.star_exempt = block;
-            const plan_id = try bindPlan(&sources, block, null, scope.ctes, false);
+            // The target exists but the FROM / USING list cannot see it.
+            plans.pending_hidden = scope;
+            plans.pending_lateral_end = 0;
+            plans.pending_target = true;
+            const bound = bindPlan(&sources, block, null, scope.ctes, false);
+            plans.pending_hidden = null;
+            plans.pending_target = false;
+            const plan_id = try bound;
             const p = &plans.items[plan_id];
             var expected: usize = 0;
             for (q.items[0..q.item_count], 0..) |*item, position| {
@@ -1333,6 +1340,15 @@ pub fn Binder(comptime config: types.Config) type {
             /// The clause being bound, for the refusal of a set-returning
             /// call outside a select list (round 2, routines lane).
             srf_clause: SrfClause = .none,
+            /// FROM items of an enclosing block that exist but are not
+            /// visible here (a non-LATERAL derived table's siblings, an
+            /// UPDATE / DELETE target): errorMissingRTE / errorMissingColumn
+            /// name them. The first hidden_lateral_end of them would be
+            /// visible to a LATERAL subquery.
+            hidden_from: ?*const Scope = null,
+            hidden_lateral_end: usize = 0,
+            /// hidden_from is an UPDATE / DELETE target (p_target_nsitem).
+            hidden_target: bool = false,
         };
 
         /// The ParseExprKinds whose aggregate / window errors name them.
@@ -1848,6 +1864,11 @@ pub fn Binder(comptime config: types.Config) type {
             /// What reads the query block bindPlan binds next (planner
             /// lane): bindPlan takes it, so nested blocks start from none.
             sublink: Sublink = .none,
+            /// The hidden FROM items bindCore gives the block it binds next
+            /// (Scope.hidden_from; error messages only).
+            pending_hidden: ?*const Scope = null,
+            pending_lateral_end: usize = 0,
+            pending_target: bool = false,
             /// The statement's root block `twin_root` as a single-table
             /// SELECT (simpleTwin), when it is one in everything but its
             /// spelling: the executor runs it on the single-table path.
@@ -2444,6 +2465,14 @@ pub fn Binder(comptime config: types.Config) type {
                 _ = builder.message("column {s}.{s} does not exist", .{ qualifier.slice(), wanted.slice() });
             } else _ = builder.message("column \"{s}\" does not exist", .{wanted.slice()});
             const Match = struct { rel: *const Relation, column: usize };
+            // An exact match in a FROM item out of reach: say so.
+            if (!qualified) if (hiddenRelation(scope, null, .{ .context = context, .column = wanted.slice() })) |hit| {
+                if (hit.target_lateral) return failAt(context, error.TableNotFound, identStart(n.name)).message("invalid reference to FROM-clause entry for table \"{s}\"", .{hit.rel.name.slice()})
+                    .hint("There is an entry for table \"{s}\", but it cannot be referenced from this part of the query.", .{hit.rel.name.slice()}).raise();
+                _ = builder.detail("There is a column named \"{s}\" in table \"{s}\", but it cannot be referenced from this part of the query.", .{ wanted.slice(), hit.rel.name.slice() });
+                if (hit.lateral) _ = builder.hint("To reference that column, you must mark this subquery with LATERAL.", .{});
+                return builder.raise();
+            };
             var distance: usize = 4;
             var first: ?Match = null;
             var second: ?Match = null;
@@ -3198,10 +3227,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (ast.selectSetCall(n)) {
                         // PostgreSQL's words (round 2, routines lane).
                         if (conditional != .none) return failAt(context, error.UnsupportedStatement, identStart(n.name)).message("set-returning functions are not allowed in {s}", .{@tagName(conditional)}).hint("You might be able to move the set-returning function into a LATERAL FROM item.", .{}).raise();
+                        // A set-returning call in its arguments runs in a
+                        // lower ProjectSet: recorded first (exec levels).
                         var item = n.b;
-                        while (item != none) : (item = context.node(item).next) {
-                            if (setCallIn(context, item) != none) return error.UnsupportedStatement;
-                        }
+                        while (item != none) : (item = context.node(item).next) try collectSetCalls(context, item, p, conditional);
+                        try collectSetCalls(context, n.a, p, conditional);
                         try planRoom(context, p, @max(p.count, p.set_call_count + 1), p.width);
                         p.set_calls[p.set_call_count] = id;
                         p.set_call_count += 1;
@@ -3985,7 +4015,18 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_notification_queue_usage => return builtinSignature(context, n, args[0..count], &[_]T{}, .float8),
                 .pg_char_to_encoding => return builtinSignature(context, n, args[0..count], &[_]T{.name}, .int4),
                 .pg_size_pretty => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
-                .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .int8),
+                .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
+                    // A regclass argument: an untyped literal is a relation
+                    // name (regclassin; 42P01 when missing).
+                    if (count == 1 and context.node(args[0]).ty == .unknown) {
+                        try coerce(context, args[0], .text);
+                        context.node(args[0]).next = none;
+                        const lookup = try context.pool.add(.{ .kind = .function, .func = .regclass_in, .b = args[0], .ty = .oid, .typmod = -1, .reg = .regclass });
+                        try context.pool.raise(lookup, args[0]);
+                        args[0] = lookup;
+                    }
+                    return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .int8);
+                },
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
                 .pg_statistics_obj_is_visible, .pg_collation_is_visible => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .boolean),
@@ -9328,9 +9369,49 @@ pub fn Binder(comptime config: types.Config) type {
         fn typeExpr(context: *const Context, scope: *const Scope, id: u16) Error!void {
             try stack_guard.check();
             typeExprKind(context, scope, id) catch |err| {
+                if (err == error.UndefinedFunction and try complexProjection(context, scope, id)) return deriveCollation(context, id);
                 if (err != error.UndefinedFunction or !try functionStyleCast(context, scope, id)) return unresolvedCall(context, id, err);
             };
             try deriveCollation(context, id);
+        }
+
+        /// ParseFuncOrColumn's column projection: `name(x)` with one
+        /// composite argument and no function of that name for it is the
+        /// field selection `(x).name` (ParseComplexProjection). False, and
+        /// the call left as written, when the type has no such column.
+        noinline fn complexProjection(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            const n = context.node(id);
+            if (n.kind != .function or n.func != .none or n.b == none or n.qualifier.len != 0) return false;
+            if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
+            if (context.report) |report| if (report.active) return false;
+            const argument = context.node(n.b);
+            if (argument.next != none or argument.kind == .named_argument or argument.ty != .record) return false;
+            const saved = n.*;
+            n.* = .{ .kind = .field_select, .a = saved.b, .name = saved.name, .next = saved.next, .depth = saved.depth };
+            typeExprKind(context, scope, id) catch |err| {
+                n.* = saved;
+                if (err == error.ColumnNotFound) return false;
+                return err;
+            };
+            return true;
+        }
+
+        /// transformColumnRef's functional notation: `rel.f` where rel has
+        /// no column f is the call f(rel) with rel's whole row. False, and
+        /// the reference left as written, when no such call binds.
+        noinline fn functionalNotation(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            const n = context.node(id);
+            if (n.star or n.qualifier.len == 0) return false;
+            const saved = n.*;
+            const row = try context.pool.add(.{ .kind = .column, .name = saved.qualifier });
+            n.* = .{ .kind = .function, .name = saved.name, .b = row, .next = saved.next };
+            try context.pool.raise(id, row);
+            typeExpr(context, scope, id) catch |err| {
+                context.node(id).* = saved;
+                if (err == error.UndefinedFunction or err == error.ColumnNotFound) return false;
+                return err;
+            };
+            return true;
         }
 
         /// transformAExprIn without a common type: PostgreSQL compares
@@ -9998,7 +10079,18 @@ pub fn Binder(comptime config: types.Config) type {
                         n.constant = false;
                         return;
                     }
-                    try resolveColumn(context, scope, n);
+                    resolveColumn(context, scope, n) catch |err| {
+                        // transformColumnRef: `rel.name` naming no column of
+                        // rel is the call name(rel) (functional notation).
+                        if (err == error.ColumnNotFound and n.qualifier.len != 0 and !n.star and ast.columnSchema(n) == null and context.dialect == .postgres) {
+                            if (context.report) |report| if (report.active) report.reset();
+                            if (try functionalNotation(context, scope, id)) return;
+                            // Not a call either: the missing column, as found.
+                            if (context.report) |report| if (report.active) report.reset();
+                            return resolveColumn(context, scope, context.node(id));
+                        }
+                        return err;
+                    };
                 },
                 .catalog_tableoid => n.constant = false,
                 // Already typed (a shared subtree typed twice).
@@ -11375,8 +11467,9 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 // A row constructor is `row`; a field selection its field.
                 // A whole-row reference keeps the name it was written as.
-                .row_constructor => if (n.star and n.name.len != 0) blk: {
-                    buffer.* = toName(context, n.name);
+                .row_constructor => if (n.star and (n.name.len != 0 or n.qualifier.len != 0)) blk: {
+                    // `a.*` is named after its last name, `a`.
+                    buffer.* = toName(context, if (n.name.len != 0) n.name else n.qualifier);
                     break :blk .{ .name = buffer.slice(), .strength = 2 };
                 } else .{ .name = "row", .strength = 2 },
                 .field_select => blk: {
@@ -11385,7 +11478,9 @@ pub fn Binder(comptime config: types.Config) type {
                     break :blk .{ .name = buffer.slice(), .strength = 2 };
                 },
                 .cast => blk: {
-                    if (n.flat_record_cast and context.node(n.a).kind == .row_constructor)
+                    // ROW(...)::type is `row`; a cast whole-row reference
+                    // (`(a.*)::text`) keeps the name it was written as.
+                    if (n.flat_record_cast and context.node(n.a).kind == .row_constructor and !(context.node(n.a).star and (context.node(n.a).name.len != 0 or context.node(n.a).qualifier.len != 0)))
                         break :blk .{ .name = "row", .strength = 2 };
                     // B'...' and X'...' are constants (A_Const), not casts.
                     if (n.cast_type == .bit and context.node(n.a).kind == .text_literal) switch (context.node(n.a).text.form) {
@@ -13407,6 +13502,18 @@ pub fn Binder(comptime config: types.Config) type {
                 (try recordField(context, scope, n.a, null, @intCast(n.integer))) orelse return error.ColumnNotFound
             else
                 (try recordField(context, scope, n.a, toName(context, n.name).slice(), 0)) orelse {
+                    // ParseFuncOrColumn: `(x).f` with no field f is the call
+                    // f(x) (functional notation).
+                    if (context.dialect == .postgres and !n.name.quoted and base.typmod > 0) {
+                        const saved = n.*;
+                        context.node(saved.a).next = none;
+                        n.* = .{ .kind = .function, .name = saved.name, .b = saved.a, .next = saved.next };
+                        if (typeExpr(context, scope, id)) |_| return else |err| {
+                            context.node(id).* = saved;
+                            if (err != error.UndefinedFunction) return err;
+                            if (context.report) |report| if (report.active) report.reset();
+                        }
+                    }
                     // unknown_attribute: an anonymous record names no type.
                     if (base.typmod <= 0 and !(base.kind == .row_constructor and base.star)) return fail(context, error.ColumnNotFound).message("could not identify column \"{s}\" in record data type", .{toName(context, n.name).slice()}).raise();
                     return error.ColumnNotFound;
@@ -14927,6 +15034,22 @@ pub fn Binder(comptime config: types.Config) type {
                 return;
             };
             if (context.variables) |variables| if (schema == null) if (try resolveVariable(context, scope, variables, n, wanted, qualifier)) return;
+            // sql_fn_post_column_ref: `function.parameter.field`.
+            if (context.variables) |variables| if (schema) |schema_ident| if (qualifier) |q| if (variables.covers(context.pool, n) and variables.routine_name.len != 0 and
+                types.same(toName(context, schema_ident).slice(), variables.routine_name.slice()))
+            {
+                if (variables.find(q.slice())) |index| if (index < variables.parameters and variables.items[index].ty == .record) {
+                    const item = &variables.items[index];
+                    if (item.typmod <= 0 and item.shape == 0) return error.ObjectNotInPrerequisiteState;
+                    const base = try context.pool.add(.{});
+                    bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
+                    const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
+                    const name = n.name;
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    try context.pool.raise(nodeIndex(context, n), base);
+                    return;
+                };
+            };
             var current: ?*const Scope = scope;
             var level: u8 = 0;
             while (current) |s| {
@@ -14985,6 +15108,56 @@ pub fn Binder(comptime config: types.Config) type {
             return missingColumn(context, scope, n);
         }
 
+        /// `lateral`: LATERAL would reach it (the hint); `target_lateral`:
+        /// a LATERAL item reached the UPDATE / DELETE target, which it may
+        /// not reference (check_lateral_ref_ok).
+        /// The first column reference one level out in expression `id`.
+        fn outerColumnRef(context: *const Context, id: u16) ?*const ast.Node {
+            var at = id;
+            var guard: usize = 0;
+            while (at != none and at < context.pool.len and guard < 256) : (guard += 1) {
+                const n = context.node(at);
+                if (n.kind == .column and n.level == 1) return n;
+                if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) {
+                    at = n.next;
+                    continue;
+                }
+                for ([_]u16{ n.a, n.b, n.c }) |child| if (child != none) if (outerColumnRef(context, child)) |found| return found;
+                at = n.next;
+            }
+            return null;
+        }
+
+        const HiddenHit = struct { rel: *const Relation, column: usize = 0, lateral: bool, target_lateral: bool = false };
+
+        /// searchRangeTableForRel / searchRangeTableForCol over the FROM
+        /// items that exist out of reach (Scope.hidden_from) of `scope` and
+        /// its enclosing blocks: the relation named `name`, or (name null)
+        /// the one relation with a column `column`.
+        fn hiddenRelation(scope: *const Scope, name: ?[]const u8, column_context: ?struct { context: *const Context, column: []const u8 }) ?HiddenHit {
+            var current: ?*const Scope = scope;
+            while (current) |s| : (current = s.parent) {
+                var direct = true;
+                var hidden = s.hidden_from;
+                while (hidden) |h| : (hidden = h.hidden_from) {
+                    for (h.rels[0..h.rel_count], 0..) |*rel, index| {
+                        const lateral = direct and current == scope and index < s.hidden_lateral_end;
+                        const target_lateral = direct and current != scope and s.hidden_target;
+                        if (name) |wanted| {
+                            if (types.same(rel.name.slice(), wanted)) return .{ .rel = rel, .lateral = lateral, .target_lateral = target_lateral };
+                            continue;
+                        }
+                        const want = column_context orelse return null;
+                        for (0..relationWidth(want.context, rel)) |column| {
+                            if (types.same(relationColumnName(want.context, rel, column), want.column)) return .{ .rel = rel, .column = column, .lateral = lateral, .target_lateral = target_lateral };
+                        }
+                    }
+                    direct = false;
+                }
+            }
+            return null;
+        }
+
         /// errorMissingRTE: a qualifier naming no FROM item. When an
         /// aliased item hides a table of that name, PostgreSQL says so.
         fn missingRelationEntry(context: *const Context, scope: *const Scope, name: []const u8, offset: usize) Error {
@@ -14996,6 +15169,14 @@ pub fn Binder(comptime config: types.Config) type {
                 return failAt(context, error.TableNotFound, offset).message("invalid reference to FROM-clause entry for table \"{s}\"", .{name})
                     .detail("There is an entry for table \"{s}\", but it cannot be referenced from this part of the query.", .{name}).raise();
             };
+            if (hiddenRelation(scope, name, null)) |hit| {
+                if (hit.target_lateral) return failAt(context, error.TableNotFound, offset).message("invalid reference to FROM-clause entry for table \"{s}\"", .{name})
+                    .hint("There is an entry for table \"{s}\", but it cannot be referenced from this part of the query.", .{hit.rel.name.slice()}).raise();
+                const builder = failAt(context, error.TableNotFound, offset).message("invalid reference to FROM-clause entry for table \"{s}\"", .{name})
+                    .detail("There is an entry for table \"{s}\", but it cannot be referenced from this part of the query.", .{hit.rel.name.slice()});
+                if (hit.lateral) _ = builder.hint("To reference that table, you must mark this subquery with LATERAL.", .{});
+                return builder.raise();
+            }
             var current: ?*const Scope = scope;
             while (current) |s| : (current = s.parent) {
                 for (s.rels[0..s.rel_count]) |*rel| {
@@ -15278,7 +15459,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (left == .unknown) {
                         try coerce(context, n.a, right);
                     } else if (left != right and !(value.integral(left) and value.integral(right))) {
-                        const target = value.comparisonType(left, right) orelse return error.UndefinedFunction;
+                        const target = value.comparisonType(left, right) orelse return inSubqueryOperator(context, n, left, right);
                         n.a = try convert(context, n.a, target, -1, .implicit);
                         try castColumn(context, plan_id, 0, target);
                     }
@@ -15287,6 +15468,15 @@ pub fn Binder(comptime config: types.Config) type {
                 else => unreachable,
             }
             n.constant = false;
+        }
+
+        /// make_scalar_array_op's 42883 for `x IN (SELECT ...)` whose types
+        /// have no `=`, at the IN keyword (the sublink's location).
+        noinline fn inSubqueryOperator(context: *const Context, n: *const ast.Node, left: ast.Type, right: ast.Type) Error {
+            const builder = if (n.text.start != 0 and n.text.end == n.text.start) failAt(context, error.UndefinedFunction, n.text.start) else fail(context, error.UndefinedFunction);
+            const symbol = if (n.op == .eq) "=" else return error.UndefinedFunction;
+            return builder.message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(left), symbol, typeDisplayName(right) })
+                .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{}).raise();
         }
 
         /// A FROM name of the firing trigger's own statement that is one of
@@ -16022,10 +16212,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!value.castable(ty, .int8, .assignment)) return error.TypeMismatch;
                     id = try convert(context, id, .int8, -1, .assignment);
                 }
-                if (try foldableScalar(context, id)) {
+                if (try foldableScalar(context, id)) fold: {
                     const cell = try generatedValue(context, id);
-                    // ExecLimit: row count cannot be null in FETCH ... WITH TIES.
-                    if (is_limit and q.with_ties and cell == .null_value) return error.InvalidRowCountInLimit;
+                    // ExecLimit raises a NULL FETCH ... WITH TIES count when
+                    // it runs (a view over one is still created).
+                    if (is_limit and q.with_ties and cell == .null_value) break :fold;
                     if (is_limit) {
                         if (cell == .null_value) p.limit = 0xffffffffffffffff else if (cell.integer < 0) return error.InvalidRowCountInLimit else p.limit = @intCast(cell.integer);
                     } else {
@@ -16293,6 +16484,12 @@ pub fn Binder(comptime config: types.Config) type {
 
         const OrderRef = union(enum) { column: u16, expr: u16 };
 
+        /// transformDistinctOnClause's 42P10, at the DISTINCT ON expression.
+        noinline fn distinctOnMismatch(context: *const Context, item: u16) Error {
+            const builder = if (frameStart(context, item)) |start| failAt(context, error.InvalidColumnReference, start) else fail(context, error.InvalidColumnReference);
+            return builder.message("SELECT DISTINCT ON expressions must match initial ORDER BY expressions", .{}).raise();
+        }
+
         /// transformSetOperationStmt's ORDER BY refusals: a name no result
         /// column has is 42703 (with errorMissingColumn's DETAIL when a
         /// branch "*SELECT* n" has it), anything but a name 0A000.
@@ -16348,6 +16545,15 @@ pub fn Binder(comptime config: types.Config) type {
                 inner.search_order = true;
                 try valueExpr(context, &inner, id);
                 try searchKey(context, scope, p, id);
+                return .{ .expr = id };
+            }
+            // ORDER BY of an ungrouped block: a set-returning call is a
+            // resjunk target of the ProjectSet (PostgreSQL sorts its rows).
+            if (!p.grouped and p.window_count == 0 and scope.set_calls == null and std.mem.eql(u8, clause, "ORDER BY")) {
+                var set_calls: u8 = 0;
+                var inner = scope.*;
+                inner.set_calls = &set_calls;
+                try valueExpr(context, &inner, id);
                 return .{ .expr = id };
             }
             try valueExpr(context, scope, id);
@@ -18375,8 +18581,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// table becomes a projection plan of its own whose scan applies the
         /// sample, so no fast path reads the table directly.
         fn bindSample(context: *const Context, parent: ?*const Scope, env: ?*const CteEnv, item: *const Ast.FromItem, rel: *Relation, source: *Source) Error!void {
-            if (rel.table == null) return error.WrongObjectType;
             const call = context.node(item.sample_percent);
+            if (item.sample_method == P.unknown_sample_method) {
+                const method = toName(context, call.name);
+                return failAt(context, error.UndefinedObject, identStart(call.name)).message("tablesample method {s} does not exist", .{method.slice()}).raise();
+            }
+            // transformRangeTableSample: a plain table or materialized view
+            // (a family is sampled member by member).
+            if (rel.table == null) return failAt(context, error.WrongObjectType, identStart(item.name)).message("TABLESAMPLE clause can only be applied to tables and materialized views", .{}).raise();
             const percent = call.b;
             if (percent == none or context.node(percent).next != none) return error.InvalidTablesampleArgument;
             var scope: Scope = .{ .parent = parent, .ctes = env };
@@ -18948,7 +19160,9 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const plans = plansOf(context);
             const id = try newPlan(context);
-            var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .window_defs=q.window_defs };
+            var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .window_defs=q.window_defs, .hidden_from = plans.pending_hidden, .hidden_lateral_end = plans.pending_lateral_end, .hidden_target = plans.pending_target };
+            plans.pending_hidden = null;
+            plans.pending_target = false;
             for (q.items[0..q.item_count]) |*item| if (item.group_end != none or item.lateral or (item.function != none and !showAllSettings(context, item))) {
                 plans.items[id].general_join = true;
             };
@@ -18972,7 +19186,15 @@ pub fn Binder(comptime config: types.Config) type {
                     source.plan = rel.plan;
                     rel.name = toName(context, item.name);
                     source.lateral = plans.items[rel.plan].correlated;
-                    if (source.lateral and (item.join == .right or item.join == .full)) return error.InvalidColumnReference;
+                    if (source.lateral and (item.join == .right or item.join == .full)) {
+                        // check_lateral_ref_ok: at the reference (42P10).
+                        if (outerColumnRef(context, item.function)) |ref| if (ref.relation < scope.rel_count) {
+                            const name = scope.rels[ref.relation].name;
+                            return failAt(context, error.InvalidColumnReference, identStart(if (ref.qualifier.len != 0) ref.qualifier else ref.name)).message("invalid reference to FROM-clause entry for table \"{s}\"", .{name.slice()})
+                                .detail("The combining JOIN type must be INNER or LEFT for a LATERAL reference.", .{}).raise();
+                        };
+                        return error.InvalidColumnReference;
+                    }
                 } else if (item.query != none and item.lateral) {
                     // LATERAL (B11): the items before it (in its own join
                     // operand) are the derived table's parent scope; outer
@@ -18996,7 +19218,15 @@ pub fn Binder(comptime config: types.Config) type {
                     // only; an expanded view sees neither (it is a stored query).
                     var stored = context.*;
                     if (item.view_table != none or item.secured_table != none) stored.column_reads = null;
-                    const child = try bindPlan(&stored, item.query, if (item.view) null else parent, if (item.view) null else env, false);
+                    if (!item.view) {
+                        // The items before it exist but are out of its reach
+                        // (errorMissingRTE); LATERAL would reach them.
+                        plans.pending_hidden = &scope;
+                        plans.pending_lateral_end = index;
+                    }
+                    const bound = bindPlan(&stored, item.query, if (item.view) null else parent, if (item.view) null else env, false);
+                    plans.pending_hidden = null;
+                    const child = try bound;
                     rel.plan = child;
                     source.plan = child;
                     if (item.secured_table != none) rel.read_table = item.secured_table;
@@ -19277,7 +19507,12 @@ pub fn Binder(comptime config: types.Config) type {
             const plain_distinct = q.distinct and q.distinct_on_count == 0;
             var order: [config.list_keys]SortKey = undefined;
             for (q.order[0..q.order_count], 0..) |*key, index| {
+                const width = p.width;
                 const column = try refColumn(context, p, order_refs[index], plain_distinct);
+                if (p.width != width and setCallIn(context, p.targets[column]) != none) {
+                    try collectSetCalls(context, p.targets[column], p, .none);
+                    if (p.unnest_column == none) p.unnest_column = column;
+                }
                 try orderableType(planColumnType(p, context, column));
                 try usingOperator(context, key, planColumnType(p, context, column));
                 try keyCollation(context, p.targets[column], true);
@@ -19297,13 +19532,17 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             } else if (q.distinct_on_count != 0) {
                 p.distinct = .on;
-                for (on_refs[0..q.distinct_on_count]) |ref| {
+                // The DISTINCT ON expression of each distinct column, for
+                // the refusal's position.
+                var on_exprs: [config.list_keys]u16 = undefined;
+                for (on_refs[0..q.distinct_on_count], 0..) |ref, ref_index| {
                     const column = try refColumn(context, p, ref, false);
                     try sortableType(planColumnType(p, context, column));
                     try keyCollation(context, p.targets[column], true);
                     var duplicate = false;
                     for (p.distinct_on[0..p.distinct_on_count]) |other| duplicate = duplicate or other == column;
                     if (duplicate) continue;
+                    on_exprs[p.distinct_on_count] = q.distinct_on[ref_index];
                     p.distinct_on[p.distinct_on_count] = column;
                     p.distinct_on_count += 1;
                 }
@@ -19312,13 +19551,16 @@ pub fn Binder(comptime config: types.Config) type {
                 var skipped = false;
                 for (order[0..order_count]) |key| {
                     if (member(p.distinct_on[0..p.distinct_on_count], key.column)) {
-                        if (skipped) return error.InvalidColumnReference;
+                        if (skipped) {
+                            for (p.distinct_on[0..p.distinct_on_count], 0..) |column, at| if (column == key.column) return distinctOnMismatch(context, on_exprs[at]);
+                            return error.InvalidColumnReference;
+                        }
                         appendKey(p, key);
                     } else skipped = true;
                 }
-                for (p.distinct_on[0..p.distinct_on_count]) |column| {
+                for (p.distinct_on[0..p.distinct_on_count], 0..) |column, at| {
                     if (hasKey(p, column)) continue;
-                    if (skipped) return error.InvalidColumnReference;
+                    if (skipped) return distinctOnMismatch(context, on_exprs[at]);
                     appendKey(p, .{ .column = column, .descending = false, .nulls_first = config.nulls_first_ascending });
                 }
                 for (order[0..order_count]) |key| appendKey(p, key);

@@ -97,6 +97,9 @@ pub fn Routines(comptime config: types.Config) type {
             /// `name[]`: the type's array type (B11 wave 6, domain-routines
             /// lane: domains and enums).
             array: bool = false,
+            /// `table.column%TYPE` (`schema` holds the table): the column's
+            /// type, resolved at CREATE.
+            percent_type: bool = false,
             pub fn named(self: *const UserType) bool {
                 return self.name.len != 0;
             }
@@ -1127,6 +1130,14 @@ pub fn Routines(comptime config: types.Config) type {
                     out.user_type.name = try cursor.identifier();
                 }
                 if (cursor.symbol(.lparen)) return error.UnsupportedStatement;
+                // `table.column%TYPE` (parse_type.c LookupTypeName).
+                if (out.user_type.has_schema and cursor.symbol(.percent)) {
+                    try cursor.advance();
+                    if (!cursor.is("type")) return error.Syntax;
+                    try cursor.advance();
+                    out.user_type.percent_type = true;
+                    return out;
+                }
                 // `name[]` (any bounds or dimensions name the array type, as
                 // in PostgreSQL; domain-routines lane).
                 try userArrayBounds(cursor, &out.user_type);
@@ -2870,6 +2881,140 @@ pub fn Routines(comptime config: types.Config) type {
             .{ .name = "invalid_grant_operation", .state = "0LP01", .err = error.InvalidGrantOperation },
             .{ .name = "stacked_diagnostics_accessed_without_active_handler", .state = "0Z002", .err = error.StackedDiagnosticsAccessedWithoutActiveHandler },
             .{ .name = "invalid_transaction_termination", .state = "2D000", .err = error.InvalidTransactionTermination },
+            // The other condition names: RAISE keeps the code in the host.
+            .{ .name = "sql_statement_not_yet_complete", .state = "03000", .err = error.RaisedCondition },
+            .{ .name = "connection_exception", .state = "08000", .err = error.RaisedCondition },
+            .{ .name = "connection_does_not_exist", .state = "08003", .err = error.RaisedCondition },
+            .{ .name = "connection_failure", .state = "08006", .err = error.RaisedCondition },
+            .{ .name = "sqlclient_unable_to_establish_sqlconnection", .state = "08001", .err = error.RaisedCondition },
+            .{ .name = "sqlserver_rejected_establishment_of_sqlconnection", .state = "08004", .err = error.RaisedCondition },
+            .{ .name = "transaction_resolution_unknown", .state = "08007", .err = error.RaisedCondition },
+            .{ .name = "protocol_violation", .state = "08P01", .err = error.RaisedCondition },
+            .{ .name = "triggered_action_exception", .state = "09000", .err = error.RaisedCondition },
+            .{ .name = "invalid_transaction_initiation", .state = "0B000", .err = error.RaisedCondition },
+            .{ .name = "locator_exception", .state = "0F000", .err = error.RaisedCondition },
+            .{ .name = "invalid_locator_specification", .state = "0F001", .err = error.RaisedCondition },
+            .{ .name = "invalid_grantor", .state = "0L000", .err = error.RaisedCondition },
+            .{ .name = "invalid_role_specification", .state = "0P000", .err = error.RaisedCondition },
+            .{ .name = "diagnostics_exception", .state = "0Z000", .err = error.RaisedCondition },
+            .{ .name = "escape_character_conflict", .state = "2200B", .err = error.RaisedCondition },
+            .{ .name = "indicator_overflow", .state = "22022", .err = error.RaisedCondition },
+            .{ .name = "invalid_argument_for_width_bucket_function", .state = "2201G", .err = error.RaisedCondition },
+            .{ .name = "invalid_character_value_for_cast", .state = "22018", .err = error.RaisedCondition },
+            .{ .name = "invalid_escape_character", .state = "22019", .err = error.RaisedCondition },
+            .{ .name = "invalid_escape_octet", .state = "2200D", .err = error.RaisedCondition },
+            .{ .name = "nonstandard_use_of_escape_character", .state = "22P06", .err = error.RaisedCondition },
+            .{ .name = "invalid_indicator_parameter_value", .state = "22010", .err = error.RaisedCondition },
+            .{ .name = "most_specific_type_mismatch", .state = "2200G", .err = error.RaisedCondition },
+            .{ .name = "null_value_no_indicator_parameter", .state = "22002", .err = error.RaisedCondition },
+            .{ .name = "trim_error", .state = "22027", .err = error.RaisedCondition },
+            .{ .name = "unterminated_c_string", .state = "22024", .err = error.RaisedCondition },
+            .{ .name = "zero_length_character_string", .state = "2200F", .err = error.RaisedCondition },
+            .{ .name = "floating_point_exception", .state = "22P01", .err = error.RaisedCondition },
+            .{ .name = "datum_version_mismatch", .state = "22P07", .err = error.RaisedCondition },
+            .{ .name = "duplicate_json_object_key_value", .state = "22030", .err = error.RaisedCondition },
+            .{ .name = "invalid_argument_for_sql_json_datetime_function", .state = "22031", .err = error.RaisedCondition },
+            .{ .name = "invalid_json_text", .state = "22032", .err = error.RaisedCondition },
+            .{ .name = "non_unique_keys_in_a_json_object", .state = "22037", .err = error.RaisedCondition },
+            .{ .name = "too_many_json_array_elements", .state = "2203D", .err = error.RaisedCondition },
+            .{ .name = "too_many_json_object_members", .state = "2203E", .err = error.RaisedCondition },
+            .{ .name = "integrity_constraint_violation", .state = "23000", .err = error.RaisedCondition },
+            .{ .name = "restrict_violation", .state = "23001", .err = error.RaisedCondition },
+            .{ .name = "invalid_cursor_state", .state = "24000", .err = error.RaisedCondition },
+            .{ .name = "invalid_transaction_state", .state = "25000", .err = error.RaisedCondition },
+            .{ .name = "branch_transaction_already_active", .state = "25002", .err = error.RaisedCondition },
+            .{ .name = "held_cursor_requires_same_isolation_level", .state = "25008", .err = error.RaisedCondition },
+            .{ .name = "inappropriate_access_mode_for_branch_transaction", .state = "25003", .err = error.RaisedCondition },
+            .{ .name = "inappropriate_isolation_level_for_branch_transaction", .state = "25004", .err = error.RaisedCondition },
+            .{ .name = "no_active_sql_transaction_for_branch_transaction", .state = "25005", .err = error.RaisedCondition },
+            .{ .name = "schema_and_data_statement_mixing_not_supported", .state = "25007", .err = error.RaisedCondition },
+            .{ .name = "in_failed_sql_transaction", .state = "25P02", .err = error.RaisedCondition },
+            .{ .name = "idle_in_transaction_session_timeout", .state = "25P03", .err = error.RaisedCondition },
+            .{ .name = "transaction_timeout", .state = "25P04", .err = error.RaisedCondition },
+            .{ .name = "triggered_data_change_violation", .state = "27000", .err = error.RaisedCondition },
+            .{ .name = "invalid_authorization_specification", .state = "28000", .err = error.RaisedCondition },
+            .{ .name = "invalid_password", .state = "28P01", .err = error.RaisedCondition },
+            .{ .name = "dependent_privilege_descriptors_still_exist", .state = "2B000", .err = error.RaisedCondition },
+            .{ .name = "sql_routine_exception", .state = "2F000", .err = error.RaisedCondition },
+            .{ .name = "modifying_sql_data_not_permitted", .state = "2F002", .err = error.RaisedCondition },
+            .{ .name = "prohibited_sql_statement_attempted", .state = "2F003", .err = error.RaisedCondition },
+            .{ .name = "reading_sql_data_not_permitted", .state = "2F004", .err = error.RaisedCondition },
+            .{ .name = "external_routine_exception", .state = "38000", .err = error.RaisedCondition },
+            .{ .name = "containing_sql_not_permitted", .state = "38001", .err = error.RaisedCondition },
+            .{ .name = "external_routine_invocation_exception", .state = "39000", .err = error.RaisedCondition },
+            .{ .name = "invalid_sqlstate_returned", .state = "39001", .err = error.RaisedCondition },
+            .{ .name = "trigger_protocol_violated", .state = "39P01", .err = error.RaisedCondition },
+            .{ .name = "srf_protocol_violated", .state = "39P02", .err = error.RaisedCondition },
+            .{ .name = "event_trigger_protocol_violated", .state = "39P03", .err = error.RaisedCondition },
+            .{ .name = "savepoint_exception", .state = "3B000", .err = error.RaisedCondition },
+            .{ .name = "invalid_catalog_name", .state = "3D000", .err = error.RaisedCondition },
+            .{ .name = "transaction_rollback", .state = "40000", .err = error.RaisedCondition },
+            .{ .name = "transaction_integrity_constraint_violation", .state = "40002", .err = error.RaisedCondition },
+            .{ .name = "statement_completion_unknown", .state = "40003", .err = error.RaisedCondition },
+            .{ .name = "syntax_error_or_access_rule_violation", .state = "42000", .err = error.RaisedCondition },
+            .{ .name = "invalid_recursion", .state = "42P19", .err = error.RaisedCondition },
+            .{ .name = "name_too_long", .state = "42622", .err = error.RaisedCondition },
+            .{ .name = "duplicate_database", .state = "42P04", .err = error.RaisedCondition },
+            .{ .name = "duplicate_alias", .state = "42712", .err = error.RaisedCondition },
+            .{ .name = "ambiguous_parameter", .state = "42P08", .err = error.RaisedCondition },
+            .{ .name = "ambiguous_alias", .state = "42P09", .err = error.RaisedCondition },
+            .{ .name = "invalid_column_definition", .state = "42611", .err = error.RaisedCondition },
+            .{ .name = "invalid_cursor_definition", .state = "42P11", .err = error.RaisedCondition },
+            .{ .name = "invalid_database_definition", .state = "42P12", .err = error.RaisedCondition },
+            .{ .name = "invalid_prepared_statement_definition", .state = "42P14", .err = error.RaisedCondition },
+            .{ .name = "invalid_schema_definition", .state = "42P15", .err = error.RaisedCondition },
+            .{ .name = "with_check_option_violation", .state = "44000", .err = error.RaisedCondition },
+            .{ .name = "insufficient_resources", .state = "53000", .err = error.RaisedCondition },
+            .{ .name = "disk_full", .state = "53100", .err = error.RaisedCondition },
+            .{ .name = "too_many_connections", .state = "53300", .err = error.RaisedCondition },
+            .{ .name = "configuration_limit_exceeded", .state = "53400", .err = error.RaisedCondition },
+            .{ .name = "too_many_columns", .state = "54011", .err = error.RaisedCondition },
+            .{ .name = "too_many_arguments", .state = "54023", .err = error.RaisedCondition },
+            .{ .name = "cant_change_runtime_param", .state = "55P02", .err = error.RaisedCondition },
+            .{ .name = "operator_intervention", .state = "57000", .err = error.RaisedCondition },
+            .{ .name = "admin_shutdown", .state = "57P01", .err = error.RaisedCondition },
+            .{ .name = "crash_shutdown", .state = "57P02", .err = error.RaisedCondition },
+            .{ .name = "cannot_connect_now", .state = "57P03", .err = error.RaisedCondition },
+            .{ .name = "database_dropped", .state = "57P04", .err = error.RaisedCondition },
+            .{ .name = "idle_session_timeout", .state = "57P05", .err = error.RaisedCondition },
+            .{ .name = "system_error", .state = "58000", .err = error.RaisedCondition },
+            .{ .name = "io_error", .state = "58030", .err = error.RaisedCondition },
+            .{ .name = "undefined_file", .state = "58P01", .err = error.RaisedCondition },
+            .{ .name = "duplicate_file", .state = "58P02", .err = error.RaisedCondition },
+            .{ .name = "file_name_too_long", .state = "58P03", .err = error.RaisedCondition },
+            .{ .name = "config_file_error", .state = "F0000", .err = error.RaisedCondition },
+            .{ .name = "lock_file_exists", .state = "F0001", .err = error.RaisedCondition },
+            .{ .name = "fdw_error", .state = "HV000", .err = error.RaisedCondition },
+            .{ .name = "fdw_column_name_not_found", .state = "HV005", .err = error.RaisedCondition },
+            .{ .name = "fdw_dynamic_parameter_value_needed", .state = "HV002", .err = error.RaisedCondition },
+            .{ .name = "fdw_function_sequence_error", .state = "HV010", .err = error.RaisedCondition },
+            .{ .name = "fdw_inconsistent_descriptor_information", .state = "HV021", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_attribute_value", .state = "HV024", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_column_name", .state = "HV007", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_column_number", .state = "HV008", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_data_type", .state = "HV004", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_data_type_descriptors", .state = "HV006", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_descriptor_field_identifier", .state = "HV091", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_handle", .state = "HV00B", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_option_index", .state = "HV00C", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_option_name", .state = "HV00D", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_string_length_or_buffer_length", .state = "HV090", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_string_format", .state = "HV00A", .err = error.RaisedCondition },
+            .{ .name = "fdw_invalid_use_of_null_pointer", .state = "HV009", .err = error.RaisedCondition },
+            .{ .name = "fdw_too_many_handles", .state = "HV014", .err = error.RaisedCondition },
+            .{ .name = "fdw_out_of_memory", .state = "HV001", .err = error.RaisedCondition },
+            .{ .name = "fdw_no_schemas", .state = "HV00P", .err = error.RaisedCondition },
+            .{ .name = "fdw_option_name_not_found", .state = "HV00J", .err = error.RaisedCondition },
+            .{ .name = "fdw_reply_handle", .state = "HV00K", .err = error.RaisedCondition },
+            .{ .name = "fdw_schema_not_found", .state = "HV00Q", .err = error.RaisedCondition },
+            .{ .name = "fdw_table_not_found", .state = "HV00R", .err = error.RaisedCondition },
+            .{ .name = "fdw_unable_to_create_execution", .state = "HV00L", .err = error.RaisedCondition },
+            .{ .name = "fdw_unable_to_create_reply", .state = "HV00M", .err = error.RaisedCondition },
+            .{ .name = "fdw_unable_to_establish_connection", .state = "HV00N", .err = error.RaisedCondition },
+            .{ .name = "plpgsql_error", .state = "P0000", .err = error.RaisedCondition },
+            .{ .name = "internal_error", .state = "XX000", .err = error.RaisedCondition },
+            .{ .name = "data_corrupted", .state = "XX001", .err = error.RaisedCondition },
+            .{ .name = "index_corrupted", .state = "XX002", .err = error.RaisedCondition },
         };
 
         /// What a handler sees of the error it caught (SQLSTATE, SQLERRM and
@@ -2915,6 +3060,7 @@ pub fn Routines(comptime config: types.Config) type {
         }
 
         fn errorIndex(err: Error) ?usize {
+            if (err == error.RaisedCondition) return null;
             for (conditions, 0..) |entry, index| if (entry.err == err) return index;
             return null;
         }

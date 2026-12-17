@@ -27170,6 +27170,7 @@ pub fn Database(comptime config: Config) type {
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
             try self.rel_options.set(table.oid, create.extras.reloptions.slice(), self.liveTables());
+            self.syncHeapLayout(table.oid);
             _ = try self.compileKeyPrograms(index, snap, .{});
             // A primary key's index owns the next OID (pg_class relkind i);
             // the constraints take the OIDs after it.
@@ -27861,6 +27862,21 @@ pub fn Database(comptime config: Config) type {
                 self.rel_options.set(settings_shadow | @as(u32, @intCast(copy_slot)), shadow[0 .. previous.len + 2], self.liveTables()) catch {};
             }
             try self.rel_options.set(oid, bytes, self.liveTables());
+            self.syncHeapLayout(oid);
+        }
+
+        /// Table.heap_layout's fillfactor from the table's reloptions (the
+        /// VACUUM / ANALYZE bit kept).
+        pub fn syncHeapLayout(self: *Self, oid: u32) void {
+            var fill: u8 = 100;
+            if (rel_settings.find(self.rel_options.find(oid), "fillfactor")) |text| {
+                const value = std.fmt.parseInt(u8, text, 10) catch 100;
+                fill = @min(@max(value, 10), 100);
+            }
+            if (oid == 0) return;
+            for (self.tables[0..]) |*table| if (table.oid == oid) {
+                table.heap_layout = (table.heap_layout & 0x80) | fill;
+            };
         }
 
         /// An aborted ALTER's settings go back to the list before it.
@@ -27873,6 +27889,7 @@ pub fn Database(comptime config: Config) type {
             @memcpy(previous[0..len], shadow[2..]);
             self.rel_options.set(key, &.{}, self.liveTables()) catch {};
             self.rel_options.set(oid, previous[0..len], self.liveTables()) catch {};
+            self.syncHeapLayout(oid);
         }
 
         /// A committed ALTER's shadow goes.
@@ -28846,7 +28863,11 @@ pub fn Database(comptime config: Config) type {
         };
 
         fn relationLabel(self: *const Self, table: *const S.Table) RelationLabel {
-            return .{ .kind = relationKindName(table.relkind), .schema = if (table.namespace == catalog_module.public_namespace) "" else self.namespaceName(table.namespace), .name = table.name.slice() };
+            // getRelationDescription: a relation visible on the search path
+            // (public, or this session's own temporary schema, searched
+            // first) is named without its schema.
+            const visible = table.namespace == catalog_module.public_namespace or (table.namespace != 0 and table.namespace == self.ownTempNamespace());
+            return .{ .kind = relationKindName(table.relkind), .schema = if (visible) "" else self.namespaceName(table.namespace), .name = table.name.slice() };
         }
 
         /// One `drop cascades to ...` line of the running DROP.
@@ -33812,12 +33833,14 @@ pub fn Database(comptime config: Config) type {
             if (spec.operation == .vacuum) {
                 try self.compactTable(table);
                 stats.vacuum_count +%= 1;
+                table.heap_layout |= 0x80;
                 stats.last_vacuum_us = now;
                 stats.ins_since_vacuum = 0;
             }
             if (spec.operation == .analyze or spec.analyze) {
                 if (table.summary.valid) try self.analyzeTable(table);
                 stats.analyze_count +%= 1;
+                table.heap_layout |= 0x80;
                 stats.last_analyze_us = now;
                 stats.mod_since_analyze = 0;
             }
@@ -34769,7 +34792,11 @@ pub fn Database(comptime config: Config) type {
                 self.active_params = null;
                 self.session.params = null;
             }
-            try self.body(slot, text, &inner, snap, result, .{ .mode = mode });
+            self.body(slot, text, &inner, snap, result, .{ .mode = mode }) catch |err| {
+                // A position into the prepared text is not one into EXECUTE.
+                self.messages.position = 0;
+                return err;
+            };
         }
 
         /// EXECUTE's prepared statement and its argument values (in
@@ -34849,17 +34876,6 @@ pub fn Database(comptime config: Config) type {
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
-                .heap_layout => {
-                    const oid: u32 = if (x >= 0 and x <= 0xffffffff) @intCast(x) else 0;
-                    var fill: i64 = 100;
-                    if (rel_settings.find(self.rel_options.find(oid), "fillfactor")) |text| fill = std.fmt.parseInt(i64, text, 10) catch 100;
-                    var sized: i64 = 0;
-                    for (self.table_stats[0..]) |*stats| if (oid != 0 and stats.oid == oid) {
-                        if (stats.vacuum_count > 0 or stats.analyze_count > 0) sized = 1;
-                        break;
-                    };
-                    return .{ .integer = @min(@max(fill, 10), 100) | (sized << 8) };
-                },
                 .cancel_backend, .terminate_backend => return .{ .integer = @intFromBool(try self.signalBackend(x, if (kind == .cancel_backend) .cancel else .terminate)) },
                 .my_temp_schema => {
                     const oid = self.ownTempNamespace();
@@ -36235,6 +36251,21 @@ pub fn Database(comptime config: Config) type {
             return self.compositeOidFor(user, snap, depended);
         }
 
+        /// `table.column%TYPE` in a signature (LookupTypeNameExtended): the
+        /// column's type, with PostgreSQL's NOTICE.
+        fn percentTypeOid(self: *Self, user: *const R.UserType, snap: Snapshot) Error!u32 {
+            const table_name: R.TableName = .{ .name = user.schema };
+            const table_index = try self.namedTable(&table_name, snap);
+            const table = &self.tables[table_index];
+            for (table.columns[0..table.column_count]) |*column| {
+                if (!types.same(column.name.slice(), user.name.slice())) continue;
+                if (column.domain != 0 or column.data_type == .record) return error.UnsupportedStatement;
+                self.notice(.notice).message("type reference {s}.{s}%TYPE converted to {s}", .{ user.schema.slice(), user.name.slice(), types.sqlTypeName(column.data_type) }).send();
+                return types.typeOid(column.data_type);
+            }
+            return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ user.name.slice(), user.schema.slice() }).raise();
+        }
+
         /// The type whose USAGE a signature type needs: an array type's
         /// element type (domain-routines lane).
         fn usageTypeOid(self: *const Self, oid: u32) u32 {
@@ -36252,6 +36283,12 @@ pub fn Database(comptime config: Config) type {
             var resolved = given.*;
             for (resolved.args[0..resolved.arg_count]) |*arg| {
                 if (!arg.user_type.named()) continue;
+                if (arg.user_type.percent_type) {
+                    arg.oid = try self.percentTypeOid(&arg.user_type, snap);
+                    arg.typmod = -1;
+                    arg.user_type = .{};
+                    continue;
+                }
                 arg.oid = (try self.signatureUserOid(&arg.user_type, snap, true)) orelse return error.UndefinedObject;
                 // interpret_function_parameter_list: USAGE on the type.
                 try self.needTypeUsage(self.usageTypeOid(arg.oid), snap);
@@ -36268,6 +36305,12 @@ pub fn Database(comptime config: Config) type {
             if (outputs == 1) for (resolved.args[0..resolved.arg_count]) |arg| if (R.outputMode(arg.mode)) {
                 single = arg;
             };
+            if (resolved.return_user.named() and resolved.return_user.percent_type) {
+                resolved.return_oid = try self.percentTypeOid(&resolved.return_user, snap);
+                resolved.return_typmod = -1;
+                resolved.has_setof_table = false;
+                resolved.return_user = .{};
+            }
             if (resolved.return_user.named()) {
                 if (try self.signatureUserOid(&resolved.return_user, snap, true)) |oid| {
                     // CREATE FUNCTION: the result agrees with the OUT
@@ -40508,6 +40551,7 @@ pub fn Database(comptime config: Config) type {
             pub const window = "Views that return window functions are not automatically updatable.";
             pub const set_returning = "Views that return set-returning functions are not automatically updatable.";
             pub const single = "Views that do not select from a single table or view are not automatically updatable.";
+            pub const tablesample = "Views containing TABLESAMPLE are not automatically updatable.";
             pub const no_columns = "Views that have no updatable columns are not automatically updatable.";
             pub const column = "View columns that are not columns of their base relation are not updatable.";
         };
@@ -41159,8 +41203,9 @@ pub fn Database(comptime config: Config) type {
             }
             if (q.item_count != 1 or q.from == null and q.item_count == 0) return self.viewError(view_details.single);
             const item = q.items[0];
-            if (item.query != ast.none or item.function != ast.none or item.join != .first or item.sample_method != 0 or item.column_aliases != ast.none)
+            if (item.query != ast.none or item.function != ast.none or item.join != .first or item.column_aliases != ast.none)
                 return self.viewError(view_details.single);
+            if (item.sample_method != 0) return self.viewError(view_details.tablesample);
             shape.item = item;
             const base = try self.viewBase(text.bytes[0..text.len], &item);
             const base_table = &self.tables[base];
@@ -42967,7 +43012,9 @@ pub fn Database(comptime config: Config) type {
             if (!any) return false;
             const pool = self.workspace.pool();
             for (pool.nodes[0..pool.len]) |*n| {
-                if (n.kind != .function or n.name.span.len == 0 or n.name.span.start + n.name.span.len > source.len) continue;
+                // `rel.f` may be the call f(rel) (functional notation).
+                const call = n.kind == .function or (n.kind == .column and n.qualifier.len != 0 and !n.star);
+                if (!call or n.name.span.len == 0 or n.name.span.start + n.name.span.len > source.len) continue;
                 const name = identName(source, n.name);
                 for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                     if (routine.live and routine.kind == 'f' and routine.stamp.visible(snap) and types.same(routine.name.slice(), name.slice())) return true;

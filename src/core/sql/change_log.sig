@@ -4093,6 +4093,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                         for (bytes[0..len]) |*byte| byte.* = try reader.int(u8);
                         if (len != 0 and bytes[len - 1] != 0) return error.InvalidChangeRecord;
                         try db.rel_options.set(table.oid, bytes[0..len], db.liveTables());
+                        if (comptime @hasDecl(@TypeOf(db.*), "syncHeapLayout")) db.syncHeapLayout(table.oid);
                     },
                     @intFromEnum(Op.truncate) => {
                         const table = try tableByOid(db, try reader.int(u32));

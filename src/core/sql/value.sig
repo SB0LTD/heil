@@ -366,11 +366,7 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // pg_current_snapshot (canonical text into `out`) and pg_xact_status
     // of id `x` (0 committed, 1 aborted, 2 in progress; null_value when
     // too old to tell; 22023 for an id in the future).
-    current_snapshot, xact_status,
-    // Heap layout of table OID `x` (round 3, query lane): integer bits
-    // 0-7 its fillfactor (100 without one), bit 8 when VACUUM or ANALYZE
-    // recorded its size (pg_class.reltuples set).
-    heap_layout };
+    current_snapshot, xact_status };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any

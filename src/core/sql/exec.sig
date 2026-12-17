@@ -2204,9 +2204,15 @@ pub fn Exec(comptime config: types.Config) type {
                 const index = source.table orelse return error.UnsupportedStatement;
                 var ctx = self.context(outer);
                 const percent_cell = try E.eval(&ctx, source.sample_percent);
-                if (percent_cell != .float4) return error.InvalidTablesampleArgument;
+                if (percent_cell != .float4) {
+                    if (self.session.report) |report| _ = report.begin(error.InvalidTablesampleArgument).message("TABLESAMPLE parameter cannot be null", .{});
+                    return error.InvalidTablesampleArgument;
+                }
                 const percent = percent_cell.float4;
-                if (!(percent >= 0 and percent <= 100)) return error.InvalidTablesampleArgument;
+                if (!(percent >= 0 and percent <= 100)) {
+                    if (self.session.report) |report| _ = report.begin(error.InvalidTablesampleArgument).message("sample percentage must be between 0 and 100", .{});
+                    return error.InvalidTablesampleArgument;
+                }
                 var seed: u32 = undefined;
                 if (source.sample_seed != none) {
                     const seed_cell = try E.eval(&ctx, source.sample_seed);
@@ -2221,12 +2227,7 @@ pub fn Exec(comptime config: types.Config) type {
                 // The rows' heap blocks and line pointers as PostgreSQL's
                 // table of these rows fills its pages (the fillfactor from
                 // the table's storage parameters).
-                var fill: tablesample.HeapFill = .init(100);
-                if (self.session.engine) |hook| {
-                    var none_out: [0]u8 = .{};
-                    const reply = try hook.call(hook.ptr, .heap_layout, "", "", table.oid, 0, 0, &none_out);
-                    fill = .init(@intCast(reply.integer & 0xff));
-                }
+                var fill: tablesample.HeapFill = .init(table.heap_layout & 0x7f);
                 var scratch: S.VersionRowScratch = undefined;
                 for (0..table.row_high) |slot| {
                     try self.session.checkpoint();
@@ -2427,13 +2428,27 @@ pub fn Exec(comptime config: types.Config) type {
             /// equal estimates. Its order is the result's when nothing sorts
             /// it; the work is the same either way.
             fn crossOuterSecond(self: *const Query, p: *const B.Plan) bool {
-                if (p.source_count != 2 or p.where != none or p.correlated) return false;
-                for (p.sources[0..2], 0..) |*source, index| {
-                    if (source.table == null or source.sample_method != 0 or source.lateral or source.on != none) return false;
-                    if (index == 1 and (source.join != .cross and source.join != .inner)) return false;
+                // A chain of cross joins: after the first pair the joined
+                // rows always outnumber the next item, which stays inside.
+                if (p.source_count < 2 or p.where != none or p.correlated) return false;
+                for (p.sources[0..p.source_count], 0..) |*source, index| {
+                    if (self.crossTable(source) == null or source.sample_method != 0 or source.lateral or source.on != none or source.group_end != none) return false;
+                    if (index != 0 and (source.join != .cross and source.join != .inner)) return false;
                     if (source.probe != none or source.index_probe != none) return false;
                 }
-                return self.relEstimate(p.sources[1].table.?) > self.relEstimate(p.sources[0].table.?);
+                return self.relEstimate(self.crossTable(&p.sources[1]).?) > self.relEstimate(self.crossTable(&p.sources[0]).?);
+            }
+
+            /// The table a FROM item scans: the table itself, or the one a
+            /// column-alias wrapper (binder wrapRelation) projects whole.
+            fn crossTable(self: *const Query, source: *const B.Source) ?usize {
+                if (source.table) |index| return index;
+                if (source.plan == none or source.view != null or source.cte != B.no_cte) return null;
+                const w = &self.plans.items[source.plan];
+                if (w.source_count != 1 or w.where != none or w.grouped or w.set_op != .none or w.values != none or w.function != none or w.correlated) return null;
+                const inner = &w.sources[0];
+                if (inner.plan != none or inner.view != null or inner.cte != B.no_cte or inner.sample_method != 0 or inner.lateral) return null;
+                return inner.table;
             }
 
             /// PostgreSQL's row estimate of a table (estimate_rel_size): its
@@ -2443,13 +2458,7 @@ pub fn Exec(comptime config: types.Config) type {
             fn relEstimate(self: *const Query, index: usize) f64 {
                 const table = &self.tables[index];
                 const rows: f64 = @floatFromInt(table.row_used);
-                var sized = false;
-                if (self.session.engine) |hook| {
-                    var none_out: [0]u8 = .{};
-                    if (hook.call(hook.ptr, .heap_layout, "", "", table.oid, 0, 0, &none_out)) |reply| {
-                        sized = reply.integer & 0x100 != 0;
-                    } else |_| {}
-                }
+                var sized = table.heap_layout & 0x80 != 0;
                 for (table.indexes[0..table.index_count]) |*entry| if (!entry.unique and rows > 0) {
                     sized = true;
                 };
@@ -4825,6 +4834,13 @@ pub fn Exec(comptime config: types.Config) type {
                 const tracks = source.join == .right or source.join == .full;
                 if (lateral and tracks) return error.InvalidColumnReference;
                 const outer_join = source.join == .left or source.join == .full;
+                // PostgreSQL's nested loop of a two-item cross join runs the
+                // item with the larger estimate outermost (crossOuterSecond).
+                if (!lateral and first == 0 and j == 1 and end == 1 and !tracks and !outer_join and self.crossOuterSecond(p)) {
+                    var swapped: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = width };
+                    for (0..right.count) |ri| for (0..left.count) |li| try self.emitPair(&swapped, left, li, right, ri, j);
+                    return swapped;
+                }
                 var matched: u32 = 0;
                 if (tracks) {
                     matched = try self.refs(right.count);
@@ -4910,6 +4926,61 @@ pub fn Exec(comptime config: types.Config) type {
             /// use the workspace in between.
             fn projectSets(self: *Query, p: *const B.Plan, ctx: *const E.Context, out: *List, wanted: u64) Error!void {
                 if (out.count >= wanted) return;
+                const count = p.set_call_count;
+                // Nested calls (PostgreSQL stacks ProjectSet nodes): a call
+                // runs one level above the calls in its arguments, which the
+                // binder records before it.
+                var top: u8 = 1;
+                const levels = try self.workScratch(u8, count);
+                for (p.set_calls[0..count], 0..) |call, index| {
+                    levels[index] = 1;
+                    if (count == 1) break;
+                    for (p.set_calls[0..index], 0..) |inner_call, inner| {
+                        if (levels[inner] + 1 > levels[index] and setCallWithin(self.pool, self.pool.nodes[call].b, inner_call, true)) levels[index] = levels[inner] + 1;
+                        if (levels[inner] + 1 > levels[index] and setCallWithin(self.pool, self.pool.nodes[call].a, inner_call, false)) levels[index] = levels[inner] + 1;
+                    }
+                    top = @max(top, levels[index]);
+                }
+                const slots = try self.workScratch(E.SetValue, count);
+                // The current values live in workspace cells (wide cells stay
+                // off the stack).
+                const current = try self.cells(count);
+                for (0..count) |index| {
+                    self.work.cells[current + index] = .null_value;
+                    slots[index] = .{ .node = p.set_calls[index], .value = &self.work.cells[current + index] };
+                }
+                var inner = ctx.*;
+                inner.set_values = slots[0..count];
+                try self.projectSetLevel(p, &inner, out, wanted, levels, 1, top, current);
+            }
+
+            /// Whether set call `target` is in the expression `id` (and its
+            /// `next` siblings when `list`), along the paths the binder's
+            /// collectSetCalls walks.
+            fn setCallWithin(pool: anytype, id: u16, target: u16, list: bool) bool {
+                var at = id;
+                while (at != none and at < pool.len) : (at = if (list) pool.nodes[at].next else none) {
+                    if (at == target) return true;
+                    const n = &pool.nodes[at];
+                    switch (n.kind) {
+                        .function, .coalesce, .in_list, .row_constructor, .row_compare, .row_in => {
+                            if (setCallWithin(pool, n.a, target, false) or setCallWithin(pool, n.b, target, true)) return true;
+                        },
+                        .case_expr => {
+                            if (setCallWithin(pool, n.a, target, false) or setCallWithin(pool, n.b, target, true) or setCallWithin(pool, n.c, target, false)) return true;
+                        },
+                        .aggregate, .scalar_subquery, .exists_subquery => {},
+                        .in_subquery => if (setCallWithin(pool, n.a, target, false)) return true,
+                        else => if (setCallWithin(pool, n.a, target, false) or setCallWithin(pool, n.b, target, false) or setCallWithin(pool, n.c, target, false)) return true,
+                    }
+                }
+                return false;
+            }
+
+            /// One ProjectSet level: its calls run once per row of the level
+            /// below (their arguments read that row's values) and zip; the
+            /// top level evaluates the targets.
+            fn projectSetLevel(self: *Query, p: *const B.Plan, inner: *const E.Context, out: *List, wanted: u64, levels: []const u8, level: u8, top: u8, current: u32) Error!void {
                 const Chain = struct { head: u32 = no_cell, tail: u32 = no_cell, length: u64 = 0 };
                 const Collector = struct {
                     query: *Query,
@@ -4931,25 +5002,18 @@ pub fn Exec(comptime config: types.Config) type {
                 var longest: u64 = 0;
                 for (p.set_calls[0..count], 0..) |call, index| {
                     chains[index] = .{};
+                    if (levels[index] != level) continue;
                     var collector: Collector = .{ .query = self, .chain = &chains[index] };
-                    try setRows(ctx, call, .{ .context = &collector, .row = Collector.row });
+                    try setRows(inner, call, .{ .context = &collector, .row = Collector.row });
                     longest = @max(longest, chains[index].length);
                 }
                 const cursors = try self.workScratch(u32, count);
-                const slots = try self.workScratch(E.SetValue, count);
-                // The current values live in workspace cells (wide cells stay
-                // off the stack).
-                const current = try self.cells(count);
-                for (0..count) |index| {
-                    cursors[index] = chains[index].head;
-                    slots[index] = .{ .node = p.set_calls[index], .value = &self.work.cells[current + index] };
-                }
-                var inner = ctx.*;
-                inner.set_values = slots[0..count];
+                for (0..count) |index| cursors[index] = chains[index].head;
                 var produced: u64 = 0;
                 while (produced < longest and out.count < wanted) : (produced += 1) {
                     try self.session.checkpoint();
                     for (0..count) |index| {
+                        if (levels[index] != level) continue;
                         if (cursors[index] == no_cell) {
                             self.work.cells[current + index] = .null_value;
                             continue;
@@ -4958,9 +5022,13 @@ pub fn Exec(comptime config: types.Config) type {
                         const next = self.work.cells[cursors[index] + 1].integer;
                         cursors[index] = if (next < 0) no_cell else @intCast(next);
                     }
+                    if (level < top) {
+                        try self.projectSetLevel(p, inner, out, wanted, levels, level + 1, top, current);
+                        continue;
+                    }
                     const at = try self.cells(p.width);
                     for (p.targets[0..p.width], 0..) |id, column| {
-                        self.work.cells[at + column] = if (!p.required[column]) .null_value else try E.eval(&inner, id);
+                        self.work.cells[at + column] = if (!p.required[column]) .null_value else try E.eval(inner, id);
                     }
                     try self.push(out, at);
                 }
@@ -14984,6 +15052,15 @@ pub fn Exec(comptime config: types.Config) type {
                 try sort_module.pgSort(self.handles(list), &sorter);
             }
 
+            fn sortRowsStable(self: *Query, list: List, keys: []const B.SortKey) Error!void {
+                if (list.count < 2 or keys.len == 0) return;
+                const at = self.mark();
+                defer self.release(at);
+                const scratch = self.refs(list.count) catch |err| return self.heldBy(.order, err);
+                const sorter: RowSorter = .{ .query = self, .keys = keys.ptr, .key_count = keys.len };
+                _ = try sort_module.mergeSort(self.handles(list), self.work.refs[scratch..][0..list.count], &sorter);
+            }
+
             fn streamProjectionEligible(self: *const Query, p: *const B.Plan, outer: ?*const E.Context) bool {
                 if (outer != null or p.correlated or p.general_join or p.grouped or p.source_count < 2 or
                     p.distinct != .none or p.with_ties or !self.repeatable()) return false;
@@ -15226,8 +15303,12 @@ pub fn Exec(comptime config: types.Config) type {
                 var list = input;
                 const rows_wanted = p.offset +| p.limit;
                 if (list.heap_spare != absent) try self.sortTopGroups(p, list) else
-                if (p.distinct != .none or p.with_ties or !(try self.topRows(&list, p.order[0..p.order_count], if (rows_wanted > 0xffffffff) 0 else @intCast(rows_wanted))))
-                    try self.sortRows(list, p.order[0..p.order_count]);
+                if (p.distinct != .none or p.with_ties or !(try self.topRows(&list, p.order[0..p.order_count], if (rows_wanted > 0xffffffff) 0 else @intCast(rows_wanted)))) {
+                    // PostgreSQL sorts before a select list's set-returning
+                    // calls run (make_sort_input_target): their rows keep
+                    // the order they were produced in for equal keys.
+                    if (p.set_call_count != 0) try self.sortRowsStable(list, p.order[0..p.order_count]) else try self.sortRows(list, p.order[0..p.order_count]);
+                }
                 if (p.distinct != .none and list.count > 1) {
                     const items = self.handles(list);
                     var kept: u32 = 1;
