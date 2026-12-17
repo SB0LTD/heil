@@ -3003,6 +3003,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const owner = columnOwner(ctx, first);
                     if (!(owner.row != null and first.relation == 0) and owner.tuple[first.relation] == null) return .null_value;
                 }
+            } else if (n.star and n.a != none and node(ctx, n.a).kind == .catalog_tableoid) {
+                // A whole row of no columns: its item's tableoid reference.
+                const marker = node(ctx, n.a);
+                const owner = columnOwner(ctx, marker);
+                if (!(owner.row != null and marker.relation == 0) and owner.tuple[marker.relation] == null) return .null_value;
             }
             // A record longer than a cell is out of line (value-heap lane);
             // a field may spill while it is written (held).

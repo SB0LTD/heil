@@ -13493,6 +13493,44 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// INSERT ... VALUES of one row holding a set-returning call (and
+        /// no DEFAULT): the row as the select list of a FROM-less query
+        /// block, bound as INSERT ... SELECT. Null for every other VALUES.
+        fn singleRowSets(context: *const Context, insert: *const Ast.Insert) Error!?u16 {
+            if (insert.row_count != 1 or insert.rows == none) return null;
+            var any = false;
+            var item = context.node(insert.rows).b;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).kind == .default_value) return null;
+                any = any or setReturningIn(context, item);
+            }
+            if (!any) return null;
+            const block = try context.pool.newQuery();
+            item = context.node(insert.rows).b;
+            while (item != none) {
+                const next = context.node(item).next;
+                context.node(item).next = none;
+                try context.pool.pushTarget(&context.pool.queries[block], .{ .expr = item });
+                item = next;
+            }
+            return block;
+        }
+
+        /// A set-returning built-in called in expression `id` (sublinks
+        /// are blocks of their own).
+        fn setReturningIn(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .function and n.name.len != 0 and n.window == none and setReturningName(toName(context, n.name).slice())) return true;
+            if (setReturningIn(context, n.a) or setReturningIn(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (setReturningIn(context, item)) return true;
+                return false;
+            }
+            return setReturningIn(context, n.b);
+        }
+
         /// INSERT ... SELECT: untyped output literals take the target column
         /// type (PostgreSQL does not resolve unknowns in an INSERT's SELECT).
         fn bindInsertQuery(context: *const Context, entry: *const S.Table, query_index: u16, out: *Insert, overriding: ast.Overriding, explicit_columns: bool, columns: []const ast.Ident, targets: *const Targets) Error!void {
@@ -16235,9 +16273,17 @@ pub fn Binder(comptime config: types.Config) type {
                 count += 1;
                 if (count > record_module.max_fields) return overList(context, "fields in one row value", record_module.max_fields, error.ColumnCapacity);
             }
+            // A row of no columns cannot tell a NULL-extended item by its
+            // fields: its tableoid reference does (evalRecord).
+            var presence: u16 = none;
+            if (count == 0) {
+                presence = try context.pool.add(.{ .kind = .column });
+                bindColumn(context, scope, context.node(presence), owner, level, index, table_oid_column);
+                try context.pool.raise(id, presence);
+            }
             const node = context.node(id);
             node.kind = .row_constructor;
-            node.a = none;
+            node.a = presence;
             node.b = head;
             node.star = true;
             node.ty = .record;
@@ -19663,7 +19709,11 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             if (rel.plan == none or rel.cte != no_cte) {
                 const wrapper = try wrapRelation(context, rel, source.*);
-                rel.* = .{ .name = rel.name, .plan = wrapper, .catalog_oid = rel.catalog_oid };
+                // A table keeps its row type: aliases rename the item's
+                // columns, not the type's fields (row_to_json(i) of
+                // `int8_tbl i(x, y)` names q1, q2).
+                const row_type = relationRowType(context, rel);
+                rel.* = .{ .name = rel.name, .plan = wrapper, .catalog_oid = rel.catalog_oid, .row_type = if (row_type > 0) @intCast(row_type) else 0 };
                 source.* = .{ .join = source.join, .plan = wrapper, .group_end = source.group_end };
             }
             const p = &plans.items[rel.plan];
@@ -22205,7 +22255,14 @@ pub fn Binder(comptime config: types.Config) type {
                     const out = &bound.insert;
                     for (0..count) |position| out.mapping[position] = @intCast(mapping[position]);
                     switch (insert.source) {
-                        .values => try bindValues(context, entry, out, insert.overriding, context.pool.namesOf(insert.columns), &targets),
+                        .values => if (try singleRowSets(context, insert)) |block| {
+                            // transformInsertStmt: a single VALUES row is a
+                            // target list, where set-returning calls run
+                            // (EXPR_KIND_VALUES_SINGLE).
+                            out.rows = none;
+                            out.row_count = 0;
+                            try bindInsertQuery(context, entry, block, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets);
+                        } else try bindValues(context, entry, out, insert.overriding, context.pool.namesOf(insert.columns), &targets),
                         .query => try bindInsertQuery(context, entry, insert.query, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets),
                         .default_values => if (insert.explicit_columns) return error.Syntax,
                     }
