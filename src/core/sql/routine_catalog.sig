@@ -606,6 +606,16 @@ pub fn Catalog(comptime config: types.Config) type {
             /// `multiple` when written in parentheses.
             action: Text = .{},
             multiple: bool = false,
+            /// pg_rewrite.ev_enabled: 'O' origin, 'D' disabled, 'R' replica,
+            /// 'A' always (ALTER TABLE ENABLE / DISABLE RULE); kept in bits
+            /// 1-2 of the record's INSTEAD byte.
+            enabled: u8 = 'O',
+
+            /// Whether the rule fires under session_replication_role
+            /// origin / local (fireRules' RULE_FIRES_ON_ORIGIN rules).
+            pub fn firesOnOrigin(self: *const Rule) bool {
+                return self.enabled == 'O' or self.enabled == 'A';
+            }
         };
 
         /// A user cast (pg_cast; B11 wave 5, composite lane): `function`
@@ -762,7 +772,7 @@ pub fn Catalog(comptime config: types.Config) type {
             pub fn tableRules(self: *const Set, table_oid: u32, event: u8, snap: storage.Snapshot, out: *[config.rules]RuleIndex) usize {
                 var count: usize = 0;
                 for (self.rules[0..self.rules_end], 0..) |*item, index| {
-                    if (!item.live or item.table_oid != table_oid or item.event != event or !item.stamp.visible(snap)) continue;
+                    if (!item.live or item.table_oid != table_oid or item.event != event or !item.stamp.visible(snap) or !item.firesOnOrigin()) continue;
                     var at = count;
                     while (at > 0 and types.bytesOrder(self.rules[out[at - 1]].name.slice(), item.name.slice()) > 0) : (at -= 1) out[at] = out[at - 1];
                     out[at] = @intCast(index);
@@ -1281,7 +1291,13 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.name(item.name.slice());
             try out.int(u32, item.table_oid);
             try out.int(u8, item.event);
-            try out.int(u8, @intFromBool(item.instead));
+            const enabled: u8 = switch (item.enabled) {
+                'D' => 1,
+                'R' => 2,
+                'A' => 3,
+                else => 0,
+            };
+            try out.int(u8, @intFromBool(item.instead) | enabled << 1);
             try out.text(item.where.slice());
         }
 
@@ -1613,8 +1629,9 @@ pub fn Catalog(comptime config: types.Config) type {
             out.table_oid = try reader.int(u32);
             out.event = try reader.int(u8);
             const instead = try reader.int(u8);
-            if (out.event < '2' or out.event > '4' or instead > 1) return error.InvalidChangeRecord;
-            out.instead = instead == 1;
+            if (out.event < '2' or out.event > '4' or instead > 7) return error.InvalidChangeRecord;
+            out.instead = instead & 1 == 1;
+            out.enabled = ("ODRA")[instead >> 1];
             out.where.len = try readText(reader, &out.where.bytes);
         }
 

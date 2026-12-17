@@ -31842,6 +31842,10 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
             const joined = (try self.joinedRows(source, merge.source, &merge.offsets, snap)) orelse return tx.progress_affected;
+            // Subqueries in ON, WHEN conditions and actions run above the
+            // joined source rows (as UPDATE FROM's).
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, false, &ctx);
             const work = &self.workspace.query;
             for (0..joined.list.count) |index| {
                 defer position.* += 1;
@@ -36731,7 +36735,7 @@ pub fn Database(comptime config: Config) type {
                 .drop_trigger => |*drop| try self.dropTrigger(slot, drop, snap),
                 .create_rule => |*definition| try self.createRule(slot, source, definition, snap),
                 .drop_rule => |*drop| try self.dropRule(slot, drop, snap),
-                .alter_rule => |*alter| try self.renameRule(slot, alter, snap),
+                .alter_rule => |*alter| if (alter.enable != 0) try self.enableRule(slot, alter, snap) else try self.renameRule(slot, alter, snap),
                 .alter_trigger => |*alter| if (alter.enable != 0) try self.enableTriggers(slot, alter, snap) else try self.renameTrigger(slot, alter, snap),
                 .create_cast => |*definition| try self.createCast(slot, definition, snap),
                 .drop_cast => |*drop| try self.dropCast(slot, drop, snap),
@@ -40742,9 +40746,38 @@ pub fn Database(comptime config: Config) type {
             const copy = self.objects.rules[old];
             try self.dropObject(slot, .rule, old, snap);
             const item = &self.objects.rules[index];
-            item.* = .{ .oid = copy.oid, .name = alter.new_name, .table_oid = copy.table_oid, .event = copy.event, .instead = copy.instead, .multiple = copy.multiple };
+            item.* = .{ .oid = copy.oid, .name = alter.new_name, .table_oid = copy.table_oid, .event = copy.event, .instead = copy.instead, .multiple = copy.multiple, .enabled = copy.enabled };
             item.where = copy.where;
             item.action = copy.action;
+            self.createdObject(slot, .rule, index, snap);
+        }
+
+        /// ALTER TABLE t ENABLE [REPLICA | ALWAYS] / DISABLE RULE name
+        /// (EnableDisableRule): the rule gets a new version with its
+        /// ev_enabled.
+        fn enableRule(self: *Self, slot: u16, alter: *const R.AlterRule, snap: Snapshot) Error!void {
+            const table_index = self.namedTable(&alter.table, snap) catch |err| {
+                if (err == error.TableNotFound and alter.if_exists) return;
+                return err;
+            };
+            try self.lockTable(slot, table_index, .access_exclusive);
+            const table = &self.tables[table_index];
+            if (!self.privilegedRole(snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of table {s}", .{table.name.slice()}).raise();
+            const name = alter.name.slice();
+            if (self.objects.ruleWriter(table.oid, name, snap)) |other| return self.waitObject(slot, other);
+            const old = self.objects.findRule(table.oid, name, snap) orelse
+                return self.raiseWith(error.UndefinedObject).message("rule \"{s}\" for relation \"{s}\" does not exist", .{ name, table.name.slice() }).raise();
+            if (self.objects.rules[old].enabled == alter.enable) return;
+            try self.reserveWrites(slot, 2);
+            const index = try self.objectSlot(.rule);
+            const copy = self.objects.rules[old];
+            try self.dropObject(slot, .rule, old, snap);
+            const item = &self.objects.rules[index];
+            item.* = copy;
+            item.live = false;
+            item.stamp = .{};
+            item.enabled = alter.enable;
             self.createdObject(slot, .rule, index, snap);
         }
 
@@ -44586,7 +44619,7 @@ pub fn Database(comptime config: Config) type {
             _ = view;
             for (self.objects.rules[0..self.objects.rules_end]) |*rule| {
                 if (!rule.live or !rule.stamp.visible(snapshot)) continue;
-                try sink.add(&.{ intCell(rule.oid), nameCell(rule.name.slice()), intCell(rule.table_oid), .{ .pg_internal_char = rule.event }, .{ .pg_internal_char = 'O' }, boolCell(rule.instead) });
+                try sink.add(&.{ intCell(rule.oid), nameCell(rule.name.slice()), intCell(rule.table_oid), .{ .pg_internal_char = rule.event }, .{ .pg_internal_char = rule.enabled }, boolCell(rule.instead) });
             }
             var visible: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &visible);
