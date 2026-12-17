@@ -18913,10 +18913,20 @@ pub fn Database(comptime config: Config) type {
             const namespace = try self.typeNamespace(source, name, snap);
             for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
                 const index = self.catalog_objects.byName(kind, namespace, wanted.slice(), snap) orelse continue;
-                if (domain and kind != .domain) return error.WrongObjectType;
+                // objectNamesToOids (42809).
+                if (domain and kind != .domain) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a domain", .{wanted.slice()}).raise();
                 return index;
             }
-            return error.UndefinedObject;
+            // A user type's array (`_name`): ExecGrant_Type_check (0LP01).
+            if (wanted.slice().len > 1 and wanted.slice()[0] == '_') {
+                for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
+                    if (self.catalog_objects.byName(kind, namespace, wanted.slice()[1..], snap) == null) continue;
+                    if (domain) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a domain", .{wanted.slice()}).raise();
+                    return self.raiseWith(error.InvalidGrantOperation).message("cannot set privileges of array types", .{})
+                        .hint("Set the privileges of the element type instead.", .{}).raise();
+                }
+            }
+            return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{wanted.slice()}).raise();
         }
 
         /// pg_aclmask's ANY test of restrict_and_check_grant: the grantor
