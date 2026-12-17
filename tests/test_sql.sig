@@ -685,6 +685,42 @@ fn refused(outcome: anyerror!void) bool {
 /// the names reg* values print as) needs the database's catalog hooks:
 /// the detached read refuses it, so the serialized path answers, for
 /// every join shape and every reg* output.
+/// One workspace serves statement after statement (a reactor's detached
+/// read context serves all its connections; the database its sessions).
+/// A statement refused for want of room leaves the region used up; the
+/// next single-table SELECT must find it free again, not fail with
+/// "needs more than the N value cells" (the round-5 timestamptz failure:
+/// timestamp.sql's generate_series to infinity on the same reactor).
+fn workspaceRefused(outcome: anyerror!void) bool {
+    outcome catch |err| return err == error.WorkspaceCapacity;
+    return false;
+}
+
+fn workspaceReuseAfterRefusal() !void {
+    cases += 1;
+    const SmallDB = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 16, .work_rows = 16, .text_bytes = 16, .transactions = 2 });
+    const S = struct {
+        var db: SmallDB = .{};
+        var result: SmallDB.Result = .{};
+        var reader: SmallDB.ReadContext = .{};
+    };
+    try S.db.execute("CREATE TABLE tz (d INT, e INT, f INT, g INT)", &S.result);
+    for (0..8) |_| try S.db.execute("INSERT INTO tz VALUES (1, 2, 3, 4)", &S.result);
+    const exhaust = "SELECT generate_series(1, 1000000) FROM tz";
+    const simple = "SELECT d, e, f, g FROM tz WHERE d > 0";
+    for (0..2) |_| {
+        // The detached path: the same context, statement after statement.
+        try check(workspaceRefused(S.reader.execute(&S.db, exhaust, .{ .csn = S.db.csn }, &S.result)));
+        try check(S.reader.workspace.query.cell_high - S.reader.workspace.query.cell_low < 4);
+        try S.reader.execute(&S.db, simple, .{ .csn = S.db.csn }, &S.result);
+        try check(S.result.row_count == 8 and S.result.row(7)[3].integer == 4);
+        // The serialized path.
+        try check(workspaceRefused(S.db.execute(exhaust, &S.result)));
+        try S.db.execute(simple, &S.result);
+        try check(S.result.row_count == 8);
+    }
+}
+
 fn detachedCatalogHooks() !void {
     cases += 1;
     const CatalogDB = sql.Database(.{ .tables = 4, .columns = 8, .rows_per_table = 8, .work_rows = 64, .name_bytes = 64, .text_bytes = 128, .transactions = 4 });
@@ -945,6 +981,7 @@ pub fn main(init: std.process.Init) !void {
     try commitBoundary();
     try preparsedStatements();
     try detachedCatalogHooks();
+    try workspaceReuseAfterRefusal();
     try dateStyles();
     var buffer: [256]u8 = undefined;
     const report = try std.fmt.bufPrint(&buffer, "{{\"suite\":\"sql\",\"pass\":true,\"cases\":{d},\"assertions\":{d},\"statements\":{d},\"fuzz_inputs\":{d},\"database_bytes\":{d}}}\n", .{ cases, assertions, statements, fuzz_inputs, @sizeOf(DB) });

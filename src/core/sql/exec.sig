@@ -595,11 +595,19 @@ pub fn Exec(comptime config: types.Config) type {
                 return active;
             }
 
-            fn reset(self: *Work) void {
+            /// The free cells and references are the whole region between
+            /// the floors and the tops again: what an earlier statement
+            /// took (and left there, as a refused one does) is free.
+            fn resetBounds(self: *Work) void {
                 self.cell_low = self.floor_cells;
                 self.cell_high = self.cells.len - self.top_cells - self.pinned_cells;
                 self.ref_low = self.floor_refs;
                 self.ref_high = self.refs.len - self.top_refs - self.pinned_refs;
+                self.row_hole_count = 0;
+            }
+
+            fn reset(self: *Work) void {
+                self.resetBounds();
                 self.stream_stats = .{};
                 self.read_stats = .{};
                 self.limit = .none;
@@ -5146,6 +5154,9 @@ pub fn Exec(comptime config: types.Config) type {
                 const Collector = struct {
                     query: *Query,
                     chain: *Chain,
+                    /// Values the level can still use (ProjectSet under a
+                    /// LIMIT is pulled no further): the producer stops there.
+                    limit: u64,
                     fn row(raw: *anyopaque, cell: *const V.Cell) Error!bool {
                         const state: *@This() = @ptrCast(@alignCast(raw));
                         const query = state.query;
@@ -5155,7 +5166,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (state.chain.tail == no_cell) state.chain.head = at else query.work.cells[state.chain.tail + 1] = .{ .integer = at };
                         state.chain.tail = at;
                         state.chain.length += 1;
-                        return true;
+                        return state.chain.length < state.limit;
                     }
                 };
                 const count = p.set_call_count;
@@ -5164,7 +5175,12 @@ pub fn Exec(comptime config: types.Config) type {
                 for (p.set_calls[0..count], 0..) |call, index| {
                     chains[index] = .{};
                     if (levels[index] != level) continue;
-                    var collector: Collector = .{ .query = self, .chain = &chains[index] };
+                    // At the top level each value makes at most one row, so
+                    // no call needs more values than rows are still wanted.
+                    // A routine's set runs whole (PostgreSQL materialises a
+                    // function's result, raising all its notices).
+                    const limit = if (level == top and self.pool.nodes[call].func != .routine) wanted - out.count else 0xffffffffffffffff;
+                    var collector: Collector = .{ .query = self, .chain = &chains[index], .limit = limit };
                     try setRows(inner, call, .{ .context = &collector, .row = Collector.row });
                     longest = @max(longest, chains[index].length);
                 }
@@ -19698,12 +19714,21 @@ pub fn Exec(comptime config: types.Config) type {
         /// PostgreSQL's LockRows does: it returns the version to emit (the
         /// newest committed one, whose WHERE is re-checked here when it
         /// changed), null to skip the row, or WouldBlock to park.
+        /// A single-table SELECT starts its statement's work: the workspace
+        /// between the floors and the tops is free again (as runQuery's
+        /// reset makes it). A workspace is reused across statements (a
+        /// detached read context serves every connection of its reactor):
+        /// an earlier statement that stopped with the region exhausted,
+        /// such as a refused unbounded generate_series, must not leave
+        /// the next one without room for its row scratch.
         pub fn select(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, result: anytype, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!void {
+            work.resetBounds();
             return selectMode(tables, source, pool, query, snap, result, locker, session, committed_only, stats, work, null, 0) catch |err| work.matched(err);
         }
 
         pub fn observeSelect(tables: []const S.Table, source: []const u8, pool: *const Ast.Pool, query: *const B.Select, snap: storage.Snapshot, locker: anytype, session: *const value_module.Session, committed_only: bool, stats: *ReadStats, work: *Work) Error!SelectObservation {
             var observation: SelectObservation = .{ .operation = .limit };
+            work.resetBounds();
             try selectMode(tables, source, pool, query, snap, {}, locker, session, committed_only, stats, work, &observation, 0);
             return observation;
         }
