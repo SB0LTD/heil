@@ -15264,6 +15264,7 @@ pub fn Database(comptime config: Config) type {
                 const grantor = grantors[pair / member_count];
                 const member = members[pair % member_count];
                 if (group == member or self.catalog_objects.memberOf(group, member, false, latest)) return error.InvalidGrantOperation;
+                if ((grant.admin orelse false) and grantor != CO.bootstrap_role) try self.grantBackCheck(group, member, grantor, latest);
                 if (self.membershipRow(group, member, grantor, latest)) |index| {
                     var next = self.catalog_objects.items[index];
                     if (grant.admin) |admin| next.grant_flags = if (admin) CO.member_admin else 0;
@@ -15346,6 +15347,30 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// plan_recursive_revoke as a worklist over the group's rows.
+        /// AddRoleMems' circularity check: granting ADMIN OPTION on `group`
+        /// to `member` by `grantor` is 0LP01 when revoking the member's
+        /// ADMIN OPTION with CASCADE would take the grantor's own away.
+        fn grantBackCheck(self: *Self, group: u32, member: u32, grantor: u32, latest: Snapshot) Error!void {
+            const scratch = &self.privilege_scratch;
+            var count: usize = 0;
+            for (&self.catalog_objects.items, 0..) |*row, index| {
+                if (row.kind != .member or row.target != group or !O.visible(row, latest)) continue;
+                if (count == scratch.member_rows.len) return error.ProgramLimitExceeded;
+                scratch.member_rows[count] = @intCast(index);
+                scratch.member_actions[count] = .keep;
+                count += 1;
+            }
+            for (0..count) |at| {
+                const row = &self.catalog_objects.items[scratch.member_rows[at]];
+                if (row.grantee == member and row.grant_flags & CO.member_admin != 0) try self.planMemberRevoke(count, at, true, true);
+            }
+            for (scratch.member_rows[0..count], scratch.member_actions[0..count]) |index, action| {
+                const row = &self.catalog_objects.items[index];
+                if (row.grantee == grantor and row.grant_flags & CO.member_admin != 0 and action != .keep)
+                    return self.raiseWith(error.InvalidGrantOperation).message("ADMIN option cannot be granted back to your own grantor", .{}).raise();
+            }
+        }
+
         fn planMemberRevoke(self: *Self, count: usize, at: usize, admin_only: bool, cascade: bool) Error!void {
             const scratch = &self.privilege_scratch;
             const actions = scratch.member_actions[0..count];
@@ -15374,7 +15399,7 @@ pub fn Database(comptime config: Config) type {
                 for (rows, actions, 0..) |index, *action, position| {
                     const row = &self.catalog_objects.items[index];
                     if (row.owner != member or action.* == .delete) continue;
-                    if (!cascade) return error.DependentObjects;
+                    if (!cascade) return self.raiseWith(error.DependentObjects).message("dependent privileges exist", .{}).hint("Use CASCADE to revoke them too.", .{}).raise();
                     action.* = .delete;
                     if (row.grant_flags & CO.member_admin != 0) {
                         stack[top] = @intCast(position);

@@ -2448,7 +2448,36 @@ fn eventObjectLists() !void {
     try run("DROP SEQUENCE evd_seq");
 }
 
+/// Circular ADMIN OPTION grants (AddRoleMems) and the RESTRICT / CASCADE
+/// revokes that follow from them (plan_recursive_revoke).
+fn adminGrantBack() !void {
+    try run("CREATE ROLE gb_1");
+    try run("CREATE ROLE gb_2");
+    try run("CREATE ROLE gb_3");
+    try run("GRANT gb_1 TO gb_2 WITH ADMIN OPTION");
+    try run("GRANT gb_1 TO gb_3 WITH ADMIN OPTION GRANTED BY gb_2");
+    try failsMessage("GRANT gb_1 TO gb_2 WITH ADMIN OPTION GRANTED BY gb_3", error.InvalidGrantOperation, "ADMIN option cannot be granted back to your own grantor");
+    try failsMessage("REVOKE ADMIN OPTION FOR gb_1 FROM gb_2", error.DependentObjects, "dependent privileges exist");
+    try failsMessage("REVOKE gb_1 FROM gb_2", error.DependentObjects, "dependent privileges exist");
+    try run("REVOKE ADMIN OPTION FOR gb_1 FROM gb_2 CASCADE");
+    try expect("SELECT pg_get_userbyid(member), admin_option FROM pg_auth_members WHERE roleid = 'gb_1'::regrole", "gb_2|f");
+    try run("GRANT gb_1 TO gb_2 WITH ADMIN OPTION");
+    try run("GRANT gb_1 TO gb_3 WITH ADMIN OPTION GRANTED BY gb_2");
+    try run("REVOKE gb_1 FROM gb_2 CASCADE");
+    try expect("SELECT count(*) FROM pg_auth_members WHERE roleid = 'gb_1'::regrole", "0");
+    // A plain grant back (no ADMIN OPTION) is allowed.
+    try run("GRANT gb_1 TO gb_2 WITH ADMIN OPTION");
+    try run("GRANT gb_1 TO gb_3 WITH ADMIN OPTION GRANTED BY gb_2");
+    try run("GRANT gb_1 TO gb_2 GRANTED BY gb_3");
+    try expect("SELECT pg_get_userbyid(member), pg_get_userbyid(grantor), admin_option FROM pg_auth_members WHERE roleid = 'gb_1'::regrole ORDER BY 2, 1", "gb_3|gb_2|t;gb_2|gb_3|f;gb_2|ramsql|t");
+    try fails("DROP ROLE gb_3", error.DependentObjects);
+    try run("DROP ROLE gb_1");
+    try run("DROP ROLE gb_3");
+    try run("DROP ROLE gb_2");
+}
+
 pub fn main() !void {
+    try adminGrantBack();
     try eventObjectLists();
     try objectIdentities();
     try viewPolicies();
