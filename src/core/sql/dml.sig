@@ -111,16 +111,22 @@ pub fn Dml(comptime config: types.Config) type {
         /// FALSE rejects the row (23514); NULL satisfies it.
         fn checkConstraints(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *const E.Row) Error!void {
             const checks = derived.checks orelse return;
+            // PostgreSQL checks in name order (CheckConstraintFetch sorts
+            // them): after a failure only constraints named before it are
+            // still evaluated, so the first failing name is reported.
+            var failed: ?*const S.Constraint = null;
             for (table.constraints[0..table.constraint_count], 0..) |*constraint, index| {
                 if (constraint.kind != .check) continue;
                 const id = checks[index];
                 if (id == none) continue;
+                if (failed) |first| if (@import("std").mem.order(u8, constraint.name.slice(), first.name.slice()) != .lt) continue;
                 var sub = ctx.*;
                 sub.source = constraint.expression.slice();
                 sub.row = cells;
                 const verdict = try E.eval(&sub, id);
-                if (verdict == .boolean and !verdict.boolean) return checkViolation(ctx.session, table, constraint, cells);
+                if (verdict == .boolean and !verdict.boolean) failed = constraint;
             }
+            if (failed) |constraint| return checkViolation(ctx.session, table, constraint, cells);
         }
 
         // ---- client messages (B11 wave 6) ------------------------------------
