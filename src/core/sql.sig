@@ -19629,9 +19629,9 @@ pub fn Database(comptime config: Config) type {
                 },
                 .sequence => {
                     const schema_name = if (comment.object.has_schema) objectName(source, comment.object.schema) else Name{};
-                    const namespace = (try self.relationNamespace(self.session.role, if (comment.object.has_schema) schema_name.slice() else null, objectName(source, comment.object.name).slice(), snap)) orelse return error.TableNotFound;
-                    const found = self.catalog.findIn(namespace, objectName(source, comment.object.name).slice(), snap) orelse return error.TableNotFound;
-                    if (found.kind != 'S') return error.WrongObjectType;
+                    const namespace = (try self.relationNamespace(self.session.role, if (comment.object.has_schema) schema_name.slice() else null, objectName(source, comment.object.name).slice(), snap)) orelse return self.commentMissingRelation(source, comment.object);
+                    const found = self.catalog.findIn(namespace, objectName(source, comment.object.name).slice(), snap) orelse return self.commentMissingRelation(source, comment.object);
+                    if (found.kind != 'S') return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a sequence", .{objectName(source, comment.object.name).slice()}).raise();
                     if (!privileged) return error.InsufficientPrivilege;
                     key.grantee = CO.class_relation;
                     key.target = self.seqs[found.slot].oid;
