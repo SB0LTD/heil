@@ -10806,24 +10806,45 @@ pub fn Database(comptime config: Config) type {
                     try self.commentOn(slot, source, comment, snap);
                     break :blk .comment;
                 },
-                .create_fdw => |*named| blk: {
-                    try self.createNamed(slot, source, .fdw, named.name, named.if_not_exists, null, snap);
+                .create_fdw => |*spec| blk: {
+                    try self.createFdw(slot, source, spec, snap);
                     break :blk .create_foreign_data_wrapper;
                 },
                 .create_server => |*server| blk: {
-                    try self.createNamed(slot, source, .server, server.name, server.if_not_exists, server, snap);
+                    try self.createServer(slot, source, server, snap);
                     break :blk .create_server;
+                },
+                .alter_foreign => |*spec| blk: {
+                    try self.alterForeign(slot, source, spec, snap);
+                    break :blk switch (spec.kind) {
+                        .fdw => .alter_foreign_data_wrapper,
+                        .server => .alter_server,
+                        .publication => .alter_publication,
+                        .subscription => .alter_subscription,
+                    };
+                },
+                .create_user_mapping => |*spec| blk: {
+                    try self.userMappingStatement(slot, source, spec, .create, snap);
+                    break :blk .create_user_mapping;
+                },
+                .alter_user_mapping => |*spec| blk: {
+                    try self.userMappingStatement(slot, source, spec, .alter, snap);
+                    break :blk .alter_user_mapping;
+                },
+                .drop_user_mapping => |*spec| blk: {
+                    try self.userMappingStatement(slot, source, spec, .drop, snap);
+                    break :blk .drop_user_mapping;
                 },
                 .create_publication => |*publication| blk: {
                     try self.createPublication(slot, source, publication, snap);
                     break :blk .create_publication;
                 },
                 .drop_fdw => |*drop| blk: {
-                    try self.dropNamed(slot, source, .fdw, drop, snap);
+                    try self.dropForeign(slot, source, .fdw, drop, snap);
                     break :blk .drop_foreign_data_wrapper;
                 },
                 .drop_server => |*drop| blk: {
-                    try self.dropNamed(slot, source, .server, drop, snap);
+                    try self.dropForeign(slot, source, .server, drop, snap);
                     break :blk .drop_server;
                 },
                 .drop_publication => |*drop| blk: {
@@ -17685,6 +17706,8 @@ pub fn Database(comptime config: Config) type {
                             }
                         },
                         .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .statistics, .large_object, .collation => if (o.owner == oid) return self.roleDependents(oid, snap),
+                        // A user mapping depends on its user (round 6).
+                        .user_mapping => if (o.grantee == oid) return self.roleDependents(oid, snap),
                         else => {},
                     }
                 }
@@ -17984,6 +18007,14 @@ pub fn Database(comptime config: Config) type {
             while (index < self.catalog_objects.items.len) : (index += 1) {
                 s = self.routineSnapshot(slot, true);
                 const o = &self.catalog_objects.items[index];
+                // The roles' user mappings (shdepDropOwned: the mapping's
+                // owner dependency on its user).
+                if (o.kind == .user_mapping and O.visible(o, s) and o.xmax.epoch == 0 and o.grantee != CO.public_role and std.mem.indexOfScalar(u32, roles, o.grantee) != null) {
+                    if (self.catalog_objects.pendingConflict(o, s)) |other| return self.objectPark(slot, other);
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, index, s);
+                    continue;
+                }
                 if (!O.visible(o, s) or o.xmax.epoch != 0 or std.mem.indexOfScalar(u32, roles, o.owner) == null) continue;
                 switch (o.kind) {
                     .domain, .enum_type => try self.dropOwnedType(slot, index, s),
@@ -18147,12 +18178,14 @@ pub fn Database(comptime config: Config) type {
                 if (!O.visible(other, snap) or other.xmax.epoch != 0) continue;
                 if (other.kind == .comment and other.grantee != CO.class_large_object and other.target == oid) writes += 1;
                 if (kind == .publication and CO.publicationMembership(other.kind) and other.target == oid) writes += 1;
+                if (kind == .server and other.kind == .user_mapping and other.target == oid) writes += 1;
             }
             try self.reserveWrites(slot, writes);
             for (&self.catalog_objects.items, 0..) |*other, position| {
                 if (!O.visible(other, snap) or other.xmax.epoch != 0) continue;
                 if ((other.kind == .comment and other.grantee != CO.class_large_object and other.target == oid) or
-                    (kind == .publication and CO.publicationMembership(other.kind) and other.target == oid)) self.objectDelete(slot, position, snap);
+                    (kind == .publication and CO.publicationMembership(other.kind) and other.target == oid) or
+                    (kind == .server and other.kind == .user_mapping and other.target == oid)) self.objectDelete(slot, position, snap);
             }
             self.objectDelete(slot, index, snap);
             if (CO.userType(kind)) try self.dropObjectsOf(slot, oid, snap);
@@ -20026,43 +20059,609 @@ pub fn Database(comptime config: Config) type {
 
         // -- foreign-data wrappers, servers, publications ------------------------
 
-        /// CREATE FOREIGN DATA WRAPPER (superusers) / CREATE SERVER (USAGE on
-        /// the wrapper: its owner or a superuser). Catalog entries only:
-        /// there are no handlers, user mappings or foreign tables.
-        fn createNamed(self: *Self, slot: u16, source: []const u8, kind: CO.Kind, ident: CO.Ident, if_not_exists: bool, server: ?*const CO.Server, snap: Snapshot) Error!void {
-            var object: O.Object = .{ .kind = kind, .owner = self.session.role };
-            try object.setName(objectName(source, ident).slice());
-            if (self.catalog_objects.byName(kind, 0, object.name.slice(), snap) != null) {
-                if (if_not_exists) return;
-                return error.DuplicateObject;
+        /// postgresql_fdw_validator (pg_proc 2316): the one validator
+        /// function there is (round 6, catalog lane).
+        const fdw_validator_oid: u32 = 2316;
+        /// pg_class OIDs of the option-holding catalogs (the validator's
+        /// second argument).
+        const fdw_catalog: u32 = 2328;
+        const server_catalog: u32 = 1417;
+        const user_mapping_catalog: u32 = 1418;
+
+        /// libpq_conninfo_options of foreign.c: the options
+        /// postgresql_fdw_validator accepts, per catalog.
+        const conninfo_names = [_][]const u8{ "authtype", "service", "user", "password", "connect_timeout", "dbname", "host", "hostaddr", "port", "tty", "options", "requiressl", "sslmode", "gsslib", "gssdelegation" };
+        const conninfo_catalogs = [_]u32{ server_catalog, server_catalog, user_mapping_catalog, user_mapping_catalog, server_catalog, server_catalog, server_catalog, server_catalog, server_catalog, server_catalog, server_catalog, server_catalog, server_catalog, server_catalog, server_catalog };
+
+        /// An option list being transformed: `name=value` entries, each
+        /// NUL-terminated (the text[] PostgreSQL stores, in order).
+        const OptionText = struct {
+            bytes: [O.text_capacity]u8 = undefined,
+            len: usize = 0,
+
+            fn slice(self: *const OptionText) []const u8 {
+                return self.bytes[0..self.len];
             }
-            if (kind == .fdw and !self.privilegedRole(snap)) return error.InsufficientPrivilege;
-            if (server) |spec| {
-                const fdw = self.catalog_objects.byName(.fdw, 0, objectName(source, spec.fdw).slice(), snap) orelse return error.UndefinedObject;
-                object.target = self.catalog_objects.items[fdw].oid;
-                if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, self.catalog_objects.items[fdw].owner, true, snap)) return error.InsufficientPrivilege;
-                var first: Text = .{};
-                var second: Text = .{};
-                if (spec.has_type) {
-                    if (spec.server_type.len > config.text_bytes) return error.TextCapacity;
-                    lexer.decodeQuoted(source, spec.server_type, first.bytes[0..spec.server_type.len]);
-                    first.len = spec.server_type.len;
-                    object.flags |= CO.server_type;
-                }
-                if (spec.has_version) {
-                    if (spec.version.len > config.text_bytes) return error.TextCapacity;
-                    lexer.decodeQuoted(source, spec.version, second.bytes[0..spec.version.len]);
-                    second.len = spec.version.len;
-                    object.flags |= CO.server_version;
-                }
-                // srvtype / srvversion may be empty strings: never ambiguous
-                // with NULL because the flags say which are present.
-                try object.setText(first.slice(), second.slice());
-                if (self.catalog_objects.pendingReference(object.target, snap)) |other| return self.objectPark(slot, other);
+
+            fn set(self: *OptionText, bytes: []const u8) Error!void {
+                if (bytes.len > self.bytes.len) return error.TextCapacity;
+                @memcpy(self.bytes[0..bytes.len], bytes);
+                self.len = bytes.len;
             }
+
+            /// The entry named `name`: its start and its end past the NUL.
+            fn find(self: *const OptionText, name: []const u8) ?[2]usize {
+                var at: usize = 0;
+                while (at < self.len) {
+                    const end = (std.mem.indexOfScalarPos(u8, self.bytes[0..self.len], at, 0) orelse self.len) + 1;
+                    const entry = self.bytes[at .. end - 1];
+                    const eq = std.mem.indexOfScalar(u8, entry, '=') orelse entry.len;
+                    if (std.mem.eql(u8, entry[0..eq], name)) return .{ at, end };
+                    at = end;
+                }
+                return null;
+            }
+
+            fn remove(self: *OptionText, span: [2]usize) void {
+                const width = span[1] - span[0];
+                std.mem.copyForwards(u8, self.bytes[span[0] .. self.len - width], self.bytes[span[1]..self.len]);
+                self.len -= width;
+            }
+
+            fn insert(self: *OptionText, at: usize, name: []const u8, value: []const u8) Error!void {
+                const width = name.len + value.len + 2;
+                if (self.len + width > self.bytes.len) return error.TextCapacity;
+                std.mem.copyBackwards(u8, self.bytes[at + width .. self.len + width], self.bytes[at..self.len]);
+                @memcpy(self.bytes[at..][0..name.len], name);
+                self.bytes[at + name.len] = '=';
+                @memcpy(self.bytes[at + name.len + 1 ..][0..value.len], value);
+                self.bytes[at + width - 1] = 0;
+                self.len += width;
+            }
+        };
+
+        /// transformGenericOptions: `old` entries, then each element of
+        /// OPTIONS (...) in order (DROP / SET of a missing option 42704,
+        /// ADD of a present one 42710), then optionListToArray's "="
+        /// check, then the wrapper's validator for `catalog`.
+        noinline fn transformOptions(self: *Self, source: []const u8, old: []const u8, options: *const CO.GenericOptions, validator: u32, catalog: u32, out: *OptionText) Error!void {
+            try out.set(old);
+            var value: [O.text_capacity]u8 = undefined;
+            for (options.items[0..options.count]) |*item| {
+                const name = objectName(source, item.name);
+                const found = out.find(name.slice());
+                if (item.value.len > value.len) return error.TextCapacity;
+                if (item.action != .drop) lexer.decodeQuoted(source, item.value, value[0..item.value.len]);
+                const text = value[0..item.value.len];
+                switch (item.action) {
+                    .drop, .set => {
+                        const span = found orelse return self.raiseWith(error.UndefinedObject).message("option \"{s}\" not found", .{name.slice()}).raise();
+                        out.remove(span);
+                        if (item.action == .set) try out.insert(span[0], name.slice(), text);
+                    },
+                    .add, .unspec => {
+                        if (found != null) return self.raiseWith(error.DuplicateObject).message("option \"{s}\" provided more than once", .{name.slice()}).raise();
+                        try out.insert(out.len, name.slice(), text);
+                    },
+                }
+            }
+            for (options.items[0..options.count]) |*item| {
+                const name = objectName(source, item.name);
+                if (item.action != .drop and std.mem.indexOfScalar(u8, name.slice(), '=') != null)
+                    return self.raiseWith(error.InvalidParameterValue).message("invalid option name \"{s}\": must not contain \"=\"", .{name.slice()}).raise();
+            }
+            try self.validateOptions(validator, catalog, out.slice());
+        }
+
+        /// postgresql_fdw_validator: every option a libpq connection
+        /// option of `catalog` (42601 with the closest valid name).
+        noinline fn validateOptions(self: *Self, validator: u32, catalog: u32, entries: []const u8) Error!void {
+            if (validator != fdw_validator_oid) return;
+            var at: usize = 0;
+            while (at < entries.len) {
+                const end = std.mem.indexOfScalarPos(u8, entries, at, 0) orelse entries.len;
+                const entry = entries[at..end];
+                at = end + 1;
+                const name = entry[0 .. std.mem.indexOfScalar(u8, entry, '=') orelse entry.len];
+                var any = false;
+                var best: ?[]const u8 = null;
+                var best_distance: usize = 0;
+                var valid = false;
+                for (conninfo_names, conninfo_catalogs) |option, context| {
+                    if (context != catalog) continue;
+                    any = true;
+                    if (std.mem.eql(u8, option, name)) {
+                        valid = true;
+                        break;
+                    }
+                    if (name.len == 0) continue;
+                    const distance = messages.levenshtein(name, option, 4);
+                    if (distance <= 4 and distance <= name.len / 2 and (best == null or distance < best_distance)) {
+                        best = option;
+                        best_distance = distance;
+                    }
+                }
+                if (valid) continue;
+                const builder = self.raiseWith(error.Syntax).message("invalid option \"{s}\"", .{name});
+                if (!any) {
+                    _ = builder.hint("There are no valid options in this context.", .{});
+                } else if (best) |match| _ = builder.hint("Perhaps you meant the option \"{s}\".", .{match});
+                return builder.raise();
+            }
+        }
+
+        /// lookup_fdw_handler_func / lookup_fdw_validator_func: no routine
+        /// returns fdw_handler here, and postgresql_fdw_validator is the
+        /// only function taking (text[], oid).
+        noinline fn fdwFunction(self: *Self, source: []const u8, function: *const CO.FdwFunction, handler: bool) Error!u32 {
+            const name = function.name orelse return 0;
+            var text: [2 * config.name_bytes + 1]u8 = undefined;
+            var writer: std.Io.Writer = .fixed(&text);
+            if (name.has_schema) writer.print("{s}.", .{objectName(source, name.schema).slice()}) catch {};
+            writer.print("{s}", .{objectName(source, name.name).slice()}) catch {};
+            const display = text[0..writer.end];
+            const plain = objectName(source, name.name);
+            const latest: Snapshot = .{ .csn = self.csn };
+            if (!handler) {
+                const catalog_schema = !name.has_schema or types.same(objectName(source, name.schema).slice(), "pg_catalog");
+                if (catalog_schema and types.same(plain.slice(), "postgresql_fdw_validator")) return fdw_validator_oid;
+                return self.raiseWith(error.UndefinedFunction).message("function {s}(text[], oid) does not exist", .{display}).raise();
+            }
+            const namespace: ?u32 = if (name.has_schema) namespaceFor(&self.catalog, objectName(source, name.schema).slice(), latest) else null;
+            const found = self.routineByName(namespace, plain.slice()) catch null;
+            if (found) |oid| if (self.objects.routineByOid(oid, latest)) |index| if (self.objects.routines[index].arg_count == 0)
+                return self.raiseWith(error.WrongObjectType).message("function {s} must return type fdw_handler", .{display}).raise();
+            return self.raiseWith(error.UndefinedFunction).message("function {s}() does not exist", .{display}).raise();
+        }
+
+        /// parse_func_options: each function looked up, a repeated
+        /// HANDLER / VALIDATOR clause 42601 at the clause.
+        fn fdwFunctions(self: *Self, source: []const u8, handler: *const CO.FdwFunction, validator: *const CO.FdwFunction, handler_oid: *u32, validator_oid: *u32) Error!void {
+            if (handler.given) {
+                handler_oid.* = try self.fdwFunction(source, handler, true);
+                if (handler.repeat != 0) return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(handler.repeat).raise();
+            }
+            if (validator.given) {
+                validator_oid.* = try self.fdwFunction(source, validator, false);
+                if (validator.repeat != 0) return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(validator.repeat).raise();
+            }
+        }
+
+        /// CREATE FOREIGN DATA WRAPPER (CreateForeignDataWrapper:
+        /// superusers; fdwoptions checked by its validator).
+        fn createFdw(self: *Self, slot: u16, source: []const u8, spec: *const CO.Fdw, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .fdw, .owner = self.session.role };
+            try object.setName(objectName(source, spec.name).slice());
+            if (!self.privilegedRole(snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to create foreign-data wrapper \"{s}\"", .{object.name.slice()})
+                .hint("Must be superuser to create a foreign-data wrapper.", .{}).raise();
+            if (self.catalog_objects.byName(.fdw, 0, object.name.slice(), snap) != null)
+                return self.raiseWith(error.DuplicateObject).message("foreign-data wrapper \"{s}\" already exists", .{object.name.slice()}).raise();
+            var handler: u32 = 0;
+            var validator: u32 = 0;
+            try self.fdwFunctions(source, &spec.handler, &spec.validator, &handler, &validator);
+            var options: OptionText = .{};
+            try self.transformOptions(source, "", &spec.options, validator, fdw_catalog, &options);
+            object.grant_flags = validator;
+            try object.setText(options.slice(), "");
+            object.split = 0;
             if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
             try self.reserveWrites(slot, 1);
             _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        /// CREATE SERVER (CreateForeignServer: USAGE on the wrapper, here
+        /// its owner or a superuser; srvoptions checked by its validator).
+        fn createServer(self: *Self, slot: u16, source: []const u8, spec: *const CO.Server, snap: Snapshot) Error!void {
+            var object: O.Object = .{ .kind = .server, .owner = self.session.role };
+            try object.setName(objectName(source, spec.name).slice());
+            if (self.catalog_objects.byName(.server, 0, object.name.slice(), snap) != null) {
+                if (spec.if_not_exists) {
+                    self.notice(.notice).message("server \"{s}\" already exists, skipping", .{object.name.slice()}).send();
+                    return;
+                }
+                return self.raiseWith(error.DuplicateObject).message("server \"{s}\" already exists", .{object.name.slice()}).raise();
+            }
+            const fdw_name = objectName(source, spec.fdw);
+            const fdw = self.catalog_objects.byName(.fdw, 0, fdw_name.slice(), snap) orelse
+                return self.raiseWith(error.UndefinedObject).message("foreign-data wrapper \"{s}\" does not exist", .{fdw_name.slice()}).raise();
+            const wrapper = &self.catalog_objects.items[fdw];
+            object.target = wrapper.oid;
+            if (!self.ownsObject(wrapper, snap)) return self.denied("permission denied for foreign-data wrapper {s}", .{wrapper.name.slice()});
+            var server_type: OptionText = .{};
+            if (spec.has_type) {
+                if (spec.server_type.len > server_type.bytes.len) return error.TextCapacity;
+                lexer.decodeQuoted(source, spec.server_type, server_type.bytes[0..spec.server_type.len]);
+                server_type.len = spec.server_type.len;
+                object.flags |= CO.server_type;
+            }
+            var version: OptionText = .{};
+            if (spec.has_version) {
+                if (spec.version.len > version.bytes.len) return error.TextCapacity;
+                lexer.decodeQuoted(source, spec.version, version.bytes[0..spec.version.len]);
+                version.len = spec.version.len;
+                object.flags |= CO.server_version;
+            }
+            var options: OptionText = .{};
+            try self.transformOptions(source, "", &spec.options, wrapper.grant_flags, server_catalog, &options);
+            try serverText(&object, server_type.slice(), version.slice(), options.slice());
+            if (self.catalog_objects.pendingReference(object.target, snap)) |other| return self.objectPark(slot, other);
+            if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
+            try self.reserveWrites(slot, 1);
+            _ = try self.objectInsert(slot, &object, true, snap);
+        }
+
+        /// A server version's text: type, version, then the options from
+        /// grant_flags on (server_options; srvtype / srvversion may be
+        /// empty strings: the flags say which are present).
+        fn serverText(object: *O.Object, server_type: []const u8, version: []const u8, options: []const u8) Error!void {
+            if (server_type.len + version.len + options.len > O.text_capacity) return error.TextCapacity;
+            var bytes: [O.text_capacity]u8 = undefined;
+            @memcpy(bytes[0..version.len], version);
+            @memcpy(bytes[version.len..][0..options.len], options);
+            try object.setText(server_type, bytes[0 .. version.len + options.len]);
+            object.flags &= ~CO.server_options;
+            object.grant_flags = 0;
+            if (options.len != 0) {
+                object.flags |= CO.server_options;
+                object.grant_flags = @intCast(server_type.len + version.len);
+            }
+        }
+
+        fn foreignNoun(kind: CO.AlterForeignKind) []const u8 {
+            return switch (kind) {
+                .fdw => "foreign-data wrapper",
+                .server => "server",
+                .publication => "publication",
+                .subscription => "subscription",
+            };
+        }
+
+        /// aclcheck_error's ACLCHECK_NOT_OWNER object words.
+        fn foreignOwnerNoun(kind: CO.AlterForeignKind) []const u8 {
+            return switch (kind) {
+                .fdw => "foreign-data wrapper",
+                .server => "foreign server",
+                .publication => "publication",
+                .subscription => "subscription",
+            };
+        }
+
+        fn foreignKind(kind: CO.AlterForeignKind) CO.Kind {
+            return switch (kind) {
+                .fdw => .fdw,
+                .server => .server,
+                .publication => .publication,
+                .subscription => .subscription,
+            };
+        }
+
+        /// The session's role has the privileges of `o`'s owner
+        /// (has_privs_of_role) or is a superuser.
+        fn ownsObject(self: *const Self, o: *const O.Object, snap: Snapshot) bool {
+            return self.privilegedRole(snap) or self.session.role == o.owner or self.catalog_objects.memberOf(self.session.role, o.owner, true, snap);
+        }
+
+        /// ALTER FOREIGN DATA WRAPPER / SERVER / PUBLICATION / SUBSCRIPTION
+        /// ... RENAME TO / OWNER TO (AlterObjectRename_internal, the
+        /// Alter*Owner_internal checks) and the wrapper's and server's own
+        /// changes (AlterForeignDataWrapper, AlterForeignServer).
+        noinline fn alterForeign(self: *Self, slot: u16, source: []const u8, spec: *const CO.AlterForeign, snap: Snapshot) Error!void {
+            const kind = foreignKind(spec.kind);
+            const noun = foreignNoun(spec.kind);
+            const name = objectName(source, spec.name);
+            var latest = snap;
+            latest.csn = self.csn;
+            // AlterForeignDataWrapper checks superuser before the lookup.
+            if (spec.kind == .fdw and spec.action == .change and !self.privilegedRole(snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("permission denied to alter foreign-data wrapper \"{s}\"", .{name.slice()})
+                    .hint("Must be superuser to alter a foreign-data wrapper.", .{}).raise();
+            const at = self.catalog_objects.byName(kind, 0, name.slice(), snap) orelse
+                return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ noun, name.slice() }).raise();
+            const current = &self.catalog_objects.items[at];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+            var next = current.*;
+            switch (spec.action) {
+                .rename => {
+                    if (!self.ownsObject(current, snap)) return self.denied("must be owner of {s} {s}", .{ foreignOwnerNoun(spec.kind), name.slice() });
+                    const new_name = objectName(source, spec.new_name);
+                    if (self.catalog_objects.byName(kind, 0, new_name.slice(), latest) != null)
+                        return self.raiseWith(error.DuplicateObject).message("{s} \"{s}\" already exists", .{ noun, new_name.slice() }).raise();
+                    try next.setName(new_name.slice());
+                    if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
+                },
+                .owner => {
+                    const owner = try self.objectRole(source, spec.owner, latest);
+                    switch (spec.kind) {
+                        .fdw => {
+                            if (!self.privilegedRole(snap)) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to change owner of foreign-data wrapper \"{s}\"", .{name.slice()})
+                                .hint("Must be superuser to change owner of a foreign-data wrapper.", .{}).raise();
+                            if (owner != CO.bootstrap_role and !self.catalog_objects.superuser(owner, latest))
+                                return self.raiseWith(error.InsufficientPrivilege).message("permission denied to change owner of foreign-data wrapper \"{s}\"", .{name.slice()})
+                                    .hint("The owner of a foreign-data wrapper must be a superuser.", .{}).raise();
+                        },
+                        else => if (owner != current.owner and !self.privilegedRole(snap)) {
+                            if (!self.ownsObject(current, snap)) return self.denied("must be owner of {s} {s}", .{ foreignOwnerNoun(spec.kind), name.slice() });
+                            if (!self.catalog_objects.membershipPath(self.session.role, owner, .set, snap))
+                                return self.denied("must be able to SET ROLE \"{s}\"", .{self.catalog_objects.roleName(owner, latest) orelse ""});
+                            if (spec.kind == .server) {
+                                // The new owner needs USAGE on the wrapper
+                                // (its owner's privileges here).
+                                const wrapper = self.catalog_objects.byOid(.fdw, current.target, snap) orelse return error.SerializationFailure;
+                                const fdw = &self.catalog_objects.items[wrapper];
+                                if (owner != fdw.owner and !self.catalog_objects.superuser(owner, latest) and !self.catalog_objects.memberOf(owner, fdw.owner, true, snap))
+                                    return self.denied("permission denied for foreign-data wrapper {s}", .{fdw.name.slice()});
+                            }
+                        },
+                    }
+                    if (owner == current.owner) return;
+                    if (self.catalog_objects.pendingReference(owner, snap)) |other| return self.objectPark(slot, other);
+                    next.owner = owner;
+                },
+                .change => switch (spec.kind) {
+                    .fdw => {
+                        var handler: u32 = 0;
+                        var validator: u32 = current.grant_flags;
+                        try self.fdwFunctions(source, &spec.handler, &spec.validator, &handler, &validator);
+                        if (spec.handler.given) self.notice(.warning).message("changing the foreign-data wrapper handler can change behavior of existing foreign tables", .{}).send();
+                        if (spec.validator.given and validator != 0) self.notice(.warning).message("changing the foreign-data wrapper validator can cause the options for dependent objects to become invalid", .{}).send();
+                        var options: OptionText = .{};
+                        if (spec.has_options) {
+                            try self.transformOptions(source, current.optionEntries(), &spec.options, validator, fdw_catalog, &options);
+                        } else try options.set(current.optionEntries());
+                        next.grant_flags = validator;
+                        try next.setText(options.slice(), "");
+                        next.split = 0;
+                    },
+                    .server => {
+                        if (!self.ownsObject(current, snap)) return self.denied("must be owner of foreign server {s}", .{name.slice()});
+                        var version: OptionText = .{};
+                        if (spec.has_version) {
+                            next.flags &= ~CO.server_version;
+                            if (spec.version) |quoted| {
+                                if (quoted.len > version.bytes.len) return error.TextCapacity;
+                                lexer.decodeQuoted(source, quoted, version.bytes[0..quoted.len]);
+                                version.len = quoted.len;
+                                next.flags |= CO.server_version;
+                            }
+                        } else try version.set(current.serverVersionText());
+                        var options: OptionText = .{};
+                        if (spec.has_options) {
+                            const wrapper = self.catalog_objects.byOid(.fdw, current.target, snap) orelse return error.SerializationFailure;
+                            try self.transformOptions(source, current.optionEntries(), &spec.options, self.catalog_objects.items[wrapper].grant_flags, server_catalog, &options);
+                        } else try options.set(current.optionEntries());
+                        var server_type: OptionText = .{};
+                        try server_type.set(current.usingText());
+                        try serverText(&next, server_type.slice(), version.slice(), options.slice());
+                    },
+                    else => return error.UnsupportedStatement,
+                },
+            }
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, at, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// The visible mapping of (server, user).
+        fn findMapping(self: *const Self, server: u32, user: u32, snap: Snapshot) ?usize {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind == .user_mapping and o.target == server and o.grantee == user and O.visible(o, snap)) return index;
+            }
+            return null;
+        }
+
+        /// MappingUserName: "public" for PUBLIC, else the role's name.
+        fn mappingUserName(self: *const Self, user: u32, snap: Snapshot) []const u8 {
+            if (user == CO.public_role) return "public";
+            return self.catalog_objects.roleName(user, snap) orelse "";
+        }
+
+        /// user_mapping_ddl_aclcheck: the server's owner may change any
+        /// mapping, a user its own with USAGE on the server (its owner's
+        /// or a superuser's here).
+        fn mappingCheck(self: *Self, user: u32, server: *const O.Object, snap: Snapshot) Error!void {
+            if (self.ownsObject(server, snap)) return;
+            if (user == self.session.role) return self.denied("permission denied for foreign server {s}", .{server.name.slice()});
+            return self.denied("must be owner of foreign server {s}", .{server.name.slice()});
+        }
+
+        pub const MappingForm = enum { create, alter, drop };
+
+        /// CREATE / ALTER / DROP USER MAPPING (CreateUserMapping,
+        /// AlterUserMapping, RemoveUserMapping).
+        noinline fn userMappingStatement(self: *Self, slot: u16, source: []const u8, spec: *const CO.UserMapping, form: MappingForm, snap: Snapshot) Error!void {
+            // get_rolespec_oid: a missing role is 42704 (DROP ... IF EXISTS:
+            // a NOTICE).
+            if (form == .drop and spec.conditional and spec.user.kind == .name) {
+                const role_name = objectName(source, spec.user.name);
+                if (self.catalog_objects.roleByName(role_name.slice(), snap) == null) {
+                    self.notice(.notice).message("role \"{s}\" does not exist, skipping", .{role_name.slice()}).send();
+                    return;
+                }
+            }
+            const user = try self.objectRole(source, spec.user, snap);
+            const server_name = objectName(source, spec.server);
+            const server_at = self.catalog_objects.byName(.server, 0, server_name.slice(), snap) orelse {
+                if (form == .drop and spec.conditional) {
+                    self.notice(.notice).message("server \"{s}\" does not exist, skipping", .{server_name.slice()}).send();
+                    return;
+                }
+                return self.raiseWith(error.UndefinedObject).message("server \"{s}\" does not exist", .{server_name.slice()}).raise();
+            };
+            const server = &self.catalog_objects.items[server_at];
+            if (self.catalog_objects.pendingReference(server.oid, snap)) |other| return self.objectPark(slot, other);
+            const existing = self.findMapping(server.oid, user, snap);
+            switch (form) {
+                .create => {
+                    try self.mappingCheck(user, server, snap);
+                    if (existing != null) {
+                        if (spec.conditional) {
+                            self.notice(.notice).message("user mapping for \"{s}\" already exists for server \"{s}\", skipping", .{ self.mappingUserName(user, snap), server.name.slice() }).send();
+                            return;
+                        }
+                        return self.raiseWith(error.DuplicateObject).message("user mapping for \"{s}\" already exists for server \"{s}\"", .{ self.mappingUserName(user, snap), server.name.slice() }).raise();
+                    }
+                    const wrapper = self.catalog_objects.byOid(.fdw, server.target, snap) orelse return error.SerializationFailure;
+                    var options: OptionText = .{};
+                    try self.transformOptions(source, "", &spec.options, self.catalog_objects.items[wrapper].grant_flags, user_mapping_catalog, &options);
+                    var object: O.Object = .{ .kind = .user_mapping, .target = server.oid, .grantee = user };
+                    try object.setText(options.slice(), "");
+                    object.split = 0;
+                    if (user != CO.public_role) if (self.catalog_objects.pendingReference(user, snap)) |other| return self.objectPark(slot, other);
+                    for (&self.catalog_objects.items) |*o| {
+                        if (o.kind != .user_mapping or o.target != server.oid or o.grantee != user) continue;
+                        if (O.pendingOf(o, snap)) |other| return self.objectPark(slot, other);
+                    }
+                    try self.reserveWrites(slot, 1);
+                    _ = try self.objectInsert(slot, &object, true, snap);
+                },
+                .alter => {
+                    const at = existing orelse return self.raiseWith(error.UndefinedObject).message("user mapping for \"{s}\" does not exist for server \"{s}\"", .{ self.mappingUserName(user, snap), server.name.slice() }).raise();
+                    try self.mappingCheck(user, server, snap);
+                    const current = &self.catalog_objects.items[at];
+                    if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+                    if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+                    const wrapper = self.catalog_objects.byOid(.fdw, server.target, snap) orelse return error.SerializationFailure;
+                    var options: OptionText = .{};
+                    try self.transformOptions(source, current.textSlice(), &spec.options, self.catalog_objects.items[wrapper].grant_flags, user_mapping_catalog, &options);
+                    var next = current.*;
+                    try next.setText(options.slice(), "");
+                    next.split = 0;
+                    try self.reserveWrites(slot, 2);
+                    self.objectDelete(slot, at, snap);
+                    _ = try self.objectInsert(slot, &next, false, snap);
+                },
+                .drop => {
+                    const at = existing orelse {
+                        if (spec.conditional) {
+                            self.notice(.notice).message("user mapping for \"{s}\" does not exist for server \"{s}\", skipping", .{ self.mappingUserName(user, snap), server.name.slice() }).send();
+                            return;
+                        }
+                        return self.raiseWith(error.UndefinedObject).message("user mapping for \"{s}\" does not exist for server \"{s}\"", .{ self.mappingUserName(user, snap), server.name.slice() }).raise();
+                    };
+                    try self.mappingCheck(user, server, snap);
+                    const current = &self.catalog_objects.items[at];
+                    if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+                    if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, at, snap);
+                },
+            }
+        }
+
+        /// `user mapping for U on server S` (getObjectDescription).
+        fn mappingDescription(self: *const Self, mapping: *const O.Object, snap: Snapshot, out: []u8) []const u8 {
+            const server = if (self.catalog_objects.byOid(.server, mapping.target, snap)) |index| self.catalog_objects.items[index].name.slice() else "";
+            return std.fmt.bufPrint(out, "user mapping for {s} on server {s}", .{ self.mappingUserName(mapping.grantee, snap), server }) catch out[0..0];
+        }
+
+        const ForeignVisit = enum { count, report, cascade };
+
+        /// The dependents of a wrapper (its servers, each followed by its
+        /// user mappings) or of a server (its mappings), in that order:
+        /// counted (waiting for uncommitted ones), reported as 2BP01
+        /// DETAIL lines, or noted as `drop cascades to` lines.
+        fn foreignDependents(self: *Self, slot: u16, kind: CO.Kind, victim: *const O.Object, visit: ForeignVisit, lines: *usize, snap: Snapshot) Error!usize {
+            var found: usize = 0;
+            var described: [3 * config.name_bytes + 64]u8 = undefined;
+            for (&self.catalog_objects.items) |*server| {
+                if (server.kind != .server or !O.visible(server, snap) or server.xmax.epoch != 0) continue;
+                if (kind == .fdw) {
+                    if (server.target != victim.oid) continue;
+                    if (visit == .count) if (self.catalog_objects.pendingReference(server.oid, snap)) |waiter| return self.objectPark(slot, waiter);
+                    found += 1;
+                    switch (visit) {
+                        .count => {},
+                        .report => self.dependentLine(lines, "server {s} depends on foreign-data wrapper {s}", .{ server.name.slice(), victim.name.slice() }),
+                        .cascade => self.noteCascade("server {s}", .{server.name.slice()}),
+                    }
+                } else if (server.oid != victim.oid) continue;
+                for (&self.catalog_objects.items) |*mapping| {
+                    if (mapping.kind != .user_mapping or mapping.target != server.oid or !O.visible(mapping, snap) or mapping.xmax.epoch != 0) continue;
+                    if (visit == .count) if (O.pendingOf(mapping, snap)) |waiter| return self.objectPark(slot, waiter);
+                    found += 1;
+                    const text = self.mappingDescription(mapping, snap, &described);
+                    switch (visit) {
+                        .count => {},
+                        .report => self.dependentLine(lines, "{s} depends on server {s}", .{ text, server.name.slice() }),
+                        .cascade => self.noteCascade("{s}", .{text}),
+                    }
+                }
+            }
+            return found;
+        }
+
+        /// DROP FOREIGN DATA WRAPPER / SERVER: the owner (or a superuser)
+        /// drops it; servers of a wrapper and mappings of a server are its
+        /// dependents (2BP01 without CASCADE, `drop cascades to` NOTICEs
+        /// with it).
+        noinline fn dropForeign(self: *Self, slot: u16, source: []const u8, kind: CO.Kind, drop: *const CO.Drop, snap: Snapshot) Error!void {
+            var victims: [CO.list_capacity]usize = undefined;
+            var count: usize = 0;
+            const noun: []const u8 = if (kind == .fdw) "foreign-data wrapper" else "server";
+            for (drop.names[0..drop.count]) |ident| {
+                const name = objectName(source, ident);
+                const index = self.catalog_objects.byName(kind, 0, name.slice(), snap) orelse {
+                    if (drop.if_exists) {
+                        self.notice(.notice).message("{s} \"{s}\" does not exist, skipping", .{ noun, name.slice() }).send();
+                        continue;
+                    }
+                    return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ noun, name.slice() }).raise();
+                };
+                const o = &self.catalog_objects.items[index];
+                if (!self.ownsObject(o, snap)) return self.denied("must be owner of {s} {s}", .{ if (kind == .fdw) "foreign-data wrapper" else "foreign server", name.slice() });
+                var known = false;
+                for (victims[0..count]) |seen| known = known or seen == index;
+                if (known) continue;
+                if (self.catalog_objects.pendingConflict(o, snap)) |other| return self.objectPark(slot, other);
+                if (self.catalog_objects.pendingReference(o.oid, snap)) |other| return self.objectPark(slot, other);
+                victims[count] = index;
+                count += 1;
+            }
+            var lines: usize = 0;
+            var writes: usize = 0;
+            for (victims[0..count]) |index| {
+                const victim = &self.catalog_objects.items[index];
+                const dependents = try self.foreignDependents(slot, kind, victim, .count, &lines, snap);
+                if (dependents != 0 and !drop.cascade) {
+                    const builder = self.raiseWith(error.DependentObjects).message("cannot drop {s} {s} because other objects depend on it", .{ noun, victim.name.slice() });
+                    _ = try self.foreignDependents(slot, kind, victim, .report, &lines, snap);
+                    return builder.hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
+                writes += 1 + dependents;
+                // Comments on the victim and on its servers.
+                for (&self.catalog_objects.items) |*c| {
+                    if (c.kind != .comment or c.grantee == CO.class_large_object or !O.visible(c, snap) or c.xmax.epoch != 0) continue;
+                    if (c.target == victim.oid) writes += 1;
+                    if (kind == .fdw and c.grantee == CO.class_server) {
+                        if (self.catalog_objects.byOid(.server, c.target, snap)) |server| {
+                            if (self.catalog_objects.items[server].target == victim.oid) writes += 1;
+                        }
+                    }
+                }
+            }
+            try self.reserveWrites(slot, writes);
+            for (victims[0..count]) |index| {
+                const victim = &self.catalog_objects.items[index];
+                if (drop.cascade) _ = try self.foreignDependents(slot, kind, victim, .cascade, &lines, snap);
+                const oid = victim.oid;
+                for (&self.catalog_objects.items, 0..) |*other, position| {
+                    if (other.kind != .server or !O.visible(other, snap) or other.xmax.epoch != 0) continue;
+                    const server_oid = other.oid;
+                    if (kind == .fdw and other.target != oid) continue;
+                    if (kind == .server and server_oid != oid) continue;
+                    for (&self.catalog_objects.items, 0..) |*c, at| {
+                        if (!O.visible(c, snap) or c.xmax.epoch != 0) continue;
+                        if (c.kind == .user_mapping and c.target == server_oid) self.objectDelete(slot, at, snap);
+                        if (kind == .fdw and c.kind == .comment and c.grantee == CO.class_server and c.target == server_oid) self.objectDelete(slot, at, snap);
+                    }
+                    if (kind == .fdw) self.objectDelete(slot, position, snap);
+                }
+                for (&self.catalog_objects.items, 0..) |*c, at| if (c.kind == .comment and c.grantee != CO.class_large_object and c.target == oid and O.visible(c, snap) and c.xmax.epoch == 0) {
+                    self.objectDelete(slot, at, snap);
+                };
+                self.objectDelete(slot, index, snap);
+            }
         }
 
         /// CREATE PUBLICATION (superusers: the database's CREATE privilege
@@ -23024,6 +23623,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_description, .pg_shdescription => try self.objectRowsPgDescription(snapshot, view, sink),
                 .pg_foreign_data_wrapper => try self.objectRowsPgForeignDataWrapper(snapshot, view, sink),
                 .pg_foreign_server => try self.objectRowsPgForeignServer(snapshot, view, sink),
+                .pg_user_mapping => try self.objectRowsPgUserMapping(snapshot, sink),
                 .pg_publication => try self.objectRowsPgPublication(snapshot, view, sink),
                 .pg_publication_rel => try self.objectRowsPgPublicationRel(snapshot, view, sink),
                 .pg_publication_namespace => try self.objectRowsPgPublicationNamespace(snapshot, view, sink),
@@ -23238,7 +23838,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn objectRowsPgForeignDataWrapper(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             _ = view;
             for (&self.catalog_objects.items) |*o| if (o.kind == .fdw and O.visible(o, snapshot)) {
-                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(0), intCell(0), .null_value, .null_value });
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(0), intCell(o.grant_flags), .null_value, try optionsCell(o.optionEntries()) });
             };
         }
 
@@ -23249,9 +23849,34 @@ pub fn Database(comptime config: Config) type {
             _ = view;
             for (&self.catalog_objects.items) |*o| if (o.kind == .server and O.visible(o, snapshot)) {
                 const server_type: Cell = if (o.flags & CO.server_type != 0) nameCell(o.usingText()) else .null_value;
-                const version: Cell = if (o.flags & CO.server_version != 0) nameCell(o.checkText()) else .null_value;
-                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(o.target), server_type, version, .null_value, .null_value });
+                const version: Cell = if (o.flags & CO.server_version != 0) nameCell(o.serverVersionText()) else .null_value;
+                try sink.add(&.{ intCell(o.oid), nameCell(o.name.slice()), intCell(o.owner), intCell(o.target), server_type, version, .null_value, try optionsCell(o.optionEntries()) });
             };
+        }
+
+        /// .pg_user_mapping rows (round 6, catalog lane).
+        noinline fn objectRowsPgUserMapping(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            for (&self.catalog_objects.items) |*o| if (o.kind == .user_mapping and O.visible(o, snapshot)) {
+                try sink.add(&.{ intCell(o.oid), intCell(o.grantee), intCell(o.target), try optionsCell(o.optionEntries()) });
+            };
+        }
+
+        /// fdwoptions / srvoptions / umoptions: NULL when there are none,
+        /// else the `name=value` entries as text[].
+        fn optionsCell(entries: []const u8) Error!Cell {
+            if (entries.len == 0) return .null_value;
+            var count: usize = 0;
+            for (entries) |byte| count += @intFromBool(byte == 0);
+            var array: Text = .{};
+            var shape: array_module.Shape = .{ .element = .text, .ndim = 1 };
+            shape.dims[0] = @intCast(count);
+            var writer = try V.Arrays.Writer.begin(&array, &shape);
+            var items = std.mem.splitScalar(u8, entries[0 .. entries.len - 1], 0);
+            while (items.next()) |entry| {
+                const cell = try objectTextCell(entry);
+                try writer.append(&cell);
+            }
+            return .{ .array = array };
         }
 
         /// .pg_publication rows (split out of catalogObjectRows: in Debug every
@@ -25782,7 +26407,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
                 .pg_db_role_setting, .pg_description, .pg_shdescription,
                 .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel,
-                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables,
+                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping,
                 => self.catalogObjectRows(session_values, snapshot, view, sink),
                 .pg_available_extensions => self.objectRowsAvailableExtensions(snapshot, sink),
                 else => self.fillSchemaViewRows(session_values, snapshot, pool, view, sink),
@@ -43580,6 +44205,7 @@ pub fn Database(comptime config: Config) type {
                         .default_acl => if (o.oid >= change_log.first_oid and o.grantee == oid and o.target == oid) o.oid else null,
                         .domain, .enum_type, .composite_type, .range_type, .fdw, .server, .publication, .statistics, .collation, .event_trigger => if (o.owner == oid) o.oid else null,
                         .large_object => if (o.owner == oid) o.oid else null,
+                        .user_mapping => if (o.grantee == oid) o.oid else null,
                         else => null,
                     };
                     if (ordering) |order| consider(&best, last, order, @intCast(index + 1), .object, index);
@@ -43655,6 +44281,10 @@ pub fn Database(comptime config: Config) type {
                         .collation => self.dependentLine(lines, "owner of collation {s}", .{o.name.slice()}),
                         .large_object => self.dependentLine(lines, "owner of large object {d}", .{o.oid}),
                         .event_trigger => self.dependentLine(lines, "owner of event trigger {s}", .{o.name.slice()}),
+                        .user_mapping => {
+                            var described: [3 * config.name_bytes + 64]u8 = undefined;
+                            self.dependentLine(lines, "owner of {s}", .{self.mappingDescription(o, snap, &described)});
+                        },
                         else => {},
                     }
                 },

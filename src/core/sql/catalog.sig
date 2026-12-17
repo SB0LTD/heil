@@ -91,7 +91,9 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_prepared_statements,
     // A text search configuration's dictionaries per token type (types
     // lane round 5).
-    pg_ts_config_map };
+    pg_ts_config_map,
+    // User mappings (round 6, catalog lane).
+    pg_user_mapping };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -726,6 +728,9 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     simple_template.init, simple_template.lexize,
     int4range_canonical, int8range_canonical, daterange_canonical,
     .{ .oid = 3778, .name = "pg_tablespace_location", .args = &.{26}, .result = 25, .volatility = 's' },
+    // The built-in foreign-data wrapper validator (round 6, catalog lane):
+    // fdwvalidator of CREATE FOREIGN DATA WRAPPER ... VALIDATOR.
+    .{ .oid = 2316, .name = "postgresql_fdw_validator", .args = &.{ 1009, 26 }, .result = 16 },
     // regproc / regprocedure names of two built-ins (regproc.sql).
     .{ .oid = 1299, .name = "now", .args = &.{}, .result = 1184, .volatility = 's' },
     .{ .oid = 1705, .name = "abs", .args = &.{1700}, .result = 1700, .source = "numeric_abs" },
@@ -1146,6 +1151,7 @@ const pg_description_columns = [_]ViewColumn{ col("objoid", .oid), col("classoid
 const pg_shdescription_columns = [_]ViewColumn{ col("objoid", .oid), col("classoid", .oid), col("description", .text) };
 const pg_foreign_data_wrapper_columns = [_]ViewColumn{ col("oid", .oid), col("fdwname", .name), col("fdwowner", .oid), col("fdwhandler", .oid), col("fdwvalidator", .oid), col("fdwacl", types.arrayType(.aclitem).?), col("fdwoptions", text_array) };
 const pg_foreign_server_columns = [_]ViewColumn{ col("oid", .oid), col("srvname", .name), col("srvowner", .oid), col("srvfdw", .oid), col("srvtype", .text), col("srvversion", .text), col("srvacl", text_array), col("srvoptions", text_array) };
+const pg_user_mapping_columns = [_]ViewColumn{ col("oid", .oid), col("umuser", .oid), col("umserver", .oid), col("umoptions", text_array) };
 const pg_publication_columns = [_]ViewColumn{ col("oid", .oid), col("pubname", .name), col("pubowner", .oid), col("puballtables", .boolean), col("pubinsert", .boolean), col("pubupdate", .boolean), col("pubdelete", .boolean), col("pubtruncate", .boolean), col("pubviaroot", .boolean), col("pubgencols", .text) };
 const pg_publication_rel_columns = [_]ViewColumn{
     col("oid", .oid), col("prpubid", .oid), col("prrelid", .oid), col("prqual", .text), col("prattrs", types.arrayType(.int2).?),
@@ -1294,6 +1300,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_shdescription => &pg_shdescription_columns,
         .pg_foreign_data_wrapper => &pg_foreign_data_wrapper_columns,
         .pg_foreign_server => &pg_foreign_server_columns,
+        .pg_user_mapping => &pg_user_mapping_columns,
         .pg_publication => &pg_publication_columns,
         .pg_publication_rel => &pg_publication_rel_columns,
         .pg_publication_namespace => &pg_publication_namespace_columns,
@@ -1321,7 +1328,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
         .pg_user, .pg_shadow, .pg_group, .pg_aggregate,
-        .pg_cursors, .pg_prepared_statements, .pg_ts_config_map,
+        .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
         .pg_available_extensions };
@@ -1385,6 +1392,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_tablespace, .oid = 1213 }, .{ .view = .pg_foreign_table, .oid = 3118 },
     .{ .view = .pg_authid, .oid = 1260 }, .{ .view = .pg_auth_members, .oid = 1261 },
     .{ .view = .pg_database, .oid = 1262 }, .{ .view = .pg_foreign_server, .oid = 1417 },
+    .{ .view = .pg_user_mapping, .oid = 1418 },
     .{ .view = .pg_sequence, .oid = 2224 }, .{ .view = .pg_foreign_data_wrapper, .oid = 2328 },
     .{ .view = .pg_shdescription, .oid = 2396 }, .{ .view = .pg_am, .oid = 2601 },
     .{ .view = .pg_attrdef, .oid = attrdef_catalog }, .{ .view = .pg_constraint, .oid = constraint_catalog },

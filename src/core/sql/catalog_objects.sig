@@ -188,6 +188,15 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// the array name, then the BaseInfo payload (base_info_bytes and the
     /// DEFAULT text). Takes two OIDs: the type and its array type.
     base_type = 133,
+    // Catalog lane (round 6): kinds 140-149.
+    /// A user mapping (pg_user_mapping row): oid, server (`target`), user
+    /// (`grantee`, 0 PUBLIC), umoptions in text (`name=value` entries).
+    user_mapping = 140,
+    /// A subscription (pg_subscription row): name, owner, `flags` its
+    /// booleans and streaming / two-phase characters (subscription_*),
+    /// text its conninfo, slot name, synchronous_commit, origin and
+    /// publications (Subscription.decode).
+    subscription = 141,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {
@@ -870,6 +879,20 @@ pub const policy_check: u32 = 0x400;
 /// Server flags: srvtype / srvversion present (text[0..split] / the rest).
 pub const server_type: u32 = 1;
 pub const server_version: u32 = 2;
+/// srvoptions present (round 6): text[grant_flags..] holds its
+/// `name=value` entries (NUL-terminated each), the version ends there.
+pub const server_options: u32 = 4;
+
+/// A server version's text layout: type [0, split), version [split,
+/// end), options [end, text_len) where end is grant_flags with
+/// server_options, else text_len.
+pub fn serverLayoutValid(o: anytype) bool {
+    const end: u32 = if (o.flags & server_options != 0) o.grant_flags else o.text_len;
+    if (o.flags & server_options == 0 and o.grant_flags != 0) return false;
+    if (end < o.split or end > o.text_len) return false;
+    if (o.flags & server_version == 0 and end != o.split) return false;
+    return settingEntriesValid(o.text[end..o.text_len]);
+}
 
 /// Publication flags (pg_publication booleans).
 pub const pub_all_tables: u32 = 1;
@@ -1089,6 +1112,67 @@ pub const Server = struct {
     server_type: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
     has_version: bool = false,
     version: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+    options: GenericOptions = .{},
+};
+
+/// One element of OPTIONS (...) (round 6, catalog lane): `name 'value'`,
+/// or with ALTER: SET / ADD name 'value' and DROP name.
+pub const OptionAction = enum(u8) { unspec, add, set, drop };
+pub const GenericOption = struct {
+    action: OptionAction = .unspec,
+    name: Ident = .{},
+    value: lexer.Quoted = .{ .start = 0, .end = 0, .len = 0 },
+};
+/// Options in one statement (54000 ProgramLimitExceeded beyond).
+pub const option_capacity: usize = 16;
+pub const GenericOptions = struct {
+    items: [option_capacity]GenericOption = @splat(.{}),
+    count: usize = 0,
+};
+
+/// HANDLER name | NO HANDLER, VALIDATOR name | NO VALIDATOR of a
+/// foreign-data wrapper: `name` null for NO ...; `repeat` the source
+/// position of a second HANDLER (VALIDATOR) clause, 0 when there is none
+/// (parse_func_options raises "conflicting or redundant options" there).
+pub const FdwFunction = struct { given: bool = false, name: ?Qualified = null, repeat: usize = 0 };
+
+/// CREATE FOREIGN DATA WRAPPER name [fdw_options] [OPTIONS (...)].
+pub const Fdw = struct {
+    name: Ident = .{},
+    if_not_exists: bool = false,
+    handler: FdwFunction = .{},
+    validator: FdwFunction = .{},
+    options: GenericOptions = .{},
+};
+
+/// ALTER FOREIGN DATA WRAPPER / ALTER SERVER (round 6, catalog lane):
+/// RENAME TO, OWNER TO, or the wrapper's functions / the server's VERSION
+/// with OPTIONS. ALTER PUBLICATION ... RENAME TO / OWNER TO use it too.
+pub const AlterForeignKind = enum(u8) { fdw, server, publication, subscription };
+pub const AlterForeign = struct {
+    kind: AlterForeignKind = .fdw,
+    name: Ident = .{},
+    action: enum { rename, owner, change } = .change,
+    new_name: Ident = .{},
+    owner: Grantee = .{},
+    handler: FdwFunction = .{},
+    validator: FdwFunction = .{},
+    has_options: bool = false,
+    options: GenericOptions = .{},
+    /// VERSION 'v' (`version` set) or VERSION NULL (null).
+    has_version: bool = false,
+    version: ?lexer.Quoted = null,
+};
+
+/// CREATE USER MAPPING [IF NOT EXISTS] FOR user SERVER s [OPTIONS (...)],
+/// ALTER USER MAPPING FOR user SERVER s OPTIONS (...), DROP USER MAPPING
+/// [IF EXISTS] FOR user SERVER s. USER is CURRENT_USER (auth_ident).
+pub const UserMapping = struct {
+    user: Grantee = .{},
+    server: Ident = .{},
+    /// IF NOT EXISTS (CREATE) / IF EXISTS (DROP).
+    conditional: bool = false,
+    options: GenericOptions = .{},
 };
 
 pub const Publication = struct {
@@ -1269,8 +1353,14 @@ pub const Statement = union(enum) {
     alter_large_object_owner: struct { oid: u32, owner: Grantee },
     alter_large_object_defaults: LargeObjectDefaults,
     comment: Comment,
-    create_fdw: Named,
+    create_fdw: Fdw,
     drop_fdw: Drop,
+    /// ALTER FOREIGN DATA WRAPPER / SERVER (round 6, catalog lane).
+    alter_foreign: AlterForeign,
+    /// CREATE / ALTER / DROP USER MAPPING (round 6, catalog lane).
+    create_user_mapping: UserMapping,
+    alter_user_mapping: UserMapping,
+    drop_user_mapping: UserMapping,
     create_server: Server,
     drop_server: Drop,
     create_publication: Publication,
@@ -1430,7 +1520,7 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         if (try p.take("role")) return .{ .create_role = try p.roleSpec(.role, true) };
         if (p.word("user")) {
             try p.advance();
-            if (p.word("mapping")) return error.UnsupportedStatement;
+            if (try p.take("mapping")) return .{ .create_user_mapping = try p.userMapping(.create) };
             return .{ .create_role = try p.roleSpec(.user, true) };
         }
         if (try p.take("group")) return .{ .create_role = try p.roleSpec(.group, true) };
@@ -1481,6 +1571,19 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
             try p.finish();
             return .{ .alter_large_object_owner = .{ .oid = oid, .owner = owner } };
         }
+        // ALTER FOREIGN DATA WRAPPER / SERVER (round 6, catalog lane);
+        // ALTER FOREIGN TABLE belongs to the main parser.
+        if (dialect == .postgres and p.word("foreign")) {
+            var probe = p.*;
+            try probe.advance();
+            if (try probe.take("data")) {
+                try probe.expect("wrapper");
+                p.* = probe;
+                return .{ .alter_foreign = try p.alterForeign(.fdw) };
+            }
+            return null;
+        }
+        if (dialect == .postgres and try p.take("server")) return .{ .alter_foreign = try p.alterForeign(.server) };
         if (dialect == .postgres and try p.take("schema")) {
             const name = try p.ident();
             if (!try p.take("owner")) return error.UnsupportedStatement;
@@ -1505,6 +1608,14 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         }
         if (p.word("domain") or p.word("type")) return error.UnsupportedStatement;
         if (dialect == .postgres and p.word("group")) if (try p.alterGroupMembers()) |statement| return statement;
+        if (dialect == .postgres and p.word("user")) {
+            var probe = p.*;
+            try probe.advance();
+            if (try probe.take("mapping")) {
+                p.* = probe;
+                return .{ .alter_user_mapping = try p.userMapping(.alter) };
+            }
+        }
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .alter_role = try p.roleSpec(.role, false) };
         if (try p.take("policy")) return .{ .alter_policy = try p.policy(.alter) };
         if (try p.take("table")) return p.tableSecurity();
@@ -1542,6 +1653,14 @@ fn parseStatement(p: *Parser, source: []const u8, dialect: types.Dialect) Error!
         if (dialect == .postgres and try p.take("collation")) return .{ .drop_collation = try p.dropQualifiedList() };
         if (try p.take("domain")) return .{ .drop_domain = try p.dropQualifiedList() };
         if (try p.take("type")) return .{ .drop_type = try p.dropQualifiedList() };
+        if (dialect == .postgres and p.word("user")) {
+            var probe = p.*;
+            try probe.advance();
+            if (try probe.take("mapping")) {
+                p.* = probe;
+                return .{ .drop_user_mapping = try p.userMapping(.drop) };
+            }
+        }
         if (try p.take("role") or try p.take("user") or try p.take("group")) return .{ .drop_role = try p.dropList() };
         if (try p.take("policy")) return .{ .drop_policy = try p.policy(.drop) };
         if (try p.take("foreign")) {
@@ -3311,17 +3430,113 @@ const Parser = struct {
         return out;
     }
 
-    fn fdw(self: *Parser) Error!Named {
-        const out: Named = .{ .name = try self.ident() };
-        while (!self.atEnd()) {
-            if (self.word("no")) {
-                try self.advance();
-                if (!try self.take("handler")) try self.expect("validator");
-                continue;
+    fn fdw(self: *Parser) Error!Fdw {
+        var out: Fdw = .{ .name = try self.ident() };
+        _ = try self.fdwFunctions(&out.handler, &out.validator);
+        if (self.word("options")) try self.genericOptions(&out.options, false);
+        try self.finish();
+        return out;
+    }
+
+    /// fdw_options: HANDLER name | NO HANDLER | VALIDATOR name | NO
+    /// VALIDATOR, any number of them (true when there was one).
+    fn fdwFunctions(self: *Parser, handler: *FdwFunction, validator: *FdwFunction) Error!bool {
+        var any = false;
+        while (true) {
+            const start = self.current.start;
+            const no = self.word("no");
+            var probe = self.*;
+            if (no) try probe.advance();
+            const which: *FdwFunction = if (probe.word("handler")) handler else if (probe.word("validator")) validator else break;
+            try probe.advance();
+            self.* = probe;
+            const name: ?Qualified = if (no) null else try self.qualified();
+            if (which.given) {
+                if (which.repeat == 0) which.repeat = start;
+            } else which.* = .{ .given = true, .name = name };
+            any = true;
+        }
+        return any;
+    }
+
+    /// OPTIONS ( name 'value' [, ...] ); with `alter` an element may start
+    /// with ADD or SET, or be DROP name (alter_generic_option_elem).
+    fn genericOptions(self: *Parser, out: *GenericOptions, alter: bool) Error!void {
+        try self.expect("options");
+        try self.expectSymbol(.lparen);
+        while (true) {
+            var item: GenericOption = .{};
+            if (alter and (self.word("add") or self.word("set") or self.word("drop"))) {
+                var probe = self.*;
+                try probe.advance();
+                // `set 'x'` names an option called set.
+                if (probe.current.kind != .string) {
+                    item.action = if (self.word("add")) .add else if (self.word("set")) .set else .drop;
+                    self.* = probe;
+                }
             }
-            // Handler / validator functions and options are outside the subset.
-            if (self.word("handler") or self.word("validator") or self.word("options")) return error.UnsupportedStatement;
-            return error.Syntax;
+            item.name = try self.label();
+            if (item.action != .drop) item.value = try self.string();
+            if (out.count == option_capacity) return error.ProgramLimitExceeded;
+            out.items[out.count] = item;
+            out.count += 1;
+            if (!try self.takeSymbol(.comma)) break;
+        }
+        try self.expectSymbol(.rparen);
+    }
+
+    /// The rest of CREATE / ALTER / DROP USER MAPPING (after MAPPING).
+    fn userMapping(self: *Parser, form: enum { create, alter, drop }) Error!UserMapping {
+        var out: UserMapping = .{};
+        switch (form) {
+            .create => out.conditional = try self.ifNotExists(),
+            .drop => out.conditional = try self.ifExists(),
+            .alter => {},
+        }
+        try self.expect("for");
+        out.user = if (try self.take("user")) .{ .kind = .current_user } else try self.grantee();
+        try self.expect("server");
+        out.server = try self.ident();
+        if (form != .drop and self.word("options")) {
+            try self.genericOptions(&out.options, form == .alter);
+        } else if (form == .alter) return error.Syntax;
+        try self.finish();
+        return out;
+    }
+
+    /// The rest of ALTER FOREIGN DATA WRAPPER / SERVER / PUBLICATION /
+    /// SUBSCRIPTION name RENAME TO / OWNER TO, and of the wrapper's and
+    /// server's own forms (AlterFdwStmt, AlterForeignServerStmt).
+    fn alterForeign(self: *Parser, kind: AlterForeignKind) Error!AlterForeign {
+        var out: AlterForeign = .{ .kind = kind, .name = try self.ident() };
+        if (try self.take("rename")) {
+            try self.expect("to");
+            out.action = .rename;
+            out.new_name = try self.ident();
+        } else if (try self.take("owner")) {
+            try self.expect("to");
+            out.action = .owner;
+            out.owner = try self.grantee();
+            if (out.owner.kind == .public) return error.Syntax;
+        } else {
+            var any = false;
+            switch (kind) {
+                .fdw => any = try self.fdwFunctions(&out.handler, &out.validator),
+                .server => if (try self.take("version")) {
+                    out.has_version = true;
+                    if (self.current.kind == .word and self.current.isWord("NULL")) {
+                        try self.advance();
+                    } else out.version = try self.string();
+                    any = true;
+                },
+                else => return error.UnsupportedStatement,
+            }
+            if (self.word("options")) {
+                try self.genericOptions(&out.options, true);
+                out.has_options = true;
+                any = true;
+            }
+            if (!any) return error.Syntax;
         }
         try self.finish();
         return out;
@@ -3342,7 +3557,7 @@ const Parser = struct {
         try self.expect("data");
         try self.expect("wrapper");
         out.fdw = try self.ident();
-        if (self.word("options")) return error.UnsupportedStatement;
+        if (self.word("options")) try self.genericOptions(&out.options, false);
         try self.finish();
         return out;
     }
@@ -3518,7 +3733,7 @@ pub const Cursor = struct {
 /// Kinds whose objects own an OID (allocated from the database counter).
 pub fn ownsOid(kind: Kind) bool {
     return kind == .role or kind == .member or kind == .policy or kind == .fdw or kind == .server or kind == .publication or kind == .statistics or publicationMembership(kind) or userType(kind) or kind == .collation or
-        kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger or kind == .operator or kind == .amop or kind == .amproc;
+        kind == .user_mapping or kind == .domain_constraint or kind == .extension or ddlKind(kind) or kind == .event_trigger or kind == .operator or kind == .amop or kind == .amproc;
 }
 
 /// Kinds whose objects carry a unique name.
@@ -3651,6 +3866,23 @@ pub fn Objects(comptime config: types.Config) type {
                 return self.text[0..self.text_len];
             }
 
+            /// A server's srvversion (server_options: it ends where the
+            /// options begin; round 6).
+            pub fn serverVersionText(self: *const Object) []const u8 {
+                const end: usize = if (self.flags & server_options != 0) self.grant_flags else self.text_len;
+                return self.text[self.split..end];
+            }
+
+            /// fdwoptions / srvoptions / umoptions: `name=value` entries,
+            /// each NUL-terminated (empty: NULL).
+            pub fn optionEntries(self: *const Object) []const u8 {
+                return switch (self.kind) {
+                    .server => if (self.flags & server_options != 0) self.text[self.grant_flags..self.text_len] else "",
+                    .fdw, .user_mapping => self.textSlice(),
+                    else => "",
+                };
+            }
+
             pub fn usingText(self: *const Object) []const u8 {
                 return self.text[0..self.split];
             }
@@ -3706,7 +3938,7 @@ pub fn Objects(comptime config: types.Config) type {
         pub fn sameKey(a: *const Object, b: *const Object) bool {
             if (a.kind != b.kind) return false;
             return switch (a.kind) {
-                .role, .policy, .fdw, .server, .publication, .statistics => a.oid == b.oid,
+                .role, .policy, .fdw, .server, .publication, .statistics, .user_mapping => a.oid == b.oid,
                 .publication_table, .publication_schema => a.oid == b.oid and a.target == b.target and a.grantee == b.grantee,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => a.oid == b.oid and a.target == b.target,
                 .extension => a.oid == b.oid,
@@ -4298,6 +4530,7 @@ pub fn Objects(comptime config: types.Config) type {
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
+                raw == @intFromEnum(Kind.user_mapping) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);
@@ -4319,6 +4552,7 @@ pub fn Objects(comptime config: types.Config) type {
             const ok = switch (o.kind) {
                 .role, .fdw, .publication => o.oid != 0 and o.target == 0 and o.grantee == 0 and o.sub == 0,
                 .policy, .server => o.oid != 0 and o.grantee == 0 and o.sub == 0,
+                .user_mapping => o.oid >= first_oid and o.target != 0 and o.sub == 0,
                 .domain, .enum_type, .composite_type, .collation, .domain_constraint, .range_type, .multirange_type, .base_type => o.oid != 0 and o.target != 0 and o.grantee == 0 and o.sub == 0,
                 // B11 wave 7 (functions lane): oid, schema.
                 .extension => o.oid >= first_oid and o.target != 0 and o.grantee == 0 and o.sub == 0,
@@ -4449,9 +4683,15 @@ pub fn Objects(comptime config: types.Config) type {
                 .relation => !has_name and o.flags & ~(rls_enabled | rls_forced) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
                 .policy => has_name and o.flags & ~@as(u32, 0x7ff) == 0 and (o.flags & 0xff) <= 4 and o.grant_flags == 0 and o.role_count != 0 and o.owner == 0 and using_ok and check_ok,
                 .comment => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len != 0 and o.split == 0,
-                .fdw => has_name and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
-                .server => has_name and o.target != 0 and o.flags & ~(server_type | server_version) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.owner != 0 and
-                    (o.flags & server_type != 0 or o.split == 0) and (o.flags & server_version != 0 or o.split == o.text_len),
+                // fdwoptions in text, fdwvalidator in grant_flags (round 6).
+                .fdw => has_name and o.flags == 0 and o.role_count == 0 and o.split == 0 and o.owner != 0 and settingEntriesValid(o.textSlice()),
+                // srvtype, srvversion, then (server_options) srvoptions from
+                // grant_flags on.
+                .server => has_name and o.target != 0 and o.flags & ~(server_type | server_version | server_options) == 0 and o.role_count == 0 and o.owner != 0 and
+                    (o.flags & server_type != 0 or o.split == 0) and serverLayoutValid(&o),
+                // umuser in grantee (0 PUBLIC), umserver in target, umoptions in text.
+                .user_mapping => !has_name and o.target != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.owner == 0 and o.split == 0 and
+                    settingEntriesValid(o.textSlice()),
                 .publication => has_name and o.flags & ~@as(u32, 63) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
                 .statistics => has_name and o.flags != 0 and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.owner != 0 and o.split == o.text_len and o.text_len >= 2 and o.text_len <= statistics_columns,
@@ -4894,6 +5134,8 @@ pub fn Objects(comptime config: types.Config) type {
                     const existing = asObject(v);
                     if (sameKey(&existing, o)) return error.ChangeRecordConflict;
                     if (publicationMembership(o.kind) and v.kind == o.kind and v.target == o.target and v.grantee == o.grantee) return error.ChangeRecordConflict;
+                    // One user mapping per (server, user).
+                    if (o.kind == .user_mapping and v.kind == .user_mapping and v.target == o.target and v.grantee == o.grantee) return error.ChangeRecordConflict;
                     // One default ACL per (role, namespace, objtype).
                     if (o.kind == .default_acl and o.oid >= first_oid and v.kind == .default_acl and v.oid >= first_oid and
                         v.target == o.target and v.sub == o.sub and v.default_objtype == o.text[0]) return error.ChangeRecordConflict;
@@ -5048,6 +5290,10 @@ pub fn Objects(comptime config: types.Config) type {
                     },
                     .server => {
                         if (!self.liveOid(.fdw, target)) return error.ChangeRecordConflict;
+                    },
+                    .user_mapping => {
+                        if (!self.liveOid(.server, target)) return error.ChangeRecordConflict;
+                        if (grantee != public_role and !self.roleExists(grantee)) return error.ChangeRecordConflict;
                     },
                     .domain, .enum_type, .composite_type, .collation, .range_type, .multirange_type, .base_type => {
                         if ((target != 2200 and target < first_oid) or !ctx.objectSchemaLive(target)) return error.ChangeRecordConflict;
