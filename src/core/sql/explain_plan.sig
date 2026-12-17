@@ -1502,19 +1502,14 @@ pub fn Explain(comptime config: types.Config) type {
             }
         }
 
-        /// is_simple_subquery: no grouping, aggregation, windows, DISTINCT,
-        /// LIMIT, set operations, VALUES, functions, locking or LATERAL.
+        /// pull_up_subqueries never applies: the executor runs a FROM
+        /// subquery or view as its own block (exec sourceRows -> blockRows
+        /// -> run) and joins its rows, so EXPLAIN shows a Subquery Scan
+        /// over the block's own plan, never its tables in the parent join.
         fn flattenable(self: *const Self, s: *const B.Source) bool {
-            if (s.plan == none or s.plan >= max_plans or s.lateral or s.cte != B.no_cte or s.family) return false;
-            const c = self.plan(s.plan);
-            if (c.set_op != .none or c.values != none or c.function != ast.none) return false;
-            if (c.grouped or c.agg_count != 0 or c.window_count != 0 or c.distinct != .none) return false;
-            if (c.limit != 0xffffffffffffffff or c.offset != 0 or c.limit_expr != none or c.offset_expr != none) return false;
-            if (c.locking or c.source_count == 0 or c.set_call_count != 0 or c.general_join) return false;
-            if (c.dml != B.no_dml) return false;
-            for (c.sources[0..c.source_count]) |*cs| if (cs.view != null or cs.sequence != null or cs.sample_method != 0) return false;
-            if (c.source_count > 8) return false;
-            return true;
+            _ = self;
+            _ = s;
+            return false;
         }
 
         const Restrict = struct { ref: Ref, rel: u8, sel: f64 };
