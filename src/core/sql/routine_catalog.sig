@@ -284,50 +284,9 @@ const internal_routines = [_]Internal{
     .{ .symbol = "array_append", .body = "SELECT array_append($1, $2)" },
 };
 
-/// Functions of PostgreSQL's regression library (src/test/regress/regress.c)
-/// that its test files load with LANGUAGE C, as the SQL bodies doing what
-/// the C does. Stored as LANGUAGE internal symbols `regress.so:name`.
-const regress_prefix = "regress.so:";
-const regress_routines = [_]Internal{
-    // interpt_pp(path, path): the intersection point of the first segment
-    // pair (path order) that intersects, NULL when none does.
-    .{ .symbol = regress_prefix ++ "interpt_pp", .body = "SELECT s.l # t.l FROM " ++
-        "(SELECT a.n, lseg(a.p, b.p) AS l FROM (SELECT r.n, ('(' || r.m[1] || ')')::point AS p FROM regexp_matches($1::text, '\\(([^()]+)\\)', 'g') WITH ORDINALITY AS r(m, n)) a " ++
-        "JOIN (SELECT r.n, ('(' || r.m[1] || ')')::point AS p FROM regexp_matches($1::text, '\\(([^()]+)\\)', 'g') WITH ORDINALITY AS r(m, n)) b ON b.n = a.n + 1) s, " ++
-        "(SELECT a.n, lseg(a.p, b.p) AS l FROM (SELECT r.n, ('(' || r.m[1] || ')')::point AS p FROM regexp_matches($2::text, '\\(([^()]+)\\)', 'g') WITH ORDINALITY AS r(m, n)) a " ++
-        "JOIN (SELECT r.n, ('(' || r.m[1] || ')')::point AS p FROM regexp_matches($2::text, '\\(([^()]+)\\)', 'g') WITH ORDINALITY AS r(m, n)) b ON b.n = a.n + 1) t " ++
-        "WHERE s.l ?# t.l ORDER BY s.n, t.n LIMIT 1" },
-    // overpaid(emp): salary > 699.
-    .{ .symbol = regress_prefix ++ "overpaid", .body = "SELECT ($1).salary > 699" },
-    // reverse_name(name): the name's characters reversed.
-    .{ .symbol = regress_prefix ++ "reverse_name", .body = "SELECT reverse($1::text)::name" },
-    // test_canonicalize_path(text): src/port/path.c canonicalize_path:
-    // empty and "." components dropped, ".." removes the directory before
-    // it (ignored right after the root, kept while irreducible), "." when
-    // a relative path ends up empty.
-    .{ .symbol = regress_prefix ++ "test_canonicalize_path", .body = "WITH RECURSIVE c(n, x) AS (SELECT u.n, u.x FROM unnest(string_to_array($1, '/')) WITH ORDINALITY AS u(x, n)), " ++
-        "r(n, st) AS (SELECT 0::bigint, '{}'::text[] UNION ALL SELECT c.n, CASE WHEN c.x = '' OR c.x = '.' THEN r.st WHEN c.x <> '..' THEN r.st || c.x " ++
-        "WHEN cardinality(r.st) > 0 AND r.st[cardinality(r.st)] <> '..' THEN r.st[1:cardinality(r.st) - 1] WHEN left($1, 1) = '/' THEN r.st ELSE r.st || c.x END FROM r JOIN c ON c.n = r.n + 1) " ++
-        "SELECT CASE WHEN $1 = '' THEN '' WHEN left($1, 1) = '/' THEN '/' || array_to_string(r.st, '/') ELSE coalesce(nullif(array_to_string(r.st, '/'), ''), '.') END FROM r ORDER BY r.n DESC LIMIT 1" },
-};
-
-/// A LANGUAGE C function of the regression library: `file` is its object
-/// file (the library is regress plus the platform's suffix), `symbol` its
-/// link symbol. The internal symbol it runs as, or null (58P01 then).
-pub fn regressSymbol(file: []const u8, symbol: []const u8) ?[]const u8 {
-    const base = if (std.mem.lastIndexOfScalar(u8, file, '/')) |slash| file[slash + 1 ..] else file;
-    const stem = if (std.mem.indexOfScalar(u8, base, '.')) |dot| base[0..dot] else base;
-    if (!std.mem.eql(u8, stem, "regress")) return null;
-    for (regress_routines) |entry| if (std.mem.eql(u8, entry.symbol[regress_prefix.len..], symbol)) return entry.symbol;
-    return null;
-}
-
 /// The SQL body a LANGUAGE internal symbol runs as (null: unknown).
 pub fn internalBody(symbol: []const u8) ?[]const u8 {
     for (internal_routines) |entry| if (std.mem.eql(u8, entry.symbol, symbol)) return entry.body;
-    if (std.mem.startsWith(u8, symbol, regress_prefix)) {
-        for (regress_routines) |entry| if (std.mem.eql(u8, entry.symbol, symbol)) return entry.body;
-    }
     inline for (.{ "int2", "int4", "int8", "float4", "float8" }) |prefix| {
         if (symbol.len > prefix.len and std.mem.eql(u8, symbol[0..prefix.len], prefix)) {
             for (internal_operators) |entry| if (std.mem.eql(u8, entry.symbol, symbol[prefix.len..])) return entry.body;
