@@ -19,6 +19,7 @@ const value_module = @import("value.sig");
 const jsonb = @import("jsonb.sig");
 const strings = @import("functions_string.sig");
 const catalog_objects = @import("catalog_objects.sig");
+const messages = @import("messages.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -29,6 +30,9 @@ pub const SetFn = enum(u8) {
     jsonb_to_record, jsonb_to_recordset, json_to_record, json_to_recordset,
     jsonb_populate_record, jsonb_populate_recordset, json_populate_record, json_populate_recordset,
     string_to_table,
+    /// jsonb_populate_record_valid(anyelement, jsonb) -> boolean: whether
+    /// populate_record succeeds, its field errors caught softly.
+    jsonb_populate_record_valid,
     _,
 };
 
@@ -39,6 +43,7 @@ const names = [_][]const u8{
     "jsonb_to_record",      "jsonb_to_recordset",        "json_to_record",      "json_to_recordset",
     "jsonb_populate_record", "jsonb_populate_recordset", "json_populate_record", "json_populate_recordset",
     "string_to_table",
+    "jsonb_populate_record_valid",
 };
 
 pub fn lookup(name: []const u8) ?SetFn {
@@ -80,7 +85,7 @@ pub fn shape(f: SetFn) Shape {
 pub fn binary(f: SetFn) bool {
     return switch (f) {
         .jsonb_array_elements, .jsonb_array_elements_text, .jsonb_each, .jsonb_each_text, .jsonb_object_keys,
-        .jsonb_to_record, .jsonb_to_recordset, .jsonb_populate_record, .jsonb_populate_recordset => true,
+        .jsonb_to_record, .jsonb_to_recordset, .jsonb_populate_record, .jsonb_populate_recordset, .jsonb_populate_record_valid => true,
         else => false,
     };
 }
@@ -93,7 +98,7 @@ pub fn asText(f: SetFn) bool {
 /// Returns a set (proretset): to_record and populate_record return one row.
 pub fn returnsSet(f: SetFn) bool {
     return switch (f) {
-        .jsonb_to_record, .json_to_record, .jsonb_populate_record, .json_populate_record => false,
+        .jsonb_to_record, .json_to_record, .jsonb_populate_record, .json_populate_record, .jsonb_populate_record_valid => false,
         else => true,
     };
 }
@@ -104,7 +109,8 @@ pub fn valueType(f: SetFn) ast.Type {
     return if (binary(f)) .jsonb else .json;
 }
 
-/// pg_proc rows (catalog.sig): OIDs of PostgreSQL 18.
+/// pg_proc OIDs of PostgreSQL 18 (the functions before
+/// jsonb_populate_record_valid).
 pub const proc_oids = [_]u32{ 3219, 3465, 3255, 3256, 3208, 3932, 3258, 3259, 3931, 3957, 3490, 3491, 3204, 3205, 3209, 3475, 3960, 3961, 6160 };
 
 pub fn Rows(comptime config: types.Config, comptime E: type) type {
@@ -113,7 +119,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
     const J = Io.Documents;
     return struct {
         /// The output columns of a FROM call (excluding ORDINALITY).
-        pub const Columns = struct { tys: []const ast.Type, typmods: []const i32, names: []const V.Name, keys: []const []const u8 = &.{} };
+        pub const Columns = struct { tys: []const ast.Type, typmods: []const i32, names: []const V.Name, keys: []const []const u8 = &.{}, domains: []const u32 = &.{} };
         /// Receives each row's cells (valid during the call); false stops.
         pub const Sink = struct { context: *anyopaque, row: *const fn (*anyopaque, []const V.Cell) Error!bool };
 
@@ -219,11 +225,84 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 }
             };
             switch (shape(f)) {
-                .coldef, .composite => return error.UnsupportedStatement,
+                .coldef => return error.UnsupportedStatement,
+                .composite => return compositeValues(ctx, call, f, sink),
                 else => {},
             }
             var single: Single = .{ .sink = sink, .pairs = shape(f) == .key_value, .value_type = valueType(f) };
             return iterate(ctx, call, f, &single, Single.row);
+        }
+
+        /// json[b]_populate_record as an expression: its one value (sets
+        /// are expanded by exec's ProjectSet).
+        pub fn compositeValue(ctx: *const E.Context, call: *const ast.Node) Error!V.Cell {
+            const f = of(call);
+            if (returnsSet(f) or shape(f) != .composite) return error.UnsupportedStatement;
+            const Capture = struct {
+                context: *anyopaque,
+                row: *const fn (*anyopaque, *const V.Cell) Error!bool,
+                fn keep(raw: *anyopaque, cell: *const V.Cell) Error!bool {
+                    const slot: *V.Cell = @ptrCast(@alignCast(raw));
+                    slot.* = cell.*;
+                    return false;
+                }
+            };
+            var result: V.Cell = .null_value;
+            if (f == .jsonb_populate_record_valid) {
+                // Soft errors (populate_record_field's escontext): data
+                // exceptions and domain violations make it false.
+                compositeValues(ctx, call, f, Capture{ .context = &result, .row = Capture.keep }) catch |err| {
+                    if (messages.softInputState(err) == null) return err;
+                    if (ctx.session.report) |report| if (report.describes(err)) report.reset();
+                    return .{ .boolean = false };
+                };
+                return .{ .boolean = true };
+            }
+            try compositeValues(ctx, call, f, Capture{ .context = &result, .row = Capture.keep });
+            return result;
+        }
+
+        /// json[b]_populate_record[set] in a select list: each row as a
+        /// value of the base's composite type (populate_record's result).
+        fn compositeValues(ctx: *const E.Context, call: *const ast.Node, f: SetFn, sink: anytype) Error!void {
+            const oid: u32 = @intCast(@max(call.typmod, 0));
+            const layout = value_module.compositeLayout(ctx.session, oid) orelse return error.UndefinedObject;
+            var tys: [config.columns]ast.Type = undefined;
+            var typmods: [config.columns]i32 = undefined;
+            var field_names: [config.columns]V.Name = undefined;
+            var data_types: [config.columns]types.DataType = undefined;
+            var width: usize = 0;
+            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+            while (fields.next()) |field| : (width += 1) {
+                if (width == tys.len) return error.ColumnCapacity;
+                const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                tys[width] = typed.ty;
+                typmods[width] = typed.typmod;
+                field_names[width] = .{};
+                data_types[width] = types.dataTypeOf(typed.ty);
+            }
+            const Composite = struct {
+                sink: @TypeOf(sink),
+                ctx: *const E.Context,
+                oid: u32,
+                /// A domain over the composite type (the call's nominal).
+                domain: u32,
+                data_types: []const types.DataType,
+                typmods: []const i32,
+                fn row(raw: *anyopaque, cells: []const V.Cell) Error!bool {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    var out: V.Text = .{};
+                    var builder = try Io.recordBuilder(&out, self.oid, self.ctx.session);
+                    errdefer builder.discard();
+                    for (cells, 0..) |*cell, index| try builder.append(self.data_types[index], self.typmods[index], cell);
+                    try Io.finishRecord(&builder, self.ctx.session);
+                    const record: V.Cell = .{ .record = out };
+                    try value_module.checkDomain(self.ctx.session, self.domain, &record);
+                    return self.sink.row(self.sink.context, &record);
+                }
+            };
+            var composite: Composite = .{ .sink = sink, .ctx = ctx, .oid = oid, .domain = call.nominal, .data_types = data_types[0..width], .typmods = typmods[0..width] };
+            return recordRows(ctx, call, f, .{ .tys = tys[0..width], .typmods = typmods[0..width], .names = field_names[0..width] }, .{ .context = &composite, .row = Composite.row });
         }
 
         /// The value / key-value / name rows of every non-record SetFn.
@@ -357,6 +436,9 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             // composite type's field names (whatever aliases rename).
             var keys: [config.columns][]const u8 = undefined;
             for (columns.names[0..width], 0..) |*name, index| keys[index] = name.slice();
+            // Domain attributes: populate_record_field's domain_check on
+            // every field, found in the JSON or not.
+            var domains: [config.columns]u32 = @splat(0);
             if (populate) {
                 const oid: u32 = @intCast(@max(node(ctx, call.b).typmod, 0));
                 if (value_module.compositeLayout(ctx.session, oid)) |layout| {
@@ -365,10 +447,11 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     while (fields.next()) |field| : (index += 1) {
                         if (index == width) break;
                         keys[index] = field.name;
+                        domains[index] = field.domain;
                     }
                 }
             }
-            const matched: Columns = .{ .tys = columns.tys, .typmods = columns.typmods, .names = columns.names, .keys = keys[0..width] };
+            const matched: Columns = .{ .tys = columns.tys, .typmods = columns.typmods, .names = columns.names, .keys = keys[0..width], .domains = domains[0..width] };
             const set = returnsSet(f);
             if (document == .null_value) {
                 // to_record(NULL) is one row (of the base's values); a set
@@ -386,6 +469,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     if (tag != .object) return describe(ctx, error.InvalidParameterValue, "cannot call populate_composite on {s}", .{if (tag == .array) "an array" else "a scalar"});
                     try baseValues(ctx, &base, row[0..width], matched);
                     try fillBinary(ctx, bytes, 0, row[0..width], matched);
+                    try checkDomains(ctx, row[0..width], matched);
                     _ = try sink.row(sink.context, row[0..width]);
                     return;
                 }
@@ -396,6 +480,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     if (bytes[member.value] != @intFromEnum(jsonb.Tag.object)) return describe(ctx, error.InvalidParameterValue, "argument of {s} must be an array of objects", .{set_name});
                     try baseValues(ctx, &base, row[0..width], matched);
                     try fillBinary(ctx, bytes, member.value, row[0..width], matched);
+                    try checkDomains(ctx, row[0..width], matched);
                     if (!try sink.row(sink.context, row[0..width])) return;
                 }
                 return;
@@ -407,6 +492,7 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 if (root != .object) return describe(ctx, error.InvalidParameterValue, "cannot call populate_composite on {s}", .{if (root == .array) "an array" else "a scalar"});
                 try baseValues(ctx, &base, row[0..width], matched);
                 try fillText(ctx, text, items, row[0..width], matched);
+                try checkDomains(ctx, row[0..width], matched);
                 _ = try sink.row(sink.context, row[0..width]);
                 return;
             }
@@ -418,7 +504,17 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 const inner = try J.RawIterator.init(text[item.start..item.end], ctx.session.control, &root_inner);
                 try baseValues(ctx, &base, row[0..width], matched);
                 try fillText(ctx, text[item.start..item.end], inner, row[0..width], matched);
+                try checkDomains(ctx, row[0..width], matched);
                 if (!try sink.row(sink.context, row[0..width])) return;
+            }
+        }
+
+        /// CoerceToDomain on each domain attribute's value, in attribute
+        /// order (23502 / 23514 with the domain's messages).
+        fn checkDomains(ctx: *const E.Context, row: []const V.Cell, columns: Columns) Error!void {
+            for (columns.domains, 0..) |domain, index| {
+                if (domain == 0 or index >= row.len) continue;
+                try value_module.checkDomain(ctx.session, domain, &row[index]);
             }
         }
 
@@ -479,6 +575,10 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             var out: J.Text = .{ .bytes = &text.bytes };
             if (types.isArray(ty) and tag != .string) {
                 if (tag != .array) return expectedArray(ctx, key);
+                var dims: ArrayDims = .{};
+                try arrayShape(ctx, &dims, bytes, at, 1, key);
+                // makeMdArrayResult: a dimension of length 0 is an empty array.
+                if (dims.empty()) return fromText(ctx, "{}", ty, typmod);
                 var literal: ArrayLiteral = .{};
                 try binaryArrayLiteral(bytes, at, &literal);
                 return fromText(ctx, literal.slice(), ty, typmod);
@@ -508,6 +608,9 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                 if (first != '[') return expectedArray(ctx, key);
                 var buffer: J.Buffer = .{};
                 try J.rawToJsonb(text, start, end, &buffer, ctx.session.control);
+                var dims: ArrayDims = .{};
+                try arrayShape(ctx, &dims, buffer.bytes[0..buffer.len], 0, 1, key);
+                if (dims.empty()) return fromText(ctx, "{}", ty, typmod);
                 var literal: ArrayLiteral = .{};
                 try binaryArrayLiteral(buffer.bytes[0..buffer.len], 0, &literal);
                 return fromText(ctx, literal.slice(), ty, typmod);
@@ -515,6 +618,62 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             var out: J.Buffer = .{};
             _ = try J.rawText(text, start, end, &out, ctx.session.control);
             return fromText(ctx, out.bytes[0..out.len], ty, typmod);
+        }
+
+        /// PopulateArrayContext: dimensions found so far.
+        const ArrayDims = struct {
+            ndims: usize = 0,
+            dims: [7]i64 = @splat(-1),
+            sizes: [7]i64 = @splat(0),
+
+            fn empty(self: *const ArrayDims) bool {
+                if (self.sizes[0] == 0) return true;
+                for (self.dims[1..self.ndims]) |dim| if (dim == 0) return true;
+                return false;
+            }
+        };
+
+        /// populate_array_report_expected_array.
+        fn expectedArrayAt(ctx: *const E.Context, found: *const ArrayDims, ndim: usize, key: []const u8) Error {
+            if (ndim == 0) return expectedArray(ctx, key);
+            if (ctx.session.report) |report| {
+                var indices: [96]u8 = undefined;
+                var len: usize = 0;
+                for (found.sizes[0..ndim]) |size| {
+                    const written = std.fmt.bufPrint(indices[len..], "[{d}]", .{size}) catch break;
+                    len += written.len;
+                }
+                _ = report.begin(error.InvalidTextRepresentation).message("expected JSON array", .{}).hint("See the array element {s} of key \"{s}\".", .{ indices[0..len], key });
+            }
+            return error.InvalidTextRepresentation;
+        }
+
+        /// populate_array_dim_jsonb's shape checks (the elements are
+        /// converted from the array literal afterwards).
+        fn arrayShape(ctx: *const E.Context, found: *ArrayDims, bytes: []const u8, at: usize, ndim: usize, key: []const u8) Error!void {
+            if (ndim > 6) return error.ProgramLimitExceeded;
+            if (bytes[at] != @intFromEnum(jsonb.Tag.array)) return expectedArrayAt(ctx, found, ndim - 1, key);
+            var members = jsonb.Members.init(bytes, at);
+            var peek = members;
+            const first = peek.next();
+            if (found.ndims == 0 and (first == null or bytes[first.?.value] != @intFromEnum(jsonb.Tag.array))) found.ndims = ndim;
+            while (members.next()) |member| {
+                if (found.ndims > 0 and ndim >= found.ndims) {
+                    found.sizes[ndim - 1] += 1;
+                    continue;
+                }
+                try arrayShape(ctx, found, bytes, member.value, ndim + 1, key);
+                // populate_array_check_dimension.
+                const size = found.sizes[ndim];
+                if (found.dims[ndim] == -1) {
+                    found.dims[ndim] = size;
+                } else if (found.dims[ndim] != size) {
+                    if (ctx.session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("malformed JSON array", .{}).detail("Multidimensional arrays must have sub-arrays with matching dimensions.", .{});
+                    return error.InvalidTextRepresentation;
+                }
+                found.sizes[ndim] = 0;
+                found.sizes[ndim - 1] += 1;
+            }
         }
 
         const ArrayLiteral = struct {

@@ -1267,3 +1267,28 @@ pub fn timestampToDate(us: i64) i32 {
 pub fn fromUnixUs(unix_us: i64) i64 {
     return unix_us - unix_epoch_seconds * usecs_per_second;
 }
+
+/// map_sql_value_to_xml_value's XML Schema form of a timestamp (USE_XSD_DATES,
+/// whatever the DateStyle): ISO output with 'T' between date and time and an
+/// offset (`zone` non-null: TIMESTAMPTZ) as +hh:mm. `buffer` needs room for
+/// the three bytes an +hh offset grows by.
+pub fn formatXsdTimestamp(us: i64, zone: ?*const Zone, buffer: []u8) []const u8 {
+    const shown = formatTimestampStyle(us, zone, .{ .style = .iso }, buffer[0 .. buffer.len - 3]);
+    for (buffer[0..shown.len]) |*c| if (c.* == ' ') {
+        c.* = 'T';
+        break;
+    };
+    var len = shown.len;
+    if (zone != null and len >= 3 and (buffer[len - 3] == '+' or buffer[len - 3] == '-')) {
+        buffer[len] = ':';
+        buffer[len + 1] = '0';
+        buffer[len + 2] = '0';
+        len += 3;
+    }
+    return buffer[0..len];
+}
+
+/// The XML Schema date form (ISO, whatever the DateStyle).
+pub fn formatXsdDate(days: i32, buffer: []u8) []const u8 {
+    return formatDateStyle(days, .{ .style = .iso }, buffer);
+}

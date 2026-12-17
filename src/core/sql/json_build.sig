@@ -20,6 +20,7 @@ const types = @import("types.sig");
 const ast = @import("ast.sig");
 const value_module = @import("value.sig");
 const array_module = @import("array.sig");
+const temporal = @import("temporal.sig");
 const Error = types.Error;
 const Type = types.Type;
 
@@ -136,8 +137,17 @@ pub fn JsonBuild(comptime config: types.Config) type {
                     try out.byte('"');
                 },
                 .date, .timestamp, .timestamptz => {
+                    // JsonEncodeDateTime always writes ISO (USE_XSD_DATES),
+                    // whatever the session's DateStyle.
                     var buffer: [Io.format_bytes]u8 = undefined;
-                    try xsdDateTime(out, try Io.format(cell, false, session, &buffer));
+                    const iso: temporal.Style = .{ .style = .iso, .order = session.date_style.order };
+                    const text = switch (cell.*) {
+                        .date => |v| temporal.formatDateStyle(v, iso, &buffer),
+                        .timestamp => |v| temporal.formatTimestampStyle(v, null, iso, &buffer),
+                        .timestamptz => |v| temporal.formatTimestampStyle(v, &session.zone, iso, &buffer),
+                        else => try Io.format(cell, false, session, &buffer),
+                    };
+                    try xsdDateTime(out, text);
                 },
                 .json => try out.append(cell.text.slice()),
                 .jsonb => {

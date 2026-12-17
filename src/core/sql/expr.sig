@@ -32,6 +32,7 @@ const geometric = @import("geometric.sig");
 const xml_module = @import("xml.sig");
 const xml_eval = @import("xml_eval.sig");
 const json_eval = @import("json_eval.sig");
+const json_sets = @import("json_sets.sig");
 const regex_eval = @import("regex_eval.sig");
 const regex = @import("regex.sig");
 const unicode_case = @import("unicode_case.sig");
@@ -1870,7 +1871,7 @@ pub fn Eval(comptime config: types.Config) type {
                         var out: J.Buffer = .{};
                         if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
                         const selector: J.JsonSelector = if (right == .integer) .{ .index = right.integer } else .{ .field = right.text.slice() };
-                        if (!try J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control)) return .null_value;
+                        if (!(J.extractJsonControlled(left.text.slice(), selector, n.op == .arrow_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, left.text.slice()))) return .null_value;
                         return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
@@ -1884,7 +1885,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (node(ctx, n.a).ty == .json) {
                         var out: J.Buffer = .{};
                         if (Io.spillRegion(ctx.session)) |region| out.wide = region.available();
-                        if (!try J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control)) return .null_value;
+                        if (!(J.extractJsonControlled(left.text.slice(), .{ .path = right.text.slice() }, n.op == .path_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, left.text.slice()))) return .null_value;
                         return .{ .text = try extractedJson(ctx, &out) };
                     }
                     const bytes = left.jsonb.slice();
@@ -2422,7 +2423,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .regexp_match, .regexp_replace, .regexp_split_to_array, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => return regex_eval.RegexEval(config, @This()).call(ctx, n),
                 // A set-returning call reads the value exec is expanding.
                 // Set-returning calls are expanded by Exec.projectSets.
-                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode, .json_set_call => return error.UnsupportedStatement,
+                .json_set_call => return json_sets.Rows(config, @This()).compositeValue(ctx, n),
+                .regexp_matches, .regexp_split_to_table, .jsonb_path_query, .srf_series, .srf_unnest, .srf_subscripts, .srf_expandarray, .srf_aclexplode => return error.UnsupportedStatement,
                 .json_query_function => return json_eval.JsonEval(config, @This()).queryFunction(ctx, n),
                 .json_constructor => return json_eval.JsonEval(config, @This()).constructor(ctx, n),
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => return textSearchUtility(ctx, n),

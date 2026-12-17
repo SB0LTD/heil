@@ -379,6 +379,8 @@ pub const Symbol = enum {
     star_le,
     star_gt,
     star_ge,
+    // tsquery's prefix !! (tsquery_not; jsontext lane).
+    bang_bang,
 };
 
 pub const Token = struct {
@@ -855,6 +857,9 @@ pub const Tokenizer = struct {
             } else if (following == '~') blk: {
                 width = if (third == '*') 3 else 2;
                 break :blk if (third == '*') Symbol.not_regex_icase else Symbol.not_regex;
+            } else if (following == '!' and self.dialect == .postgres) blk: {
+                width = 2;
+                break :blk Symbol.bang_bang;
             } else return error.Syntax,
             '|' => if (following == '|') blk: {
                 width = 2;

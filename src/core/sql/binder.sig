@@ -3410,6 +3410,13 @@ pub fn Binder(comptime config: types.Config) type {
         /// The arguments and result of a JSON set-returning call or
         /// string_to_table (pg_proc signatures; not strict for NULL rows).
         fn typeJsonSetCall(context: *const Context, scope: *const Scope, n: *ast.Node, f: JS.SetFn) Error!void {
+            return typeJsonSetCallWith(context, scope, n, f, false);
+        }
+
+        /// `coldefs`: a FROM call with a column definition list, which
+        /// gives an anonymous record base (null::record, ROW(...)) its
+        /// row type.
+        fn typeJsonSetCallWith(context: *const Context, scope: *const Scope, n: *ast.Node, f: JS.SetFn, coldefs: bool) Error!void {
             if (n.star or n.distinct or n.c != none or n.order != none) return error.UndefinedFunction;
             if (n.window != none) return error.WindowingError;
             var count: usize = 0;
@@ -3428,13 +3435,27 @@ pub fn Binder(comptime config: types.Config) type {
                     if (count != 2) return error.UndefinedFunction;
                     const base = context.node(n.b);
                     if (base.ty == .unknown) return fail(context, error.TypeMismatch).message("could not determine polymorphic type because input has type unknown", .{}).raise();
+                    if (base.ty == .record and base.typmod <= 0 and coldefs) {
+                        const second = context.node(n.b).next;
+                        const second_ty = context.node(second).ty;
+                        if (second_ty != .unknown and !value.castable(second_ty, document, .implicit)) return error.UndefinedFunction;
+                        context.node(n.b).next = try convert(context, second, document, -1, .implicit);
+                        n.ty = .record;
+                        n.typmod = -1;
+                        n.constant = false;
+                        return;
+                    }
+                    if (base.ty == .record and base.typmod <= 0) return fail(context, error.UnsupportedStatement).message("could not determine row type for result of {s}", .{JS.nameOf(f)}).hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list.", .{}).raise();
                     if (base.ty != .record or base.typmod <= 0) return fail(context, error.TypeMismatch).message("first argument of {s} must be a row type", .{JS.nameOf(f)}).raise();
                     const second = context.node(n.b).next;
                     const second_ty = context.node(second).ty;
                     if (second_ty != .unknown and !value.castable(second_ty, document, .implicit)) return error.UndefinedFunction;
                     context.node(n.b).next = try convert(context, second, document, -1, .implicit);
-                    n.ty = .record;
+                    n.ty = if (f == .jsonb_populate_record_valid) .boolean else .record;
                     n.typmod = base.typmod;
+                    // A domain over a composite type: the result is the
+                    // domain (populate_record's anyelement), checked.
+                    n.nominal = if (base.nominal_array) 0 else base.nominal;
                 },
                 else => {
                     if (f == .string_to_table) {
@@ -3465,7 +3486,8 @@ pub fn Binder(comptime config: types.Config) type {
             p.series = .json_set;
             p.ordinality = item.ordinality;
             const typed_aliases = item.column_aliases != none and context.node(item.column_aliases).boolean;
-            if (typed_aliases and JS.shape(f) != .coldef) {
+            const anonymous = JS.shape(f) == .composite and call.typmod <= 0;
+            if (typed_aliases and JS.shape(f) != .coldef and !anonymous) {
                 if (JS.shape(f) == .composite) return fail(context, error.Syntax).message("a column definition list is redundant for a function returning a named composite type", .{}).raise();
                 return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
             }
@@ -3484,7 +3506,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try jsonSetColumn(context, p, 1, literalName("value"), JS.valueType(f), -1);
                     column = 2;
                 },
-                .coldef => {
+                .composite, .coldef => if (JS.shape(f) == .coldef or anonymous) {
                     if (!typed_aliases) return fail(context, error.Syntax).message("a column definition list is required for functions returning \"record\"", .{}).raise();
                     var alias = item.column_aliases;
                     while (alias != none) : (alias = context.node(alias).next) {
@@ -3493,8 +3515,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try jsonSetColumn(context, p, column, toName(context, entry.name), entry.cast_type, entry.typmod);
                         column += 1;
                     }
-                },
-                .composite => {
+                } else {
                     const oid: u32 = @intCast(call.typmod);
                     var fields = rowFields(context, oid) orelse return error.UndefinedObject;
                     while (fields.next()) |field| : (column += 1) {
@@ -3706,6 +3727,20 @@ pub fn Binder(comptime config: types.Config) type {
                     finishBuiltin(context, n, args[0..count], .json, true);
                 },
                 .getdatabaseencoding => return builtinSignature(context, n, args[0..count], &[_]T{}, .name),
+                .ts_headline => return typeHeadline(context, n, args[0..count]),
+                // ts_rewrite(tsquery, tsquery, tsquery) | (tsquery, text):
+                // the query form runs SQL (VOLATILE).
+                .ts_rewrite => {
+                    if (count == 3) return builtinSignature(context, n, args[0..3], &[_]T{ .tsquery, .tsquery, .tsquery }, .tsquery);
+                    if (count != 2) return error.UndefinedFunction;
+                    n.func = .builtin_volatile;
+                    return builtinSignature(context, n, args[0..2], &[_]T{ .tsquery, .text }, .tsquery);
+                },
+                .pg_column_size => {
+                    if (count != 1) return error.UndefinedFunction;
+                    if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
+                    finishBuiltin(context, n, args[0..1], .int4, true);
+                },
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
@@ -4728,6 +4763,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (try selectSetBuiltin(context, scope, n)) return;
             const unqualified = n.qualifier.len == 0 and n.func != .routine;
             typeFunctionCall(context, scope, n) catch |err| {
+                // `typename('literal')` (func_get_detail's FUNCDETAIL_COERCION):
+                // one untyped literal argument of a function named like a
+                // built-in type is that type's input.
+                if (err == error.UndefinedFunction and try functionStyleCast(context, scope, n)) return;
                 // No built-in takes these arguments: a user function of the
                 // name may (PostgreSQL's candidates span every schema).
                 const builtin = unqualified and n.func != .none and n.func != .routine;
@@ -4744,6 +4783,69 @@ pub fn Binder(comptime config: types.Config) type {
             };
             try catalogPlacement(context, n);
             try setReturningCall(context, scope, n);
+        }
+
+        /// ts_headline([regconfig,] document, tsquery [, options]): the
+        /// document is text, json or jsonb (an untyped literal is text);
+        /// a configuration is an untyped literal, checked now when
+        /// constant; without one the call reads default_text_search_config
+        /// (STABLE).
+        fn typeHeadline(context: *const Context, n: *ast.Node, args: []u16) Error!void {
+            const T = ast.Type;
+            if (args.len < 2 or args.len > 4) return error.UndefinedFunction;
+            const with_config = args.len == 4 or (args.len == 3 and context.node(args[1]).ty != .tsquery);
+            var params: [4]T = undefined;
+            var used: usize = 0;
+            if (with_config) {
+                const config_node = context.node(args[0]);
+                if (config_node.ty != .unknown) return error.UndefinedFunction;
+                if (config_node.kind == .text_literal) _ = try Io.TextSearch.configByName(E.literalText(context.source, config_node.text).slice());
+                params[0] = .text;
+                used = 1;
+            }
+            const doc_ty = context.node(args[used]).ty;
+            const document: T = if (doc_ty == .json or doc_ty == .jsonb) doc_ty else .text;
+            params[used] = document;
+            params[used + 1] = .tsquery;
+            used += 2;
+            if (used < args.len) {
+                params[used] = .text;
+                used += 1;
+            }
+            if (used != args.len) return error.UndefinedFunction;
+            try builtinSignature(context, n, args, params[0..used], document);
+            if (!with_config) {
+                n.func = .builtin_stable;
+                n.integer |= FB.default_config_flag;
+                n.constant = false;
+            }
+        }
+
+        /// `tsquery('a & b')`: a call of a type's name with one untyped
+        /// literal is a coercion of the literal (PostgreSQL's
+        /// func_get_detail). Only when no function of the name matched.
+        fn functionStyleCast(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            if (n.kind != .function or n.window != none or n.within_group or n.order != none or n.distinct or n.star or n.c != none) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            if (n.b == none or context.node(n.b).next != none) return false;
+            const arg = context.node(n.b);
+            if (arg.kind != .text_literal) return false;
+            const name = toName(context, n.name);
+            const data_type = types.typeByCatalogName(name.slice()) orelse return false;
+            const target = types.typeOfData(data_type);
+            if (target == .unknown or target == .record) return false;
+            if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+            const literal = n.b;
+            arg.ty = .unknown;
+            n.kind = .cast;
+            n.func = .none;
+            n.cast_type = target;
+            n.typmod = -1;
+            n.a = literal;
+            n.b = none;
+            const id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
+            try typeExpr(context, scope, id);
+            return true;
         }
 
         /// A user set-returning call outside FROM: only one select-list
@@ -4894,7 +4996,9 @@ pub fn Binder(comptime config: types.Config) type {
                     // A select-list set-returning call (ProjectSet); the
                     // record-returning forms belong in FROM.
                     try typeJsonSetCall(context, scope, n, f);
-                    if (!JS.returnsSet(f) or JS.shape(f) == .coldef or JS.shape(f) == .composite) return error.UnsupportedStatement;
+                    // json[b]_populate_record: one value of the base's type.
+                    if (!JS.returnsSet(f) and JS.shape(f) == .composite) return;
+                    if (!JS.returnsSet(f) or JS.shape(f) == .coldef) return error.UnsupportedStatement;
                     const seen = scope.set_calls orelse return error.UnsupportedStatement;
                     seen.* +|= 1;
                     return;
@@ -5673,6 +5777,18 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// The source offset of a literal or column reference (0: not
+        /// known), for errors pointing at an expression.
+        fn literalOffset(context: *const Context, id: u16) usize {
+            if (id == none) return 0;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .int_literal, .decimal_literal, .text_literal => if (n.text.end > n.text.start) n.text.start - @intFromBool(n.kind == .text_literal and n.text.start != 0 and context.source[n.text.start - 1] == '\'') else 0,
+                .column => if (n.qualifier.len != 0) identStart(n.qualifier) else identStart(n.name),
+                else => 0,
+            };
+        }
+
         /// SQL/XML publishing: XMLCONCAT arguments are xml (untyped ones
         /// read as xml; others 42804), XMLCOMMENT text, XMLPI content text,
         /// XMLROOT (xml, text); attribute names of one element are unique
@@ -5684,7 +5800,12 @@ pub fn Binder(comptime config: types.Config) type {
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) {
                         if (context.node(item).ty == .unknown) try coerce(context, item, .xml);
-                        if (context.node(item).ty != .xml) return error.TypeMismatch;
+                        const ty = context.node(item).ty;
+                        if (ty != .xml) {
+                            const builder = fail(context, error.TypeMismatch).message("argument of XMLCONCAT must be type xml, not type {s}", .{types.sqlTypeName(types.dataTypeOf(ty))});
+                            const at = literalOffset(context, item);
+                            return (if (at != 0) builder.position(at) else builder).raise();
+                        }
                     }
                 },
                 .xmlcomment => try bindSignature(context, n, &[_]ast.Type{.text}, .xml, true),
@@ -5706,13 +5827,31 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
                 .xmlelement, .xmlforest => {
+                    // Unnamed values must be column references.
+                    var named = if (n.func == .xmlelement) context.node(n.b).next else n.b;
+                    const named_count: usize = if (n.func == .xmlelement) @intCast(n.integer) else std.math.maxInt(usize);
+                    var seen: usize = 0;
+                    while (named != none and seen < named_count) : (seen += 1) {
+                        const attribute = context.node(named);
+                        if (attribute.kind == .function and attribute.func == .xml_attribute and attribute.name.len == 0) {
+                            const builder = fail(context, error.Syntax).message("unnamed XML {s} value must be a column reference", .{if (n.func == .xmlelement) "attribute" else "element"});
+                            const at = literalOffset(context, attribute.b);
+                            return (if (at != 0) builder.position(at) else builder).raise();
+                        }
+                        named = attribute.next;
+                    }
                     // Unique attribute names (XMLELEMENT only).
                     const attributes: usize = if (n.func == .xmlelement) @intCast(n.integer) else 0;
                     var outer = if (n.func == .xmlelement) context.node(n.b).next else none;
                     for (0..attributes) |index| {
                         var inner = context.node(outer).next;
                         for (index + 1..attributes) |_| {
-                            if (types.same(toName(context, context.node(outer).name).slice(), toName(context, context.node(inner).name).slice())) return error.Syntax;
+                            const name = toName(context, context.node(outer).name);
+                            if (types.same(name.slice(), toName(context, context.node(inner).name).slice())) {
+                                const builder = fail(context, error.Syntax).message("XML attribute name \"{s}\" appears more than once", .{name.slice()});
+                                const at = literalOffset(context, context.node(inner).b);
+                                return (if (at != 0) builder.position(at) else builder).raise();
+                            }
                             inner = context.node(inner).next;
                         }
                         outer = context.node(outer).next;
@@ -6219,11 +6358,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (base_ty == .jsonb) {
                         // jsonb[...] (jsonb_subscript_fetch): integer
                         // subscripts stay int4, the others are text.
-                        if (array_module.Subscripts.decode(n.integer).slice()) return error.TypeMismatch;
+                        if (array_module.Subscripts.decode(n.integer).slice()) return fail(context, error.TypeMismatch).message("jsonb subscript does not support slices", .{}).raise();
                         var link = &context.node(n.b).next;
                         while (link.* != none) {
                             const id = link.*;
                             const after = context.node(id).next;
+                            const sub_ty = context.node(id).ty;
+                            if (!value.integral(sub_ty) and sub_ty != .unknown and !value.castable(sub_ty, .text, .implicit))
+                                return fail(context, error.TypeMismatch).message("subscript type {s} is not supported", .{typeDisplayName(sub_ty)}).hint("jsonb subscript must be coercible to either integer or text.", .{}).raise();
                             const subscript = if (value.integral(context.node(id).ty)) try convert(context, id, .int4, -1, .implicit) else try convert(context, id, .text, -1, .implicit);
                             if (context.node(subscript).ty != .int4 and context.node(subscript).ty != .text) return error.TypeMismatch;
                             link.* = subscript;
@@ -6264,6 +6406,22 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_any => {
                     var left = n.b;
                     var right = context.node(left).next;
+                    // `v @@ ANY / ALL (tsquery[])` (and tsquery @@ tsvector[]).
+                    if (n.symmetric) {
+                        if (n.op != .path_match) return error.UndefinedFunction;
+                        const left_ty = context.node(left).ty;
+                        const element_ty: ast.Type = if (left_ty == .tsquery) .tsvector else .tsquery;
+                        if (left_ty != .tsvector and left_ty != .tsquery) {
+                            if (left_ty != .unknown) return error.UndefinedFunction;
+                            try coerce(context, left, .tsvector);
+                        }
+                        if (context.node(right).ty == .unknown) try coerce(context, right, types.arrayType(element_ty) orelse return error.UndefinedFunction);
+                        if (context.node(right).ty != (types.arrayType(element_ty) orelse return error.UndefinedFunction)) return error.UndefinedFunction;
+                        n.op = .text_match;
+                        n.ty = .boolean;
+                        n.constant = isConstant(context, left) and isConstant(context, right);
+                        return;
+                    }
                     if (context.node(right).ty == .unknown) {
                         const left_ty = context.node(left).ty;
                         try coerce(context, right, types.arrayType(if (left_ty == .unknown) .text else left_ty) orelse return error.UndefinedFunction);
@@ -6435,7 +6593,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn typeJsonbAssignment(context: *const Context, n: *ast.Node) Error!void {
             const base = n.b;
             const layout = array_module.Subscripts.decode(n.integer);
-            if (layout.slice()) return error.TypeMismatch;
+            if (layout.slice()) return fail(context, error.TypeMismatch).message("jsonb subscript does not support slices", .{}).raise();
             const assigned = context.node(base).next;
             const rest = context.node(assigned).next;
             context.node(assigned).next = none;
@@ -8283,6 +8441,18 @@ pub fn Binder(comptime config: types.Config) type {
                         n.constant = isConstant(context, n.a);
                         return;
                     }
+                    // !! tsquery: tsquery_not(tsquery).
+                    if (n.op == .tsquery_not) {
+                        if (ty != .tsquery and ty != .unknown) return error.UndefinedFunction;
+                        try coerce(context, n.a, .tsquery);
+                        const operand = n.a;
+                        n.kind = .function;
+                        n.func = .builtin_immutable;
+                        n.integer = @intFromEnum(FB.Fn.tsquery_not);
+                        n.a = none;
+                        finishBuiltin(context, n, &.{operand}, .tsquery, true);
+                        return;
+                    }
                     if (ty == .unknown) return error.AmbiguousFunction;
                     if (try extUnary(context, n)) return;
                     if (try geometryUnary(context, n)) return;
@@ -8380,6 +8550,7 @@ pub fn Binder(comptime config: types.Config) type {
                         // Geometric only (geometryOperator above).
                         .below, .above, .strict_below, .strict_above, .over_below, .over_above, .intersects, .horizontal, .perpendicular, .parallel, .closest, .length => return error.UndefinedFunction,
                         .neg, .pos, .bit_not => unreachable,
+                        .tsquery_not => return error.UndefinedFunction,
                     }
                 },
                 .and_op, .or_op => {
@@ -14860,6 +15031,7 @@ pub fn Binder(comptime config: types.Config) type {
             const id = try newPlan(context);
             var inner: Scope = .{ .parent = scope, .plan = id, .ctes = env };
             const table = context.node(item.function);
+            if (table.integer & 4 != 0) return fail(context, error.Syntax).message("invalid ON ERROR behavior", .{}).detail("Only EMPTY [ ARRAY ] or ERROR is allowed in the top-level ON ERROR clause.", .{}).position(@intCast(@max(table.typmod, 0))).raise();
             try typeExpr(context, &inner, table.a);
             switch (context.node(table.a).ty) {
                 .jsonb => {},
@@ -14884,6 +15056,35 @@ pub fn Binder(comptime config: types.Config) type {
         /// The members of one JSON_TABLE level: PASSING values, path names,
         /// columns (flattened depth first into the plan's output) and NESTED
         /// levels. Column and path names share one namespace (42712).
+        const JsonBehaviorTarget = enum { scalar, formatted, exists };
+
+        /// transformJsonBehavior's 42601 "invalid ON EMPTY / ON ERROR
+        /// behavior" (for a JSON_TABLE column: "... for column"), at the
+        /// behavior, with the behaviors the target allows.
+        noinline fn invalidJsonBehavior(context: *const Context, on_error: bool, column: ?ast.Ident, target: JsonBehaviorTarget, function_name: []const u8, at: u32) Error {
+            const clause = if (on_error) "ON ERROR" else "ON EMPTY";
+            const allowed = switch (target) {
+                .scalar => "ERROR, NULL, or DEFAULT expression",
+                .formatted => "ERROR, NULL, EMPTY ARRAY, EMPTY OBJECT, or DEFAULT expression",
+                .exists => "ERROR, TRUE, FALSE, or UNKNOWN",
+            };
+            const builder = if (column) |name|
+                fail(context, error.Syntax).message("invalid {s} behavior for column \"{s}\"", .{ clause, toName(context, name).slice() })
+                    .detail("Only {s} is allowed in {s} for {s}.", .{ allowed, clause, switch (target) {
+                    .scalar => "scalar columns",
+                    .formatted => "formatted columns",
+                    .exists => "EXISTS columns",
+                } })
+            else
+                fail(context, error.Syntax).message("invalid {s} behavior", .{clause}).detail("Only {s} is allowed in {s} for {s}.", .{ allowed, clause, function_name });
+            return builder.position(at).raise();
+        }
+
+        /// CheckDuplicateColumnOrPathNames' 42710 at the later name.
+        noinline fn duplicateJsonTableName(context: *const Context, ident: ast.Ident) Error {
+            return fail(context, error.DuplicateAlias).message("duplicate JSON_TABLE column or path name: {s}", .{toName(context, ident).slice()}).position(identStart(ident)).raise();
+        }
+
         fn bindJsonTableMembers(context: *const Context, inner: *Scope, p: *Plan, first: u16, count: *usize, path_names: []V.Name, path_name_count: *usize, depth: usize) Error!void {
             var entry = first;
             while (entry != none) : (entry = context.node(entry).next) {
@@ -14897,8 +15098,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (n.func == .json_table_path_name or n.func == .json_table_nested) {
                     if (n.name.len != 0) {
                         const path_name = toName(context, n.name);
-                        for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
-                        for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return error.DuplicateAlias;
+                        for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return duplicateJsonTableName(context, n.name);
+                        for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), path_name.slice())) return duplicateJsonTableName(context, n.name);
                         if (path_name_count.* == path_names.len) return overList(context, "named paths in one JSON_TABLE", path_names.len, error.StatementTooComplex);
                         path_names[path_name_count.*] = path_name;
                         path_name_count.* += 1;
@@ -14912,25 +15113,27 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (count.* == config.columns) return over(context, .columns, error.ColumnCapacity);
                 const name = toName(context, n.name);
-                for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
-                for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), name.slice())) return error.DuplicateAlias;
+                for (p.names[0..count.*]) |previous| if (types.same(previous.slice(), name.slice())) return duplicateJsonTableName(context, n.name);
+                for (path_names[0..path_name_count.*]) |previous| if (types.same(previous.slice(), name.slice())) return duplicateJsonTableName(context, n.name);
                 const spec = ast.JsonTableColumn.decode(n.integer);
                 const B = ast.JsonTableColumn.Behavior;
+                // A domain-typed column (its value type, the domain checked).
+                if (n.star and spec.kind != .ordinality) try bindJsonReturningUserType(context, n);
                 switch (spec.kind) {
                     .ordinality => {},
                     .exists => {
                         if (spec.on_empty != .unspecified) return error.Syntax;
                         switch (spec.on_error) {
                             .unspecified, .error_value, .true_value, .false_value, .unknown => {},
-                            else => return error.Syntax,
+                            else => return invalidJsonBehavior(context, true, n.name, .exists, "", spec.on_error_at),
                         }
                     },
                     .regular => {
                         const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or n.cast_type == .json or n.cast_type == .jsonb;
-                        for ([_]B{ spec.on_empty, spec.on_error }) |behavior| switch (behavior) {
+                        for ([_]B{ spec.on_empty, spec.on_error }, 0..) |behavior, at| switch (behavior) {
                             .unspecified, .null_value, .error_value, .default_value => {},
-                            .empty_array, .empty_object => if (!formatted) return error.Syntax,
-                            else => return error.Syntax,
+                            .empty_array, .empty_object => if (!formatted) return invalidJsonBehavior(context, at == 1, n.name, .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
+                            else => return invalidJsonBehavior(context, at == 1, n.name, if (formatted) .formatted else .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
                         };
                         if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return error.Syntax;
                     },
@@ -15138,13 +15341,50 @@ pub fn Binder(comptime config: types.Config) type {
         /// text for JSON_SERIALIZE).
         fn bindJsonConstructor(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             if (context.dialect != .postgres) return error.UndefinedFunction;
+            // RETURNING ... FORMAT JSON ENCODING (transformJsonOutput /
+            // makeJsonEncoding).
+            const flags_word: u64 = @bitCast(n.integer);
+            if (n.integer & 384 != 0) {
+                const at: usize = @intCast(flags_word >> 32);
+                if (n.integer & 128 != 0) return fail(context, error.UnsupportedStatement).message("unsupported JSON encoding", .{}).hint("Only UTF8 JSON encoding is supported.", .{}).position(at).raise();
+                var name_buffer: [64]u8 = undefined;
+                var length: usize = 0;
+                while (at + length < context.source.len and length < name_buffer.len) : (length += 1) {
+                    const byte = context.source[at + length];
+                    if (!std.ascii.isAlphanumeric(byte) and byte != '_') break;
+                    name_buffer[length] = std.ascii.toLower(byte);
+                }
+                return fail(context, error.InvalidParameterValue).message("unrecognized JSON encoding: {s}", .{name_buffer[0..length]}).position(at).raise();
+            }
             var item = n.b;
             while (item != none) : (item = context.node(item).next) {
+                const entry = context.node(item);
+                // value FORMAT JSON [ENCODING ...] (transformJsonValueExpr).
+                if (entry.kind == .cast and entry.cast_type == .json and !entry.domain_cast and entry.integer & 1 != 0) {
+                    const word: u64 = @bitCast(entry.integer);
+                    const at: usize = @intCast(word >> 8);
+                    // The value's type as written (a cast or a constructor's
+                    // RETURNING type); other values are checked by the cast.
+                    const value_node = context.node(entry.a);
+                    const inner: ast.Type = if (value_node.kind == .cast and !value_node.domain_cast and value_node.name.len == 0)
+                        value_node.cast_type
+                    else if (value_node.kind == .function and value_node.func == .json_constructor)
+                        value_node.cast_type
+                    else
+                        .unknown;
+                    if (entry.integer & 2 != 0 and inner != .bytea) return fail(context, error.InvalidParameterValue).message("JSON ENCODING clause is only allowed for bytea input type", .{}).position(at).raise();
+                    switch (inner) {
+                        .unknown, .text, .varchar, .bpchar, .name, .json, .jsonb, .bytea => {},
+                        else => return fail(context, error.TypeMismatch).message("cannot use non-string types with explicit FORMAT JSON clause", .{}).position(at).raise(),
+                    }
+                    entry.integer = 0;
+                }
                 try typeExpr(context, scope, item);
                 if (context.node(item).ty == .unknown) try coerce(context, item, .text);
             }
+            n.integer &= 0xff;
             switch (n.cast_type) {
-                .json, .jsonb, .text, .varchar, .bpchar => {},
+                .json, .jsonb, .text, .varchar, .bpchar, .bytea => {},
                 else => return error.CannotCoerce,
             }
             if (n.integer & 16 != 0) {
@@ -15192,20 +15432,26 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.node(column.a).ty != .jsonpath and !value.stringType(context.node(column.a).ty)) return error.UndefinedFunction;
             const spec = ast.JsonTableColumn.decode(column.integer);
             const B = ast.JsonTableColumn.Behavior;
+            const function_name: []const u8 = switch (n.integer) {
+                0 => "JSON_EXISTS()",
+                1 => "JSON_VALUE()",
+                else => "JSON_QUERY()",
+            };
             if (spec.kind == .exists) {
                 if (spec.on_empty != .unspecified) return error.Syntax;
                 switch (spec.on_error) {
                     .unspecified, .error_value, .true_value, .false_value, .unknown => {},
-                    else => return error.Syntax,
+                    else => return invalidJsonBehavior(context, true, null, .exists, function_name, spec.on_error_at),
                 }
             } else {
-                for ([_]B{ spec.on_empty, spec.on_error }) |behavior| switch (behavior) {
+                for ([_]B{ spec.on_empty, spec.on_error }, 0..) |behavior, at| switch (behavior) {
                     .unspecified, .null_value, .error_value, .default_value => {},
-                    .empty_array, .empty_object => if (n.integer != 2) return error.Syntax,
-                    else => return error.Syntax,
+                    .empty_array, .empty_object => if (n.integer != 2) return invalidJsonBehavior(context, at == 1, null, .scalar, function_name, if (at == 1) spec.on_error_at else spec.on_empty_at),
+                    else => return invalidJsonBehavior(context, at == 1, null, if (n.integer == 2) .formatted else .scalar, function_name, if (at == 1) spec.on_error_at else spec.on_empty_at),
                 };
                 if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return error.Syntax;
             }
+            if (column.star) try bindJsonReturningUserType(context, column);
             const ty = column.cast_type;
             const typmod = column.typmod;
             for ([_]*u16{ &column.b, &column.c }) |slot| if (slot.* != none) {
@@ -15214,7 +15460,30 @@ pub fn Binder(comptime config: types.Config) type {
             };
             n.ty = ty;
             n.typmod = typmod;
+            n.nominal = column.nominal;
             n.constant = false;
+        }
+
+        /// JSON_VALUE / JSON_QUERY ... RETURNING a user type
+        /// (transformJsonOutput): a domain is its value type with the
+        /// domain as `nominal` (results and ON EMPTY / ON ERROR values are
+        /// coerced to it); pseudo-types are 0A000.
+        fn bindJsonReturningUserType(context: *const Context, column: *ast.Node) Error!void {
+            const name = toName(context, column.qualifier);
+            for ([_][]const u8{ "record", "anyarray", "anyelement", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange", "void", "trigger", "event_trigger", "internal", "cstring", "language_handler", "fdw_handler", "table_am_handler", "index_am_handler", "tsm_handler", "unknown" }) |pseudo| {
+                if (types.same(name.slice(), pseudo)) return fail(context, error.UnsupportedStatement).message("returning pseudo-types is not supported in SQL/JSON functions", .{}).raise();
+            }
+            const index = (try userTypeLookup(context, column.qualifier, .{}, .domain, true)) orelse {
+                if (try userTypeLookup(context, column.qualifier, .{}, .enum_type, false) != null or
+                    try userTypeLookup(context, column.qualifier, .{}, .composite_type, false) != null) return error.UnsupportedStatement;
+                return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).raise();
+            };
+            const object = &compositeCatalog(context).?.items[index];
+            const info = object.domain;
+            if (info.version == 1 or info.base == .record or info.base == .unknown) return error.UnsupportedStatement;
+            column.cast_type = info.base;
+            column.typmod = info.typmod;
+            column.nominal = object.oid;
         }
 
         fn partitionAncestorsName(context: *const Context, name: ast.Ident, schema: ?ast.Ident) bool {
@@ -15323,20 +15592,20 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted: usize = switch (which) {
                 .token_type => 1,
                 .parse => 2,
-                .debug => if (count == 1) 1 else 2,
+                .debug, .stat => if (count == 1) 1 else 2,
             };
             if (count != wanted) return error.UndefinedFunction;
             for (args[0..count], 0..) |id, index| {
                 const ty = context.node(id).ty;
                 // The parser may be named or given by OID.
-                const target: ast.Type = if (index == 0 and which != .debug and (ty == .oid or ty == .int4 or ty == .int8)) .oid else .text;
+                const target: ast.Type = if (index == 0 and which != .debug and which != .stat and (ty == .oid or ty == .int4 or ty == .int8)) .oid else .text;
                 if (ty != .unknown and !value.castable(ty, target, .implicit)) return error.UndefinedFunction;
                 args[index] = try convert(context, id, target, -1, .implicit);
             }
             call.b = args[0];
             for (args[0..count], 0..) |id, index| context.node(id).next = if (index + 1 < count) args[index + 1] else none;
             call.integer = @intFromEnum(which);
-            call.ty = if (which == .debug) .text else .int4;
+            call.ty = if (which == .debug or which == .stat) .text else .int4;
             return call.ty;
         }
 
@@ -15403,7 +15672,7 @@ pub fn Binder(comptime config: types.Config) type {
             {
                 // JSON set-returning functions (B11 wave 7, functions lane).
                 const f = JS.lookup(name.slice()).?;
-                try typeJsonSetCall(context, &inner, call, f);
+                try typeJsonSetCallWith(context, &inner, call, f, item.column_aliases != none and context.node(item.column_aliases).boolean);
                 return bindJsonSetFrom(context, id, item, call, f, name);
             } else if (context.dialect == .postgres and !call.name.quoted and text_search_module.setFunctionByName(name.slice()) != null and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
@@ -15505,11 +15774,13 @@ pub fn Binder(comptime config: types.Config) type {
                     .token_type => &.{ "tokid", "alias", "description" },
                     .parse => &.{ "tokid", "token" },
                     .debug => &.{ "alias", "description", "token", "dictionaries", "dictionary", "lexemes" },
+                    .stat => &.{ "word", "ndoc", "nentry" },
                 };
                 const column_types: []const ast.Type = switch (which) {
                     .token_type => &.{ .int4, .text, .text },
                     .parse => &.{ .int4, .text },
                     .debug => &.{ .text, .text, .text, text_array, .text, text_array },
+                    .stat => &.{ .text, .int4, .int4 },
                 };
                 try roomColumns(context, p, names.len);
                 for (0..names.len) |column| {
@@ -15681,6 +15952,12 @@ pub fn Binder(comptime config: types.Config) type {
             var given: usize = 0;
             var alias = item.column_aliases;
             while (alias != none) : (alias = context.node(alias).next) given += 1;
+            // A JSON_TABLE / XMLTABLE call: the function's own wording.
+            if (item.function != none) {
+                const call = context.node(item.function);
+                if (call.kind == .function and (call.func == .json_table or call.func == .xmltable))
+                    return fail(context, error.InvalidColumnReference).message("{s} function has {d} columns available but {d} columns specified", .{ if (call.func == .json_table) "JSON_TABLE" else "XMLTABLE", available, given }).raise();
+            }
             const name = toName(context, item.alias orelse item.name);
             return fail(context, error.InvalidColumnReference).message("table \"{s}\" has {d} columns available but {d} columns specified", .{ name.slice(), available, given }).raise();
         }

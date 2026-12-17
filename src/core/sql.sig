@@ -10301,7 +10301,7 @@ pub fn Database(comptime config: Config) type {
                 const name = identName(source, field.name);
                 if (name.len > config.text_bytes) return error.NameCapacity;
                 const typed = try self.compositeFieldType(source, &field, snap);
-                try CO.appendCompositeField(object.text[object.split..], &used, .{ .name = name.slice(), .oid = typed.oid, .typmod = typed.typmod });
+                try CO.appendCompositeField(object.text[object.split..], &used, .{ .name = name.slice(), .oid = typed.oid, .typmod = typed.typmod, .domain = typed.domain });
                 object.composite_field_count += 1;
                 next = field.next;
             }
@@ -10318,6 +10318,21 @@ pub fn Database(comptime config: Config) type {
                     user.has_schema = true;
                     user.schema = identName(source, field.user_schema);
                 }
+                // A domain attribute (atttypid the domain): its value type
+                // and typmod, with the domain whose constraints coercions
+                // into the composite check.
+                if (field.spec.ty == .record) if (try self.userTypeIndex(source, field.user_name, field.user_schema, snap)) |index| {
+                    const object = &self.catalog_objects.items[index];
+                    if (object.kind == .domain) {
+                        if (object.xmax.epoch != 0 and !snap.own(object.xmax)) return error.SerializationFailure;
+                        try self.needTypeUsage(object.oid, snap);
+                        const typed = self.signatureType(object.oid, -1) orelse return error.UnsupportedStatement;
+                        if (typed.ty == .record) return .{ .name = "", .oid = @intCast(typed.typmod), .typmod = -1, .domain = object.oid };
+                        const data_type = types.dataTypeOf(typed.ty);
+                        if (data_type == .record or types.typeFromOid(types.typeOid(data_type)) == null or !types.validTypeTypmod(config, data_type, typed.typmod)) return error.UnsupportedStatement;
+                        return .{ .name = "", .oid = types.typeOid(data_type), .typmod = typed.typmod, .domain = object.oid };
+                    }
+                };
                 const oid = (try self.dependedCompositeOid(&user, snap)) orelse return error.UndefinedObject;
                 try self.needTypeUsage(oid, snap);
                 if (field.spec.ty != .record) return .{ .name = "", .oid = types.record_array_oid, .typmod = @intCast(oid) };
@@ -10752,7 +10767,7 @@ pub fn Database(comptime config: Config) type {
                 if (!O.visible(object, latest) and !O.visible(object, snap) and !pending) continue;
                 if (object.xmax.epoch != 0 and snap.own(object.xmax)) continue;
                 var fields = object.compositeFields();
-                while (fields.next()) |field| if (field.oid == oid or (field.oid == types.record_array_oid and field.typmod == @as(i64, oid))) return true;
+                while (fields.next()) |field| if (field.oid == oid or field.domain == oid or (field.oid == types.record_array_oid and field.typmod == @as(i64, oid))) return true;
             }
             return false;
         }
@@ -10926,7 +10941,7 @@ pub fn Database(comptime config: Config) type {
             var composites: [CO.list_capacity]usize = undefined;
             var composite_count: usize = 0;
             var listed = doomed.iterator(.{});
-            while (listed.next()) |index| if (self.catalog_objects.items[index].kind == .composite_type) {
+            while (listed.next()) |index| if (self.catalog_objects.items[index].kind == .composite_type or self.catalog_objects.items[index].kind == .domain) {
                 composites[composite_count] = index;
                 composite_count += 1;
             };

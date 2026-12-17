@@ -3071,6 +3071,15 @@ pub fn Parser(comptime config: types.Config) type {
         fn catalogTypeAhead(self: *Self) Error!bool {
             if (self.mode != .standard or self.tokens.dialect != .postgres) return false;
             if (try self.catalogQualifierAhead()) return true;
+            // An unquoted pg_type array name (`_int4`, `_text`): the array
+            // type, as PostgreSQL's catalog lookup finds it.
+            if (self.current.kind == .word) {
+                const raw = self.current.raw(self.source);
+                if (raw.len < 2 or raw[0] != '_' or raw.len > 63) return false;
+                var lowered: [63]u8 = undefined;
+                for (raw, 0..) |byte, index| lowered[index] = types.lower(byte);
+                return types.typeByCatalogName(lowered[0..raw.len]) != null;
+            }
             if (self.current.kind != .quoted_word) return false;
             const name = self.current.raw(self.source);
             return catalogRegTypmod(name) != null or types.typeByCatalogName(name) != null;
@@ -5284,9 +5293,19 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.mode == .standard and !item.only) _ = try self.takeSymbol(.star);
                 }
             }
-            item.alias = if (self.mode == .standard and self.rawWord("tablesample")) null else try self.bareAlias();
+            // `AS (name type, ...)`: a column definition list with no
+            // alias (a function returning record keeps its own name).
+            var coldefs_only = false;
+            if (self.mode == .standard and item.function != none and self.isWord("AS") and blk: {
+                const after = try self.peek();
+                break :blk after.kind == .symbol and after.symbol == .lparen;
+            }) {
+                try self.advance();
+                coldefs_only = true;
+            }
+            item.alias = if (coldefs_only or (self.mode == .standard and self.rawWord("tablesample"))) null else try self.bareAlias();
             // `alias (column, ...)`: column aliases (B11).
-            if (self.mode == .standard and item.alias != null and self.isSymbol(.lparen)) {
+            if (self.mode == .standard and (item.alias != null or coldefs_only) and self.isSymbol(.lparen)) {
                 try self.advance();
                 var last: u16 = none;
                 while (true) {
@@ -5506,9 +5525,10 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("AS")) {
                 attribute_name = if (self.current.kind == .quoted_word) try self.identifier() else try self.label();
             } else {
+                // An unnamed value that is not a column reference keeps an
+                // empty name: the binder reports it (42601).
                 const n = self.pool.nodes[value_node];
-                if (n.kind != .column) return error.Syntax;
-                attribute_name = n.name;
+                if (n.kind == .column) attribute_name = n.name;
             }
             const node = try self.pool.add(.{ .kind = .function, .func = .xml_attribute, .name = attribute_name, .b = value_node });
             try self.pool.raise(node, value_node);
@@ -5860,7 +5880,10 @@ pub fn Parser(comptime config: types.Config) type {
             const all = self.isWord("ALL");
             try self.advance();
             try self.expectSymbol(.lparen);
-            const comparison_op = if (all) oppositeComparison(op) else op;
+            // A non-comparison operator (`a @@ ANY (array)`) has no
+            // opposite: `symmetric` marks it, and ALL is evaluated as is.
+            const generic = !comparisonOperator(op);
+            const comparison_op = if (all and !generic) oppositeComparison(op) else op;
             var value: u16 = undefined;
             if (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen)) {
                 const inner = try self.query();
@@ -5870,7 +5893,8 @@ pub fn Parser(comptime config: types.Config) type {
             } else {
                 const array = try self.expression();
                 try self.expectSymbol(.rparen);
-                value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = comparison_op, .negated = all, .b = left });
+                if (generic and self.isWord("SELECT")) return error.UnsupportedStatement;
+                value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = comparison_op, .negated = all, .symmetric = generic, .b = left });
                 self.pool.nodes[left].next = array;
                 try self.pool.raise(value, left);
                 try self.pool.raise(value, array);
@@ -5881,6 +5905,13 @@ pub fn Parser(comptime config: types.Config) type {
             value = try self.atZoneTail(value);
             value = try self.multiplicativeTail(value);
             return self.additiveTail(value);
+        }
+
+        fn comparisonOperator(op: ast.Op) bool {
+            return switch (op) {
+                .eq, .ne, .lt, .le, .gt, .ge => true,
+                else => false,
+            };
         }
 
         fn oppositeComparison(op: ast.Op) ast.Op {
@@ -6041,6 +6072,15 @@ pub fn Parser(comptime config: types.Config) type {
                 const op_at = self.current.start + 1;
                 try self.advance();
                 if (qualified) try self.expectSymbol(.rparen);
+                // `a @@ ANY (array)`: a quantified non-comparison operator.
+                if (comparison_op == null and symbol == .at_at and self.hasQuantifier()) {
+                    const after = try self.peek();
+                    if (after.kind == .symbol and after.symbol == .lparen) {
+                        left = try self.quantified(left, op);
+                        runs.mixed = true;
+                        continue;
+                    }
+                }
                 if (comparison_op) |comparison_operator| {
                     if (self.hasQuantifier()) {
                         left = try self.quantified(left, comparison_operator);
@@ -6224,6 +6264,7 @@ pub fn Parser(comptime config: types.Config) type {
                 .length => .length,
                 .horizontal => .horizontal,
                 .question_pipe => .exists_any,
+                .bang_bang => .tsquery_not,
                 else => null,
             };
             if (prefix) |op| {
@@ -6505,7 +6546,18 @@ pub fn Parser(comptime config: types.Config) type {
             }
             try self.jsonTableColumns(&list);
             var flags: i64 = 0;
-            if (self.rawWord("error") or self.rawWord("empty")) {
+            var bad_behavior: i32 = -1;
+            // NULL / TRUE / FALSE / UNKNOWN / DEFAULT expr ON ERROR: the
+            // binder reports PostgreSQL's "invalid ON ERROR behavior" at it.
+            if (self.isWord("NULL") or self.isWord("TRUE") or self.isWord("FALSE") or self.rawWord("unknown") or self.isWord("DEFAULT")) {
+                bad_behavior = @intCast(self.current.start);
+                if (try self.takeWord("DEFAULT")) {
+                    _ = try self.expression();
+                } else try self.advance();
+                try self.expectWord("ON");
+                if (!try self.takeRaw("error")) return error.Syntax;
+                flags |= 4;
+            } else if (self.rawWord("error") or self.rawWord("empty")) {
                 if (try self.takeRaw("error")) {
                     flags = 1;
                 } else {
@@ -6516,7 +6568,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeRaw("error")) return error.Syntax;
             }
             try self.expectSymbol(.rparen);
-            const node = try self.pool.add(.{ .kind = .function, .func = .json_table, .name = name, .a = context_item, .c = path, .b = list.head, .integer = flags });
+            const node = try self.pool.add(.{ .kind = .function, .func = .json_table, .name = name, .a = context_item, .c = path, .b = list.head, .integer = flags, .typmod = bad_behavior });
             var item = list.head;
             while (item != none) : (item = self.pool.nodes[item].next) try self.pool.raise(node, item);
             return node;
@@ -6663,9 +6715,19 @@ pub fn Parser(comptime config: types.Config) type {
                 column.integer = spec.encode();
                 return self.pool.add(column);
             }
-            const type_spec = try self.typeName();
-            column.cast_type = type_spec.ty;
-            column.typmod = type_spec.typmod;
+            if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                const type_spec = try self.typeName();
+                column.cast_type = type_spec.ty;
+                column.typmod = type_spec.typmod;
+            } else {
+                // A user type (a domain): `qualifier` names it, `star`
+                // marks it; the binder resolves it.
+                const named = try self.qualifiedName();
+                if (named.schema != null or self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                column.qualifier = named.name;
+                column.star = true;
+                column.cast_type = .unknown;
+            }
             if (try self.takeRaw("exists")) spec.kind = .exists;
             if (spec.kind == .regular and try self.takeRaw("format")) {
                 if (!try self.takeRaw("json")) return error.Syntax;
@@ -6682,12 +6744,46 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// [FORMAT JSON [ENCODING UTF8]] after a JSON value expression.
         fn jsonFormat(self: *Self) Error!bool {
-            if (!try self.takeRaw("format")) return false;
+            const info = try self.jsonFormatInfo();
+            if (info.encoding == .unsupported or info.encoding == .unrecognized) return error.Syntax;
+            return info.present;
+        }
+
+        const JsonEncoding = enum { none, utf8, unsupported, unrecognized };
+        const JsonFormatInfo = struct { present: bool = false, encoding: JsonEncoding = .none, format_at: usize = 0, encoding_at: usize = 0 };
+
+        /// [FORMAT JSON [ENCODING name]]: UTF8, or UTF16 / UTF32 (PostgreSQL
+        /// knows them and refuses them), or an unrecognized name; with the
+        /// offsets errors point at.
+        fn jsonFormatInfo(self: *Self) Error!JsonFormatInfo {
+            var info: JsonFormatInfo = .{ .format_at = self.current.start };
+            if (!try self.takeRaw("format")) return info;
             if (!try self.takeRaw("json")) return error.Syntax;
+            info.present = true;
             if (try self.takeRaw("encoding")) {
-                if (!try self.takeRaw("utf8")) return error.Syntax;
+                info.encoding_at = self.current.start;
+                if (try self.takeRaw("utf8")) {
+                    info.encoding = .utf8;
+                } else if ((try self.takeRaw("utf16")) or (try self.takeRaw("utf32"))) {
+                    info.encoding = .unsupported;
+                } else if (self.current.kind == .word) {
+                    try self.advance();
+                    info.encoding = .unrecognized;
+                } else return error.Syntax;
             }
-            return true;
+            return info;
+        }
+
+        /// A RETURNING clause's FORMAT JSON [ENCODING]: constructor flag
+        /// bits 7 (unsupported encoding) / 8 (unrecognized), the offset the
+        /// binder's error points at from bit 32.
+        fn jsonReturningFormat(self: *Self) Error!i64 {
+            const info = try self.jsonFormatInfo();
+            return switch (info.encoding) {
+                .unsupported => 128 | (@as(i64, @intCast(info.format_at)) << 32),
+                .unrecognized => 256 | (@as(i64, @intCast(info.encoding_at)) << 32),
+                else => 0,
+            };
         }
 
         /// JSON_EXISTS / JSON_VALUE / JSON_QUERY (wave 4 text-json) after
@@ -6726,9 +6822,20 @@ pub fn Parser(comptime config: types.Config) type {
                 },
             }
             if (which != 0 and try self.takeRaw("returning")) {
-                const type_spec = try self.typeName();
-                column.cast_type = type_spec.ty;
-                column.typmod = type_spec.typmod;
+                if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                    const type_spec = try self.typeName();
+                    column.cast_type = type_spec.ty;
+                    column.typmod = type_spec.typmod;
+                } else {
+                    // RETURNING a user type (a domain) or a pseudo-type:
+                    // `qualifier` names it, `star` marks it; the binder
+                    // resolves it.
+                    const named = try self.qualifiedName();
+                    if (named.schema != null or self.isSymbol(.lbracket) or self.isSymbol(.lparen)) return error.UnsupportedStatement;
+                    column.qualifier = named.name;
+                    column.star = true;
+                    column.cast_type = .unknown;
+                }
                 _ = try self.jsonFormat();
             }
             if (which == 1) {
@@ -6751,8 +6858,13 @@ pub fn Parser(comptime config: types.Config) type {
         /// A constructor value [FORMAT JSON] (a FORMAT JSON value is read
         /// as json).
         fn jsonValueArgument(self: *Self) Error!u16 {
+            const start = self.current.start;
             const value_node = try self.expression();
-            if (try self.jsonFormat()) return self.pool.add(.{ .kind = .cast, .cast_type = .json, .a = value_node });
+            const info = try self.jsonFormatInfo();
+            if (info.encoding == .unsupported or info.encoding == .unrecognized) return error.Syntax;
+            // `integer`: bit 0 FORMAT JSON, bit 1 ENCODING, the value's
+            // offset from bit 8 (the binder's checks point at it).
+            if (info.present) return self.pool.add(.{ .kind = .cast, .cast_type = .json, .a = value_node, .integer = 1 | (@as(i64, @intFromBool(info.encoding != .none)) << 1) | (@as(i64, @intCast(start)) << 8) });
             return value_node;
         }
 
@@ -6865,7 +6977,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const type_spec = try self.typeName();
                 node.cast_type = type_spec.ty;
                 node.typmod = type_spec.typmod;
-                _ = try self.jsonFormat();
+                flags |= try self.jsonReturningFormat();
             }
             try self.expectSymbol(.rparen);
             node.b = list.head;
@@ -6963,6 +7075,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 var behavior: ast.JsonTableColumn.Behavior = .unspecified;
                 var expression_node: u16 = none;
+                const behavior_at: u32 = @intCast(@min(self.current.start, 0xffff_ffff));
                 if (try self.takeRaw("error")) {
                     behavior = .error_value;
                 } else if (try self.takeWord("NULL")) {
@@ -6986,10 +7099,12 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("empty")) {
                     if (spec.on_empty != .unspecified or spec.on_error != .unspecified) return error.Syntax;
                     spec.on_empty = behavior;
+                    spec.on_empty_at = behavior_at;
                     column.b = expression_node;
                 } else if (try self.takeRaw("error")) {
                     if (spec.on_error != .unspecified) return error.Syntax;
                     spec.on_error = behavior;
+                    spec.on_error_at = behavior_at;
                     column.c = expression_node;
                 } else return error.Syntax;
             }

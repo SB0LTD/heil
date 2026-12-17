@@ -22,6 +22,7 @@ const value = @import("value.sig");
 const xml = @import("xml.sig");
 const tree = @import("xml_tree.sig");
 const xpath = @import("xpath.sig");
+const temporal = @import("temporal.sig");
 const lexer = @import("lexer.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -214,7 +215,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             for (args[0..count]) |*cell| if (cell.* == .null_value) return .null_value;
             if (count == 3) try checkNamespaces(&args[2]);
             const path_text = textArgument(&args[0]);
-            if (path_text.len == 0) return error.InvalidArgumentForXquery;
+            if (path_text.len == 0) return raise(ctx, error.InvalidArgumentForXquery, "empty XPath expression", .{});
             const s = try scratch(ctx);
             const mark = s.mark();
             defer s.release(mark);
@@ -365,7 +366,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 if (n.func != .xmltable_namespace) continue;
                 const uri_cell = try E.eval(ctx, n.b);
                 if (uri_cell == .null_value) return error.NullValueNotAllowed;
-                if (n.integer == 1) return error.UnsupportedStatement;
+                if (n.integer == 1) return raise(ctx, error.UnsupportedStatement, "DEFAULT namespace is not supported", .{});
                 var name_buffer: [256]u8 = undefined;
                 const prefix = try identifier(ctx, n.name, &name_buffer);
                 const prefix_copy = try s.take(u8, prefix.len);
@@ -380,7 +381,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
             const row_cell = try E.eval(ctx, table.c);
             if (row_cell == .null_value) return error.NullValueNotAllowed;
             const row_text = textArgument(&row_cell);
-            if (row_text.len == 0) return error.InvalidArgumentForXquery;
+            if (row_text.len == 0) return raise(ctx, error.InvalidArgumentForXquery, "row path filter must not be empty string", .{});
             const row_path = try compile(s, row_text, bindings);
             // Column paths (column-sized storage lives in scratch).
             var declared: usize = 0;
@@ -417,7 +418,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                     @memcpy(copy, name);
                     path_text = copy;
                 }
-                if (path_text.len == 0) return error.InvalidArgumentForXquery;
+                if (path_text.len == 0) return raise(ctx, error.InvalidArgumentForXquery, "column path filter must not be empty string", .{});
                 column.compiled = try compile(s, path_text, bindings);
             }
             // Rows: the row path's nodes, kept apart from evaluation storage.
@@ -446,7 +447,10 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                     } else {
                         cell = try columnValue(ctx, s, &parsed, column, bindings, row_node, tys[column_index], typmods[column_index]);
                         if (cell == .null_value and n.b != none) cell = try E.eval(ctx, n.b);
-                        if (cell == .null_value and spec.not_null) return error.NullValueNotAllowed;
+                        if (cell == .null_value and spec.not_null) {
+                            var column_name: [256]u8 = undefined;
+                            return raise(ctx, error.NullValueNotAllowed, "null is not allowed in column \"{s}\"", .{try identifier(ctx, n.name, &column_name)});
+                        }
                     }
                     cells[column_index] = cell;
                     column_index += 1;
@@ -473,7 +477,7 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                         for (items) |item| try nodeText(parsed, &xctx, item, &out);
                         text = out.slice();
                     } else {
-                        if (items.len > 1) return error.CardinalityViolation;
+                        if (items.len > 1) return raise(ctx, error.CardinalityViolation, "more than one value returned by column XPath expression", .{});
                         text = try xpath.nodeString(&xctx, items[0]);
                     }
                 },
@@ -640,29 +644,37 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
                 .text, .bpchar => |*text| try escapeTo(text.slice(), w),
                 else => {
                     var buffer: [Io.format_bytes]u8 = undefined;
-                    var shown = try Io.format(cell, false, ctx.session, &buffer);
-                    switch (cell.*) {
-                        .date => |days| if (days == std.math.minInt(i32) or days == std.math.maxInt(i32)) return error.DatetimeFieldOverflow,
-                        .timestamp, .timestamptz => |us| {
-                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return error.DatetimeFieldOverflow;
-                            // XML Schema dateTime: 'T' between date and
-                            // time, a +hh offset as +hh:mm.
-                            for (buffer[0..shown.len]) |*c| if (c.* == ' ') {
-                                c.* = 'T';
-                                break;
-                            };
-                            if (cell.* == .timestamptz and shown.len >= 3 and (shown[shown.len - 3] == '+' or shown[shown.len - 3] == '-')) {
-                                buffer[shown.len] = ':';
-                                buffer[shown.len + 1] = '0';
-                                buffer[shown.len + 2] = '0';
-                                shown = buffer[0 .. shown.len + 3];
-                            }
+                    // XML Schema dates and dateTimes whatever the DateStyle
+                    // (USE_XSD_DATES); infinite ones are 22008.
+                    const shown = switch (cell.*) {
+                        .date => |days| blk: {
+                            if (days == std.math.minInt(i32) or days == std.math.maxInt(i32)) return infiniteValue(ctx, "date");
+                            break :blk temporal.formatXsdDate(days, &buffer);
                         },
-                        else => {},
-                    }
+                        .timestamp => |us| blk: {
+                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return infiniteValue(ctx, "timestamp");
+                            break :blk temporal.formatXsdTimestamp(us, null, &buffer);
+                        },
+                        .timestamptz => |us| blk: {
+                            if (us == std.math.minInt(i64) or us == std.math.maxInt(i64)) return infiniteValue(ctx, "timestamp");
+                            break :blk temporal.formatXsdTimestamp(us, &ctx.session.zone, &buffer);
+                        },
+                        else => try Io.format(cell, false, ctx.session, &buffer),
+                    };
                     try escapeTo(shown, w);
                 },
             }
+        }
+
+        /// An error with its PostgreSQL message.
+        noinline fn raise(ctx: *const E.Context, err: Error, comptime format: []const u8, args: anytype) Error {
+            if (ctx.session.report) |report| _ = report.begin(err).message(format, args);
+            return err;
+        }
+
+        noinline fn infiniteValue(ctx: *const E.Context, what: []const u8) Error {
+            if (ctx.session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("{s} out of range", .{what}).detail("XML does not support infinite {s} values.", .{what});
+            return error.DatetimeFieldOverflow;
         }
 
         fn escapeTo(data: []const u8, w: *Writer) Error!void {
