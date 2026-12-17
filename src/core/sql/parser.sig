@@ -745,8 +745,14 @@ pub fn Parser(comptime config: types.Config) type {
         fn selectInto(self: *Self) Error!void {
             const at = self.tokenStart();
             if (self.into_depth == 0 or self.recursion != self.into_depth or self.into_target != null) {
-                self.pool.syntax_start = at;
-                self.pool.syntax_end = at;
+                // At the target table's name (exprLocation of the
+                // IntoClause), past TEMPORARY / UNLOGGED / TABLE.
+                var copy = self.tokens;
+                var token = try copy.next();
+                while (wordIs(self.source, token, "temporary") or wordIs(self.source, token, "temp") or wordIs(self.source, token, "unlogged") or token.isWord("TABLE") or wordIs(self.source, token, "local") or wordIs(self.source, token, "global")) token = try copy.next();
+                const name_at = if (token.kind == .quoted_word) token.start - token.prefix else if (token.kind == .end) at else token.start;
+                self.pool.syntax_start = name_at;
+                self.pool.syntax_end = name_at;
                 self.pool.syntax_kind = switch (self.into_context) {
                     .view => .select_into_view,
                     .copy => .select_into_copy,
@@ -5761,7 +5767,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             var star = false;
-            while (true) {
+            // An empty target list (PostgreSQL's opt_target_list): a
+            // zero-column row per input row.
+            const no_targets = self.mode == .standard and self.tokens.dialect == .postgres and self.emptyTargetList();
+            if (no_targets) self.pool.complex = true;
+            while (!no_targets) {
                 if (out.count == types.projectionColumns(config)) return self.over(.projection_columns, error.ColumnCapacity);
                 if (out.count == config.columns) self.pool.complex = true;
                 var target: Ast.Target = .{};
@@ -5820,6 +5830,16 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             return index;
+        }
+
+        /// The token after SELECT [ALL | DISTINCT] ends an empty target list.
+        fn emptyTargetList(self: *const Self) bool {
+            if (self.current.kind == .end) return true;
+            if (self.isSymbol(.semicolon) or self.isSymbol(.rparen)) return true;
+            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH" }) |word| {
+                if (self.isWord(word)) return true;
+            }
+            return false;
         }
 
         fn fromList(self: *Self, out: *Ast.Select) Error!void {
@@ -7419,10 +7439,14 @@ pub fn Parser(comptime config: types.Config) type {
             }
             // WITHIN GROUP (ORDER BY ...) of an ordered-set aggregate (B11).
             if (self.mode == .standard and self.rawWord("within") and (try self.peek()).isWord("GROUP")) {
+                const within_at = self.tokenStart();
                 try self.advance();
                 try self.advance();
                 try self.expectSymbol(.lparen);
-                if (call.star or call.distinct or self.pool.nodes[node].order != none) return error.Syntax;
+                // gram.y's func_expr checks, at WITHIN.
+                if (self.pool.nodes[node].order != none) return self.syntaxMessage(within_at, "cannot use multiple ORDER BY clauses with WITHIN GROUP", .{});
+                if (call.distinct) return self.syntaxMessage(within_at, "cannot use DISTINCT with WITHIN GROUP", .{});
+                if (call.star) return error.Syntax;
                 self.pool.nodes[node].order = try self.aggregateOrder(node);
                 self.pool.nodes[node].within_group = true;
                 try self.expectSymbol(.rparen);

@@ -4463,7 +4463,7 @@ pub fn Binder(comptime config: types.Config) type {
                             if (value_item == none) break;
                             var stripped = value_item;
                             while (context.node(stripped).kind == .cast and context.node(stripped).implicit_coercion) stripped = context.node(stripped).a;
-                            if (sameExpr(context, value_item, key.expr) or sameExpr(context, stripped, key.expr)) found = true;
+                            if (sameExpr(context, stripped, key.expr)) found = true;
                             value_item = context.node(value_item).next;
                         }
                         if (!found) {
@@ -16274,7 +16274,7 @@ pub fn Binder(comptime config: types.Config) type {
                         break;
                     };
                 }
-                const index = column orelse return error.UnsupportedStatement;
+                const index = column orelse return setOrderRefused(context, q, n);
                 try orderableType(p.tys[index]);
                 // A UNION ALL column whose branches' collations conflict has
                 // none: sorting it is 42P22 (B11 wave 6).
@@ -16292,6 +16292,41 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         const OrderRef = union(enum) { column: u16, expr: u16 };
+
+        /// transformSetOperationStmt's ORDER BY refusals: a name no result
+        /// column has is 42703 (with errorMissingColumn's DETAIL when a
+        /// branch "*SELECT* n" has it), anything but a name 0A000.
+        noinline fn setOrderRefused(context: *const Context, q: *const Ast.Select, n: *const ast.Node) Error {
+            if (n.kind != .column or n.star) {
+                return fail(context, error.UnsupportedStatement).message("invalid UNION/INTERSECT/EXCEPT ORDER BY clause", .{})
+                    .detail("Only result column names can be used, not expressions or functions.", .{})
+                    .hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause.", .{}).raise();
+            }
+            if (n.qualifier.len != 0) return error.UnsupportedStatement;
+            const wanted = toName(context, n.name);
+            const builder = failAt(context, error.ColumnNotFound, identStart(n.name));
+            _ = builder.message("column \"{s}\" does not exist", .{wanted.slice()});
+            var ordinal: usize = 0;
+            if (setBranchColumn(context, q, wanted.slice(), &ordinal)) |branch| {
+                _ = builder.detail("There is a column named \"{s}\" in table \"*SELECT* {d}\", but it cannot be referenced from this part of the query.", .{ wanted.slice(), branch });
+            }
+            return builder.raise();
+        }
+
+        /// The ordinal (from 1, left to right) of the first leaf SELECT of a
+        /// set operation with an output column named `wanted`.
+        fn setBranchColumn(context: *const Context, q: *const Ast.Select, wanted: []const u8, ordinal: *usize) ?usize {
+            if (q.set_op != .none and q.left != none and q.right != none) {
+                if (setBranchColumn(context, &context.pool.queries[q.left], wanted, ordinal)) |found| return found;
+                return setBranchColumn(context, &context.pool.queries[q.right], wanted, ordinal);
+            }
+            ordinal.* += 1;
+            for (q.targets[0..q.count]) |*target| {
+                const name = if (target.alias) |alias| toName(context, alias) else if (target.expr != none and context.node(target.expr).kind == .column and !context.node(target.expr).star) toName(context, context.node(target.expr).name) else continue;
+                if (types.same(name.slice(), wanted)) return ordinal.*;
+            }
+            return null;
+        }
 
         /// ORDER BY / DISTINCT ON item: a position, an output column name,
         /// or an input expression.

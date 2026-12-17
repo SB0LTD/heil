@@ -34147,6 +34147,10 @@ pub fn Database(comptime config: Config) type {
             // relation, not a join, an aggregate or a FROM-less Result.
             const default_scroll = switch (inner) {
                 .select => |query| self.workspace.pool().queries[query].from != null,
+                // A general query block scanning one relation with only
+                // LIMIT / OFFSET / ORDER BY above it (Limit, Sort and the
+                // scan all run backward).
+                .query => |query| backwardScannable(self.workspace.pool(), query),
                 else => false,
             };
             // A simple single-table query keeps its rows' rowids for WHERE
@@ -34235,6 +34239,17 @@ pub fn Database(comptime config: Config) type {
             self.cursors.value_used = values.used;
             result.clear(0);
             self.outcome = .{ .command = .declare_cursor };
+        }
+
+        fn backwardScannable(pool: *const A.Pool, query: u16) bool {
+            const q = &pool.queries[query];
+            if (q.from == null or q.item_count > 1 or q.set_op != .none or q.cte_count != 0 or q.values != ast.none) return false;
+            if (q.group_count != 0 or q.grouping_sets != ast.none or q.having != ast.none or q.distinct or q.window_defs != ast.none) return false;
+            for (q.targets[0..q.count]) |item| {
+                if (item.star) continue;
+                if (pool.nodes[item.expr].kind != .column) return false;
+            }
+            return true;
         }
 
         /// The rows a FETCH / MOVE step covers from the cursor's position
@@ -34834,6 +34849,17 @@ pub fn Database(comptime config: Config) type {
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
+                .heap_layout => {
+                    const oid: u32 = if (x >= 0 and x <= 0xffffffff) @intCast(x) else 0;
+                    var fill: i64 = 100;
+                    if (rel_settings.find(self.rel_options.find(oid), "fillfactor")) |text| fill = std.fmt.parseInt(i64, text, 10) catch 100;
+                    var sized: i64 = 0;
+                    for (self.table_stats[0..]) |*stats| if (oid != 0 and stats.oid == oid) {
+                        if (stats.vacuum_count > 0 or stats.analyze_count > 0) sized = 1;
+                        break;
+                    };
+                    return .{ .integer = @min(@max(fill, 10), 100) | (sized << 8) };
+                },
                 .cancel_backend, .terminate_backend => return .{ .integer = @intFromBool(try self.signalBackend(x, if (kind == .cancel_backend) .cancel else .terminate)) },
                 .my_temp_schema => {
                     const oid = self.ownTempNamespace();

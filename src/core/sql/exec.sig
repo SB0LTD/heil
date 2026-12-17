@@ -2218,13 +2218,61 @@ pub fn Exec(comptime config: types.Config) type {
                 const threshold = tablesample.cutoff(percent);
                 const table = &self.tables[index];
                 var list: List = .{ .start = @intCast(self.work.ref_low) };
+                // The rows' heap blocks and line pointers as PostgreSQL's
+                // table of these rows fills its pages (the fillfactor from
+                // the table's storage parameters).
+                var fill: tablesample.HeapFill = .init(100);
+                if (self.session.engine) |hook| {
+                    var none_out: [0]u8 = .{};
+                    const reply = try hook.call(hook.ptr, .heap_layout, "", "", table.oid, 0, 0, &none_out);
+                    fill = .init(@intCast(reply.integer & 0xff));
+                }
+                var scratch: S.VersionRowScratch = undefined;
                 for (0..table.row_high) |slot| {
                     try self.session.checkpoint();
-                    if (!tablesample.keep(source.sample_method, slot, seed, threshold)) continue;
                     const version = S.visibleAt(table, slot, self.snap) orelse continue;
+                    fill.place(heapTupleBytes(table, S.versionValues(table, version, &scratch)));
+                    if (!tablesample.keepAt(source.sample_method, fill.block, fill.offset, seed, threshold)) continue;
                     try self.push(&list, version);
                 }
                 return list;
+            }
+
+            /// A row's PostgreSQL heap tuple length (heap_compute_data_size
+            /// plus the MAXALIGNed header and null bitmap): fixed-length
+            /// columns at their alignment, short varlenas with a 1-byte
+            /// header and no alignment, longer ones aligned with 4 bytes.
+            fn heapTupleBytes(table: *const S.Table, values: []const V.Cell) u32 {
+                const count = @min(table.column_count, values.len);
+                var nulls = false;
+                var data: u32 = 0;
+                for (table.columns[0..count], values[0..count]) |*column, *cell| {
+                    if (cell.* == .null_value) {
+                        nulls = true;
+                        continue;
+                    }
+                    const info = types.typeInfo(column.data_type);
+                    const alignment: u32 = switch (info.alignment) {
+                        'c' => 1,
+                        's' => 2,
+                        'd' => 8,
+                        else => 4,
+                    };
+                    if (info.len > 0) {
+                        data = (data + alignment - 1) / alignment * alignment + @as(u32, @intCast(info.len));
+                        continue;
+                    }
+                    const bytes: u32 = switch (cell.*) {
+                        .text, .bpchar, .jsonb, .bytea, .xml, .array, .range => |t| @intCast(t.slice().len),
+                        else => 12,
+                    };
+                    if (bytes + 1 <= 127) {
+                        data += bytes + 1;
+                    } else data = (data + alignment - 1) / alignment * alignment + bytes + 4;
+                }
+                const bitmap: u32 = if (nulls) (@as(u32, @intCast(count)) + 7) / 8 else 0;
+                const header = (23 + bitmap + 7) & ~@as(u32, 7);
+                return header + data;
             }
 
             fn rowOf(self: *const Query, source: *const B.Source, handle: u32, scratch: []V.Cell) [*]const V.Cell {
@@ -2372,6 +2420,53 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Left-deep joins prune eligible WHERE conjuncts at their first
             /// complete tuple, before allocating the next intermediate stage.
+            /// A cross join of two tables without a qualification runs as
+            /// PostgreSQL's nested loop: the table it estimates more rows
+            /// for outside (the other materialized inside, which costs
+            /// cpu_operator_cost per inner row per outer row), the first on
+            /// equal estimates. Its order is the result's when nothing sorts
+            /// it; the work is the same either way.
+            fn crossOuterSecond(self: *const Query, p: *const B.Plan) bool {
+                if (p.source_count != 2 or p.where != none or p.correlated) return false;
+                for (p.sources[0..2], 0..) |*source, index| {
+                    if (source.table == null or source.sample_method != 0 or source.lateral or source.on != none) return false;
+                    if (index == 1 and (source.join != .cross and source.join != .inner)) return false;
+                    if (source.probe != none or source.index_probe != none) return false;
+                }
+                return self.relEstimate(p.sources[1].table.?) > self.relEstimate(p.sources[0].table.?);
+            }
+
+            /// PostgreSQL's row estimate of a table (estimate_rel_size): its
+            /// row count once VACUUM / ANALYZE (or CREATE INDEX) recorded it,
+            /// else as many tuples of its columns' average width as fill its
+            /// pages (at least 10 pages).
+            fn relEstimate(self: *const Query, index: usize) f64 {
+                const table = &self.tables[index];
+                const rows: f64 = @floatFromInt(table.row_used);
+                var sized = false;
+                if (self.session.engine) |hook| {
+                    var none_out: [0]u8 = .{};
+                    if (hook.call(hook.ptr, .heap_layout, "", "", table.oid, 0, 0, &none_out)) |reply| {
+                        sized = reply.integer & 0x100 != 0;
+                    } else |_| {}
+                }
+                for (table.indexes[0..table.index_count]) |*entry| if (!entry.unique and rows > 0) {
+                    sized = true;
+                };
+                if (sized) return rows;
+                var width: f64 = 0;
+                for (table.columns[0..table.column_count]) |*column| {
+                    const info = types.typeInfo(column.data_type);
+                    width += if (info.len > 0) @as(f64, @floatFromInt(info.len)) else if (column.typmod > 4 and (column.data_type == .varchar or column.data_type == .bpchar)) blk: {
+                        const max: f64 = @floatFromInt(column.typmod - 4);
+                        break :blk if (max <= 32) max + 1 else 32 + (max - 32) / 2 + 1;
+                    } else 32;
+                }
+                const density = @floor(8168.0 / (width + 28.0));
+                const pages = @max(10.0, @ceil(rows / @max(1.0, density)));
+                return density * pages;
+            }
+
             fn join(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!Tuples {
                 return self.joinFrom(p, outer, null);
             }
@@ -2398,6 +2493,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var early = self.earlyAvailable(p.where, p.source_count - 1) and self.prefixJoinsSafe(p);
                 for (p.sources[0..p.source_count]) |source| if (source.join == .left or source.join == .right or source.join == .full) { early = false; break; };
                 const catalog_predicate = self.catalogJoinPredicate(p);
+                const swapped = start == null and outer == null and self.crossOuterSecond(p);
                 for (p.sources[0..p.source_count], 0..) |*source, stage| {
                     if (start != null and stage < 2) continue;
                     const last = stage + 1 == p.source_count;
@@ -2456,6 +2552,20 @@ pub fn Exec(comptime config: types.Config) type {
                         }
                     }
                     var next: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = @intCast(stage + 1) };
+                    if (swapped and stage == 1) {
+                        // PostgreSQL's nested loop with the second table
+                        // outside: each of its rows meets every first row.
+                        for (self.handles(rows)) |handle| {
+                            for (0..current.count) |index| {
+                                try self.session.checkpoint();
+                                self.setTuple(p, &ctx, &tuple_rows, current, index);
+                                ctx.tuple[stage] = self.rowOf(source, handle, tuple_rows.get(stage));
+                                if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, handle);
+                            }
+                        }
+                        current = next;
+                        continue;
+                    }
                     for (0..current.count) |index| {
                         self.setTuple(p, &ctx, &tuple_rows, current, index);
                         var any = false;
@@ -14869,11 +14979,9 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn sortRows(self: *Query, list: List, keys: []const B.SortKey) Error!void {
                 if (list.count < 2 or keys.len == 0) return;
-                const at = self.mark();
-                defer self.release(at);
-                const scratch = self.refs(list.count) catch |err| return self.heldBy(.order, err);
                 const sorter: RowSorter = .{ .query = self, .keys = keys.ptr, .key_count = keys.len };
-                _ = try sort_module.mergeSort(self.handles(list), self.work.refs[scratch..][0..list.count], &sorter);
+                // PostgreSQL's Sort node: its qsort's order for equal keys.
+                try sort_module.pgSort(self.handles(list), &sorter);
             }
 
             fn streamProjectionEligible(self: *const Query, p: *const B.Plan, outer: ?*const E.Context) bool {
@@ -19139,9 +19247,7 @@ pub fn Exec(comptime config: types.Config) type {
                     var inline_scratch: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
                     const scratch = if (config.external_workspace) work.refs[index_capacity..][0..index_capacity] else inline_scratch[0..];
                     _ = try sort_module.mergeSort(indices[0..found], scratch[0..found], &stable);
-                } else if (comptime config.external_workspace) {
-                    _ = try sort_module.mergeSort(indices[0..found], work.refs[index_capacity..][0..found], &sorter);
-                } else try sorter.sort(indices[0..found]);
+                } else try sort_module.pgSort(indices[0..found], &sorter);
             }
             if (locking) {
                 if (comptime observing) observation.operation = .lock_rows;

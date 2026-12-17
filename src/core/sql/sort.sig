@@ -47,6 +47,105 @@ pub fn offerTopKSlot(items: []u32, used: *usize, candidate: u32, context: anytyp
     return removed;
 }
 
+/// PostgreSQL's in-memory sort (src/include/lib/sort_template.h, the qsort
+/// tuplesort runs over its tuples): insertion sort below 7 items, a presorted
+/// check, median-of-three (ninther above 40) pivots and Bentley-McIlroy
+/// three-way partitioning. Not stable: equal keys leave in the order
+/// PostgreSQL's Sort node gives them, which a query without a total order
+/// shows. In place; comparison errors leave `items` permuted but complete.
+pub fn pgSort(items: []u32, context: anytype) types.Error!void {
+    var a: usize = 0;
+    var n: usize = items.len;
+    while (true) {
+        if (n < 7) {
+            var pm = a + 1;
+            while (pm < a + n) : (pm += 1) {
+                var pl = pm;
+                while (pl > a and try context.order(items[pl - 1], items[pl]) > 0) : (pl -= 1) swapItems(items, pl, pl - 1);
+            }
+            return;
+        }
+        presorted: {
+            var pm = a + 1;
+            while (pm < a + n) : (pm += 1) if (try context.order(items[pm - 1], items[pm]) > 0) break :presorted;
+            return;
+        }
+        var pm = a + n / 2;
+        if (n > 7) {
+            var pl = a;
+            var pn = a + n - 1;
+            if (n > 40) {
+                const d = n / 8;
+                pl = try med3(items, pl, pl + d, pl + 2 * d, context);
+                pm = try med3(items, pm - d, pm, pm + d, context);
+                pn = try med3(items, pn - 2 * d, pn - d, pn, context);
+            }
+            pm = try med3(items, pl, pm, pn, context);
+        }
+        swapItems(items, a, pm);
+        var pa = a + 1;
+        var pb = pa;
+        var pc = a + n - 1;
+        var pd = pc;
+        while (true) {
+            while (pb <= pc) : (pb += 1) {
+                const r = try context.order(items[pb], items[a]);
+                if (r > 0) break;
+                if (r == 0) {
+                    swapItems(items, pa, pb);
+                    pa += 1;
+                }
+            }
+            while (pb <= pc) : (pc -= 1) {
+                const r = try context.order(items[pc], items[a]);
+                if (r < 0) break;
+                if (r == 0) {
+                    swapItems(items, pc, pd);
+                    pd -= 1;
+                }
+            }
+            if (pb > pc) break;
+            swapItems(items, pb, pc);
+            pb += 1;
+            pc -= 1;
+        }
+        const pn = a + n;
+        var d1 = @min(pa - a, pb - pa);
+        swapRun(items, a, pb - d1, d1);
+        d1 = @min(pd - pc, pn - pd - 1);
+        swapRun(items, pb, pn - d1, d1);
+        d1 = pb - pa;
+        const d2 = pd - pc;
+        if (d1 <= d2) {
+            if (d1 > 1) try pgSort(items[a..][0..d1], context);
+            if (d2 <= 1) return;
+            a = pn - d2;
+            n = d2;
+        } else {
+            if (d2 > 1) try pgSort(items[pn - d2 ..][0..d2], context);
+            if (d1 <= 1) return;
+            n = d1;
+        }
+    }
+}
+
+fn swapItems(items: []u32, x: usize, y: usize) void {
+    const held = items[x];
+    items[x] = items[y];
+    items[y] = held;
+}
+
+fn swapRun(items: []u32, x: usize, y: usize, count: usize) void {
+    for (0..count) |i| swapItems(items, x + i, y + i);
+}
+
+fn med3(items: []const u32, a: usize, b: usize, c: usize, context: anytype) types.Error!usize {
+    return if (try context.order(items[a], items[b]) < 0)
+        (if (try context.order(items[b], items[c]) < 0) b else if (try context.order(items[a], items[c]) < 0) c else a)
+    else
+        (if (try context.order(items[b], items[c]) > 0) b else if (try context.order(items[a], items[c]) < 0) a else c);
+}
+
 /// Sorts `items`; returns the number of comparisons made.
 pub fn mergeSort(items: []u32, scratch: []u32, context: anytype) types.Error!u64 {
     if (scratch.len < items.len) return error.WorkspaceCapacity;
