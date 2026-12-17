@@ -1287,6 +1287,9 @@ pub fn Binder(comptime config: types.Config) type {
             namespace: u32 = 0,
             /// RETURNING's OLD / NEW: only qualified references reach it.
             qualified_only: bool = false,
+            /// An aliased join's derived table: the query holding the join's
+            /// own items, which its alias hides.
+            join_query: u16 = none,
         };
 
         /// USING column merged from the relations joined before `right`.
@@ -1297,6 +1300,9 @@ pub fn Binder(comptime config: types.Config) type {
             ids: [config.ctes]u8 = undefined,
             count: usize = 0,
             parent: ?*const CteEnv = null,
+            /// The scope enclosing the block holding this WITH list: the
+            /// queries' outer references count their levels from it.
+            outer_scope: ?*const Scope = null,
         };
 
         const Scope = struct {
@@ -1459,6 +1465,9 @@ pub fn Binder(comptime config: types.Config) type {
             sequence: ?usize = null,
             plan: u16 = none,
             cte: u8 = no_cte,
+            /// Levels between the reading block and the WITH query's holder
+            /// (a correlated query reads the holder's outer row).
+            cte_up: u8 = 0,
             join: ast.JoinKind = .first,
             on: u16 = none,
             /// Expression over earlier items equal to this table's primary
@@ -1792,6 +1801,12 @@ pub fn Binder(comptime config: types.Config) type {
             recursive: bool = false,
             referenced: bool = false,
             references:usize=0,
+            /// WITH queries defined inside the recursive term (ids
+            /// nested_first..nested_end): they read the working table, so
+            /// every iteration computes them again (PostgreSQL rescans a
+            /// CTE scan whose parameters changed).
+            nested_first: u8 = 0,
+            nested_end: u8 = 0,
             /// checkWellFormedRecursion (B12 wave 7, RB-26): which part of
             /// its own WITH RECURSIVE body is binding (a self-reference there
             /// is 42P19), the sublink depth the recursive term starts at and
@@ -3254,6 +3269,13 @@ pub fn Binder(comptime config: types.Config) type {
                         p.set_calls[p.set_call_count] = id;
                         p.set_call_count += 1;
                         return;
+                    }
+                    if (n.window != none) {
+                        var arg = n.b;
+                        while (arg != none) : (arg = context.node(arg).next) {
+                            const found = setCallIn(context, arg);
+                            if (found != none) return failAt(context, error.UnsupportedStatement, identStart(context.node(found).name)).message("window function calls cannot contain set-returning function calls", .{}).hint("You might be able to move the set-returning function into a LATERAL FROM item.", .{}).raise();
+                        }
                     }
                     var item = n.b;
                     while (item != none) : (item = context.node(item).next) try collectSetCalls(context, item, p, conditional);
@@ -14383,6 +14405,16 @@ pub fn Binder(comptime config: types.Config) type {
             return null;
         }
 
+        /// scanRTEForColumn: a name two columns of one FROM item share
+        /// (a derived table's or aliased join's) is ambiguous (42702).
+        fn repeatedColumn(context: *const Context, rel: *const Relation, wanted: []const u8, column: usize) bool {
+            if (rel.plan == none or rel.table != null or column >= relationWidth(context, rel)) return false;
+            for (column + 1..relationWidth(context, rel)) |other| {
+                if (types.same(relationColumnName(context, rel, other), wanted)) return true;
+            }
+            return false;
+        }
+
         // SQL-visible by name, but excluded from * and NATURAL / USING.
         const table_oid_column: u16 = 65535;
 
@@ -15325,6 +15357,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
                         if (!types.same(rel.name.slice(), q.slice())) continue;
                         const column = selectableColumn(context, rel, wanted.slice(), true) orelse return missingColumn(context, scope, n);
+                        if (repeatedColumn(context, rel, wanted.slice(), column)) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()}).raise();
                         try opaqueColumn(context, scope, rel, column);
                         return bindColumn(context, scope, n, s, level, index, column);
                     }
@@ -15341,7 +15374,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
                     if (rel.qualified_only) continue;
                     const column = selectableColumn(context, rel, wanted.slice(), false) orelse continue;
-                    if (found != null) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()}).raise();
+                    if (found != null or repeatedColumn(context, rel, wanted.slice(), column)) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()}).raise();
                     found = .{ index, column };
                 }
                 if (found) |hit| {
@@ -15404,6 +15437,19 @@ pub fn Binder(comptime config: types.Config) type {
             return null;
         }
 
+        /// Whether an item of the aliased join `query` (nested aliased
+        /// joins included) is named `name`.
+        fn joinHides(context: *const Context, query: u16, name: []const u8, depth: usize) bool {
+            if (depth > 16) return false;
+            const q = &context.pool.queries[query];
+            for (q.items[0..q.item_count]) |*item| {
+                if (item.join_alias and item.query != none and joinHides(context, item.query, name, depth + 1)) return true;
+                if (item.alias == null and item.query != none) continue;
+                if (types.same(toName(context, item.alias orelse item.name).slice(), name)) return true;
+            }
+            return false;
+        }
+
         /// errorMissingRTE: a qualifier naming no FROM item. When an
         /// aliased item hides a table of that name, PostgreSQL says so.
         fn missingRelationEntry(context: *const Context, scope: *const Scope, name: []const u8, offset: usize) Error {
@@ -15422,6 +15468,16 @@ pub fn Binder(comptime config: types.Config) type {
                     .detail("There is an entry for table \"{s}\", but it cannot be referenced from this part of the query.", .{hit.rel.name.slice()});
                 if (hit.lateral) _ = builder.hint("To reference that table, you must mark this subquery with LATERAL.", .{});
                 return builder.raise();
+            }
+            // An item of an aliased join (`(a JOIN b) AS x`): the alias
+            // hides it (errorMissingRTE's rte found by searchRangeTable).
+            var outer_scope: ?*const Scope = scope;
+            while (outer_scope) |s| : (outer_scope = s.parent) {
+                for (s.rels[0..s.rel_count]) |*rel| {
+                    if (rel.join_query == none or !joinHides(context, rel.join_query, name, 0)) continue;
+                    return failAt(context, error.TableNotFound, offset).message("invalid reference to FROM-clause entry for table \"{s}\"", .{name})
+                        .detail("There is an entry for table \"{s}\", but it cannot be referenced from this part of the query.", .{name}).raise();
+                }
             }
             var current: ?*const Scope = scope;
             while (current) |s| : (current = s.parent) {
@@ -15811,6 +15867,27 @@ pub fn Binder(comptime config: types.Config) type {
             if (nullable) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within an outer join", .{name}).raise();
         }
 
+        /// How many levels the block of `scope` lies below the block holding
+        /// WITH query `id` (0: that block, or a sibling such as a derived
+        /// table or a set operation's branch): a correlated WITH query runs
+        /// with the holder's outer row (ctelevelsup).
+        fn cteLevelsUp(env: ?*const CteEnv, id: u8, scope: *const Scope) u8 {
+            var current = env;
+            const holder: ?*const Scope = found: while (current) |e| : (current = e.parent) {
+                for (e.ids[0..e.count]) |other| if (other == id) break :found e.outer_scope;
+            } else return 0;
+            // Scopes are copied while a block binds: the holder's enclosing
+            // block is recognised by its plan.
+            const outer_plan: u16 = if (holder) |h| h.plan else none;
+            var hops: u8 = 0;
+            var at: ?*const Scope = scope;
+            while (at) |s| : (at = s.parent) {
+                if (outer_plan != none and s.plan == outer_plan) break;
+                hops +|= 1;
+            }
+            return hops -| 1;
+        }
+
         fn lookupCte(context: *const Context, env: ?*const CteEnv, ident: ast.Ident) ?u8 {
             const wanted = toName(context, ident);
             const plans = plansOf(context);
@@ -15860,7 +15937,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.plans) |plans| plans.sublink = .none;
             if (q.lock.strength != .none and q.values != none) return fail(context, error.UnsupportedStatement).message("{s} cannot be applied to VALUES", .{ast.lockWords(q.lock.strength)}).raise();
             if (q.lock.strength != .none and q.set_op != .none) return fail(context, error.UnsupportedStatement).message("{s} is not allowed with UNION/INTERSECT/EXCEPT", .{ast.lockWords(q.lock.strength)}).raise();
-            var local: CteEnv = .{ .parent = env };
+            var local: CteEnv = .{ .parent = env, .outer_scope = parent };
             var visible = env;
             if (q.cte_count != 0) {
                 for (q.ctes[0..q.cte_count]) |*cte| try bindCte(context, q, cte, parent, &local);
@@ -16123,8 +16200,11 @@ pub fn Binder(comptime config: types.Config) type {
                 plans.ctes[id].binding = .recursive;
                 plans.ctes[id].sublink_base = plans.sublink_depth;
                 plans.ctes[id].term_references = 0;
+                const nested_first = plans.cte_len;
                 const right = try bindPlan(context, body.right, parent, &with_self, true);
                 plans.ctes[id].binding = .none;
+                plans.ctes[id].nested_first = @intCast(nested_first);
+                plans.ctes[id].nested_end = @intCast(plans.cte_len);
                 // parseCheckAggregates: no aggregate in the recursive term.
                 if (plans.ctes[id].term_references != 0 and plans.items[right].agg_count != 0)
                     return fail(context, error.InvalidRecursion).message("aggregate functions are not allowed in a recursive query's recursive term", .{}).raise();
@@ -16945,6 +17025,10 @@ pub fn Binder(comptime config: types.Config) type {
             inner.aggregates = false;
             inner.saw_aggregate = null;
             inner.clause = .group_by;
+            // A set-returning key runs below the grouping (ProjectSet under
+            // the Agg; lowerGroupSetCalls).
+            var set_calls: u8 = 0;
+            inner.set_calls = &set_calls;
             try valueExpr(context, &inner, key);
             try sortableType(context.node(key).ty);
             return key;
@@ -17469,6 +17553,26 @@ pub fn Binder(comptime config: types.Config) type {
                             try addTarget(context, p, id, entry.name);
                         }
                         return;
+                    }
+                    // `outer.*` of an enclosing block's item (a LATERAL item
+                    // or a sub-select): its columns as outer references.
+                    var owner = scope.parent;
+                    var level: u8 = 1;
+                    while (owner) |s| : ({
+                        owner = s.parent;
+                        level +|= 1;
+                    }) {
+                        for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
+                            if (!types.same(rel.name.slice(), qualifier.slice())) continue;
+                            for (0..relationWidth(context, rel)) |column| {
+                                const column_name = relationColumnName(context, rel, column);
+                                if (column_name.len != 0 and column_name[0] == 0) continue;
+                                const id = try context.pool.add(.{ .kind = .column });
+                                bindColumn(context, scope, context.node(id), s, level, index, column);
+                                try addTarget(context, p, id, literalName(column_name));
+                            }
+                            return;
+                        }
                     }
                     return error.TableNotFound;
                 }
@@ -19541,6 +19645,7 @@ pub fn Binder(comptime config: types.Config) type {
                     rel.plan = try child;
                     source.plan = rel.plan;
                     source.lateral = rowBound(&plans.items[rel.plan]);
+                    if (item.join_alias) rel.join_query = item.query;
                     // PostgreSQL: the combining JOIN type must be INNER or
                     // LEFT for a LATERAL reference (42P10).
                     if (source.lateral and (item.join == .right or item.join == .full)) return error.InvalidColumnReference;
@@ -19586,6 +19691,11 @@ pub fn Binder(comptime config: types.Config) type {
                     rel.plan = plans.ctes[cte].plan;
                     rel.name = plans.ctes[cte].name;
                     source.cte = cte;
+                    source.cte_up = cteLevelsUp(env, cte, &scope);
+                    // A correlated WITH query makes every block from this
+                    // one to its holder run again per outer row.
+                    if (plans.ctes[cte].plan != none and plans.items[plans.ctes[cte].plan].correlated)
+                        markCorrelated(context, &scope, source.cte_up +| 1, 0, null);
                     source.plan = rel.plan;
                     plans.ctes[cte].referenced = true;plans.ctes[cte].references+=1;
                     // PostgreSQL: WITH query "x" does not have a RETURNING clause.
@@ -19902,8 +20012,8 @@ pub fn Binder(comptime config: types.Config) type {
             try bindCounts(context, &scope, q, p);
             bindTies(q, p, order[0..order_count]);
             p.constant_source_safe=!q.distinct and q.order_count==0 and !q.limit_present and !q.offset_present;
+            try lowerGroupSetCalls(context,id);
             try lowerWindows(context,id);
-            if (p.window_count != 0 and p.unnest_column != none) return error.UnsupportedStatement;
             if (context.dialect == .tds and !p.grouped and p.window_count == 0) {
                 var direct: [config.relations]?Int4Source = @splat(null);
                 for (p.sources[0..p.source_count], 0..) |operand, index| {
@@ -20262,7 +20372,14 @@ pub fn Binder(comptime config: types.Config) type {
                 const column=try windowInput(context,input,id);n.kind=.column;n.relation=0;n.column=column;return;
             }
             if(n.kind==.scalar_subquery or n.kind==.exists_subquery or n.kind==.in_subquery) {
-                if(rowBound(&plansOf(context).items[@intCast(n.integer)])) return error.UnsupportedStatement;
+                if(rowBound(&plansOf(context).items[@intCast(n.integer)])) {
+                    // A correlated subquery reads the input row: the input
+                    // computes it (PostgreSQL's SubPlan below the WindowAgg).
+                    const column=try windowInput(context,input,id);
+                    const next=n.next;const ty=n.ty;
+                    n.*=.{.kind=.column,.relation=0,.column=column,.ty=ty,.next=next};
+                    return;
+                }
                 if(n.kind!=.in_subquery) return;
             }
             try lowerWindowTree(context,p,input,n.a);try lowerWindowTree(context,p,input,n.c);
@@ -20353,6 +20470,83 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// A GROUP BY key calling a set-returning function: PostgreSQL
+        /// runs a ProjectSet below the Agg. The block's FROM / WHERE move
+        /// into a child block whose select list is the set-returning keys
+        /// and the columns the keys and aggregates read; the block groups
+        /// the child's rows. Select-list calls the keys do not cover stay
+        /// above the grouping.
+        fn lowerGroupSetCalls(context:*const Context,id:u16) Error!void {
+            const plans=plansOf(context);const p=&plans.items[id];
+            if(p.key_count==0) return;
+            var any=false;
+            for(p.keys[0..p.key_count]) |key| any=any or setCallIn(context,key)!=none;
+            if(!any) return;
+            if(p.window_count!=0 or p.decor.count!=0 or p.locking or p.carry) return error.UnsupportedStatement;
+            const child=try newPlan(context);const input=&plans.items[child];input.*=p.*;Plans.detachColumns(input);
+            input.planned_checked=true;input.planned_error=null;@memset(input.planned_targets,null);@memset(input.constant_known,false);
+            input.count=0;input.width=0;input.order_count=0;input.distinct=.none;input.distinct_on_count=0;
+            input.limit=0xffffffffffffffff;input.offset=0;input.with_ties=false;input.limit_expr=none;input.offset_expr=none;
+            input.grouped=false;input.rollup=false;input.key_count=0;input.agg_count=0;input.window_aggregate_count=0;
+            input.having=none;input.grouping_sets=none;input.set_call_count=0;input.unnest_column=none;
+            for(p.keys[0..p.key_count]) |*key| {
+                if(setCallIn(context,key.*)!=none) {
+                    const column=try windowInput(context,input,key.*);
+                    try collectSetCalls(context,input.targets[column],input,.none);
+                    if(input.unnest_column==none) input.unnest_column=column;
+                    key.*=try groupInputColumn(context,key.*,column);
+                } else key.*=try groupInputTree(context,input,key.*);
+            }
+            for(p.aggs[0..p.agg_count]) |*agg| {
+                agg.arg=try groupInputChain(context,input,agg.arg);
+                agg.filter=try groupInputTree(context,input,agg.filter);
+            }
+            input.width=input.count;
+            try planRoom(context,input,input.count,input.width);
+            p.source_count=1;p.sources[0]=.{.plan=child};p.where=none;p.general_join=false;
+            // The select list's own calls (those no key covers).
+            p.set_call_count=0;p.unnest_column=none;
+            for(p.targets[0..p.width],0..) |target,column| if(setCallIn(context,target)!=none) {
+                try collectSetCalls(context,target,p,.none);
+                if(p.unnest_column==none) p.unnest_column=@intCast(column);
+            };
+        }
+
+        /// A column of the grouped block's child standing for `id`.
+        fn groupInputColumn(context:*const Context,id:u16,column:u16) Error!u16 {
+            const n=context.node(id);
+            return context.pool.add(.{.kind=.column,.relation=0,.column=column,.ty=n.ty,.typmod=n.typmod,.name=n.name,.collation=n.collation,.collation_state=n.collation_state});
+        }
+
+        /// A copy of `id` reading the child block's columns (its own
+        /// level's columns and correlated subqueries become child columns).
+        fn groupInputTree(context:*const Context,input:*Plan,id:u16) Error!u16 {
+            if(id==none) return none;
+            const n=context.node(id);
+            switch(n.kind) {
+                .column,.catalog_tableoid=>if(n.level==0) return groupInputColumn(context,id,try windowInput(context,input,id)),
+                .scalar_subquery,.exists_subquery,.in_subquery=>if(rowBound(&plansOf(context).items[@intCast(n.integer)])) return groupInputColumn(context,id,try windowInput(context,input,id)),
+                .aggregate=>if(n.level!=0) return cloneTree(context,id),
+                else=>{},
+            }
+            var copy=n.*;
+            copy.a=try groupInputTree(context,input,copy.a);
+            copy.c=try groupInputTree(context,input,copy.c);
+            copy.b=if(listOwner(copy.kind)) try groupInputChain(context,input,copy.b) else try groupInputTree(context,input,copy.b);
+            copy.next=none;
+            return context.pool.add(copy);
+        }
+
+        fn groupInputChain(context:*const Context,input:*Plan,id:u16) Error!u16 {
+            var head:u16=none;var last:u16=none;var item=id;
+            while(item!=none) : (item=context.node(item).next) {
+                const lowered=try groupInputTree(context,input,item);
+                if(head==none) head=lowered else context.node(last).next=lowered;
+                last=lowered;
+            }
+            return head;
+        }
+
         fn lowerWindows(context:*const Context,id:u16) Error!void {
             const plans=plansOf(context);const p=&plans.items[id];var active=false;
             for(p.targets[0..p.width]) |target| active=active or containsWindow(context,target);
@@ -20364,6 +20558,17 @@ pub fn Binder(comptime config: types.Config) type {
             input.limit=0xffffffffffffffff;input.offset=0;
             for(p.targets[0..p.width]) |*target| {
                 target.*=try cloneTree(context,target.*);try lowerWindowTree(context,p,input,target.*);
+            }
+            // Set-returning calls of the select list run above the WindowAggs
+            // (PostgreSQL's ProjectSet over WindowAgg): the input has none,
+            // the block records the lowered copies' calls.
+            input.unnest_column=none;input.set_call_count=0;
+            if(p.set_call_count!=0) {
+                p.set_call_count=0;p.unnest_column=none;
+                for(p.targets[0..p.width],0..) |target,column| if(setCallIn(context,target)!=none) {
+                    try collectSetCalls(context,target,p,.none);
+                    if(p.unnest_column==none) p.unnest_column=@intCast(column);
+                };
             }
             input.width=input.count+p.window_count;
             if(input.width>Plans.plan_width) return over(context, .projection_columns, error.StatementTooComplex);

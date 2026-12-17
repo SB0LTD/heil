@@ -2082,7 +2082,11 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                     return list;
                 }
-                if (source.cte != B.no_cte) return self.materializeCte(source.cte, outer);
+                if (source.cte != B.no_cte) {
+                    var holder = outer;
+                    for (0..source.cte_up) |_| holder = (holder orelse break).outer orelse break;
+                    return self.materializeCte(source.cte, holder);
+                }
                 if (source.view) |view| {
                     const hook = self.work.views orelse return error.UnsupportedStatement;
                     var sink: RowSink = .{ .query = self, .list = .{ .start = @intCast(self.work.ref_low) }, .width = catalog.viewColumns(view).len, .source_index = source_index };
@@ -16394,7 +16398,8 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             }
             fn windowOutput(self:*Query,p:*const B.Plan,rows:List,outer:?*const E.Context) Error!List {
-                if(p.distinct!=.none) {
+                // Set-returning targets: ProjectSet over the WindowAggs, then the sort.
+                if(p.distinct!=.none or p.unnest_column!=none) {
                     const tuples:Tuples=.{.start=rows.start,.count=rows.count,.width=1};
                     return self.finish(p,try self.project(p,tuples,outer));
                 }
@@ -16588,11 +16593,15 @@ pub fn Exec(comptime config: types.Config) type {
 
             fn coreBlock(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
                 if (p.locking or p.carry) return self.lockedRows(p, outer);
+                if (p.window_count != 0) return self.windowCore(p, outer) catch |err| self.heldBy(.windows, err);
+                if (p.order_count != 0 and self.poolState() == .effects) {
+                    var late: LateSet = .empty;
+                    if (self.lateTargets(p, &late)) return self.lateProjection(p, outer, &late);
+                }
                 if (p.unnest_column != none and !p.grouped) {
                     const tuples = try self.join(p, outer);
                     return self.finish(p, try self.project(p, tuples, outer));
                 }
-                if (p.window_count != 0) return self.windowCore(p, outer) catch |err| self.heldBy(.windows, err);
                 if (p.grouping_sets != none) return self.groupingSets(p, outer) catch |err| self.heldBy(.groups, err);
                 if(p.rollup) {
                     if(comptime config.dimension_group_ids and S.compact_enabled) if(streamEligible(p) and self.repeatable() and !self.collectingPlan(p)) {
@@ -16921,6 +16930,72 @@ pub fn Exec(comptime config: types.Config) type {
                 const tuples = try self.join(p, outer);
                 const rows = if (p.grouped) try self.groupTuples(p, tuples, outer) else try self.project(p, tuples, outer);
                 return self.finish(p, rows);
+            }
+
+            const LateSet = @import("std").StaticBitSet(2 * types.projectionColumns(config));
+
+            /// make_sort_input_target: select-list items calling a volatile
+            /// function that no sort key reads are computed above the sort
+            /// and LIMIT, for the rows they keep only (nextval once per
+            /// returned row, in output order).
+            fn lateTargets(self: *const Query, p: *const B.Plan, late: *LateSet) bool {
+                if (p.grouped or p.distinct != .none or p.unnest_column != none or p.grouping_sets != none or p.rollup or
+                    p.locking or p.carry or p.width > late.capacity()) return false;
+                for (p.targets[0..p.width], 0..) |id, column| if (self.volatileTree(id)) late.set(column);
+                for (p.order[0..p.order_count]) |key| late.unset(key.column);
+                return late.count() != 0;
+            }
+
+            fn volatileTree(self: *const Query, id: u16) bool {
+                if (id == none) return false;
+                const n = &self.pool.nodes[id];
+                switch (n.kind) {
+                    .function => if (!ast.canRepeatFunction(n.func)) return true,
+                    // A subquery is its own block (PostgreSQL's SubPlan reads
+                    // its own volatility; kept in place here).
+                    .scalar_subquery, .exists_subquery, .in_subquery => return false,
+                    else => {},
+                }
+                if (self.volatileTree(n.a) or self.volatileTree(n.c)) return true;
+                switch (n.kind) {
+                    .in_list, .case_expr, .coalesce, .function, .row_constructor, .row_compare, .row_in => {
+                        var item = n.b;
+                        while (item != none) : (item = self.pool.nodes[item].next) if (self.volatileTree(item)) return true;
+                        return false;
+                    },
+                    else => return self.volatileTree(n.b),
+                }
+            }
+
+            /// The rows are projected without the late items, sorted and
+            /// cut to OFFSET / LIMIT; the late items then run for each kept
+            /// row against its input tuple (recovered from its cells'
+            /// position, as windowOutput does).
+            fn lateProjection(self: *Query, p: *const B.Plan, outer: ?*const E.Context, late: *const LateSet) Error!List {
+                const tuples = try self.join(p, outer);
+                var ctx = self.context(outer);
+                var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
+                defer self.work.giveRows(&tuple_rows);
+                const amount = @mulWithOverflow(@as(usize, tuples.count), p.width);
+                if (amount[1] != 0) return error.WorkspaceCapacity;
+                const base = try self.cells(amount[0]);
+                var out: List = .{ .start = @intCast(self.work.ref_low) };
+                for (0..tuples.count) |index| {
+                    try self.session.checkpoint();
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, index);
+                    const target = base + index * p.width;
+                    for (p.targets[0..p.width], 0..) |id, column| self.work.cells[target + column] = if (late.isSet(column) or !p.required[column]) .null_value else try E.eval(&ctx, id);
+                    try self.push(&out, @intCast(target));
+                }
+                const selected = try self.finish(p, out);
+                for (self.handles(selected)) |at| {
+                    try self.session.checkpoint();
+                    self.setTuple(p, &ctx, &tuple_rows, tuples, (at - base) / p.width);
+                    for (p.targets[0..p.width], 0..) |id, column| if (late.isSet(column) and p.required[column]) {
+                        self.work.cells[at + column] = try E.eval(&ctx, id);
+                    };
+                }
+                return selected;
             }
 
             const Sink = struct { plan: *const B.Plan, groups: *Groups };
@@ -17262,6 +17337,13 @@ pub fn Exec(comptime config: types.Config) type {
                 self.cte_demand = p.offset +| p.limit;
             }
 
+            fn resetNestedCtes(self: *Query, id: u8) void {
+                const definition = &self.plans.ctes[id];
+                for (definition.nested_first..definition.nested_end) |nested| {
+                    if (self.work.ctes[nested].state == .done) self.work.ctes[nested].state = .idle;
+                }
+            }
+
             fn materializeCteBody(self: *Query, id: u8, outer: ?*const E.Context) Error!List {
                 const demand: u64 = if (self.cte_demand_id == id) self.cte_demand else 0xffffffffffffffff;
                 self.cte_demand_id = B.no_cte;
@@ -17274,7 +17356,10 @@ pub fn Exec(comptime config: types.Config) type {
                 }
                 const definition = &self.plans.ctes[id];
                 const p = &self.plans.items[definition.plan];
-                if (p.correlated) {
+                // A correlated query runs for every outer row; a recursive
+                // one iterates afresh each time (PostgreSQL rescans it when
+                // its parameters change) and keeps no rows.
+                if (p.correlated and (!definition.recursive or definition.search or definition.cycle)) {
                     if (definition.recursive) return error.UnsupportedStatement;
                     return self.run(definition.plan, outer);
                 }
@@ -17298,6 +17383,7 @@ pub fn Exec(comptime config: types.Config) type {
                     state.state = .iterating;
                     try self.session.checkpoint();
                     state.working = working;
+                    self.resetNestedCtes(id);
                     at = self.mark();
                     var step = try self.run(p.right, outer);
                     if (!p.set_all) step = try self.fresh(result, step, width);
@@ -17311,7 +17397,7 @@ pub fn Exec(comptime config: types.Config) type {
                     working = added;
                 }
                 state.rows = result;
-                state.state = .done;
+                state.state = if (p.correlated) .idle else .done;
                 return result;
             }
 
@@ -17340,6 +17426,7 @@ pub fn Exec(comptime config: types.Config) type {
                 self.selfHandles(definition, result);
                 var working = result;
                 while (result.count < demand) {
+                    self.resetNestedCtes(id);
                     state.state = .iterating;
                     try self.session.checkpoint();
                     at = self.mark();
