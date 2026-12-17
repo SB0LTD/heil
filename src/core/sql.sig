@@ -35575,6 +35575,10 @@ pub fn Database(comptime config: Config) type {
                 .set => |set| {
                     var name: ControlText = .{};
                     try settingName(source, set.name, &name);
+                    // valid_custom_variable_name (42602).
+                    if (set.name.special == .none and std.mem.indexOfScalar(u8, name.slice(), '.') != null and !validCustomName(name.slice()))
+                        return self.raiseWith(error.InvalidName).message("invalid configuration parameter name \"{s}\"", .{name.slice()})
+                            .detail("Custom parameter names must be two or more simple identifiers separated by dots.", .{}).raise();
                     var value: ControlText = .{};
                     const kind = try settingValue(source, set.value, &value);
                     try self.setSetting(slot, set.local, name.slice(), kind, value.slice());
@@ -45692,7 +45696,35 @@ pub fn Database(comptime config: Config) type {
 
         fn settingName(source: []const u8, name: ast.SettingName, out: *ControlText) Error!void {
             const special: []const u8 = switch (name.special) {
-                .none => return decodeIdent(source, name.ident, out),
+                .none => {
+                    const raw = name.ident.span.slice(source);
+                    if (name.ident.quoted or std.mem.indexOfScalar(u8, raw, '"') == null) return decodeIdent(source, name.ident, out);
+                    // prefix."part": unquoted parts fold, quoted ones keep
+                    // their text ("" is one quote).
+                    var len: usize = 0;
+                    var at: usize = 0;
+                    while (at < raw.len) {
+                        if (raw[at] == '"') {
+                            at += 1;
+                            while (at < raw.len) : (at += 1) {
+                                if (raw[at] == '"') {
+                                    if (at + 1 < raw.len and raw[at + 1] == '"') at += 1 else break;
+                                }
+                                if (len == out.bytes.len) return error.NameCapacity;
+                                out.bytes[len] = raw[at];
+                                len += 1;
+                            }
+                            at += 1;
+                            continue;
+                        }
+                        if (len == out.bytes.len) return error.NameCapacity;
+                        out.bytes[len] = types.lower(raw[at]);
+                        len += 1;
+                        at += 1;
+                    }
+                    out.len = len;
+                    return;
+                },
                 .time_zone => "timezone",
                 .xml_option => "xmloption",
                 .session_authorization => "session_authorization",
@@ -45701,6 +45733,21 @@ pub fn Database(comptime config: Config) type {
             };
             out.len = special.len;
             @memcpy(out.bytes[0..special.len], special);
+        }
+
+        /// valid_custom_variable_name: dot-separated simple identifiers.
+        fn validCustomName(name: []const u8) bool {
+            var parts = std.mem.splitScalar(u8, name, '.');
+            var count: usize = 0;
+            while (parts.next()) |part| {
+                count += 1;
+                if (part.len == 0) return false;
+                for (part, 0..) |byte, index| {
+                    const ok = std.ascii.isAlphabetic(byte) or byte == '_' or byte >= 0x80 or (index != 0 and (std.ascii.isDigit(byte) or byte == '$'));
+                    if (!ok) return false;
+                }
+            }
+            return count >= 2;
         }
 
         fn settingValue(source: []const u8, value: ast.SettingValue, out: *ControlText) Error!SettingValueKind {

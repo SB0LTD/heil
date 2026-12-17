@@ -3179,9 +3179,11 @@ pub fn Parser(comptime config: types.Config) type {
             while (self.isSymbol(.dot)) {
                 try self.advance();
                 const part = self.current;
-                if (part.kind != .word) return error.Syntax;
+                // var_name: ColId parts, quoted ones included (the engine
+                // decodes them and checks the custom name).
+                if (part.kind != .word and part.kind != .quoted_word) return error.Syntax;
                 try self.advance();
-                out.span.len = part.end - out.span.start;
+                out.span.len = part.end + @intFromBool(part.kind == .quoted_word) - out.span.start;
                 out.len = out.span.len;
                 if (out.len > config.name_bytes) return error.NameCapacity;
             }
