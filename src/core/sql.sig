@@ -39967,8 +39967,19 @@ pub fn Database(comptime config: Config) type {
 
         /// PG_CONTEXT: the context now.
         pub fn routineContextText(self: *Self, out: *V.Text) Error!void {
-            const length = self.renderContext(&out.bytes) orelse return error.TextCapacity;
-            out.len = length;
+            if (self.renderContext(&out.bytes)) |length| {
+                out.len = length;
+                return;
+            }
+            // Longer than a cell (nested calls): the text goes to the
+            // statement's value region, as other computed long values
+            // do, and the cell points there for the routine's variable.
+            if (self.session.max_value_bytes == 0) return error.TextCapacity;
+            const region = self.session.value_bytes orelse return error.TextCapacity;
+            const room = region.available();
+            const length = self.renderContext(room[0..@min(room.len, self.session.max_value_bytes)]) orelse return error.TextCapacity;
+            region.used += length;
+            out.* = V.Text.fromValueBytes(room[0..length]);
         }
 
         /// The context lines, innermost first, as PostgreSQL's error context

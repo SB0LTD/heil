@@ -3911,15 +3911,46 @@ pub fn Routines(comptime config: types.Config) type {
                     // A domain variable's value passes the domain's
                     // constraints (domain-routines lane).
                     if (place.record == 0) column.domain = self.frame.variables.items[place.index].domain;
-                    const stored = try D.store(&column, value, self.host.routineSession());
                     switch (place.record) {
                         0 => {
+                            const stored = try self.ownLong(try D.storeValue(&column, value, self.host.routineSession()));
                             if (stored == .null_value and self.frame.not_null[place.index]) return error.NullValueNotAllowed;
                             self.frame.cells[place.index] = stored;
+                            return;
                         },
+                        else => {},
+                    }
+                    const stored = try D.store(&column, value, self.host.routineSession());
+                    switch (place.record) {
+                        0 => unreachable,
                         1 => (self.frame.new orelse return error.ObjectNotInPrerequisiteState)[place.index] = stored,
                         else => (self.frame.old orelse return error.ObjectNotInPrerequisiteState)[place.index] = stored,
                     }
+                }
+
+                /// A variable's value longer than a cell (round 5): its bytes
+                /// must live as long as the routine. Values computed at the
+                /// routine's level are in the value region of the statement
+                /// the routine runs under, below every nested statement's
+                /// floor, and stay. Bytes elsewhere (a nested statement's
+                /// region, which the next one reuses) are copied there
+                /// first. Without bound value memory a long value is 54000,
+                /// as before.
+                fn ownLong(self: *Self, value: V.Cell) Error!V.Cell {
+                    const bytes = V.outOfLine(&value) orelse return value;
+                    const session = self.host.routineSession();
+                    if (session.max_value_bytes == 0) return error.TextCapacity;
+                    const region = session.value_bytes orelse return error.TextCapacity;
+                    const base = @intFromPtr(region.bytes.ptr);
+                    const at = @intFromPtr(bytes.ptr);
+                    if (at >= base and at + bytes.len <= base + region.used) return value;
+                    if (bytes.len > region.bytes.len - region.used) return error.TextCapacity;
+                    // A nested statement's bytes lie above `used` and may
+                    // overlap the destination: a forward copy is safe there.
+                    const owned = region.bytes[region.used..][0..bytes.len];
+                    std.mem.copyForwards(u8, owned, bytes);
+                    region.used += bytes.len;
+                    return V.relocated(&value, owned);
                 }
 
                 /// `variable.field := value`: the record with that field
@@ -4001,12 +4032,12 @@ pub fn Routines(comptime config: types.Config) type {
                     const to = types.typeOfData(column.data_type);
                     if (to == .record or types.recordArray(to)) {
                         const value = try self.evaluate(span, .run, column);
-                        return D.store(column, value, self.host.routineSession());
+                        return self.ownLong(try D.storeValue(column, value, self.host.routineSession()));
                     }
                     self.noteExpression(span, false);
                     var from: types.Type = .unknown;
                     const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
-                    return D.store(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession());
+                    return self.ownLong(try D.storeValue(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession()));
                 }
 
                 fn assignment(self: *Self, mode: Mode) Error!Signal {
