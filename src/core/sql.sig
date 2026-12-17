@@ -27516,6 +27516,21 @@ pub fn Database(comptime config: Config) type {
             /// pg_catalog) is written qualified, as stored texts resolve
             /// through public (ddl-alter); display deparses it again.
             stored_form: bool = false,
+            /// A view text rewritten before RENAME / RENAME COLUMN / SET
+            /// SCHEMA of a relation it reads: the relation prints as it
+            /// will be named.
+            rename: ?*const DeparseRename = null,
+        };
+
+        /// The names a relation takes in the statement renaming it (or
+        /// one of its columns, or moving it): its stored references still
+        /// resolve under the old ones.
+        pub const DeparseRename = struct {
+            oid: u32,
+            name: []const u8,
+            namespace: u32,
+            column: ?usize = null,
+            column_name: []const u8 = "",
         };
 
         fn writerScope(self: *const Self) CatalogScope {
@@ -27543,8 +27558,14 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
-            return .{ .handle = @intFromPtr(table), .oid = table.oid, .name = table.name.slice(), .schema = self.namespaceName(table.namespace),
-                .visible = self.inScopePath(scope, table.namespace, table.name.slice()), .width = table.column_count };
+            var name = table.name.slice();
+            var namespace = table.namespace;
+            if (scope.rename) |rename| if (rename.oid == table.oid) {
+                name = rename.name;
+                namespace = rename.namespace;
+            };
+            return .{ .handle = @intFromPtr(table), .oid = table.oid, .name = name, .schema = self.namespaceName(namespace),
+                .visible = self.inScopePath(scope, namespace, name), .width = table.column_count };
         }
 
         fn deparseRelation(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *RU.Relation) bool {
@@ -27569,11 +27590,16 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        fn deparseColumn(_: *const anyopaque, rel: *const RU.Relation, index: usize) RU.Column {
+        fn deparseColumn(ptr: *const anyopaque, rel: *const RU.Relation, index: usize) RU.Column {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
             const table: *const S.Table = @ptrFromInt(rel.handle);
             const column = &table.columns[index];
-            if (column.data_type == .record) return .{ .name = column.name.slice() };
-            return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod };
+            var print: []const u8 = "";
+            if (scope.rename) |rename| if (rename.oid == rel.oid and rename.column != null and rename.column.? == index) {
+                print = rename.column_name;
+            };
+            if (column.data_type == .record) return .{ .name = column.name.slice(), .print = print };
+            return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod, .print = print };
         }
 
         const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, lists: A.Pool.ListMark };
@@ -29554,6 +29580,7 @@ pub fn Database(comptime config: Config) type {
             // other tables referencing a dropped column (ddl-alter, wave 5).
             try self.alterTriggerColumns(slot, alter, snap);
             if (alter.view_check) try self.alterViewCheck(slot, alter, snap);
+            if (alter.view_rewrite) try self.rewriteDependentViews(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
             try self.reserveWrites(slot, 3 + 2 * config.columns);
@@ -30018,6 +30045,56 @@ pub fn Database(comptime config: Config) type {
                     .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
                 self.noteCascade("{f}", .{self.relationLabel(view)});
                 _ = try self.dropTable(slot, found.slot, true, snap);
+            }
+        }
+
+        /// RENAME, RENAME COLUMN or SET SCHEMA of a relation views read:
+        /// PostgreSQL's views name it by OID, RamSQL's by text, so each
+        /// view reading it stores ruleutils' text of its query written
+        /// with the new names (as pg_get_viewdef shows it afterwards; an
+        /// unaliased reference keeps following the relation's name). A
+        /// view outside the deparser's subset still refuses (0A000).
+        noinline fn rewriteDependentViews(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            var rename: DeparseRename = .{ .oid = source.oid, .name = alter.name.slice(), .namespace = alter.namespace orelse source.namespace };
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin == S.added_column or origin >= source.column_count) continue;
+                if (types.same(alter.columns[column].name.slice(), source.columns[origin].name.slice())) continue;
+                rename.column = origin;
+                rename.column_name = alter.columns[column].name.slice();
+                break;
+            }
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' or found.slot == alter.table) continue;
+                const view = &self.tables[found.slot];
+                if (view.pending_drop or (view.relkind != 'v' and view.relkind != 'm')) continue;
+                var depends = false;
+                for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
+                if (!depends) continue;
+                // Temporary views resolve their text through pg_temp.
+                if (self.temporaryNamespace(view.namespace)) return error.UnsupportedStatement;
+                if (self.ddl.len == self.ddl.slots.len) return error.StackDepthExceeded;
+                const ddl_mark = self.ddl.len;
+                self.ddl.len += 1;
+                defer self.ddl.len = ddl_mark;
+                const rewrite = self.ddl.slots[ddl_mark].alter();
+                rewrite.* = .{ .table = found.slot, .name = view.name, .columns = undefined, .count = view.column_count, .constraints = undefined, .constraint_count = view.constraint_count, .sources = undefined, .extras = S.extrasOf(view), .command = .create_view };
+                @memcpy(rewrite.columns[0..view.column_count], view.columns[0..view.column_count]);
+                @memset(rewrite.columns[view.column_count..], .{});
+                @memcpy(rewrite.constraints[0..view.constraint_count], view.constraints[0..view.constraint_count]);
+                @memset(rewrite.constraints[view.constraint_count..], .{});
+                for (0..config.columns) |column| rewrite.sources[column] = @intCast(column);
+                const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .rename = &rename };
+                const buffer = &rewrite.extras.query.bytes;
+                const length = (try deparseView(&scope, view, false, buffer)) orelse return error.UnsupportedStatement;
+                // The stored text: the query alone (no `;`, no indent).
+                var text = std.mem.trim(u8, buffer[0..length], " \n");
+                if (text.len != 0 and text[text.len - 1] == ';') text = text[0 .. text.len - 1];
+                std.mem.copyForwards(u8, buffer[0..text.len], text);
+                rewrite.extras.query.len = @intCast(text.len);
+                try self.alterTable(slot, rewrite, snap);
             }
         }
 

@@ -842,6 +842,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// Views reading the table are checked column by column by the
             /// engine (dropped or retyped columns they use).
             view_check: bool = false,
+            /// RENAME, RENAME COLUMN or SET SCHEMA of a relation views
+            /// read: the engine stores each view's text with the new names.
+            view_rewrite: bool = false,
             /// DROP CONSTRAINT of the primary key: views grouping by it are
             /// checked too (2BP01).
             dropped_primary: ?V.Name = null,
@@ -23132,13 +23135,13 @@ pub fn Binder(comptime config: types.Config) type {
             const dependents = dependentViews(context, entry.oid);
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .rename_table => |ident| {
-                    if (dependents) return error.UnsupportedStatement;
+                    if (dependents) out.view_rewrite = true;
                     const name = toName(context, ident);
                     if (relationNameTaken(context, out.namespace orelse entry.namespace, name.slice())) return error.TableExists;
                     out.name = name;
                 },
                 .rename_column => |*rename| {
-                    if (dependents) return error.UnsupportedStatement;
+                    if (dependents) out.view_rewrite = true;
                     const from = toName(context, rename.from);
                     const to = toName(context, rename.to);
                     const position = alterColumn(out, from.slice()) orelse return error.ColumnNotFound;
@@ -23169,7 +23172,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.UnsupportedStatement).message("cannot move objects into or out of temporary schemas", .{}).raise();
                     const target = try qualifierNamespace(context, ident);
                     if (target == entry.namespace) continue;
-                    if (dependents) return error.UnsupportedStatement;
+                    if (dependents) out.view_rewrite = true;
                     if (context.namespace_create) |privilege| try privilege.check(privilege.ptr, context.session.role, target, context.snapshot, true);
                     if (relationNameTaken(context, target, out.name.slice())) return error.TableExists;
                     out.namespace = target;
@@ -23648,8 +23651,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.family_target != null) {
                         if (outsideParentHasColumn(context, entry, context.tables[found.slot].oid, from.slice())) return fail(context, error.InvalidTableDefinition).message("cannot rename inherited column \"{s}\"", .{from.slice()}).raise();
                     }
-                    // Views keep their stored text: their tables keep column names.
-                    if (dependentViews(context, entry.oid)) return error.UnsupportedStatement;
+                    // Views keep their stored text: the engine writes it
+                    // again with the new column name.
+                    if (dependentViews(context, entry.oid)) out.view_rewrite = true;
                     // A NOT NULL constraint keeps the name it was created with.
                     freezeNotNullName(out.name, &out.columns[position]);
                     out.columns[position].name = to;
@@ -23954,7 +23958,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .rename_table => |ident| {
                     const name = toName(context, ident);
                     if (context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null) return relationExists(context, name.slice(), false);
-                    if (dependentViews(context, entry.oid)) return error.UnsupportedStatement;
+                    if (dependentViews(context, entry.oid)) out.view_rewrite = true;
                     for (out.columns[0..out.count]) |*column| freezeNotNullName(out.name, column);
                     // PostgreSQL keeps the index name `<old>_pkey`.
                     var primary = false;
