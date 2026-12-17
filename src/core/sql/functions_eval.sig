@@ -108,9 +108,11 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
             const ascii = n.input_ctype == .c;
             switch (n.func) {
                 .quote_ident, .quote_literal => try strings.quoteSql(textOf(&cells[0]), n.func == .quote_ident, ctx.session.quote_all_identifiers, out, control),
-                .lower, .casefold => try strings.mapCaseCtype(textOf(&cells[0]), .lower, ascii, out, control),
-                .upper => try strings.mapCaseCtype(textOf(&cells[0]), .upper, ascii, out, control),
-                .initcap => try strings.mapCaseCtype(textOf(&cells[0]), .initcap, ascii, out, control),
+                .lower, .casefold, .upper, .initcap => if (n.input_ctype == .builtin_utf8)
+                    try strings.mapCaseBuiltin(textOf(&cells[0]), if (n.func == .upper) .upper else if (n.func == .initcap) .initcap else .lower, n.func == .casefold, out, control)
+                else
+                    try strings.mapCaseCtype(textOf(&cells[0]), if (n.func == .upper) .upper else if (n.func == .initcap) .initcap else .lower, ascii, out, control),
+
                 .replace => try strings.replace(textOf(&cells[0]), textOf(&cells[1]), textOf(&cells[2]), out, control),
                 .translate => try strings.translate(textOf(&cells[0]), textOf(&cells[1]), textOf(&cells[2]), out, control),
                 .repeat => try strings.repeat(textOf(&cells[0]), int32Of(&cells[1]), out, control),

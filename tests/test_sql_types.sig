@@ -668,7 +668,14 @@ fn typesLaneRound3() !void {
     try row("SELECT date '1991-02-03' - time '04:05:06', pg_typeof(date '1991-02-03' - time '04:05:06')", "1991-02-02 19:54:54|timestamp without time zone");
     try says("SELECT date_trunc('week', interval '1 month')", "unit \"week\" not supported for type interval", "Months usually have fractional weeks.", null);
     try row("SELECT extract(epoch from interval '1000000000 days'), extract(epoch from interval '1 day 2 us')", "86400000000000.000000|86400.000002");
+    // The builtin provider's C.UTF-8 (pg_c_utf8; pg_locale_builtin.c).
+    try says("CREATE COLLATION r3_bad (provider = builtin, locale = 'C_UTF8')", "invalid locale name \"C_UTF8\" for builtin provider", null, null);
+    try exec("CREATE COLLATION r3_c_utf8 (provider = builtin, locale = 'C.UTF8')");
+    try row("SELECT colllocale, collprovider FROM pg_collation WHERE collname = 'r3_c_utf8'", "C.UTF-8|b");
+    try row("SELECT initcap(U&'\\039B\\03BB 1a \\FF11a' COLLATE pg_c_utf8), initcap(U&'\\039B\\03BB 1a \\FF11a'), lower(U&'\\023A' COLLATE r3_c_utf8)", "\u{39b}\u{3bb} 1a \u{ff11}A|\u{39b}\u{3bb} 1a \u{ff11}a|\u{2c65}");
+    try row("SELECT casefold(U&'Ab \\0130 \\1E9E \\03A3\\03C3\\03C2' COLLATE pg_c_utf8), lower(U&'\\0391\\03A3' COLLATE pg_c_utf8), 'b' < 'B' COLLATE pg_c_utf8", "ab \u{130} \u{df} \u{3c3}\u{3c3}\u{3c3}|\u{3b1}\u{3c3}|f");
     // standard_conforming_strings = off (scan.l).
+
     db.session.nonstandard_strings = true;
     defer db.session.nonstandard_strings = false;
     try row("SELECT 'a\\\\b', 'c\\'d', 'x\\ty', E'\\\\'", "a\\b|c'd|x\ty|\\");

@@ -12547,11 +12547,20 @@ pub fn Database(comptime config: Config) type {
             if (builtin_provider) {
                 const name = locale orelse return error.InvalidObjectDefinition;
                 switch (collation.builtinLocale(name)) {
-                    .invalid => return error.WrongObjectType,
-                    // The builtin provider's Unicode locales (honest gap).
+                    .invalid => {
+                        _ = self.messages.begin(error.WrongObjectType).message("invalid locale name \"{s}\" for builtin provider", .{name});
+                        return error.WrongObjectType;
+                    },
+                    // PG_UNICODE_FAST's full case mapping (honest gap).
                     .unsupported => return error.UnsupportedStatement,
                     .c => {},
+                    .c_utf8 => {
+                        // builtin_validate_locale's canonical spelling.
+                        locale = "C.UTF-8";
+                        kind = .builtin_utf8;
+                    },
                 }
+
                 collate = null;
                 ctype = null;
             } else {
