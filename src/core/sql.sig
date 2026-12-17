@@ -30416,6 +30416,19 @@ pub fn Database(comptime config: Config) type {
                 .schema(diag.schema.slice()).table(diag.table.slice()).column(diag.column.slice()).datatype(diag.datatype.slice()).constraint(diag.constraint.slice());
         }
 
+        /// A compile-time error of a routine body at statement offset `at`.
+        pub fn routineRaiseAt(self: *Self, diag: *const R.Diagnostics, at: ?usize) void {
+            self.routineRaise(diag);
+            if (at) |offset| _ = self.amendFailure(diag.err).position(offset);
+        }
+
+        /// A compile-time WARNING of a routine body (notices carry no
+        /// statement position here, so `at` is not sent).
+        pub fn routineNoticeAt(self: *Self, level: messages.Level, diag: *const R.Diagnostics, at: ?usize) void {
+            _ = at;
+            self.notice(level).field(.message, diag.message.slice()).state(&diag.state).send();
+        }
+
         /// RAISE DEBUG / LOG / INFO / NOTICE / WARNING: a notice with the
         /// RAISE's fields and the routine context, sent to the session.
         pub fn routineNotice(self: *Self, level: messages.Level, diag: *const R.Diagnostics, has_state: bool) void {
@@ -31364,7 +31377,7 @@ pub fn Database(comptime config: Config) type {
             if (self.sessionState().values.check_function_bodies) {
                 var after = snap;
                 after.cid += 1;
-                try self.validateRoutine(&self.objects.routines[index], after);
+                try self.validateRoutine(&self.objects.routines[index], after, definition.body_at);
             }
         }
 
@@ -31718,7 +31731,7 @@ pub fn Database(comptime config: Config) type {
             return routine.body.slice();
         }
 
-        fn validateRoutine(self: *Self, definition: *const RC.Routine, snap: Snapshot) Error!void {
+        fn validateRoutine(self: *Self, definition: *const RC.Routine, snap: Snapshot, body_at: usize) Error!void {
             var frame: R.Frame = .{};
             const plpgsql = definition.language == 1;
             try self.routineFrame(&frame, definition);
@@ -31730,6 +31743,7 @@ pub fn Database(comptime config: Config) type {
                 if (purpose == .trigger) try triggerVariableNames(&frame);
                 var interpreter: Interp = .{ .host = self, .source = definition.body.slice(), .frame = &frame, .purpose = purpose, .void_result = definition.return_oid == tg.void_oid or definition.out_count != 0 or definition.retset, .retset = definition.retset };
                 interpreter.output_count = definition.out_count;
+                interpreter.body_at = body_at;
                 return interpreter.execute(.check);
             }
             return self.validateSql(definition, &frame, snap);

@@ -131,6 +131,9 @@ pub fn Routines(comptime config: types.Config) type {
             volatility: u8 = 'v',
             strict: bool = false,
             body: Text = .{},
+            /// 1 + the body's offset in the statement when it is dollar
+            /// quoted (its text as written; 0 otherwise), for positions.
+            body_at: usize = 0,
             /// B11 wave 4: RETURNS given, RETURNS SETOF / TABLE, RETURNS
             /// record, SECURITY DEFINER and SET clauses (`name=value`,
             /// NUL-terminated).
@@ -1312,6 +1315,7 @@ pub fn Routines(comptime config: types.Config) type {
                 } else if (try cursor.take("as")) {
                     if (body) return error.Syntax;
                     body = true;
+                    if (cursor.current.kind == .string and cursor.current.form == .dollar) out.body_at = cursor.current.start + 1;
                     out.body.len = try cursor.string(&out.body.bytes);
                     // AS 'obj_file', 'link_symbol' (C functions).
                     if (try cursor.takeSymbol(.comma)) {
@@ -2851,6 +2855,9 @@ pub fn Routines(comptime config: types.Config) type {
                 /// `#print_strict_params on|off` of the body (null: the
                 /// plpgsql.print_strict_params setting decides).
                 print_strict: ?bool = null,
+                /// 1 + the body's offset in the CREATE statement (0: none),
+                /// for compile-time positions.
+                body_at: usize = 0,
 
                 /// Validates (`check`) or runs the routine body.
                 pub fn execute(self: *Self, mode: Mode) Error!void {
@@ -3270,8 +3277,9 @@ pub fn Routines(comptime config: types.Config) type {
 
                 fn declaration(self: *Self, mode: Mode) Error!void {
                     const c = &self.cursor;
+                    const name_at = c.start();
                     const name = try c.identifier();
-                    if (mode == .check) try self.shadowCheck(name.slice());
+                    if (mode == .check) try self.shadowCheck(name.slice(), name_at);
                     // ALIAS FOR and bound cursors (B11 wave 6).
                     if (c.is("alias")) return self.aliasDeclaration(name);
                     if (c.is("cursor") or c.is("scroll") or (c.is("no") and try self.nextWordIs("scroll"))) return self.cursorDeclaration(name, mode);
@@ -4989,7 +4997,7 @@ pub fn Routines(comptime config: types.Config) type {
                 /// shadowed_variables (compile time): a declaration whose
                 /// name an outer block or a parameter already declares is
                 /// 42712 under extra_errors, else a WARNING.
-                fn shadowCheck(self: *Self, name: []const u8) Error!void {
+                fn shadowCheck(self: *Self, name: []const u8, name_at: usize) Error!void {
                     const errors = self.host.routineExtraChecks(true);
                     const warnings = self.host.routineExtraChecks(false);
                     if ((errors | warnings) & extra_shadowed_variables == 0) return;
@@ -5003,11 +5011,12 @@ pub fn Routines(comptime config: types.Config) type {
                     var writer: std.Io.Writer = .fixed(&diag.message.bytes);
                     writer.print("variable \"{s}\" shadows a previously defined variable", .{name}) catch {};
                     diag.message.len = writer.end;
+                    const at: ?usize = if (self.body_at != 0) self.body_at - 1 + name_at else null;
                     if (errors & extra_shadowed_variables != 0) {
-                        self.host.routineRaise(&diag);
+                        self.host.routineRaiseAt(&diag, at);
                         return error.DuplicateAlias;
                     }
-                    self.host.routineNotice(.warning, &diag, true);
+                    self.host.routineNoticeAt(.warning, &diag, at);
                 }
 
                 /// strict_multi_assignment: an error (42804) under

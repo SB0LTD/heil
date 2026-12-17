@@ -900,6 +900,21 @@ pub fn main() !void {
     try failsWith("SELECT 1 OFFSET generate_series(1, 3)", error.UnsupportedStatement, "set-returning functions are not allowed in OFFSET");
     try failsWith("SELECT * FROM generate_series(1, generate_series(1, 3))", error.UnsupportedStatement, "set-returning functions must appear at top level of FROM");
     try expect("SELECT 1 LIMIT (SELECT count(*) FROM (SELECT generate_series(1, 3)) s)", "1");
+    // User ordered-set / hypothetical aggregates over orderedsetaggs.c's
+    // support functions run as those algorithms.
+    try run("CREATE AGGREGATE my_percentile_disc(float8 ORDER BY anyelement) (stype = internal, sfunc = ordered_set_transition, finalfunc = percentile_disc_final, finalfunc_extra = true, finalfunc_modify = read_write)");
+    try run("CREATE AGGREGATE my_rank(VARIADIC \"any\" ORDER BY VARIADIC \"any\") (stype = internal, sfunc = ordered_set_transition_multi, finalfunc = rank_final, finalfunc_extra = true, hypothetical)");
+    try expect("SELECT my_rank(3) WITHIN GROUP (ORDER BY x) FROM (VALUES (1), (1), (2), (2), (3), (3), (4)) v(x)", "5");
+    try expect("SELECT my_percentile_disc(0.5) WITHIN GROUP (ORDER BY x) FROM generate_series(1, 10) x", "5");
+    try expect("SELECT g, my_percentile_disc(0.25) WITHIN GROUP (ORDER BY x DESC) FROM generate_series(1, 8) x, (VALUES (1), (2)) v(g) GROUP BY g ORDER BY g", "1|7;2|7");
+    try failsWith("SELECT my_rank(3) FROM (VALUES (1)) v(x)", error.WrongObjectType, "WITHIN GROUP is required for ordered-set aggregate my_rank");
+    try run("DROP AGGREGATE my_rank(VARIADIC \"any\" ORDER BY VARIADIC \"any\")");
+    try run("DROP AGGREGATE my_percentile_disc(float8 ORDER BY anyelement)");
+    try failsWith("SELECT 1 WHERE generate_series(1, 2) > 1", error.UnsupportedStatement, "set-returning functions are not allowed in WHERE");
+    try failsWith("SELECT 1 HAVING generate_series(1, 2) > 1", error.UnsupportedStatement, "set-returning functions are not allowed in HAVING");
+    try expect("SELECT 1 WHERE EXISTS (SELECT generate_series(1, 2))", "1");
+    try failsWith("SELECT 1 FROM (VALUES (1)) a(x) JOIN (VALUES (2)) b(y) ON generate_series(1, 2) = x", error.UnsupportedStatement, "set-returning functions are not allowed in JOIN conditions");
+    try failsWith("SELECT x FROM (VALUES (1)) a(x) WHERE generate_series(1, 2) > x", error.UnsupportedStatement, "set-returning functions are not allowed in WHERE");
     try expect("SELECT b, a FROM ROWS FROM (unnest(ARRAY['x', 'y', 'z']), generate_series(1, 2)) AS t(a, b) WHERE a <> 'x'", "2|y;NULL|z");
     try expect("SELECT x, t.* FROM (VALUES (1), (2)) v(x), LATERAL ROWS FROM (generate_series(1, x), generate_series(5, 5)) AS t(a, b) ORDER BY 1, 2", "1|1|5;2|1|5;2|2|NULL");
     // STRICT INTO: P0003 with exec_stmt_execsql's HINT; P0002 without.
@@ -946,6 +961,15 @@ pub fn main() !void {
     try failsWith("SELECT extrat(3)", error.TypeMismatch, "number of source and target fields in assignment does not match");
     try run("SET plpgsql.extra_errors TO 'shadowed_variables'");
     try failsWith("CREATE FUNCTION shadowtest(f1 int) RETURNS boolean AS $$DECLARE f1 int; BEGIN RETURN 1; END$$ LANGUAGE plpgsql", error.DuplicateAlias, "variable \"f1\" shadows a previously defined variable");
+    {
+        // parser_errposition: the declaration's name in the statement.
+        const shadow = "CREATE FUNCTION shadowtest(f1 int) RETURNS boolean AS $$DECLARE f1 int; BEGIN RETURN 1; END$$ LANGUAGE plpgsql";
+        var result: DB.Result = .{};
+        if (db.execute(shadow, &result)) |_| return error.InvalidStatementAccepted else |err| {
+            const report = db.errorReport(err) orelse return error.ErrorNotDescribed;
+            try check(report.position == std.mem.indexOf(u8, shadow, "DECLARE f1").? + 8 + 1);
+        }
+    }
     try failsWith("CREATE FUNCTION shadowtest() RETURNS void AS $$DECLARE f1 int; BEGIN DECLARE f1 int; BEGIN END; END$$ LANGUAGE plpgsql", error.DuplicateAlias, "variable \"f1\" shadows a previously defined variable");
     try run("CREATE FUNCTION shadowtest() RETURNS void AS $$DECLARE f1 int; BEGIN DECLARE f2 int; BEGIN END; END$$ LANGUAGE plpgsql");
     try run("DROP FUNCTION shadowtest()");

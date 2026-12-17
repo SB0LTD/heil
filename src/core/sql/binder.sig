@@ -1248,7 +1248,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The clauses PostgreSQL names when it refuses a set-returning
         /// call (check_srf_call_placement).
-        pub const SrfClause = enum(u8) { none, from, update, returning, values, limit, offset };
+        pub const SrfClause = enum(u8) { none, from, update, returning, values, limit, offset, where, having, join };
 
         /// The clause of `scope` (or of an enclosing scope of its query
         /// block) that set-returning calls are refused in.
@@ -1275,6 +1275,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .values => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in VALUES", .{}).raise(),
                 .limit => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in LIMIT", .{}).raise(),
                 .offset => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in OFFSET", .{}).raise(),
+                .where => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in WHERE", .{}).raise(),
+                .having => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in HAVING", .{}).raise(),
+                .join => failAt(context, error.UnsupportedStatement, at).message("set-returning functions are not allowed in JOIN conditions", .{}).raise(),
             };
         }
 
@@ -4189,6 +4192,50 @@ pub fn Binder(comptime config: types.Config) type {
             return .none;
         }
 
+        /// A user ordered-set or hypothetical-set aggregate (round 2,
+        /// routines lane) whose support functions are orderedsetaggs.c's
+        /// (ordered_set_transition[_multi] and a *_final function): it runs
+        /// as that built-in algorithm. Other user ordered-set aggregates
+        /// are 0A000; .none when no user aggregate has the name.
+        fn userOrderedSet(context: *const Context, n: *const ast.Node) Error!ast.Agg {
+            const set = context.routines orelse return .none;
+            var single: [1]u32 = .{catalog.public_namespace};
+            const path = try callPath(context, n, &single);
+            const name = toName(context, n.name);
+            var named = false;
+            for (set.routines[0..set.routines_end], 0..) |*routine, index| {
+                if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name.slice())) continue;
+                if (routineHidden(set, index, path, context.snapshot)) continue;
+                const def = aggregate_def.decode(routine.body.slice()) catch continue;
+                if (def.kind == 'n') continue;
+                named = true;
+                const transition = builtinName(def.transfn);
+                if (!types.same(transition, "ordered_set_transition") and !types.same(transition, "ordered_set_transition_multi")) continue;
+                const final = builtinName(def.finalfn);
+                const table = [_]struct { name: []const u8, agg: ast.Agg, hypothetical: bool }{
+                    .{ .name = "percentile_disc_final", .agg = .percentile_disc, .hypothetical = false },
+                    .{ .name = "percentile_cont_float8_final", .agg = .percentile_cont, .hypothetical = false },
+                    .{ .name = "percentile_cont_interval_final", .agg = .percentile_cont, .hypothetical = false },
+                    .{ .name = "mode_final", .agg = .mode, .hypothetical = false },
+                    .{ .name = "rank_final", .agg = .hypothetical_rank, .hypothetical = true },
+                    .{ .name = "dense_rank_final", .agg = .hypothetical_dense_rank, .hypothetical = true },
+                    .{ .name = "percent_rank_final", .agg = .hypothetical_percent_rank, .hypothetical = true },
+                    .{ .name = "cume_dist_final", .agg = .hypothetical_cume_dist, .hypothetical = true },
+                };
+                for (table) |entry| {
+                    if (types.same(final, entry.name) and entry.hypothetical == (def.kind == 'h')) return entry.agg;
+                }
+            }
+            return if (named) error.UnsupportedStatement else .none;
+        }
+
+        /// pg_proc's name of built-in function `oid` ("" if none).
+        fn builtinName(oid: u32) []const u8 {
+            if (oid == 0) return "";
+            for (catalog.builtin_callbacks) |callback| if (callback.oid == oid) return callback.name;
+            return "";
+        }
+
         /// `f(direct...) WITHIN GROUP (ORDER BY key...)` (B11, after
         /// orderedsetaggs.c): percentile_cont(float8) over float8 or interval
         /// keys, percentile_disc(float8) and mode() over any sortable key,
@@ -4198,7 +4245,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// they read grouped columns only (42803). OVER is 0A000.
         fn typeOrderedSet(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
             if (n.window != none) return error.UnsupportedStatement;
-            const kind = orderedSetName(context, n);
+            var kind = orderedSetName(context, n);
+            if (kind == .none) kind = try userOrderedSet(context, n);
             if (kind == .none) return if (aggregateKind(context, n) != .none) error.WrongObjectType else error.UndefinedFunction;
             if (!scope.aggregates) return error.GroupingError;
             var inner = scope.*;
@@ -4403,12 +4451,16 @@ pub fn Binder(comptime config: types.Config) type {
             var ambiguous = false;
             var resolver: polymorphic.Resolver = .{};
             var best_resolver: polymorphic.Resolver = .{};
+            var ordered_named = false;
             for (set.routines[0..set.routines_end], 0..) |*routine, index| {
                 if (!routine.live or routine.kind != 'a' or !routine.stamp.visible(context.snapshot) or !types.same(routine.name.slice(), name.slice())) continue;
                 if (routineHidden(set, index, path, context.snapshot)) continue;
                 // An ordered-set aggregate needs WITHIN GROUP (42809).
                 const def = aggregate_def.decode(routine.body.slice()) catch continue;
-                if (def.kind != 'n') continue;
+                if (def.kind != 'n') {
+                    ordered_named = true;
+                    continue;
+                }
                 const score = userAggregateMatch(routine, arg_types[0..count], unknown[0..count], &resolver) orelse continue;
                 if (best == null or score > best_score) {
                     best = index;
@@ -4417,7 +4469,10 @@ pub fn Binder(comptime config: types.Config) type {
                     ambiguous = false;
                 } else if (score == best_score) ambiguous = true;
             }
-            const chosen = best orelse return error.UndefinedFunction;
+            const chosen = best orelse {
+                if (ordered_named) return failAt(context, error.WrongObjectType, identStart(n.name)).message("WITHIN GROUP is required for ordered-set aggregate {s}", .{name.slice()}).raise();
+                return error.UndefinedFunction;
+            };
             if (ambiguous) return error.AmbiguousFunction;
             const routine = &set.routines[chosen];
             // The arguments, converted to the input types; VARIADIC ones
@@ -12342,7 +12397,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindSelect(context: *const Context, select: *const Ast.Select) Error!Select {
-            const scope = try scopeFor(context, select.from);
+            var scope = try scopeFor(context, select.from);
             // FOR ... OF names a FROM item (42P01 otherwise; single-table locking).
             if (select.lock.strength != .none and select.lock.of_set) {
                 if (scope.rel_count == 0) return error.TableNotFound;
@@ -12417,7 +12472,9 @@ pub fn Binder(comptime config: types.Config) type {
                     out.non_null_columns.set(out.count);
                 out.count += 1;
             }
+            scope.srf_clause = .where;
             out.where = try bindWhere(context, &scope, select.where);
+            scope.srf_clause = .none;
             if (out.table) |index| out.key = primaryKey(context, &context.tables[index], out.where);
             for (select.order[0..select.order_count]) |*key| {
                 var id = key.expr;
@@ -16249,7 +16306,11 @@ pub fn Binder(comptime config: types.Config) type {
                 on = try bindNaturalClause(context, scope, item, k, last);
             } else if (item.using.len != 0) {
                 on = try bindUsingClause(context, scope, item, k, last);
-            } else if (item.on != none) on = try bindWhere(context, scope, item.on);
+            } else if (item.on != none) {
+                scope.srf_clause = .join;
+                defer scope.srf_clause = .none;
+                on = try bindWhere(context, scope, item.on);
+            }
             p.sources[k].on = on;
             if (p.sources[k].table) |table| if ((item.join == .inner or item.join == .left) and last == k and !p.general_join) {
                 p.sources[k].probe = joinProbe(context, table, on, k);
@@ -16866,7 +16927,9 @@ pub fn Binder(comptime config: types.Config) type {
             const p = &plans.items[id];
             p.source_count = q.item_count;
             try resolveWindows(context,q.window_defs);
+            scope.srf_clause = .where;
             p.where = try bindWhere(context, &scope, q.where);
+            scope.srf_clause = .none;
             if (p.source_count == 1 and !p.general_join and p.sources[0].sample_method == 0 and !p.sources[0].lateral) if (p.sources[0].table) |table| {
                 p.sources[0].index = planIndex(context, table, p.where);
             };
@@ -16931,6 +16994,8 @@ pub fn Binder(comptime config: types.Config) type {
             p.width = p.count;
             if (q.having != none) {
                 scope.windows=false;
+                scope.srf_clause = .having;
+                defer scope.srf_clause = .none;
                 try typeExpr(context, &scope, q.having);
                 try booleanArgument(context, q.having);
                 p.having = q.having;
