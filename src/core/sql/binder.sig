@@ -18784,7 +18784,11 @@ pub fn Binder(comptime config: types.Config) type {
                 try typeExpr(context, scope, arg);
                 const argument = context.node(arg).ty;
                 if (argument == .unknown) return error.AmbiguousFunction;
-                out[count] = if (multirange_module.isMultirange(argument)) rangeOfMultirange(argument) else types.elementType(argument) orelse return error.UndefinedFunction;
+                out[count] = if (multirange_module.isMultirange(argument)) rangeOfMultirange(argument) else types.elementType(argument) orelse {
+                    // unnest(tsvector): its lexemes, positions and weights.
+                    if (argument == .tsvector and count == 0 and context.node(arg).next == none) return 0;
+                    return error.UndefinedFunction;
+                };
                 count += 1;
             }
             return count;
@@ -18843,6 +18847,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .token_type => 1,
                 .parse => 2,
                 .debug, .stat => if (count == 1) 1 else 2,
+                .unnest => 1,
             };
             if (count != wanted) return error.UndefinedFunction;
             for (args[0..count], 0..) |id, index| {
@@ -18929,8 +18934,16 @@ pub fn Binder(comptime config: types.Config) type {
                 ty = .text;
             } else if (unnestName(context, item.name, item.schema)) {
                 unnest_count = try bindUnnestArguments(context, &inner, call, &unnest_types);
-                ty = unnest_types[0];
-                series = .unnest;
+                if (unnest_count == 0) {
+                    unnest_count = 1;
+                    call.integer = @intFromEnum(text_search_module.SetFunction.unnest);
+                    call.ty = .text;
+                    ty = .text;
+                    series = .text_search;
+                } else {
+                    ty = unnest_types[0];
+                    series = .unnest;
+                }
             } else if (subscriptsName(context, item.name, item.schema)) {
                 try bindSubscriptsArguments(context, &inner, call);
                 ty = .int4;
@@ -19044,12 +19057,14 @@ pub fn Binder(comptime config: types.Config) type {
                     .parse => &.{ "tokid", "token" },
                     .debug => &.{ "alias", "description", "token", "dictionaries", "dictionary", "lexemes" },
                     .stat => &.{ "word", "ndoc", "nentry" },
+                    .unnest => &.{ "lexeme", "positions", "weights" },
                 };
                 const column_types: []const ast.Type = switch (which) {
                     .token_type => &.{ .int4, .text, .text },
                     .parse => &.{ .int4, .text },
                     .debug => &.{ .text, .text, .text, text_array, .text, text_array },
                     .stat => &.{ .text, .int4, .int4 },
+                    .unnest => &.{ .text, types.arrayType(.int2).?, text_array },
                 };
                 try roomColumns(context, p, names.len);
                 for (0..names.len) |column| {

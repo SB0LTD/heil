@@ -1064,7 +1064,9 @@ pub fn defaultParserName(input: []const u8) bool {
 /// ts_debug([config,] text).
 pub const SetFunction = enum(u8) { token_type = 1, parse = 2, debug = 3,
     // ts_stat(sqlquery [, weights]) (jsontext lane).
-    stat = 4 };
+    stat = 4,
+    // unnest(tsvector) in FROM (types lane round 5).
+    unnest = 5 };
 
 pub fn setFunctionByName(name: []const u8) ?SetFunction {
     if (types.same(name, "ts_token_type")) return .token_type;
