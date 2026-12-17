@@ -23153,6 +23153,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column.data_type == .record or types.elementData(column.data_type) == .record) try userColumnType(context, definition, &column);
                     try columnAttributes(context, out.name, definition, &column);
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
+                    // ATExecAddColumn: identity does not recurse into
+                    // inheritance children (partitions take it).
+                    if ((definition.default_kind == .identity_always or definition.default_kind == .identity_by_default) and context.family_target == null and
+                        !alter.only and entry.relkind != 'p' and hasChildren(context, entry.oid))
+                        return fail(context, error.InvalidTableDefinition).message("cannot recursively add identity column to table that has child tables", .{}).raise();
                     switch (definition.default_kind) {
                         // Identity and generation take per-row values (a
                         // table rewrite) on a table outside a family.
@@ -23291,8 +23296,11 @@ pub fn Binder(comptime config: types.Config) type {
                     column.* = candidate;
                 },
                 .add_identity => |*definition| {
-                    if (context.dialect != .postgres or alter.actions.len != 1 or
-                        entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    // ATExecAddIdentity: a partition is refused; identity on
+                    // an inheritance parent or child stays local.
+                    if (entry.partition.bound != .none and context.family_target == null)
+                        return fail(context, error.InvalidTableDefinition).message("cannot add identity to a column of a partition", .{}).raise();
+                    if (context.dialect != .postgres or alter.actions.len != 1 or entry.relkind != 'r' or context.family_target != null) return error.UnsupportedStatement;
                     const position = try alterColumnNamed(context, out, definition.column);
                     const column = &out.columns[position];
                     if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
@@ -23600,7 +23608,9 @@ pub fn Binder(comptime config: types.Config) type {
                             continue;
                         } else return notIdentity(context, out, column),
                     }
-                    if (out.drop_identity != null or entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    // Identity is not inherited (only partitions share it):
+                    // an inheritance parent or child drops its own.
+                    if (out.drop_identity != null or entry.relkind != 'r' or entry.partition.bound != .none or context.family_target != null) return error.UnsupportedStatement;
                     column.default_kind = .none;
                     out.drop_identity = @intCast(position);
                 },
@@ -24196,15 +24206,21 @@ pub fn Binder(comptime config: types.Config) type {
             var merged: [config.columns]?InheritedLocal = @splat(null);
             var merged_order: [config.columns]u16 = undefined;
             var merged_count: usize = 0;
+            var merged_sequence: [config.columns]?u16 = @splat(null);
             var kept: usize = 0;
             for (0..out.count) |index| {
                 const column = &out.columns[index];
                 if (inheritedIndex(context, parents, sources[0..source_count], column.name.slice())) |at| {
                     switch (column.default_kind) {
-                        .none, .default => {},
+                        // MergeChildAttribute: a local identity column takes
+                        // the inherited position with its own sequence.
+                        .none, .default, .identity_always, .identity_by_default => {},
                         else => return error.UnsupportedStatement,
                     }
-                    for (out.sequences[0..out.sequence_count]) |seq| if (seq.column == index) return error.UnsupportedStatement;
+                    for (out.sequences[0..out.sequence_count], 0..) |seq, seq_at| if (seq.column == index) {
+                        if (column.default_kind != .identity_always and column.default_kind != .identity_by_default) return error.UnsupportedStatement;
+                        merged_sequence[seq_at] = @intCast(at);
+                    };
                     merged[at] = .{ .not_null = column.not_null, .primary_key = column.primary_key, .default_kind = column.default_kind, .expression = column.expression, .data_type = column.data_type, .typmod = column.typmod, .collation = column.collation,
                         .not_null_no_inherit = column.not_null_no_inherit, .not_null_name = column.not_null_name, .local_position = @intCast(index) };
                     merged_order[merged_count] = @intCast(at);
@@ -24223,7 +24239,9 @@ pub fn Binder(comptime config: types.Config) type {
                 position -= 1;
                 out.columns[position + source_count] = out.columns[position];
             }
-            for (out.sequences[0..out.sequence_count]) |*seq| seq.column += @intCast(source_count);
+            for (out.sequences[0..out.sequence_count], merged_sequence[0..out.sequence_count]) |*seq, target| {
+                if (target) |at| seq.column = @intCast(at) else seq.column += @intCast(source_count);
+            }
             out.count = kept + source_count;
             // Inherited columns, merged across parents.
             var conflict: [config.columns]bool = @splat(false);
@@ -24300,6 +24318,17 @@ pub fn Binder(comptime config: types.Config) type {
                 if (own.default_kind == .default) {
                     column.default_kind = .default;
                     column.expression = own.expression;
+                    conflict[at] = false;
+                }
+                if (own.default_kind == .identity_always or own.default_kind == .identity_by_default) {
+                    if (column.default_kind == .generated)
+                        return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column but specifies identity", .{column.name.slice()}).raise();
+                    column.default_kind = own.default_kind;
+                    column.expression = own.expression;
+                    if (!column.not_null) {
+                        column.not_null = true;
+                        column.not_null_inherited_only = false;
+                    }
                     conflict[at] = false;
                 }
             }
