@@ -14877,6 +14877,20 @@ pub fn Binder(comptime config: types.Config) type {
         /// must be unique among the block's items (42702).
         // ---- routines (B11 wave 3) -------------------------------------------
 
+        /// ParseFuncOrColumn's 42809 for a procedure in an expression:
+        /// `name(argtypes) is a procedure` at the call, with CALL's hint.
+        noinline fn procedureCalled(context: *const Context, n: *const ast.Node, name: []const u8, values: []const u16) Error {
+            const report = context.report orelse return error.WrongObjectType;
+            const builder = failAt(context, error.WrongObjectType, identStart(if (n.qualifier.len != 0) n.qualifier else n.name));
+            _ = builder.message("{s}(", .{name});
+            for (values, 0..) |value, position| {
+                if (position != 0) report.append(.message, ", ");
+                report.append(.message, typeDisplayName(context.node(value).ty));
+            }
+            report.append(.message, ") is a procedure");
+            return builder.hint("To call a procedure, use CALL.", .{}).raise();
+        }
+
         /// A user function call: the visible functions of that name whose
         /// parameters accept the argument types (an exact type counts more
         /// than an implicit cast); several equally good ones are 42725.
@@ -14959,7 +14973,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (ambiguous) return error.AmbiguousFunction;
             const routine = &set.routines[chosen];
             // A procedure is CALLed (42809); trigger functions only fire (0A000).
-            if (routine.kind == 'p') return error.WrongObjectType;
+            if (routine.kind == 'p') return procedureCalled(context, n, name.slice(), values[0..count]);
             if (routine.return_oid == routine_catalog.trigger_oid or routine.return_oid == routine_catalog.event_trigger_oid) {
                 var line: [config.name_bytes + 64]u8 = undefined;
                 const text = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line 1", .{routine.name.slice()}) catch "";

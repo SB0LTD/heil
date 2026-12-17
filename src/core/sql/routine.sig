@@ -119,7 +119,7 @@ pub fn Routines(comptime config: types.Config) type {
         }
 
         /// Parameter-list errors of CREATE FUNCTION / PROCEDURE (42P13).
-        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch };
+        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch, procedure_out_default, procedure_attribute };
 
         pub const CreateRoutine = struct {
             replace: bool = false,
@@ -134,6 +134,8 @@ pub fn Routines(comptime config: types.Config) type {
             /// round 2: the Database words it) and the parameter at fault.
             invalid: Invalid = .none,
             invalid_arg: usize = 0,
+            /// procedure_attribute: the attribute's statement offset.
+            invalid_at: usize = 0,
             return_oid: u32 = routine_catalog.void_oid,
             return_typmod: i32 = -1,
             /// 0 SQL, 1 PL/pgSQL.
@@ -369,6 +371,9 @@ pub fn Routines(comptime config: types.Config) type {
             volatility: u8 = 0,
             strict: ?bool = null,
             security_definer: ?bool = null,
+            /// The first attribute a procedure cannot take (offset + 1; 0
+            /// none): 42P13 once the target is known to be a procedure.
+            procedure_attribute: usize = 0,
             leakproof: ?bool = null,
             /// SET name = value entries (`name=value`, NUL-terminated, a
             /// value of `\x00`-free DEFAULT text removes it), RESET names
@@ -1269,6 +1274,8 @@ pub fn Routines(comptime config: types.Config) type {
                     if (!types.same(other.name.slice(), arg.name.slice())) continue;
                     if ((inputMode(arg.mode) and inputMode(other.mode)) or (outputMode(arg.mode) and outputMode(other.mode))) return invalidArg(out, .duplicate_name, index);
                 };
+                // A procedure's OUT parameter after a defaulted input (42P13).
+                if (out.procedure and arg.mode == 'o' and seen_default) return invalidArg(out, .procedure_out_default, index);
                 if (inputMode(arg.mode)) {
                     inputs += 1;
                     last_input = index;
@@ -1349,7 +1356,13 @@ pub fn Routines(comptime config: types.Config) type {
             var strictness = false;
             var body = false;
             var c_symbol = false;
+            // compute_function_attributes: the first attribute a procedure
+            // cannot have (42P13 at it); 0 none, else offset + 1.
+            var procedure_attribute: usize = 0;
             while (!cursor.atEnd() and !cursor.symbol(.semicolon)) {
+                if (out.procedure and procedure_attribute == 0 and (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile") or
+                    cursor.is("strict") or cursor.is("called") or cursor.is("leakproof") or cursor.is("not") or
+                    cursor.is("parallel") or cursor.is("cost") or cursor.is("rows") or cursor.is("window"))) procedure_attribute = cursor.start() + 1;
                 if (try cursor.take("returns")) {
                     if (cursor.is("null")) {
                         // RETURNS NULL ON NULL INPUT.
@@ -1495,10 +1508,19 @@ pub fn Routines(comptime config: types.Config) type {
                     try sqlBody(cursor, out);
                     break;
                 } else if (cursor.is("window") or cursor.is("transform") or cursor.is("support")) {
+                    if (procedure_attribute != 0 and cursor.is("window")) {
+                        try cursor.advance();
+                        continue;
+                    }
                     return error.UnsupportedStatement;
                 } else return error.Syntax;
             }
             try finish(cursor);
+            if (procedure_attribute != 0) {
+                out.invalid = .procedure_attribute;
+                out.invalid_at = procedure_attribute - 1;
+                return error.InvalidFunctionDefinition;
+            }
             if (!body) return error.InvalidFunctionDefinition;
             // LANGUAGE C: the object file cannot be accessed (58P01, as
             // PostgreSQL for a missing library); a link symbol needs C.
@@ -1509,7 +1531,6 @@ pub fn Routines(comptime config: types.Config) type {
             // function (42883, "there is no built-in function named ...").
             if (language and out.language == internal_language and internalBody(out.body.slice()) == null) return error.UndefinedFunction;
             if (!language and !out.sql_body) return error.InvalidFunctionDefinition;
-            if (out.procedure and (volatility or strictness)) return error.InvalidFunctionDefinition;
             try validateSignature(out);
         }
 
@@ -1652,6 +1673,9 @@ pub fn Routines(comptime config: types.Config) type {
             out.action = .attributes;
             var any = false;
             while (true) {
+                if (out.procedure_attribute == 0 and (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile") or cursor.is("strict") or
+                    cursor.is("called") or cursor.is("returns") or cursor.is("leakproof") or cursor.is("not") or cursor.is("parallel") or
+                    cursor.is("cost") or cursor.is("rows"))) out.procedure_attribute = cursor.start() + 1;
                 if (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile")) {
                     out.volatility = if (cursor.is("immutable")) 'i' else if (cursor.is("stable")) 's' else 'v';
                     try cursor.advance();

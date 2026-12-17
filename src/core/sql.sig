@@ -38183,6 +38183,8 @@ pub fn Database(comptime config: Config) type {
                 .duplicate_name => return builder.message("parameter name \"{s}\" used more than once", .{args[definition.invalid_arg].name.slice()}).position(at).raise(),
                 .variadic_last => return builder.message("VARIADIC parameter must be the last {s}parameter", .{if (definition.procedure) "" else "input "}).position(at).raise(),
                 .variadic_array => return builder.message("VARIADIC parameter must be an array", .{}).position(at).raise(),
+                .procedure_out_default => return builder.message("procedure OUT parameters cannot appear after one with a default value", .{}).position(at).raise(),
+                .procedure_attribute => return builder.message("invalid attribute in procedure definition", .{}).position(definition.invalid_at).raise(),
                 .result_mismatch => {
                     if (definition.invalid_arg >= args.len) return builder.message("function result type must be record because of OUT parameters", .{}).raise();
                     var type_name: [type_text_bytes]u8 = undefined;
@@ -38997,6 +38999,9 @@ pub fn Database(comptime config: Config) type {
                     }
                 },
                 .attributes => {
+                    // AlterFunction's compute_common_attribute (42P13).
+                    if (old.kind == 'p' and change.procedure_attribute != 0)
+                        return self.raiseWith(error.InvalidFunctionDefinition).message("invalid attribute in procedure definition", .{}).position(change.procedure_attribute - 1).raise();
                     if (change.volatility != 0) updated.volatility = change.volatility;
                     if (change.strict) |strict| updated.strict = strict;
                     if (change.security_definer) |definer| updated.security_definer = definer;
@@ -39195,7 +39200,8 @@ pub fn Database(comptime config: Config) type {
                 // A built-in function or aggregate of that name is no
                 // procedure either.
                 const catalog_named = !call.has_schema or types.same(call.schema.slice(), "pg_catalog");
-                if (!function and catalog_named) function = binder_module.builtinFunction(name) != .none or builtinAggregateName(name);
+                if (!function and catalog_named) function = binder_module.builtinFunction(name) != .none or builtinAggregateName(name) or
+                    @import("sql/functions_builtin.sig").lookup(name) != null;
                 return self.callMissing(source, call, args[0..call.arg_count], function);
             };
             if (ambiguous) return error.AmbiguousFunction;
