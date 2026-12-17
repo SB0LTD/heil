@@ -22424,7 +22424,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.check_constraint[at] = out.check_constraint[at + 1];
             }
             out.constraint_count -= 1;
-            out.check_constraint[out.constraint_count] = false;
+            out.check_constraint[out.constraint_count] = true;
         }
 
         fn inPrimaryKey(out: *const AlterTable, column: usize) bool {
@@ -23456,9 +23456,13 @@ pub fn Binder(comptime config: types.Config) type {
                     if (definition.kind == .primary) {
                         if (context.dialect != .postgres or alter.actions.len != 1 or
                             entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                        if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;
+                        if (definition.usingIndex(context.pool) == null) if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;
                         for (out.columns[0..out.count]) |*column| if (column.primary_key) return error.InvalidTableDefinition;
                         for (out.constraints[0..out.constraint_count]) |*constraint| if (constraint.kind == .primary) return error.InvalidTableDefinition;
+                    }
+                    if (definition.usingIndex(context.pool)) |ident| {
+                        try addConstraintUsingIndex(context, entry, definition, toName(context, ident), out);
+                        continue;
                     }
                     if (definition.name) |ident| {
                         const name = toName(context, ident);
@@ -25004,8 +25008,78 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// ALTER TABLE ADD UNIQUE / PRIMARY KEY USING INDEX (transformIndexConstraint
+        /// and ATExecAddIndexConstraint): the table's own valid unique btree
+        /// index over plain columns with default ordering becomes the
+        /// constraint, renamed to the constraint's name (NOTICE).
+        fn addConstraintUsingIndex(context: *const Context, entry: *const S.Table, definition: *const Ast.ConstraintDef, index_name: V.Name, out: *AlterTable) Error!void {
+            const wanted = index_name.slice();
+            const position = for (out.extras.indexes[0..out.extras.index_count], 0..) |*index, at| {
+                if (types.same(index.name.slice(), wanted)) break at;
+            } else {
+                if (indexNameTaken(context, entry.namespace, wanted)) {
+                    // Another table's index, or a constraint's own index.
+                    for (entry.constraints[0..entry.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), wanted))
+                        return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
+                    var slots: [K.relation_rows]usize = undefined;
+                    const count = visibleTables(context, &slots);
+                    for (slots[0..count]) |slot| {
+                        const other = &context.tables[slot];
+                        if (other.namespace != entry.namespace) continue;
+                        for (other.indexes[0..other.index_count]) |*index| if (types.same(index.name.slice(), wanted))
+                            return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" does not belong to table \"{s}\"", .{ wanted, out.name.slice() }).raise();
+                    }
+                    return fail(context, error.ObjectNotInPrerequisiteState).message("index \"{s}\" is already associated with a constraint", .{wanted}).raise();
+                }
+                return fail(context, error.UndefinedObject).message("index \"{s}\" does not exist", .{wanted}).raise();
+            };
+            const index = &out.extras.indexes[position];
+            const detail = "Cannot create a primary key or unique constraint using such an index.";
+            if (!index.unique) return fail(context, error.WrongObjectType).message("\"{s}\" is not a unique index", .{wanted}).detail(detail, .{}).raise();
+            if (index.expressions.len != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" contains expressions", .{wanted}).detail(detail, .{}).raise();
+            if (index.predicate.len != 0) return fail(context, error.WrongObjectType).message("\"{s}\" is a partial index", .{wanted}).detail(detail, .{}).raise();
+            if (index.hash or index.method != 0) return fail(context, error.WrongObjectType).message("index \"{s}\" is not a btree", .{wanted}).raise();
+            for (0..index.key_count) |element| if (index.options[element] != 0 or index.opclasses[element] != 0)
+                return fail(context, error.WrongObjectType).message("index \"{s}\" column number {d} does not have default sorting behavior", .{ wanted, element + 1 }).detail(detail, .{}).raise();
+            const name = if (definition.name) |ident| toName(context, ident) else index_name;
+            if (!types.same(name.slice(), wanted)) {
+                if (indexNameTaken(context, entry.namespace, name.slice()) or context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null)
+                    return fail(context, error.TableExists).message("relation \"{s}\" already exists", .{name.slice()}).raise();
+                skipNotice(context, "00000", "ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index \"{s}\" to \"{s}\"", .{ wanted, name.slice() });
+            }
+            var constraint: S.Constraint = .{ .name = name, .kind = if (definition.kind == .primary) .primary else .unique, .nulls_not_distinct = index.nulls_not_distinct,
+                .deferrable = definition.deferrable, .initially_deferred = definition.initially_deferred };
+            for (index.keyColumns()) |column| {
+                constraint.columns[constraint.column_count] = column;
+                constraint.column_count += 1;
+            }
+            for (index.includes[0..index.include_count]) |column| {
+                if (constraint.expression.len + 2 > config.text_bytes) return error.ColumnCapacity;
+                const number: u16 = column;
+                constraint.expression.bytes[constraint.expression.len] = @truncate(number);
+                constraint.expression.bytes[constraint.expression.len + 1] = @truncate(number >> 8);
+                constraint.expression.len += 2;
+            }
+            if (definition.kind == .primary) {
+                for (constraint.keyColumns()) |column| if (!out.columns[column].not_null) {
+                    out.columns[column].not_null = true;
+                    out.check_not_null[column] = true;
+                };
+                if (constraint.column_count == 1 and !definition.deferrable) out.columns[constraint.columns[0]].primary_key = true;
+            }
+            if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
+            out.constraints[out.constraint_count] = constraint;
+            out.check_constraint[out.constraint_count] = true;
+            out.constraint_count += 1;
+            var at = position;
+            while (at + 1 < out.extras.index_count) : (at += 1) out.extras.indexes[at] = out.extras.indexes[at + 1];
+            out.extras.index_count -= 1;
+        }
+
         fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *const TableDraft, retain_single_primary: bool) Error!void {
             const columns = out.columns;
+            for (definitions) |*definition| if (definition.usingIndex(context.pool) != null)
+                return fail(context, error.UnsupportedStatement).message("cannot use an existing index in CREATE TABLE", .{}).raise();
             // Explicit names first, so generated names avoid them.
             for (definitions, 0..) |*definition, position| if (definition.name) |ident| {
                 const name = toName(context, ident);

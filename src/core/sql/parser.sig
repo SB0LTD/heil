@@ -4174,7 +4174,7 @@ pub fn Parser(comptime config: types.Config) type {
             } else {
                 const next = try self.peek();
                 const paren = next.kind == .symbol and next.symbol == .lparen;
-                const starts = (self.rawWord("check") and paren) or (self.rawWord("unique") and (paren or next.isWord("NULLS"))) or self.isWord("PRIMARY") or
+                const starts = (self.rawWord("check") and paren) or (self.rawWord("unique") and (paren or next.isWord("NULLS") or next.isWord("USING"))) or self.isWord("PRIMARY") or
                     (self.rawWord("foreign") and next.isWord("KEY")) or (self.isWord("EXCLUDE") and (paren or next.isWord("USING"))) or
                     (self.isWord("NOT") and next.isWord("NULL"));
                 if (!starts) return null;
@@ -4192,7 +4192,9 @@ pub fn Parser(comptime config: types.Config) type {
                 return out;
             }
             if (try self.takeRaw("unique")) {
-                var out: Ast.ConstraintDef = .{ .name = name, .kind = .unique, .nulls_not_distinct = try self.nullsDistinct() };
+                var out: Ast.ConstraintDef = .{ .name = name, .kind = .unique };
+                if (try self.existingIndex(&out)) return out;
+                out.nulls_not_distinct = try self.nullsDistinct();
                 try self.keyColumns(&out);
                 try self.includeColumns(&out);
                 try self.deferrability(&out);
@@ -4201,6 +4203,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("PRIMARY")) {
                 try self.expectWord("KEY");
                 var out: Ast.ConstraintDef = .{ .name = name, .kind = .primary };
+                if (try self.existingIndex(&out)) return out;
                 try self.keyColumns(&out);
                 try self.includeColumns(&out);
                 try self.deferrability(&out);
@@ -4234,6 +4237,18 @@ pub fn Parser(comptime config: types.Config) type {
                 return out;
             }
             return error.Syntax;
+        }
+
+        /// UNIQUE / PRIMARY KEY USING INDEX name (gram.y ExistingIndex, ALTER
+        /// TABLE ADD only): the index name is the only `includes` entry and
+        /// `columns` stays empty (Ast.ConstraintDef.usingIndex).
+        fn existingIndex(self: *Self, out: *Ast.ConstraintDef) Error!bool {
+            if (!(self.isWord("USING") and wordIs(self.source, try self.peek(), "index"))) return false;
+            try self.advance();
+            try self.advance();
+            try self.pool.pushName(&out.includes, try self.identifier(), 0);
+            try self.deferrability(out);
+            return true;
         }
 
         /// [NOT] DEFERRABLE [INITIALLY DEFERRED | IMMEDIATE], in any order.
