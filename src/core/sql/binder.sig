@@ -11631,6 +11631,48 @@ pub fn Binder(comptime config: types.Config) type {
             return path;
         }
 
+        /// planagg.c's MIN/MAX path for the executor (exec.sig
+        /// indexAggregates): an ungrouped single-table block whose
+        /// aggregates are all min / max of one plain column reads them
+        /// from the end of an ordered index whose leading key elements
+        /// WHERE pins by equalities and whose next element is that column
+        /// (WHERE's range on it narrows the walk). The walk becomes the
+        /// item's index path; WHERE is re-checked on every entry. Blocks
+        /// that do not qualify keep planIndex's path.
+        fn minmaxIndex(context: *const Context, p: *Plan) void {
+            if (p.source_count != 1 or p.general_join or p.agg_count == 0 or p.rollup or p.grouping_sets != none or p.window_count != 0 or p.set_op != .none) return;
+            const source = &p.sources[0];
+            if (source.sample_method != 0 or source.lateral) return;
+            const table = source.table orelse return;
+            var column: u16 = S.expression_key;
+            for (p.aggs[0..p.agg_count]) |*agg| {
+                if ((agg.kind != .min and agg.kind != .max) or agg.distinct or agg.filter != none or agg.arg == none) return;
+                const arg = context.node(agg.arg);
+                if (arg.kind != .column or arg.level != 0 or arg.relation != 0) return;
+                if (column != S.expression_key and column != arg.column) return;
+                column = arg.column;
+            }
+            // Fewer rows evaluate WHERE than in a full pass: no side effects.
+            if (sublinkIn(context, p.where) or volatileDefault(context, p.where)) return;
+            const entry = &context.tables[table];
+            var terms: [index_conjuncts]u16 = undefined;
+            const count = collectConjuncts(context, p.where, &terms);
+            var best: ?IndexPath = null;
+            for (entry.indexes[0..entry.index_count], 0..) |*index, which| {
+                if (index.hash or index.predicate.len != 0 or !S.hasIndexTree(entry, which)) continue;
+                const path = indexPathFor(context, table, which, terms[0..count], null) orelse IndexPath{ .which = @intCast(which) };
+                if (path.list != none or path.eq_count >= index.key_count or index.keys[path.eq_count] != column) continue;
+                if (best) |b| {
+                    if (path.eq_count < b.eq_count or (path.eq_count == b.eq_count and (b.ranged or !path.ranged))) continue;
+                }
+                best = path;
+            }
+            if (best) |path| {
+                source.index = path;
+                source.index.unique_lookup = false;
+            }
+        }
+
         /// A hash index serves one `column = bound` (PostgreSQL hash
         /// indexes return no tuples in order and no index-only data).
         fn hashPathFor(context: *const Context, table: usize, which: usize, terms: []const u16) ?IndexPath {
@@ -20179,6 +20221,7 @@ pub fn Binder(comptime config: types.Config) type {
             const distinct_grouped = try distinctAsGroup(context, q, p, saw);
             p.rollup=q.rollup;
             p.grouped = q.rollup or p.key_count != 0 or saw or p.having != none or p.grouping_sets != none;
+            if (saw and p.key_count == 0 and p.where != none) minmaxIndex(context, p);
             if (p.grouped) {
                 // Ungrouped columns name their FROM item (query lane).
                 var grouping_context = context.*;
