@@ -2283,6 +2283,11 @@ pub fn Io(comptime config: types.Config) type {
         /// grammar's and flattenJsonPathParseItem's).
         noinline fn jsonpathFailure(session: *const Session, err: Error, input: []const u8) Error {
             const report = session.report orelse return err;
+            if (err == error.InvalidRegularExpression) {
+                if (jsonpath.Engine(config).regexReason(input)) |reason|
+                    _ = report.begin(err).message("invalid regular expression: {s}", .{reason.text()});
+                return err;
+            }
             if (err != error.Syntax and err != error.UnsupportedStatement) return err;
             const failure = jsonpath.Engine(config).diagnose(input);
             const what: []const u8 = switch (failure.message) {
