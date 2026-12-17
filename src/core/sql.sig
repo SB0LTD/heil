@@ -38713,7 +38713,7 @@ pub fn Database(comptime config: Config) type {
                 if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("{s} \"{s}\" already exists with same argument types", .{ if (kind == 'p') "procedure" else "function", name }).raise();
                 const old = &self.objects.routines[index];
                 if (!self.ownsRoutine(old, snap)) return self.routineOwnerDenied(old);
-                if (old.kind != kind) return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
+                if (old.kind != kind or definition.window) return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
                 // PostgreSQL: the result type (OUT parameters included),
                 // input names and existing defaults stay (42P13).
                 var drop_text: [2 * type_text_bytes]u8 = undefined;
@@ -38733,6 +38733,8 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (built.default_count < old.default_count) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot remove parameter defaults from existing function", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
             }
+            // A WINDOW function of these languages is not kept (prokind 'w').
+            if (definition.window) return error.UnsupportedStatement;
             const owner = if (existing) |old| self.objects.routines[old].owner else self.session.role;
             try self.checkLargeAclRole(slot, owner, snap);
             var latest = snap;
@@ -38867,6 +38869,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn invalidSignature(self: *Self, definition: *const R.CreateRoutine) Error {
             const args = definition.args[0..definition.arg_count];
             const at = if (definition.invalid_arg < args.len) args[definition.invalid_arg].start else 0;
+            if (definition.invalid == .duplicate_body) return self.raiseWith(error.Syntax).message("duplicate function body specified", .{}).raise();
             const builder = self.raiseWith(error.InvalidFunctionDefinition);
             switch (definition.invalid) {
                 .default_order => return builder.message("input parameters after one with a default value must also have defaults", .{}).position(at).raise(),
@@ -38876,6 +38879,7 @@ pub fn Database(comptime config: Config) type {
                 .variadic_array => return builder.message("VARIADIC parameter must be an array", .{}).position(at).raise(),
                 .procedure_out_default => return builder.message("procedure OUT parameters cannot appear after one with a default value", .{}).position(at).raise(),
                 .procedure_attribute => return builder.message("invalid attribute in procedure definition", .{}).position(definition.invalid_at).raise(),
+                .duplicate_body => unreachable,
                 .result_mismatch => {
                     if (definition.invalid_arg >= args.len) return builder.message("function result type must be record because of OUT parameters", .{}).raise();
                     var type_name: [type_text_bytes]u8 = undefined;
@@ -43800,6 +43804,14 @@ pub fn Database(comptime config: Config) type {
             }
             _ = self.raiseWith(error.UndefinedFunction);
             const report = &self.messages;
+            // LookupFuncWithArgs, no argument list (args_unspecified).
+            if (!drop.has_args and !drop.aggregate) {
+                report.print(.message, "could not find a {s} named \"", .{if (drop.procedure) "procedure" else "function"});
+                if (drop.has_schema) report.appendPrint(.message, "{s}.", .{drop.schema.slice()});
+                report.append(.message, drop.name.slice());
+                report.append(.message, "\"");
+                return error.UndefinedFunction;
+            }
             report.print(.message, "{s} ", .{kind});
             if (drop.has_schema) report.appendPrint(.message, "{s}.", .{drop.schema.slice()});
             report.append(.message, drop.name.slice());

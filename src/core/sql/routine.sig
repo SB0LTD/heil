@@ -119,7 +119,7 @@ pub fn Routines(comptime config: types.Config) type {
         }
 
         /// Parameter-list errors of CREATE FUNCTION / PROCEDURE (42P13).
-        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch, procedure_out_default, procedure_attribute };
+        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch, procedure_out_default, procedure_attribute, duplicate_body };
 
         pub const CreateRoutine = struct {
             replace: bool = false,
@@ -157,6 +157,9 @@ pub fn Routines(comptime config: types.Config) type {
             leakproof: bool = false,
             /// The body is SQL-standard (RETURN / BEGIN ATOMIC).
             sql_body: bool = false,
+            /// WINDOW (prokind 'w'): only a CREATE OR REPLACE over a
+            /// function of another kind is answered (its 42809).
+            window: bool = false,
             settings: [RC.arg_bytes]u8 = @splat(0),
             settings_len: usize = 0,
             setting_count: usize = 0,
@@ -1512,14 +1515,19 @@ pub fn Routines(comptime config: types.Config) type {
                     // SQL-standard bodies (B11 wave 4): RETURN expression,
                     // kept as `SELECT expression`, and BEGIN ATOMIC
                     // statements END, kept as the statements. Both close
-                    // the definition and imply LANGUAGE SQL.
-                    if (body) return error.Syntax;
+                    // the definition and imply LANGUAGE SQL. After AS:
+                    // CreateFunction's 42601 (no position).
+                    if (body) {
+                        out.invalid = .duplicate_body;
+                        return error.InvalidFunctionDefinition;
+                    }
                     body = true;
                     out.sql_body = true;
                     try sqlBody(cursor, out);
                     break;
                 } else if (cursor.is("window") or cursor.is("transform") or cursor.is("support")) {
-                    if (procedure_attribute != 0 and cursor.is("window")) {
+                    if (cursor.is("window")) {
+                        if (procedure_attribute == 0) out.window = true;
                         try cursor.advance();
                         continue;
                     }
@@ -1567,6 +1575,14 @@ pub fn Routines(comptime config: types.Config) type {
             var end = begin;
             var depth: usize = 0;
             var cases: usize = 0;
+            // routine_body_stmt_list: the statements' starts (`;` at depth
+            // 0 separates them); a RETURN statement and empty statements
+            // (`;;`) make the kept text be rebuilt below.
+            var starts: [64]usize = undefined;
+            var stops: [64]usize = undefined;
+            var count: usize = 0;
+            var rebuild = false;
+            var statement_start: ?usize = null;
             while (true) {
                 if (cursor.atEnd()) return error.Syntax;
                 if (cursor.symbol(.lparen)) depth += 1;
@@ -1581,7 +1597,48 @@ pub fn Routines(comptime config: types.Config) type {
                         break;
                     }
                 }
+                if (depth == 0 and cases == 0 and cursor.symbol(.semicolon)) {
+                    if (statement_start) |first| {
+                        if (count < starts.len) {
+                            starts[count] = first;
+                            stops[count] = cursor.start();
+                        }
+                        count += 1;
+                    } else rebuild = true;
+                    statement_start = null;
+                } else if (statement_start == null) {
+                    statement_start = cursor.start();
+                    if (cursor.is("return")) rebuild = true;
+                }
                 try cursor.advance();
+            }
+            if (statement_start) |first| {
+                if (count < starts.len) {
+                    starts[count] = first;
+                    stops[count] = end;
+                }
+                count += 1;
+            }
+            if (rebuild and count <= starts.len) {
+                // Each statement as written, `RETURN expr` kept as
+                // `SELECT expr` (as a RETURN body is), `;` after each.
+                var length: usize = 0;
+                for (starts[0..count], stops[0..count]) |first, stop| {
+                    var text = std.mem.trim(u8, cursor.source[first..stop], " \t\r\n");
+                    var prefix: []const u8 = "";
+                    if (text.len > 6 and std.ascii.eqlIgnoreCase(text[0..6], "return") and std.ascii.isWhitespace(text[6])) {
+                        prefix = "SELECT ";
+                        text = std.mem.trim(u8, text[6..], " \t\r\n");
+                    }
+                    const separator: []const u8 = if (length == 0) "" else "\n";
+                    if (length + separator.len + prefix.len + text.len + 1 > out.body.bytes.len) return error.TextCapacity;
+                    for ([_][]const u8{ separator, prefix, text, ";" }) |part| {
+                        @memcpy(out.body.bytes[length..][0..part.len], part);
+                        length += part.len;
+                    }
+                }
+                out.body.len = length;
+                return;
             }
             const statements = std.mem.trim(u8, cursor.source[begin..end], " \t\r\n");
             if (statements.len > out.body.bytes.len) return error.TextCapacity;
