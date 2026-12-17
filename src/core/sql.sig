@@ -13020,8 +13020,9 @@ pub fn Database(comptime config: Config) type {
             var iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
                 const oid = self.catalog_objects.items[index].oid;
-                // A routine or cast using a composite type (composite lane).
-                if (self.catalog_objects.items[index].kind == .composite_type and self.routineUsesType(oid, snap))
+                // A cast using a composite type (composite lane); routines
+                // naming one go below with the domain and enum ones.
+                if (self.catalog_objects.items[index].kind == .composite_type and self.castUsesType(oid, snap))
                     return if (drop.cascade) error.UnsupportedStatement else error.DependentObjects;
             }
             // Routines naming a domain or enum type (domain-routines lane).
@@ -13221,7 +13222,7 @@ pub fn Database(comptime config: Config) type {
             var iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
                 const object = &self.catalog_objects.items[index];
-                if (object.kind != .domain and object.kind != .enum_type) continue;
+                if (object.kind != .domain and object.kind != .enum_type and object.kind != .composite_type) continue;
                 if (routineNamesType(routine, object.oid) or routineNamesType(routine, object.oid +% 1)) return true;
             }
             return false;
@@ -22153,7 +22154,10 @@ pub fn Database(comptime config: Config) type {
                     try self.lockTable(slot, origin, .access_share);
                     if (self.visibleTableSlot(seq.owner, latest) != origin) return error.SerializationFailure;
                     switch (self.tables[origin].columns[seq.owner_column].default_kind) {
-                        .identity_always, .identity_by_default, .mysql_auto_increment => return error.UnsupportedStatement,
+                        // process_owned_by (0A000).
+                        .identity_always, .identity_by_default => return self.raiseWith(error.UnsupportedStatement).message("cannot change ownership of identity sequence", .{})
+                            .detail("Sequence \"{s}\" is linked to table \"{s}\".", .{ seq.name.slice(), self.tables[origin].name.slice() }).raise(),
+                        .mysql_auto_increment => return error.UnsupportedStatement,
                         else => {},
                     }
                     role = self.catalog_objects.owner(seq.owner, latest);
@@ -22656,6 +22660,56 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// regoperout / regoperatorout of a user operator: qualified unless
+        /// its name alone finds it (OpernameGetCandidates) or, for
+        /// regoperator, its schema is on the search path. Null when no
+        /// operator has the OID.
+        fn userOperatorRegName(self: *const Self, reg: ast.Reg, oid: u32, writer: *ContextWriter) Error!?void {
+            const snap = self.seq_snap;
+            const index = self.catalog_objects.byOid(.operator, oid, snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            const name = object.name.slice();
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(snap, &path);
+            var on_path = false;
+            for (path[0..count]) |namespace| on_path = on_path or namespace == object.target;
+            var qualify = !on_path;
+            if (reg == .regoper and !qualify) {
+                var candidates: usize = 0;
+                for (operator_catalog.operators) |other| {
+                    if (std.mem.eql(u8, other.name, name)) candidates += 1;
+                }
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .operator or !O.visible(o, snap) or !std.mem.eql(u8, o.name.slice(), name)) continue;
+                    for (path[0..count]) |namespace| if (o.target == namespace) {
+                        candidates += 1;
+                        break;
+                    };
+                }
+                qualify = candidates != 1;
+            }
+            if (qualify) {
+                var schema: [config.name_bytes + 2]u8 = undefined;
+                const used = (try postgresNamespaceName(@constCast(@ptrCast(self)), object.target, &schema)) orelse 0;
+                writer.add(schema[0..used]);
+                writer.add(".");
+            }
+            writer.add(name);
+            if (reg == .regoperator) {
+                writer.add("(");
+                for ([_]u32{ object.grantee, @bitCast(object.sub) }, 0..) |arg, position| {
+                    if (position != 0) writer.add(",");
+                    if (arg == 0) {
+                        writer.add("NONE");
+                        continue;
+                    }
+                    var type_name: [type_text_bytes]u8 = undefined;
+                    writer.add(self.signatureTypeName(arg, &type_name) catch "?");
+                }
+                writer.add(")");
+            }
+        }
+
         /// The output functions of the security lane's reg types; null
         /// (the number) when no object has the OID.
         fn postgresRegName(ptr: *anyopaque, kind: u8, oid: u32, out: []u8) Error!?usize {
@@ -22667,7 +22721,11 @@ pub fn Database(comptime config: Config) type {
                 .regoper, .regoperator => {
                     const op = for (operator_catalog.operators) |op| {
                         if (op.oid == oid) break op;
-                    } else return null;
+                    } else {
+                        try self.userOperatorRegName(reg, oid, &writer) orelse return null;
+                        if (writer.overflow) return error.TextCapacity;
+                        return writer.len;
+                    };
                     if (reg == .regoper) {
                         // regoperout: the bare name when it names one operator.
                         var count: usize = 0;
@@ -36390,11 +36448,31 @@ pub fn Database(comptime config: Config) type {
         /// is a table's row type as before. One OUT parameter makes the
         /// result its type (42P13 when RETURNS names another), several make
         /// it record.
+        /// A pseudo-type an SQL function cannot take, as format_type
+        /// prints it; null for other names.
+        fn sqlPseudoArgument(user: *const R.UserType, output: bool) ?[]const u8 {
+            if (user.has_schema and !types.same(user.schema.slice(), "pg_catalog")) return null;
+            const name = user.name.slice();
+            if (types.same(name, "record")) return if (output) null else if (user.array) "record[]" else "record";
+            if (user.array) return null;
+            if (std.mem.eql(u8, name, "any")) return "\"any\"";
+            for ([_][]const u8{ "cstring", "internal", "trigger", "event_trigger", "language_handler", "fdw_handler", "table_am_handler", "index_am_handler", "tsm_handler" }) |pseudo| {
+                if (types.same(name, pseudo)) return pseudo;
+            }
+            return null;
+        }
+
         noinline fn createUserTypedRoutine(self: *Self, slot: u16, source: []const u8, given: *const R.CreateRoutine, snap: Snapshot) Error!void {
             var resolved = given.*;
             for (resolved.args[0..resolved.arg_count]) |*arg| {
                 if (!arg.user_type.named()) continue;
-                arg.oid = (try self.signatureUserOid(&arg.user_type, snap, true)) orelse return error.UndefinedObject;
+                arg.oid = (try self.signatureUserOid(&arg.user_type, snap, true)) orelse {
+                    // fmgr_sql_validator: a pseudo-type argument (record
+                    // only as an output column) (42P13).
+                    if (resolved.language == 0) if (sqlPseudoArgument(&arg.user_type, R.outputMode(arg.mode))) |shown|
+                        return self.raiseWith(error.InvalidFunctionDefinition).message("SQL functions cannot have arguments of type {s}", .{shown}).raise();
+                    return error.UndefinedObject;
+                };
                 // interpret_function_parameter_list: USAGE on the type.
                 try self.needTypeUsage(self.usageTypeOid(arg.oid), snap);
                 // VARIADIC takes an array type (42P13).
@@ -37064,7 +37142,11 @@ pub fn Database(comptime config: Config) type {
                 for (self.objects.routines[0..self.objects.routines_end], 0..) |*item, index| {
                     if (!item.live or !item.stamp.visible(snap) or !types.same(item.name.slice(), name)) continue;
                     if (self.routineHidden(index, path[0..path_len], snap)) continue;
-                    if (found != null) return error.AmbiguousFunction;
+                    if (found != null) {
+                        // LookupFuncName (42725).
+                        const noun = if (drop.procedure) "procedure" else if (drop.any_kind) "routine" else "function";
+                        return self.raiseWith(error.AmbiguousFunction).message("{s} name \"{s}\" is not unique", .{ noun, name }).hint("Specify the argument list to select the {s} unambiguously.", .{noun}).raise();
+                    }
                     found = index;
                 }
                 if (found) |index| if (self.objects.routines[index].stamp.deleterOther(snap)) |other| return self.waitObject(slot, other);
@@ -41224,8 +41306,80 @@ pub fn Database(comptime config: Config) type {
             return out[0 .. at + 1];
         }
 
+        /// TypeNameToString of a built-in argument type as the grammar
+        /// names it: SQL's keyword types are pg_catalog's internal names.
+        fn rawArgumentTypeName(self: *const Self, oid: u32, out: *[type_text_bytes]u8) []const u8 {
+            const keyword_types = [_]struct { u32, []const u8 }{
+                .{ 21, "pg_catalog.int2" },       .{ 23, "pg_catalog.int4" },        .{ 20, "pg_catalog.int8" },
+                .{ 700, "pg_catalog.float4" },    .{ 701, "pg_catalog.float8" },     .{ 16, "pg_catalog.bool" },
+                .{ 1700, "pg_catalog.numeric" },  .{ 1043, "pg_catalog.varchar" },   .{ 1042, "pg_catalog.bpchar" },
+                .{ 1114, "pg_catalog.timestamp" }, .{ 1184, "pg_catalog.timestamptz" }, .{ 1083, "pg_catalog.time" },
+                .{ 1266, "pg_catalog.timetz" },   .{ 1186, "pg_catalog.interval" },  .{ 1560, "pg_catalog.bit" },
+                .{ 1562, "pg_catalog.varbit" },   .{ 1005, "pg_catalog.int2[]" },    .{ 1007, "pg_catalog.int4[]" },
+                .{ 1016, "pg_catalog.int8[]" },   .{ 1021, "pg_catalog.float4[]" },  .{ 1022, "pg_catalog.float8[]" },
+                .{ 1000, "pg_catalog.bool[]" },   .{ 1231, "pg_catalog.numeric[]" }, .{ 1015, "pg_catalog.varchar[]" },
+                .{ 1014, "pg_catalog.bpchar[]" },
+            };
+            for (keyword_types) |entry| if (entry[0] == oid) return entry[1];
+            return self.aggregateTypeName(oid, out);
+        }
+
+        /// does_not_exist_skipping for a routine: a missing schema, then a
+        /// missing argument type, are what the NOTICE names. True when it
+        /// was sent.
+        fn routineSkipNotice(self: *Self, drop: *const R.DropRoutine) Error!bool {
+            const snap = self.seq_snap;
+            if (drop.has_schema and (try self.namespaceForUsage(self.session.role, drop.schema.slice(), snap)) == null) {
+                self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{drop.schema.slice()}).send();
+                return true;
+            }
+            for (drop.arg_users[0..drop.arg_count]) |*user| {
+                if (!user.named()) continue;
+                if (user.has_schema and (try self.namespaceForUsage(self.session.role, user.schema.slice(), snap)) == null) {
+                    self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{user.schema.slice()}).send();
+                    return true;
+                }
+                if ((self.signatureUserOid(user, snap, false) catch null) == null) {
+                    if (user.has_schema) {
+                        self.notice(.notice).message("type \"{s}.{s}{s}\" does not exist, skipping", .{ user.schema.slice(), user.name.slice(), if (user.array) "[]" else "" }).send();
+                    } else self.notice(.notice).message("type \"{s}{s}\" does not exist, skipping", .{ user.name.slice(), if (user.array) "[]" else "" }).send();
+                    return true;
+                }
+            }
+            return false;
+        }
+
         noinline fn routineMissing(self: *Self, drop: *const R.DropRoutine) Error!void {
             const kind = if (drop.aggregate) "aggregate" else if (drop.procedure) "procedure" else if (drop.any_kind) "routine" else "function";
+            if (drop.if_exists) {
+                if (try self.routineSkipNotice(drop)) return;
+                // NameListToString(TypeNameListToString): the names as
+                // written, `,` between them; `(*)` lists none.
+                _ = self.raiseWith(error.UndefinedFunction);
+                const report = &self.messages;
+                report.print(.message, "{s} ", .{kind});
+                if (drop.has_schema) report.appendPrint(.message, "{s}.", .{drop.schema.slice()});
+                report.append(.message, drop.name.slice());
+                if (drop.has_args or drop.aggregate) {
+                    report.append(.message, "(");
+                    for (drop.args[0..drop.arg_count], drop.arg_users[0..drop.arg_count], 0..) |oid, *user, position| {
+                        if (position != 0) report.append(.message, ",");
+                        if (user.named()) {
+                            if (user.has_schema) report.appendPrint(.message, "{s}.", .{user.schema.slice()});
+                            report.append(.message, user.name.slice());
+                            if (user.array) report.append(.message, "[]");
+                            continue;
+                        }
+                        var type_name: [type_text_bytes]u8 = undefined;
+                        report.append(.message, self.rawArgumentTypeName(oid, &type_name));
+                    }
+                    report.append(.message, ")");
+                }
+                report.append(.message, " does not exist, skipping");
+                self.notice(.notice).message("{s}", .{report.text(.message)}).send();
+                report.reset();
+                return;
+            }
             _ = self.raiseWith(error.UndefinedFunction);
             const report = &self.messages;
             report.print(.message, "{s} ", .{kind});

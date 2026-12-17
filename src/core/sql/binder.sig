@@ -11371,11 +11371,16 @@ pub fn Binder(comptime config: types.Config) type {
                         },
                         // A user cast's function call (no name) is named
                         // like its argument (composite lane).
-                        .routine => if (n.name.len == 0) break :blk figure(context, n.b, buffer),
+                        // A user operator's function call keeps the
+                        // operator's text: unnamed like any operator.
+                        .routine => if (n.name.len == 0) break :blk if (n.text.len != 0) .{ .name = "?column?", .strength = 0 } else figure(context, n.b, buffer),
                         // An operator bound as its function (json #> text[]).
                         .builtin_immutable, .builtin_stable, .builtin_volatile => if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 },
                         else => {},
                     }
+                    // A function without a name is an operator's (a user
+                    // operator over a built-in function).
+                    if (n.name.len == 0) break :blk .{ .name = "?column?", .strength = 0 };
                     buffer.* = toName(context, n.name);
                     break :blk .{ .name = buffer.slice(), .strength = 2 };
                 },
