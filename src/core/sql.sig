@@ -9481,7 +9481,7 @@ pub fn Database(comptime config: Config) type {
                     const snap = if (write) current else visible;
                     const object = try self.largeObjectAt(args.oid, snap);
                     const wanted = CO.priv_select | if (write) CO.priv_update else 0;
-                    if (self.largeObjectPrivileges(object, self.session.role, snap) & wanted != wanted) return error.InsufficientPrivilege;
+                    if (self.largeObjectPrivileges(object, self.session.role, snap) & wanted != wanted) return self.denied("permission denied for large object {d}", .{args.oid});
                     return .{ .int4 = try tx.large_objects.open(.{
                         .oid = args.oid, .depth = tx.userSavepoints(),
                         .opened_cid = original_snap.cid, .snapshot = if (write) null else snap,
@@ -9502,7 +9502,8 @@ pub fn Database(comptime config: Config) type {
                 },
                 .write => |args| {
                     const desc = try tx.large_objects.find(args.fd);
-                    if (desc.snapshot != null) return error.ObjectNotInPrerequisiteState;
+                    // lo_write (be-fsstubs.c, 55000).
+                    if (desc.snapshot != null) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("large object descriptor {d} was not opened for writing", .{args.fd}).raise();
                     const count = try args.bytes.length();
                     if (count > 0x7fff_ffff) return error.ProgramLimitExceeded;
                     var mutation_snap = original_snap;
@@ -9541,7 +9542,7 @@ pub fn Database(comptime config: Config) type {
                     if (args.offset < 0 or args.offset > large_object_pages.max_size) return error.InvalidParameterValue;
                     if (args.count) |count| if (count < 0) return error.InvalidParameterValue;
                     const object = try self.largeObjectAt(args.oid, visible);
-                    if (self.largeObjectPrivileges(object, self.session.role, visible) & CO.priv_select == 0) return error.InsufficientPrivilege;
+                    if (self.largeObjectPrivileges(object, self.session.role, visible) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{args.oid});
                     return .{ .bytes = try self.readLargeObject(args.oid, object.largeObjectLength(), @intCast(args.offset),
                         if (args.count) |count| @intCast(count) else null, output, visible) };
                 },
@@ -9671,7 +9672,7 @@ pub fn Database(comptime config: Config) type {
             const key: O.Object = .{ .kind = .large_object, .target = oid };
             const index = self.catalog_objects.findKey(&key, snap) orelse return error.UndefinedObject;
             const object = &self.catalog_objects.items[index];
-            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return error.InsufficientPrivilege;
+            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{oid});
             const at: u64 = @intCast(offset);
             const length = object.largeObjectLength();
             const count = if (requested) |limit| @min(length -| at, limit) else length -| at;
@@ -9758,7 +9759,7 @@ pub fn Database(comptime config: Config) type {
 
         fn exportLargeObject(self: *Self, files: LargeObjectFiles, oid: u32, path: []const u8, snap: Snapshot) Error!u32 {
             const object = try self.largeObjectAt(oid, snap);
-            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return error.InsufficientPrivilege;
+            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{oid});
             const length = object.largeObjectLength();
             const file = try files.open(path, true);
             var closed = false;
@@ -9866,7 +9867,7 @@ pub fn Database(comptime config: Config) type {
             }
 
             const index = (try self.lockLargeObject(slot, oid, snap)) orelse return error.UndefinedObject;
-            if (!self.ownsLargeObject(self.catalog_objects.items[index].owner, snap)) return error.InsufficientPrivilege;
+            if (!self.ownsLargeObject(self.catalog_objects.items[index].owner, snap)) return self.denied("must be owner of large object {d}", .{oid});
             try self.unlinkLargeObject(slot, index, snap, original_snap);
             return 1;
         }
