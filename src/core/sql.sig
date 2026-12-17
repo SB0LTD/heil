@@ -9728,7 +9728,8 @@ pub fn Database(comptime config: Config) type {
                     entry.flags & CO.priv_execute == 0 or !O.visible(entry, current)) continue;
                 if (entry.grantee == CO.public_role or self.catalog_objects.memberOf(self.session.role, entry.grantee, true, current)) return;
             }
-            return error.InsufficientPrivilege;
+            // aclcheck_error(OBJECT_FUNCTION): 765 is lo_export.
+            return self.denied("permission denied for function {s}", .{if (function == 765) "lo_export" else "lo_import"});
         }
 
         const file_chunk_bytes = 8 * large_object_pages.page_bytes;
