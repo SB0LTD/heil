@@ -930,7 +930,7 @@ pub fn Ast(comptime config: types.Config) type {
     return struct {
         /// What a syntax error was found at (scan.l / gram.y messages).
         pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, select_into_here, select_into_view, select_into_copy,
-            numeric_junk, parameter_junk, invalid_hexadecimal, invalid_octal, invalid_binary,
+            numeric_junk, parameter_junk, parameter_large, invalid_hexadecimal, invalid_octal, invalid_binary,
             unicode_escape, unicode_escape_e, surrogate_pair, surrogate_pair_near, escape_value, escape_value_near, uescape_literal, uescape_character,
             // U&'...' with standard_conforming_strings off (0A000).
             unsafe_unicode,

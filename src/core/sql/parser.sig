@@ -165,6 +165,7 @@ pub fn Parser(comptime config: types.Config) type {
                     .unterminated_comment => .unterminated_comment,
                     .numeric_junk => .numeric_junk,
                     .parameter_junk => .parameter_junk,
+                    .parameter_large => .parameter_large,
                     .invalid_hexadecimal => .invalid_hexadecimal,
                     .invalid_octal => .invalid_octal,
                     .invalid_binary => .invalid_binary,

@@ -1166,6 +1166,20 @@ pub fn addIntervals(a: Interval, b: Interval) Error!Interval {
     return sum;
 }
 
+/// interval_mi: infinities as interval_pl with b negated (same
+/// infinities are 22008); finite fields subtract with overflow checks.
+pub fn subIntervals(a: Interval, b: Interval) Error!Interval {
+    if (finiteInterval(b) and !finiteInterval(a)) return a;
+    if (!finiteInterval(b)) return addIntervals(a, try negateInterval(b));
+    const months = @subWithOverflow(a.months, b.months);
+    const days = @subWithOverflow(a.days, b.days);
+    const us = @subWithOverflow(a.us, b.us);
+    if (months[1] != 0 or days[1] != 0 or us[1] != 0) return error.DatetimeFieldOverflow;
+    const difference: Interval = .{ .months = months[0], .days = days[0], .us = us[0] };
+    if (!finiteInterval(difference)) return error.DatetimeFieldOverflow;
+    return difference;
+}
+
 /// timestamp_pl_interval with an infinite interval: the infinite
 /// timestamp of its sign; an opposite infinite timestamp is 22008.
 fn infiniteShift(us: i64, span: Interval) Error!i64 {

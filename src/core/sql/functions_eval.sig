@@ -198,7 +198,8 @@ pub fn Builtins(comptime config: types.Config, comptime E: type) type {
                 .justify_interval, .make_date, .make_time, .make_timestamp, .make_timestamptz, .isfinite => return temporalValue(ctx, n, &cells, count),
                 .to_date, .to_number, .to_timestamp => return formatValue(ctx, n, &cells, count),
                 .normalize, .is_normalized => {
-                    const form = if (count == 2) unicode.formOf(textOf(&cells[1])) orelse return error.InvalidParameterValue else .nfc;
+                    const form = if (count == 2) unicode.formOf(textOf(&cells[1])) orelse
+                        return stringFailure(ctx, error.InvalidParameterValue, "invalid normalization form: {s}", .{textOf(&cells[1])}) else .nfc;
                     const input = textOf(&cells[0]);
                     if (n.func == .normalize) {
                         result.len = try unicode.normalize(input, form, &result.bytes, control);

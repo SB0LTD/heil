@@ -40660,6 +40660,7 @@ pub fn Database(comptime config: Config) type {
                 .message => builder.message("{s}", .{pool.parse_message[0..pool.parse_message_len]}),
                 .numeric_junk => builder.message("trailing junk after numeric literal at or near \"{s}\"", .{near}),
                 .parameter_junk => builder.message("trailing junk after parameter at or near \"{s}\"", .{near}),
+                .parameter_large => builder.message("parameter number too large at or near \"{s}\"", .{near}),
                 .invalid_hexadecimal => builder.message("invalid hexadecimal integer at or near \"{s}\"", .{near}),
                 .invalid_octal => builder.message("invalid octal integer at or near \"{s}\"", .{near}),
                 .invalid_binary => builder.message("invalid binary integer at or near \"{s}\"", .{near}),
@@ -40728,7 +40729,7 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_dollar => .unterminated_dollar,
                 .unterminated_comment => .unterminated_comment,
                 .token => .token,
-                .numeric_junk, .parameter_junk, .invalid_hexadecimal, .invalid_octal, .invalid_binary => .token,
+                .numeric_junk, .parameter_junk, .parameter_large, .invalid_hexadecimal, .invalid_octal, .invalid_binary => .token,
                 .unicode_escape, .unicode_escape_e, .surrogate_pair, .surrogate_pair_near, .escape_value, .escape_value_near, .uescape_literal, .uescape_character, .unsafe_unicode => .token,
                 .none => return,
 

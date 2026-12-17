@@ -2751,7 +2751,7 @@ pub fn Io(comptime config: types.Config) type {
         pub fn arithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, result: Type, session: *const Session) Error!V.Cell {
             if (try timeArithmetic(op, left, right, session)) |cell| return cell;
             if (moneyArithmetic(op, left, right) catch |err| return moneyFailure(session, err)) |cell| return cell;
-            if (try lsnArithmetic(op, left, right)) |cell| return cell;
+            if (try lsnArithmetic(op, left, right, session)) |cell| return cell;
             if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right) catch |err| {
                 // range_union / range_minus: 22000 for a gap.
                 if (err == error.DataException and (op == .add or op == .sub)) if (session.report) |report| {
@@ -2824,7 +2824,7 @@ pub fn Io(comptime config: types.Config) type {
                 .interval => |a| switch (right.*) {
                     .time => |b| return .{ .time = time_of_day.plus(b, a, false) },
                     .timetz => |b| return .{ .timetz = .{ .us = time_of_day.plus(b.us, a, false), .zone = b.zone } },
-                    .interval => |b| return .{ .interval = try temporal.addIntervals(a, if (op == .sub) try temporal.negateInterval(b) else b) },
+                    .interval => |b| return .{ .interval = if (op == .sub) try temporal.subIntervals(a, b) else try temporal.addIntervals(a, b) },
                     .timestamp => |b| return .{ .timestamp = try temporal.timestampPlus(b, a) },
                     .timestamptz => |b| return .{ .timestamptz = try temporal.timestamptzPlus(b, a, &session.zone) },
                     else => {},
@@ -2863,7 +2863,7 @@ pub fn Io(comptime config: types.Config) type {
         /// numeric and back (numeric_pg_lsn rounds to an integer): NaN bytes
         /// are 22023, an infinite result 0A000 and anything outside
         /// 0..2^64-1 is 22003.
-        fn lsnArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!?V.Cell {
+        fn lsnArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, session: *const Session) Error!?V.Cell {
             if (left.* == .pg_lsn and right.* == .pg_lsn) {
                 if (op != .sub) return error.UndefinedFunction;
                 const a = try lsnNumeric(left.pg_lsn);
@@ -2875,15 +2875,23 @@ pub fn Io(comptime config: types.Config) type {
             if (!lsn_left and !lsn_right) return null;
             if (op != .add and !(op == .sub and lsn_left)) return error.UndefinedFunction;
             const bytes = if (lsn_left) &right.numeric else &left.numeric;
-            if (bytes.special == .nan) return error.InvalidParameterValue;
+            if (bytes.special == .nan) {
+                if (op == .add) return lsnFailure(session, error.InvalidParameterValue, "cannot add NaN to pg_lsn");
+                return lsnFailure(session, error.InvalidParameterValue, "cannot subtract NaN from pg_lsn");
+            }
             const position = try lsnNumeric(if (lsn_left) left.pg_lsn else right.pg_lsn);
             const sum = if (op == .add) try N.add(&position, bytes) else try N.sub(&position, bytes);
-            if (sum.special != .finite) return error.UnsupportedStatement;
+            if (sum.special != .finite) return lsnFailure(session, error.UnsupportedStatement, "cannot convert infinity to pg_lsn");
             const rounded = try N.round(&sum, 0);
-            if (rounded.long) return error.NumericValueOutOfRange;
+            if (rounded.long) return lsnFailure(session, error.NumericValueOutOfRange, "pg_lsn out of range");
             const raw = rounded.coef();
-            if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return error.NumericValueOutOfRange;
+            if ((rounded.negative and raw != 0) or raw > 0xffffffffffffffff) return lsnFailure(session, error.NumericValueOutOfRange, "pg_lsn out of range");
             return .{ .pg_lsn = @intCast(raw) };
+        }
+
+        noinline fn lsnFailure(session: *const Session, err: Error, comptime text: []const u8) Error {
+            if (session.report) |report| _ = report.begin(err).message(text, .{});
+            return err;
         }
 
         /// range + range (union), * (intersection) and - (difference).

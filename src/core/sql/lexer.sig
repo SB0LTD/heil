@@ -534,7 +534,7 @@ fn lineCommentEnd(source: []const u8, first: usize) usize {
 /// numeric_junk .. invalid_binary are scan.l's integer_junk / numeric_junk /
 /// real_junk / realfail, param_junk and hexfail / octfail / binfail; they
 /// end at `failure_end`.
-pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, numeric_junk, parameter_junk, invalid_hexadecimal, invalid_octal, invalid_binary,
+pub const ScanFailure = enum(u8) { none, token, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, numeric_junk, parameter_junk, parameter_large, invalid_hexadecimal, invalid_octal, invalid_binary,
     // Unicode escapes (scan.l / parser.c str_udeescape): failure_start is
     // where PostgreSQL places the error; `_near` ones quote failure_start
     // .. failure_end ("at or near").
@@ -944,15 +944,20 @@ pub const Tokenizer = struct {
         if (byte == '$') {
             self.position += 1;
             var value: u64 = 0;
+            var large = false;
             while (self.position < source.len and types.digit(source[self.position])) : (self.position += 1) {
-                value = value * 10 + (source[self.position] - '0');
-                if (value > 65535) return error.Syntax;
+                if (!large) value = value * 10 + (source[self.position] - '0');
+                if (value > 2147483647) large = true;
             }
-            if (self.position == start + 1 or value == 0) return error.Syntax;
+            if (self.position == start + 1) return error.Syntax;
+            // scan.l: param_junk (digits then an identifier) before param;
+            // a number past int32 is "parameter number too large".
             if (self.position < source.len and (types.letter(source[self.position]) or (self.dialect == .postgres and source[self.position] >= 0x80))) {
                 if (self.dialect == .postgres) return self.junk(.parameter_junk, identifierEnd(source, self.position));
                 return error.Syntax;
             }
+            if (large and self.dialect == .postgres) return self.junk(.parameter_large, self.position);
+            if (value == 0 or value > 65535) return error.Syntax;
             return .{ .kind = .parameter, .start = start, .end = self.position, .len = self.position - start, .integer = value };
         }
         // PostgreSQL reads the longest operator (scan.l): a name this
