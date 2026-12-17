@@ -2478,7 +2478,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn simpleResult(self: *Self, db: *DB, w: *Writer) !void {
             // PostgreSQL describes a query's rows before running it: the
             // notices it raised follow the RowDescription.
-            if (self.result.column_count == 0) return self.writeNotice(db, w);
+            if (!self.describesRows()) return self.writeNotice(db, w);
             // Parse-time notices (identifier truncation) come first.
             if (comptime @hasDecl(DB, "takeParseNotice")) {
                 while (db.takeParseNotice()) |notice| try self.writeOneNotice(w, notice);
@@ -2722,18 +2722,19 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             // analysed them (never executes or locks).
                             self.result.setColumns(0);
                             self.result.row_count = 0;
+                            if (@hasField(DB.Result, "command")) self.result.command = .none;
                             // The heap's free tail holds the types while
                             // binding (compaction may move `s`: read it after).
                             if (!self.heapEnsure(s.count)) return self.capacityError(.heap);
                             const source = self.statementSource(s);
                             if (!utilityStatement(source)) try db.describeParameters(source, self.statementOids(s), self.heapTail()[0..s.count], &self.result);
-                            if (self.result.column_count != 0) try self.description(w, null) else try w.empty('n');
+                            if (self.describesRows()) try self.description(w, null) else try w.empty('n');
                         } else if (!nulls_fit) {
                             return self.capacityError(.heap);
                         } else if (@hasDecl(DB, "describe")) {
                             // Parse and bind only: never executes or locks.
                             try self.describeOnly(db, q.bytes[0..q.at]);
-                            if (self.result.column_count != 0) try self.description(w, null) else try w.empty('n');
+                            if (self.describesRows()) try self.description(w, null) else try w.empty('n');
                         } else if (word(q.bytes[0..q.at], "select")) {
                             try self.execute(db, q.bytes[0..q.at]);
                             try self.description(w, null);
@@ -2757,7 +2758,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         }
                         if (@hasDecl(DB, "describe")) {
                             try self.describeOnly(db, self.portalSource(p));
-                            if (self.result.column_count != 0) try self.description(w, p) else try w.empty('n');
+                            if (self.describesRows()) try self.description(w, p) else try w.empty('n');
                         } else if (word(self.portalSource(p), "select")) {
                             try self.execute(db, self.portalSource(p));
                             try self.description(w, p);
@@ -3987,6 +3988,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn describeOnly(self: *Self, db: *DB, source: []const u8) !void {
             self.result.setColumns(0);
             self.result.row_count = 0;
+            if (@hasField(DB.Result, "command")) self.result.command = .none;
             const command_source = trim(source);
             if (word(command_source, "begin") or word(command_source, "commit") or word(command_source, "rollback") or
                 word(command_source, "end") or word(command_source, "abort") or word(command_source, "deallocate") or
@@ -4404,8 +4406,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             p.complete = true;
         }
 
+        /// A result with a row shape: any with columns, and a SELECT with an
+        /// empty target list (PostgreSQL describes its zero columns).
+        fn describesRows(self: *const Self) bool {
+            if (self.result.column_count != 0) return true;
+            if (comptime @hasField(DB.Result, "command")) return self.result.command == .select;
+            return false;
+        }
+
         fn description(self: *Self, w: *Writer, portal_value: ?*const Portal) !void {
-            if (self.result.column_count == 0) {
+            if (!self.describesRows()) {
                 try w.empty('n');
                 return;
             }

@@ -70,6 +70,9 @@ pub fn Parser(comptime config: types.Config) type {
         mode: Mode = .standard,
         /// Last consumed dialect-only token in source order.
         last_native_syntax: ?usize = null,
+        /// Statement offset of the latest FETCH ... WITH TIES' WITH (the
+        /// limit clause location gram.y's WITH TIES refusals point at).
+        ties_at: usize = 0,
         recursion: usize = 0,
         /// `WITH ... INSERT / UPDATE / DELETE` (B12 wave 7): the block
         /// holding the WITH list the top-level query parsed, for topQuery.
@@ -745,7 +748,7 @@ pub fn Parser(comptime config: types.Config) type {
         };
 
         const IntoContext = enum(u8) { none, view, copy };
-        const SelectInto = struct { reference: Ast.TableRef, temporary: bool, at: usize };
+        const SelectInto = struct { reference: Ast.TableRef, temporary: bool, at: usize, name_at: usize = 0 };
 
         /// SELECT targets INTO [TEMPORARY | TEMP | UNLOGGED] [TABLE] name:
         /// read at the top-level query's first SELECT (topQueryInto turns
@@ -755,8 +758,14 @@ pub fn Parser(comptime config: types.Config) type {
         fn selectInto(self: *Self) Error!void {
             const at = self.tokenStart();
             if (self.into_depth == 0 or self.recursion != self.into_depth or self.into_target != null) {
-                self.pool.syntax_start = at;
-                self.pool.syntax_end = at;
+                // At the target table's name (exprLocation of the
+                // IntoClause), past TEMPORARY / UNLOGGED / TABLE.
+                var copy = self.tokens;
+                var token = try copy.next();
+                while (wordIs(self.source, token, "temporary") or wordIs(self.source, token, "temp") or wordIs(self.source, token, "unlogged") or token.isWord("TABLE") or wordIs(self.source, token, "local") or wordIs(self.source, token, "global")) token = try copy.next();
+                const name_at = if (token.kind == .quoted_word) token.start - token.prefix else if (token.kind == .end) at else token.start;
+                self.pool.syntax_start = name_at;
+                self.pool.syntax_end = name_at;
                 self.pool.syntax_kind = switch (self.into_context) {
                     .view => .select_into_view,
                     .copy => .select_into_copy,
@@ -773,7 +782,8 @@ pub fn Parser(comptime config: types.Config) type {
                 temporary = true;
             } else _ = try self.takeRaw("unlogged");
             _ = try self.takeWord("TABLE");
-            self.into_target = .{ .reference = try self.qualifiedName(), .temporary = temporary, .at = at };
+            const name_at = self.tokenStart();
+            self.into_target = .{ .reference = try self.qualifiedName(), .temporary = temporary, .at = at, .name_at = name_at };
         }
 
         fn enter(self: *Self) Error!void {
@@ -3353,8 +3363,9 @@ pub fn Parser(comptime config: types.Config) type {
             var declared: Ast.Statement = undefined;
             try self.topQueryInto(&declared);
             if (self.into_target) |into| {
-                self.pool.syntax_start = into.at;
-                self.pool.syntax_end = into.at;
+                // At the IntoClause's table name.
+                self.pool.syntax_start = into.name_at;
+                self.pool.syntax_end = into.name_at;
                 self.pool.syntax_kind = .select_into_here;
                 return error.Syntax;
             }
@@ -5211,7 +5222,11 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectWord("BY");
                 while (true) {
                     if (block.order_count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
+                    const key_start = self.pool.len;
                     var key: Ast.OrderKey = .{ .expr = try self.expression() };
+                    // A set-returning call in ORDER BY (a ProjectSet
+                    // target): the query engine runs it.
+                    if (self.mode == .standard and self.tokens.dialect == .postgres and !self.pool.complex and self.setCallParsed(key_start)) self.pool.complex = true;
                     if (!try self.orderUsing(&key)) {
                         if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
                     }
@@ -5234,7 +5249,7 @@ pub fn Parser(comptime config: types.Config) type {
             if ((inner_limit and (self.isWord("LIMIT") or self.isWord("FETCH"))) or (inner_offset and self.isWord("OFFSET"))) return error.Syntax;
             try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
             // PostgreSQL: WITH TIES cannot be specified without ORDER BY (42601).
-            if (block.with_ties and block.order_count == 0) return error.Syntax;
+            if (block.with_ties and block.order_count == 0) return self.tiesWithoutOrder();
             if (self.mode == .standard and self.isWord("FOR")) {
                 // Every locking clause (B12 wave 7, ddl-compat):
                 // FOR strength [OF name, ...] [NOWAIT | SKIP LOCKED] ...;
@@ -5244,9 +5259,18 @@ pub fn Parser(comptime config: types.Config) type {
                 // (or, in a recursive query, checkWellFormedRecursion's).
                 while (try self.takeWord("FOR")) try self.lockingClause(block);
                 if (!limited and !offset_seen) try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
-                if (block.with_ties and block.order_count == 0) return error.Syntax;
+                if (block.with_ties and block.order_count == 0) return self.tiesWithoutOrder();
+                // insertSelectOptions (gram.y).
+                if (block.with_ties and (block.lock.wait == .skip_locked or block.lock.all_wait == .skip_locked))
+                    return self.syntaxMessage(self.ties_at, "SKIP LOCKED and WITH TIES options cannot be used together", .{});
             }
             return top;
+        }
+
+        pub const unknown_sample_method: u8 = 0xff;
+
+        fn tiesWithoutOrder(self: *Self) Error {
+            return self.syntaxMessage(self.ties_at, "WITH TIES cannot be specified without ORDER BY clause", .{});
         }
 
         /// LIMIT / OFFSET / FETCH of a query block (either order, each once).
@@ -5283,11 +5307,16 @@ pub fn Parser(comptime config: types.Config) type {
                     block.limit_present = true;
                     if (!(try self.takeWord("FIRST"))) try self.expectWord("NEXT");
                     block.limit = 1;
+                    const null_count = self.isWord("NULL");
                     if (self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.lparen) or self.current.kind == .decimal or
                         (self.mode == .standard and (self.current.kind == .parameter or self.isWord("NULL")))) try self.countClause(&block.limit, &block.negative_limit, &block.limit_expr);
                     if (!(try self.takeWord("ROW"))) try self.expectWord("ROWS");
-                    if (self.mode == .standard and try self.takeWord("WITH")) {
+                    if (self.mode == .standard and self.isWord("WITH")) {
+                        self.ties_at = self.tokenStart();
+                        try self.advance();
                         try self.expectWord("TIES");
+                        // gram.y's select_limit: a NULL constant count (22004).
+                        if (null_count) return self.plainSyntaxMessage("row count cannot be null in FETCH FIRST ... WITH TIES clause", .{});
                         block.with_ties = true;
                         self.pool.complex = true;
                     } else try self.expectWord("ONLY");
@@ -5487,6 +5516,37 @@ pub fn Parser(comptime config: types.Config) type {
         const max_paren_lookahead: usize = 64;
 
         /// A token that starts a query block: SELECT, WITH, VALUES, TABLE.
+        /// At `(`: a select_with_parens that a set operation or a query
+        /// clause continues (`((SELECT 2) UNION SELECT 2)`), so the
+        /// enclosing parentheses hold a query, not an expression.
+        fn parenthesizedQueryAhead(self: *Self) Error!bool {
+            const saved_tokens = self.tokens;
+            const saved_current = self.current;
+            const saved_peeked = self.peeked;
+            const saved_after = self.after_peek;
+            const saved_has = self.has_peek;
+            defer {
+                self.tokens = saved_tokens;
+                self.current = saved_current;
+                self.peeked = saved_peeked;
+                self.after_peek = saved_after;
+                self.has_peek = saved_has;
+            }
+            var depth: usize = 0;
+            while (self.isSymbol(.lparen)) {
+                depth += 1;
+                self.advance() catch return false;
+            }
+            if (!self.queryWord()) return false;
+            while (depth != 0) {
+                if (self.current.kind == .end) return false;
+                if (self.isSymbol(.lparen)) depth += 1 else if (self.isSymbol(.rparen)) depth -= 1;
+                self.advance() catch return false;
+            }
+            return self.isWord("UNION") or self.isWord("INTERSECT") or self.isWord("EXCEPT") or self.isWord("ORDER") or
+                self.isWord("LIMIT") or self.isWord("OFFSET") or self.isWord("FETCH");
+        }
+
         fn queryWord(self: *const Self) bool {
             return self.isWord("SELECT") or (self.mode == .standard and (self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE")));
         }
@@ -5777,7 +5837,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             var star = false;
-            while (true) {
+            // An empty target list (PostgreSQL's opt_target_list): a
+            // zero-column row per input row.
+            const no_targets = self.mode == .standard and self.tokens.dialect == .postgres and self.emptyTargetList();
+            if (no_targets) self.pool.complex = true;
+            while (!no_targets) {
                 if (out.count == types.projectionColumns(config)) return self.over(.projection_columns, error.ColumnCapacity);
                 if (out.count == config.columns) self.pool.complex = true;
                 var target: Ast.Target = .{};
@@ -5836,6 +5900,16 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             return index;
+        }
+
+        /// The token after SELECT [ALL | DISTINCT] ends an empty target list.
+        fn emptyTargetList(self: *const Self) bool {
+            if (self.current.kind == .end) return true;
+            if (self.isSymbol(.semicolon) or self.isSymbol(.rparen)) return true;
+            inline for (.{ "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "UNION", "INTERSECT", "EXCEPT", "ORDER", "LIMIT", "OFFSET", "FETCH" }) |word| {
+                if (self.isWord(word)) return true;
+            }
+            return false;
         }
 
         fn fromList(self: *Self, out: *Ast.Select) Error!void {
@@ -6146,13 +6220,15 @@ pub fn Parser(comptime config: types.Config) type {
                 } else if (self.isWord("SYSTEM") or self.rawWord("system")) {
                     item.sample_method = 2;
                 } else {
-                    _ = try self.identifier();
-                    // PostgreSQL: tablesample method does not exist (42704).
-                    return error.UndefinedObject;
+                    // An unknown method: the binder reports it (42704, at
+                    // its name, kept as the argument list's name).
+                    item.sample_method = unknown_sample_method;
                 }
+                const method: ast.Ident = if (item.sample_method == unknown_sample_method) try self.identCurrent() else .{};
                 try self.advance();
                 // The argument list; the binder checks the count (2202H).
                 item.sample_percent = try self.arguments(.function, false);
+                if (item.sample_method == unknown_sample_method) self.pool.nodes[item.sample_percent].name = method;
                 if (try self.takeWord("REPEATABLE")) {
                     try self.expectSymbol(.lparen);
                     item.sample_seed = try self.expression();
@@ -6722,7 +6798,7 @@ pub fn Parser(comptime config: types.Config) type {
             const generic = !comparisonOperator(op);
             const comparison_op = if (all and !generic) oppositeComparison(op) else op;
             var value: u16 = undefined;
-            if (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen)) {
+            if (self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE") or self.isSymbol(.lparen)) {
                 const inner = try self.query();
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
@@ -7447,10 +7523,14 @@ pub fn Parser(comptime config: types.Config) type {
             }
             // WITHIN GROUP (ORDER BY ...) of an ordered-set aggregate (B11).
             if (self.mode == .standard and self.rawWord("within") and (try self.peek()).isWord("GROUP")) {
+                const within_at = self.tokenStart();
                 try self.advance();
                 try self.advance();
                 try self.expectSymbol(.lparen);
-                if (call.star or call.distinct or self.pool.nodes[node].order != none) return error.Syntax;
+                // gram.y's func_expr checks, at WITHIN.
+                if (self.pool.nodes[node].order != none) return self.syntaxMessage(within_at, "cannot use multiple ORDER BY clauses with WITHIN GROUP", .{});
+                if (call.distinct) return self.syntaxMessage(within_at, "cannot use DISTINCT with WITHIN GROUP", .{});
+                if (call.star) return error.Syntax;
                 self.pool.nodes[node].order = try self.aggregateOrder(node);
                 self.pool.nodes[node].within_group = true;
                 try self.expectSymbol(.rparen);
@@ -8520,11 +8600,15 @@ pub fn Parser(comptime config: types.Config) type {
                 .symbol => {
                     if (token.symbol != .lparen) return error.Syntax;
                     try self.advance();
-                    if (self.mode == .standard and self.queryWord()) {
+                    if (self.mode == .standard and (self.queryWord() or (self.isSymbol(.lparen) and try self.parenthesizedQueryAhead()))) {
                         const query_index = try self.query();
                         try self.expectSymbol(.rparen);
                         self.pool.complex = true;
-                        return self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index });
+                        const sublink = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index });
+                        // `(SELECT ...)[i]` / `(SELECT ...).f` (select_with_parens
+                        // indirection).
+                        if (self.isSymbol(.lbracket) or self.isSymbol(.dot)) return self.fieldTail(try self.subscriptTail(sublink));
+                        return sublink;
                     }
                     const inner = try self.expression();
                     if (self.mode == .standard and try self.takeSymbol(.comma)) {

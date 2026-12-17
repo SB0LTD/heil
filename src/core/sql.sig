@@ -27420,6 +27420,7 @@ pub fn Database(comptime config: Config) type {
             S.setConstraints(table, create.constraints[0..create.constraint_count]);
             S.setExtras(table, &create.extras);
             try self.rel_options.set(table.oid, create.extras.reloptions.slice(), self.liveTables());
+            self.syncHeapLayout(table.oid);
             _ = try self.compileKeyPrograms(index, snap, .{});
             // A primary key's index owns the next OID (pg_class relkind i);
             // the constraints take the OIDs after it.
@@ -28113,6 +28114,21 @@ pub fn Database(comptime config: Config) type {
                 self.rel_options.set(settings_shadow | @as(u32, @intCast(copy_slot)), shadow[0 .. previous.len + 2], self.liveTables()) catch {};
             }
             try self.rel_options.set(oid, bytes, self.liveTables());
+            self.syncHeapLayout(oid);
+        }
+
+        /// Table.heap_layout's fillfactor from the table's reloptions (the
+        /// VACUUM / ANALYZE bit kept).
+        pub fn syncHeapLayout(self: *Self, oid: u32) void {
+            var fill: u8 = 100;
+            if (rel_settings.find(self.rel_options.find(oid), "fillfactor")) |text| {
+                const value = std.fmt.parseInt(u8, text, 10) catch 100;
+                fill = @min(@max(value, 10), 100);
+            }
+            if (oid == 0) return;
+            for (self.tables[0..]) |*table| if (table.oid == oid) {
+                table.heap_layout = (table.heap_layout & 0x80) | fill;
+            };
         }
 
         /// An aborted ALTER's settings go back to the list before it.
@@ -28125,6 +28141,7 @@ pub fn Database(comptime config: Config) type {
             @memcpy(previous[0..len], shadow[2..]);
             self.rel_options.set(key, &.{}, self.liveTables()) catch {};
             self.rel_options.set(oid, previous[0..len], self.liveTables()) catch {};
+            self.syncHeapLayout(oid);
         }
 
         /// A committed ALTER's shadow goes.
@@ -34071,12 +34088,14 @@ pub fn Database(comptime config: Config) type {
             if (spec.operation == .vacuum) {
                 try self.compactTable(table);
                 stats.vacuum_count +%= 1;
+                table.heap_layout |= 0x80;
                 stats.last_vacuum_us = now;
                 stats.ins_since_vacuum = 0;
             }
             if (spec.operation == .analyze or spec.analyze) {
                 if (table.summary.valid) try self.analyzeTable(table);
                 stats.analyze_count +%= 1;
+                table.heap_layout |= 0x80;
                 stats.last_analyze_us = now;
                 stats.mod_since_analyze = 0;
             }
@@ -34406,6 +34425,10 @@ pub fn Database(comptime config: Config) type {
             // relation, not a join, an aggregate or a FROM-less Result.
             const default_scroll = switch (inner) {
                 .select => |query| self.workspace.pool().queries[query].from != null,
+                // A general query block scanning one relation with only
+                // LIMIT / OFFSET / ORDER BY above it (Limit, Sort and the
+                // scan all run backward).
+                .query => |query| backwardScannable(self.workspace.pool(), query),
                 else => false,
             };
             // A simple single-table query keeps its rows' rowids for WHERE
@@ -34494,6 +34517,17 @@ pub fn Database(comptime config: Config) type {
             self.cursors.value_used = values.used;
             result.clear(0);
             self.outcome = .{ .command = .declare_cursor };
+        }
+
+        fn backwardScannable(pool: *const A.Pool, query: u16) bool {
+            const q = &pool.queries[query];
+            if (q.from == null or q.item_count > 1 or q.set_op != .none or q.cte_count != 0 or q.values != ast.none) return false;
+            if (q.group_count != 0 or q.grouping_sets != ast.none or q.having != ast.none or q.distinct or q.window_defs != ast.none) return false;
+            for (q.targets[0..q.count]) |item| {
+                if (item.star) continue;
+                if (pool.nodes[item.expr].kind != .column) return false;
+            }
+            return true;
         }
 
         /// The rows a FETCH / MOVE step covers from the cursor's position
@@ -35013,7 +35047,11 @@ pub fn Database(comptime config: Config) type {
                 self.active_params = null;
                 self.session.params = null;
             }
-            try self.body(slot, text, &inner, snap, result, .{ .mode = mode });
+            self.body(slot, text, &inner, snap, result, .{ .mode = mode }) catch |err| {
+                // A position into the prepared text is not one into EXECUTE.
+                self.messages.position = 0;
+                return err;
+            };
         }
 
         /// EXECUTE's prepared statement and its argument values (in
@@ -36468,6 +36506,21 @@ pub fn Database(comptime config: Config) type {
             return self.compositeOidFor(user, snap, depended);
         }
 
+        /// `table.column%TYPE` in a signature (LookupTypeNameExtended): the
+        /// column's type, with PostgreSQL's NOTICE.
+        fn percentTypeOid(self: *Self, user: *const R.UserType, snap: Snapshot) Error!u32 {
+            const table_name: R.TableName = .{ .name = user.schema };
+            const table_index = try self.namedTable(&table_name, snap);
+            const table = &self.tables[table_index];
+            for (table.columns[0..table.column_count]) |*column| {
+                if (!types.same(column.name.slice(), user.name.slice())) continue;
+                if (column.domain != 0 or column.data_type == .record) return error.UnsupportedStatement;
+                self.notice(.notice).message("type reference {s}.{s}%TYPE converted to {s}", .{ user.schema.slice(), user.name.slice(), types.sqlTypeName(column.data_type) }).send();
+                return types.typeOid(column.data_type);
+            }
+            return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ user.name.slice(), user.schema.slice() }).raise();
+        }
+
         /// The type whose USAGE a signature type needs: an array type's
         /// element type (domain-routines lane).
         fn usageTypeOid(self: *const Self, oid: u32) u32 {
@@ -36499,6 +36552,12 @@ pub fn Database(comptime config: Config) type {
             var resolved = given.*;
             for (resolved.args[0..resolved.arg_count]) |*arg| {
                 if (!arg.user_type.named()) continue;
+                if (arg.user_type.percent_type) {
+                    arg.oid = try self.percentTypeOid(&arg.user_type, snap);
+                    arg.typmod = -1;
+                    arg.user_type = .{};
+                    continue;
+                }
                 arg.oid = (try self.signatureUserOid(&arg.user_type, snap, true)) orelse {
                     // fmgr_sql_validator: a pseudo-type argument (record
                     // only as an output column) (42P13).
@@ -36531,6 +36590,12 @@ pub fn Database(comptime config: Config) type {
             if (outputs == 1) for (resolved.args[0..resolved.arg_count]) |arg| if (R.outputMode(arg.mode)) {
                 single = arg;
             };
+            if (resolved.return_user.named() and resolved.return_user.percent_type) {
+                resolved.return_oid = try self.percentTypeOid(&resolved.return_user, snap);
+                resolved.return_typmod = -1;
+                resolved.has_setof_table = false;
+                resolved.return_user = .{};
+            }
             if (resolved.return_user.named()) {
                 if (try self.signatureUserOid(&resolved.return_user, snap, true)) |oid| {
                     // CREATE FUNCTION: the result agrees with the OUT
@@ -40827,6 +40892,7 @@ pub fn Database(comptime config: Config) type {
             pub const window = "Views that return window functions are not automatically updatable.";
             pub const set_returning = "Views that return set-returning functions are not automatically updatable.";
             pub const single = "Views that do not select from a single table or view are not automatically updatable.";
+            pub const tablesample = "Views containing TABLESAMPLE are not automatically updatable.";
             pub const no_columns = "Views that have no updatable columns are not automatically updatable.";
             pub const column = "View columns that are not columns of their base relation are not updatable.";
         };
@@ -41624,8 +41690,9 @@ pub fn Database(comptime config: Config) type {
             }
             if (q.item_count != 1 or q.from == null and q.item_count == 0) return self.viewError(view_details.single);
             const item = q.items[0];
-            if (item.query != ast.none or item.function != ast.none or item.join != .first or item.sample_method != 0 or item.column_aliases != ast.none)
+            if (item.query != ast.none or item.function != ast.none or item.join != .first or item.column_aliases != ast.none)
                 return self.viewError(view_details.single);
+            if (item.sample_method != 0) return self.viewError(view_details.tablesample);
             shape.item = item;
             const base = try self.viewBase(text.bytes[0..text.len], &item);
             const base_table = &self.tables[base];
@@ -42371,7 +42438,9 @@ pub fn Database(comptime config: Config) type {
                 return self.emitStagedRecords(&staged, sink, &columns[0]);
             if (staged.width != columns.len) return error.TypeMismatch;
             for (columns, staged.tys[0..staged.width], 0..) |column, from, position| {
-                if (from != .unknown and from != types.typeOfData(column.data_type)) return error.TypeMismatch;
+                // check_sql_fn_retval: a SQL body's final query converts by
+                // assignment (bigint to integer); RETURN QUERY does not.
+                if (from != .unknown and from != types.typeOfData(column.data_type) and (exact or !value_module.castable(from, types.typeOfData(column.data_type), .assignment))) return error.TypeMismatch;
                 // A domain or enum column takes exactly its type, as
                 // convert_tuples_by_position (domain-routines lane).
                 if (exact and staged.typed and from != .unknown and staged.identities[position] != columnIdentity(&column)) return error.TypeMismatch;
@@ -42453,6 +42522,7 @@ pub fn Database(comptime config: Config) type {
                 for (columns, 0..) |*column, position| {
                     var cell = work.cells[start + index * width + position];
                     if (cell != .null_value and staged.tys[position] == .unknown) cell = try E.cast(cell, .text, types.typeOfData(column.data_type), column.typmod, &self.session);
+                    if (cell != .null_value and staged.tys[position] != .unknown and staged.tys[position] != types.typeOfData(column.data_type)) cell = try E.cast(cell, staged.tys[position], types.typeOfData(column.data_type), column.typmod, &self.session);
                     row[position] = try D.store(column, cell, &self.session);
                 }
                 try sink.call(sink.ptr, &row);
@@ -43432,7 +43502,9 @@ pub fn Database(comptime config: Config) type {
             if (!any) return false;
             const pool = self.workspace.pool();
             for (pool.nodes[0..pool.len]) |*n| {
-                if (n.kind != .function or n.name.span.len == 0 or n.name.span.start + n.name.span.len > source.len) continue;
+                // `rel.f` may be the call f(rel) (functional notation).
+                const call = n.kind == .function or (n.kind == .column and n.qualifier.len != 0 and !n.star);
+                if (!call or n.name.span.len == 0 or n.name.span.start + n.name.span.len > source.len) continue;
                 const name = identName(source, n.name);
                 for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                     if (routine.live and routine.kind == 'f' and routine.stamp.visible(snap) and types.same(routine.name.slice(), name.slice())) return true;

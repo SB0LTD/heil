@@ -1130,6 +1130,11 @@ pub fn Storage(comptime config: types.Config) type {
             /// View options security_barrier and security_invoker (view_*
             /// bits below; B11 wave 6, change-log op 125).
             view_flags: u8 = 0,
+            /// PostgreSQL heap layout facts for TABLESAMPLE and join-order
+            /// estimates: bits 0-6 the fillfactor storage parameter, bit 7
+            /// set once VACUUM or ANALYZE recorded the row count. Never
+            /// durable (rebuilt from the reloptions; statistics reset).
+            heap_layout: u8 = 100,
             /// OIDs of the relations a view reads (DROP dependency checks).
             depend_count: usize = 0,
             depends: [depend_capacity]u32 = @splat(0),
@@ -3260,6 +3265,7 @@ pub fn Storage(comptime config: types.Config) type {
             table.primary_index_oid = 0;
             table.pending_late_primary = false;
             table.constraint_count = 0;
+            table.heap_layout = 100;
             setExtras(table, &.{});
             table.truncate_csn = 0;
             table.pending_truncate = .{};
