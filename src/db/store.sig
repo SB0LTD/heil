@@ -1328,6 +1328,9 @@ pub fn Store(comptime Raw: type) type {
             /// a transaction block to PreventInTransactionBlock, and LOCK,
             /// SET LOCAL see one).
             extended_statements: u32 = 0,
+            /// A detached read ran in the open extended group before any
+            /// serialized statement: PostgreSQL has set XACT_FLAGS_PIPELINING.
+            extended_detached_read: bool = false,
             /// The running statement is its implicit group's first (run's
             /// `outside_block` option).
             outside_block: bool = false,
@@ -2167,11 +2170,13 @@ pub fn Store(comptime Raw: type) type {
 
             /// Sync ends an implicit extended group.
             pub fn finishExtended(self: *Connection) !void {
+                self.extended_detached_read = false;
                 if (self.postgres_extended_implicit) try self.commitTransaction();
             }
 
             /// Sync with statement storage for deferred constraint triggers.
             pub fn finishExtendedWith(self: *Connection, result: *Result) !void {
+                self.extended_detached_read = false;
                 if (self.postgres_extended_implicit) try self.commitTransactionWith(result);
             }
 
@@ -2185,13 +2190,14 @@ pub fn Store(comptime Raw: type) type {
             /// XACT_FLAGS_PIPELINING: a statement already ran in the open
             /// implicit extended group.
             fn pipelining(self: *const Connection) bool {
-                return self.postgres_extended_implicit and self.extended_statements != 0;
+                return self.postgres_extended_implicit and (self.extended_statements != 0 or self.extended_detached_read);
             }
 
             /// Errors at a simple Query or Sync boundary abort the open
             /// implicit group immediately, even if Flush exposed earlier
             /// statement results to the client.
             pub fn abortExtended(self: *Connection) void {
+                self.extended_detached_read = false;
                 if (!self.postgres_extended_implicit) return;
                 if (self.tx) |slot| self.db().abort(slot);
                 self.endTransaction(false);
@@ -3909,6 +3915,7 @@ pub fn Store(comptime Raw: type) type {
                         self.recordLazyReads(context);
                         self.noteLazyActivity(source);
                     }
+                    self.extended_detached_read = extended;
                     if (comptime has_read_cache) if (self.store.read_result_cache) |cache| {
                         if (self.detachedCacheProfile()) return context.runCached(result, cache);
                     };
@@ -3985,10 +3992,10 @@ pub fn Store(comptime Raw: type) type {
                 // PostgreSQL runs the first command of an extended group
                 // outside a transaction block: a CALL / DO there may end the
                 // transaction; a later pipelined one may not (proc-tx).
-                const fresh_group = extended and !self.in_transaction;
+                const fresh_group = extended and !self.in_transaction and !self.extended_detached_read;
                 // The group's first statement runs before PostgreSQL sets
                 // XACT_FLAGS_PIPELINING; every later one sees a block.
-                const outside_block = extended and (fresh_group or (self.postgres_extended_implicit and self.extended_statements == 0));
+                const outside_block = extended and (fresh_group or (self.postgres_extended_implicit and self.extended_statements == 0 and !self.extended_detached_read));
                 defer if (extended and self.postgres_extended_implicit) {
                     self.extended_statements +|= 1;
                 };
