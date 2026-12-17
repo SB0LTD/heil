@@ -8103,6 +8103,9 @@ pub fn Binder(comptime config: types.Config) type {
                 .erf, .erfc, .gamma, .lgamma => return builtinSignature(context, n, args, &[_]T{.float8}, .float8),
                 .booleq, .boolne, .boollt, .boolgt, .boolle, .boolge => return builtinSignature(context, n, args, &[_]T{ .boolean, .boolean }, .boolean),
                 .cashlarger, .cashsmaller => return builtinSignature(context, n, args, &[_]T{ .money, .money }, .money),
+                .int2larger, .int2smaller => return builtinSignature(context, n, args, &[_]T{ .int2, .int2 }, .int2),
+                .int4larger, .int4smaller => return builtinSignature(context, n, args, &[_]T{ .int4, .int4 }, .int4),
+                .int8larger, .int8smaller => return builtinSignature(context, n, args, &[_]T{ .int8, .int8 }, .int8),
                 .cash_words => return builtinSignature(context, n, args, &[_]T{.money}, .text),
                 .unistr => return builtinSignature(context, n, args, &[_]T{.text}, .text),
                 .unicode_assigned => return builtinSignature(context, n, args, &[_]T{.text}, .boolean),
@@ -25776,6 +25779,14 @@ pub fn Binder(comptime config: types.Config) type {
                         var after_buffer: [64]u8 = undefined;
                         return fail(context, error.InvalidTableDefinition).message("cannot change data type of view column \"{s}\" from {s} to {s}", .{ before.name.slice(),
                             typeModText(types.typeOfData(before.data_type), before.typmod, &before_buffer), typeModText(types.typeOfData(after.data_type), after.typmod, &after_buffer) }).raise();
+                    }
+                    // The same type: the same collation, too (42P16).
+                    if (before.collation != after.collation) {
+                        const from = collation.builtinIndex(before.collation);
+                        const to = collation.builtinIndex(after.collation);
+                        if (from != null and to != null)
+                            return fail(context, error.InvalidTableDefinition).message("cannot change collation of view column \"{s}\" from \"{s}\" to \"{s}\"", .{ before.name.slice(),
+                                collation.names[from.?], collation.names[to.?] }).raise();
                     }
                 }
                 // Stored stars are currently expanded at read time. Until

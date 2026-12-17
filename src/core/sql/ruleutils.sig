@@ -204,7 +204,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
     const Ast = ast.Ast(config);
     const Io = value_module.Io(config);
     const Num = numeric.Ops(config.numeric_digits);
-    const max_rtes = config.relations + 2;
+    // FROM items, a JOIN entry per join between them, OLD / NEW.
+    const max_rtes = 2 * config.relations + 2;
+    // USING column names a query level assigns (set_using_names).
+    const max_using = 32;
+    // Star-expanded target columns of one deparse (their names).
+    const max_expanded = 256;
+    const no_rte: u8 = 0xff;
     return struct {
         pub const Name = V.Name;
 
@@ -233,7 +239,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             quote_all: bool = false,
         };
 
-        const RteKind = enum { relation, query, values, cte, old, new };
+        const RteKind = enum { relation, query, values, cte, old, new, join };
 
         /// A range table entry of one query level.
         const Rte = struct {
@@ -244,7 +250,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// Empty: refname.
             display: Name = .{},
             /// FROM item index in its block (none for OLD / NEW / the
-            /// expression owner).
+            /// expression owner). A JOIN entry: the item holding the join
+            /// (kind, ON, USING): its right operand's first item.
             item: usize = 0,
             relation: Relation = .{},
             /// The block of a subquery, CTE or VALUES item.
@@ -253,6 +260,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
             aliases: u16 = none,
             cte: ?*const Ast.Cte = null,
             width: usize = 0,
+            /// A JOIN entry's operands (entries of the same level).
+            left: u8 = no_rte,
+            right: u8 = no_rte,
+            /// The JOIN entry this entry is an operand of.
+            parent: u8 = no_rte,
+            /// Unqualified column names find this entry's columns (a FROM
+            /// list operand: a lone item or the top join of a join tree).
+            cols_visible: bool = true,
+            /// The refname qualifies its columns (an unnamed join: no).
+            rel_visible: bool = true,
+            /// A JOIN USING entry's merged column names as assigned
+            /// (set_using_names): Scope.using_names[using_first..].
+            using_first: u16 = 0,
+            using_count: u16 = 0,
+            /// `JOIN ... USING (...) AS alias`.
+            using_alias: Name = .{},
         };
 
         const Scope = struct {
@@ -261,14 +284,41 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// The range table length PostgreSQL would have (JOINs count).
             rtable: usize = 0,
             parent: ?*const Scope = null,
+            /// The parent level only names entries (set_rtable_names), its
+            /// columns are not in reach: a FROM subquery or a CTE body.
+            sealed: bool = false,
             block: ?*const Ast.Select = null,
+            /// The entry of each FROM item.
+            item_rte: [config.relations]u8 = undefined,
+            /// The FROM list operands (comma-separated), as entries.
+            tops: [config.relations]u8 = undefined,
+            top_count: usize = 0,
+            /// set_using_names: every JOIN USING name of the level, and
+            /// whether they must be unique across it (a merged column that
+            /// is not a plain column of an input: has_dangerous_join_using).
+            using_names: [max_using]Name = undefined,
+            using_len: usize = 0,
+            unique_using: bool = false,
+            /// A FROM subquery's width is not known yet (its stars are
+            /// expanded by its own analysis): the first scope pass.
+            partial: bool = false,
         };
+
+        /// A star-expanded target column: its name (FigureColname).
+        const Expanded = struct { name: Name = .{} };
 
         const Self = @This();
 
         env: *const Env,
         pool: *Ast.Pool,
         source: []const u8,
+        expanded: [max_expanded]Expanded = undefined,
+        expanded_len: usize = 0,
+        /// The view's stored column names: its top block's stars expand
+        /// to the columns it had when it was created (PostgreSQL expands
+        /// them in CREATE VIEW), not to columns added since.
+        view_root: u16 = none,
+        view_names: ?*const ResultNames = null,
 
         /// A missing link (none, or past the pool) reads as a NULL constant
         /// node instead of indexing out of the pool: a deparse of a tree
@@ -411,47 +461,380 @@ pub fn Ruleutils(comptime config: types.Config) type {
             return null;
         }
 
-        /// The range table of `block`: its FROM items in order.
-        fn blockScope(self: *const Self, block: *const Ast.Select, parent: ?*const Scope, scope: *Scope) Error!void {
-            scope.* = .{ .parent = parent, .block = block };
-            for (block.items[0..block.item_count], 0..) |*item, index| {
-                if (item.function != none or item.group_end != none or item.natural or item.using.len != 0 or item.lateral or item.sample_method != 0) return error.UnsupportedStatement;
-                var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
-                if (item.query != none) {
-                    const sub = &self.pool.queries[item.query];
-                    // A VALUES block (the parser sets `count` to its width but
-                    // no targets; B12 wave 7, RB-09).
-                    rte.kind = if (sub.values != none and sub.set_op == .none) .values else .query;
-                    rte.query = item.query;
-                    if (item.alias == null) return error.UnsupportedStatement;
-                } else {
-                    const name = self.ident(item.name);
-                    const cte = if (item.schema == null) findCte(scope, self.source, name.slice()) orelse findCte(parent, self.source, name.slice()) else null;
-                    if (cte) |definition| {
-                        rte.kind = .cte;
-                        rte.cte = definition;
-                        rte.query = definition.query;
-                    } else {
-                        const schema = if (item.schema) |qualifier| self.ident(qualifier) else Name{};
-                        if (!self.env.relation(self.env.ptr, if (item.schema != null) schema.slice() else null, name.slice(), &rte.relation)) return error.UnsupportedStatement;
-                    }
-                    rte.refname = name;
-                }
-                if (item.alias) |alias| rte.refname = self.ident(alias);
-                rte.display = uniqueName(scope, rte.refname);
-                rte.width = try self.rteWidth(&rte);
-                try addRte(scope, rte);
-                if (index != 0 and !item.comma_separated) scope.rtable += 1;
-                scope.rtable += 1;
+        /// The range table of `block`: its FROM items in order, a JOIN
+        /// entry after the operands of each join (transformFromClause).
+        /// `sealed`: the parent level names entries only (a FROM subquery,
+        /// a CTE body).
+        fn blockScope(self: *const Self, block: *const Ast.Select, parent: ?*const Scope, sealed: bool, scope: *Scope) Error!void {
+            scope.* = .{ .parent = parent, .block = block, .sealed = sealed };
+            if (block.item_count > config.relations) return error.StatementTooComplex;
+            var index: usize = 0;
+            while (index < block.item_count) {
+                // A FROM list operand: items joined left-deep up to the
+                // next comma-separated item.
+                var end = index + 1;
+                while (end < block.item_count and !block.items[end].comma_separated) end += 1;
+                scope.tops[scope.top_count] = try self.joinRun(block, scope, index, end);
+                scope.top_count += 1;
+                index = end;
             }
+            // A join's operands are reached by their names alone; the
+            // join's own columns are the unqualified ones.
+            for (scope.rtes[0..scope.count]) |*rte| rte.cols_visible = false;
+            for (scope.tops[0..scope.top_count]) |top| scope.rtes[top].cols_visible = true;
+            self.assignUsingNames(scope) catch |err| if (!scope.partial) return err;
+        }
+
+        /// Items `first`..`end` - 1 as one left-deep join tree; a
+        /// parenthesized right operand (`group_end`) nests. Its top entry.
+        fn joinRun(self: *const Self, block: *const Ast.Select, scope: *Scope, first: usize, end: usize) Error!u8 {
+            var left = try self.itemRte(block, scope, first);
+            var index = first + 1;
+            while (index < end) {
+                const item = &block.items[index];
+                var next = index + 1;
+                var right: u8 = undefined;
+                if (item.group_end != none and item.group_end > index) {
+                    next = @as(usize, item.group_end) + 1;
+                    if (next > end) return error.UnsupportedStatement;
+                    right = try self.joinRun(block, scope, index, next);
+                } else right = try self.itemRte(block, scope, index);
+                const at: u8 = @intCast(scope.count);
+                var join: Rte = .{ .kind = .join, .item = index, .left = left, .right = right, .rel_visible = false };
+                if (item.using_alias) |alias| join.using_alias = self.ident(alias);
+                try addRte(scope, join);
+                scope.rtes[left].parent = at;
+                scope.rtes[right].parent = at;
+                const width_left = scope.rtes[left].width;
+                const width_right = scope.rtes[right].width;
+                const merged = self.usingCount(scope, at) catch 0;
+                scope.rtes[at].width = (width_left + width_right) -| merged;
+                scope.rtable += 1;
+                left = at;
+                index = next;
+            }
+            return left;
+        }
+
+        /// The entry of FROM item `index` (a table, CTE, subquery, VALUES
+        /// list or aliased join group).
+        fn itemRte(self: *const Self, block: *const Ast.Select, scope: *Scope, index: usize) Error!u8 {
+            const item = &block.items[index];
+            if (item.function != none or (item.lateral and !item.join_alias) or item.sample_method != 0) return error.UnsupportedStatement;
+            var rte: Rte = .{ .item = index, .aliases = item.column_aliases };
+            if (item.query != none) {
+                const sub = &self.pool.queries[item.query];
+                // A VALUES block (the parser sets `count` to its width but
+                // no targets; B12 wave 7, RB-09).
+                rte.kind = if (sub.values != none and sub.set_op == .none) .values else .query;
+                rte.query = item.query;
+                if (item.alias == null) return error.UnsupportedStatement;
+                // An aliased join group's items are entries of this level
+                // in PostgreSQL's range table.
+                if (item.join_alias) scope.rtable += 2;
+            } else {
+                const name = self.ident(item.name);
+                const cte = if (item.schema == null) findCte(scope, self.source, name.slice()) orelse findCte(scope.parent, self.source, name.slice()) else null;
+                if (cte) |definition| {
+                    rte.kind = .cte;
+                    rte.cte = definition;
+                    rte.query = definition.query;
+                } else {
+                    const schema = if (item.schema) |qualifier| self.ident(qualifier) else Name{};
+                    if (!self.env.relation(self.env.ptr, if (item.schema != null) schema.slice() else null, name.slice(), &rte.relation)) return error.UnsupportedStatement;
+                }
+                rte.refname = name;
+            }
+            if (item.alias) |alias| rte.refname = self.ident(alias);
+            rte.display = uniqueName(scope, rte.refname);
+            rte.width = try self.rteWidth(&rte);
+            if ((rte.kind == .query or rte.kind == .cte) and rte.width == 0) scope.partial = true;
+            const at: u8 = @intCast(scope.count);
+            try addRte(scope, rte);
+            scope.item_rte[index] = at;
+            scope.rtable += 1;
+            return at;
+        }
+
+        // ---- join columns (expandRTE over a JOIN, buildMergedJoinVar) ----
+
+        /// The number of merged columns of JOIN entry `at`: its USING
+        /// list, or for NATURAL the column names its operands share.
+        fn usingCount(self: *const Self, scope: *const Scope, at: u8) Error!usize {
+            const rte = &scope.rtes[at];
+            const item = &scope.block.?.items[rte.item];
+            if (!item.natural) return item.using.len;
+            var count: usize = 0;
+            var scratch: Name = .{};
+            for (0..scope.rtes[rte.left].width) |column| {
+                const info = try self.columnOf(scope, rte.left, column, &scratch);
+                if (try self.findColumn(scope, rte.right, info.name) != null) count += 1;
+            }
+            return count;
+        }
+
+        /// Merged column `k` of JOIN entry `at` as written (or, for
+        /// NATURAL, the k-th shared name in the left operand's order).
+        fn usingName(self: *const Self, scope: *const Scope, at: u8, k: usize) Error!Name {
+            const rte = &scope.rtes[at];
+            const item = &scope.block.?.items[rte.item];
+            if (!item.natural) return self.ident(self.pool.namesOf(item.using)[k]);
+            var seen: usize = 0;
+            var scratch: Name = .{};
+            for (0..scope.rtes[rte.left].width) |column| {
+                const info = try self.columnOf(scope, rte.left, column, &scratch);
+                if (try self.findColumn(scope, rte.right, info.name) == null) continue;
+                if (seen == k) {
+                    var out: Name = .{};
+                    out.len = @min(info.name.len, out.bytes.len);
+                    @memcpy(out.bytes[0..out.len], info.name[0..out.len]);
+                    return out;
+                }
+                seen += 1;
+            }
+            return error.UnsupportedStatement;
+        }
+
+        fn isUsing(self: *const Self, scope: *const Scope, at: u8, name: []const u8) Error!bool {
+            const count = try self.usingCount(scope, at);
+            for (0..count) |k| if (types.same((try self.usingName(scope, at, k)).slice(), name)) return true;
+            return false;
+        }
+
+        /// The first column of entry `at` named `name`.
+        fn findColumn(self: *const Self, scope: *const Scope, at: u8, name: []const u8) Error!?usize {
+            var scratch: Name = .{};
+            for (0..scope.rtes[at].width) |column| {
+                if (types.same((try self.columnOf(scope, at, column, &scratch)).name, name)) return column;
+            }
+            return null;
+        }
+
+        /// A column of an entry as a JOIN entry's input: entry and column.
+        const VarRef = struct { rte: u8, column: u16 };
+
+        /// Which operand column JOIN column `index` stands for: merged
+        /// columns first, then the left operand's others, then the right's.
+        const JoinPart = struct { merged: bool, side: u8, column: usize, right_column: usize = 0 };
+
+        fn joinPart(self: *const Self, scope: *const Scope, at: u8, index: usize) Error!JoinPart {
+            const rte = &scope.rtes[at];
+            const merged = try self.usingCount(scope, at);
+            if (index < merged) {
+                const name = try self.usingName(scope, at, index);
+                const left = (try self.findColumn(scope, rte.left, name.slice())) orelse return error.UnsupportedStatement;
+                const right = (try self.findColumn(scope, rte.right, name.slice())) orelse return error.UnsupportedStatement;
+                return .{ .merged = true, .side = rte.left, .column = left, .right_column = right };
+            }
+            var rest = index - merged;
+            var scratch: Name = .{};
+            for ([_]u8{ rte.left, rte.right }) |side| {
+                for (0..scope.rtes[side].width) |column| {
+                    const info = try self.columnOf(scope, side, column, &scratch);
+                    if (merged != 0 and try self.isUsing(scope, at, info.name)) continue;
+                    if (rest == 0) return .{ .merged = false, .side = side, .column = column };
+                    rest -= 1;
+                }
+            }
+            return error.UnsupportedStatement;
+        }
+
+        /// Name, type and typmod of column `index` of entry `at` (a JOIN
+        /// entry's columns as expandRTE lists them).
+        fn columnOf(self: *const Self, scope: *const Scope, at: u8, index: usize, name: *Name) Error!Column {
+            const rte = &scope.rtes[at];
+            if (rte.kind != .join) return self.rteColumn(rte, index, name);
+            const part = try self.joinPart(scope, at, index);
+            if (!part.merged) return self.columnOf(scope, part.side, part.column, name);
+            var left_name: Name = .{};
+            var right_name: Name = .{};
+            const left = try self.columnOf(scope, rte.left, part.column, &left_name);
+            const right = try self.columnOf(scope, rte.right, part.right_column, &right_name);
+            const common = R.commonType(&.{ left.oid, right.oid }) orelse return error.UnsupportedStatement;
+            name.* = try self.usingName(scope, at, index);
+            return .{ .name = name.slice(), .oid = common, .typmod = mergedTypmod(left, right, common) };
+        }
+
+        /// select_common_typmod over a merged column's two inputs.
+        fn mergedTypmod(left: Column, right: Column, common: u32) i32 {
+            if (left.oid != common or right.oid != common or left.typmod != right.typmod) return -1;
+            return left.typmod;
+        }
+
+        /// The input column JOIN column `index` of entry `at` is (a JOIN
+        /// alias variable that is a plain Var), or null for a merged
+        /// column that is an expression: FULL JOIN's COALESCE, or an input
+        /// coerced to the common type (buildMergedJoinVar).
+        fn joinSource(self: *const Self, scope: *const Scope, at: u8, index: usize) Error!?VarRef {
+            const rte = &scope.rtes[at];
+            const part = try self.joinPart(scope, at, index);
+            if (!part.merged) return .{ .rte = part.side, .column = @intCast(part.column) };
+            var left_name: Name = .{};
+            var right_name: Name = .{};
+            const left = try self.columnOf(scope, rte.left, part.column, &left_name);
+            const right = try self.columnOf(scope, rte.right, part.right_column, &right_name);
+            const common = R.commonType(&.{ left.oid, right.oid }) orelse return error.UnsupportedStatement;
+            const typmod = mergedTypmod(left, right, common);
+            const left_plain = left.oid == common and left.typmod == typmod;
+            const right_plain = right.oid == common and right.typmod == typmod;
+            const left_ref: VarRef = .{ .rte = rte.left, .column = @intCast(part.column) };
+            const right_ref: VarRef = .{ .rte = rte.right, .column = @intCast(part.right_column) };
+            return switch (scope.block.?.items[rte.item].join) {
+                .full => null,
+                .left => if (left_plain) left_ref else null,
+                .right => if (right_plain) right_ref else null,
+                else => if (left_plain) left_ref else if (right_plain) right_ref else null,
+            };
+        }
+
+        // ---- column names (set_using_names, set_relation_column_names) --
+
+        /// set_using_names over the level's join trees, after
+        /// has_dangerous_join_using decides whether USING names must be
+        /// unique across the level.
+        fn assignUsingNames(self: *const Self, scope: *Scope) Error!void {
+            for (scope.rtes[0..scope.count], 0..) |*rte, at| {
+                if (rte.kind != .join) continue;
+                const merged = self.usingCount(scope, @intCast(at)) catch 0;
+                for (0..merged) |k| {
+                    if ((try self.joinSource(scope, @intCast(at), k)) == null) scope.unique_using = true;
+                }
+            }
+            for (scope.tops[0..scope.top_count]) |top| try self.setUsingNames(scope, top);
+        }
+
+        fn setUsingNames(self: *const Self, scope: *Scope, at: u8) Error!void {
+            if (scope.rtes[at].kind != .join) return;
+            const merged = self.usingCount(scope, at) catch return;
+            if (scope.using_len + merged > max_using) return error.StatementTooComplex;
+            scope.rtes[at].using_first = @intCast(scope.using_len);
+            scope.rtes[at].using_count = 0;
+            for (0..merged) |k| {
+                var name: Name = .{};
+                if (!try self.pushedName(scope, at, k, &name)) {
+                    name = try self.usingName(scope, at, k);
+                    name = uniqueColumnName(scope, at, name, null);
+                }
+                scope.using_names[scope.using_len] = name;
+                scope.using_len += 1;
+                scope.rtes[at].using_count += 1;
+            }
+            try self.setUsingNames(scope, scope.rtes[at].left);
+            try self.setUsingNames(scope, scope.rtes[at].right);
+        }
+
+        /// The name a parent join pushes down to column `index` of entry
+        /// `at`: the USING name of the topmost unnamed join merging it.
+        fn pushedName(self: *const Self, scope: *const Scope, at: u8, index: usize, out: *Name) Error!bool {
+            const parent = scope.rtes[at].parent;
+            if (parent == no_rte) return false;
+            const join = &scope.rtes[parent];
+            const merged = try self.usingCount(scope, parent);
+            // The parent's column standing for this one.
+            var position: ?usize = null;
+            for (0..join.width) |candidate| {
+                const part = try self.joinPart(scope, parent, candidate);
+                const hit = if (part.merged)
+                    (join.left == at and part.column == index) or (join.right == at and part.right_column == index)
+                else
+                    part.side == at and part.column == index;
+                if (hit) {
+                    position = candidate;
+                    break;
+                }
+            }
+            const found = position orelse return false;
+            if (found < merged and join.using_count > found) {
+                out.* = scope.using_names[join.using_first + found];
+                return true;
+            }
+            return self.pushedName(scope, parent, found, out);
+        }
+
+        /// make_colname_unique against the level's USING names (when they
+        /// must be unique), the USING names of the joins above `at` and
+        /// `others` (an entry's other columns).
+        fn uniqueColumnName(scope: *const Scope, at: u8, name: Name, others: ?*const OtherNames) Name {
+            if (columnNameFree(scope, at, name.slice(), others)) return name;
+            var number: usize = 1;
+            while (number < 10000) : (number += 1) {
+                var candidate = name;
+                var digits: [8]u8 = undefined;
+                const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch return name;
+                const keep = @min(candidate.len, candidate.bytes.len - suffix.len);
+                @memcpy(candidate.bytes[keep..][0..suffix.len], suffix);
+                candidate.len = keep + suffix.len;
+                if (columnNameFree(scope, at, candidate.slice(), others)) return candidate;
+            }
+            return name;
+        }
+
+        const OtherNames = struct { rules: *const Self, rte: u8, column: usize };
+
+        fn columnNameFree(scope: *const Scope, at: u8, name: []const u8, others: ?*const OtherNames) bool {
+            if (scope.unique_using) {
+                for (scope.using_names[0..scope.using_len]) |*used| if (std.mem.eql(u8, used.slice(), name)) return false;
+            }
+            // The USING names of the joins above (parentUsing), and this
+            // join's own earlier ones.
+            var level = at;
+            while (level != no_rte) : (level = scope.rtes[level].parent) {
+                const rte = &scope.rtes[level];
+                if (rte.kind != .join) continue;
+                for (scope.using_names[rte.using_first..][0..rte.using_count]) |*used| if (std.mem.eql(u8, used.slice(), name)) return false;
+            }
+            if (others) |list| {
+                var scratch: Name = .{};
+                for (0..scope.rtes[list.rte].width) |column| {
+                    if (column == list.column) continue;
+                    const info = list.rules.columnOf(scope, list.rte, column, &scratch) catch continue;
+                    if (std.mem.eql(u8, info.name, name)) return false;
+                }
+            }
+            return true;
+        }
+
+        /// The name a variable of column `index` of entry `at` prints
+        /// with: a pushed-down USING name, else its own name made unique.
+        fn columnName(self: *const Self, scope: *const Scope, at: u8, index: usize, out: *Name) Error!void {
+            const rte = &scope.rtes[at];
+            if (rte.kind == .join and index < rte.using_count) {
+                out.* = scope.using_names[rte.using_first + index];
+                return;
+            }
+            if (try self.pushedName(scope, at, index, out)) return;
+            var scratch: Name = .{};
+            const info = try self.columnOf(scope, at, index, &scratch);
+            var name: Name = .{};
+            name.len = @min(info.name.len, name.bytes.len);
+            @memcpy(name.bytes[0..name.len], info.name[0..name.len]);
+            const others: OtherNames = .{ .rules = self, .rte = at, .column = index };
+            out.* = uniqueColumnName(scope, at, name, &others);
+        }
+
+        /// The entry's columns print under other names than their own
+        /// (get_column_alias_list's printaliases for a relation).
+        fn columnsRenamed(self: *const Self, scope: *const Scope, at: u8) Error!bool {
+            if (scope.using_len == 0) return false;
+            var scratch: Name = .{};
+            var printed: Name = .{};
+            for (0..scope.rtes[at].width) |column| {
+                const info = try self.columnOf(scope, at, column, &scratch);
+                try self.columnName(scope, at, column, &printed);
+                if (!std.mem.eql(u8, info.name, printed.slice())) return true;
+            }
+            return false;
         }
 
         fn rteWidth(self: *const Self, rte: *const Rte) Error!usize {
             return switch (rte.kind) {
                 .relation, .old, .new => rte.relation.width,
+                .join => rte.width,
                 .query, .cte => blk: {
+                    // Before the block's analysis expands its stars its
+                    // width is not known yet (the first scope pass).
                     const block = self.outputBlock(rte.query);
-                    for (block.targets[0..block.count]) |*target| if (target.star) return error.UnsupportedStatement;
+                    for (block.targets[0..block.count]) |*target| if (target.star) break :blk 0;
                     break :blk block.count;
                 },
                 .values => blk: {
@@ -475,6 +858,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn rteColumn(self: *const Self, rte: *const Rte, index: usize, name: *Name) Column {
             switch (rte.kind) {
                 .relation, .old, .new => return self.env.column(self.env.ptr, &rte.relation, index),
+                // columnOf resolves a JOIN entry's columns.
+                .join => return .{},
                 .query, .cte, .values => {
                     var out: Column = .{};
                     // Column aliases win over the block's output names.
@@ -533,7 +918,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const n = self.node(id);
             return switch (n.kind) {
                 .column => blk: {
-                    scratch.* = self.ident(n.name);
+                    // A star-expanded column keeps its name aside.
+                    scratch.* = if (n.name.len == 0 and !n.star and n.integer >= 0 and n.integer < self.expanded_len) self.expanded[@intCast(n.integer)].name else self.ident(n.name);
                     break :blk scratch.slice();
                 },
                 .cast => if (n.distinct or n.a == none) "?column?" else blk: {
@@ -583,13 +969,22 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try out.add(types.typeInfo(data_type).name);
         }
 
+        /// colNameToVar / refnameNamespaceItem: an unqualified name in
+        /// the columns of the level's FROM list operands, a qualified one
+        /// in the entry the qualifier names (a USING alias names the
+        /// join's merged columns); then the enclosing levels.
         fn lookupColumn(self: *const Self, scope: *const Scope, qualifier: ?[]const u8, wanted: []const u8, levels: u8, out: *ColumnRef) Error!bool {
             var found = false;
             for (scope.rtes[0..scope.count], 0..) |*rte, rte_index| {
-                if (qualifier) |name| if (!types.same(rte.refname.slice(), name)) continue;
+                var limit = rte.width;
+                if (qualifier) |name| {
+                    if (rte.rel_visible and types.same(rte.refname.slice(), name)) {} else if (rte.kind == .join and rte.using_alias.len != 0 and types.same(rte.using_alias.slice(), name)) {
+                        limit = try self.usingCount(scope, @intCast(rte_index));
+                    } else continue;
+                } else if (!rte.cols_visible) continue;
                 var scratch: Name = .{};
-                for (0..rte.width) |column| {
-                    const info = self.rteColumn(rte, column, &scratch);
+                for (0..limit) |column| {
+                    const info = try self.columnOf(scope, @intCast(rte_index), column, &scratch);
                     if (!types.same(info.name, wanted)) continue;
                     if (found) return error.AmbiguousColumn;
                     found = true;
@@ -598,8 +993,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (qualifier != null and found) return true;
             }
             if (found) return true;
-            if (scope.parent) |parent| return self.lookupColumn(parent, qualifier, wanted, levels + 1, out);
-            return false;
+            const parent = scope.parent orelse return false;
+            if (!scope.sealed) return self.lookupColumn(parent, qualifier, wanted, levels + 1, out);
+            const grand = parent.parent orelse return false;
+            return self.lookupColumn(grand, qualifier, wanted, levels + 2, out);
         }
 
         const ColumnRef = struct { rte: u8 = 0, level: u8 = 0, column: u16 = 0, oid: u32 = 0, typmod: i32 = -1 };
@@ -697,6 +1094,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .decimal_literal => try setType(n, R.NUMERIC, -1),
                 .column => {
                     if (n.star) return error.UnsupportedStatement;
+                    // A star-expanded column is bound already.
+                    if (n.name.len == 0) return;
                     const qualifier = if (n.qualifier.len != 0) self.ident(n.qualifier) else null;
                     var ref: ColumnRef = .{};
                     const wanted = self.ident(n.name);
@@ -776,19 +1175,19 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .aggregate => return error.UnsupportedStatement,
                 .scalar_subquery => {
                     if (n.func == .array_subquery) return error.UnsupportedStatement;
-                    try self.query(@intCast(n.integer), scope);
+                    try self.query(@intCast(n.integer), scope, false);
                     const block = self.outputBlock(@intCast(n.integer));
                     if (block.count != 1 or block.targets[0].star) return error.UnsupportedStatement;
                     const result = self.node(block.targets[0].expr);
                     try setType(n, typeOf(result), typmodOf(result));
                 },
                 .exists_subquery => {
-                    try self.query(@intCast(n.integer), scope);
+                    try self.query(@intCast(n.integer), scope, false);
                     try setType(n, R.BOOL, -1);
                 },
                 .in_subquery => {
                     try self.expr(scope, n.a);
-                    try self.query(@intCast(n.integer), scope);
+                    try self.query(@intCast(n.integer), scope, false);
                     const block = self.outputBlock(@intCast(n.integer));
                     if (block.count != 1 or block.targets[0].star) return error.UnsupportedStatement;
                     const name = try opName(&.{ .op = quantifiedOp(n) });
@@ -1047,32 +1446,34 @@ pub fn Ruleutils(comptime config: types.Config) type {
             try setType(n, result, if (chosen.polymorphic and chosen.result != R.ANYARRAY) typmodOf(self.node(n.b)) else -1);
         }
 
-        /// Analyzes query block `index` under `parent` (transformSelectStmt).
-        fn query(self: *Self, index: u16, parent: ?*const Scope) Error!void {
+        /// Analyzes query block `index` under `parent` (transformSelectStmt);
+        /// `sealed`: the parent level's columns are out of reach (a FROM
+        /// subquery or CTE body).
+        fn query(self: *Self, index: u16, parent: ?*const Scope, sealed: bool) Error!void {
             const block = &self.pool.queries[index];
             if (block.lock.strength != .none or block.grouping_sets != none or block.window_defs != none or block.distinct_on_count != 0 or
                 block.with_ties or block.rollup or block.limit_expr != none or block.offset_expr != none or block.recursive)
                 return error.UnsupportedStatement;
             var scope: Scope = .{};
-            try self.blockScope(block, parent, &scope);
+            try self.blockScope(block, parent, sealed, &scope);
             for (block.ctes[0..block.cte_count]) |*cte| {
                 if (cte.dml != .none or cte.search.present or cte.cycle.present or cte.materialized != 0) return error.UnsupportedStatement;
-                try self.query(cte.query, &scope);
+                try self.query(cte.query, &scope, true);
             }
             if (block.set_op != .none) return self.setOperation(index, &scope);
             if (block.values != none and block.set_op == .none) return self.valuesBlock(index, &scope);
             for (block.items[0..block.item_count]) |*item| {
-                if (item.query != none) try self.query(item.query, parent);
+                if (item.query != none) try self.query(item.query, &scope, true);
             }
             // Scope again: subquery columns are typed now.
-            try self.blockScope(block, parent, &scope);
+            try self.blockScope(block, parent, sealed, &scope);
+            try self.expandStars(index, &scope);
             for (block.items[0..block.item_count]) |*item| {
                 if (item.on == none) continue;
                 try self.expr(&scope, item.on);
                 try self.coerceBool(@constCast(&item.on));
             }
             for (block.targets[0..block.count]) |*target| {
-                if (target.star) continue;
                 try self.expr(&scope, target.expr);
                 // An untyped literal in the select list becomes text.
                 if (typeOf(self.node(target.expr)) == R.UNKNOWN) try self.coerce(@constCast(&target.expr), R.TEXT, -1);
@@ -1087,6 +1488,64 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try self.coerceBool(@constCast(&block.having));
             }
             for (block.order[0..block.order_count]) |*key| try self.sortKey(block, &scope, &key.expr);
+        }
+
+        /// ExpandColumnRefStar: `*` and `name.*` in the select list become
+        /// one column per column of the FROM list operands (of the named
+        /// entry), bound here; their names are kept aside.
+        fn expandStars(self: *Self, index: u16, scope: *const Scope) Error!void {
+            const block = &self.pool.queries[index];
+            var any = false;
+            for (block.targets[0..block.count]) |*target| any = any or target.star;
+            if (!any) return;
+            const old = block.targets[0..block.count];
+            // A view's lone star keeps the width it had at CREATE VIEW
+            // (PostgreSQL stores the expanded list): columns added to its
+            // relations since are not the view's.
+            var stars: usize = 0;
+            for (old) |target| stars += @intFromBool(target.star);
+            var star_room: usize = std.math.maxInt(usize);
+            if (index == self.view_root and stars == 1) if (self.view_names) |names| {
+                star_room = names.count -| (old.len - 1);
+            };
+            var emitted: usize = 0;
+            block.targets = &.{};
+            block.target_room = 0;
+            block.count = 0;
+            for (old) |target| {
+                if (!target.star) {
+                    try self.pool.pushTarget(block, target);
+                    continue;
+                }
+                const qualifier = if (target.expr != none and self.node(target.expr).qualifier.len != 0) self.ident(self.node(target.expr).qualifier) else null;
+                var matched = false;
+                for (scope.rtes[0..scope.count], 0..) |*rte, at| {
+                    var limit = rte.width;
+                    if (qualifier) |name| {
+                        if (rte.rel_visible and types.same(rte.refname.slice(), name.slice())) {} else if (rte.kind == .join and rte.using_alias.len != 0 and types.same(rte.using_alias.slice(), name.slice())) {
+                            limit = try self.usingCount(scope, @intCast(at));
+                        } else continue;
+                    } else if (!rte.cols_visible) continue;
+                    matched = true;
+                    for (0..limit) |column| {
+                        if (self.expanded_len == max_expanded) return error.StatementTooComplex;
+                        var scratch: Name = .{};
+                        const info = try self.columnOf(scope, @intCast(at), column, &scratch);
+                        if (emitted == star_room) break;
+                        emitted += 1;
+                        self.expanded[self.expanded_len] = .{};
+                        const length = @min(info.name.len, config.name_bytes);
+                        @memcpy(self.expanded[self.expanded_len].name.bytes[0..length], info.name[0..length]);
+                        self.expanded[self.expanded_len].name.len = length;
+                        const id = try self.pool.add(.{ .kind = .column, .relation = @intCast(at), .column = @intCast(column), .integer = @intCast(self.expanded_len) });
+                        self.expanded_len += 1;
+                        try setType(self.node(id), info.oid, info.typmod);
+                        try self.pool.pushTarget(block, .{ .expr = id });
+                    }
+                    if (qualifier != null) break;
+                }
+                if (qualifier != null and !matched) return error.UnsupportedStatement;
+            }
         }
 
         /// ORDER BY / GROUP BY: a target position or output name refers
@@ -1146,10 +1605,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
         }
 
+        /// A set operation's branches, each under `scope` (the set
+        /// operation block's own level), nested set operations inline.
         fn setOperation(self: *Self, index: u16, scope: *const Scope) Error!void {
             const block = &self.pool.queries[index];
-            try self.query(block.left, scope.parent);
-            try self.query(block.right, scope.parent);
+            for ([_]u16{ block.left, block.right }) |branch| {
+                if (self.pool.queries[branch].set_op != .none) try self.setOperation(branch, scope) else try self.query(branch, scope, false);
+            }
             const left = self.outputBlock(block.left);
             const right = self.outputBlock(block.right);
             if (left.count != right.count) return error.UnsupportedStatement;
@@ -1325,7 +1787,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 const n = self.node(id);
                 switch (n.kind) {
                     .null_literal, .text_literal, .bool_literal, .int_literal, .decimal_literal => try self.constant(id, 0),
-                    .column => try self.variable(n),
+                    .column => {
+                        var attname: Name = .{};
+                        try self.variable(n, &attname);
+                    },
                     .unary => if (n.boolean) {
                         try self.constant(id, 0);
                     } else {
@@ -1642,19 +2107,30 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return Io.format(&cell, false, self.rules.env.session, buffer) catch error.UnsupportedStatement;
             }
 
-            /// get_variable: `refname.column` when the query prefixes.
-            fn variable(self: *Printer, n: *const ast.Node) Error!void {
+            /// get_variable: `refname.column` when the query prefixes. A
+            /// column of an unnamed join prints as the input column it
+            /// stands for, or bare when it is an expression (a FULL JOIN
+            /// merged column). `attname` receives the printed column name.
+            fn variable(self: *Printer, n: *const ast.Node, attname: *Name) Error!void {
                 var scope = self.scope orelse return error.UnsupportedStatement;
                 var level = n.level;
                 while (level > 0) : (level -= 1) scope = scope.parent orelse return error.UnsupportedStatement;
-                const rte = &scope.rtes[n.relation];
+                var at: u8 = n.relation;
+                var column: usize = n.column;
+                while (scope.rtes[at].kind == .join) {
+                    const source = (try self.rules.joinSource(scope, at, column)) orelse {
+                        try self.rules.columnName(scope, at, column, attname);
+                        return self.quote(attname.slice());
+                    };
+                    at = source.rte;
+                    column = source.column;
+                }
                 if (self.varprefix) {
-                    try self.quote(displayName(rte));
+                    try self.quote(displayName(&scope.rtes[at]));
                     try self.out.byte('.');
                 }
-                var scratch: Name = .{};
-                const column = self.rules.rteColumn(rte, n.column, &scratch);
-                try self.quote(column.name);
+                try self.rules.columnName(scope, at, column, attname);
+                try self.quote(attname.slice());
             }
 
             fn sublink(self: *Printer, id: u16) Error!void {
@@ -1683,7 +2159,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     else => paren = false,
                 }
                 if (paren) try self.out.byte('(');
-                try self.rules.printQuery(self, @intCast(n.integer), self.scope, null, false, self.indent);
+                try self.rules.printQuery(self, @intCast(n.integer), self.scope, false, null, false, self.indent);
                 try self.add(if (paren) "))" else ")");
                 if (not_in and !self.flags.paren) try self.out.byte(')');
             }
@@ -1691,11 +2167,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
         // ---- query printing (get_query_def) ------------------------------
 
-        /// Prints query block `index` with `parent` as the enclosing scope.
-        fn printQuery(self: *const Self, outer: *Printer, index: u16, parent: ?*const Scope, result_names: ?*const ResultNames, col_names_visible: bool, start_indent: i32) Error!void {
+        /// Prints query block `index` with `parent` as the enclosing scope
+        /// (`sealed`: for names only, a FROM subquery or CTE body).
+        fn printQuery(self: *const Self, outer: *Printer, index: u16, parent: ?*const Scope, sealed: bool, result_names: ?*const ResultNames, col_names_visible: bool, start_indent: i32) Error!void {
             const block = &self.pool.queries[index];
             var scope: Scope = .{};
-            try self.blockScope(block, parent, &scope);
+            try self.blockScope(block, parent, sealed, &scope);
             var printer: Printer = .{ .rules = self, .out = outer.out, .flags = outer.flags, .indent = start_indent, .scope = &scope };
             printer.varprefix = parent != null or scope.rtable != 1;
             try self.withClause(&printer, block, &scope);
@@ -1756,7 +2233,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const sort_expr = if (try self.targetReference(block, key)) |index| block.targets[index].expr else key;
             const n = self.node(sort_expr);
             switch (n.kind) {
-                .column => return printer.variable(n),
+                .column => {
+                    var attname: Name = .{};
+                    return printer.variable(n, &attname);
+                },
                 .int_literal, .decimal_literal, .text_literal, .bool_literal, .null_literal => {
                     try printer.constant(sort_expr, 1);
                     return;
@@ -1788,7 +2268,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 }
                 try printer.add(" AS (");
                 if (printer.flags.indent) try printer.keyword("", 0, 0, 0);
-                try self.printQuery(printer, cte.query, scope, null, true, printer.indent);
+                try self.printQuery(printer, cte.query, scope, true, null, true, printer.indent);
                 if (printer.flags.indent) try printer.keyword("", 0, 0, 0);
                 try printer.out.byte(')');
             }
@@ -1803,7 +2283,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (block.set_op == .none) {
                 const paren = block.cte_count != 0 or block.order_count != 0 or block.limit_present or block.offset_present;
                 if (paren) try printer.out.byte('(');
-                try self.printQuery(printer, index, scope, result_names, col_names_visible, printer.indent);
+                try self.printQuery(printer, index, scope, false, result_names, col_names_visible, printer.indent);
                 if (paren) try printer.out.byte(')');
                 return;
             }
@@ -1881,19 +2361,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// first starts a new line.
         fn targetList(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, result_names: ?*const ResultNames, col_names_visible: bool) Error!void {
             var column: usize = 0;
+            _ = scope;
             for (block.targets[0..block.count]) |*target| {
-                if (target.star) {
-                    const qualifier = if (target.expr != none) self.node(target.expr) else null;
-                    for (scope.rtes[0..scope.count], 0..) |*rte, rte_index| {
-                        if (qualifier) |q| if (q.qualifier.len != 0 and !types.same(rte.refname.slice(), self.ident(q.qualifier).slice())) continue;
-                        for (0..rte.width) |position| {
-                            var expanded: ast.Node = .{ .kind = .column, .relation = @intCast(rte_index), .column = @intCast(position) };
-                            try self.targetEntry(printer, &expanded, none, null, column, result_names, col_names_visible);
-                            column += 1;
-                        }
-                    }
-                    continue;
-                }
+                // Analysis expanded every star.
+                if (target.star) return error.UnsupportedStatement;
                 try self.targetEntry(printer, self.node(target.expr), target.expr, target.alias, column, result_names, col_names_visible);
                 column += 1;
             }
@@ -1908,11 +2379,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var attname: ?[]const u8 = null;
             var scratch: Name = .{};
             if (n.kind == .column) {
-                try printer.variable(n);
-                var scope = printer.scope.?;
-                var level = n.level;
-                while (level > 0) : (level -= 1) scope = scope.parent.?;
-                attname = self.rteColumn(&scope.rtes[n.relation], n.column, &scratch).name;
+                try printer.variable(n, &scratch);
+                attname = scratch.slice();
             } else {
                 try printer.expr(id, true);
                 attname = if (col_names_visible) null else "?column?";
@@ -1953,52 +2421,66 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         fn fromClause(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope) Error!void {
-            var index: usize = 0;
-            while (index < block.item_count) : (index += 1) {
-                const item = &block.items[index];
-                if (index == 0) {
+            for (scope.tops[0..scope.top_count], 0..) |top, position| {
+                if (position == 0) {
                     try printer.keyword(" FROM ", -indent_std, indent_std, 2);
-                } else if (item.comma_separated) {
+                } else {
                     try printer.add(", ");
                     try printer.keyword("", -indent_std, indent_std, indent_var);
-                } else return error.UnsupportedStatement;
-                // A run of JOINs after this item nests left-deep:
-                // ((a JOIN b ON ..) JOIN c ON ..).
-                var end = index + 1;
-                while (end < block.item_count and !block.items[end].comma_separated) end += 1;
-                try self.joinTree(printer, block, scope, index, end);
-                index = end - 1;
+                }
+                try self.fromNode(printer, block, scope, top);
             }
         }
 
-        fn joinTree(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, first: usize, end: usize) Error!void {
-            if (end - first == 1) return self.fromItem(printer, block, scope, first);
-            const item = &block.items[end - 1];
+        /// get_from_clause_item: an entry, or a JOIN entry's operands
+        /// joined (left-deep, a nested right operand parenthesized).
+        fn fromNode(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, at: u8) Error!void {
+            const rte = &scope.rtes[at];
+            if (rte.kind != .join) return self.fromItem(printer, block, scope, at);
+            const item = &block.items[rte.item];
+            // NATURAL without a shared column is a join without quals.
+            const merged = rte.using_count != 0;
+            const right_join = scope.rtes[rte.right].kind == .join;
+            const paren_right = printer.flags.paren and right_join;
             if (!printer.flags.paren) try printer.out.byte('(');
-            try self.joinTree(printer, block, scope, first, end - 1);
+            try self.fromNode(printer, block, scope, rte.left);
             const word: []const u8 = switch (item.join) {
-                .inner => if (item.on != none) " JOIN " else " CROSS JOIN ",
+                .inner, .first => if (item.on != none or merged) " JOIN " else " CROSS JOIN ",
                 .cross => " CROSS JOIN ",
                 .left => " LEFT JOIN ",
                 .right => " RIGHT JOIN ",
                 .full => " FULL JOIN ",
-                .first => return error.UnsupportedStatement,
             };
             try printer.keyword(word, -indent_std, indent_std, indent_join);
-            try self.fromItem(printer, block, scope, end - 1);
-            if (item.on != none) {
+            if (paren_right) try printer.out.byte('(');
+            try self.fromNode(printer, block, scope, rte.right);
+            if (paren_right) try printer.out.byte(')');
+            if (merged) {
+                // The names set_using_names assigned.
+                try printer.add(" USING (");
+                for (scope.using_names[rte.using_first..][0..rte.using_count], 0..) |*name, position| {
+                    if (position != 0) try printer.add(", ");
+                    try printer.quote(name.slice());
+                }
+                try printer.out.byte(')');
+                if (rte.using_alias.len != 0) {
+                    try printer.add(" AS ");
+                    try printer.quote(rte.using_alias.slice());
+                }
+            } else if (item.on != none) {
                 try printer.add(" ON ");
                 if (!printer.flags.paren) try printer.out.byte('(');
                 try printer.expr(item.on, false);
                 if (!printer.flags.paren) try printer.out.byte(')');
-            } else if (item.join != .inner and item.join != .cross) try printer.add(" ON TRUE");
+            } else if (item.join != .inner and item.join != .cross and item.join != .first) try printer.add(" ON TRUE");
             if (!printer.flags.paren) try printer.out.byte(')');
         }
 
-        fn fromItem(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, index: usize) Error!void {
-            const item = &block.items[index];
-            const rte = &scope.rtes[index];
+        fn fromItem(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope, at: u8) Error!void {
+            const rte = &scope.rtes[at];
+            const item = &block.items[rte.item];
             var print_alias = item.alias != null;
+            const renamed = try self.columnsRenamed(scope, at);
             switch (rte.kind) {
                 .relation, .old, .new => {
                     if (item.only) try printer.add("ONLY ");
@@ -2007,14 +2489,21 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         try printer.out.byte('.');
                     }
                     try printer.quote(rte.relation.name);
-                    // get_rte_alias: a written alias, or a name
-                    // set_rtable_names had to change.
-                    if (!std.mem.eql(u8, displayName(rte), rte.relation.name)) print_alias = true;
+                    // get_rte_alias: a written alias, column aliases to
+                    // print, or a name set_rtable_names had to change.
+                    if (renamed or !std.mem.eql(u8, displayName(rte), rte.relation.name)) print_alias = true;
                 },
                 .query => {
-                    try printer.out.byte('(');
-                    try self.printQuery(printer, rte.query, scope.parent, null, true, printer.indent);
-                    try printer.out.byte(')');
+                    if (item.join_alias) {
+                        // `(a JOIN b ...) alias`: the group's items are
+                        // this level's in PostgreSQL; its block prints
+                        // only its FROM clause.
+                        try self.joinGroupText(printer, rte.query, scope);
+                    } else {
+                        try printer.out.byte('(');
+                        try self.printQuery(printer, rte.query, scope, true, null, true, printer.indent);
+                        try printer.out.byte(')');
+                    }
                     print_alias = true;
                 },
                 .values => {
@@ -2028,22 +2517,40 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 },
                 .cte => {
                     try printer.quote(self.ident(item.name).slice());
-                    print_alias = !types.same(displayName(rte), self.ident(item.name).slice());
+                    print_alias = renamed or !types.same(displayName(rte), self.ident(item.name).slice());
                 },
+                .join => unreachable,
             }
             if (print_alias) {
                 try printer.out.byte(' ');
                 try printer.quote(displayName(rte));
             }
-            if (item.column_aliases != none or rte.kind == .values) {
+            if (item.column_aliases != none or rte.kind == .values or renamed) {
                 try printer.out.byte('(');
-                var scratch: Name = .{};
+                var name: Name = .{};
                 for (0..rte.width) |column| {
                     if (column != 0) try printer.add(", ");
-                    try printer.quote(self.rteColumn(rte, column, &scratch).name);
+                    try self.columnName(scope, at, column, &name);
+                    try printer.quote(name.slice());
                 }
                 try printer.out.byte(')');
             }
+        }
+
+        /// An aliased join group's tree, parenthesized (its alias follows).
+        fn joinGroupText(self: *const Self, printer: *Printer, index: u16, parent: *const Scope) Error!void {
+            const block = &self.pool.queries[index];
+            var scope: Scope = .{};
+            try self.blockScope(block, parent, true, &scope);
+            if (scope.top_count != 1) return error.UnsupportedStatement;
+            var inner: Printer = .{ .rules = self, .out = printer.out, .flags = printer.flags, .indent = printer.indent, .varprefix = true, .scope = &scope };
+            // One pair of parentheses: a join prints its own when not
+            // pretty (PRETTY_PAREN).
+            const own = printer.flags.paren or scope.rtes[scope.tops[0]].kind != .join;
+            if (own) try printer.out.byte('(');
+            try self.fromNode(&inner, block, &scope, scope.tops[0]);
+            printer.indent = inner.indent;
+            if (own) try printer.out.byte(')');
         }
 
         // ---- public API ----------------------------------------------------
@@ -2180,10 +2687,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// pg_get_viewdef's text of the query block `index`: the view's
         /// SELECT with its output column names, ending with ';'.
         pub fn view(env: *const Env, pool: *Ast.Pool, source: []const u8, index: u16, result_names: *const ResultNames, flags: Flags, out: *Out) Error!void {
-            var self: Self = .{ .env = env, .pool = pool, .source = source };
-            try self.query(index, null);
+            var self: Self = .{ .env = env, .pool = pool, .source = source, .view_root = index, .view_names = result_names };
+            try self.query(index, null, false);
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags };
-            try self.printQuery(&printer, index, null, result_names, true, 0);
+            try self.printQuery(&printer, index, null, false, result_names, true, 0);
             try out.byte(';');
         }
 
