@@ -7,6 +7,7 @@
 //! DivisionByZero (22012), and text input to integer/boolean casts follows
 //! int4in/int8in/boolin (22P02 on invalid input). Recursion follows the bound
 //! tree, whose depth the parser limits to Config.expr_depth.
+const std = @import("std");
 const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const interval_text = @import("interval_text.sig");
@@ -749,9 +750,19 @@ pub fn Eval(comptime config: types.Config) type {
             return .{ .boolean = try satisfies(hook.ptr, oid, modulus.integer, remainder.integer, @ptrCast(&keys), key_types[0..count], variadic) };
         }
 
+        /// `name(modifiers)`: the name before the modifiers.
+        fn modifiedTypeName(text: []const u8) ?[]const u8 {
+            const trimmed = std.mem.trim(u8, text, " \t\r\n");
+            const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse return null;
+            if (trimmed.len == 0 or trimmed[trimmed.len - 1] != ')' or open == 0) return null;
+            return std.mem.trim(u8, trimmed[0..open], " \t\r\n");
+        }
+
         fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .current_database => return textCell(ctx.session.database),
+                // Read at bind time (binder regTypmodCall).
+                .to_regtypemod => return if (n.planned_null) .null_value else .{ .integer = n.integer },
                 .version => return switch (ctx.session.postgres_version_num) {
                     160000 => textCell(if (config.product.len == 0) catalog.pg16_version_text else comptime catalog.productVersionText(config.product, "16.0")),
                     180007 => textCell(if (config.product.len == 0) catalog.version_text else comptime catalog.productVersionText(config.product, catalog.server_version)),
@@ -811,6 +822,9 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .to_regtype, .regtype_in => {
                     if (types.typeByName(first.text.slice())) |data_type| return .{ .integer = types.typeOid(data_type) };
+                    // A built-in name with type modifiers (`varchar(32)`):
+                    // parseTypeString's type, without the typmod.
+                    if (modifiedTypeName(first.text.slice())) |base| if (types.typeByName(base)) |data_type| return .{ .integer = types.typeOid(data_type) };
                     // A user type (composite lane).
                     if (ctx.session.sequences) |hook| if (hook.type_oid) |lookup| {
                         const found = lookup(hook.ptr, first.text.slice()) catch |err| {
@@ -822,6 +836,9 @@ pub fn Eval(comptime config: types.Config) type {
                     // Catalog-only types (regclass, regnamespace, regrole, ...).
                     if (types.regtypeInput(first.text.slice())) |oid| return .{ .integer = oid } else |_| {}
                     if (n.func == .to_regtype) return .null_value;
+                    if (ctx.session.report) |report| {
+                        if (!report.active) _ = report.begin(error.UndefinedObject).message("type \"{s}\" does not exist", .{std.mem.trim(u8, first.text.slice(), " \t\r\n")});
+                    }
                     return error.UndefinedObject;
                 },
                 .to_regproc => {
@@ -879,19 +896,36 @@ pub fn Eval(comptime config: types.Config) type {
                     const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
                     return textCell(buffer[0..length]);
                 },
+                .to_regoper, .to_regoperator, .to_regcollation, .regx_in => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const lookup = hook.reg_lookup orelse return error.UnsupportedStatement;
+                    const reg: ast.Reg = switch (n.func) { .to_regoper => .regoper, .to_regoperator => .regoperator, .to_regcollation => .regcollation, else => n.reg };
+                    const oid = try lookup(hook.ptr, @intFromEnum(reg), first.text.slice(), n.func == .regx_in) orelse return .null_value;
+                    return .{ .integer = oid };
+                },
+                .regx_out => {
+                    const reg: ast.Reg = @enumFromInt(@as(u8, @intCast(n.integer)));
+                    if (first.integer == 0) return textCell(if (reg == .regoper or reg == .regoperator) "0" else "-");
+                    if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const name = hook.reg_name orelse return error.UnsupportedStatement;
+                    var buffer: [config.text_bytes]u8 = undefined;
+                    const length = try name(hook.ptr, @intFromEnum(reg), @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    return textCell(buffer[0..length]);
+                },
                 .to_regrole, .regrole_in => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const lookup = hook.role_lookup orelse return error.UnsupportedStatement;
-                    const oid = try lookup(hook.ptr, first.text.slice(), n.func == .regrole_in) orelse return .null_value;
+                    const lookup = hook.reg_lookup orelse return error.UnsupportedStatement;
+                    const oid = try lookup(hook.ptr, @intFromEnum(ast.Reg.regrole), first.text.slice(), n.func == .regrole_in) orelse return .null_value;
                     return .{ .integer = oid };
                 },
                 .regrole_out => {
                     if (first.integer == 0) return textCell("-");
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const name = hook.role_name orelse return error.UnsupportedStatement;
+                    const name = hook.reg_name orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
                     if (first.integer < 0 or first.integer > 0xffffffff) return digitsCell(first.integer);
-                    const length = try name(hook.ptr, @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
+                    const length = try name(hook.ptr, @intFromEnum(ast.Reg.regrole), @intCast(first.integer), &buffer) orelse return digitsCell(first.integer);
                     return textCell(buffer[0..length]);
                 },
                 .regnamespace_out => {
@@ -2245,6 +2279,47 @@ pub fn Eval(comptime config: types.Config) type {
                 try transfer.call(hooks.ptr, .export_file, oid, second.text.slice()) };
         }
 
+        /// PreventCommandIfReadOnly's message naming the large-object
+        /// function (`lo_open(INV_WRITE)` for a write open).
+        noinline fn readOnlyCall(ctx: *const Context, err: Error, n: *const ast.Node) Error {
+            if (err != error.ReadOnlyTransaction) return err;
+            const report = ctx.session.report orelse return err;
+            if (report.active and report.err == err) return err;
+            const name: []const u8 = if (n.func == .lo_open) "lo_open(INV_WRITE)" else @tagName(n.func);
+            _ = report.begin(err).message("cannot execute {s}{s} in a read-only transaction", .{ name, if (n.func == .lo_open) "" else "()" });
+            return err;
+        }
+
+        /// lo_open ... lo_put through the database's descriptor hook.
+        fn evalLargeObjectDescriptor(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            var numbers: [3]i64 = .{ 0, 0, 0 };
+            var bytes: []const u8 = &.{};
+            var count: usize = 0;
+            var item = n.b;
+            while (item != ast.none) : (item = node(ctx, item).next) {
+                const value = try eval(ctx, item);
+                if (value == .null_value) return .null_value;
+                if (value == .bytea) {
+                    bytes = value.bytea.slice();
+                } else if (count < numbers.len) numbers[count] = value.integer;
+                count += 1;
+            }
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const call = hook.large_object_function orelse return error.UnsupportedStatement;
+            const function: u32 = switch (n.func) {
+                .lo_open => 952, .lo_close => 953, .loread => 954, .lowrite => 955, .lo_lseek => 956,
+                .lo_tell => 958, .lo_lseek64 => 3170, .lo_tell64 => 3171, else => 3460,
+            };
+            if (n.func == .loread) {
+                var result: V.Cell = .{ .bytea = .{} };
+                result.bytea.len = @intCast(try call(hook.ptr, function, numbers, bytes, &result.bytea.bytes));
+                return result;
+            }
+            const value = try call(hook.ptr, function, numbers, bytes, &.{});
+            if (n.func == .lo_put) return .null_value;
+            return .{ .integer = value };
+        }
+
         fn evalLargeObject(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
                 .lo_truncate, .lo_truncate64 => {
@@ -2252,8 +2327,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const length = try eval(ctx, node(ctx, n.b).next);
                     if (descriptor == .null_value or length == .null_value) return .null_value;
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const call = hook.large_object_truncate orelse return error.UnsupportedStatement;
-                    return .{ .integer = try call(hook.ptr, @intCast(descriptor.integer), length.integer) };
+                    const call = hook.large_object_function orelse return error.UnsupportedStatement;
+                    const function: u32 = if (n.func == .lo_truncate) 1004 else 3172;
+                    const numbers: [3]i64 = .{ descriptor.integer, length.integer, 0 };
+                    var empty: [0]u8 = .{};
+                    return .{ .integer = try call(hook.ptr, function, numbers, empty[0..], empty[0..]) };
                 },
                 .lo_from_bytea, .lo_get => {
                     const a = try eval(ctx, n.b);
@@ -2365,8 +2443,10 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .nextval, .currval, .setval, .lastval, .identity_next => return sequenceValue(ctx, n),
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
+                .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
+                .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => return catalogValue(ctx, n),
                 .satisfies_hash_partition => return satisfiesHashPartition(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
@@ -2672,8 +2752,9 @@ pub fn Eval(comptime config: types.Config) type {
                     // A select-list set-returning call reads the row's value.
                     .routine => return if (n.boolean) error.UnsupportedStatement else routineCall(ctx, n),
                     .routine_param => return routineValue(ctx, n),
-                    .lo_import, .lo_export => return evalLargeObjectFile(ctx, n),
-                    .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n),
+                    .lo_import, .lo_export => return evalLargeObjectFile(ctx, n) catch |err| readOnlyCall(ctx, err, n),
+                    .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => return evalLargeObjectDescriptor(ctx, n) catch |err| readOnlyCall(ctx, err, n),
+                    .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink => return evalLargeObject(ctx, n) catch |err| readOnlyCall(ctx, err, n),
                     else => {},
             }
             // Functions evaluated outside evalFunction (other modules and the
@@ -2710,6 +2791,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
+                .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => &catalogValue,
                 .satisfies_hash_partition => &satisfiesHashPartition,
                 .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
@@ -2784,7 +2866,8 @@ pub fn Eval(comptime config: types.Config) type {
         pub noinline fn inputCheck(ctx: *const Context, n: *const ast.Node, info: bool) Error!V.Cell {
             if (n.planned_null) return .null_value;
             const target = node(ctx, n.b);
-            const value = try eval(ctx, target.a);
+            // A reg type's input function call carries the value in `b`.
+            const value = try eval(ctx, if (target.kind == .function) target.b else target.a);
             if (value == .null_value) return .null_value;
             if (value != .text) return error.TypeMismatch;
             const input = value.text.slice();

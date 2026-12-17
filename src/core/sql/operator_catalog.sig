@@ -106,6 +106,9 @@ pub const operators = [_]Operator{
     .{ .oid = 592, .name = "-", .left = 701, .right = 701, .result = 701, .function_oid = 219, .function_name = "float8mi" },
     .{ .oid = 593, .name = "/", .left = 701, .right = 701, .result = 701, .function_oid = 217, .function_name = "float8div" },
     .{ .oid = 594, .name = "*", .left = 701, .right = 701, .result = 701, .function_oid = 216, .function_name = "float8mul", .commutator = 594 },
+    // Prefix square and cube root (pg_operator.dat; types lane evaluates them).
+    .{ .oid = 596, .name = "|/", .left = 0, .right = 701, .result = 701, .function_oid = 230, .function_name = "dsqrt" },
+    .{ .oid = 597, .name = "||/", .left = 0, .right = 701, .result = 701, .function_oid = 231, .function_name = "dcbrt" },
     .{ .oid = 607, .name = "=", .left = 26, .right = 26, .result = 16, .function_oid = 184, .function_name = "oideq", .commutator = 607, .negator = 608 },
     .{ .oid = 608, .name = "<>", .left = 26, .right = 26, .result = 16, .function_oid = 185, .function_name = "oidne", .commutator = 608, .negator = 607 },
     .{ .oid = 609, .name = "<", .left = 26, .right = 26, .result = 16, .function_oid = 716, .function_name = "oidlt", .commutator = 610, .negator = 612 },

@@ -88,6 +88,8 @@ pub const Session = struct {
     /// text-json; 1 is english).
     text_search_config: u8 = 1,
     extra_float_digits: i8 = 1,
+    /// bytea_output = 'escape' (byteaout's traditional format).
+    bytea_escape: bool = false,
     /// IntervalStyle (U-05, wave 7 wire lane): interval text output.
     interval_style: temporal.IntervalStyle = .postgres,
     /// DateStyle: date/time output style and input field order.
@@ -216,7 +218,11 @@ pub const SizeKind = enum { relation, table, indexes, total };
 
 pub const SequenceHook = struct {
     large_object_file: ?LargeObjectFileHook = null,
-    large_object_truncate: ?*const fn (ptr: *anyopaque, fd: i32, length: i64) Error!i32 = null,
+    /// lo_open, lo_close, loread, lowrite, lo_lseek[64], lo_tell[64] and
+    /// lo_put by pg_proc OID (lo_truncate / lo_truncate64 too): the
+    /// numeric arguments in order, the bytea one in `bytes`; loread's
+    /// bytes go to `output` (the count returns).
+    large_object_function: ?*const fn (ptr: *anyopaque, function: u32, numbers: [3]i64, bytes: []const u8, output: []u8) Error!i64 = null,
     large_object: ?*const fn (ptr: *anyopaque, create: bool, oid: u32) Error!u32 = null,
     large_object_data: ?*const fn (ptr: *anyopaque, operation: LargeObjectData, oid: u32, offset: i64, input: []const u8, output: []u8, requested: ?usize) Error!usize = null,
     ptr: *anyopaque,
@@ -274,8 +280,10 @@ pub const SequenceHook = struct {
     procedure_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
     procedure_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// regrolein / to_regrole and regroleout (RamSQL 0.5.0 roles).
-    role_lookup: ?*const fn (ptr: *anyopaque, text: []const u8, strict: bool) Error!?u32 = null,
-    role_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
+    /// regrole / regoper / regoperator / regcollation / regconfig /
+    /// regdictionary input and output; `kind` is the ast.Reg ordinal.
+    reg_lookup: ?*const fn (ptr: *anyopaque, kind: u8, text: []const u8, strict: bool) Error!?u32 = null,
+    reg_name: ?*const fn (ptr: *anyopaque, kind: u8, oid: u32, out: []u8) Error!?usize = null,
     routine_lookup: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
     routine_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// SQL/XML table mapping (B11 wave 5 xml lane): runs `query` nested in
@@ -348,7 +356,11 @@ pub const SessionCall = enum { current_setting, set_config, advisory_lock, advis
     // B11 wave 7 (functions lane): the running transaction's id
     // (txid_current, pg_current_xact_id; flags 1: only when already
     // assigned, else null_value).
-    xact_id };
+    xact_id,
+    // pg_current_snapshot (canonical text into `out`) and pg_xact_status
+    // of id `x` (0 committed, 1 aborted, 2 in progress; null_value when
+    // too old to tell; 22023 for an id in the future).
+    current_snapshot, xact_status };
 
 /// regprocin (`strict`) / to_regproc: `-` and digits are an OID as
 /// parseDashOrOid reads them (oidin's errors; NULL for to_regproc), any
@@ -414,7 +426,21 @@ pub const RoutineHook = struct {
 
 pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,
     // pg_get_functiondef (B11 wave 6, catalog lane).
-    function_definition };
+    function_definition,
+    // pg_describe_object (getObjectDescription).
+    object_description,
+    // pg_identify_object(_as_address): type, schema, name, identity,
+    // address names and arguments, NUL-terminated (0x1f between list
+    // elements).
+    object_identity,
+    // pg_get_object_address: the encoded input in `out` (its length as
+    // the object argument), answered with classid, objid, objsubid.
+    object_address,
+    // pg_event_trigger_dropped_objects (classid 0) / ddl_commands (1):
+    // row `object` of the firing command, null past the last.
+    event_object,
+    // pg_event_trigger_table_rewrite_oid (classid 0) / _reason (1).
+    event_rewrite };
 
 /// Access privilege inquiry (privileges lane, B11 wave 5).
 pub const PrivilegeInquiry = enum(u8) { table, column, any_column, schema, sequence, type_usage, role,
@@ -531,6 +557,12 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
         if (stringType(from)) return context == .explicit;
         return false;
     }
+    if (from == .pg_snapshot or to == .pg_snapshot or from == .txid_snapshot or to == .txid_snapshot) {
+        // Snapshots have no pg_cast entries: strings by I/O conversion only.
+        if (stringType(to)) return context != .implicit;
+        if (stringType(from)) return context == .explicit;
+        return false;
+    }
     if (from == .jsonpath or to == .jsonpath) {
         // jsonpath has no pg_cast entries: strings by I/O conversion only.
         if (stringType(to)) return context != .implicit;
@@ -596,6 +628,8 @@ fn extendedCast(from: Type, to: Type, context: Context) ?bool {
         if (stringType(from)) return context == .explicit;
         return false;
     }
+    // xid(xid8): the explicit cast keeps the low 32 bits (pg_cast).
+    if (from == .xid8 and to == .xid) return context == .explicit;
     if (from == .pg_lsn or to == .pg_lsn or from == .xid8 or to == .xid8) {
         // pg_lsn and xid8 have no pg_cast entries for the supported types
         // (xid8 -> xid is outside them): strings by I/O conversion only.
@@ -715,6 +749,7 @@ pub fn comparisonType(a: Type, b: Type) ?Type {
     // xml and jsonpath have no comparison operators; tsvector and tsquery
     // compare only with their own type.
     if (a == .xml or b == .xml or a == .jsonpath or b == .jsonpath or a == .refcursor or b == .refcursor) return null;
+    if (a == .pg_snapshot or b == .pg_snapshot or a == .txid_snapshot or b == .txid_snapshot) return null;
     if (a != b and (a == .tsvector or b == .tsvector or a == .tsquery or b == .tsquery)) return null;
     if (a != b and (a == .pg_internal_char or b == .pg_internal_char)) {
         const other = if (a == .pg_internal_char) b else a;
@@ -869,7 +904,9 @@ pub fn Io(comptime config: types.Config) type {
                 else
                     copy(buffer, value.slice()),
                 .uuid => |*value| uuid.format(value, buffer),
-                .bytea => |*value| if (value.len > (buffer.len -| 2) / 2) error.TextCapacity else bytea.format(value.slice(), buffer),
+                .bytea => |*value| if (session.bytea_escape)
+                    (if (bytea.escapedLength(value.slice()) > buffer.len) error.TextCapacity else bytea.formatEscape(value.slice(), buffer))
+                else if (value.len > (buffer.len -| 2) / 2) error.TextCapacity else bytea.format(value.slice(), buffer),
                 .time => |value| time_of_day.format(value, buffer),
                 .timetz => |value| time_of_day.formatTz(value, buffer),
                 .bits => |*value| value.format(buffer),
@@ -1514,6 +1551,14 @@ pub fn Io(comptime config: types.Config) type {
             }
         };
 
+        /// pg_snapshot_in / txid_snapshot_in: the canonical text
+        /// (catalog_ids.canonicalSnapshot), longer ones out of line.
+        noinline fn snapshotIn(input: []const u8, session: *const Session) Error!V.Text {
+            var buffer: [4096]u8 = undefined;
+            const text = catalog_ids.canonicalSnapshot(input, &buffer) catch |err| return if (err == error.TextCapacity) error.ProgramLimitExceeded else err;
+            return textIn(text, session);
+        }
+
         /// An array writer whose result may outgrow a cell (value-heap
         /// lane): with a statement value region it writes there and
         /// finishArray keeps a result longer than a cell out of line;
@@ -1601,7 +1646,8 @@ pub fn Io(comptime config: types.Config) type {
                     if (ty == .int2 and (value < -32768 or value > 32767)) return error.NumericValueOutOfRange;
                     break :blk value;
                 } },
-                .oid, .xid => .{ .integer = blk: {
+                .xid => .{ .integer = try catalog_ids.parseXid(input) },
+                .oid => .{ .integer = blk: {
                     const value = expr.parseInteger(input, .int8) catch |err| return if (err == error.IntegerOverflow) error.NumericValueOutOfRange else err;
                     // oidin accepts -2^31..2^32-1, negatives wrap.
                     if (value < -2147483648 or value > 4294967295) return error.NumericValueOutOfRange;
@@ -1662,6 +1708,7 @@ pub fn Io(comptime config: types.Config) type {
                     break :blk .{ .xml = (try textCell(input)).text };
                 },
                 // jsonpath_in: the canonical text of the parsed path (B11).
+                .pg_snapshot, .txid_snapshot => .{ .text = try snapshotIn(input, session) },
                 .jsonpath => blk: {
                     const Paths = jsonpath.Engine(config);
                     var buffer: [config.text_bytes]u8 = undefined;
@@ -2223,6 +2270,7 @@ pub fn Io(comptime config: types.Config) type {
                     else => return error.CannotCoerce,
                 },
                 .oid, .xid => switch (cell) {
+                    .xid8 => |value| V.Cell{ .integer = @as(u32, @truncate(value)) },
                     .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else checkedInteger(value, .oid) catch |err| return integerRangeFailure(session, err, to) },
                     .text => |*value| try parse(.oid, -1, value.slice(), session),
                     else => return error.CannotCoerce,
@@ -2427,6 +2475,10 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .jsonpath => switch (cell) {
                     .text => |*value| try parse(.jsonpath, -1, value.slice(), session),
+                    else => return error.CannotCoerce,
+                },
+                .pg_snapshot, .txid_snapshot => switch (cell) {
+                    .text => |*value| if (from == .pg_snapshot or from == .txid_snapshot) cell else try parse(to, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
                 .refcursor => switch (cell) {

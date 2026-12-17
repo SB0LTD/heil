@@ -1825,6 +1825,7 @@ pub fn Rows(comptime config: types.Config) type {
                     return switch (oid) {
                         routine_catalog.void_oid => "void",
                         routine_catalog.trigger_oid => "trigger",
+                        routine_catalog.event_trigger_oid => "event_trigger",
                         2249 => "record",
                         else => "-",
                     };

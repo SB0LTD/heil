@@ -240,6 +240,7 @@ pub fn scalarInput(ty: types.Type) bool {
     return switch (ty) {
         .int2, .int4, .int8, .oid, .xid, .numeric, .float4, .float8, .boolean, .uuid, .date, .time, .timetz,
         .timestamp, .timestamptz, .interval, .money, .inet, .cidr, .macaddr, .macaddr8, .bytea, .pg_lsn, .xid8 => true,
+        .pg_snapshot, .txid_snapshot => true,
         .point, .lseg, .line, .box, .path, .polygon, .circle => true,
         else => false,
     };
@@ -309,6 +310,8 @@ pub fn inputTypeName(ty: types.Type) []const u8 {
     return switch (ty) {
         .time => "time",
         .timestamp => "timestamp",
+        // txid_snapshot_in is pg_snapshot_in (txid.c's names are aliases).
+        .txid_snapshot => "pg_snapshot",
         else => types.sqlTypeName(types.dataTypeOf(ty)),
     };
 }

@@ -4558,6 +4558,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .create_language => "CREATE LANGUAGE",
                 .alter_language => "ALTER LANGUAGE",
                 .drop_language => "DROP LANGUAGE",
+                .create_event_trigger => "CREATE EVENT TRIGGER",
+                .alter_event_trigger => "ALTER EVENT TRIGGER",
+                .drop_event_trigger => "DROP EVENT TRIGGER",
                 else => null,
             };
         }

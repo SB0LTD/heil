@@ -997,7 +997,9 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     // multirange value type per supported subtype (user_range_subtypes);
     // the typmod holds the range type's OID.
     ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
-    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr, _ };
+    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr,
+    // Transaction snapshots (xid8funcs.c / txid.c): canonical text cells.
+    pg_snapshot, txid_snapshot, _ };
 
 /// Bound expression type. `unknown` is an untyped string or NULL literal
 /// that has not been resolved by context yet. Unnamed values are array
@@ -1012,7 +1014,9 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     enum_value,
     refcursor,
     ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
-    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr, _ };
+    umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr,
+    // Transaction snapshots (xid8funcs.c / txid.c): canonical text cells.
+    pg_snapshot, txid_snapshot, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
@@ -1287,6 +1291,8 @@ pub fn dataTypeOf(ty: Type) DataType {
         .record => .record,
         .enum_value => .enum_value,
         .refcursor => .refcursor,
+        .pg_snapshot => .pg_snapshot,
+        .txid_snapshot => .txid_snapshot,
         else => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
     };
 }
@@ -1363,6 +1369,8 @@ pub fn typeOfData(data_type: DataType) Type {
         .tstzmultirange => .tstzmultirange,
         .record => .record,
         .enum_value => .enum_value,
+        .pg_snapshot => .pg_snapshot,
+        .txid_snapshot => .txid_snapshot,
         .refcursor => .refcursor,
         else => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
     };
@@ -1382,7 +1390,7 @@ pub const NominalColumnType = struct {
     /// regclass / regtype / regnamespace: an OID value that prints as the
     /// object's name; vector: an int2vector / oidvector array (catalog
     /// lane, B11 wave 6).
-    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole } = .scalar,
+    representation: enum(u8) { scalar, flat_record, regclass, regtype, regnamespace, vector, regprocedure, regrole, regoper, regoperator, regcollation, regconfig, regdictionary } = .scalar,
 };
 
 /// The durable typmod constraints shared by table and composite definitions.
@@ -1502,6 +1510,8 @@ fn baseInfo(data_type: DataType) TypeInfo {
         // OID is the typmod. Arrays of them have none either.
         .enum_value => .{ .oid = anyenum_oid, .name = "anyenum", .len = 4, .category = 'E', .array = 0 },
         .refcursor => .{ .oid = 1790, .name = "refcursor", .len = -1, .category = 'U', .array = 2201 },
+        .pg_snapshot => .{ .oid = 5038, .name = "pg_snapshot", .len = -1, .category = 'U', .array = 5039, .alignment = 'd' },
+        .txid_snapshot => .{ .oid = 2970, .name = "txid_snapshot", .len = -1, .category = 'U', .array = 2949, .alignment = 'd' },
         // User range values: pseudo identities; the range type's OID is
         // the typmod (userRangeOid).
         else => if (userRangeIndex(data_type) != null)
@@ -1607,6 +1617,8 @@ fn baseSqlName(data_type: DataType) []const u8 {
         .record => "record",
         .enum_value => "anyenum",
         .refcursor => "refcursor",
+        .pg_snapshot => "pg_snapshot",
+        .txid_snapshot => "txid_snapshot",
         else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) "anymultirange" else "anyrange") else "",
     };
 }
@@ -1667,6 +1679,8 @@ pub fn typeInputName(data_type: DataType) []const u8 {
         .record => "record_in",
         .enum_value => "enum_in",
         .refcursor => "textin",
+        .pg_snapshot => "pg_snapshot_in",
+        .txid_snapshot => "txid_snapshot_in",
         else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) "multirange_in" else "range_in") else "array_in",
     };
 }
@@ -1765,6 +1779,16 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         4089 => return "regnamespace",
         2202 => return "regprocedure",
         4096 => return "regrole",
+        2203 => return "regoper",
+        2204 => return "regoperator",
+        4191 => return "regcollation",
+        3734 => return "regconfig",
+        3769 => return "regdictionary",
+        2208 => return "regoper[]",
+        2209 => return "regoperator[]",
+        4192 => return "regcollation[]",
+        3735 => return "regconfig[]",
+        3770 => return "regdictionary[]",
         // Catalog-only types (B11 wave 6, catalog lane).
         22 => return "int2vector",
         27 => return "tid",
@@ -1779,6 +1803,10 @@ pub fn regtypeName(oid: u32) ?[]const u8 {
         4090 => return "regnamespace[]",
         2207 => return "regprocedure[]",
         4097 => return "regrole[]",
+        // Pseudo-types of routine results.
+        2278 => return "void",
+        2279 => return "trigger",
+        3838 => return "event_trigger",
         else => {},
     }
     const data_type = typeFromOid(oid) orelse return null;
@@ -1804,6 +1832,14 @@ pub fn regtypeInput(input: []const u8) error{ UndefinedObject, NumericValueOutOf
     if (keyword(input, "regnamespace")) return 4089;
     if (keyword(input, "regprocedure")) return 2202;
     if (keyword(input, "regrole")) return 4096;
+    if (keyword(input, "regoper")) return 2203;
+    if (keyword(input, "regoperator")) return 2204;
+    if (keyword(input, "regcollation")) return 4191;
+    if (keyword(input, "regconfig")) return 3734;
+    if (keyword(input, "regdictionary")) return 3769;
+    if (keyword(input, "void")) return 2278;
+    if (keyword(input, "trigger")) return 2279;
+    if (keyword(input, "event_trigger")) return 3838;
     const data_type = typeByName(input) orelse return error.UndefinedObject;
     return typeOid(data_type);
 }
@@ -1846,7 +1882,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // B11 wave 7 (functions lane).
     drop_extension,
     // DDL-objects lane.
-    create_operator_family, alter_operator_family, drop_operator_family, create_operator_class, alter_operator_class, drop_operator_class, create_text_search_parser, alter_text_search_parser, drop_text_search_parser, create_text_search_template, alter_text_search_template, drop_text_search_template, create_text_search_dictionary, alter_text_search_dictionary, drop_text_search_dictionary, create_text_search_configuration, alter_text_search_configuration, drop_text_search_configuration, create_conversion, alter_conversion, drop_conversion, create_language, alter_language, drop_language };
+    create_operator_family, alter_operator_family, drop_operator_family, create_operator_class, alter_operator_class, drop_operator_class, create_text_search_parser, alter_text_search_parser, drop_text_search_parser, create_text_search_template, alter_text_search_template, drop_text_search_template, create_text_search_dictionary, alter_text_search_dictionary, drop_text_search_dictionary, create_text_search_configuration, alter_text_search_configuration, drop_text_search_configuration, create_conversion, alter_conversion, drop_conversion, create_language, alter_language, drop_language,
+    // Event triggers.
+    create_event_trigger, alter_event_trigger, drop_event_trigger };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
@@ -2156,7 +2194,7 @@ pub fn Values(comptime config: Config) type {
             return switch (data_type) {
                 .integer, .integer32, .smallint, .oid, .xid => .integer,
                 .boolean => .boolean,
-                .text, .name, .json, .varchar, .jsonpath, .aclitem, .refcursor => .text,
+                .text, .name, .json, .varchar, .jsonpath, .aclitem, .refcursor, .pg_snapshot, .txid_snapshot => .text,
                 .real => .float4,
                 .double => .float8,
                 .numeric, .mysql_bigint_unsigned => .numeric,

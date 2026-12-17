@@ -86,6 +86,15 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "lo_get", .func = .lo_get },
         .{ .name = "lo_truncate", .func = .lo_truncate },
         .{ .name = "lo_truncate64", .func = .lo_truncate64 },
+        .{ .name = "lo_open", .func = .lo_open },
+        .{ .name = "lo_close", .func = .lo_close },
+        .{ .name = "loread", .func = .loread },
+        .{ .name = "lowrite", .func = .lowrite },
+        .{ .name = "lo_lseek", .func = .lo_lseek },
+        .{ .name = "lo_lseek64", .func = .lo_lseek64 },
+        .{ .name = "lo_tell", .func = .lo_tell },
+        .{ .name = "lo_tell64", .func = .lo_tell64 },
+        .{ .name = "lo_put", .func = .lo_put },
         .{ .name = "current_database", .func = .current_database },
         .{ .name = "version", .func = .version },
         .{ .name = "current_schemas", .func = .current_schemas },
@@ -95,6 +104,10 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "to_regclass", .func = .to_regclass },
         .{ .name = "to_regnamespace", .func = .to_regnamespace },
         .{ .name = "to_regrole", .func = .to_regrole },
+        .{ .name = "to_regoper", .func = .to_regoper },
+        .{ .name = "to_regoperator", .func = .to_regoperator },
+        .{ .name = "to_regcollation", .func = .to_regcollation },
+        .{ .name = "to_regtypemod", .func = .to_regtypemod },
         .{ .name = "to_regprocedure", .func = .to_regprocedure },
         .{ .name = "to_regproc", .func = .to_regproc },
         .{ .name = "format_type", .func = .format_type },
@@ -939,6 +952,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// An INSERT / UPDATE / DELETE target may be a view (B11 wave 4:
             /// its INSTEAD OF triggers run the statement over its columns).
             view_target: bool = false,
+            /// A policy expression's subqueries may read views: CREATE
+            /// POLICY only types them (the view's stored columns); the
+            /// query that applies the policy expands them.
+            policy_views: bool = false,
             /// Declared parameter types of an EXECUTEd SQL prepared
             /// statement ($n nodes; their values are in the session).
             params: ?*const Parameters = null,
@@ -1480,7 +1497,10 @@ pub fn Binder(comptime config: types.Config) type {
             transition,
             // JSON set-returning functions and string_to_table (B11 wave
             // 7, functions lane): `function` is the json_set_call.
-            json_set };
+            json_set,
+            // pg_event_trigger_dropped_objects / ddl_commands: `function`
+            // is the call, its `integer` 0 / 1.
+            event_objects };
 
         /// A bound query block of the general engine (design §4.9). Its
         /// materialized rows are `width` cells: the `count` visible output
@@ -2672,7 +2692,7 @@ pub fn Binder(comptime config: types.Config) type {
             try coerce(context, text, .text);
             const call = context.node(id);
             call.kind = .function;
-            call.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .regrole => .regrole_in, .none => unreachable };
+            call.func = ast.regInFunc(reg);
             call.a = none;
             call.b = text;
             call.ty = .oid;
@@ -3166,6 +3186,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
             const name = toName(context, n.name);
             if (types.same(name.slice(), "aclexplode")) return aclExplodeCall(context, scope, n);
+            if (types.same(name.slice(), "pg_snapshot_xip") or types.same(name.slice(), "txid_snapshot_xip")) return snapshotXipCall(context, scope, n, name.slice());
             const series = types.same(name.slice(), "generate_series");
             const unnest = types.same(name.slice(), "unnest");
             const subscripts = types.same(name.slice(), "generate_subscripts");
@@ -3188,6 +3209,25 @@ pub fn Binder(comptime config: types.Config) type {
             n.typmod = -1;
             // unnest(composite[]): the composite type (records lane).
             if (unnest and n.ty == .record) n.typmod = context.node(n.b).typmod;
+            n.constant = false;
+            seen.* +|= 1;
+            return true;
+        }
+
+        /// pg_snapshot_xip(pg_snapshot) / txid_snapshot_xip(txid_snapshot):
+        /// setof xid8 / bigint, as unnest over the built-in's array of the
+        /// in-progress ids (the column keeps the call's name).
+        fn snapshotXipCall(context: *const Context, scope: *const Scope, n: *ast.Node, name: []const u8) Error!bool {
+            if (n.window != none) return error.WindowingError;
+            const seen = scope.set_calls orelse return error.UnsupportedStatement;
+            var inner = n.*;
+            inner.next = none;
+            const inner_id = try context.pool.add(inner);
+            try typeBuiltinScalar(context, scope, context.node(inner_id), FB.lookup(name).?);
+            n.b = inner_id;
+            n.ty = types.elementType(context.node(inner_id).ty).?;
+            n.func = .srf_unnest;
+            n.typmod = -1;
             n.constant = false;
             seen.* +|= 1;
             return true;
@@ -3891,6 +3931,18 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                 },
                 .booland_statefunc, .boolor_statefunc => return builtinSignature(context, n, args[0..count], &[_]T{ .boolean, .boolean }, .boolean),
+                .pg_settings_get_flags => return builtinSignature(context, n, args[0..count], &[_]T{.text}, types.arrayType(.text).?),
+                .pg_describe_object => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .text),
+                .pg_identify_object, .pg_identify_object_as_address => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .record);
+                    n.typmod = -1;
+                },
+                .pg_event_trigger_table_rewrite_oid => return builtinSignature(context, n, args[0..count], &[_]T{}, .oid),
+                .pg_event_trigger_table_rewrite_reason => return builtinSignature(context, n, args[0..count], &[_]T{}, .int4),
+                .pg_get_object_address => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{ .text, types.arrayType(.text).?, types.arrayType(.text).? }, .record);
+                    n.typmod = -1;
+                },
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
@@ -3963,6 +4015,17 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_sleep_until => return builtinSignature(context, n, args[0..count], &[_]T{.timestamptz}, .void),
                 .txid_current, .txid_current_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .int8),
                 .pg_current_xact_id, .pg_current_xact_id_if_assigned => return builtinSignature(context, n, args[0..count], &[_]T{}, .xid8),
+                .pg_snapshot_xmin, .pg_snapshot_xmax => return builtinSignature(context, n, args[0..count], &[_]T{.pg_snapshot}, .xid8),
+                .txid_snapshot_xmin, .txid_snapshot_xmax => return builtinSignature(context, n, args[0..count], &[_]T{.txid_snapshot}, .int8),
+                .pg_snapshot_xip => return builtinSignature(context, n, args[0..count], &[_]T{.pg_snapshot}, types.arrayType(.xid8).?),
+                .txid_snapshot_xip => return builtinSignature(context, n, args[0..count], &[_]T{.txid_snapshot}, types.arrayType(.int8).?),
+                .pg_visible_in_snapshot => return builtinSignature(context, n, args[0..count], &[_]T{ .xid8, .pg_snapshot }, .boolean),
+                .txid_visible_in_snapshot => return builtinSignature(context, n, args[0..count], &[_]T{ .int8, .txid_snapshot }, .boolean),
+                .pg_current_snapshot => return builtinSignature(context, n, args[0..count], &[_]T{}, .pg_snapshot),
+                .txid_current_snapshot => return builtinSignature(context, n, args[0..count], &[_]T{}, .txid_snapshot),
+                .pg_xact_status => return builtinSignature(context, n, args[0..count], &[_]T{.xid8}, .text),
+                .txid_status => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
+                .xid8cmp => return builtinSignature(context, n, args[0..count], &[_]T{ .xid8, .xid8 }, .int4),
                 // Extension functions (B11 wave 7).
                 .digest => {
                     if (count != 2) return error.UndefinedFunction;
@@ -4033,6 +4096,43 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// to_regtypemod(text) (PostgreSQL 17): the typmod the type name's
+        /// modifiers give (parseTypeString), -1 without modifiers, NULL
+        /// when the name is no type. The name must be a string literal
+        /// written without escapes (pg_input_is_valid's rule): it is read
+        /// now and the call returns the typmod in `integer` (NULL when
+        /// `planned_null`).
+        noinline fn regTypmodCall(context: *const Context, scope: *const Scope, n: *ast.Node, count: usize) Error!void {
+            if (count != 1) return error.UndefinedFunction;
+            const name = context.node(n.b);
+            if (name.kind == .null_literal) {
+                n.planned_null = true;
+            } else {
+                if (name.kind != .text_literal or (name.ty != .unknown and name.ty != .text)) return error.UnsupportedStatement;
+                const quoted = name.text;
+                if (quoted.form != .standard or quoted.end - quoted.start != quoted.len) return error.UnsupportedStatement;
+                const empty = try context.pool.add(.{ .kind = .null_literal });
+                const placeholder = try context.pool.add(.{ .kind = .cast, .cast_type = .text, .typmod = -1, .a = empty });
+                n.planned_null = true;
+                if (P.parseCastTargetAt(context.source, quoted.start, quoted.end, context.pool, placeholder)) |target| {
+                    if (typeExpr(context, scope, target)) |_| {
+                        const cast = context.node(target);
+                        n.planned_null = false;
+                        n.integer = if (cast.typmod < 0) -1 else cast.typmod;
+                    } else |err| switch (err) {
+                        error.UndefinedObject, error.UndefinedSchema, error.Syntax, error.TableNotFound => {},
+                        else => return err,
+                    }
+                } else |err| if (err != error.Syntax and err != error.UnsupportedStatement) return err;
+                if (context.report) |report| if (report.active) report.reset();
+            }
+            if (n.planned_null) context.pool.planned_nulls = true;
+            n.ty = .int4;
+            n.typmod = -1;
+            n.b = none;
+            n.constant = false;
+        }
+
         /// pg_input_is_valid(value text, type_name text) -> boolean and
         /// pg_input_error_info(value text, type_name text) -> record
         /// (message, detail, hint, sql_error_code), PostgreSQL 16's soft
@@ -4061,7 +4161,9 @@ pub fn Binder(comptime config: types.Config) type {
             const target = try P.parseCastTargetAt(context.source, quoted.start, quoted.end, context.pool, placeholder);
             try typeExpr(context, scope, target);
             const cast = context.node(target);
-            cast.a = input;
+            // A reg type's cast became its input function (regCast): the
+            // value is that call's argument.
+            if (cast.kind == .function) cast.b = input else cast.a = input;
             cast.constant = false;
             cast.next = none;
             const depth = @max(cast.depth, context.node(input).depth) + 2;
@@ -5374,7 +5476,7 @@ pub fn Binder(comptime config: types.Config) type {
             if(types.same(window_name.slice(),"ntile")) {try typeNtileArgument(context,scope,n);return error.WrongObjectType;}
             switch (n.func) {
                 // Bound internally (identity defaults, reg casts): already typed.
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out => {
+                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out, .regx_in, .regx_out => {
                     n.constant = false;
                     return;
                 },
@@ -5561,6 +5663,27 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &.{if (n.func == .lo_creat) .int4 else .oid}, if (n.func == .lo_unlink) .int4 else .oid, false);
                     n.constant = false;
                 },
+                // be_lo_* descriptor functions (large_object_command.sig).
+                .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    const parameters: []const ast.Type = switch (n.func) {
+                        .lo_open => &.{ .oid, .int4 },
+                        .lo_close, .lo_tell, .lo_tell64 => &.{.int4},
+                        .loread => &.{ .int4, .int4 },
+                        .lowrite => &.{ .int4, .bytea },
+                        .lo_lseek => &.{ .int4, .int4, .int4 },
+                        .lo_lseek64 => &.{ .int4, .int8, .int4 },
+                        else => &.{ .oid, .int8, .bytea },
+                    };
+                    const result: ast.Type = switch (n.func) {
+                        .loread => .bytea,
+                        .lo_lseek64, .lo_tell64 => .int8,
+                        .lo_put => .void,
+                        else => .int4,
+                    };
+                    try bindSignature(context, n, parameters, result, false);
+                    n.constant = false;
+                },
                 .lo_truncate, .lo_truncate64 => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{ .int4, if (n.func == .lo_truncate64) .int8 else .int4 }, .int4, false);
@@ -5621,15 +5744,18 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .pg_encoding_to_char => try bindSignature(context, n, &.{.int4}, .name, true),
-                .to_regtype, .to_regclass, .to_regnamespace, .to_regprocedure, .to_regrole => {
+                .to_regtype, .to_regclass, .to_regnamespace, .to_regprocedure, .to_regrole, .to_regoper, .to_regoperator, .to_regcollation => {
                     if (count != 1) return error.UndefinedFunction;
                     const ty = context.node(n.b).ty;
                     if (ty == .unknown) try coerce(context, n.b, .text) else if (ty != .text and ty != .name) return error.UndefinedFunction;
                     n.ty = .oid;
                     // PostgreSQL returns regtype / regclass: `::text` prints the name.
-                    n.reg = switch (n.func) { .to_regtype => .regtype, .to_regclass => .regclass, .to_regnamespace => .regnamespace, .to_regprocedure => .regprocedure, .to_regrole => .regrole, else => unreachable };
+                    n.reg = switch (n.func) { .to_regtype => .regtype, .to_regclass => .regclass, .to_regnamespace => .regnamespace, .to_regprocedure => .regprocedure, .to_regrole => .regrole,
+                        .to_regoper => .regoper, .to_regoperator => .regoperator, .to_regcollation => .regcollation, else => unreachable };
                     n.constant = false;
                 },
+                // to_regtypemod(text): the typmod a type name's modifiers give.
+                .to_regtypemod => try regTypmodCall(context, scope, n, count),
                 .to_regproc => {
                     try bindSignature(context, n, &.{.text}, .regproc, false);
                     n.constant = false;
@@ -5688,7 +5814,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &.{.oid}, if (n.func == .pg_relation_is_publishable) .boolean else .text, true);
                     n.constant = false;
                 },
-                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out => unreachable,
+                .identity_next, .regclass_in, .regtype_in, .regclass_out, .regtype_out, .regnamespace_in, .regnamespace_out, .regprocedure_in, .regprocedure_out, .regrole_in, .regrole_out, .regx_in, .regx_out => unreachable,
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .lower, .upper, .initcap, .casefold, .char_length, .octet_length, .bit_length, .substring, .btrim, .ltrim, .rtrim, .strpos, .replace,
                 .left, .right, .repeat, .reverse, .lpad, .rpad, .split_part, .starts_with, .ascii, .chr, .translate, .concat, .concat_ws, .quote_ident, .quote_literal,
@@ -5879,6 +6005,7 @@ pub fn Binder(comptime config: types.Config) type {
                         .regnamespace => 4089,
                         .regrole => 4096,
                         .regprocedure => 2202,
+                        .regoper, .regoperator, .regcollation, .regconfig, .regdictionary => ast.regOid(argument.reg),
                         .none => if (types.userRangeType(argument.ty) and outputTypmod(context, n.b) > 0)
                             // A user range or multirange type (range types lane).
                             types.userRangeOid(types.dataTypeOf(argument.ty), outputTypmod(context, n.b))
@@ -7387,7 +7514,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (from == .unknown or from == .text or from == .name) {
                 if (from == .unknown) try coerce(context, n.a, .text);
                 n.kind = .function;
-                n.func = switch (reg) { .regclass => .regclass_in, .regtype => .regtype_in, .regnamespace => .regnamespace_in, .regprocedure => .regprocedure_in, .regrole => .regrole_in, .none => unreachable };
+                n.func = ast.regInFunc(reg);
                 n.b = n.a;
                 n.a = none;
                 n.ty = .oid;
@@ -7733,8 +7860,26 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A row-security policy expression over table `table`'s row: bound
         /// like a CHECK constraint (boolean, no subqueries or aggregates).
+        /// Subqueries are allowed (PostgreSQL's policies may read other
+        /// tables); they bind against the table's row as correlated scope.
         pub fn bindPolicyText(context: *const Context, text: []const u8, table: usize) Error!u16 {
-            return bindCheckText(context, text, table);
+            var sub = context.*;
+            sub.column_reads = null;
+            sub.source = text;
+            sub.policy_views = true;
+            const id = try P.parseExpression(text, context.pool);
+            const scope = tableScope(&sub, table);
+            try typeExpr(&sub, &scope, id);
+            try booleanArgument(&sub, id);
+            markStoredSources(&sub, id, -1);
+            return id;
+        }
+
+        /// Whether expression `id` holds a subquery (policy texts deparse
+        /// through ruleutils then).
+        pub fn hasSubquery(context: *const Context, id: u16) bool {
+            generatedSubqueries(context, id) catch return true;
+            return false;
         }
 
         /// Every CHECK constraint of the table, by constraint index.
@@ -8460,6 +8605,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// cast `x::typename` when one exists (int4(2.5), date(now()),
         /// float8(8::int8)); a record to a string type is not.
         noinline fn functionStyleCast(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            if (try literalTypeNameCast(context, scope, id)) return true;
             const n = context.node(id);
             if (n.kind != .function or n.func != .none or n.b == none) return false;
             if (n.distinct or n.star or n.order != none or n.window != none or n.c != none) return false;
@@ -8475,6 +8621,37 @@ pub fn Binder(comptime config: types.Config) type {
             if (from == .record and value.stringType(target)) return false;
             if (from != .unknown and from != target and !value.castable(from, target, .explicit)) return false;
             n.* = .{ .kind = .cast, .cast_type = target, .typmod = -1, .a = arg, .next = n.next };
+            try typeExprKind(context, scope, id);
+            return true;
+        }
+
+        /// ParseFuncOrColumn's function-style cast: `typename(literal)`
+        /// naming no function but a type is a cast of the argument
+        /// (FUNCDETAIL_COERCION), e.g. regtype('int4'). The call node
+        /// becomes the cast. False when the name is no type. Tried first by
+        /// functionStyleCast (security lane; it reads typmods and reg types).
+        noinline fn literalTypeNameCast(context: *const Context, scope: *const Scope, id: u16) Error!bool {
+            const n = context.node(id);
+            if (n.kind != .function or n.name.len == 0 or n.name.quoted or n.star or n.distinct or n.c != none or n.order != none or n.window != none or n.b == none) return false;
+            const argument = context.node(n.b);
+            if (argument.next != none) return false;
+            switch (argument.kind) {
+                .text_literal, .int_literal, .decimal_literal, .bool_literal, .null_literal => {},
+                else => return false,
+            }
+            if (n.qualifier.len != 0 and (n.qualifier.quoted or !types.same(toName(context, n.qualifier).slice(), "pg_catalog"))) return false;
+            const start = identStart(if (n.qualifier.len != 0) n.qualifier else n.name);
+            const end = n.name.span.start + n.name.span.len;
+            if (end > context.source.len or end <= start) return false;
+            const cast = P.parseCastTargetAt(context.source, start, end, context.pool, n.b) catch return false;
+            const target = context.node(cast).*;
+            if (target.kind != .cast) return false;
+            // A user type name stays a function call (42883 when no such
+            // function): only built-in type names read as casts here.
+            if (target.cast_type == .unknown) return false;
+            const next = n.next;
+            n.* = target;
+            n.next = next;
             try typeExprKind(context, scope, id);
             return true;
         }
@@ -8911,6 +9088,8 @@ pub fn Binder(comptime config: types.Config) type {
                     switch (n.op) {
                         .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct => {
                             try comparable(context, &n.a, &n.b);
+                            // xid has only = and <> (modular arithmetic).
+                            if ((n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge) and (context.node(n.a).ty == .xid or context.node(n.b).ty == .xid)) return error.UndefinedFunction;
                             n.ty = .boolean;
                         },
                         .add, .sub, .mul, .div, .mod => if (n.op == .sub and context.node(n.a).ty == .jsonb) try jsonOperatorCall(context, n, .jsonb_minus_op) else try arithmeticType(context, n),
@@ -9265,7 +9444,8 @@ pub fn Binder(comptime config: types.Config) type {
                     if (target == .text and reg != .none) {
                         // regclass/regtype output: the relation or type name.
                         n.kind = .function;
-                        n.func = switch (reg) { .regclass => .regclass_out, .regtype => .regtype_out, .regnamespace => .regnamespace_out, .regprocedure => .regprocedure_out, .regrole => .regrole_out, .none => unreachable };
+                        n.func = ast.regOutFunc(reg);
+                        n.integer = @intFromEnum(reg);
                         n.b = n.a;
                         n.a = none;
                         n.ty = .text;
@@ -10139,15 +10319,15 @@ pub fn Binder(comptime config: types.Config) type {
                 .function => blk: {
                     switch (n.func) {
                         // Converted casts: `x::regclass::text` is named like a cast.
-                        .regclass_out, .regtype_out, .regnamespace_out, .regprocedure_out, .regrole_out => {
+                        .regclass_out, .regtype_out, .regnamespace_out, .regprocedure_out, .regrole_out, .regx_out => {
                             const inner = figure(context, n.b, buffer);
                             if (inner.strength > 1) break :blk inner;
                             break :blk .{ .name = "text", .strength = 1 };
                         },
-                        .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in => {
+                        .regclass_in, .regtype_in, .regnamespace_in, .regprocedure_in, .regrole_in, .regx_in => {
                             const inner = figure(context, n.b, buffer);
                             if (inner.strength > 1) break :blk inner;
-                            const label = switch (n.func) { .regclass_in => "regclass", .regtype_in => "regtype", .regnamespace_in => "regnamespace", .regprocedure_in => "regprocedure", .regrole_in => "regrole", else => unreachable };
+                            const label = switch (n.func) { .regclass_in => "regclass", .regtype_in => "regtype", .regnamespace_in => "regnamespace", .regprocedure_in => "regprocedure", .regrole_in => "regrole", else => @tagName(n.reg) };
                             break :blk .{ .name = label, .strength = 1 };
                         },
                         // TRIM(...) calls btrim/ltrim/rtrim, named after them.
@@ -10401,6 +10581,7 @@ pub fn Binder(comptime config: types.Config) type {
             switch (context.tables[index].relkind) {
                 // A partitioned table holds no rows of its own (FROM ONLY).
                 'r', 'm', 'p' => {},
+                'v' => if (!context.policy_views) return error.UnsupportedStatement,
                 else => return error.UnsupportedStatement,
             }
             if (context.require_populated and !context.tables[index].populated) return error.ObjectNotInPrerequisiteState;
@@ -11025,6 +11206,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .regnamespace => return ast.regnamespace_typmod,
                 .regprocedure => return ast.regprocedure_typmod,
                 .regrole => return ast.regrole_typmod,
+                .regoper, .regoperator, .regcollation, .regconfig, .regdictionary => return ast.regTypmod(n.reg),
                 .none => {
                     if (n.kind == .scalar_subquery and ast.regKind(n.typmod) != .none) return n.typmod;
                     if (n.kind == .case_expr) {
@@ -12063,6 +12245,14 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return null;
             }
+            // Other built-ins' OUT parameters (functions_builtin.recordFields).
+            if (n.kind == .function and (n.func == .builtin_stable or n.func == .builtin_volatile)) if (FB.recordFields(FB.of(n))) |fields| {
+                for (fields, 0..) |field, index| {
+                    const hit = if (name) |wanted| types.same(field.name, wanted) else index == want;
+                    if (hit) return .{ .index = index, .ty = field.ty, .typmod = -1, .name = field.name };
+                }
+                return null;
+            };
             // pg_input_error_info's OUT parameters (all text).
             if (n.kind == .function and n.func == .builtin_stable and FB.of(n) == .pg_input_error_info) {
                 for (messages.input_error_fields, 0..) |field, index| {
@@ -13047,7 +13237,11 @@ pub fn Binder(comptime config: types.Config) type {
             const routine = &set.routines[chosen];
             // A procedure is CALLed (42809); trigger functions only fire (0A000).
             if (routine.kind == 'p') return error.WrongObjectType;
-            if (routine.return_oid == routine_catalog.trigger_oid) return error.UnsupportedStatement;
+            if (routine.return_oid == routine_catalog.trigger_oid or routine.return_oid == routine_catalog.event_trigger_oid) {
+                var line: [config.name_bytes + 64]u8 = undefined;
+                const text = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line 1", .{routine.name.slice()}) catch "";
+                return fail(context, error.UnsupportedStatement).message("trigger functions can only be called as triggers", .{}).field(.context, text).raise();
+            }
             const node_id: u16 = @intCast((@intFromPtr(n) - @intFromPtr(&context.pool.nodes[0])) / @sizeOf(ast.Node));
             const from = context.table_function == node_id;
             // A record (several OUT parameters) has no scalar value here;
@@ -16520,6 +16714,15 @@ pub fn Binder(comptime config: types.Config) type {
             return call.ty;
         }
 
+        /// FROM [pg_catalog.]pg_show_all_settings() with no arguments.
+        fn showAllSettings(context: *const Context, item: *const Ast.FromItem) bool {
+            if (context.dialect != .postgres or item.ordinality or item.name.quoted) return false;
+            const call = context.node(item.function);
+            if (call.kind != .function or call.b != none or call.star or call.distinct) return false;
+            if (item.schema) |schema| if (!types.same(toName(context, schema).slice(), "pg_catalog")) return false;
+            return types.same(toName(context, item.name).slice(), "pg_show_all_settings");
+        }
+
         /// A function in FROM (B11) as a plan of its own: generate_series
         /// over int4/int8/numeric (optional step) or timestamp[tz] with an
         /// interval step, otherwise any scalar function (one row). Arguments
@@ -16561,6 +16764,14 @@ pub fn Binder(comptime config: types.Config) type {
                 try typeExpr(context, &inner, call.b);
                 try bindSignature(context, call, &.{types.arrayType(.aclitem).?}, .oid, true);
                 series = .acl_explode;
+                ty = .oid;
+            } else if (context.dialect == .postgres and !call.name.quoted and (types.same(name.slice(), "pg_event_trigger_dropped_objects") or types.same(name.slice(), "pg_event_trigger_ddl_commands")) and
+                (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
+            {
+                if (call.star or call.distinct or call.c != none or call.order != none or call.b != none) return error.UndefinedFunction;
+                call.integer = @intFromBool(types.same(name.slice(), "pg_event_trigger_ddl_commands"));
+                call.ty = .record;
+                series = .event_objects;
                 ty = .oid;
             } else if (context.dialect == .postgres and types.same(name.slice(), "pg_options_to_table") and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
@@ -16611,6 +16822,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // pg_get_sequence_data: its OUT parameters are the columns.
                 if (call.func == .builtin_volatile and FB.of(call) == .pg_get_sequence_data) return bindSequenceDataFrom(context, id, item);
                 if (call.func == .builtin_stable and FB.of(call) == .pg_input_error_info) return bindSequenceDataFrom(context, id, item);
+                if ((call.func == .builtin_stable or call.func == .builtin_volatile) and FB.recordFields(FB.of(call)) != null) return bindRecordFieldsFrom(context, id, item, FB.recordFields(FB.of(call)).?);
                 ty = context.node(item.function).ty;
                 if (ty == .unknown) ty = .text;
                 if (call.func == .routine) {
@@ -16721,6 +16933,19 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 p.count = 4;
             }
+            if (series == .event_objects) {
+                const dropped = [_]FB.RecordField{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 }, .{ .name = "original", .ty = .boolean }, .{ .name = "normal", .ty = .boolean }, .{ .name = "is_temporary", .ty = .boolean }, .{ .name = "object_type", .ty = .text }, .{ .name = "schema_name", .ty = .text }, .{ .name = "object_name", .ty = .text }, .{ .name = "object_identity", .ty = .text }, .{ .name = "address_names", .ty = comptime types.arrayType(.text).? }, .{ .name = "address_args", .ty = comptime types.arrayType(.text).? } };
+                const commands = [_]FB.RecordField{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 }, .{ .name = "command_tag", .ty = .text }, .{ .name = "object_type", .ty = .text }, .{ .name = "schema_name", .ty = .text }, .{ .name = "object_identity", .ty = .text }, .{ .name = "in_extension", .ty = .boolean }, .{ .name = "command", .ty = .text } };
+                const fields: []const FB.RecordField = if (context.node(item.function).integer == 0) &dropped else &commands;
+                try roomColumns(context, p, fields.len);
+                for (fields, 0..) |field, column| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
+                    p.names[column] = literalName(field.name);
+                    p.tys[column] = field.ty;
+                    p.typmods[column] = -1;
+                }
+                p.count = fields.len;
+            }
             if (series == .options_to_table) {
                 try roomColumns(context, p, 2);
                 p.names[0] = literalName("option_name");
@@ -16821,6 +17046,37 @@ pub fn Binder(comptime config: types.Config) type {
                 p.typmods[column] = -1;
             }
             p.count = fields;
+            if (item.ordinality) {
+                const column = p.count;
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
+                p.names[column] = literalName("ordinality");
+                p.tys[column] = .int8;
+                p.typmods[column] = -1;
+                p.count += 1;
+            }
+            p.width = p.count;
+            return id;
+        }
+
+        /// A built-in returning a record with OUT parameters in FROM
+        /// (functions_builtin.recordFields): one row whose columns are
+        /// the fields, as bindSequenceDataFrom.
+        noinline fn bindRecordFieldsFrom(context: *const Context, id: u16, item: *const Ast.FromItem, fields: []const FB.RecordField) Error!u16 {
+            if (item.column_aliases != none and context.node(item.column_aliases).boolean)
+                return fail(context, error.Syntax).message("a column definition list is redundant for a function with OUT parameters", .{}).raise();
+            const p = &plansOf(context).items[id];
+            p.function = item.function;
+            p.series = .none;
+            p.ordinality = item.ordinality;
+            p.split_record = true;
+            try roomColumns(context, p, fields.len + @intFromBool(item.ordinality));
+            for (fields, 0..) |field, column| {
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = field.ty, .typmod = -1, .constant = true });
+                p.names[column] = literalName(field.name);
+                p.tys[column] = field.ty;
+                p.typmods[column] = -1;
+            }
+            p.count = fields.len;
             if (item.ordinality) {
                 const column = p.count;
                 p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
@@ -17450,13 +17706,20 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const id = try newPlan(context);
             var scope: Scope = .{ .parent = parent, .plan = id, .ctes = env, .window_defs=q.window_defs };
-            for (q.items[0..q.item_count]) |*item| if (item.group_end != none or item.lateral or item.function != none) {
+            for (q.items[0..q.item_count]) |*item| if (item.group_end != none or item.lateral or (item.function != none and !showAllSettings(context, item))) {
                 plans.items[id].general_join = true;
             };
             for (q.items[0..q.item_count], 0..) |*item, index| {
                 var rel: Relation = .{};
                 var source: Source = .{ .join = item.join, .group_end = item.group_end };
-                if (item.function != none) {
+                if (item.function != none and showAllSettings(context, item)) {
+                    // pg_show_all_settings(): the function the pg_settings
+                    // view selects from, with the view's rows.
+                    rel.view = .pg_settings;
+                    rel.catalog_oid = catalog.bootstrapRelationOid(.pg_settings) orelse 0;
+                    rel.name = toName(context, item.name);
+                    source.view = .pg_settings;
+                } else if (item.function != none) {
                     // A function in FROM is implicitly LATERAL (B11).
                     const saved = scope.rel_first;
                     scope.rel_first = enclosingGroup(q, index);
@@ -18789,8 +19052,10 @@ pub fn Binder(comptime config: types.Config) type {
         fn plainTableDefinition(pool: *const Ast.Pool, create: *const Ast.CreateTable) bool {
             // A temporary table is owned like a permanent one (F531): its
             // owner record is never durable.
-            if (create.as_query != none or create.like != null or create.inherits != null or
-                create.partition_by != .none or create.partition_of != null) return false;
+            // INHERITS / PARTITION OF need the parents' ownership, which
+            // the executor checks (checkPrivileges); AS and LIKE read
+            // other relations and stay superuser-only here.
+            if (create.as_query != none or create.like != null) return false;
             // Column defaults, CHECK and FOREIGN KEY need no ownership
             // model beyond the table's (privileges lane: REFERENCES is
             // checked after binding); owned sequences (SERIAL, identity)
@@ -18924,6 +19189,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (bound.* == .create_table) {
                             bound.create_table.extras.on_commit = on_commit;
                             bound.create_table.extras.reloptions = reloptions;
+                            if (create.partition_of != null) bound.create_table.plain_definition = plain;
                         }
                         return;
                     }
@@ -19536,7 +19802,7 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.kind) {
                 .scalar_subquery, .exists_subquery, .in_subquery => return true,
                 .function => switch (n.func) {
-                    .nextval, .setval, .currval, .lastval, .identity_next, .clock_timestamp, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export => return true,
+                    .nextval, .setval, .currval, .lastval, .identity_next, .clock_timestamp, .lo_create, .lo_creat, .lo_unlink, .lo_from_bytea, .lo_get, .lo_truncate, .lo_truncate64, .lo_import, .lo_export, .lo_open, .lo_close, .loread, .lowrite, .lo_lseek, .lo_lseek64, .lo_tell, .lo_tell64, .lo_put => return true,
                     else => {},
                 },
                 else => {},
