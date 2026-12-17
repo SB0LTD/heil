@@ -17684,7 +17684,9 @@ pub fn Database(comptime config: Config) type {
                                 if (listed == oid) return self.roleDependents(oid, snap);
                             }
                         },
-                        .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .statistics, .large_object, .collation => if (o.owner == oid) return self.roleDependents(oid, snap),
+                        // Range, multirange and base types too (round 6 ddl:
+                        // a dropped owner left pg_type rows without a role).
+                        .relation, .fdw, .server, .publication, .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type, .statistics, .large_object, .collation => if (o.owner == oid) return self.roleDependents(oid, snap),
                         else => {},
                     }
                 }
@@ -17822,7 +17824,7 @@ pub fn Database(comptime config: Config) type {
                 const o = &self.catalog_objects.items[index];
                 if (!O.visible(o, s) or o.owner != old) continue;
                 switch (o.kind) {
-                    .domain, .enum_type, .composite_type, .statistics, .fdw, .server, .publication, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
+                    .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type, .statistics, .fdw, .server, .publication, .collation => try self.objectOwnerTo(slot, index, new_owner, s),
                     .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger => try self.objectOwnerTo(slot, index, new_owner, s),
                     .large_object => try self.largeObjectOwnerTo(slot, index, new_owner, s),
                     else => continue,
@@ -17986,7 +17988,8 @@ pub fn Database(comptime config: Config) type {
                 const o = &self.catalog_objects.items[index];
                 if (!O.visible(o, s) or o.xmax.epoch != 0 or std.mem.indexOfScalar(u32, roles, o.owner) == null) continue;
                 switch (o.kind) {
-                    .domain, .enum_type => try self.dropOwnedType(slot, index, s),
+                    // A multirange type goes with its range type (round 6).
+                    .domain, .enum_type, .range_type, .base_type => try self.dropOwnedType(slot, index, s),
                     .composite_type, .statistics, .publication, .server => try self.dropOwnedObject(slot, index, s),
                     .opfamily, .opclass, .ts_parser, .ts_template, .ts_dict, .ts_config, .conversion, .language, .event_trigger => try self.dropOwnedObject(slot, index, s),
                     // A collation after the relations: what still uses it
@@ -26236,9 +26239,19 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// pg_type.typacl of a user type: NULL when the query does not read
+        /// the column (`want`), else its ACL (aclCell).
+        fn typeAclCell(self: *const Self, want: bool, oid: u32, owner: u32, snapshot: Snapshot, sink: *X.RowSink) Error!Cell {
+            if (!want) return .null_value;
+            return self.aclCell(.type_acl, oid, owner, snapshot, sink.valueBytes());
+        }
+
         /// pg_type rows of domains, enums and composite types with their
         /// array types.
         noinline fn userTypeRows(self: *const Self, snapshot: Snapshot, pool: *A.Pool, sink: *X.RowSink) Error!void {
+            // typacl only when the query reads it (round 6 ddl): \d's
+            // collation subquery scans pg_type for every column.
+            const want_acl = sink.referencesColumn(catalog_module.pg_type_acl_column);
             for (&self.catalog_objects.items) |*object| {
                 if (!CO.userType(object.kind) or !O.visible(object, snapshot)) continue;
                 const type_collation = intCell(if (object.kind != .domain) 0 else if (object.domain.collation != 0) object.domain.collation else collation.typeCollation(object.domain.base));
@@ -26251,21 +26264,21 @@ pub fn Database(comptime config: Config) type {
                         const composite = domain.base == .record;
                         const category: u8 = if (domain.version == 1) 'N' else if (composite) 'C' else info.category;
                         const typmod: i64 = if (domain.version == 1) -1 else domain.base_typmod;
-                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) }, try domainDefaultCell(object, pool) });
+                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'd' }, .{ .pg_internal_char = category }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("domain_in"), intCell(domain.baseOid()), intCell(0), intCell(object.owner), intCell(typmod), boolCell(domain.not_null), intCell(0), type_collation, try self.typeAclCell(want_acl, object.oid, object.owner, snapshot, sink), boolCell(true), .{ .pg_internal_char = if (composite) 'x' else types.typeStorage(types.dataTypeOf(domain.base)) }, try domainDefaultCell(object, pool) });
                     },
-                    .enum_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
-                    .composite_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }),
+                    .enum_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'e' }, .{ .pg_internal_char = 'E' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("enum_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), type_collation, try self.typeAclCell(want_acl, object.oid, object.owner, snapshot, sink), boolCell(true), .{ .pg_internal_char = 'p' }, .null_value }),
+                    .composite_type => try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'c' }, .{ .pg_internal_char = 'C' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell("record_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(object.compositeRelationOid()), type_collation, try self.typeAclCell(want_acl, object.oid, object.owner, snapshot, sink), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }),
                     // Range types lane: typtype 'r' / 'm', category R; a
                     // multirange type has its range type's privileges.
                     .range_type, .multirange_type => {
                         const range = object.kind == .range_type;
                         const acl_oid = if (range) object.oid else object.multirangeRange();
-                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = if (range) 'r' else 'm' }, .{ .pg_internal_char = 'R' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell(if (range) "range_in" else "multirange_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(0), try self.aclCell(.type_acl, acl_oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
+                        try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = if (range) 'r' else 'm' }, .{ .pg_internal_char = 'R' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell(if (range) "range_in" else "multirange_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(0), try self.typeAclCell(want_acl, acl_oid, object.owner, snapshot, sink), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
                     },
                     // Round 4 (ddl lane): a base type (typtype 'b') with its
                     // input function, or a shell type (typtype 'p', no array).
                     .base_type => {
-                        const acl = try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes());
+                        const acl = try self.typeAclCell(want_acl, object.oid, object.owner, snapshot, sink);
                         const info = object.baseInfo() orelse {
                             try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'p' }, .{ .pg_internal_char = 'P' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("shell_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(0), acl, boolCell(false), .{ .pg_internal_char = 'p' }, .null_value });
                             continue;
@@ -43578,7 +43591,7 @@ pub fn Database(comptime config: Config) type {
                         .policy => if (std.mem.indexOfScalar(u32, o.roleList(), oid) != null) o.oid else null,
                         .member => if (o.owner == oid and o.grantee != oid and o.target != oid) 0 else null,
                         .default_acl => if (o.oid >= change_log.first_oid and o.grantee == oid and o.target == oid) o.oid else null,
-                        .domain, .enum_type, .composite_type, .range_type, .fdw, .server, .publication, .statistics, .collation, .event_trigger => if (o.owner == oid) o.oid else null,
+                        .domain, .enum_type, .composite_type, .range_type, .base_type, .fdw, .server, .publication, .statistics, .collation, .event_trigger => if (o.owner == oid) o.oid else null,
                         .large_object => if (o.owner == oid) o.oid else null,
                         else => null,
                     };
@@ -43647,7 +43660,7 @@ pub fn Database(comptime config: Config) type {
                                 self.dependentLine(lines, "owner of default privileges on new {s} belonging to role {s} in schema {s}", .{ what, role_name, self.namespaceName(schema) });
                             } else self.dependentLine(lines, "owner of default privileges on new {s} belonging to role {s}", .{ what, role_name });
                         },
-                        .domain, .enum_type, .composite_type, .range_type => self.dependentLine(lines, "owner of type {s}", .{o.name.slice()}),
+                        .domain, .enum_type, .composite_type, .range_type, .base_type => self.dependentLine(lines, "owner of type {s}", .{o.name.slice()}),
                         .fdw => self.dependentLine(lines, "owner of foreign-data wrapper {s}", .{o.name.slice()}),
                         .server => self.dependentLine(lines, "owner of server {s}", .{o.name.slice()}),
                         .publication => self.dependentLine(lines, "owner of publication {s}", .{o.name.slice()}),
