@@ -38,6 +38,10 @@ pub const Options = struct {
     cycle_set: bool = false,
     /// AS smallint|integer|bigint (type OID 21/23/20); 0 = bigint.
     type_oid: u32 = 0,
+    /// AS name, a bare word that is no built-in type: its source offset
+    /// and length (CREATE SEQUENCE reports it when no type has the name).
+    unknown_type_at: u32 = 0,
+    unknown_type_len: u16 = 0,
     /// ALTER SEQUENCE RESTART [[WITH] value] (null value: the start value).
     restart: bool = false,
     restart_value: ?i64 = null,

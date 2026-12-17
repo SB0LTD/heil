@@ -2515,6 +2515,11 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// The first byte of an identifier as written (its opening quote).
+        /// The offset just past an identifier (its closing quote included).
+        fn identEnd(ident: ast.Ident) usize {
+            return ident.span.start + ident.span.len + @intFromBool(ident.quoted);
+        }
+
         fn identStart(ident: ast.Ident) usize {
             return if (ident.quoted and ident.span.start != 0) ident.span.start - 1 else ident.span.start;
         }
@@ -8550,6 +8555,9 @@ pub fn Binder(comptime config: types.Config) type {
             const start = context.pool.len;
             const id = try P.parseExpression(sub.source, context.pool);
             if (row_table != null) try generatedSubqueries(&sub, id);
+            // A column DEFAULT at CREATE / ALTER (transformExpr with
+            // EXPR_KIND_COLUMN_DEFAULT), positioned in the statement.
+            if (row_table == null and source_owner == -1) try defaultExpressionWalk(context, &sub, id, std.mem.indexOf(u8, context.source, sub.source));
             const scope: Scope = if (row_table) |table| tableScope(&sub, table) else .{};
             try typeExpr(&sub, &scope, id);
             const assigned = try assignment(&sub, id, column);
@@ -8564,6 +8572,40 @@ pub fn Binder(comptime config: types.Config) type {
             }
             markStoredSources(&sub, assigned, source_owner);
             return assigned;
+        }
+
+        /// What a DEFAULT expression may not contain, in transformExpr's
+        /// order: a column reference or subquery as it is met, an
+        /// aggregate, window or set-returning call after its arguments.
+        /// `sub` parsed the expression text, which starts at `base` in the
+        /// statement when it is found there.
+        fn defaultExpressionWalk(context: *const Context, sub: *const Context, id: u16, base: ?usize) Error!void {
+            if (id == none) return;
+            const n = sub.node(id);
+            const Raise = struct {
+                fn at(c: *const Context, b: ?usize, err: Error, offset: usize, comptime text: []const u8) Error {
+                    return (if (b) |start| failAt(c, err, start + offset) else fail(c, err)).message(text, .{}).raise();
+                }
+            };
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement).message("cannot use subquery in DEFAULT expression", .{}).raise(),
+                .column => return Raise.at(context, base, error.InvalidColumnReference, identStart(if (n.qualifier.len != 0) n.qualifier else n.name), "cannot use column reference in DEFAULT expression"),
+                else => {},
+            }
+            try defaultExpressionWalk(context, sub, n.a, base);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = sub.node(item).next) try defaultExpressionWalk(context, sub, item, base);
+            } else try defaultExpressionWalk(context, sub, n.b, base);
+            try defaultExpressionWalk(context, sub, n.c, base);
+            const call = n.kind == .aggregate or n.kind == .function;
+            if (!call or n.name.len == 0) return;
+            const name = toName(sub, n.name);
+            if (n.window != none) return Raise.at(context, base, error.WindowingError, callStart(n), "window functions are not allowed in DEFAULT expressions");
+            if (n.kind == .aggregate or P.builtinAggregateName(name.slice()))
+                return Raise.at(context, base, error.GroupingError, callStart(n), "aggregate functions are not allowed in DEFAULT expressions");
+            if (setReturningName(name.slice()))
+                return Raise.at(context, base, error.UnsupportedStatement, callStart(n), "set-returning functions are not allowed in DEFAULT expressions");
         }
 
         fn markStoredSources(context: *const Context, id: u16, owner: i64) void {
@@ -9107,11 +9149,24 @@ pub fn Binder(comptime config: types.Config) type {
         /// is resolved first: a domain's collation is the column's unless
         /// COLLATE names another (domains lane).
         fn columnAttributes(context: *const Context, table: V.Name, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
+            // `name type STORAGE EXTERNAL | EXTENDED | MAIN` of a
+            // fixed-length type (GetAttributeStorage, 22023).
+            if (!definition.options_only and !varlenaColumn(column.data_type) and definition.name.len != 0 and identEnd(definition.name) < context.source.len) {
+                if (keywordAfter(context.source, identEnd(definition.name), "storage")) |at| {
+                    var rest = context.source[at + "storage".len ..];
+                    rest = std.mem.trimStart(u8, rest, " \t\r\n");
+                    var end: usize = 0;
+                    while (end < rest.len and std.ascii.isAlphabetic(rest[end])) end += 1;
+                    const word = rest[0..end];
+                    if (std.ascii.eqlIgnoreCase(word, "external") or std.ascii.eqlIgnoreCase(word, "extended") or std.ascii.eqlIgnoreCase(word, "main"))
+                        return fail(context, error.InvalidParameterValue).message("column data type {s} can only have storage PLAIN", .{typeDisplayName(types.typeOfData(column.data_type))}).raise();
+                }
+            }
             if (definition.collation.state != .none) {
                 // A composite or enum type has no collation (42804); a
                 // domain has its value type's.
                 const declared: ast.Type = if (definition.user_type.len == 0) definition.type_name else types.typeOfData(column.data_type);
-                if (!collation.collatable(declared)) return error.TypeMismatch;
+                if (!collation.collatable(declared)) return notCollatable(context, declared, if (definition.name.len != 0) identEnd(definition.name) else null);
                 const oid = try clauseCollation(context, definition.collation);
                 column.collation = if (oid == collation.default_oid) 0 else oid;
             }
@@ -10131,6 +10186,51 @@ pub fn Binder(comptime config: types.Config) type {
             return error.UndefinedFunction;
         }
 
+        /// "collations are not supported by type T" (42804), at the COLLATE
+        /// keyword after `from` (the column's name) when there is one.
+        noinline fn notCollatable(context: *const Context, ty: ast.Type, from: ?usize) Error {
+            var builder = fail(context, error.TypeMismatch).message("collations are not supported by type {s}", .{if (ty == .unknown) "unknown" else typeDisplayName(ty)});
+            if (from) |start| if (collateKeyword(context.source, start)) |at| {
+                builder = builder.position(at);
+            };
+            return builder.raise();
+        }
+
+        fn collateKeyword(source: []const u8, from: usize) ?usize {
+            return keywordAfter(source, from, "collate");
+        }
+
+        /// The offset of the next `word` at or after `from`, outside quoted
+        /// text and parentheses; null past the end of the column clause
+        /// (a comma, closing parenthesis or semicolon at its level).
+        fn keywordAfter(source: []const u8, from: usize, word: []const u8) ?usize {
+            var at = from;
+            var depth: usize = 0;
+            while (at < source.len) {
+                const byte = source[at];
+                if (byte == '"' or byte == '\'') {
+                    at += 1;
+                    while (at < source.len and source[at] != byte) at += 1;
+                    at += 1;
+                    continue;
+                }
+                if (byte == '(') depth += 1;
+                if (byte == ')') {
+                    if (depth == 0) return null;
+                    depth -= 1;
+                }
+                if (depth == 0 and (byte == ',' or byte == ';')) return null;
+                if (std.ascii.isAlphabetic(byte) or byte == '_') {
+                    const word_start = at;
+                    while (at < source.len and (std.ascii.isAlphanumeric(source[at]) or source[at] == '_' or source[at] == '$')) at += 1;
+                    if (depth == 0 and std.ascii.eqlIgnoreCase(source[word_start..at], word)) return word_start;
+                    continue;
+                }
+                at += 1;
+            }
+            return null;
+        }
+
         /// format_type_be's name of a bound type (`unknown` for an untyped
         /// literal).
         fn typeDisplayName(ty: ast.Type) []const u8 {
@@ -10203,7 +10303,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A chain and its carries take the collation of a run (typeChain).
             if (n.kind == .function and (n.func == .chain or n.func == .chain_carry)) return;
             if (n.collate_clause) {
-                if (!collation.collatable(n.ty)) return error.TypeMismatch;
+                if (!collation.collatable(n.ty)) return notCollatable(context, n.ty, null);
                 switch (n.collation_state) {
                     .pending => {
                         n.collation = try resolveCollationName(context, n.collation);
@@ -10222,6 +10322,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!collation.collatable(node.ty)) return;
                     // A collatable input without a collation (InvalidOid).
                     if (node.collation_state == .none and node.collation == collation.no_collation) into.missing = true;
+                    // Two explicit collations (merge_collation_state, 42P21).
+                    if (node.collation_state == .explicit and into.state == .explicit and node.collation != into.oid) {
+                        const first = collation.nameOfOid(into.oid);
+                        const second = collation.nameOfOid(node.collation);
+                        if (first.len != 0 and second.len != 0) return fail(c, error.CollationMismatch).message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
+                    }
                     try into.add(node.collation, node.collation_state);
                 }
             };
@@ -12385,6 +12491,73 @@ pub fn Binder(comptime config: types.Config) type {
             for (0..config.columns) |column| out.sources[column] = @intCast(column);
         }
 
+        /// index_reloptions of CREATE INDEX ... WITH (...): each access
+        /// method's parameters (reloptions.c), their kinds and bounds;
+        /// anything else is 22023. The values are accepted, not kept.
+        noinline fn indexReloptions(context: *const Context, create: *const Ast.CreateIndex) Error!void {
+            const Kind = enum { int, boolean, buffering };
+            const Known = struct { name: []const u8, kind: Kind, low: i64 = 0, high: i64 = 0 };
+            const fillfactor: Known = .{ .name = "fillfactor", .kind = .int, .low = 10, .high = 100 };
+            const known: []const Known = if (create.hash) &.{fillfactor} else switch (create.method) {
+                @intFromEnum(IC.Method.gin) => &.{ .{ .name = "fastupdate", .kind = .boolean }, .{ .name = "gin_pending_list_limit", .kind = .int, .low = 64, .high = 2097151 } },
+                @intFromEnum(IC.Method.gist) => &.{ fillfactor, .{ .name = "buffering", .kind = .buffering } },
+                @intFromEnum(IC.Method.brin) => &.{ .{ .name = "pages_per_range", .kind = .int, .low = 1, .high = 131072 }, .{ .name = "autosummarize", .kind = .boolean } },
+                @intFromEnum(IC.Method.spgist) => &.{fillfactor},
+                else => &.{ fillfactor, .{ .name = "deduplicate_items", .kind = .boolean } },
+            };
+            for (create.options[0..create.option_count]) |*option| {
+                if (option.space) |space| return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{toName(context, space).slice()}).raise();
+                const name = toName(context, option.name);
+                const spec = for (known) |candidate| {
+                    if (std.mem.eql(u8, candidate.name, name.slice())) break candidate;
+                } else return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{name.slice()}).raise();
+                // transformRelOptions: a bare name is "true".
+                var buffer: [72]u8 = undefined;
+                var raw: []const u8 = "true";
+                if (option.has_value) {
+                    var text = option.value.slice(context.source);
+                    if (option.string and text.len >= 2) text = text[1 .. text.len - 1];
+                    if (text.len + 1 > buffer.len) return fail(context, error.InvalidParameterValue).message("invalid value for option \"{s}\"", .{spec.name}).raise();
+                    var len: usize = 0;
+                    if (option.negative) {
+                        buffer[0] = '-';
+                        len = 1;
+                    }
+                    @memcpy(buffer[len..][0..text.len], text);
+                    raw = buffer[0 .. len + text.len];
+                }
+                switch (spec.kind) {
+                    .boolean => if (reloptionBool(raw) == null) return fail(context, error.InvalidParameterValue).message("invalid value for boolean option \"{s}\": {s}", .{ spec.name, raw }).raise(),
+                    .buffering => {
+                        for ([_][]const u8{ "on", "off", "auto" }) |word| {
+                            if (std.ascii.eqlIgnoreCase(raw, word)) break;
+                        } else return fail(context, error.InvalidParameterValue).message("invalid value for enum option \"buffering\": {s}", .{raw})
+                            .detail("Valid values are \"on\", \"off\", and \"auto\".", .{}).raise();
+                    },
+                    .int => {
+                        const number = std.fmt.parseInt(i64, std.mem.trim(u8, raw, " "), 10) catch
+                            return fail(context, error.InvalidParameterValue).message("invalid value for integer option \"{s}\": {s}", .{ spec.name, raw }).raise();
+                        if (number < spec.low or number > spec.high) return fail(context, error.InvalidParameterValue).message("value {s} out of bounds for option \"{s}\"", .{ raw, spec.name })
+                            .detail("Valid values are between \"{d}\" and \"{d}\".", .{ spec.low, spec.high }).raise();
+                    },
+                }
+            }
+        }
+
+        /// parse_bool: true/false/yes/no by unique prefix, on/off, 1/0.
+        fn reloptionBool(raw: []const u8) ?bool {
+            if (raw.len == 0) return null;
+            for ([_]struct { word: []const u8, value: bool, min: usize }{
+                .{ .word = "true", .value = true, .min = 1 },  .{ .word = "false", .value = false, .min = 1 },
+                .{ .word = "yes", .value = true, .min = 1 },   .{ .word = "no", .value = false, .min = 1 },
+                .{ .word = "on", .value = true, .min = 2 },    .{ .word = "off", .value = false, .min = 2 },
+                .{ .word = "1", .value = true, .min = 1 },     .{ .word = "0", .value = false, .min = 1 },
+            }) |entry| {
+                if (raw.len >= entry.min and raw.len <= entry.word.len and std.ascii.eqlIgnoreCase(raw, entry.word[0..raw.len])) return entry.value;
+            }
+            return null;
+        }
+
         fn bindCreateIndex(context: *const Context, create: *const Ast.CreateIndex, bound: *Bound) Error!void {
             const named = try resolveQualified(context, create.table.schema, create.table.name);
             // A partitioned table's index recurses into every partition
@@ -12427,6 +12600,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (element.descending or element.nulls_first != null) return error.UnsupportedStatement;
                 }
             }
+            try indexReloptions(context, create);
             var expressions: V.Text = .{};
             for (context.pool.indexElementsOf(create.elements)) |*element| {
                 var column: S.ColumnNumber = S.expression_key;
@@ -14945,6 +15119,20 @@ pub fn Binder(comptime config: types.Config) type {
         /// must be unique among the block's items (42702).
         // ---- routines (B11 wave 3) -------------------------------------------
 
+        /// ParseFuncOrColumn's 42809 for a procedure in an expression:
+        /// `name(argtypes) is a procedure` at the call, with CALL's hint.
+        noinline fn procedureCalled(context: *const Context, n: *const ast.Node, name: []const u8, values: []const u16) Error {
+            const report = context.report orelse return error.WrongObjectType;
+            const builder = failAt(context, error.WrongObjectType, identStart(if (n.qualifier.len != 0) n.qualifier else n.name));
+            _ = builder.message("{s}(", .{name});
+            for (values, 0..) |argument, position| {
+                if (position != 0) report.append(.message, ", ");
+                report.append(.message, typeDisplayName(context.node(argument).ty));
+            }
+            report.append(.message, ") is a procedure");
+            return builder.hint("To call a procedure, use CALL.", .{}).raise();
+        }
+
         /// A user function call: the visible functions of that name whose
         /// parameters accept the argument types (an exact type counts more
         /// than an implicit cast); several equally good ones are 42725.
@@ -15027,7 +15215,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (ambiguous) return error.AmbiguousFunction;
             const routine = &set.routines[chosen];
             // A procedure is CALLed (42809); trigger functions only fire (0A000).
-            if (routine.kind == 'p') return error.WrongObjectType;
+            if (routine.kind == 'p') return procedureCalled(context, n, name.slice(), values[0..count]);
             if (routine.return_oid == routine_catalog.trigger_oid or routine.return_oid == routine_catalog.event_trigger_oid) {
                 var line: [config.name_bytes + 64]u8 = undefined;
                 const text = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line 1", .{routine.name.slice()}) catch "";
@@ -21858,6 +22046,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (create.if_not_exists) return setBound(bound, .noop, .create_sequence);
                         return described;
                     }
+                    if (create.options.unknown_type_len != 0) try sequenceTypeExists(context, create.options);
                     const spec = try sequence.resolveDescribed(create.options, context.report, false);
                     const ownership: sequence.Ownership = if (create.owned_by) |*owned_by| try sequenceOwnership(context, owned_by, namespace) else .{};
                     return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = spec, .ownership = ownership });
@@ -22187,12 +22376,37 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return err;
                     };
-                    if (found.kind != 'S') return error.WrongObjectType;
+                    // init_sequence -> validate_relation_kind (42809).
+                    if (found.kind != 'S') {
+                        const noun = switch (found.kind) {
+                            'r' => "tables",
+                            'p' => "partitioned tables",
+                            'v' => "views",
+                            'm' => "materialized views",
+                            'f' => "foreign tables",
+                            'i', 'I' => "indexes",
+                            'c' => "composite types",
+                            else => "this kind of relation",
+                        };
+                        return fail(context, error.WrongObjectType).message("cannot open relation \"{s}\"", .{context.tables[found.slot].name.slice()}).detail("This operation is not supported for {s}.", .{noun}).raise();
+                    }
                     var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options };
                     if (alter.owned_by) |*owned_by| sequence_binding.ownership = try sequenceOwnership(context, owned_by, null);
                     return setBound(bound, .alter_sequence, sequence_binding);
                 },
             }
+        }
+
+        /// CREATE SEQUENCE ... AS name of no type (typenameTypeId, 42704);
+        /// an existing type falls to init_params' integer-type check.
+        noinline fn sequenceTypeExists(context: *const Context, options: sequence.Options) Error!void {
+            const raw = context.source[options.unknown_type_at..][0..options.unknown_type_len];
+            var buffer: [64]u8 = undefined;
+            if (raw.len > buffer.len) return;
+            const name = std.ascii.lowerString(buffer[0..raw.len], raw);
+            if (compositeCatalog(context)) |user_types| if (user_types.userTypeNameTaken(catalog.public_namespace, name, context.snapshot)) return;
+            if (context.catalog.findIn(catalog.public_namespace, name, context.snapshot) != null) return;
+            return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(options.unknown_type_at).raise();
         }
 
         /// OWNED BY table.column | NONE, as PostgreSQL's process_owned_by:
@@ -22460,6 +22674,35 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
+        /// RENAME COLUMN through a family: the first descendant (breadth
+        /// first, find_all_inheritors order) already having column `to`.
+        noinline fn renameChildConflict(context: *const Context, oid: u32, to: []const u8) Error!void {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            var queue: [config.tables]usize = undefined;
+            var queued: usize = 0;
+            var next: usize = 0;
+            var current = oid;
+            while (true) {
+                const first = queued;
+                for (slots[0..count]) |slot| {
+                    if (!S.inheritsFrom(&context.tables[slot], current) or queued == queue.len) continue;
+                    if (std.mem.indexOfScalar(usize, queue[0..queued], slot) != null) continue;
+                    var at = queued;
+                    while (at > first and context.tables[queue[at - 1]].oid > context.tables[slot].oid) : (at -= 1) queue[at] = queue[at - 1];
+                    queue[at] = slot;
+                    queued += 1;
+                }
+                if (next == queued) return;
+                const child = &context.tables[queue[next]];
+                next += 1;
+                for (child.columns[0..child.column_count]) |*column| {
+                    if (types.same(column.name.slice(), to)) return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ to, child.name.slice() }).raise();
+                }
+                current = child.oid;
+            }
+        }
+
         /// A visible view or materialized view that reads relation `oid`.
         fn dependentViews(context: *const Context, oid: u32) bool {
             var slots: [K.relation_rows]usize = undefined;
@@ -22635,7 +22878,7 @@ pub fn Binder(comptime config: types.Config) type {
             target.collation = 0;
             if (target.data_type == .record or types.elementData(target.data_type) == .record) try userColumnType(context, &definition, &target);
             if (change.collation.state != .none) {
-                if (!collation.collatable(types.typeOfData(target.data_type))) return error.TypeMismatch;
+                if (!collation.collatable(types.typeOfData(target.data_type))) return notCollatable(context, types.typeOfData(target.data_type), identEnd(change.column));
                 const oid = try clauseCollation(context, change.collation);
                 target.collation = if (oid != collation.default_oid) oid else 0;
             }
@@ -23362,6 +23605,9 @@ pub fn Binder(comptime config: types.Config) type {
                     const to = toName(context, rename.to);
                     const position = alterColumn(out, from.slice()) orelse return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{from.slice()}).raise();
                     if (context.dialect == .postgres) try systemColumnConflict(context, to.slice());
+                    // renameatt_internal renames the descendants first: a
+                    // child's conflict is reported before the parent's.
+                    if (context.family_target == null and !alter.only) try renameChildConflict(context, entry.oid, to.slice());
                     if (alterColumn(out, to.slice()) != null) return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ to.slice(), out.name.slice() }).raise();
                     // A member inheriting the column also from outside the
                     // renamed family keeps it (renameatt_internal, 42P16).
@@ -25063,6 +25309,29 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// Distinct columns of the definition a parsed expression names.
+        /// The system columns (ctid, xmin, cmin, xmax, cmax, tableoid) an
+        /// expression names that no definition column shadows, as bits.
+        fn systemColumnsReferenced(context: *const Context, id: u16, columns: []const V.Column) u8 {
+            if (id == none) return 0;
+            const n = context.node(id);
+            var bits: u8 = 0;
+            if (n.kind == .column and !n.star) {
+                const name = toName(context, n.name);
+                if (definitionColumn(columns, name.slice()) == null) {
+                    for ([_][]const u8{ "ctid", "xmin", "cmin", "xmax", "cmax", "tableoid" }, 0..) |system, bit| {
+                        if (std.mem.eql(u8, name.slice(), system)) bits |= @as(u8, 1) << @intCast(bit);
+                    }
+                }
+            }
+            bits |= systemColumnsReferenced(context, n.a, columns);
+            bits |= systemColumnsReferenced(context, n.c, columns);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) bits |= systemColumnsReferenced(context, item, columns);
+            } else bits |= systemColumnsReferenced(context, n.b, columns);
+            return bits;
+        }
+
         fn referencedColumns(context: *const Context, id: u16, columns: []const V.Column, seen: *[config.columns]bool) void {
             if (id == none) return;
             const n = context.node(id);
@@ -25249,7 +25518,10 @@ pub fn Binder(comptime config: types.Config) type {
                             distinct += 1;
                             referenced = column;
                         };
-                        if (distinct == 1) {
+                        // pull_var_clause counts system columns too: with
+                        // one, the name has no column part.
+                        distinct += @popCount(systemColumnsReferenced(context, definition.node, columns));
+                        if (distinct == 1 and referenced != null) {
                             const column_name = columns[referenced.?].name.slice();
                             @memcpy(name2[0..column_name.len], column_name);
                             name2_len = column_name.len;
@@ -26529,6 +26801,9 @@ pub fn Binder(comptime config: types.Config) type {
                 else => {},
             }
             if (n.window != none) return failAt(context, error.WindowingError, start).message("window functions are not allowed in partition key expressions", .{}).raise();
+            // A built-in aggregate parses as a call (bound later).
+            if (n.kind == .function and n.name.len != 0 and P.builtinAggregateName(toName(context, n.name).slice()))
+                return failAt(context, error.GroupingError, start).message("aggregate functions are not allowed in partition key expressions", .{}).raise();
             if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
                 return failAt(context, error.UnsupportedStatement, start).message("set-returning functions are not allowed in partition key expressions", .{}).raise();
             var reads = try partitionExpressionWalk(context, n.a, start);

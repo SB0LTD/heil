@@ -5973,6 +5973,59 @@ pub fn Database(comptime config: Config) type {
             pool.limit_max = used.limit_max;
         }
 
+        /// createdb / dropdb against a store of one database: CREATE needs
+        /// CREATEDB (42501) and is otherwise 0A000; DROP finds no other
+        /// database (3D000, a NOTICE with IF EXISTS) and cannot drop the
+        /// open one (55006).
+        /// A statement that starts with CREATE, DROP or ALTER (its first
+        /// byte): only those are tried as database / access method
+        /// commands, so other statements pay nothing.
+        fn ddlLead(source: []const u8) bool {
+            for (source) |byte| switch (byte) {
+                ' ', '\t', '\n', '\r' => continue,
+                'c', 'C', 'd', 'D', 'a', 'A' => return true,
+                else => return false,
+            };
+            return false;
+        }
+
+        /// DROP ACCESS METHOD: the built-in methods are pinned (2BP01);
+        /// no other exists (42704, a NOTICE with IF EXISTS).
+        noinline fn dropAccessMethod(self: *Self, drop: P.DropAccessMethod, result: *Result) Error!void {
+            const name = drop.name.slice();
+            for (catalog_module.access_methods) |am| if (types.same(am.name, name))
+                return self.raiseWith(error.DependentObjects).message("cannot drop access method {s} because it is required by the database system", .{am.name}).raise();
+            if (!drop.if_exists) return self.raiseWith(error.UndefinedObject).message("access method \"{s}\" does not exist", .{name}).raise();
+            self.notice(.notice).message("access method \"{s}\" does not exist, skipping", .{name}).send();
+            result.clear(0);
+            result.command = .drop_access_method;
+        }
+
+        noinline fn databaseCommand(self: *Self, command: P.DatabaseCommand, result: *Result) Error!void {
+            const snap: Snapshot = .{ .csn = self.csn };
+            switch (command) {
+                .create => {
+                    if (!self.privilegedRole(snap) and self.actorFlags(snap) & CO.role_createdb == 0)
+                        return self.denied("permission denied to create database", .{});
+                    return error.UnsupportedStatement;
+                },
+                .drop => |drop| {
+                    const name = drop.name.slice();
+                    if (types.same(name, self.session.database))
+                        return self.raiseWith(error.ObjectInUse).message("cannot drop the currently open database", .{}).raise();
+                    if (self.catalog.databases) |provider| if (!provider.use_session_database_name) for (0..provider.capacity) |index| {
+                        const entry = provider.row(provider.context, index) orelse continue;
+                        if (types.same(entry.name, name)) return error.UnsupportedStatement;
+                    };
+                    if (!drop.if_exists) return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name}).raise();
+                    self.notice(.notice).message("database \"{s}\" does not exist, skipping", .{name}).send();
+                    result.clear(0);
+                    result.command = .drop_database;
+                },
+                .alter_owner => return error.UnsupportedStatement,
+            }
+        }
+
         fn takePreparsed(self: *Self, source: []const u8, options: parser_module.Options) ?*Preparsed {
             for (&self.preparsed) |*entry| {
                 const pre = entry.* orelse continue;
@@ -6000,6 +6053,12 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return error.NoActiveTransaction;
             const tx = &self.txs[slot];
             if (tx.prepared) return error.ObjectNotInPrerequisiteState;
+            // CREATE / DROP DATABASE the server's cluster did not take: this
+            // store holds one database.
+            if (options.mode == .standard and self.dialect == .postgres and !options.@"resume" and ddlLead(source)) {
+                if (P.parseDatabaseCommand(source, .{ .dialect = .postgres }) catch null) |command| return self.databaseCommand(command, result);
+                if (P.parseDropAccessMethod(source) catch null) |drop| return self.dropAccessMethod(drop, result);
+            }
             // Routine statements (B11 wave 3) have their own grammar.
             const routine = options.mode == .standard and R.classify(source) != null;
             // Parsed in place: a statement is as large as its largest
@@ -6434,7 +6493,7 @@ pub fn Database(comptime config: Config) type {
                     break :blk 0;
                 },
                 .drop_sequence => |index| blk: {
-                    if (self.seqs[index].owner != 0) return error.DependentObjects;
+                    if (self.seqs[index].owner != 0) return self.ownedSequenceDrop(index, snap);
                     try self.dropSequence(slot, index, snap);
                     break :blk 0;
                 },
@@ -9118,7 +9177,11 @@ pub fn Database(comptime config: Config) type {
                 .public => CO.public_role,
                 .current_user, .current_role => self.session.role,
                 .session_user => self.session.session_role,
-                .name => self.catalog_objects.roleByName(objectName(source, grantee.name).slice(), snap) orelse error.UndefinedObject,
+                .name => self.catalog_objects.roleByName(objectName(source, grantee.name).slice(), snap) orelse {
+                    // get_role_oid (42704).
+                    const mutable: *Self = @constCast(self);
+                    return mutable.raiseWith(error.UndefinedObject).message("role \"{s}\" does not exist", .{objectName(source, grantee.name).slice()}).raise();
+                },
             };
         }
 
@@ -9447,7 +9510,7 @@ pub fn Database(comptime config: Config) type {
                     const snap = if (write) current else visible;
                     const object = try self.largeObjectAt(args.oid, snap);
                     const wanted = CO.priv_select | if (write) CO.priv_update else 0;
-                    if (self.largeObjectPrivileges(object, self.session.role, snap) & wanted != wanted) return error.InsufficientPrivilege;
+                    if (self.largeObjectPrivileges(object, self.session.role, snap) & wanted != wanted) return self.denied("permission denied for large object {d}", .{args.oid});
                     return .{ .int4 = try tx.large_objects.open(.{
                         .oid = args.oid, .depth = tx.userSavepoints(),
                         .opened_cid = original_snap.cid, .snapshot = if (write) null else snap,
@@ -9468,7 +9531,8 @@ pub fn Database(comptime config: Config) type {
                 },
                 .write => |args| {
                     const desc = try tx.large_objects.find(args.fd);
-                    if (desc.snapshot != null) return error.ObjectNotInPrerequisiteState;
+                    // lo_write (be-fsstubs.c, 55000).
+                    if (desc.snapshot != null) return self.raiseWith(error.ObjectNotInPrerequisiteState).message("large object descriptor {d} was not opened for writing", .{args.fd}).raise();
                     const count = try args.bytes.length();
                     if (count > 0x7fff_ffff) return error.ProgramLimitExceeded;
                     var mutation_snap = original_snap;
@@ -9507,7 +9571,7 @@ pub fn Database(comptime config: Config) type {
                     if (args.offset < 0 or args.offset > large_object_pages.max_size) return error.InvalidParameterValue;
                     if (args.count) |count| if (count < 0) return error.InvalidParameterValue;
                     const object = try self.largeObjectAt(args.oid, visible);
-                    if (self.largeObjectPrivileges(object, self.session.role, visible) & CO.priv_select == 0) return error.InsufficientPrivilege;
+                    if (self.largeObjectPrivileges(object, self.session.role, visible) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{args.oid});
                     return .{ .bytes = try self.readLargeObject(args.oid, object.largeObjectLength(), @intCast(args.offset),
                         if (args.count) |count| @intCast(count) else null, output, visible) };
                 },
@@ -9637,7 +9701,7 @@ pub fn Database(comptime config: Config) type {
             const key: O.Object = .{ .kind = .large_object, .target = oid };
             const index = self.catalog_objects.findKey(&key, snap) orelse return error.UndefinedObject;
             const object = &self.catalog_objects.items[index];
-            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return error.InsufficientPrivilege;
+            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{oid});
             const at: u64 = @intCast(offset);
             const length = object.largeObjectLength();
             const count = if (requested) |limit| @min(length -| at, limit) else length -| at;
@@ -9664,7 +9728,8 @@ pub fn Database(comptime config: Config) type {
                     entry.flags & CO.priv_execute == 0 or !O.visible(entry, current)) continue;
                 if (entry.grantee == CO.public_role or self.catalog_objects.memberOf(self.session.role, entry.grantee, true, current)) return;
             }
-            return error.InsufficientPrivilege;
+            // aclcheck_error(OBJECT_FUNCTION): 765 is lo_export.
+            return self.denied("permission denied for function {s}", .{if (function == 765) "lo_export" else "lo_import"});
         }
 
         const file_chunk_bytes = 8 * large_object_pages.page_bytes;
@@ -9724,7 +9789,7 @@ pub fn Database(comptime config: Config) type {
 
         fn exportLargeObject(self: *Self, files: LargeObjectFiles, oid: u32, path: []const u8, snap: Snapshot) Error!u32 {
             const object = try self.largeObjectAt(oid, snap);
-            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return error.InsufficientPrivilege;
+            if (self.largeObjectPrivileges(object, self.session.role, snap) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{oid});
             const length = object.largeObjectLength();
             const file = try files.open(path, true);
             var closed = false;
@@ -9832,7 +9897,7 @@ pub fn Database(comptime config: Config) type {
             }
 
             const index = (try self.lockLargeObject(slot, oid, snap)) orelse return error.UndefinedObject;
-            if (!self.ownsLargeObject(self.catalog_objects.items[index].owner, snap)) return error.InsufficientPrivilege;
+            if (!self.ownsLargeObject(self.catalog_objects.items[index].owner, snap)) return self.denied("must be owner of large object {d}", .{oid});
             try self.unlinkLargeObject(slot, index, snap, original_snap);
             return 1;
         }
@@ -10461,9 +10526,14 @@ pub fn Database(comptime config: Config) type {
             }).send();
         }
 
+        /// ExecuteGrantStmt: GRANTED BY names only the current user (0A000).
+        noinline fn grantorNotCurrent(self: *Self) Error {
+            return self.raiseWith(error.UnsupportedStatement).message("grantor must be current user", .{}).raise();
+        }
+
         fn grantLargeObjects(self: *Self, slot: u16, source: []const u8, grant: *const CO.Grant, revoke: bool, snap: Snapshot) Error!void {
             if (grant.grantor) |specified| {
-                if (try self.objectRole(source, specified, snap) != self.session.role) return error.UnsupportedStatement;
+                if (try self.objectRole(source, specified, snap) != self.session.role) return self.grantorNotCurrent();
             }
             var grantees: [CO.list_capacity]u32 = undefined;
             var count: usize = 0;
@@ -10481,6 +10551,20 @@ pub fn Database(comptime config: Config) type {
                 grantees[count] = role;
                 count += 1;
             }
+            const invalid = grant.privileges & ~CO.large_object_privileges;
+            if (invalid != 0) {
+                const names = [_]struct { bit: u32, name: []const u8 }{
+                    .{ .bit = CO.priv_insert, .name = "INSERT" },         .{ .bit = CO.priv_delete, .name = "DELETE" },
+                    .{ .bit = CO.priv_truncate, .name = "TRUNCATE" },     .{ .bit = CO.priv_references, .name = "REFERENCES" },
+                    .{ .bit = CO.priv_trigger, .name = "TRIGGER" },       .{ .bit = CO.priv_maintain, .name = "MAINTAIN" },
+                    .{ .bit = CO.priv_execute, .name = "EXECUTE" },       .{ .bit = CO.priv_schema_usage, .name = "USAGE" },
+                    .{ .bit = CO.priv_schema_create, .name = "CREATE" }, .{ .bit = CO.priv_temporary, .name = "TEMPORARY" },
+                    .{ .bit = CO.priv_connect, .name = "CONNECT" },
+                };
+                for (names) |entry| if (invalid & entry.bit != 0)
+                    return self.raiseWith(error.InvalidGrantOperation).message("invalid privilege type {s} for large object", .{entry.name}).raise();
+                return error.InvalidGrantOperation;
+            }
             return self.grantLargeObjectsTo(slot, grant, grantees[0..count], revoke, snap);
         }
 
@@ -10489,7 +10573,7 @@ pub fn Database(comptime config: Config) type {
             const count = grantees.len;
             for (grant.large_objects[0..grant.large_object_count], 0..) |oid, position| {
                 if (std.mem.indexOfScalar(u32, grant.large_objects[0..position], oid) != null) continue;
-                const index = (try self.lockLargeObject(slot, oid, snap)) orelse return error.UndefinedObject;
+                const index = (try self.lockLargeObject(slot, oid, snap)) orelse return self.raiseWith(error.UndefinedObject).message("large object {d} does not exist", .{oid}).raise();
                 var object = self.catalog_objects.items[index];
                 var edges: [O.capacity + CO.list_capacity]LoAcl.Edge = undefined;
                 var support: [edges.len]LoAcl.Graph.State = undefined;
@@ -12047,7 +12131,15 @@ pub fn Database(comptime config: Config) type {
         /// USAGE on a type a statement uses for a column, a routine
         /// argument or result, or a cast (aclcheck_error_type: 42501).
         fn needTypeUsage(self: *const Self, oid: u32, snap: Snapshot) Error!void {
-            if (!self.typeUsable(oid, self.session.role, snap)) return error.InsufficientPrivilege;
+            if (!self.typeUsable(oid, self.session.role, snap)) return self.typeDenied(oid);
+        }
+
+        /// aclcheck_error_type: "permission denied for type T" (42501).
+        noinline fn typeDenied(self: *const Self, oid: u32) Error {
+            var buffer: [type_text_bytes]u8 = undefined;
+            const len = (postgresTypeName(@ptrCast(@constCast(self)), oid, &buffer) catch null) orelse 0;
+            if (len == 0) return error.InsufficientPrivilege;
+            return self.denied("permission denied for type {s}", .{buffer[0..len]});
         }
 
         /// A composite, domain or enum column's type needs USAGE
@@ -13000,6 +13092,31 @@ pub fn Database(comptime config: Config) type {
             return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{self.operatorSignatureText(&signature.op, left, right, &buffer)}).raise();
         }
 
+        /// does_not_exist_skipping for OBJECT_OPERATOR: a missing schema of
+        /// the operator, then of each argument type, or a missing argument
+        /// type is its own NOTICE (true when one was sent).
+        fn operatorSkipNotice(self: *Self, item: *const R.OperatorSignature, snap: Snapshot) Error!bool {
+            if (item.op.has_schema and (try self.namespaceForUsage(self.session.role, item.op.schema.slice(), snap)) == null) {
+                self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{item.op.schema.slice()}).send();
+                return true;
+            }
+            for ([_]*const R.Arg{ &item.left, &item.right }, [_]bool{ item.left_none, item.right_none }) |arg, none_arg| {
+                if (none_arg or !arg.user_type.named()) continue;
+                const user = &arg.user_type;
+                if (user.has_schema and (try self.namespaceForUsage(self.session.role, user.schema.slice(), snap)) == null) {
+                    self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{user.schema.slice()}).send();
+                    return true;
+                }
+                if ((self.signatureUserOid(user, snap, false) catch null) != null) continue;
+                if (!user.has_schema or types.same(user.schema.slice(), "pg_catalog")) if (types.typeByCatalogName(user.name.slice()) != null) continue;
+                if (user.has_schema) {
+                    self.notice(.notice).message("type \"{s}.{s}{s}\" does not exist, skipping", .{ user.schema.slice(), user.name.slice(), if (user.array) "[]" else "" }).send();
+                } else self.notice(.notice).message("type \"{s}{s}\" does not exist, skipping", .{ user.name.slice(), if (user.array) "[]" else "" }).send();
+                return true;
+            }
+            return false;
+        }
+
         /// DROP OPERATOR [IF EXISTS] sig [, ...] (RemoveOperatorById clears
         /// the commutator's and negator's links to it).
         noinline fn dropOperator(self: *Self, slot: u16, drop: *const R.DropOperator, snap: Snapshot) Error!void {
@@ -13009,6 +13126,7 @@ pub fn Database(comptime config: Config) type {
             var found: [4]?usize = @splat(null);
             var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
             for (drop.items[0..drop.count], 0..) |*item, at| {
+                if (drop.if_exists and try self.operatorSkipNotice(item, snap)) continue;
                 const named = (try self.operatorWithArgs(item, drop.if_exists, latest)) orelse {
                     self.notice(.notice).message("operator {s} does not exist, skipping", .{operatorNameText(&item.op, &buffer)}).send();
                     continue;
@@ -13376,7 +13494,7 @@ pub fn Database(comptime config: Config) type {
             if (existing) |index| {
                 const old = &self.objects.routines[index];
                 if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("function \"{s}\" already exists with same argument types", .{name}).raise();
-                if (!self.ownsRoutine(old, snap)) return error.InsufficientPrivilege;
+                if (!self.ownsRoutine(old, snap)) return self.routineOwnerDenied(old);
                 if (old.kind != 'a') return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
                 if (old.return_oid != built.return_oid) {
                     var drop_text: [2 * type_text_bytes]u8 = undefined;
@@ -17568,14 +17686,24 @@ pub fn Database(comptime config: Config) type {
             for (spec.roles[0..spec.count]) |name| {
                 const role = try self.objectRole(source, name, latest);
                 if (role == CO.public_role) return error.UndefinedObject;
-                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) return error.InsufficientPrivilege;
+                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) {
+                    // DropOwnedObjects / ReassignOwnedObjects (42501).
+                    const verb = if (drop) "drop" else "reassign";
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to {s} objects", .{verb})
+                        .detail("Only roles with privileges of role \"{s}\" may {s} objects owned by it.", .{ self.catalog_objects.roleName(role, latest) orelse "", verb }).raise();
+                }
                 try self.checkLargeAclRole(slot, role, snap);
                 if (std.mem.indexOfScalar(u32, out[0..count], role) != null) continue;
                 out[count] = role;
                 count += 1;
             }
-            _ = drop;
-            for (out[0..count]) |role| if (role == CO.bootstrap_role or CO.predefinedRole(role)) return error.DependentObjects;
+            for (out[0..count]) |role| {
+                if (role != CO.bootstrap_role and !CO.predefinedRole(role)) continue;
+                // shdepDropOwned / shdepReassignOwned (2BP01).
+                const role_name = self.catalog_objects.roleName(role, latest) orelse "";
+                if (drop) return self.raiseWith(error.DependentObjects).message("cannot drop objects owned by {s} because they are required by the database system", .{role_name}).raise();
+                return self.raiseWith(error.DependentObjects).message("cannot reassign ownership of objects owned by {s} because they are required by the database system", .{role_name}).raise();
+            }
             return out[0..count];
         }
 
@@ -18156,7 +18284,14 @@ pub fn Database(comptime config: Config) type {
             const explicit: ?u32 = if (grant.grantor) |grantor| try self.objectRole(source, grantor, latest) else null;
             if (explicit) |grantor| {
                 if (grantor == CO.public_role) return error.UndefinedObject;
-                if (!superuser and !self.catalog_objects.memberOf(actor, grantor, true, latest)) return error.InsufficientPrivilege;
+                // check_role_grantor (42501).
+                if (!superuser and !self.catalog_objects.memberOf(actor, grantor, true, latest)) {
+                    const grantor_name = self.catalog_objects.roleName(grantor, latest) orelse "";
+                    if (revoke) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to revoke privileges granted by role \"{s}\"", .{grantor_name})
+                        .detail("Only roles with privileges of role \"{s}\" may revoke privileges granted by this role.", .{grantor_name}).raise();
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to grant privileges as role \"{s}\"", .{grantor_name})
+                        .detail("Only roles with privileges of role \"{s}\" may grant privileges as this role.", .{grantor_name}).raise();
+                }
             }
             var groups: [CO.list_capacity]u32 = undefined;
             var grantors: [CO.list_capacity]u32 = undefined;
@@ -18171,7 +18306,12 @@ pub fn Database(comptime config: Config) type {
                 groups[index] = group;
                 if (!superuser and self.catalog_objects.superuser(group, latest)) return error.InsufficientPrivilege;
                 grantors[index] = if (explicit) |grantor| blk: {
-                    if (!revoke and grantor != CO.bootstrap_role and self.bestAdmin(grantor, group, latest) != grantor) return error.InsufficientPrivilege;
+                    if (!revoke and grantor != CO.bootstrap_role and self.bestAdmin(grantor, group, latest) != grantor) {
+                        const grantor_name = self.catalog_objects.roleName(grantor, latest) orelse "";
+                        const group_name = self.catalog_objects.roleName(group, latest) orelse "";
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to grant privileges as role \"{s}\"", .{grantor_name})
+                            .detail("The grantor must have the ADMIN option on role \"{s}\".", .{group_name}).raise();
+                    }
                     break :blk grantor;
                 } else if (superuser) CO.bootstrap_role else self.bestAdmin(actor, group, latest) orelse {
                     // check_role_membership_authorization / AlterRole.
@@ -18658,7 +18798,7 @@ pub fn Database(comptime config: Config) type {
             var latest = snap;
             latest.csn = self.csn;
             if (grant.grantor) |grantor| {
-                if (try self.objectRole(source, grantor, latest) != self.session.role) return error.UnsupportedStatement;
+                if (try self.objectRole(source, grantor, latest) != self.session.role) return self.grantorNotCurrent();
             }
             var targets: [CO.list_capacity]GrantTarget = undefined;
             var namespaces: [CO.list_capacity]u32 = undefined;
@@ -18676,7 +18816,12 @@ pub fn Database(comptime config: Config) type {
                 },
                 .language => {
                     if (name.has_schema) return error.Syntax;
-                    targets[index] = .{ .language = try languageOid(objectName(source, name.name).slice(), true) };
+                    const language = objectName(source, name.name).slice();
+                    // ExecGrant_Language: internal and c are untrusted (42809).
+                    if (types.same(language, "internal") or types.same(language, "c"))
+                        return self.raiseWith(error.WrongObjectType).message("language \"{s}\" is not trusted", .{language})
+                            .detail("GRANT and REVOKE are not allowed on untrusted languages, because only superusers can use untrusted languages.", .{}).raise();
+                    targets[index] = .{ .language = try languageOid(language, true) };
                 },
                 .all_tables, .all_sequences => {
                     if (name.has_schema) return error.Syntax;
@@ -18785,10 +18930,20 @@ pub fn Database(comptime config: Config) type {
             const namespace = try self.typeNamespace(source, name, snap);
             for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
                 const index = self.catalog_objects.byName(kind, namespace, wanted.slice(), snap) orelse continue;
-                if (domain and kind != .domain) return error.WrongObjectType;
+                // objectNamesToOids (42809).
+                if (domain and kind != .domain) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a domain", .{wanted.slice()}).raise();
                 return index;
             }
-            return error.UndefinedObject;
+            // A user type's array (`_name`): ExecGrant_Type_check (0LP01).
+            if (wanted.slice().len > 1 and wanted.slice()[0] == '_') {
+                for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
+                    if (self.catalog_objects.byName(kind, namespace, wanted.slice()[1..], snap) == null) continue;
+                    if (domain) return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a domain", .{wanted.slice()}).raise();
+                    return self.raiseWith(error.InvalidGrantOperation).message("cannot set privileges of array types", .{})
+                        .hint("Set the privileges of the element type instead.", .{}).raise();
+                }
+            }
+            return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{wanted.slice()}).raise();
         }
 
         /// pg_aclmask's ANY test of restrict_and_check_grant: the grantor
@@ -18803,12 +18958,17 @@ pub fn Database(comptime config: Config) type {
         /// would pick, the restriction to its grant options with warnings,
         /// then the change for every grantee. Returns false when nothing
         /// was asked (no privileges).
-        fn changeAcl(self: *Self, acl: *AclRules.Acl, grant: *const CO.Grant, privileges: u32, all: u32, all_privileges: bool, grantees: []const u32, revoke: bool, owner: u32, grantor_acl: *const AclRules.Acl, extra: u32, name: []const u8, column: ?[]const u8, latest: Snapshot) Error!void {
+        fn changeAcl(self: *Self, acl: *AclRules.Acl, grant: *const CO.Grant, privileges: u32, all: u32, all_privileges: bool, grantees: []const u32, revoke: bool, owner: u32, grantor_acl: *const AclRules.Acl, extra: u32, noun: []const u8, name: []const u8, column: ?[]const u8, latest: Snapshot) Error!void {
             const superuser = self.catalog_objects.superuser(self.session.role, latest);
             const roles = self.inheritedRoles(self.session.role, latest);
             const grantor = AclRules.selectBestGrantor(grantor_acl, roles, privileges, owner, superuser);
-            const restricted = try AclRules.restrictAndCheck(!revoke, grantor.options, all_privileges, privileges,
-                self.grantorHolds(grantor_acl, grantor.role, owner, all, extra, latest));
+            const restricted = AclRules.restrictAndCheck(!revoke, grantor.options, all_privileges, privileges,
+                self.grantorHolds(grantor_acl, grantor.role, owner, all, extra, latest)) catch |err| {
+                // restrict_and_check_grant: aclcheck_error(ACLCHECK_NO_PRIV).
+                if (err != error.InsufficientPrivilege) return err;
+                if (column) |column_name| return self.denied("permission denied for column \"{s}\" of relation \"{s}\"", .{ column_name, name });
+                return self.denied("permission denied for {s} {s}", .{ noun, name });
+            };
             self.grantWarning(restricted.warning, name, column);
             var scratch: AclRules.Scratch = .{ .copy = .{ .items = &self.privilege_scratch.copy }, .pending = &self.privilege_scratch.pending };
             for (grantees) |grantee| {
@@ -18837,7 +18997,7 @@ pub fn Database(comptime config: Config) type {
             if (privileges != 0) {
                 var acl: AclRules.Acl = .{ .items = &scratch.work };
                 try acl.copyFrom(&relation);
-                try self.changeAcl(&acl, grant, privileges, CO.table_privileges, grant.all_privileges, grantees, revoke, owner, &relation, extra, table.name.slice(), null, latest);
+                try self.changeAcl(&acl, grant, privileges, CO.table_privileges, grant.all_privileges, grantees, revoke, owner, &relation, extra, relationKindName(table.relkind), table.name.slice(), null, latest);
                 try self.storeAcl(slot, &acl, .acl, oid, owner, snap, latest);
             }
             const implied = if (revoke) privileges & CO.column_privileges else 0;
@@ -18889,7 +19049,7 @@ pub fn Database(comptime config: Config) type {
             var merged: AclRules.Acl = .{ .items = &scratch.merged };
             try merged.copyFrom(relation);
             for (acl.entries()) |entry| _ = try merged.append(entry);
-            try self.changeAcl(&acl, grant, privileges, CO.column_privileges, privileges == CO.column_privileges, grantees, revoke, owner, &merged, extra & CO.column_privileges, table_name, column_name, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.column_privileges, privileges == CO.column_privileges, grantees, revoke, owner, &merged, extra & CO.column_privileges, "column", table_name, column_name, latest);
             numberAcl(&acl);
             for (scratch.columns[0..scratch.column_count]) |*state| {
                 state.bytes[2 * column] = 0;
@@ -18994,7 +19154,7 @@ pub fn Database(comptime config: Config) type {
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
             const extra = self.catalog_objects.predefinedPrivileges(self.session.role, latest) & CO.priv_select;
-            try self.changeAcl(&acl, grant, privileges, CO.sequence_privileges, grant.all_privileges, grantees, revoke, owner, &before, extra, seq.name.slice(), null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.sequence_privileges, grant.all_privileges, grantees, revoke, owner, &before, extra, "sequence", seq.name.slice(), null, latest);
             try self.storeAcl(slot, &acl, .sequence_acl, seq.oid, owner, snap, latest);
         }
 
@@ -19011,7 +19171,7 @@ pub fn Database(comptime config: Config) type {
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
             const extra = self.catalog_objects.predefinedPrivileges(self.session.role, latest) & CO.priv_usage;
-            try self.changeAcl(&acl, grant, privileges, CO.schema_privileges, grant.all_privileges, grantees, revoke, owner, &before, extra, name, null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.schema_privileges, grant.all_privileges, grantees, revoke, owner, &before, extra, "schema", name, null, latest);
             try self.storeAcl(slot, &acl, .schema_acl, namespace, owner, snap, latest);
         }
 
@@ -19044,7 +19204,7 @@ pub fn Database(comptime config: Config) type {
             try self.loadAcl(&acl, .database_acl, CO.database_target, CO.database_owner, latest);
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
-            try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, CO.database_owner, &before, 0, self.session.database, null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.database_privileges, grant.all_privileges, grantees, revoke, CO.database_owner, &before, 0, "database", self.session.database, null, latest);
             try self.storeAcl(slot, &acl, .database_acl, CO.database_target, CO.database_owner, snap, latest);
         }
 
@@ -19073,7 +19233,7 @@ pub fn Database(comptime config: Config) type {
             try self.loadAcl(&acl, .database_acl, oid, CO.bootstrap_role, latest);
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
-            try self.changeAcl(&acl, grant, privileges, CO.priv_usage, grant.all_privileges, grantees, revoke, CO.bootstrap_role, &before, 0, languageName(oid), null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.priv_usage, grant.all_privileges, grantees, revoke, CO.bootstrap_role, &before, 0, "language", languageName(oid), null, latest);
             try self.storeAcl(slot, &acl, .database_acl, oid, CO.bootstrap_role, snap, latest);
         }
 
@@ -19102,7 +19262,7 @@ pub fn Database(comptime config: Config) type {
             try self.loadAcl(&acl, .type_acl, object.oid, object.owner, latest);
             var before: AclRules.Acl = .{ .items = &scratch.relation };
             try before.copyFrom(&acl);
-            try self.changeAcl(&acl, grant, privileges, CO.type_privileges, grant.all_privileges, grantees, revoke, object.owner, &before, 0, object.name.slice(), null, latest);
+            try self.changeAcl(&acl, grant, privileges, CO.type_privileges, grant.all_privileges, grantees, revoke, object.owner, &before, 0, if (object.kind == .domain) "domain" else "type", object.name.slice(), null, latest);
             try self.storeAcl(slot, &acl, .type_acl, object.oid, object.owner, snap, latest);
         }
 
@@ -19488,23 +19648,25 @@ pub fn Database(comptime config: Config) type {
                         else => true,
                     };
                     if (!kind_ok) return error.WrongObjectType;
-                    if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
                     key.grantee = CO.class_relation;
                     key.target = table.oid;
+                    // get_object_address finds the column before
+                    // check_object_ownership (42703 first).
                     if (comment.target == .column) {
                         const column_name = objectName(source, comment.column);
                         var position: ?usize = null;
                         for (table.columns[0..table.column_count], 0..) |*column, index| {
                             if (types.same(column.name.slice(), column_name.slice())) position = index;
                         }
-                        key.sub = @intCast((position orelse return error.ColumnNotFound) + 1);
+                        key.sub = @intCast((position orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column_name.slice(), table.name.slice() }).raise()) + 1);
                     }
+                    if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
                 },
                 .sequence => {
                     const schema_name = if (comment.object.has_schema) objectName(source, comment.object.schema) else Name{};
-                    const namespace = (try self.relationNamespace(self.session.role, if (comment.object.has_schema) schema_name.slice() else null, objectName(source, comment.object.name).slice(), snap)) orelse return error.TableNotFound;
-                    const found = self.catalog.findIn(namespace, objectName(source, comment.object.name).slice(), snap) orelse return error.TableNotFound;
-                    if (found.kind != 'S') return error.WrongObjectType;
+                    const namespace = (try self.relationNamespace(self.session.role, if (comment.object.has_schema) schema_name.slice() else null, objectName(source, comment.object.name).slice(), snap)) orelse return self.commentMissingRelation(source, comment.object);
+                    const found = self.catalog.findIn(namespace, objectName(source, comment.object.name).slice(), snap) orelse return self.commentMissingRelation(source, comment.object);
+                    if (found.kind != 'S') return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a sequence", .{objectName(source, comment.object.name).slice()}).raise();
                     if (!privileged) return error.InsufficientPrivilege;
                     key.grantee = CO.class_relation;
                     key.target = self.seqs[found.slot].oid;
@@ -20856,6 +21018,23 @@ pub fn Database(comptime config: Config) type {
         /// convert_any_priv_string: privilege names separated by commas (any
         /// case, blanks around each ignored), each optionally WITH GRANT
         /// OPTION (pg_has_role: also WITH ADMIN OPTION); 22023 otherwise.
+        /// convert_any_priv_string: an unknown privilege word is
+        /// "unrecognized privilege type: \"x\"" (22023).
+        noinline fn privilegeTextReported(self: *Self, text: []const u8, names: []const []const u8, bits: []const u32, admin: bool) Error!PrivilegeMode {
+            return privilegeText(text, names, bits, admin) catch |err| {
+                if (err != error.InvalidParameterValue) return err;
+                var rest = text;
+                while (true) {
+                    const comma = std.mem.indexOfScalar(u8, rest, ',');
+                    const chunk = std.mem.trim(u8, if (comma) |at| rest[0..at] else rest, " \t\n\r\x0b\x0c");
+                    _ = privilegeText(chunk, names, bits, admin) catch
+                        return self.raiseWith(err).message("unrecognized privilege type: \"{s}\"", .{chunk}).raise();
+                    rest = rest[(comma orelse break) + 1 ..];
+                }
+                return err;
+            };
+        }
+
         fn privilegeText(text: []const u8, names: []const []const u8, bits: []const u32, admin: bool) Error!PrivilegeMode {
             var mode: PrivilegeMode = .{};
             var rest = text;
@@ -20934,7 +21113,7 @@ pub fn Database(comptime config: Config) type {
             const all: u32 = ~@as(u32, 0);
             switch (request.inquiry) {
                 .function => {
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"EXECUTE"}, &[_]u32{CO.priv_execute}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"EXECUTE"}, &[_]u32{CO.priv_execute}, false);
                     const found_function = (try self.inquiryFunction(request.object, snap)) orelse return null;
                     return switch (found_function) {
                         .routine => |index| blk: {
@@ -20957,7 +21136,7 @@ pub fn Database(comptime config: Config) type {
                     };
                 },
                 .language => {
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
                     const oid: u32 = switch (request.object) {
                         .none => return null,
                         .name => |name| try languageOid(name, false),
@@ -20971,7 +21150,7 @@ pub fn Database(comptime config: Config) type {
                 .tablespace => {
                     // pg_default and pg_global: acldefault grants the owner
                     // (the bootstrap superuser) CREATE only.
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"CREATE"}, &[_]u32{CO.priv_create}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"CREATE"}, &[_]u32{CO.priv_create}, false);
                     switch (request.object) {
                         .none => return null,
                         .name => |name| if (!types.same(name, "pg_default") and !types.same(name, "pg_global")) return error.UndefinedObject,
@@ -20983,7 +21162,7 @@ pub fn Database(comptime config: Config) type {
                 .foreign_data_wrapper, .server => {
                     // No USAGE grants exist on wrappers and servers here:
                     // their owners (and superusers) hold USAGE.
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
                     const kind: CO.Kind = if (request.inquiry == .server) .server else .fdw;
                     const index: usize = switch (request.object) {
                         .none => return null,
@@ -20996,12 +21175,12 @@ pub fn Database(comptime config: Config) type {
                 .parameter => {
                     // pg_parameter_acl holds no grants here (GRANT ... ON
                     // PARAMETER is not supported): superusers only.
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{ "SET", "ALTER SYSTEM" }, &[_]u32{ CO.priv_set, CO.priv_alter_system }, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{ "SET", "ALTER SYSTEM" }, &[_]u32{ CO.priv_set, CO.priv_alter_system }, false);
                     if (request.object == .none) return null;
                     return privilegeGranted(mode, if (superuser) all else 0, if (superuser) all else 0);
                 },
                 .large_object => {
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{ "SELECT", "UPDATE" }, &[_]u32{ CO.priv_select, CO.priv_update }, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{ "SELECT", "UPDATE" }, &[_]u32{ CO.priv_select, CO.priv_update }, false);
                     const oid: u32 = switch (request.object) {
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
                         else => return null,
@@ -21342,7 +21521,7 @@ pub fn Database(comptime config: Config) type {
             const oid: u32 = switch (subject) {
                 .none => return null,
                 .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
-                .name => |name| @intCast(try self.regclassOid(name, true)),
+                .name => |name| @intCast(self.regclassOid(name, true) catch |err| return if (err == error.TableNotFound) @constCast(self).regclassMissing(name) else err),
             };
             if (self.visibleTableSlot(oid, self.seq_snap)) |slot| return .{ .table = slot };
             for (&self.seqs, 0..) |*seq, slot| if (seq.live and seq.oid == oid and seq.dead_csn == 0) return .{ .sequence = slot };
@@ -21381,14 +21560,14 @@ pub fn Database(comptime config: Config) type {
                     const relation: u32 = switch (request.object) {
                         .none => return null,
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return false else @intCast(value),
-                        .name => |name| @intCast(try self.regclassOid(name, true)),
+                        .name => |name| @intCast(self.regclassOid(name, true) catch |err| return if (err == error.TableNotFound) @constCast(self).regclassMissing(name) else err),
                     };
                     return self.catalog_objects.rowSecurity(role, relation, snap);
                 },
                 .table, .column, .any_column => {
                     const relation = (try self.inquiryRelation(request.object)) orelse return null;
                     if (request.inquiry == .table) {
-                        const mode = try privilegeText(request.privileges, &table_privilege_names, &table_privilege_bits, false);
+                        const mode = try self.privilegeTextReported(request.privileges, &table_privilege_names, &table_privilege_bits, false);
                         return switch (relation) {
                             .table => |slot| privilegeGranted(mode, self.catalog_objects.tablePrivilegeMask(role, self.tables[slot].oid, snap),
                                 self.objectOptions(.acl, self.tables[slot].oid, self.catalog_objects.owner(self.tables[slot].oid, snap), role, snap)),
@@ -21397,7 +21576,7 @@ pub fn Database(comptime config: Config) type {
                             .catalog => privilegeGranted(mode, if (superuser or role == CO.bootstrap_role) CO.table_privileges else CO.priv_select, if (superuser) CO.table_privileges else 0),
                         };
                     }
-                    const mode = try privilegeText(request.privileges, &column_privilege_names, &column_privilege_bits, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &column_privilege_names, &column_privilege_bits, false);
                     const slot = switch (relation) {
                         .table => |slot| slot,
                         else => return privilegeGranted(mode, if (superuser) CO.column_privileges else CO.priv_select, if (superuser) CO.column_privileges else 0),
@@ -21423,16 +21602,28 @@ pub fn Database(comptime config: Config) type {
                         table_options | self.columnOptions(table.oid, column, role, snap));
                 },
                 .sequence => {
-                    const mode = try privilegeText(request.privileges, &sequence_privilege_names, &sequence_privilege_bits, false);
-                    const relation = (try self.inquiryRelation(request.object)) orelse return null;
-                    const slot = switch (relation) {
+                    // has_sequence_privilege_*: a name is looked up before
+                    // the privilege string; a non-sequence is 42809.
+                    const relation = if (request.object == .name) try self.inquiryRelation(request.object) else null;
+                    const mode = try self.privilegeTextReported(request.privileges, &sequence_privilege_names, &sequence_privilege_bits, false);
+                    const found = relation orelse (try self.inquiryRelation(request.object)) orelse return null;
+                    const slot = switch (found) {
                         .sequence => |slot| slot,
-                        else => return error.WrongObjectType,
+                        else => {
+                            const shown = switch (request.object) {
+                                .name => |name| name,
+                                else => switch (found) {
+                                    .table => |table_slot| self.tables[table_slot].name.slice(),
+                                    else => "",
+                                },
+                            };
+                            return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a sequence", .{shown}).raise();
+                        },
                     };
                     return privilegeGranted(mode, self.sequencePrivileges(slot, role, snap), self.objectOptions(.sequence_acl, self.seqs[slot].oid, self.sequenceOwner(slot, snap), role, snap));
                 },
                 .schema => {
-                    const mode = try privilegeText(request.privileges, &schema_privilege_names, &schema_privilege_bits, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &schema_privilege_names, &schema_privilege_bits, false);
                     const namespace: u32 = switch (request.object) {
                         .none => return null,
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
@@ -21455,7 +21646,7 @@ pub fn Database(comptime config: Config) type {
                     return null;
                 },
                 .type_usage => {
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
                     const found: ?usize = switch (request.object) {
                         .none => return null,
                         .oid => |value| blk: {
@@ -21484,7 +21675,7 @@ pub fn Database(comptime config: Config) type {
                         self.objectOptions(.type_acl, object.oid, object.owner, role, snap));
                 },
                 .database => {
-                    const mode = try privilegeText(request.privileges, &database_privilege_names, &database_privilege_bits, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &database_privilege_names, &database_privilege_bits, false);
                     const found = (try self.inquiryDatabase(request.object)) orelse return null;
                     if (found.current) return privilegeGranted(mode, self.databasePrivileges(role, snap),
                         self.objectOptions(.database_acl, CO.database_target, CO.database_owner, role, snap));
@@ -21495,7 +21686,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .function, .language, .foreign_data_wrapper, .server, .tablespace, .parameter, .large_object => return self.otherPrivilegeInquiry(request, role, superuser, snap),
                 .role => {
-                    const mode = try privilegeText(request.privileges, &role_privilege_names, &role_privilege_bits, true);
+                    const mode = try self.privilegeTextReported(request.privileges, &role_privilege_names, &role_privilege_bits, true);
                     const group: u32 = switch (request.object) {
                         .none => return null,
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
@@ -23193,6 +23384,26 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             return error.UndefinedSchema;
+        }
+
+        /// DROP SEQUENCE of a sequence a column owns (findDependentObjects /
+        /// reportDependentObjects): an identity column requires it; a
+        /// serial column's default depends on it.
+        noinline fn ownedSequenceDrop(self: *Self, index: usize, snap: Snapshot) Error {
+            const seq = &self.seqs[index];
+            if (self.dialect != .postgres) return error.DependentObjects;
+            const origin = self.visibleTableSlot(seq.owner, snap) orelse return error.DependentObjects;
+            const table = &self.tables[origin];
+            if (seq.owner_column >= table.column_count) return error.DependentObjects;
+            const column = table.columns[seq.owner_column].name.slice();
+            return switch (table.columns[seq.owner_column].default_kind) {
+                .identity_always, .identity_by_default => self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because column {s} of table {s} requires it", .{ seq.name.slice(), column, table.name.slice() })
+                    .hint("You can drop column {s} of table {s} instead.", .{ column, table.name.slice() }).raise(),
+                .default => self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because other objects depend on it", .{seq.name.slice()})
+                    .detail("default value for column {s} of table {s} depends on sequence {s}", .{ column, table.name.slice(), seq.name.slice() })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise(),
+                else => error.DependentObjects,
+            };
         }
 
         fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: S.ColumnNumber, serial: bool, snap: Snapshot) Error!void {
@@ -35608,6 +35819,10 @@ pub fn Database(comptime config: Config) type {
                 .set => |set| {
                     var name: ControlText = .{};
                     try settingName(source, set.name, &name);
+                    // valid_custom_variable_name (42602).
+                    if (set.name.special == .none and std.mem.indexOfScalar(u8, name.slice(), '.') != null and !validCustomName(name.slice()))
+                        return self.raiseWith(error.InvalidName).message("invalid configuration parameter name \"{s}\"", .{name.slice()})
+                            .detail("Custom parameter names must be two or more simple identifiers separated by dots.", .{}).raise();
                     var value: ControlText = .{};
                     const kind = try settingValue(source, set.value, &value);
                     try self.setSetting(slot, set.local, name.slice(), kind, value.slice());
@@ -36394,6 +36609,21 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn prepareStatement(self: *Self, source: []const u8, prepare: anytype, snap: Snapshot, mode: ParseMode) Error!void {
+            // PrepareQuery resolves the declared types first (42704).
+            var declared_unknown = false;
+            for (0..prepare.count) |position| declared_unknown = declared_unknown or prepare.types[position] == .unknown;
+            for (0..prepare.count) |position| if (prepare.types[position] == .unknown and prepare.typmods[position] < -1) {
+                const at: usize = @intCast(-2 - prepare.typmods[position]);
+                var end = at;
+                while (end < source.len and (std.ascii.isAlphanumeric(source[end]) or source[end] == '_' or source[end] == '$')) end += 1;
+                var lowered: [64]u8 = undefined;
+                const raw = source[at..end];
+                if (raw.len > lowered.len) return error.UnsupportedStatement;
+                const name = std.ascii.lowerString(lowered[0..raw.len], raw);
+                // A user type is outside PREPARE's declared types here.
+                if (self.catalog_objects.userTypeNameTaken(catalog_module.public_namespace, name, snap)) return error.UnsupportedStatement;
+                return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name}).position(at).raise();
+            };
             const state = self.sessionState();
             var name: ControlText = .{};
             try decodeIdent(source, prepare.name, &name);
@@ -36423,7 +36653,8 @@ pub fn Database(comptime config: Config) type {
                 };
             }
             var inferred: [config.statement_parameters]Type = undefined;
-            if (highest > prepare.count) {
+            // A declared `unknown` is inferred like an undeclared one.
+            if (highest > prepare.count or declared_unknown) {
                 for (0..highest) |position| inferred[position] = if (position < prepare.count) prepare.types[position] else .unknown;
                 params = .{ .count = highest, .inferred = inferred[0..highest] };
             }
@@ -38186,7 +38417,8 @@ pub fn Database(comptime config: Config) type {
             // CreateFunction: USAGE on a trusted language (privileges lane).
             var language_view = snap;
             language_view.csn = self.csn;
-            if (!self.languageUsage(self.session.role, if (definition.language == 1) CO.language_plpgsql else CO.language_sql, language_view)) return error.InsufficientPrivilege;
+            const language_oid = if (definition.language == 1) CO.language_plpgsql else CO.language_sql;
+            if (!self.languageUsage(self.session.role, language_oid, language_view)) return self.denied("permission denied for language {s}", .{languageName(language_oid)});
             var built: RC.Routine = .{};
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
@@ -38199,7 +38431,7 @@ pub fn Database(comptime config: Config) type {
             if (existing) |index| {
                 if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("{s} \"{s}\" already exists with same argument types", .{ if (kind == 'p') "procedure" else "function", name }).raise();
                 const old = &self.objects.routines[index];
-                if (!self.ownsRoutine(old, snap)) return error.InsufficientPrivilege;
+                if (!self.ownsRoutine(old, snap)) return self.routineOwnerDenied(old);
                 if (old.kind != kind) return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
                 // PostgreSQL: the result type (OUT parameters included),
                 // input names and existing defaults stay (42P13).
@@ -38361,6 +38593,8 @@ pub fn Database(comptime config: Config) type {
                 .duplicate_name => return builder.message("parameter name \"{s}\" used more than once", .{args[definition.invalid_arg].name.slice()}).position(at).raise(),
                 .variadic_last => return builder.message("VARIADIC parameter must be the last {s}parameter", .{if (definition.procedure) "" else "input "}).position(at).raise(),
                 .variadic_array => return builder.message("VARIADIC parameter must be an array", .{}).position(at).raise(),
+                .procedure_out_default => return builder.message("procedure OUT parameters cannot appear after one with a default value", .{}).position(at).raise(),
+                .procedure_attribute => return builder.message("invalid attribute in procedure definition", .{}).position(definition.invalid_at).raise(),
                 .result_mismatch => {
                     if (definition.invalid_arg >= args.len) return builder.message("function result type must be record because of OUT parameters", .{}).raise();
                     var type_name: [type_text_bytes]u8 = undefined;
@@ -38793,7 +39027,18 @@ pub fn Database(comptime config: Config) type {
         /// are 2BP01 unless CASCADE drops them.
         /// aclcheck_error for EXECUTE: `permission denied for function f`.
         fn routineDenied(self: *const Self, routine: *const RC.Routine) Error {
-            return self.denied("permission denied for {s} {s}", .{ if (routine.kind == 'p') "procedure" else "function", routine.name.slice() });
+            // An aggregate is OBJECT_AGGREGATE's "aggregate".
+            return self.denied("permission denied for {s} {s}", .{ if (routine.kind == 'p') "procedure" else if (routine.kind == 'a') "aggregate" else "function", routine.name.slice() });
+        }
+
+        /// aclcheck_error(ACLCHECK_NOT_OWNER) for a routine (42501).
+        noinline fn routineOwnerDenied(self: *const Self, routine: *const RC.Routine) Error {
+            const noun = switch (routine.kind) {
+                'p' => "procedure",
+                'a' => "aggregate",
+                else => "function",
+            };
+            return self.denied("must be owner of {s} {s}", .{ noun, routine.name.slice() });
         }
 
         fn ownsRoutine(self: *const Self, routine: *const RC.Routine, snap: Snapshot) bool {
@@ -39029,7 +39274,7 @@ pub fn Database(comptime config: Config) type {
             // owner/inherited grant-option selection used for ACL entries.
             if (grant.grantor) |specified| {
                 if (specified.kind == .public) return error.UndefinedObject;
-                if (try self.objectRole(source, specified, snap) != self.session.role) return error.UnsupportedStatement;
+                if (try self.objectRole(source, specified, snap) != self.session.role) return self.grantorNotCurrent();
             }
             // ON ALL FUNCTIONS / PROCEDURES / ROUTINES IN SCHEMA: every
             // routine of the kind in each schema (3F000 first).
@@ -39041,7 +39286,11 @@ pub fn Database(comptime config: Config) type {
             var targets: [CO.list_capacity]ExecuteTarget = undefined;
             var target_count: usize = 0;
             for (grant.targets[0..grant.target_count]) |*item| {
-                const execute_target = try self.resolveExecuteTarget(slot, item, snap);
+                const execute_target = self.resolveExecuteTarget(slot, item, snap) catch |err| {
+                    // LookupFuncWithArgs: "function f(integer) does not exist".
+                    if (err == error.UndefinedFunction and !(self.messages.active and self.messages.err == err)) try self.routineMissing(&item.routine);
+                    return err;
+                };
                 const duplicate = for (targets[0..target_count]) |earlier| {
                     switch (execute_target) {
                         .builtin => |oid| if (earlier == .builtin and earlier.builtin == oid) break true,
@@ -39067,6 +39316,12 @@ pub fn Database(comptime config: Config) type {
                 }
                 roles[role_count] = role;
                 role_count += 1;
+            }
+            // ExecuteGrantStmt checks the privileges after the objects and
+            // grantees (0LP01).
+            if (grant.invalid_privilege != 0) {
+                const kind = if (grant.target_count != 0 and grant.targets[0].routine.procedure) "procedure" else if (grant.target_count != 0 and grant.targets[0].routine.any_kind) "routine" else "function";
+                return self.raiseWith(error.InvalidGrantOperation).message("invalid privilege type {s} for {s}", .{ R.routine_privilege_words[grant.invalid_privilege - 1], kind }).raise();
             }
             // Publish each execute_target once with all grantees. Repeated names and
             // aliases refer to one MVCC version, and the surrounding statement
@@ -39175,6 +39430,9 @@ pub fn Database(comptime config: Config) type {
                     }
                 },
                 .attributes => {
+                    // AlterFunction's compute_common_attribute (42P13).
+                    if (old.kind == 'p' and change.procedure_attribute != 0)
+                        return self.raiseWith(error.InvalidFunctionDefinition).message("invalid attribute in procedure definition", .{}).position(change.procedure_attribute - 1).raise();
                     if (change.volatility != 0) updated.volatility = change.volatility;
                     if (change.strict) |strict| updated.strict = strict;
                     if (change.security_definer) |definer| updated.security_definer = definer;
@@ -39243,7 +39501,7 @@ pub fn Database(comptime config: Config) type {
                 var text: [2 * type_text_bytes]u8 = undefined;
                 return self.raiseWith(error.WrongObjectType).message("{s} is an aggregate function", .{self.procedureTextSpaced(routine, &text)}).hint("Use DROP AGGREGATE to drop aggregate functions.", .{}).raise();
             }
-            if (!self.ownsRoutine(routine, snap)) return error.InsufficientPrivilege;
+            if (!self.ownsRoutine(routine, snap)) return self.routineOwnerDenied(routine);
             try self.dropRoutineOperators(slot, routine, drop.cascade, snap);
             try self.routineBaseTypes(routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
@@ -39373,7 +39631,8 @@ pub fn Database(comptime config: Config) type {
                 // A built-in function or aggregate of that name is no
                 // procedure either.
                 const catalog_named = !call.has_schema or types.same(call.schema.slice(), "pg_catalog");
-                if (!function and catalog_named) function = binder_module.builtinFunction(name) != .none or builtinAggregateName(name);
+                if (!function and catalog_named) function = binder_module.builtinFunction(name) != .none or builtinAggregateName(name) or
+                    @import("sql/functions_builtin.sig").lookup(name) != null;
                 return self.callMissing(source, call, args[0..call.arg_count], function);
             };
             if (ambiguous) return error.AmbiguousFunction;
@@ -43731,6 +43990,17 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// The view columns an UPDATE's SET list names (by name in `text`).
+        fn viewAssigned(self: *const Self, text: []const u8, view: usize, assignments: []const A.Assignment, set: *[config.columns]bool) void {
+            const table = &self.tables[view];
+            for (assignments) |*assignment| {
+                const wanted = identName(text, assignment.column);
+                for (table.columns[0..table.column_count], 0..) |*column, index| {
+                    if (types.same(column.name.slice(), wanted.slice())) set[index] = true;
+                }
+            }
+        }
+
         fn viewTargetColumn(self: *Self, text: []const u8, view: usize, shape: *const ViewShape, ident: ast.Ident, action: ViewAction) Error!ast.Ident {
             const wanted = identName(text, ident);
             const table = &self.tables[view];
@@ -43809,10 +44079,19 @@ pub fn Database(comptime config: Config) type {
                         try self.needTable(view, CO.priv_select, snap);
                         for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| switch (when.action) {
                             .insert => try self.needTable(view, CO.priv_insert, snap),
-                            .update => try self.needTable(view, CO.priv_update, snap),
+                            // UPDATE on the SET columns (column grants count).
+                            .update => {
+                                var set: [config.columns]bool = @splat(false);
+                                self.viewAssigned(text.bytes[0..text.len], view, self.workspace.pool().assignmentsOf(when.assignments), &set);
+                                try self.needColumns(view, CO.priv_update, &set, snap);
+                            },
                             .delete => try self.needTable(view, CO.priv_delete, snap),
                             .nothing => {},
                         };
+                    } else if (rewritten.* == .update) {
+                        var set: [config.columns]bool = @splat(false);
+                        self.viewAssigned(text.bytes[0..text.len], view, self.workspace.pool().assignmentsOf(rewritten.update.assignments), &set);
+                        try self.needColumns(view, CO.priv_update, &set, snap);
                     } else try self.needTable(view, switch (event) {
                         tg.tg_insert => CO.priv_insert,
                         tg.tg_update => CO.priv_update,
@@ -45721,7 +46000,35 @@ pub fn Database(comptime config: Config) type {
 
         fn settingName(source: []const u8, name: ast.SettingName, out: *ControlText) Error!void {
             const special: []const u8 = switch (name.special) {
-                .none => return decodeIdent(source, name.ident, out),
+                .none => {
+                    const raw = name.ident.span.slice(source);
+                    if (name.ident.quoted or std.mem.indexOfScalar(u8, raw, '"') == null) return decodeIdent(source, name.ident, out);
+                    // prefix."part": unquoted parts fold, quoted ones keep
+                    // their text ("" is one quote).
+                    var len: usize = 0;
+                    var at: usize = 0;
+                    while (at < raw.len) {
+                        if (raw[at] == '"') {
+                            at += 1;
+                            while (at < raw.len) : (at += 1) {
+                                if (raw[at] == '"') {
+                                    if (at + 1 < raw.len and raw[at + 1] == '"') at += 1 else break;
+                                }
+                                if (len == out.bytes.len) return error.NameCapacity;
+                                out.bytes[len] = raw[at];
+                                len += 1;
+                            }
+                            at += 1;
+                            continue;
+                        }
+                        if (len == out.bytes.len) return error.NameCapacity;
+                        out.bytes[len] = types.lower(raw[at]);
+                        len += 1;
+                        at += 1;
+                    }
+                    out.len = len;
+                    return;
+                },
                 .time_zone => "timezone",
                 .xml_option => "xmloption",
                 .session_authorization => "session_authorization",
@@ -45730,6 +46037,21 @@ pub fn Database(comptime config: Config) type {
             };
             out.len = special.len;
             @memcpy(out.bytes[0..special.len], special);
+        }
+
+        /// valid_custom_variable_name: dot-separated simple identifiers.
+        fn validCustomName(name: []const u8) bool {
+            var parts = std.mem.splitScalar(u8, name, '.');
+            var count: usize = 0;
+            while (parts.next()) |part| {
+                count += 1;
+                if (part.len == 0) return false;
+                for (part, 0..) |byte, index| {
+                    const ok = std.ascii.isAlphabetic(byte) or byte == '_' or byte >= 0x80 or (index != 0 and (std.ascii.isDigit(byte) or byte == '$'));
+                    if (!ok) return false;
+                }
+            }
+            return count >= 2;
         }
 
         fn settingValue(source: []const u8, value: ast.SettingValue, out: *ControlText) Error!SettingValueKind {

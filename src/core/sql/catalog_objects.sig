@@ -3022,7 +3022,8 @@ const Parser = struct {
                 // Privileges kept above; no object names follow.
             } else if (large_object) {
                 if (out.membership) return error.Syntax;
-                if (privileges & ~large_object_privileges != 0) return error.InvalidGrantOperation;
+                // Other privilege types are 0LP01 after the grantees
+                // resolve (ExecuteGrantStmt), with their name.
                 out.privileges = if (all) large_object_privileges else privileges;
                 out.all_privileges = all;
                 while (!defaults) {

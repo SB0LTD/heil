@@ -7,6 +7,7 @@
 //! uniqueness is checked per row as PostgreSQL's immediate unique index
 //! does: a key is taken by any committed row this statement has not already
 //! replaced, or by a version this statement created.
+const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const storage = @import("storage.sig");
@@ -109,6 +110,8 @@ pub fn Dml(comptime config: types.Config) type {
 
         /// PostgreSQL ExecConstraints after NOT NULL: a CHECK that yields
         /// FALSE rejects the row (23514); NULL satisfies it.
+        /// The failing constraint reported is the first by name, as
+        /// PostgreSQL's relcache sorts the CHECKs (CheckConstraintFetch).
         fn checkConstraints(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *const E.Row) Error!void {
             const checks = derived.checks orelse return;
             // PostgreSQL checks in name order (CheckConstraintFetch sorts
@@ -119,7 +122,7 @@ pub fn Dml(comptime config: types.Config) type {
                 if (constraint.kind != .check) continue;
                 const id = checks[index];
                 if (id == none) continue;
-                if (failed) |first| if (@import("std").mem.order(u8, constraint.name.slice(), first.name.slice()) != .lt) continue;
+                if (failed) |first| if (std.mem.order(u8, constraint.name.slice(), first.name.slice()) != .lt) continue;
                 var sub = ctx.*;
                 sub.source = constraint.expression.slice();
                 sub.row = cells;
@@ -212,7 +215,9 @@ pub fn Dml(comptime config: types.Config) type {
                 sub.source = column.expression.slice();
                 sub.row = cells;
                 const evaluated = try E.eval(&sub, id);
-                cells[index] = try store(column, evaluated, ctx.session);
+                // A NULL is left to the row's NOT NULL pass, which names
+                // the column and the row (ExecConstraints).
+                cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
         }
 
@@ -363,6 +368,10 @@ pub fn Dml(comptime config: types.Config) type {
                 if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells);
             }
             try computeGenerated(ctx, table, derived, cells);
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (column.default_kind != .generated) continue;
+                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells);
+            }
             try checkConstraints(ctx, table, derived, cells);
         }
     };

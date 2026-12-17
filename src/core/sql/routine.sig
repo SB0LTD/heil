@@ -119,7 +119,7 @@ pub fn Routines(comptime config: types.Config) type {
         }
 
         /// Parameter-list errors of CREATE FUNCTION / PROCEDURE (42P13).
-        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch };
+        pub const Invalid = enum { none, default_order, output_default, duplicate_name, variadic_last, variadic_array, result_mismatch, procedure_out_default, procedure_attribute };
 
         pub const CreateRoutine = struct {
             replace: bool = false,
@@ -134,6 +134,8 @@ pub fn Routines(comptime config: types.Config) type {
             /// round 2: the Database words it) and the parameter at fault.
             invalid: Invalid = .none,
             invalid_arg: usize = 0,
+            /// procedure_attribute: the attribute's statement offset.
+            invalid_at: usize = 0,
             return_oid: u32 = routine_catalog.void_oid,
             return_typmod: i32 = -1,
             /// 0 SQL, 1 PL/pgSQL.
@@ -369,6 +371,9 @@ pub fn Routines(comptime config: types.Config) type {
             volatility: u8 = 0,
             strict: ?bool = null,
             security_definer: ?bool = null,
+            /// The first attribute a procedure cannot take (offset + 1; 0
+            /// none): 42P13 once the target is known to be a procedure.
+            procedure_attribute: usize = 0,
             leakproof: ?bool = null,
             /// SET name = value entries (`name=value`, NUL-terminated, a
             /// value of `\x00`-free DEFAULT text removes it), RESET names
@@ -392,6 +397,8 @@ pub fn Routines(comptime config: types.Config) type {
             grantor: ?catalog_objects.Grantee = null,
             option: bool = false,
             cascade: bool = false,
+            /// A privilege routines lack (routine_privilege_words, 1-based).
+            invalid_privilege: u8 = 0,
             /// ON ALL FUNCTIONS / PROCEDURES / ROUTINES IN SCHEMA (privileges
             /// lane, wave 6): the schemas, and the prokind ('f', 'p', or 0
             /// for every routine).
@@ -649,6 +656,8 @@ pub fn Routines(comptime config: types.Config) type {
                 if (cursor.is("function")) return .alter_function;
                 if (cursor.is("aggregate")) return .alter_aggregate;
                 if (cursor.is("procedure")) return .alter_procedure;
+                // ALTER ROUTINE: a function or a procedure (any_kind).
+                if (cursor.is("routine")) return .alter_function;
                 if (cursor.is("operator") and plainOperator(cursor)) return .alter_operator;
                 if (cursor.is("operator") and opFamilyMembers(cursor)) return .alter_opfamily;
                 return null;
@@ -664,6 +673,15 @@ pub fn Routines(comptime config: types.Config) type {
                     cursor.advance() catch return null;
                 }
                 if (cursor.is("execute")) return if (grant) .grant_execute else .revoke_execute;
+                // Another privilege ON FUNCTION / PROCEDURE / ROUTINE: the
+                // executor reports it as ExecuteGrantStmt does (0LP01).
+                if (routinePrivilegeIndex(cursor) != 0) {
+                    cursor.advance() catch return null;
+                    if (!cursor.is("on")) return null;
+                    cursor.advance() catch return null;
+                    if (!cursor.is("function") and !cursor.is("procedure") and !cursor.is("routine")) return null;
+                    return if (grant) .grant_execute else .revoke_execute;
+                }
                 if (!cursor.is("all")) return null;
                 cursor.advance() catch return null;
                 if (cursor.is("privileges")) cursor.advance() catch return null;
@@ -695,6 +713,7 @@ pub fn Routines(comptime config: types.Config) type {
             }
             if (cursor.is("function")) return if (create) .create_function else .drop_function;
             if (cursor.is("procedure")) return if (create) .create_procedure else .drop_procedure;
+            if (cursor.is("routine") and !create) return .drop_function;
             if (cursor.is("trigger")) return if (create) .create_trigger else .drop_trigger;
             if (cursor.is("constraint") and create) return .create_trigger;
             if (cursor.is("rule")) return if (create) .create_rule else .drop_rule;
@@ -1266,6 +1285,8 @@ pub fn Routines(comptime config: types.Config) type {
                     if (!types.same(other.name.slice(), arg.name.slice())) continue;
                     if ((inputMode(arg.mode) and inputMode(other.mode)) or (outputMode(arg.mode) and outputMode(other.mode))) return invalidArg(out, .duplicate_name, index);
                 };
+                // A procedure's OUT parameter after a defaulted input (42P13).
+                if (out.procedure and arg.mode == 'o' and seen_default) return invalidArg(out, .procedure_out_default, index);
                 if (inputMode(arg.mode)) {
                     inputs += 1;
                     last_input = index;
@@ -1346,7 +1367,13 @@ pub fn Routines(comptime config: types.Config) type {
             var strictness = false;
             var body = false;
             var c_symbol = false;
+            // compute_function_attributes: the first attribute a procedure
+            // cannot have (42P13 at it); 0 none, else offset + 1.
+            var procedure_attribute: usize = 0;
             while (!cursor.atEnd() and !cursor.symbol(.semicolon)) {
+                if (out.procedure and procedure_attribute == 0 and (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile") or
+                    cursor.is("strict") or cursor.is("called") or cursor.is("leakproof") or cursor.is("not") or
+                    cursor.is("parallel") or cursor.is("cost") or cursor.is("rows") or cursor.is("window"))) procedure_attribute = cursor.start() + 1;
                 if (try cursor.take("returns")) {
                     if (cursor.is("null")) {
                         // RETURNS NULL ON NULL INPUT.
@@ -1492,10 +1519,19 @@ pub fn Routines(comptime config: types.Config) type {
                     try sqlBody(cursor, out);
                     break;
                 } else if (cursor.is("window") or cursor.is("transform") or cursor.is("support")) {
+                    if (procedure_attribute != 0 and cursor.is("window")) {
+                        try cursor.advance();
+                        continue;
+                    }
                     return error.UnsupportedStatement;
                 } else return error.Syntax;
             }
             try finish(cursor);
+            if (procedure_attribute != 0) {
+                out.invalid = .procedure_attribute;
+                out.invalid_at = procedure_attribute - 1;
+                return error.InvalidFunctionDefinition;
+            }
             if (!body) return error.InvalidFunctionDefinition;
             // LANGUAGE C: the object file cannot be accessed (58P01, as
             // PostgreSQL for a missing library); a link symbol needs C.
@@ -1506,7 +1542,6 @@ pub fn Routines(comptime config: types.Config) type {
             // function (42883, "there is no built-in function named ...").
             if (language and out.language == internal_language and internalBody(out.body.slice()) == null) return error.UndefinedFunction;
             if (!language and !out.sql_body) return error.InvalidFunctionDefinition;
-            if (out.procedure and (volatility or strictness)) return error.InvalidFunctionDefinition;
             try validateSignature(out);
         }
 
@@ -1603,7 +1638,8 @@ pub fn Routines(comptime config: types.Config) type {
             try cursor.expect("drop");
             out.aggregate = try cursor.take("aggregate");
             out.procedure = !out.aggregate and try cursor.take("procedure");
-            if (!out.procedure and !out.aggregate) try cursor.expect("function");
+            out.any_kind = !out.procedure and !out.aggregate and try cursor.take("routine");
+            if (!out.procedure and !out.aggregate and !out.any_kind) try cursor.expect("function");
             if (cursor.is("if")) {
                 try cursor.advance();
                 try cursor.expect("exists");
@@ -1621,7 +1657,8 @@ pub fn Routines(comptime config: types.Config) type {
             try cursor.expect("alter");
             out.routine.aggregate = try cursor.take("aggregate");
             out.routine.procedure = !out.routine.aggregate and try cursor.take("procedure");
-            if (!out.routine.procedure and !out.routine.aggregate) try cursor.expect("function");
+            out.routine.any_kind = !out.routine.procedure and !out.routine.aggregate and try cursor.take("routine");
+            if (!out.routine.procedure and !out.routine.aggregate and !out.routine.any_kind) try cursor.expect("function");
             out.routine.name = try qualifiedName(cursor, &out.routine.has_schema, &out.routine.schema);
             try routineSignature(cursor, pool, &out.routine);
             if (try cursor.take("owner")) {
@@ -1647,6 +1684,9 @@ pub fn Routines(comptime config: types.Config) type {
             out.action = .attributes;
             var any = false;
             while (true) {
+                if (out.procedure_attribute == 0 and (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile") or cursor.is("strict") or
+                    cursor.is("called") or cursor.is("returns") or cursor.is("leakproof") or cursor.is("not") or cursor.is("parallel") or
+                    cursor.is("cost") or cursor.is("rows"))) out.procedure_attribute = cursor.start() + 1;
                 if (cursor.is("immutable") or cursor.is("stable") or cursor.is("volatile")) {
                     out.volatility = if (cursor.is("immutable")) 'i' else if (cursor.is("stable")) 's' else 'v';
                     try cursor.advance();
@@ -1990,6 +2030,19 @@ pub fn Routines(comptime config: types.Config) type {
             }
         }
 
+        /// Privilege words other than EXECUTE (1-based into
+        /// routine_privilege_words; 0 for none).
+        pub const routine_privilege_words = [_][]const u8{ "USAGE", "SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "CREATE", "CONNECT", "TEMPORARY", "TEMP", "MAINTAIN" };
+
+        fn routinePrivilegeIndex(cursor: Cursor) u8 {
+            if (cursor.current.kind != .word) return 0;
+            const raw = cursor.current.raw(cursor.source);
+            for (routine_privilege_words, 1..) |word, index| {
+                if (std.ascii.eqlIgnoreCase(raw, word)) return @intCast(index);
+            }
+            return 0;
+        }
+
         fn executeGrant(cursor: *Cursor, pool: anytype, out: *ExecuteGrant, comptime revoke: bool) Error!void {
             try cursor.expect(if (revoke) "revoke" else "grant");
             if (revoke and try cursor.take("grant")) {
@@ -1997,7 +2050,12 @@ pub fn Routines(comptime config: types.Config) type {
                 try cursor.expect("for");
                 out.option = true;
             }
-            if (try cursor.take("all")) _ = try cursor.take("privileges") else try cursor.expect("execute");
+            if (try cursor.take("all")) {
+                _ = try cursor.take("privileges");
+            } else if (routinePrivilegeIndex(cursor.*) != 0) {
+                out.invalid_privilege = routinePrivilegeIndex(cursor.*);
+                try cursor.advance();
+            } else try cursor.expect("execute");
             try cursor.expect("on");
             if (try cursor.take("all")) {
                 out.all_kind = if (try cursor.take("functions")) 'f' else if (try cursor.take("procedures")) 'p' else blk: {
@@ -2095,7 +2153,9 @@ pub fn Routines(comptime config: types.Config) type {
 
         /// `[schema.]name`: the schema is resolved when the statement runs.
         fn qualifiedName(cursor: *Cursor, has_schema: *bool, schema: *Name) Error!Name {
-            var name = try cursor.identifier();
+            // SET is an unreserved keyword in PostgreSQL: a routine may be
+            // named set (fast_default's set(tabname)).
+            var name = if (cursor.current.kind == .word and cursor.current.keyword == .set) try cursor.anyIdentifier() else try cursor.identifier();
             if (try cursor.takeSymbol(.dot)) {
                 has_schema.* = true;
                 schema.* = name;

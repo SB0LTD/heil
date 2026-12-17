@@ -228,6 +228,18 @@ pub fn Parser(comptime config: types.Config) type {
                 const declaration = try databaseOptions(&tokens, source, end);
                 end = declaration.end;
                 command = .{ .create = .{ .name = name, .template = declaration.template } };
+            } else if (is_drop and (wordIs(source, end, "with") or (end.kind == .symbol and end.symbol == .lparen))) {
+                // DROP DATABASE name [WITH] ( FORCE [, ...] ) (DropdbStmt).
+                if (wordIs(source, end, "with")) end = try tokens.next();
+                if (end.kind != .symbol or end.symbol != .lparen) return error.Syntax;
+                while (true) {
+                    if (!wordIs(source, try tokens.next(), "force")) return error.Syntax;
+                    end = try tokens.next();
+                    if (end.kind == .symbol and end.symbol == .comma) continue;
+                    if (end.kind != .symbol or end.symbol != .rparen) return error.Syntax;
+                    break;
+                }
+                end = try tokens.next();
             } else if (is_alter) {
                 if (!wordIs(source, end, "owner")) return error.UnsupportedStatement;
                 if (!wordIs(source, try tokens.next(), "to")) return error.Syntax;
@@ -241,6 +253,30 @@ pub fn Parser(comptime config: types.Config) type {
             if (end.kind == .word) return error.UnsupportedStatement;
             if (end.kind != .end) return error.Syntax;
             return command;
+        }
+
+        pub const DropAccessMethod = struct { name: DatabaseName, if_exists: bool };
+
+        /// DROP ACCESS METHOD [IF EXISTS] name [CASCADE | RESTRICT]
+        /// (RemoveObjects of OBJECT_ACCESS_METHOD); null for any other
+        /// statement.
+        pub fn parseDropAccessMethod(source: []const u8) Error!?DropAccessMethod {
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = config.text_bytes };
+            if (!wordIs(source, try tokens.next(), "drop")) return null;
+            if (!wordIs(source, try tokens.next(), "access")) return null;
+            if (!wordIs(source, try tokens.next(), "method")) return error.Syntax;
+            var token = try tokens.next();
+            const if_exists = wordIs(source, token, "if");
+            if (if_exists) {
+                if (!wordIs(source, try tokens.next(), "exists")) return error.Syntax;
+                token = try tokens.next();
+            }
+            const name = try databaseName(source, token);
+            var end = try tokens.next();
+            if (wordIs(source, end, "cascade") or wordIs(source, end, "restrict")) end = try tokens.next();
+            if (end.kind == .symbol and end.symbol == .semicolon) end = try tokens.next();
+            if (end.kind != .end) return error.Syntax;
+            return .{ .name = name, .if_exists = if_exists };
         }
 
         fn databaseName(source: []const u8, token: Token) Error!DatabaseName {
@@ -1518,6 +1554,13 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectSymbol(.rparen);
             }
             out.nulls_not_distinct = try self.nullsDistinct();
+            if (self.isWord("WITH")) {
+                const next = try self.peek();
+                if (next.kind == .symbol and next.symbol == .lparen) {
+                    try self.advance();
+                    try self.relOptionList(&out.options, &out.option_count, true);
+                }
+            }
             if (try self.takeWord("WHERE")) {
                 const start = self.tokenStart();
                 out.predicate_node = try self.expression();
@@ -2260,8 +2303,9 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeRaw("collate")) {
                 // The binder resolves user collation names (42704).
                 change.collation = try self.collationName();
-                if (!collation_module.collatable(spec.ty)) return error.TypeMismatch;
-                if (change.collation.state == .unsupported) return error.UnsupportedStatement;
+                // A type without collations is the binder's 42804 (with
+                // its message); an unsupported collation of one is 0A000.
+                if (collation_module.collatable(spec.ty) and change.collation.state == .unsupported) return error.UnsupportedStatement;
             }
             if (try self.takeRaw("using")) {
                 const start = self.tokenStart();
@@ -3135,9 +3179,11 @@ pub fn Parser(comptime config: types.Config) type {
             while (self.isSymbol(.dot)) {
                 try self.advance();
                 const part = self.current;
-                if (part.kind != .word) return error.Syntax;
+                // var_name: ColId parts, quoted ones included (the engine
+                // decodes them and checks the custom name).
+                if (part.kind != .word and part.kind != .quoted_word) return error.Syntax;
                 try self.advance();
-                out.span.len = part.end - out.span.start;
+                out.span.len = part.end + @intFromBool(part.kind == .quoted_word) - out.span.start;
                 out.len = out.span.len;
                 if (out.len > config.name_bytes) return error.NameCapacity;
             }
@@ -3443,6 +3489,22 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
                     if (prepare.count == config.statement_parameters) return self.over(.statement_parameters, error.SessionCapacity);
+                    // `unknown`: the type is inferred (parse_variable_parameters);
+                    // another bare word that is no built-in type keeps its
+                    // offset in a typmod below -1 for the engine to report
+                    // (typenameTypeId, 42704).
+                    if (self.current.kind == .word and !typeWord(self.current) and !(try self.catalogTypeAhead())) {
+                        const next = try self.peek();
+                        if (!(next.kind == .symbol and (next.symbol == .dot or next.symbol == .lbracket or next.symbol == .lparen))) {
+                            const unknown = types.keyword(self.current.raw(self.source), "unknown");
+                            prepare.types[prepare.count] = .unknown;
+                            prepare.typmods[prepare.count] = if (unknown) -1 else -2 - @as(i32, @intCast(self.current.start));
+                            try self.advance();
+                            prepare.count += 1;
+                            if (!try self.takeSymbol(.comma)) break;
+                            continue;
+                        }
+                    }
                     const spec = try self.typeName();
                     prepare.types[prepare.count] = spec.ty;
                     prepare.typmods[prepare.count] = spec.typmod;
@@ -3969,7 +4031,17 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 } else if (try self.takeWord("AS")) {
                     option=64;
-                    const spec = try self.typeName();
+                    if (self.current.kind == .word and !typeWord(self.current) and !(try self.catalogTypeAhead()) and self.current.len <= std.math.maxInt(u16)) {
+                        const next = try self.peek();
+                        if (!(next.kind == .symbol and next.symbol == .dot)) {
+                            out.unknown_type_at = @intCast(self.current.start);
+                            out.unknown_type_len = @intCast(self.current.len);
+                        }
+                    }
+                    const spec: TypeSpec = if (out.unknown_type_len != 0) blk: {
+                        try self.advance();
+                        break :blk .{ .ty = .unknown };
+                    } else try self.typeName();
                     out.type_oid = switch (spec.ty) {
                         .int2 => 21,
                         .int4 => 23,
@@ -4378,6 +4450,28 @@ pub fn Parser(comptime config: types.Config) type {
                     column.type_name = if (mysql_bigint and spec.ty == .int8 and try self.takeRaw("unsigned")) .mysql_bigint_unsigned else spec.ty;
                     column.typmod = spec.typmod;
                 }
+                // opt_column_storage / opt_column_compression (PostgreSQL
+                // 16+): checked as ALTER COLUMN SET STORAGE / COMPRESSION
+                // are, nothing stored; the binder refuses a non-PLAIN
+                // storage of a fixed-length type.
+                if (self.mode == .standard and self.tokens.dialect == .postgres) {
+                    if (try self.takeRaw("storage")) {
+                        if (!try self.takeWord("DEFAULT")) {
+                            var buffer: [64]u8 = undefined;
+                            const word = identText(self.source, try self.identifier(), &buffer) orelse return error.InvalidParameterValue;
+                            for ([_][]const u8{ "plain", "external", "extended", "main" }) |candidate| {
+                                if (types.same(word, candidate)) break;
+                            } else return error.InvalidParameterValue;
+                        }
+                    }
+                    if (try self.takeRaw("compression")) {
+                        if (!try self.takeWord("DEFAULT")) {
+                            var buffer: [64]u8 = undefined;
+                            const word = identText(self.source, try self.identifier(), &buffer) orelse return error.InvalidParameterValue;
+                            if (!types.same(word, "pglz") and !types.same(word, "lz4")) return error.InvalidParameterValue;
+                        }
+                    }
+                }
             }
             // transformColumnDefinition's clause checks (42601).
             var saw_nullable = false;
@@ -4451,8 +4545,8 @@ pub fn Parser(comptime config: types.Config) type {
                     // Column collations (ddl-alter, wave 5): stored by
                     // definition format 8; "default" is the same as no clause.
                     const value = try self.collationName();
-                    if (!collation_module.collatable(column.type_name) and column.user_type.len == 0) return error.TypeMismatch;
-                    if (value.state == .unsupported) return error.UnsupportedStatement;
+                    // A type without collations is the binder's 42804.
+                    if (value.state == .unsupported and (collation_module.collatable(column.type_name) or column.user_type.len != 0)) return error.UnsupportedStatement;
                     column.collation = value;
                 } else if (self.mode == .standard and self.isWord("NULL")) {
                     if (saw_nullable and column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
@@ -5602,6 +5696,36 @@ pub fn Parser(comptime config: types.Config) type {
             }
             return self.isWord("UNION") or self.isWord("INTERSECT") or self.isWord("EXCEPT") or self.isWord("ORDER") or
                 self.isWord("LIMIT") or self.isWord("OFFSET") or self.isWord("FETCH");
+        }
+
+        /// `((SELECT ...))` closing right after: a select_with_parens, not
+        /// an a_expr such as `(SELECT ...)::text[]` (ANY's argument).
+        fn parenthesizedQueryOnly(self: *Self) Error!bool {
+            const saved_tokens = self.tokens;
+            const saved_current = self.current;
+            const saved_peeked = self.peeked;
+            const saved_after = self.after_peek;
+            const saved_has = self.has_peek;
+            defer {
+                self.tokens = saved_tokens;
+                self.current = saved_current;
+                self.peeked = saved_peeked;
+                self.after_peek = saved_after;
+                self.has_peek = saved_has;
+            }
+            var depth: usize = 0;
+            while (self.isSymbol(.lparen)) {
+                depth += 1;
+                self.advance() catch return false;
+            }
+            if (!self.queryWord()) return false;
+            while (depth != 0) {
+                if (self.current.kind == .end) return false;
+                if (self.isSymbol(.lparen)) depth += 1 else if (self.isSymbol(.rparen)) depth -= 1;
+                self.advance() catch return false;
+            }
+            return self.isSymbol(.rparen) or self.isWord("UNION") or self.isWord("INTERSECT") or self.isWord("EXCEPT") or
+                self.isWord("ORDER") or self.isWord("LIMIT") or self.isWord("OFFSET") or self.isWord("FETCH");
         }
 
         fn queryWord(self: *const Self) bool {
@@ -6866,7 +6990,7 @@ pub fn Parser(comptime config: types.Config) type {
             const generic = !comparisonOperator(op);
             const comparison_op = if (all and !generic) oppositeComparison(op) else op;
             var value: u16 = undefined;
-            if (self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE") or self.isSymbol(.lparen)) {
+            if (self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE") or (self.isSymbol(.lparen) and try self.parenthesizedQueryOnly())) {
                 const inner = try self.query();
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
@@ -8976,7 +9100,11 @@ pub fn Parser(comptime config: types.Config) type {
             }
             // KEY is an unreserved word in PostgreSQL: a column name here
             // (B11 wave 6, catalog lane; Django reads `idx.key`).
-            const name = if (self.mode == .standard and self.current.kind == .word and self.current.keyword == .key) try self.label() else try self.identifier();
+            // KEY, and SET before `(` (a function named set), are
+            // unreserved words in PostgreSQL.
+            const unreserved = self.mode == .standard and self.current.kind == .word and
+                (self.current.keyword == .key or (self.current.keyword == .set and lparenNext(try self.peek())));
+            const name = if (unreserved) try self.label() else try self.identifier();
             if (self.isSymbol(.lparen)) return self.functionCall(name);
             if (try self.takeSymbol(.dot)) {
                 if (self.mode == .standard and try self.takeSymbol(.star)) return self.pool.add(.{ .kind = .column, .star = true, .qualifier = name });

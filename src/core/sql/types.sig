@@ -1975,7 +1975,9 @@ pub const CommandTag = enum { none, select, insert, update, delete, create_table
     // Event triggers.
     create_event_trigger, alter_event_trigger, drop_event_trigger,
     // Round 2 (routines lane).
-    alter_trigger, create_aggregate, drop_aggregate, alter_aggregate, create_operator, drop_operator, alter_operator };
+    alter_trigger, create_aggregate, drop_aggregate, alter_aggregate, create_operator, drop_operator, alter_operator,
+    // Round 5 (errors lane): DROP DATABASE outside a cluster.
+    drop_database, drop_access_method };
 
 pub fn lower(byte: u8) u8 {
     return if (byte >= 'A' and byte <= 'Z') byte + ('a' - 'A') else byte;
