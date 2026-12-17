@@ -108,6 +108,13 @@ const cases = [_]Case{
     .{ .name = "func_pass", .sql = "SELECT COUNT(*) FROM c, generate_series(1, 200) g WHERE c.z >= 0 AND g >= 0" },
     .{ .name = "comma", .sql = "SELECT COUNT(*) FROM b, c WHERE b.c_id = c.id AND b.x < 50 AND c.z < 5" },
     .{ .name = "comma3", .sql = "SELECT COUNT(*) FROM a, b, c WHERE b.id = a.b_id AND c.id = a.c_id AND a.v > 100 AND b.x < 50" },
+    // ORDER BY ... LIMIT over one table (PostgreSQL's bounded sort).
+    .{ .name = "topn_expr10", .sql = "SELECT id, v FROM a ORDER BY v * 2, id LIMIT 10" },
+    .{ .name = "topn_ties", .sql = "SELECT id FROM a ORDER BY v % 10 LIMIT 100 OFFSET 50" },
+    .{ .name = "topn_text", .sql = "SELECT id FROM a ORDER BY v::text DESC LIMIT 1000" },
+    .{ .name = "topn_heap", .sql = "SELECT SUM(id) FROM (SELECT id FROM a ORDER BY v * 2 LIMIT 20000) q" },
+    .{ .name = "topn_whole", .sql = "SELECT SUM(id) FROM (SELECT id FROM a ORDER BY v * 2 LIMIT 60000) q" },
+    .{ .name = "topn_where", .sql = "SELECT id FROM a WHERE v < 500 ORDER BY v * 3 DESC LIMIT 50" },
 };
 
 fn fingerprint() u64 {
