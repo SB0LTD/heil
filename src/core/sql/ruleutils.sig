@@ -1499,6 +1499,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
             for (block.targets[0..block.count]) |*target| any = any or target.star;
             if (!any) return;
             const old = block.targets[0..block.count];
+            // A view's lone star keeps the width it had at CREATE VIEW
+            // (PostgreSQL stores the expanded list): columns added to its
+            // relations since are not the view's.
+            var stars: usize = 0;
+            for (old) |target| stars += @intFromBool(target.star);
+            var star_room: usize = std.math.maxInt(usize);
+            if (index == self.view_root and stars == 1) if (self.view_names) |names| {
+                star_room = names.count -| (old.len - 1);
+            };
+            var emitted: usize = 0;
             block.targets = &.{};
             block.target_room = 0;
             block.count = 0;
@@ -1521,21 +1531,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         if (self.expanded_len == max_expanded) return error.StatementTooComplex;
                         var scratch: Name = .{};
                         const info = try self.columnOf(scope, @intCast(at), column, &scratch);
-                        if (index == self.view_root) if (self.view_names) |names| {
-                            // A column added since: past the stored ones, or
-                            // before the column the next stored name is (a
-                            // renamed view column keeps its place).
-                            if (block.count >= names.count) continue;
-                            const wanted = names.name(names.ptr, block.count);
-                            if (!std.mem.eql(u8, wanted, info.name)) {
-                                var later = false;
-                                var other: Name = .{};
-                                for (column + 1..limit) |next| {
-                                    if (std.mem.eql(u8, (try self.columnOf(scope, @intCast(at), next, &other)).name, wanted)) later = true;
-                                }
-                                if (later) continue;
-                            }
-                        };
+                        if (emitted == star_room) break;
+                        emitted += 1;
                         self.expanded[self.expanded_len] = .{};
                         const length = @min(info.name.len, config.name_bytes);
                         @memcpy(self.expanded[self.expanded_len].name.bytes[0..length], info.name[0..length]);
