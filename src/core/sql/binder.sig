@@ -25032,6 +25032,29 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// Distinct columns of the definition a parsed expression names.
+        /// The system columns (ctid, xmin, cmin, xmax, cmax, tableoid) an
+        /// expression names that no definition column shadows, as bits.
+        fn systemColumnsReferenced(context: *const Context, id: u16, columns: []const V.Column) u8 {
+            if (id == none) return 0;
+            const n = context.node(id);
+            var bits: u8 = 0;
+            if (n.kind == .column and !n.star) {
+                const name = toName(context, n.name);
+                if (definitionColumn(columns, name.slice()) == null) {
+                    for ([_][]const u8{ "ctid", "xmin", "cmin", "xmax", "cmax", "tableoid" }, 0..) |system, bit| {
+                        if (std.mem.eql(u8, name.slice(), system)) bits |= @as(u8, 1) << @intCast(bit);
+                    }
+                }
+            }
+            bits |= systemColumnsReferenced(context, n.a, columns);
+            bits |= systemColumnsReferenced(context, n.c, columns);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) bits |= systemColumnsReferenced(context, item, columns);
+            } else bits |= systemColumnsReferenced(context, n.b, columns);
+            return bits;
+        }
+
         fn referencedColumns(context: *const Context, id: u16, columns: []const V.Column, seen: *[config.columns]bool) void {
             if (id == none) return;
             const n = context.node(id);
@@ -25148,7 +25171,10 @@ pub fn Binder(comptime config: types.Config) type {
                             distinct += 1;
                             referenced = column;
                         };
-                        if (distinct == 1) {
+                        // pull_var_clause counts system columns too: with
+                        // one, the name has no column part.
+                        distinct += @popCount(systemColumnsReferenced(context, definition.node, columns));
+                        if (distinct == 1 and referenced != null) {
                             const column_name = columns[referenced.?].name.slice();
                             @memcpy(name2[0..column_name.len], column_name);
                             name2_len = column_name.len;
