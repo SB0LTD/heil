@@ -5973,6 +5973,35 @@ pub fn Database(comptime config: Config) type {
             pool.limit_max = used.limit_max;
         }
 
+        /// createdb / dropdb against a store of one database: CREATE needs
+        /// CREATEDB (42501) and is otherwise 0A000; DROP finds no other
+        /// database (3D000, a NOTICE with IF EXISTS) and cannot drop the
+        /// open one (55006).
+        noinline fn databaseCommand(self: *Self, command: P.DatabaseCommand, result: *Result) Error!void {
+            const snap: Snapshot = .{ .csn = self.csn };
+            switch (command) {
+                .create => {
+                    if (!self.privilegedRole(snap) and self.actorFlags(snap) & CO.role_createdb == 0)
+                        return self.denied("permission denied to create database", .{});
+                    return error.UnsupportedStatement;
+                },
+                .drop => |drop| {
+                    const name = drop.name.slice();
+                    if (types.same(name, self.session.database))
+                        return self.raiseWith(error.ObjectInUse).message("cannot drop the currently open database", .{}).raise();
+                    if (self.catalog.databases) |provider| if (!provider.use_session_database_name) for (0..provider.capacity) |index| {
+                        const entry = provider.row(provider.context, index) orelse continue;
+                        if (types.same(entry.name, name)) return error.UnsupportedStatement;
+                    };
+                    if (!drop.if_exists) return self.raiseWith(error.DatabaseNotFound).message("database \"{s}\" does not exist", .{name}).raise();
+                    self.notice(.notice).message("database \"{s}\" does not exist, skipping", .{name}).send();
+                    result.clear(0);
+                    result.command = .drop_database;
+                },
+                .alter_owner => return error.UnsupportedStatement,
+            }
+        }
+
         fn takePreparsed(self: *Self, source: []const u8, options: parser_module.Options) ?*Preparsed {
             for (&self.preparsed) |*entry| {
                 const pre = entry.* orelse continue;
@@ -6000,6 +6029,11 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return error.NoActiveTransaction;
             const tx = &self.txs[slot];
             if (tx.prepared) return error.ObjectNotInPrerequisiteState;
+            // CREATE / DROP DATABASE the server's cluster did not take: this
+            // store holds one database.
+            if (options.mode == .standard and self.dialect == .postgres and !options.@"resume") {
+                if (P.parseDatabaseCommand(source, .{ .dialect = .postgres }) catch null) |command| return self.databaseCommand(command, result);
+            }
             // Routine statements (B11 wave 3) have their own grammar.
             const routine = options.mode == .standard and R.classify(source) != null;
             // Parsed in place: a statement is as large as its largest
@@ -12993,6 +13027,31 @@ pub fn Database(comptime config: Config) type {
             return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{self.operatorSignatureText(&signature.op, left, right, &buffer)}).raise();
         }
 
+        /// does_not_exist_skipping for OBJECT_OPERATOR: a missing schema of
+        /// the operator, then of each argument type, or a missing argument
+        /// type is its own NOTICE (true when one was sent).
+        fn operatorSkipNotice(self: *Self, item: *const R.OperatorSignature, snap: Snapshot) Error!bool {
+            if (item.op.has_schema and (try self.namespaceForUsage(self.session.role, item.op.schema.slice(), snap)) == null) {
+                self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{item.op.schema.slice()}).send();
+                return true;
+            }
+            for ([_]*const R.Arg{ &item.left, &item.right }, [_]bool{ item.left_none, item.right_none }) |arg, none_arg| {
+                if (none_arg or !arg.user_type.named()) continue;
+                const user = &arg.user_type;
+                if (user.has_schema and (try self.namespaceForUsage(self.session.role, user.schema.slice(), snap)) == null) {
+                    self.notice(.notice).message("schema \"{s}\" does not exist, skipping", .{user.schema.slice()}).send();
+                    return true;
+                }
+                if ((self.signatureUserOid(user, snap, false) catch null) != null) continue;
+                if (!user.has_schema or types.same(user.schema.slice(), "pg_catalog")) if (types.typeByCatalogName(user.name.slice()) != null) continue;
+                if (user.has_schema) {
+                    self.notice(.notice).message("type \"{s}.{s}{s}\" does not exist, skipping", .{ user.schema.slice(), user.name.slice(), if (user.array) "[]" else "" }).send();
+                } else self.notice(.notice).message("type \"{s}{s}\" does not exist, skipping", .{ user.name.slice(), if (user.array) "[]" else "" }).send();
+                return true;
+            }
+            return false;
+        }
+
         /// DROP OPERATOR [IF EXISTS] sig [, ...] (RemoveOperatorById clears
         /// the commutator's and negator's links to it).
         noinline fn dropOperator(self: *Self, slot: u16, drop: *const R.DropOperator, snap: Snapshot) Error!void {
@@ -13002,6 +13061,7 @@ pub fn Database(comptime config: Config) type {
             var found: [4]?usize = @splat(null);
             var buffer: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
             for (drop.items[0..drop.count], 0..) |*item, at| {
+                if (drop.if_exists and try self.operatorSkipNotice(item, snap)) continue;
                 const named = (try self.operatorWithArgs(item, drop.if_exists, latest)) orelse {
                     self.notice(.notice).message("operator {s} does not exist, skipping", .{operatorNameText(&item.op, &buffer)}).send();
                     continue;

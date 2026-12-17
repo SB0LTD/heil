@@ -228,6 +228,18 @@ pub fn Parser(comptime config: types.Config) type {
                 const declaration = try databaseOptions(&tokens, source, end);
                 end = declaration.end;
                 command = .{ .create = .{ .name = name, .template = declaration.template } };
+            } else if (is_drop and (wordIs(source, end, "with") or (end.kind == .symbol and end.symbol == .lparen))) {
+                // DROP DATABASE name [WITH] ( FORCE [, ...] ) (DropdbStmt).
+                if (wordIs(source, end, "with")) end = try tokens.next();
+                if (end.kind != .symbol or end.symbol != .lparen) return error.Syntax;
+                while (true) {
+                    if (!wordIs(source, try tokens.next(), "force")) return error.Syntax;
+                    end = try tokens.next();
+                    if (end.kind == .symbol and end.symbol == .comma) continue;
+                    if (end.kind != .symbol or end.symbol != .rparen) return error.Syntax;
+                    break;
+                }
+                end = try tokens.next();
             } else if (is_alter) {
                 if (!wordIs(source, end, "owner")) return error.UnsupportedStatement;
                 if (!wordIs(source, try tokens.next(), "to")) return error.Syntax;

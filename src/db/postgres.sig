@@ -4614,6 +4614,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 .drop_operator => "DROP OPERATOR",
                 .alter_operator => "ALTER OPERATOR",
                 .drop_language => "DROP LANGUAGE",
+                .drop_database => "DROP DATABASE",
                 .create_event_trigger => "CREATE EVENT TRIGGER",
                 .alter_event_trigger => "ALTER EVENT TRIGGER",
                 .drop_event_trigger => "DROP EVENT TRIGGER",
