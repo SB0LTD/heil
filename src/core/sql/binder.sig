@@ -6018,10 +6018,22 @@ pub fn Binder(comptime config: types.Config) type {
                 // Wave-7 built-ins are typed by typeBuiltinScalar.
                 .builtin_immutable, .builtin_stable, .builtin_volatile, .json_set_call => {},
                 .grouping => {
-                    if(!scope.aggregates) return error.GroupingError;
+                    // check_agglevels_and_constraints: GROUPING belongs to
+                    // the nearest block its arguments read (agglevelsup);
+                    // the blocks between read that block's grouped row.
+                    var level:u8=no_level;
+                    var arg=n.b;
+                    while(arg!=none):(arg=context.node(arg).next) level=@min(level,minimumLevel(context,arg));
+                    if(level==no_level) level=0;
+                    var owner:*const Scope=scope;
+                    for(0..level) |_| {
+                        if(owner.plan!=none) noteOuter(&plansOf(context).items[owner.plan],null);
+                        owner=owner.parent orelse return error.GroupingError;
+                    }
+                    if(!owner.aggregates) return error.GroupingError;
                     if(count==0 or count>31) return error.InvalidParameterValue;
-                    n.ty=.int4;n.constant=false;
-                    if(scope.saw_aggregate) |flag| flag.*=true;
+                    n.ty=.int4;n.constant=false;n.level=level;
+                    if(owner.saw_aggregate) |flag| flag.*=true;
                 },
                 .window_call => unreachable,
                 .mysql_ifnull => unreachable, // Parsed directly as COALESCE.
@@ -17017,6 +17029,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return;
             for (p.keys[0..p.key_count]) |key| if (sameExpr(context, id, key)) return;
             const n = context.node(id);
+            if(n.kind==.function and n.func==.grouping and n.level!=0) return;
             if(n.kind==.function and n.func==.grouping) {
                 var item=n.b;
                 while(item!=none):(item=context.node(item).next) {
@@ -17145,6 +17158,16 @@ pub fn Binder(comptime config: types.Config) type {
                     const copy = try context.pool.add(n.*);
                     context.node(copy).next = none;
                     try keyCollation(context, copy, false);
+                    // With grouping sets the dependent column is in every
+                    // set, as its key columns are (gset_common).
+                    if (p.grouping_sets != none) {
+                        if (p.key_count >= 64) return;
+                        var set = p.grouping_sets;
+                        while (set != none) : (set = context.node(set).next) {
+                            const mask: u64 = @bitCast(context.node(set).integer);
+                            context.node(set).integer = @bitCast(mask | (@as(u64, 1) << @intCast(p.key_count)));
+                        }
+                    }
                     p.keys[p.key_count] = copy;
                     p.key_count += 1;
                     return;
@@ -17176,10 +17199,15 @@ pub fn Binder(comptime config: types.Config) type {
                 break :blk entry.constraints[index].keyColumns();
             };
             if (columns.len == 0) return false;
+            // Grouping sets: only keys every set holds count (gset_common).
+            var common: u64 = ~@as(u64, 0);
+            var set = p.grouping_sets;
+            while (set != none) : (set = context.node(set).next) common &= @as(u64, @bitCast(context.node(set).integer));
             for (columns) |column| {
                 var found = false;
-                for (p.keys[0..@min(user_keys, p.key_count)]) |key| {
+                for (p.keys[0..@min(user_keys, p.key_count)], 0..) |key, key_index| {
                     const k = context.node(key);
+                    if (key_index < 64 and (common >> @intCast(key_index)) & 1 == 0) continue;
                     if (k.kind == .column and k.level == 0 and k.relation == relation and k.column == column) {
                         found = true;
                         break;
@@ -17193,6 +17221,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn groupify(context: *const Context, p: *Plan, id: u16) Error!void {
             if (id == none) return;
             const n = context.node(id);
+            if(n.kind==.function and n.func==.grouping and n.level!=0) return;
             if(n.kind==.function and n.func==.grouping) {
                 var item=n.b;
                 while(item!=none):(item=context.node(item).next) {
@@ -17314,6 +17343,29 @@ pub fn Binder(comptime config: types.Config) type {
                 .in_subquery => {
                     try groupifyOuter(context, p, sub, n.a, depth);
                     return groupifySublink(context, p, @intCast(n.integer), depth + 1);
+                },
+                // GROUPING() of this block's keys inside a sub-select: its
+                // arguments become key indexes, read from the grouped row's
+                // mask `depth` blocks out.
+                .function => if (n.func == .grouping and n.level == depth) {
+                    var item = n.b;
+                    while (item != none) : (item = context.node(item).next) {
+                        const arg = context.node(item);
+                        var found: ?usize = null;
+                        if (arg.kind == .column and arg.level == depth) for (p.keys[0..p.key_count], 0..) |key, index| {
+                            const k = context.node(key);
+                            if (k.kind == .column and k.level == 0 and k.relation == arg.relation and k.column == arg.column) {
+                                found = index;
+                                break;
+                            }
+                        };
+                        const index = found orelse return groupingArgument(context, item);
+                        noteOuter(sub, .{ .level = depth, .relation = group_relation, .column = @intCast(index) });
+                        const next = arg.next;
+                        arg.* = .{ .kind = .int_literal, .integer = @intCast(index), .ty = .int4, .constant = true, .next = next };
+                    }
+                    n.integer = @intCast(p.key_count);
+                    return;
                 },
                 else => {},
             }
@@ -19746,7 +19798,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const gc = &grouping_context;
                 // Columns functionally dependent on a grouped primary key
                 // (check_functional_grouping) group with it.
-                if (!q.rollup and p.grouping_sets == none and user_keys != 0) {
+                if (!q.rollup and user_keys != 0) {
                     window_def=q.window_defs;
                     while(window_def!=none) : (window_def=context.pool.windows[window_def].next) {
                         const spec=&context.pool.windows[window_def];
@@ -20237,6 +20289,70 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// select_active_windows (planner.c): WindowAggs run in the order
+        /// common_prefix_cmp sorts their partition-then-order keys, highest
+        /// tleSortGroupRef first, then the larger sort operator (DESC before
+        /// ASC), NULLS FIRST first, and a longer key list before its prefix;
+        /// the last one decides the rows' order. A key's ref follows
+        /// transformSelectStmt: ORDER BY items first, then window keys as
+        /// the windows name them (input columns stand for the expressions).
+        fn orderActiveWindows(context:*const Context,p:*Plan) void {
+            if(p.window_count<2) return;
+            var refs:[Plans.plan_width]u16=undefined;
+            var assigned:std.StaticBitSet(Plans.plan_width)=.empty;
+            var next:u16=1;
+            for(p.order[0..p.order_count]) |key| {
+                const target=p.targets[key.column];const n=context.node(target);
+                if(n.kind!=.column or n.relation!=0 or n.level!=0 or n.column>=Plans.plan_width) continue;
+                var output=false;
+                for(p.windows[0..p.window_count]) |*win| output=output or win.output_node==target;
+                if(output or assigned.isSet(n.column)) continue;
+                assigned.set(n.column);refs[n.column]=next;next+=1;
+            }
+            for(p.windows[0..p.window_count]) |*win| {
+                for(p.windowPartition(win)) |column| if(column<Plans.plan_width and !assigned.isSet(column)) {assigned.set(column);refs[column]=next;next+=1;};
+                for(p.windowOrder(win)) |key| if(key.column<Plans.plan_width and !assigned.isSet(key.column)) {assigned.set(key.column);refs[key.column]=next;next+=1;};
+            }
+            // Insertion sort: equal key lists sort the same, so ties may stay.
+            var index:usize=1;
+            while(index<p.window_count) : (index+=1) {
+                const moving=p.windows[index];var at=index;
+                while(at>0 and windowPrefixOrder(p,&refs,&moving,&p.windows[at-1])<0) : (at-=1) p.windows[at]=p.windows[at-1];
+                p.windows[at]=moving;
+            }
+        }
+
+        /// One uniqueOrder entry: a partition key sorts ASC NULLS LAST; an
+        /// ORDER BY key equal to one of the partition keys is dropped.
+        const WindowSortItem=struct{column:u16,descending:bool,nulls_first:bool};
+        fn windowSortItem(p:*const Plan,win:*const Window,position:usize) ?WindowSortItem {
+            const partition=p.windowPartition(win);
+            if(position<partition.len) return .{.column=partition[position],.descending=false,.nulls_first=false};
+            var remaining=position-partition.len;
+            for(p.windowOrder(win)) |key| {
+                const duplicate=!key.descending and !key.nulls_first and std.mem.indexOfScalar(u16,partition,key.column)!=null;
+                if(duplicate) continue;
+                if(remaining==0) return .{.column=key.column,.descending=key.descending,.nulls_first=key.nulls_first};
+                remaining-=1;
+            }
+            return null;
+        }
+        fn windowPrefixOrder(p:*const Plan,refs:*const [Plans.plan_width]u16,a:*const Window,b:*const Window) i8 {
+            var position:usize=0;
+            while(true) : (position+=1) {
+                const x=windowSortItem(p,a,position);const y=windowSortItem(p,b,position);
+                if(x==null or y==null) {
+                    if(x!=null) return -1;
+                    if(y!=null) return 1;
+                    return 0;
+                }
+                const rx=refs[x.?.column];const ry=refs[y.?.column];
+                if(rx!=ry) return if(rx>ry) -1 else 1;
+                if(x.?.descending!=y.?.descending) return if(x.?.descending) -1 else 1;
+                if(x.?.nulls_first!=y.?.nulls_first) return if(x.?.nulls_first) -1 else 1;
+            }
+        }
+
         fn lowerWindows(context:*const Context,id:u16) Error!void {
             const plans=plansOf(context);const p=&plans.items[id];var active=false;
             for(p.targets[0..p.width]) |target| active=active or containsWindow(context,target);
@@ -20252,6 +20368,7 @@ pub fn Binder(comptime config: types.Config) type {
             input.width=input.count+p.window_count;
             if(input.width>Plans.plan_width) return over(context, .projection_columns, error.StatementTooComplex);
             try planRoom(context,input,input.count,input.width);
+            orderActiveWindows(context,p);
             for(p.windows[0..p.window_count],0..) |*win,index| {
                 win.result=@intCast(input.count+index);context.node(win.output_node).column=win.result;
                 input.targets[win.result]=try context.pool.add(.{.kind=.null_literal,.ty=.unknown,.constant=true});
