@@ -5201,7 +5201,6 @@ pub fn Routines(comptime config: types.Config) type {
                     var used: usize = 0;
                     var next: usize = 0;
                     var at: usize = 0;
-                    const text_column: V.Column = .{ .data_type = .text };
                     while (at < pattern.len) : (at += 1) {
                         var piece: []const u8 = pattern[at .. at + 1];
                         var value: V.Cell = .null_value;
@@ -5209,9 +5208,19 @@ pub fn Routines(comptime config: types.Config) type {
                             if (at + 1 < pattern.len and pattern[at + 1] == '%') {
                                 at += 1;
                             } else {
-                                value = try self.evaluate(spans[next], .run, &text_column);
+                                // exec_stmt_raise prints each argument with its
+                                // type's output function (a boolean is t / f,
+                                // not the text cast's true / false).
+                                self.noteExpression(spans[next], false);
+                                var from: types.Type = .unknown;
+                                const raw = try self.host.routineEvaluateTyped(self.frame, self.source, spans[next].start, spans[next].end, null, &from);
                                 next += 1;
-                                piece = if (value == .text) value.text.slice() else "<NULL>";
+                                if (raw == .boolean) {
+                                    piece = if (raw.boolean) "t" else "f";
+                                } else {
+                                    value = if (raw == .null_value) raw else try self.castValue(raw, from, .text, -1);
+                                    piece = if (value == .text) value.text.slice() else "<NULL>";
+                                }
                             }
                         }
                         if (piece.len > out.bytes.len - used) {
