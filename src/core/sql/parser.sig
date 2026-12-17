@@ -2279,8 +2279,9 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeRaw("collate")) {
                 // The binder resolves user collation names (42704).
                 change.collation = try self.collationName();
-                if (!collation_module.collatable(spec.ty)) return error.TypeMismatch;
-                if (change.collation.state == .unsupported) return error.UnsupportedStatement;
+                // A type without collations is the binder's 42804 (with
+                // its message); an unsupported collation of one is 0A000.
+                if (collation_module.collatable(spec.ty) and change.collation.state == .unsupported) return error.UnsupportedStatement;
             }
             if (try self.takeRaw("using")) {
                 const start = self.tokenStart();
@@ -4465,8 +4466,8 @@ pub fn Parser(comptime config: types.Config) type {
                     // Column collations (ddl-alter, wave 5): stored by
                     // definition format 8; "default" is the same as no clause.
                     const value = try self.collationName();
-                    if (!collation_module.collatable(column.type_name) and column.user_type.len == 0) return error.TypeMismatch;
-                    if (value.state == .unsupported) return error.UnsupportedStatement;
+                    // A type without collations is the binder's 42804.
+                    if (value.state == .unsupported and (collation_module.collatable(column.type_name) or column.user_type.len != 0)) return error.UnsupportedStatement;
                     column.collation = value;
                 } else if (self.mode == .standard and self.isWord("NULL")) {
                     if (saw_nullable and column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });

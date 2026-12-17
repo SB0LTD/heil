@@ -9078,7 +9078,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // A composite or enum type has no collation (42804); a
                 // domain has its value type's.
                 const declared: ast.Type = if (definition.user_type.len == 0) definition.type_name else types.typeOfData(column.data_type);
-                if (!collation.collatable(declared)) return error.TypeMismatch;
+                if (!collation.collatable(declared)) return notCollatable(context, declared, definition.name.span.start);
                 const oid = try clauseCollation(context, definition.collation);
                 column.collation = if (oid == collation.default_oid) 0 else oid;
             }
@@ -10098,6 +10098,40 @@ pub fn Binder(comptime config: types.Config) type {
             return error.UndefinedFunction;
         }
 
+        /// "collations are not supported by type T" (42804), at the COLLATE
+        /// keyword after `from` (the column's name) when there is one.
+        noinline fn notCollatable(context: *const Context, ty: ast.Type, from: ?usize) Error {
+            var builder = fail(context, error.TypeMismatch).message("collations are not supported by type {s}", .{if (ty == .unknown) "unknown" else typeDisplayName(ty)});
+            if (from) |start| if (collateKeyword(context.source, start)) |at| {
+                builder = builder.position(at);
+            };
+            return builder.raise();
+        }
+
+        /// The offset of the next COLLATE keyword at or after `from`,
+        /// outside quoted text; null past the end of the clause.
+        fn collateKeyword(source: []const u8, from: usize) ?usize {
+            var at = from;
+            while (at < source.len) {
+                const byte = source[at];
+                if (byte == '"' or byte == '\'') {
+                    at += 1;
+                    while (at < source.len and source[at] != byte) at += 1;
+                    at += 1;
+                    continue;
+                }
+                if (byte == ',' or byte == ';') return null;
+                if (std.ascii.isAlphabetic(byte) or byte == '_') {
+                    const word_start = at;
+                    while (at < source.len and (std.ascii.isAlphanumeric(source[at]) or source[at] == '_' or source[at] == '$')) at += 1;
+                    if (std.ascii.eqlIgnoreCase(source[word_start..at], "collate")) return word_start;
+                    continue;
+                }
+                at += 1;
+            }
+            return null;
+        }
+
         /// format_type_be's name of a bound type (`unknown` for an untyped
         /// literal).
         fn typeDisplayName(ty: ast.Type) []const u8 {
@@ -10170,7 +10204,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A chain and its carries take the collation of a run (typeChain).
             if (n.kind == .function and (n.func == .chain or n.func == .chain_carry)) return;
             if (n.collate_clause) {
-                if (!collation.collatable(n.ty)) return error.TypeMismatch;
+                if (!collation.collatable(n.ty)) return notCollatable(context, n.ty, null);
                 switch (n.collation_state) {
                     .pending => {
                         n.collation = try resolveCollationName(context, n.collation);
@@ -22667,7 +22701,7 @@ pub fn Binder(comptime config: types.Config) type {
             target.collation = 0;
             if (target.data_type == .record or types.elementData(target.data_type) == .record) try userColumnType(context, &definition, &target);
             if (change.collation.state != .none) {
-                if (!collation.collatable(types.typeOfData(target.data_type))) return error.TypeMismatch;
+                if (!collation.collatable(types.typeOfData(target.data_type))) return notCollatable(context, types.typeOfData(target.data_type), change.column.span.start);
                 const oid = try clauseCollation(context, change.collation);
                 target.collation = if (oid != collation.default_oid) oid else 0;
             }
