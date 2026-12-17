@@ -3679,6 +3679,18 @@ pub fn Binder(comptime config: types.Config) type {
                         n.constant = false;
                         return;
                     }
+                    if (base.ty == .record and base.typmod <= 0 and base.kind == .row_constructor and f != .jsonb_populate_record_valid) {
+                        // ROW(...): its own fields f1, f2, ... (a blessed
+                        // anonymous row type).
+                        const second = context.node(n.b).next;
+                        const second_ty = context.node(second).ty;
+                        if (second_ty != .unknown and !value.castable(second_ty, document, .implicit)) return error.UndefinedFunction;
+                        context.node(n.b).next = try convert(context, second, document, -1, .implicit);
+                        n.ty = .record;
+                        n.typmod = -1;
+                        n.constant = false;
+                        return;
+                    }
                     if (base.ty == .record and base.typmod <= 0) return fail(context, error.UnsupportedStatement).message("could not determine row type for result of {s}", .{JS.nameOf(f)}).hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list.", .{}).raise();
                     if (base.ty != .record or base.typmod <= 0) return fail(context, error.TypeMismatch).message("first argument of {s} must be a row type", .{JS.nameOf(f)}).raise();
                     const second = context.node(n.b).next;
@@ -3701,6 +3713,34 @@ pub fn Binder(comptime config: types.Config) type {
                 },
             }
             n.constant = false;
+        }
+
+        /// tupledesc_match: a ROW(...) base of a call with a column
+        /// definition list must have its shape (42804).
+        noinline fn checkAnonymousRow(context: *const Context, base: *const ast.Node, aliases: u16) Error!void {
+            if (base.kind != .row_constructor) return;
+            var fields: usize = 0;
+            var field = base.b;
+            while (field != none) : (field = context.node(field).next) fields += 1;
+            var expected: usize = 0;
+            var alias = aliases;
+            while (alias != none) : (alias = context.node(alias).next) expected += 1;
+            if (fields != expected) return fail(context, error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                .detail("Returned row contains {d} attribute{s}, but query expects {d}.", .{ fields, if (fields == 1) "" else "s", expected }).raise();
+            field = base.b;
+            alias = aliases;
+            var position: usize = 1;
+            while (field != none) : ({
+                field = context.node(field).next;
+                alias = context.node(alias).next;
+                position += 1;
+            }) {
+                const returned = context.node(field).ty;
+                const wanted = context.node(alias).cast_type;
+                if (returned == wanted or returned == .unknown or context.node(alias).star) continue;
+                return fail(context, error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                    .detail("Returned type {s} at ordinal position {d}, but query expects {s}.", .{ typeDisplayName(returned), position, typeDisplayName(wanted) }).raise();
+            }
         }
 
         fn jsonSetColumn(context: *const Context, p: *Plan, column: usize, column_name: V.Name, ty: ast.Type, typmod: i32) Error!void {
@@ -3742,11 +3782,17 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .composite, .coldef => if (JS.shape(f) == .coldef or anonymous) {
                     if (!typed_aliases) return fail(context, error.Syntax).message("a column definition list is required for functions returning \"record\"", .{}).raise();
+                    if (anonymous) try checkAnonymousRow(context, context.node(call.b), item.column_aliases);
                     var alias = item.column_aliases;
                     while (alias != none) : (alias = context.node(alias).next) {
                         const entry = context.node(alias);
                         if (!entry.boolean) return error.Syntax;
-                        try jsonSetColumn(context, p, column, toName(context, entry.name), entry.cast_type, entry.typmod);
+                        if (entry.star) {
+                            // A composite type named in the list.
+                            const index = (try userTypeLookup(context, entry.qualifier, .{}, .composite_type, false)) orelse
+                                return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{toName(context, entry.qualifier).slice()}).position(identStart(entry.qualifier)).raise();
+                            try jsonSetColumn(context, p, column, toName(context, entry.name), .record, @intCast(compositeCatalog(context).?.items[index].oid));
+                        } else try jsonSetColumn(context, p, column, toName(context, entry.name), entry.cast_type, entry.typmod);
                         column += 1;
                     }
                 } else {
@@ -7227,14 +7273,16 @@ pub fn Binder(comptime config: types.Config) type {
                     if (base_ty == .jsonb) {
                         // jsonb[...] (jsonb_subscript_fetch): integer
                         // subscripts stay int4, the others are text.
-                        if (array_module.Subscripts.decode(n.integer).slice()) return fail(context, error.TypeMismatch).message("jsonb subscript does not support slices", .{}).raise();
+                        if (array_module.Subscripts.decode(n.integer).slice()) return jsonbSliceFailure(context, n, context.node(n.b).next);
                         var link = &context.node(n.b).next;
                         while (link.* != none) {
                             const id = link.*;
                             const after = context.node(id).next;
                             const sub_ty = context.node(id).ty;
-                            if (!value.integral(sub_ty) and sub_ty != .unknown and !value.castable(sub_ty, .text, .implicit))
-                                return fail(context, error.TypeMismatch).message("subscript type {s} is not supported", .{typeDisplayName(sub_ty)}).hint("jsonb subscript must be coercible to either integer or text.", .{}).raise();
+                            if (!value.integral(sub_ty) and sub_ty != .unknown and !value.castable(sub_ty, .text, .implicit)) {
+                                const builder = fail(context, error.TypeMismatch).message("subscript type {s} is not supported", .{typeDisplayName(sub_ty)}).hint("jsonb subscript must be coercible to either integer or text.", .{});
+                                return (if (subscriptStart(context, id)) |offset| builder.position(offset) else builder).raise();
+                            }
                             const subscript = if (value.integral(context.node(id).ty)) try convert(context, id, .int4, -1, .implicit) else try convert(context, id, .text, -1, .implicit);
                             if (context.node(subscript).ty != .int4 and context.node(subscript).ty != .text) return error.TypeMismatch;
                             link.* = subscript;
@@ -12004,6 +12052,45 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// The source offset of an expression's leftmost column (exprLocation
         /// of a column or a cast of one), if any.
+        /// exprLocation of a subscript: a literal's or a column's start.
+        fn subscriptStart(context: *const Context, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .int_literal => if (n.text.len != 0) n.text.start else null,
+                .decimal_literal => n.name.span.start,
+                .text_literal => if (n.text.start != 0) n.text.start - 1 else null,
+                .cast => subscriptStart(context, n.a),
+                else => leftmostStart(context, id),
+            };
+        }
+
+        /// jsonb_subscript_transform's slice error, at the last slice's
+        /// upper bound (else its lower bound).
+        noinline fn jsonbSliceFailure(context: *const Context, n: *const ast.Node, first: u16) Error {
+            const layout = array_module.Subscripts.decode(n.integer);
+            var item = first;
+            var at: ?usize = null;
+            for (layout.flags[0..layout.count]) |flag| {
+                var lower: u16 = none;
+                var upper: u16 = none;
+                if (flag & array_module.Subscripts.lower_flag != 0) {
+                    lower = item;
+                    item = context.node(item).next;
+                }
+                if (flag & array_module.Subscripts.upper_flag != 0) {
+                    upper = item;
+                    item = context.node(item).next;
+                }
+                if (flag & array_module.Subscripts.slice_flag != 0) {
+                    at = subscriptStart(context, if (upper != none) upper else lower);
+                    break;
+                }
+            }
+            const builder = fail(context, error.TypeMismatch).message("jsonb subscript does not support slices", .{});
+            return (if (at) |offset| builder.position(offset) else builder).raise();
+        }
+
         fn leftmostStart(context: *const Context, id: u16) ?usize {
             if (id == none) return null;
             const n = context.node(id);

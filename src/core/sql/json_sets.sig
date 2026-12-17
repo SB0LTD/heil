@@ -272,21 +272,38 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
         /// json[b]_populate_record[set] in a select list: each row as a
         /// value of the base's composite type (populate_record's result).
         fn compositeValues(ctx: *const E.Context, call: *const ast.Node, f: SetFn, sink: anytype) Error!void {
-            const oid: u32 = @intCast(@max(call.typmod, 0));
-            const layout = value_module.compositeLayout(ctx.session, oid) orelse return error.UndefinedObject;
+            var oid: u32 = @intCast(@max(call.typmod, 0));
             var tys: [config.columns]ast.Type = undefined;
             var typmods: [config.columns]i32 = undefined;
             var field_names: [config.columns]V.Name = undefined;
             var data_types: [config.columns]types.DataType = undefined;
             var width: usize = 0;
-            var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
-            while (fields.next()) |field| : (width += 1) {
-                if (width == tys.len) return error.ColumnCapacity;
-                const typed = fieldType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
-                tys[width] = typed.ty;
-                typmods[width] = typed.typmod;
-                field_names[width] = .{};
-                data_types[width] = types.dataTypeOf(typed.ty);
+            if (oid == 0) {
+                // A ROW(...) base: its fields' types, named f1, f2, ...
+                oid = types.record_oid;
+                const base = try E.eval(ctx, call.b);
+                if (base == .record) {
+                    var reader = V.Records.Reader.init(base.record.slice());
+                    var field: V.Records.Field = .{};
+                    while (reader.next(&field)) : (width += 1) {
+                        if (width == tys.len) return error.ColumnCapacity;
+                        tys[width] = types.typeOfData(field.data_type);
+                        typmods[width] = field.typmod;
+                        field_names[width] = .{};
+                        data_types[width] = field.data_type;
+                    }
+                }
+            } else {
+                const layout = value_module.compositeLayout(ctx.session, oid) orelse return error.UndefinedObject;
+                var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                while (fields.next()) |field| : (width += 1) {
+                    if (width == tys.len) return error.ColumnCapacity;
+                    const typed = fieldType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
+                    tys[width] = typed.ty;
+                    typmods[width] = typed.typmod;
+                    field_names[width] = .{};
+                    data_types[width] = types.dataTypeOf(typed.ty);
+                }
             }
             const Composite = struct {
                 sink: @TypeOf(sink),
@@ -446,8 +463,16 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
             // Domain attributes: populate_record_field's domain_check on
             // every field, found in the JSON or not.
             var domains: [config.columns]u32 = @splat(0);
+            var anonymous: [config.columns][8]u8 = undefined;
             if (populate) {
                 const oid: u32 = @intCast(@max(node(ctx, call.b).typmod, 0));
+                if (oid == 0 and base == .record) {
+                    // A ROW(...) base: keys f1, f2, ...
+                    for (keys[0..width], 0..) |*key, index| {
+                        if (key.len != 0) continue;
+                        key.* = std.fmt.bufPrint(&anonymous[index], "f{d}", .{index + 1}) catch return error.ColumnCapacity;
+                    }
+                }
                 if (value_module.compositeLayout(ctx.session, oid)) |layout| {
                     var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
                     var index: usize = 0;

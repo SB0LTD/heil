@@ -6109,9 +6109,20 @@ pub fn Parser(comptime config: types.Config) type {
                     // lane: jsonb_to_record): `boolean` marks it, the type
                     // is in cast_type / typmod.
                     if (item.function != none and !self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
-                        const spec = try self.typeName();
-                        self.pool.nodes[node].cast_type = spec.ty;
-                        self.pool.nodes[node].typmod = spec.typmod;
+                        if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                            const spec = try self.typeName();
+                            self.pool.nodes[node].cast_type = spec.ty;
+                            self.pool.nodes[node].typmod = spec.typmod;
+                        } else {
+                            // A user type (a composite type): `qualifier`
+                            // names it, `star` marks it; the binder
+                            // resolves it.
+                            const named = try self.qualifiedName();
+                            if (named.schema != null or self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                            self.pool.nodes[node].qualifier = named.name;
+                            self.pool.nodes[node].star = true;
+                            self.pool.nodes[node].cast_type = .unknown;
+                        }
                         self.pool.nodes[node].boolean = true;
                     }
                     if (last == none) item.column_aliases = node else self.pool.nodes[last].next = node;
