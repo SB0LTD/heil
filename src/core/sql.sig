@@ -22091,6 +22091,160 @@ pub fn Database(comptime config: Config) type {
             return 'i';
         }
 
+        /// pg_get_object_address's list length checks (objectaddress.c),
+        /// made before any lookup.
+        fn addressListLengths(self: *Self, input: *const AddressInput) Error!void {
+            const t = input.object_type;
+            const eq = struct {
+                fn f(a: []const u8, b: []const u8) bool {
+                    return std.mem.eql(u8, a, b);
+                }
+            }.f;
+            const typename = eq(t, "type") or eq(t, "domain") or eq(t, "cast") or eq(t, "domain constraint") or eq(t, "transform");
+            if (typename and input.name_count != 1) return self.raiseWith(error.InvalidParameterValue).message("name list length must be exactly 1", .{}).raise();
+            if (input.name_count == 0) return;
+            if ((eq(t, "publication namespace") or eq(t, "user mapping")) and input.name_count != 1)
+                return self.raiseWith(error.InvalidParameterValue).message("name list length must be exactly 1", .{}).raise();
+            if (eq(t, "publication namespace") or eq(t, "user mapping") or eq(t, "domain constraint") or eq(t, "cast") or eq(t, "publication relation") or eq(t, "default acl") or eq(t, "transform")) {
+                if (input.arg_count != 1) return self.raiseWith(error.InvalidParameterValue).message("argument list length must be exactly 1", .{}).raise();
+            } else if (eq(t, "operator family") or eq(t, "operator class")) {
+                if (input.name_count < 2) return self.raiseWith(error.InvalidParameterValue).message("name list length must be at least 2", .{}).raise();
+            } else if (eq(t, "operator of access method") or eq(t, "function of access method")) {
+                if (input.name_count < 3) return self.raiseWith(error.InvalidParameterValue).message("name list length must be at least 3", .{}).raise();
+                if (input.arg_count != 2) return self.raiseWith(error.InvalidParameterValue).message("argument list length must be exactly 2", .{}).raise();
+            } else if (eq(t, "operator")) {
+                if (input.arg_count != 2) return self.raiseWith(error.InvalidParameterValue).message("argument list length must be exactly 2", .{}).raise();
+            }
+        }
+
+        /// A type named in an address (LookupTypeNameOid): its OID, or
+        /// 42704 "type ... does not exist".
+        fn addressType(self: *Self, name: []const u8) Error!u32 {
+            const bare = if (std.mem.startsWith(u8, name, "pg_catalog.")) name["pg_catalog.".len..] else name;
+            const builtin: ?u32 = types.regtypeInput(bare) catch null;
+            const user: ?u32 = if (builtin == null) (postgresTypeOid(self, name) catch null) else null;
+            return builtin orelse user orelse self.raiseWith(error.UndefinedObject).message("type "{s}" does not exist", .{name}).raise();
+        }
+
+        /// The address kinds after the ones objectAddress resolves itself:
+        /// text search objects, conversions and domain constraints are
+        /// found; the others report PostgreSQL's lookup errors and are
+        /// otherwise unsupported (false).
+        noinline fn addressMore(self: *Self, input: *const AddressInput, snap: Snapshot, classid: *u32, objid: *u32) Error!bool {
+            const t = input.object_type;
+            const names = input.names[0..input.name_count];
+            const args = input.args[0..input.arg_count];
+            const eq = struct {
+                fn f(a: []const u8, b: []const u8) bool {
+                    return std.mem.eql(u8, a, b);
+                }
+            }.f;
+            var text: [3 * config.name_bytes + 8]u8 = undefined;
+            const schema_kinds = [_]struct { name: []const u8, kind: CO.Kind, class: u32 }{
+                .{ .name = "text search parser", .kind = .ts_parser, .class = 3601 },
+                .{ .name = "text search dictionary", .kind = .ts_dict, .class = 3600 },
+                .{ .name = "text search template", .kind = .ts_template, .class = 3764 },
+                .{ .name = "text search configuration", .kind = .ts_config, .class = 3602 },
+                .{ .name = "conversion", .kind = .conversion, .class = 2607 },
+            };
+            for (schema_kinds) |entry| {
+                if (!eq(entry.name, t)) continue;
+                const joined = joinedNames(names, &text);
+                if (names.len > 3 or (names.len == 3 and !eq(names[0], self.session.database)))
+                    return self.raiseWith(error.UnsupportedStatement).message("cross-database references are not implemented: {s}", .{joined}).raise();
+                const name = names[names.len - 1];
+                var path: [relation_path_capacity + 1]u32 = undefined;
+                var count: usize = 0;
+                if (names.len >= 2) {
+                    const schema = names[names.len - 2];
+                    path[0] = namespaceFor(&self.catalog, schema, snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema "{s}" does not exist", .{schema}).raise();
+                    count = 1;
+                } else {
+                    path[0] = catalog_module.catalog_namespace;
+                    var rest: [relation_path_capacity]u32 = undefined;
+                    const more = self.relationPath(snap, &rest);
+                    @memcpy(path[1 .. 1 + more], rest[0..more]);
+                    count = 1 + more;
+                }
+                for (path[0..count]) |namespace| {
+                    for (&self.catalog_objects.items) |*o| {
+                        if (o.kind != entry.kind or o.target != namespace or !O.visible(o, snap) or !eq(o.name.slice(), name)) continue;
+                        classid.* = entry.class;
+                        objid.* = o.oid;
+                        return true;
+                    }
+                }
+                return self.raiseWith(error.UndefinedObject).message("{s} "{s}" does not exist", .{ entry.name, joined }).raise();
+            }
+            if (eq(t, "domain constraint")) {
+                const domain = try self.addressType(names[0]);
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .domain_constraint or o.target != domain or !O.visible(o, snap) or !eq(o.name.slice(), args[0])) continue;
+                    classid.* = CO.class_constraint;
+                    objid.* = o.oid;
+                    return true;
+                }
+                return self.raiseWith(error.UndefinedObject).message("constraint "{s}" for domain {s} does not exist", .{ args[0], names[0] }).raise();
+            }
+            if (eq(t, "cast")) {
+                _ = try self.addressType(names[0]);
+                _ = try self.addressType(args[0]);
+                return false;
+            }
+            if (eq(t, "transform")) {
+                _ = try self.addressType(names[0]);
+                return false;
+            }
+            if (eq(t, "table constraint")) {
+                if (names.len < 2) return self.raiseWith(error.Syntax).message("must specify relation and object name", .{}).raise();
+                _ = try self.addressRelation(names[0 .. names.len - 1], snap);
+                return false;
+            }
+            if (eq(t, "default value")) {
+                if (names.len < 2) return self.raiseWith(error.Syntax).message("column name must be qualified", .{}).raise();
+                const relation_names = names[0 .. names.len - 1];
+                const table_oid = try self.addressRelation(relation_names, snap);
+                const column = names[names.len - 1];
+                var found = false;
+                if (self.visibleTableSlot(table_oid, snap)) |slot| {
+                    const table = &self.tables[slot];
+                    for (table.columns[0..table.column_count]) |*entry| found = found or eq(entry.name.slice(), column);
+                }
+                if (!found) return self.raiseWith(error.ColumnNotFound).message("column "{s}" of relation "{s}" does not exist", .{ column, joinedNames(relation_names, &text) }).raise();
+                return false;
+            }
+            if (eq(t, "operator class") or eq(t, "operator family")) {
+                const methods = [_][]const u8{ "btree", "hash", "gist", "gin", "spgist", "brin" };
+                for (methods) |method| {
+                    if (eq(method, names[0])) break;
+                } else return self.raiseWith(error.UndefinedObject).message("access method "{s}" does not exist", .{names[0]}).raise();
+                return false;
+            }
+            if (eq(t, "user mapping")) {
+                if (!eq(names[0], "public") and self.catalog_objects.roleByName(names[0], snap) == null)
+                    return self.raiseWith(error.UndefinedObject).message("user mapping for user "{s}" on server "{s}" does not exist", .{ names[0], args[0] }).raise();
+                if (self.namedObject(.server, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("server "{s}" does not exist", .{args[0]}).raise();
+                return false;
+            }
+            if (eq(t, "default acl")) {
+                const kind: u8 = if (args[0].len == 0) 0 else args[0][0];
+                if (std.mem.indexOfScalar(u8, "rSfTnL", kind) == null or kind == 0)
+                    return self.raiseWith(error.InvalidParameterValue).message("unrecognized default ACL object type "{c}"", .{kind}).raise();
+                return false;
+            }
+            if (eq(t, "publication namespace")) {
+                _ = namespaceFor(&self.catalog, names[0], snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema "{s}" does not exist", .{names[0]}).raise();
+                if (self.namedObject(.publication, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("publication "{s}" does not exist", .{args[0]}).raise();
+                return false;
+            }
+            if (eq(t, "publication relation")) {
+                _ = try self.addressRelation(names, snap);
+                if (self.namedObject(.publication, args[0], snap) == null) return self.raiseWith(error.UndefinedObject).message("publication "{s}" does not exist", .{args[0]}).raise();
+                return false;
+            }
+            return false;
+        }
+
         fn exactlyOneName(self: *Self, input: *const AddressInput) Error![]const u8 {
             if (input.name_count != 1) return self.raiseWith(error.InvalidParameterValue).message("name list length must be exactly 1", .{}).raise();
             return input.names[0];
@@ -22118,6 +22272,7 @@ pub fn Database(comptime config: Config) type {
             for (unsupported_address_types) |unsupported| {
                 if (std.mem.eql(u8, unsupported, object_type)) return self.raiseWith(error.InvalidParameterValue).message("unsupported object type \"{s}\"", .{object_type}).raise();
             }
+            try self.addressListLengths(&input);
             if (input.name_count == 0) return self.raiseWith(error.InvalidParameterValue).message("name list length must be at least 1", .{}).raise();
             const names = input.names[0..input.name_count];
             var classid: u32 = 0;
@@ -22270,15 +22425,17 @@ pub fn Database(comptime config: Config) type {
                     classid = entry.class;
                     break;
                 } else {
-                    // Single-name kinds this catalog keeps no rows of.
-                    const missing_singles = [_][]const u8{ "language", "database", "tablespace", "access method", "subscription" };
-                    for (missing_singles) |entry| {
-                        if (!is(entry, object_type)) continue;
-                        const name = try self.exactlyOneName(&input);
-                        if (is(entry, "database") and is(name, self.session.database)) break;
-                        return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ entry, name }).raise();
+                    if (!try self.addressMore(&input, snap, &classid, &objid)) {
+                        // Single-name kinds this catalog keeps no rows of.
+                        const missing_singles = [_][]const u8{ "language", "database", "tablespace", "access method", "subscription" };
+                        for (missing_singles) |entry| {
+                            if (!is(entry, object_type)) continue;
+                            const name = try self.exactlyOneName(&input);
+                            if (is(entry, "database") and is(name, self.session.database)) break;
+                            return self.raiseWith(error.UndefinedObject).message("{s} \"{s}\" does not exist", .{ entry, name }).raise();
+                        }
+                        return self.raiseWith(error.UnsupportedStatement).message("unsupported object type \"{s}\"", .{object_type}).raise();
                     }
-                    return self.raiseWith(error.UnsupportedStatement).message("unsupported object type \"{s}\"", .{object_type}).raise();
                 }
             }
             if (out.len < 12) return error.TextCapacity;
