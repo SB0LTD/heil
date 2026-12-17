@@ -214,6 +214,11 @@ pub const float_text = float_module;
 /// (returns the number of comparisons; contract tests count them).
 pub const mergeSort = sort_module.mergeSort;
 pub const offerTopK = sort_module.offerTopK;
+/// PostgreSQL's qsort, plain and over abbreviated keys (tools/sort_bench).
+pub const pgSort = sort_module.pgSort;
+pub const pgSortAbbreviated = sort_module.pgSortAbbreviated;
+pub const sortSignedKey = sort_module.signedKey;
+pub const sortBytesKey = sort_module.bytesKey;
 pub const Error = types.Error;
 pub const ExecutionControl = types.ExecutionControl;
 pub const Dialect = types.Dialect;
@@ -2748,20 +2753,25 @@ pub fn Database(comptime config: Config) type {
                 if(!describe_only) for(self.workspace.nodes.nodes[0..self.workspace.nodes.len]) |node| {
                     if (node.ty == .regproc or types.elementType(node.ty) == .regproc) return error.UnsupportedStatement;
                     // A user type's regtype name needs the catalog hook (S071).
-                    if (node.ty == .regtype or types.elementType(node.ty) == .regtype) return error.UnsupportedStatement;
+                    const nodes = self.workspace.nodes.nodes[0..self.workspace.nodes.len];
+                    // `'integer'::regtype` and its text need no hook either.
+                    const builtin_regtype = builtinRegtype(nodes, expanded, &node) or
+                        (node.kind == .function and node.func == .regtype_out and node.b != ast.none and builtinRegtype(nodes, expanded, &nodes[node.b]));
+                    if ((node.ty == .regtype or types.elementType(node.ty) == .regtype) and !builtin_regtype) return error.UnsupportedStatement;
                     // A regclass / regtype / regnamespace / regprocedure /
                     // regrole value prints its object's name through the
                     // catalog hooks, which a detached read lacks: its
                     // output would be the bare number. A literal naming a
                     // built-in type (`'integer'::regtype`) needs no hook.
-                    if (node.reg != .none and !(node.reg == .regtype and builtinRegtype(self.workspace.nodes.nodes[0..self.workspace.nodes.len], expanded, &node)))
+                    if (node.reg != .none and !(node.reg == .regtype and builtin_regtype))
                         return error.UnsupportedStatement;
                     // CoerceToDomain checks through the database's domain hook.
                     if (node.domain_cast) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
-                        .to_regtype,.regtype_in,.regtype_out,.format_type,.pg_get_expr,.pg_get_userbyid,.pg_get_ruledef,.makeaclitem,
+                        .to_regtype,.regtype_in,.regtype_out=>if (!builtin_regtype) return error.UnsupportedStatement,
+                        .format_type,.pg_get_expr,.pg_get_userbyid,.pg_get_ruledef,.makeaclitem,
                         .has_table_privilege,.has_column_privilege,.has_any_column_privilege,.has_schema_privilege,
                         .has_sequence_privilege,.has_type_privilege,.pg_has_role,.has_database_privilege,.has_function_privilege,
                         .has_language_privilege,.has_foreign_data_wrapper_privilege,.has_server_privilege,.has_tablespace_privilege,

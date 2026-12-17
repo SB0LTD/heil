@@ -729,6 +729,9 @@ pub fn Exec(comptime config: types.Config) type {
             /// decorrelated block being run for one class of its keys
             /// (planner lane; decorPartBuild).
             joining: ?*const B.Plan = null,
+            /// The running join's WHERE conjuncts and the first item each
+            /// is available within (earlyKeepFrom, keepAfter).
+            where_stages: ?*const WhereStages = null,
             gate: ?Gate = null,
             /// The groups of a grouped block whose join's rows go straight
             /// into them as its last stage yields them (planner lane;
@@ -2383,12 +2386,51 @@ pub fn Exec(comptime config: types.Config) type {
                 return !self.availableWithin(id, first, stage, require_infallible) or (try E.truth(ctx, id)) == true;
             }
 
-            fn joinKeep(self: *Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool) Error!bool {
+            /// WHERE's conjuncts in evaluation order with the first join
+            /// item each is available within (availableWithin; never: max),
+            /// worked out once per join instead of once per tuple. Null
+            /// past `capacity` conjuncts (the tree walk serves those).
+            const WhereStages = struct {
+                const capacity = 32;
+                const never: u16 = 0xffff;
+                root: u16 = none,
+                ids: [capacity]u16 = undefined,
+                stages: [capacity]u16 = undefined,
+                count: usize = 0,
+
+                fn build(self: *WhereStages, query: *const Query, root: u16, items: usize) bool {
+                    self.* = .{ .root = root };
+                    return root != none and self.add(query, root, items);
+                }
+
+                fn add(self: *WhereStages, query: *const Query, id: u16, items: usize) bool {
+                    const n = query.pool.nodes[id];
+                    if (n.kind == .and_op) return self.add(query, n.a, items) and self.add(query, n.b, items);
+                    if (self.count == capacity) return false;
+                    var first: u16 = never;
+                    for (0..items) |stage| if (query.availableWithin(id, 0, stage, false)) {
+                        first = @intCast(stage);
+                        break;
+                    };
+                    self.ids[self.count] = id;
+                    self.stages[self.count] = first;
+                    self.count += 1;
+                    return true;
+                }
+            };
+
+            /// `prev`: the WHERE conjuncts available within items 0..prev
+            /// were judged true for this tuple at an earlier stage; they are
+            /// not evaluated again.
+            fn joinKeep(self: *Query, ctx: *E.Context, id: u16, stage: usize, last: bool, early: bool, prev: ?usize) Error!bool {
                 if (last) {
                     // A block run for one class of its keys keeps the
                     // complete rows of that class only.
                     if (self.gate) |*gate| if (gate.plan == self.joining and !try self.gatePass(gate, ctx)) return false;
-                    if (!try keep(ctx, id, null)) return false;
+                    if (prev) |judged| {
+                        ctx.row = null;
+                        if (!try self.keepAfter(ctx, id, judged)) return false;
+                    } else if (!try keep(ctx, id, null)) return false;
                     // A grouped block's complete row goes into its group
                     // here and is not kept as a tuple (sinkGroup).
                     if (self.sink) |sink| if (sink.plan == self.joining) {
@@ -2397,7 +2439,43 @@ pub fn Exec(comptime config: types.Config) type {
                     };
                     return true;
                 }
-                return !early or try self.earlyKeep(ctx, id, stage, false);
+                return !early or try self.earlyKeepFrom(ctx, id, prev, stage);
+            }
+
+            /// WHERE conjuncts that become judgeable at `stage`: available
+            /// within items 0..stage and not already within 0..prev.
+            fn earlyKeepFrom(self: *const Query, ctx: *E.Context, id: u16, prev: ?usize, stage: usize) Error!bool {
+                if (id == none) return true;
+                if (self.where_stages) |table| if (table.root == id) {
+                    for (table.ids[0..table.count], table.stages[0..table.count]) |conjunct, first| {
+                        if (first > stage) continue;
+                        if (prev) |judged| if (first <= judged) continue;
+                        if ((try E.truth(ctx, conjunct)) != true) return false;
+                    }
+                    return true;
+                };
+                const n = self.pool.nodes[id];
+                if (n.kind == .and_op) return try self.earlyKeepFrom(ctx, n.a, prev, stage) and try self.earlyKeepFrom(ctx, n.b, prev, stage);
+                if (!self.availableWithin(id, 0, stage, false)) return true;
+                if (prev) |judged| if (self.availableWithin(id, 0, judged, false)) return true;
+                return (try E.truth(ctx, id)) == true;
+            }
+
+            /// The rest of WHERE once its conjuncts available within items
+            /// 0..judged held: each remaining conjunct must be true.
+            fn keepAfter(self: *const Query, ctx: *E.Context, id: u16, judged: usize) Error!bool {
+                if (id == none) return true;
+                if (self.where_stages) |table| if (table.root == id) {
+                    for (table.ids[0..table.count], table.stages[0..table.count]) |conjunct, first| {
+                        if (first <= judged) continue;
+                        if ((try E.truth(ctx, conjunct)) != true) return false;
+                    }
+                    return true;
+                };
+                const n = self.pool.nodes[id];
+                if (n.kind == .and_op) return try self.keepAfter(ctx, n.a, judged) and try self.keepAfter(ctx, n.b, judged);
+                if (self.availableWithin(id, 0, judged, false)) return true;
+                return (try E.truth(ctx, id)) == true;
             }
 
             /// Single-source catalog predicates can be applied before an
@@ -2491,6 +2569,10 @@ pub fn Exec(comptime config: types.Config) type {
                 const enclosing = self.joining;
                 self.joining = p;
                 defer self.joining = enclosing;
+                var where_stages: WhereStages = undefined;
+                const enclosing_stages = self.where_stages;
+                self.where_stages = if (where_stages.build(self, p.where, p.source_count)) &where_stages else null;
+                defer self.where_stages = enclosing_stages;
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
                 defer self.work.giveRows(&tuple_rows);
@@ -2510,6 +2592,9 @@ pub fn Exec(comptime config: types.Config) type {
                 for (p.sources[0..p.source_count], 0..) |*source, stage| {
                     if (start != null and stage < 2) continue;
                     const last = stage + 1 == p.source_count;
+                    // Conjuncts over earlier items were judged when those
+                    // stages pruned, or in reverseStart (items 0 and 1).
+                    const prev: ?usize = if (stage == 0) null else if (early) stage - 1 else if (start != null) 1 else null;
                     // An ordered index probe (B11 wave 5) needs the index's
                     // tree; without it the inner table is scanned.
                     const index_probing = source.probe == none and source.index_probe != none and stage != 0 and
@@ -2530,7 +2615,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (!probing and stage != 0 and current.count >= 2 and @as(u64, current.count) * rows.count >= JH.min_pairs) hashed: {
                         const keys = self.hashJoinKeys(p, source, stage) orelse break :hashed;
                         const before_build = self.mark();
-                        const visit: JoinVisit = .{ .p = p, .source = source, .rows = rows, .stage = stage, .last = last, .early = early, .tracks = tracks, .matched = matched, .current = current, .index = 0 };
+                        const visit: JoinVisit = .{ .p = p, .source = source, .rows = rows, .stage = stage, .last = last, .early = early, .prev = prev, .tracks = tracks, .matched = matched, .current = current, .index = 0 };
                         if (try self.joinBuild(source, &ctx, &tuple_rows, stage, rows, keys)) |built| {
                             const build = built;
                             if (self.hashStage(&build, visit, &ctx, &tuple_rows)) |joined| {
@@ -2573,7 +2658,7 @@ pub fn Exec(comptime config: types.Config) type {
                                 try self.session.checkpoint();
                                 self.setTuple(p, &ctx, &tuple_rows, current, index);
                                 ctx.tuple[stage] = self.rowOf(source, handle, tuple_rows.get(stage));
-                                if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, handle);
+                                if (try self.joinKeep(&ctx, p.where, stage, last, early, prev)) try self.emit(&next, current, index, handle);
                             }
                         }
                         current = next;
@@ -2600,7 +2685,7 @@ pub fn Exec(comptime config: types.Config) type {
                                     ctx.tuple[stage] = S.borrowRow(table, version, tuple_rows.get(stage));
                                     if (source.on != none and (try E.truth(&ctx, source.on)) != true) continue;
                                     any = true;
-                                    if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, version);
+                                    if (try self.joinKeep(&ctx, p.where, stage, last, early, prev)) try self.emit(&next, current, index, version);
                                 }
                             } else if (key != .null_value) {
                                 const table = &self.tables[source.table.?];
@@ -2608,7 +2693,7 @@ pub fn Exec(comptime config: types.Config) type {
                                     ctx.tuple[stage] = S.borrowRow(table, version, tuple_rows.get(stage));
                                     if (source.on == none or (try E.truth(&ctx, source.on)) == true) {
                                         any = true;
-                                        if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, version);
+                                        if (try self.joinKeep(&ctx, p.where, stage, last, early, prev)) try self.emit(&next, current, index, version);
                                     }
                                 };
                             }
@@ -2618,11 +2703,11 @@ pub fn Exec(comptime config: types.Config) type {
                             if (stage != 0 and source.on != none and (try E.truth(&ctx, source.on)) != true) continue;
                             any = true;
                             if (tracks) self.work.refs[matched + position] = 1;
-                            if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, handle);
+                            if (try self.joinKeep(&ctx, p.where, stage, last, early, prev)) try self.emit(&next, current, index, handle);
                         }
                         if (!any and outer_join) {
                             ctx.tuple[stage] = null;
-                            if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, index, absent);
+                            if (try self.joinKeep(&ctx, p.where, stage, last, early, prev)) try self.emit(&next, current, index, absent);
                         }
                     }
                     if (tracks) {
@@ -2630,7 +2715,7 @@ pub fn Exec(comptime config: types.Config) type {
                             if (self.work.refs[matched + position] != 0) continue;
                             for (0..stage) |slot| ctx.tuple[slot] = null;
                             ctx.tuple[stage] = self.rowOf(source, handle, tuple_rows.get(stage));
-                            if (try self.joinKeep(&ctx, p.where, stage, last, early)) try self.emit(&next, current, null, handle);
+                            if (try self.joinKeep(&ctx, p.where, stage, last, early, prev)) try self.emit(&next, current, null, handle);
                         }
                     }
                     current = next;
@@ -2725,7 +2810,7 @@ pub fn Exec(comptime config: types.Config) type {
                     if (self.work.refs[base.matched + position] != 0) continue;
                     for (0..base.stage) |slot| ctx.tuple[slot] = null;
                     ctx.tuple[base.stage] = self.rowOf(base.source, handle, tuple_rows.get(base.stage));
-                    if (try self.joinKeep(ctx, base.p.where, base.stage, base.last, base.early)) try self.emit(&out, base.current, null, handle);
+                    if (try self.joinKeep(ctx, base.p.where, base.stage, base.last, base.early, base.prev)) try self.emit(&out, base.current, null, handle);
                 };
                 return out;
             }
@@ -2792,7 +2877,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const any = try self.joinCandidates(&build, &visit, ctx, tuple_rows, &next);
                         if (!any and outer_join) {
                             ctx.tuple[stage] = null;
-                            if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, index, absent);
+                            if (try self.joinKeep(ctx, p.where, stage, base.last, base.early, base.prev)) try self.emit(&next, base.current, index, absent);
                         }
                         if (place) |at| {
                             const to = at + self.work.refs[counts + index] * width;
@@ -2889,7 +2974,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const version = S.visibleAt(table, slot, self.snap) orelse continue;
                     ctx.tuple[0] = S.borrowRow(table, version, tuple_rows.get(0));
                     if (second.on != none and (try E.truth(&ctx, second.on)) != true) continue;
-                    if (!try self.joinKeep(&ctx, p.where, 1, last, true)) continue;
+                    if (!try self.joinKeep(&ctx, p.where, 1, last, true, null)) continue;
                     const at = try self.refs(3);
                     self.work.refs[at] = slot;
                     self.work.refs[at + 1] = version;
@@ -3354,6 +3439,8 @@ pub fn Exec(comptime config: types.Config) type {
                 stage: usize,
                 last: bool,
                 early: bool,
+                /// Conjuncts judged before this stage (joinKeep).
+                prev: ?usize,
                 tracks: bool,
                 matched: u32,
                 current: Tuples,
@@ -3476,7 +3563,7 @@ pub fn Exec(comptime config: types.Config) type {
                     const any = try self.joinCandidates(build, &visit, ctx, tuple_rows, &next);
                     if (!any and outer_join) {
                         ctx.tuple[stage] = null;
-                        if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, index, absent);
+                        if (try self.joinKeep(ctx, p.where, stage, base.last, base.early, base.prev)) try self.emit(&next, base.current, index, absent);
                     }
                 }
                 if (base.tracks) {
@@ -3484,7 +3571,7 @@ pub fn Exec(comptime config: types.Config) type {
                         if (self.work.refs[base.matched + position] != 0) continue;
                         for (0..stage) |slot| ctx.tuple[slot] = null;
                         ctx.tuple[stage] = self.rowOf(base.source, handle, tuple_rows.get(stage));
-                        if (try self.joinKeep(ctx, p.where, stage, base.last, base.early)) try self.emit(&next, base.current, null, handle);
+                        if (try self.joinKeep(ctx, p.where, stage, base.last, base.early, base.prev)) try self.emit(&next, base.current, null, handle);
                     }
                 }
                 return next;
@@ -3537,7 +3624,7 @@ pub fn Exec(comptime config: types.Config) type {
                 ctx.tuple[visit.stage] = self.rowOf(visit.source, handle, tuple_rows.get(visit.stage));
                 if (visit.source.on != none and (try E.truth(ctx, visit.source.on)) != true) return false;
                 if (visit.tracks) self.work.refs[visit.matched + position] = 1;
-                if (try self.joinKeep(ctx, visit.p.where, visit.stage, visit.last, visit.early)) try self.emit(next, visit.current, visit.index, handle);
+                if (try self.joinKeep(ctx, visit.p.where, visit.stage, visit.last, visit.early, visit.prev)) try self.emit(next, visit.current, visit.index, handle);
                 return true;
             }
 
@@ -4716,23 +4803,35 @@ pub fn Exec(comptime config: types.Config) type {
             /// that tuple as its outer context. WHERE filters the complete
             /// tree. No probe, early filter or streamed path applies.
             fn joinGeneral(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!Tuples {
+                var where_stages: WhereStages = undefined;
+                const enclosing_stages = self.where_stages;
+                self.where_stages = if (where_stages.build(self, p.where, p.source_count)) &where_stages else null;
+                defer self.where_stages = enclosing_stages;
                 var ctx = self.context(outer);
                 var tuple_rows = try self.work.takeRows(self.tables, p.source_count);
                 defer self.work.giveRows(&tuple_rows);
-                const tree = try self.joinRange(p, &ctx, &tuple_rows, outer, 0, p.source_count - 1);
+                var judged: ?usize = null;
+                const tree = try self.joinRange(p, &ctx, &tuple_rows, outer, 0, p.source_count - 1, &judged);
                 if (p.where == none) return tree;
                 var out: Tuples = .{ .start = @intCast(self.work.ref_low), .count = 0, .width = tree.width };
                 for (0..tree.count) |index| {
                     try self.session.checkpoint();
                     self.setTuple(p, &ctx, &tuple_rows, tree, index);
-                    if (try keep(&ctx, p.where, null)) try self.emitPair(&out, tree, index, tree, null, tree.width);
+                    // Conjuncts the stages judged are not evaluated again.
+                    const kept = if (judged) |stage| blk: {
+                        ctx.row = null;
+                        break :blk try self.keepAfter(&ctx, p.where, stage);
+                    } else try keep(&ctx, p.where, null);
+                    if (kept) try self.emitPair(&out, tree, index, tree, null, tree.width);
                 }
                 return out;
             }
 
             /// Items first..last joined left-deep; each later operand is one
             /// item or a parenthesized group (Source.group_end).
-            fn joinRange(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, first: usize, last: usize) Error!Tuples {
+            /// `judged`: the last item whose WHERE conjuncts every tuple
+            /// returned has passed (generalPrune), or null.
+            fn joinRange(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, first: usize, last: usize, judged: *?usize) Error!Tuples {
                 const source = &p.sources[first];
                 // A lateral first item can still refer to an enclosing query.
                 // Its bound levels include this SELECT's context.
@@ -4740,12 +4839,16 @@ pub fn Exec(comptime config: types.Config) type {
                 const windowed = if (self.windowing) |w| first == 0 and w.plan == p else false;
                 const rows = if (windowed) try self.windowSource(source, self.windowing.?.window) else try self.sourceRows(source, source_outer, false, first, none);
                 var current = try self.leafTuples(p, first, rows);
-                if (generalPrune(p, first)) current = try self.pruneTuples(p, ctx, tuple_rows, current, first);
+                judged.* = null;
+                if (generalPrune(p, first)) {
+                    current = try self.pruneTuples(p, ctx, tuple_rows, current, first);
+                    judged.* = first;
+                }
                 var next = first + 1;
                 while (next <= last) {
                     const end: usize = if (p.sources[next].group_end != none) p.sources[next].group_end else next;
                     if (end < next or end > last) return error.UnsupportedStatement;
-                    current = try self.joinStep(p, ctx, tuple_rows, outer, current, next, end, first);
+                    current = try self.joinStep(p, ctx, tuple_rows, outer, current, next, end, first, judged);
                     next = end + 1;
                 }
                 return current;
@@ -4819,7 +4922,8 @@ pub fn Exec(comptime config: types.Config) type {
 
             /// Joins the operand of items j..end (the item's join kind and
             /// condition) to `left`.
-            fn joinStep(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, left: Tuples, j: usize, end: usize, first: usize) Error!Tuples {
+            fn joinStep(self: *Query, p: *const B.Plan, ctx: *E.Context, tuple_rows: *TupleRows, outer: ?*const E.Context, left: Tuples, j: usize, end: usize, first: usize, judged: *?usize) Error!Tuples {
+                const judged_before = judged.*;
                 const source = &p.sources[j];
                 const width: u32 = @intCast(p.source_count);
                 const lateral = source.lateral and end == j;
@@ -4841,7 +4945,7 @@ pub fn Exec(comptime config: types.Config) type {
                     lists = try self.refs(@as(usize, left.count) * 2);
                     for (0..left.count) |index| {
                         self.setTuple(p, ctx, tuple_rows, left, index);
-                        if (filtered and !try self.earlyKeepWithin(ctx, p.where, 0, j - 1, false)) {
+                        if (filtered and !try self.earlyKeepFrom(ctx, p.where, judged_before, j - 1)) {
                             self.work.refs[lists + index * 2] = @intCast(self.work.ref_low);
                             self.work.refs[lists + index * 2 + 1] = 0;
                             continue;
@@ -4864,7 +4968,10 @@ pub fn Exec(comptime config: types.Config) type {
                     }
                 } else if (end == j) {
                     right = try self.leafTuples(p, j, try self.sourceRows(source, outer, false, j, none));
-                } else right = try self.joinRange(p, ctx, tuple_rows, outer, j, end);
+                } else {
+                    var group_judged: ?usize = null;
+                    right = try self.joinRange(p, ctx, tuple_rows, outer, j, end, &group_judged);
+                }
                 const tracks = source.join == .right or source.join == .full;
                 if (lateral and tracks) return error.InvalidColumnReference;
                 const outer_join = source.join == .left or source.join == .full;
@@ -4902,17 +5009,18 @@ pub fn Exec(comptime config: types.Config) type {
                         if (source.on != none and (try E.truth(ctx, source.on)) != true) continue;
                         any = true;
                         if (tracks) self.work.refs[matched + ri] = 1;
-                        if (prune and !try self.earlyKeepWithin(ctx, p.where, 0, end, false)) continue;
+                        if (prune and !try self.earlyKeepFrom(ctx, p.where, judged_before, end)) continue;
                         try self.emitPair(&out, left, li, right, ri, j);
                     }
                     if (!any and outer_join) {
                         if (prune) self.setTuple(p, ctx, tuple_rows, left, li);
-                        if (!prune or try self.earlyKeepWithin(ctx, p.where, 0, end, false)) try self.emitPair(&out, left, li, right, null, j);
+                        if (!prune or try self.earlyKeepFrom(ctx, p.where, judged_before, end)) try self.emitPair(&out, left, li, right, null, j);
                     }
                 }
                 if (tracks) for (0..right.count) |ri| {
                     if (self.work.refs[matched + ri] == 0) try self.emitPair(&out, left, null, right, ri, j);
                 };
+                if (prune) judged.* = end else if (filtered) judged.* = j - 1;
                 return out;
             }
 
@@ -15069,8 +15177,17 @@ pub fn Exec(comptime config: types.Config) type {
 
                 pub fn order(self: *const RowSorter, a: u32, b: u32) Error!i8 {
                     try self.query.session.checkpoint();
+                    return self.compareFrom(a, b, 0);
+                }
+
+                pub fn checkpoint(self: *const RowSorter) Error!void {
+                    try self.query.session.checkpoint();
+                }
+
+                /// order's comparison from sort key `first` on, unchecked.
+                pub fn compareFrom(self: *const RowSorter, a: u32, b: u32, first: usize) Error!i8 {
                     const work = self.query.work;
-                    for (self.keys[0..self.key_count]) |key| {
+                    for (self.keys[first..self.key_count]) |key| {
                         const x = &work.cells[a + key.column];
                         const y = &work.cells[b + key.column];
                         const x_null = x.* == .null_value;
@@ -15099,9 +15216,24 @@ pub fn Exec(comptime config: types.Config) type {
             fn sortRows(self: *Query, list: List, keys: []const B.SortKey) Error!void {
                 if (list.count < 2 or keys.len == 0) return;
                 const sorter: RowSorter = .{ .query = self, .keys = keys.ptr, .key_count = keys.len };
+                const n: usize = list.count;
+                // Abbreviated first keys in run-time workspace refs, when
+                // they fit: the same qsort over a compact key array.
+                if (n >= sort_module.abbreviate_min and self.work.ref_high - self.work.ref_low >= 3 * n + 1) abbreviated: {
+                    const at = self.mark();
+                    defer self.release(at);
+                    const region = self.work.refs[try self.refs(3 * n + 1)..][0 .. 3 * n + 1];
+                    const skip: usize = if (@intFromPtr(region.ptr) % @alignOf(u64) == 0) 0 else 1;
+                    const abbreviated: []u64 = @as([*]u64, @ptrCast(@alignCast(region[skip..].ptr)))[0..n];
+                    const rows: RowCells = .{ .cells = self.work.cells[0..], .column = keys[0].column };
+                    const exact = abbreviateKeys(&rows, self.handles(list), keys[0].descending, keys[0].nulls_first, abbreviated) orelse break :abbreviated;
+                    // PostgreSQL's Sort node: its qsort's order for equal keys.
+                    return sort_module.pgSortAbbreviated(self.handles(list), abbreviated, region[skip + 2 * n ..][0..n], &sorter, exact);
+                }
                 // PostgreSQL's Sort node: its qsort's order for equal keys.
                 try sort_module.pgSort(self.handles(list), &sorter);
             }
+
 
             fn sortRowsStable(self: *Query, list: List, keys: []const B.SortKey) Error!void {
                 if (list.count < 2 or keys.len == 0) return;
@@ -18188,6 +18320,86 @@ pub fn Exec(comptime config: types.Config) type {
             }
         };
 
+        /// Cells of a materialized row list's column (abbreviateKeys).
+        const RowCells = struct {
+            cells: []const V.Cell,
+            column: usize,
+            fn cell(self: *const RowCells, handle: u32, held: *V.Cell) *const V.Cell {
+                _ = held;
+                return &self.cells[handle + self.column];
+            }
+        };
+
+        /// A stored column of table versions (abbreviateKeys).
+        const VersionCells = struct {
+            table: *const S.Table,
+            column: u16,
+            fn cell(self: *const VersionCells, version: u32, held: *V.Cell) *const V.Cell {
+                return S.borrowVersionCell(self.table, version, self.column, held);
+            }
+        };
+
+        /// Abbreviated keys (sort.sig) of the first sort key of rows
+        /// `handles` into `keys_out`; whether equal keys mean equal values.
+        /// Null when the key's type has no abbreviation or the column mixes
+        /// types (Cell compare then orders by tag).
+        fn abbreviateKeys(source: anytype, row_handles: []const u32, descending: bool, nulls_first: bool, keys_out: []u64) ?bool {
+            const null_key: u64 = if (nulls_first) 0 else 0xffffffffffffffff;
+            var tag: ?V.CellTag = null;
+            var shared: usize = 0;
+            var sample: V.Cell = undefined;
+            var held: V.Cell = undefined;
+            for (row_handles) |handle| {
+                const cell = source.cell(handle, &held);
+                if (cell.* == .null_value) continue;
+                const cell_tag: V.CellTag = cell.*;
+                if (tag) |known| {
+                    if (known != cell_tag) return null;
+                } else {
+                    switch (cell_tag) {
+                        .integer, .date, .timestamp, .timestamptz, .time, .money, .float4, .float8, .text, .bytea => {},
+                        else => return null,
+                    }
+                    tag = cell_tag;
+                    sample = cell.*;
+                    if (cell_tag == .text) shared = sample.text.slice().len;
+                    if (cell_tag == .bytea) shared = sample.bytea.slice().len;
+                }
+                if (cell_tag == .text or cell_tag == .bytea) {
+                    // Bytes every value shares tell nothing apart.
+                    const first = if (cell_tag == .text) sample.text.slice() else sample.bytea.slice();
+                    const bytes = if (cell_tag == .text) cell.text.slice() else cell.bytea.slice();
+                    shared = @min(shared, bytes.len);
+                    shared = @import("std").mem.indexOfDiff(u8, first[0..shared], bytes[0..shared]) orelse shared;
+                }
+            }
+            var exact = tag != null and tag.? != .text and tag.? != .bytea;
+            for (row_handles, keys_out) |handle, *slot| {
+                const cell = source.cell(handle, &held);
+                const ascending: u64 = switch (cell.*) {
+                    .null_value => {
+                        slot.* = null_key;
+                        continue;
+                    },
+                    .integer => |value| sort_module.signedKey(value),
+                    .date => |value| sort_module.signedKey(value),
+                    .timestamp => |value| sort_module.signedKey(value),
+                    .timestamptz => |value| sort_module.signedKey(value),
+                    .time => |value| sort_module.signedKey(value),
+                    .money => |value| sort_module.signedKey(value),
+                    .float4 => |value| sort_module.floatKey(value),
+                    .float8 => |value| sort_module.floatKey(value),
+                    .text => |*value| sort_module.bytesKey(value.slice(), shared),
+                    .bytea => |*value| sort_module.bytesKey(value.slice(), shared),
+                    else => unreachable,
+                };
+                slot.* = if (descending) ~ascending else ascending;
+                // A value on the NULL key is told apart in full.
+                if (slot.* == null_key) exact = false;
+            }
+            return exact;
+        }
+
         const Sorter = struct {
             ctx: *E.Context,
             table: *const S.Table,
@@ -18197,7 +18409,16 @@ pub fn Exec(comptime config: types.Config) type {
 
             pub fn order(self: *const Sorter, left: u32, right: u32) Error!i8 {
                 try self.ctx.session.checkpoint();
-                for (self.query.order[0..self.query.order_count], 0..) |*key, index| {
+                return self.compareFrom(left, right, 0);
+            }
+
+            pub fn checkpoint(self: *const Sorter) Error!void {
+                try self.ctx.session.checkpoint();
+            }
+
+            /// order's comparison from sort key `first` on, unchecked.
+            pub fn compareFrom(self: *const Sorter, left: u32, right: u32, first: usize) Error!i8 {
+                for (self.query.order[first..self.query.order_count], first..) |*key, index| {
                     const node = &self.ctx.pool.nodes[key.expr];
                     var av: V.Cell = undefined;
                     var bv: V.Cell = undefined;
@@ -19230,7 +19451,9 @@ pub fn Exec(comptime config: types.Config) type {
             const row_scratch = row_scratch_rows.get(0);
             var key_memo: KeyMemo = .{};
             const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = row_scratch, .memo = if (top_k and !column_order and query.order_count <= KeyMemo.width) &key_memo else null };
-            const stable: StableSorter = .{ .base = &sorter };
+            // A bounded ORDER BY's rows went to a heap (top_k past twice
+            // its bound).
+            var heaped = false;
             // `indices` hold live slots of a current projection, not versions.
             var slot_rows = false;
             if (query.limit != 0) switch (try candidates(&ctx, table, query.key, snap)) {
@@ -19347,7 +19570,21 @@ pub fn Exec(comptime config: types.Config) type {
                                         _ = try E.eval(&ctx, key.expr);
                                     };
                                 }
-                                try sort_module.offerTopK(indices[0..@intCast(query.limit)], &found, version, &stable);
+                                // PostgreSQL's Sort under a LIMIT (sort.sig
+                                // heapifyBounded): whole until twice the
+                                // bound, then a bounded heap.
+                                const bound: usize = @intCast(query.limit);
+                                if (!heaped and 2 * bound < indices.len) {
+                                    indices[found] = version;
+                                    found += 1;
+                                    if (found > 2 * bound) {
+                                        found = try sort_module.heapifyBounded(indices[0..found], bound, &sorter);
+                                        heaped = true;
+                                    }
+                                } else {
+                                    heaped = true;
+                                    try sort_module.offerTopK(indices[0..bound], &found, version, &sorter);
+                                }
                             } else {
                                 if (found == indices.len) return work.shortOf(.matched_rows, indices.len);
                                 indices[found] = version;
@@ -19375,11 +19612,26 @@ pub fn Exec(comptime config: types.Config) type {
                         _ = try E.eval(&ctx, key.expr);
                     }
                 };
-                if (top_k) {
-                    var inline_scratch: [if (config.external_workspace) 0 else types.workRows(config)]u32 = undefined;
-                    const scratch = if (config.external_workspace) work.refs[index_capacity..][0..index_capacity] else inline_scratch[0..];
-                    _ = try sort_module.mergeSort(indices[0..found], scratch[0..found], &stable);
-                } else try sort_module.pgSort(indices[0..found], &sorter);
+                if (top_k and heaped) {
+                    try sort_module.popSortHeap(indices[0..found], &sorter);
+                } else sorting: {
+                    // Abbreviated first keys of a stored column in the
+                    // matched list's scratch half, when they fit: the same
+                    // qsort over a compact key array.
+                    const first = &query.order[0];
+                    const node = &pool.nodes[first.expr];
+                    if (comptime config.external_workspace) if (found >= sort_module.abbreviate_min and 3 * found + 1 <= index_capacity and node.kind == .column) abbreviated: {
+                        const region = work.refs[index_capacity..][0 .. 3 * found + 1];
+                        const pad: usize = if (@intFromPtr(region.ptr) % @alignOf(u64) == 0) 0 else 1;
+                        const abbreviated: []u64 = @as([*]u64, @ptrCast(@alignCast(region[pad..].ptr)))[0..found];
+                        const versions: VersionCells = .{ .table = table, .column = node.column };
+                        const nulls_first = first.nulls_first orelse (config.nulls_first_ascending != first.descending);
+                        const exact = abbreviateKeys(&versions, indices[0..found], first.descending, nulls_first, abbreviated) orelse break :abbreviated;
+                        try sort_module.pgSortAbbreviated(indices[0..found], abbreviated, region[pad + 2 * found ..][0..found], &sorter, exact);
+                        break :sorting;
+                    };
+                    try sort_module.pgSort(indices[0..found], &sorter);
+                }
             }
             if (locking) {
                 if (comptime observing) observation.operation = .lock_rows;

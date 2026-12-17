@@ -734,9 +734,10 @@ fn detachedCatalogHooks() !void {
     try check(refused(S.reader.execute(&S.db, enum_count, .{ .csn = S.db.csn }, &S.result)));
     try S.db.execute(enum_count, &S.result);
     try check(S.result.row_count == 1 and S.result.row(0)[0].integer == 2);
-    // regtype output goes through the catalog hook (zpm#442 refuses it
-    // detached, built-in names included); the serialized path answers.
-    try check(refused(S.reader.execute(&S.db, "SELECT 'integer'::regtype::text", .{ .csn = S.db.csn }, &S.result)));
+    // A built-in type's name and its text need no hook: the detached read
+    // answers what the serialized path does (contract-parallel-read).
+    try S.reader.execute(&S.db, "SELECT 'integer'::regtype::text", .{ .csn = S.db.csn }, &S.result);
+    try same(S.result.row(0)[0].text.slice(), "integer");
     try S.db.execute("SELECT 'integer'::regtype::text", &S.result);
     try same(S.result.row(0)[0].text.slice(), "integer");
     // In an IN list a string literal is the reg type's input (a name).

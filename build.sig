@@ -486,6 +486,28 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
         .compiler_path = "",
         .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
     });
+    // ORDER BY sort probe: merge sort vs pgSort vs abbreviated keys over
+    // every input shape (exact-order check included); not part of `test`.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/sort_bench.sig",
+        .output_name = "sort-bench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
+    });
+    // Join probe: ordinary join shapes, work units and time per query; the
+    // same source builds against older checkouts for comparisons.
+    _ = try ctx.addCompileStep(.{
+        .source_path = "tools/join_bench.sig",
+        .output_name = "join-bench",
+        .cache_dir = ctx.cache_dir[0..ctx.cache_dir_len],
+        .optimize = ctx.optimize,
+        .target = null,
+        .compiler_path = "",
+        .imports = &.{ importEntry("sql", "src/core/sql.sig"), importEntry("page_region", "src/platform/page_region.sig") },
+    });
     // B12 wave 7: in-place default initialisation (src/core/mem_init.sig)
     // equals `.{}` for the database, store, read context and sessions.
     _ = try addContract(ctx, test_sql, "contract-init-in-place", "tests/test_init_in_place.sig", &.{
