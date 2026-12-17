@@ -15524,7 +15524,134 @@ pub fn Exec(comptime config: types.Config) type {
                 };
             }
 
+            // ---- user aggregates over window frames (round 2, routines) ----
+
+            /// One user aggregate's running window state: nodeWindowAgg.c's
+            /// WindowStatePerAgg with the aggregatedbase / aggregatedupto
+            /// positions (absolute row indexes).
+            const UserWindow=struct{moving:bool=false,strict:bool=false,base:usize=0,upto:usize=0,
+                state:V.Cell=.{.null_value={}},count:usize=0,result:V.Cell=.{.null_value={}}};
+
+            fn userWindowArity(self:*const Query,win:*const B.Window) usize {
+                var count:usize=0;var item=win.deferred_arg;
+                while(item!=none) : (item=self.pool.nodes[item].next) count+=1;
+                return count;
+            }
+
+            /// A step of the routine hook for the window's aggregate.
+            fn userWindowStep(self:*Query,win:*const B.Window,step:u8,args:[]const V.Cell,out:*V.Cell) Error!void {
+                const hook=self.session.routines orelse return error.UnsupportedStatement;
+                const call=hook.aggregate orelse return error.UnsupportedStatement;
+                var arg_types:[32]polymorphic.Arg=undefined;var values:usize=0;
+                var item=win.deferred_arg;
+                while(item!=none) : (item=self.pool.nodes[item].next) {
+                    if(values==arg_types.len) return error.UnsupportedStatement;
+                    arg_types[values]=polymorphic.known(self.pool.nodes[item].ty,self.pool.nodes[item].typmod);values+=1;
+                }
+                try call(hook.ptr,win.aggregate.variant,step,args.ptr,args.len,&arg_types,values,out);
+            }
+
+            /// FILTER, then the arguments into args[1..], at frame row `at`
+            /// (null: the row is filtered out).
+            fn userWindowInputs(self:*Query,win:*const B.Window,at:u32,args:*[33]V.Cell,outer:?*const E.Context) Error!?usize {
+                if(!self.windowIncluded(win,at)) return null;
+                var ctx=self.context(outer);ctx.tuple[0]=self.row(at);
+                if(win.deferred_filter!=none and try E.truth(&ctx,win.deferred_filter)!=true) return null;
+                var count:usize=0;var item=win.deferred_arg;
+                while(item!=none) : (item=self.pool.nodes[item].next) {
+                    if(count==32) return error.UnsupportedStatement;
+                    args[1+count]=try E.eval(&ctx,item);count+=1;
+                }
+                return count;
+            }
+
+            /// initialize_windowaggregate.
+            fn userWindowInit(self:*Query,win:*const B.Window,uw:*UserWindow) Error!void {
+                const none_args=[1]V.Cell{.{.null_value={}}};
+                var state:V.Cell=.{.null_value={}};
+                try self.userWindowStep(win,if(uw.moving) 4 else 0,none_args[0..1],&state);
+                uw.state=state;uw.count=0;
+            }
+
+            /// advance_windowaggregate: one frame row into the state.
+            fn userWindowAdvance(self:*Query,win:*const B.Window,uw:*UserWindow,at:u32,outer:?*const E.Context) Error!void {
+                try self.session.checkpoint();
+                var args:[33]V.Cell=undefined;
+                const count=(try self.userWindowInputs(win,at,&args,outer)) orelse return;
+                if(uw.strict) {
+                    for(args[1..1+count]) |cell| if(cell==.null_value) return;
+                    if(uw.count==0 and uw.state==.null_value and count!=0) {uw.state=args[1];uw.count=1;return;}
+                    if(uw.state==.null_value) return;
+                }
+                args[0]=uw.state;var next:V.Cell=.{.null_value={}};
+                try self.userWindowStep(win,if(uw.moving) 6 else 5,args[0..1+count],&next);
+                if(next==.null_value and uw.moving) {
+                    if(self.session.report) |report| _=report.begin(error.NullValueNotAllowed).message("moving-aggregate transition function must not return null",.{});
+                    return error.NullValueNotAllowed;
+                }
+                uw.count+=1;uw.state=next;
+            }
+
+            /// advance_windowaggregate_base: one row out of the state by
+            /// the inverse transition; false when it returns NULL (the
+            /// aggregate restarts).
+            fn userWindowRemove(self:*Query,win:*const B.Window,uw:*UserWindow,at:u32,outer:?*const E.Context) Error!bool {
+                try self.session.checkpoint();
+                var args:[33]V.Cell=undefined;
+                const count=(try self.userWindowInputs(win,at,&args,outer)) orelse return true;
+                if(uw.strict) for(args[1..1+count]) |cell| if(cell==.null_value) return true;
+                if(uw.state==.null_value) return false;
+                if(uw.count<=1) {try self.userWindowInit(win,uw);return true;}
+                args[0]=uw.state;var next:V.Cell=.{.null_value={}};
+                try self.userWindowStep(win,7,args[0..1+count],&next);
+                if(next==.null_value) return false;
+                uw.count-=1;uw.state=next;return true;
+            }
+
+            /// finalize_windowaggregate.
+            fn userWindowFinal(self:*Query,win:*const B.Window,uw:*const UserWindow) Error!V.Cell {
+                var args:[33]V.Cell=undefined;const arity=@min(self.userWindowArity(win),32);
+                args[0]=uw.state;for(args[1..1+arity]) |*cell| cell.*=.{.null_value={}};
+                var out:V.Cell=.{.null_value={}};
+                try self.userWindowStep(win,if(uw.moving) 8 else 2,args[0..1+arity],&out);
+                return out;
+            }
+
+            /// eval_windowaggregates for row `current` of the partition
+            /// starting at `first`, frame [a, b): reuse the result, remove
+            /// rows that left the frame head (moving mode) or restart, then
+            /// add the rows up to the frame end.
+            fn userWindowRow(self:*Query,win:*const B.Window,uw:*UserWindow,row_handles:[]const u32,first:usize,current:usize,a:usize,b:usize,
+                peer_first:usize,peer_end:usize,outer:?*const E.Context) Error!V.Cell {
+                const head=a;
+                if(uw.base==head and (win.end.kind==.unbounded_following or win.end.kind==.current_row) and win.exclude==.no_others and uw.base<=current and uw.upto>current) return uw.result;
+                var restart=current==first or head<uw.base or (uw.base!=head and !uw.moving) or win.exclude!=.no_others or uw.upto<=head;
+                if(!restart) while(uw.base<head) : (uw.base+=1) {
+                    if(!try self.userWindowRemove(win,uw,row_handles[uw.base],outer)) {restart=true;break;}
+                };
+                uw.base=head;
+                if(restart) {
+                    try self.userWindowInit(win,uw);
+                    uw.upto=head;
+                }
+                while(uw.upto<b) : (uw.upto+=1) {
+                    if(!frameSelected(uw.upto,current,peer_first,peer_end,win.exclude)) continue;
+                    try self.userWindowAdvance(win,uw,row_handles[uw.upto],outer);
+                }
+                uw.result=try self.userWindowFinal(win,uw);
+                return uw.result;
+            }
+
             fn boundedWindow(self:*Query,p:*const B.Plan,rows:List,win:*const B.Window,start_offset:u64,end_offset:u64,outer:?*const E.Context,demand:u64) Error!void {
+                // initialize_peragg: moving-aggregate mode needs a frame head
+                // that can move and inputs that are not volatile.
+                var user_window:UserWindow=.{};
+                if(win.aggregate.kind==.user) {
+                    const probe=[1]V.Cell{.{.boolean=win.start.kind!=.unbounded_preceding and win.offset_repeatable}};
+                    var info:V.Cell=.{.null_value={}};
+                    try self.userWindowStep(win,3,probe[0..1],&info);
+                    user_window.moving=info.integer&1!=0;user_window.strict=info.integer&2!=0;
+                }
                 if(rows.count==0) return;
                 const row_handles=self.handles(rows);
                 const demand_end:usize=if(win.offset_prefix) @intCast(@min(@as(u64,row_handles.len),demand)) else row_handles.len;
@@ -15595,6 +15722,7 @@ pub fn Exec(comptime config: types.Config) type {
                         while(node>1) {node-=1;self.work.stream_stats.window_tree_builds+=1;self.work.refs[root+node]=try self.frameBest(win,row_handles,self.work.refs[root+node*2],self.work.refs[root+node*2+1]);}
                     }
                     var peer_index:usize=0;
+                    var uw=user_window;uw.base=first;uw.upto=first;
                     for(first..@min(end,demand_end)) |current| {
                         try self.session.checkpoint();
                         self.work.stream_stats.window_frame_rows+=1;
@@ -15609,6 +15737,10 @@ pub fn Exec(comptime config: types.Config) type {
                             self.work.refs[peers+framePosition(win.end.kind,end_offset,peer_index,0,group_count,true)];
                         if(win.kind==.first_value or win.kind==.last_value or win.kind==.nth_value) {
                             self.work.cells[row_handles[current]+win.result]=try self.frameValue(win,row_handles,current,a,b,peer_first,peer_end,outer);
+                            continue;
+                        }
+                        if(win.aggregate.kind==.user) {
+                            self.work.cells[row_handles[current]+win.result]=try self.userWindowRow(win,&uw,row_handles,first,current,a,b,peer_first,peer_end,outer);
                             continue;
                         }
                         if(ast.collectingAggregate(win.aggregate.kind)) {

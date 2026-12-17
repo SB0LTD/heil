@@ -4419,14 +4419,19 @@ pub fn Binder(comptime config: types.Config) type {
         /// are converted to the input types and run, with any ORDER BY
         /// keys, through the collecting aggregate path (Exec calls the
         /// support functions through the routine hook). n.integer is the
-        /// routine slot.
-        fn typeUserAggregate(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
-            if (!scope.aggregates) return error.GroupingError;
-            if (n.window != none or n.within_group) return error.UnsupportedStatement;
+        /// routine slot. `windowed`: a call with OVER, typed as a window
+        /// aggregate whose frame rows go through the same hook.
+        fn typeUserAggregate(context: *const Context, scope: *const Scope, n: *ast.Node, windowed: bool) Error!void {
+            if (!windowed and !scope.aggregates) return error.GroupingError;
+            if ((n.window != none) != windowed or n.within_group) return error.UnsupportedStatement;
             var inner = scope.*;
-            inner.aggregates = false;
             inner.windows = false;
-            inner.window_error = if (scope.inside_window) error.WindowingError else error.GroupingError;
+            if (windowed) {
+                inner.inside_window = true;
+            } else {
+                inner.aggregates = false;
+                inner.window_error = if (scope.inside_window) error.WindowingError else error.GroupingError;
+            }
             const set = context.routines orelse return error.UndefinedFunction;
             var single: [1]u32 = .{catalog.public_namespace};
             const path = try callPath(context, n, &single);
@@ -4539,6 +4544,24 @@ pub fn Binder(comptime config: types.Config) type {
             } else {
                 const data = types.typeFromOid(routine.return_oid) orelse return error.UnsupportedStatement;
                 result = types.typeOfData(data);
+            }
+            if (windowed) {
+                // A window aggregate: the arguments stay in n.b, evaluated
+                // at each frame row (FILTER too).
+                if (n.c != none) {
+                    var filter_scope = inner;
+                    filter_scope.aggregates = false;
+                    try typeExpr(context, &filter_scope, n.c);
+                    try booleanArgument(context, n.c);
+                }
+                try typeWindowSpec(context, scope, &context.pool.windows[n.window]);
+                n.func = .window_call;
+                n.agg = .user;
+                n.ty = result;
+                n.typmod = result_typmod;
+                n.integer = @intCast(chosen);
+                n.constant = false;
+                return;
             }
             try aggregateInput(context, &inner, n, value_count);
             if (n.c != none) {
@@ -4987,6 +5010,8 @@ pub fn Binder(comptime config: types.Config) type {
             const ranking=rankWindowName(context,n) or tile;
             const offset_window=offsetWindowName(context,n);
             const value_window=valueWindowName(context,n);
+            // A user aggregate as a window function (round 2, routines lane).
+            if(!value_window and !offset_window and !ranking and n.func==.none and aggregateKind(context,n)==.none and userAggregateNamed(context,n)) return typeUserAggregate(context,scope,n,true);
             if(value_window) {
                 try typeValueArguments(context,&inner,n);
             } else if(offset_window) {
@@ -5277,7 +5302,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             // A user aggregate (round 2, routines lane).
             if (n.func == .none and userAggregateNamed(context, n)) {
-                try typeUserAggregate(context, scope, n);
+                try typeUserAggregate(context, scope, n, false);
                 return outerLevelAggregate(context, scope, n);
             }
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
@@ -17391,6 +17416,27 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                     win.deferred_arg=try cloneTree(context,n.b);
                     try lowerWindowTree(context,p,input,win.deferred_arg);
+                } else if(win.kind==.aggregate and n.agg==.user) {
+                    // A user aggregate (round 2, routines lane): its
+                    // arguments and FILTER evaluated at each frame row, the
+                    // routine slot in the aggregate's variant.
+                    win.offset_repeatable=repeatableWindowInput(context,n.c) and repeatableFrameInput(context,spec.start.offset) and repeatableFrameInput(context,spec.end.offset);
+                    var item=n.b;var last:u16=none;
+                    while(item!=none) : (item=context.node(item).next) {
+                        win.offset_repeatable=win.offset_repeatable and repeatableWindowInput(context,item);
+                        const cloned=try cloneTree(context,item);context.node(cloned).next=none;
+                        try lowerWindowTree(context,p,input,cloned);
+                        if(last==none) win.deferred_arg=cloned else context.node(last).next=cloned;
+                        last=cloned;
+                    }
+                    win.aggregate=.{.kind=.user,.arg=none,.filter=none,.distinct=false,.arg_ty=if(n.b==none) .unknown else context.node(n.b).ty,.ty=n.ty,.variant=@intCast(n.integer),.typmod=n.typmod};
+                    if(n.c!=none) {win.deferred_filter=try cloneTree(context,n.c);try lowerWindowTree(context,p,input,win.deferred_filter);}
+                    switch(win.frame) {
+                        .full=>{win.frame=.rows;win.start=.{.kind=.unbounded_preceding};win.end=.{.kind=.unbounded_following};},
+                        .rows_prefix=>{win.frame=.rows;win.start=.{.kind=.unbounded_preceding};win.end=.{.kind=.current_row};},
+                        .default=>{if(spec.order_count==0){win.frame=.rows;win.end=.{.kind=.unbounded_following};}else win.frame=.range;},
+                        else=>{},
+                    }
                 } else if(win.kind==.aggregate and (n.agg==.array_agg or n.agg==.string_agg)) {
                     // B11 wave 4: array_agg / string_agg over the frame rows,
                     // evaluated lazily; every frame uses the bounded resolver.

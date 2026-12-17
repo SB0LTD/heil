@@ -33033,8 +33033,52 @@ pub fn Database(comptime config: Config) type {
             // The support function's argument types: the state, then the inputs.
             var call_types: [config.routine_args + 1]polymorphic.Arg = undefined;
             call_types[0] = state_type;
+            // Window steps 4, 6, 7 and 8 run on the moving state (mstype).
+            if (step == 4 or step >= 6) call_types[0] = aggregateCallType(def.mtranstype, &resolver) orelse return error.UnsupportedStatement;
             for (0..@min(type_count, config.routine_args)) |position| call_types[1 + position] = input_types[position];
             switch (step) {
+                // Window aggregates (round 2, routines lane): step 3 is
+                // initialize_peragg's choice of moving-aggregate mode
+                // (given[0]: the frame head can move and the inputs are
+                // not volatile); bit 0 moving, bit 1 strict transition.
+                3 => {
+                    const head_moves = given[0] == .boolean and given[0].boolean;
+                    const moving = def.minvtransfn != 0 and ((def.mfinal_modify == 'r' and def.final_modify != 'r') or head_moves);
+                    if ((if (moving) def.mfinal_modify else def.final_modify) != 'r') {
+                        var text: [2 * type_text_bytes]u8 = undefined;
+                        return self.raiseWith(error.UnsupportedStatement).message("aggregate function {s} does not support use as a window function", .{self.procedureText(routine, &text)}).raise();
+                    }
+                    const strict = self.aggregateSupportStrict(if (moving) def.mtransfn else def.transfn);
+                    if (moving and strict != self.aggregateSupportStrict(def.minvtransfn))
+                        return self.raiseWith(error.InvalidFunctionDefinition).message("strictness of aggregate's forward and inverse transition functions must match", .{}).raise();
+                    out.* = .{ .integer = @as(i64, @intFromBool(moving)) | (@as(i64, @intFromBool(strict)) << 1) };
+                },
+                // The moving state's initial value (aggminitval).
+                4 => {
+                    const text = def.minitval orelse {
+                        out.* = .null_value;
+                        return;
+                    };
+                    const cell = try E.textCell(text);
+                    out.* = try E.cast(cell, .text, call_types[0].ty, call_types[0].typmod, &self.session);
+                },
+                // The transition, moving transition and inverse transition
+                // functions themselves (the caller applies strictness).
+                5 => try self.aggregateSupportCall(def.transfn, given[0..count], call_types[0..count], out),
+                6 => try self.aggregateSupportCall(def.mtransfn, given[0..count], call_types[0..count], out),
+                7 => try self.aggregateSupportCall(def.minvtransfn, given[0..count], call_types[0..count], out),
+                8 => {
+                    if (def.mfinalfn == 0) {
+                        out.* = given[0];
+                        return;
+                    }
+                    const final_count: usize = if (def.mfinal_extra) count else 1;
+                    if (self.aggregateSupportStrict(def.mfinalfn)) for (given[0..final_count]) |cell| if (cell == .null_value) {
+                        out.* = .null_value;
+                        return;
+                    };
+                    try self.aggregateSupportCall(def.mfinalfn, given[0..final_count], call_types[0..final_count], out);
+                },
                 0 => {
                     const text = def.initval orelse {
                         out.* = .null_value;
@@ -33063,10 +33107,12 @@ pub fn Database(comptime config: Config) type {
                         return;
                     }
                     const final_count: usize = if (def.final_extra) count else 1 + @as(usize, def.direct);
-                    if (given[0] == .null_value and self.aggregateSupportStrict(def.finalfn)) {
+                    // A strict final function is skipped when any of its
+                    // arguments is NULL (the extra ones always are).
+                    if (self.aggregateSupportStrict(def.finalfn)) for (given[0..final_count]) |cell| if (cell == .null_value) {
                         out.* = .null_value;
                         return;
-                    }
+                    };
                     try self.aggregateSupportCall(def.finalfn, given[0..final_count], call_types[0..final_count], out);
                 },
             }

@@ -935,6 +935,65 @@ fn opFamilyMembers() !void {
     try expect("SELECT count(*) FROM pg_amproc", "0");
 }
 
+/// User aggregates as window functions (round 2, routines lane):
+/// nodeWindowAgg.c's eval_windowaggregates over the frame rows, with the
+/// moving-aggregate functions (msfunc / minvfunc / mfinalfunc) when the
+/// frame head moves and the inputs are not volatile.
+fn windowAggregates() !void {
+    try run("CREATE FUNCTION wlog_s(text, anyelement) RETURNS text AS $$ SELECT COALESCE($1, '') || '*' || quote_nullable($2) $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE FUNCTION wlog_ms(text, anyelement) RETURNS text AS $$ SELECT COALESCE($1, '') || '+' || quote_nullable($2) $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE FUNCTION wlog_mi(text, anyelement) RETURNS text AS $$ SELECT $1 || '-' || quote_nullable($2) $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE AGGREGATE wlog (anyelement) (stype = text, sfunc = wlog_s, mstype = text, msfunc = wlog_ms, minvfunc = wlog_mi)");
+    try run("CREATE AGGREGATE wlog_init (anyelement) (stype = text, sfunc = wlog_s, mstype = text, msfunc = wlog_ms, minvfunc = wlog_mi, initcond = 'I', minitcond = 'MI')");
+    try run("CREATE FUNCTION wlog_ss(text, anyelement) RETURNS text AS $$ SELECT $1 || '*' || quote_nullable($2) $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE FUNCTION wlog_mss(text, anyelement) RETURNS text AS $$ SELECT $1 || '+' || quote_nullable($2) $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE FUNCTION wlog_mis(text, anyelement) RETURNS text AS $$ SELECT $1 || '-' || quote_nullable($2) $$ LANGUAGE sql STRICT IMMUTABLE");
+    try run("CREATE AGGREGATE wlog_strict (text) (stype = text, sfunc = wlog_ss, mstype = text, msfunc = wlog_mss, minvfunc = wlog_mis)");
+    try run("CREATE AGGREGATE wlog_strict_init (anyelement) (stype = text, sfunc = wlog_ss, mstype = text, msfunc = wlog_mss, minvfunc = wlog_mis, initcond = 'I', minitcond = 'MI')");
+    const data = " FROM (VALUES (1, 1, NULL), (1, 2, 'a'), (1, 3, 'b'), (1, 4, NULL), (1, 5, NULL), (1, 6, 'c'), (2, 1, NULL), (2, 2, 'x'), (3, 1, 'z')) AS t(p, i, v) WINDOW w AS (PARTITION BY p ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY p, i";
+    // Moving mode: the inverse transition removes the row leaving the
+    // frame; a strict aggregate whose last value leaves restarts.
+    try expect("SELECT wlog(v) OVER w, wlog_init(v) OVER w" ++ data,
+        "+NULL|MI+NULL;+NULL+'a'|MI+NULL+'a';+NULL+'a'-NULL+'b'|MI+NULL+'a'-NULL+'b';+NULL+'a'-NULL+'b'-'a'+NULL|MI+NULL+'a'-NULL+'b'-'a'+NULL;" ++
+            "+NULL+'a'-NULL+'b'-'a'+NULL-'b'+NULL|MI+NULL+'a'-NULL+'b'-'a'+NULL-'b'+NULL;+NULL+'a'-NULL+'b'-'a'+NULL-'b'+NULL-NULL+'c'|MI+NULL+'a'-NULL+'b'-'a'+NULL-'b'+NULL-NULL+'c';" ++
+            "+NULL|MI+NULL;+NULL+'x'|MI+NULL+'x';+'z'|MI+'z'");
+    try expect("SELECT wlog_strict(v::text) OVER w, wlog_strict_init(v) OVER w" ++ data,
+        "NULL|MI;a|MI+'a';a+'b'|MI+'a'+'b';a+'b'-'a'|MI+'a'+'b'-'a';NULL|MI;c|MI+'c';NULL|MI;x|MI+'x';z|MI+'z'");
+    // FILTER applies to the added and the removed rows alike.
+    try expect("SELECT wlog(v) FILTER (WHERE f) OVER w, wlog_strict(v::text) FILTER (WHERE f) OVER w FROM (VALUES (1, 1, true, NULL), (1, 2, false, 'a'), (1, 3, true, 'b'), (1, 4, false, NULL), (1, 5, false, NULL)) AS t(p, i, f, v) WINDOW w AS (PARTITION BY p ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i",
+        "+NULL|NULL;+NULL|NULL;+'b'|b;+'b'|b;NULL|NULL");
+    // Volatile inputs, a frame head that never moves and frames that do
+    // not overlap use the plain transition function.
+    const abc = " FROM (VALUES (1, 'a'), (2, 'b'), (3, 'c')) AS t(i, v) ";
+    try expect("SELECT wlog_strict(v::text) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a;a+'b';a+'b'-'a'+'c'");
+    try expect("SELECT wlog_strict(v::text || CASE WHEN random() < 0 THEN '?' ELSE '' END) OVER w" ++ abc ++ "WINDOW w AS (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) ORDER BY i", "a;a*'b';b*'c'");
+    try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i)" ++ abc ++ "ORDER BY i", "a;a*'b';a*'b'*'c'");
+    try expect("SELECT wlog_strict(v::text) OVER ()" ++ abc ++ "ORDER BY i", "a*'b'*'c';a*'b'*'c';a*'b'*'c'");
+    try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND CURRENT ROW)" ++ abc ++ "ORDER BY i", "a;b;c");
+    // An exclusion restarts every frame.
+    try expect("SELECT wlog_strict(v::text) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)" ++ abc ++ "ORDER BY i", "b;a+'c';b");
+    // A plain aggregate with no moving functions, and a final function.
+    try run("CREATE FUNCTION wsum_s(int8, int4) RETURNS int8 AS $$ SELECT $1 + $2 $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE FUNCTION wsum_final(int8) RETURNS text AS $$ SELECT 'total ' || $1 $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE AGGREGATE wsum (int4) (stype = int8, sfunc = wsum_s, finalfunc = wsum_final, initcond = '0')");
+    try expect("SELECT i, wsum(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING), wsum(i) OVER (PARTITION BY i % 2)  FROM generate_series(1, 4) i ORDER BY i",
+        "1|total 3|total 4;2|total 6|total 6;3|total 9|total 4;4|total 7|total 6");
+    // A final function that modifies its state cannot run as a window
+    // function (0A000).
+    try run("CREATE AGGREGATE wsum_rw (int4) (stype = int8, sfunc = wsum_s, finalfunc = wsum_final, finalfunc_modify = read_write)");
+    try failsWith("SELECT wsum_rw(i) OVER () FROM generate_series(1, 2) i", error.UnsupportedStatement, "aggregate function wsum_rw(integer) does not support use as a window function");
+    // A moving transition function must not return NULL (22004).
+    try run("CREATE FUNCTION wnull_ms(int8, int4) RETURNS int8 AS $$ SELECT NULL::int8 $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE FUNCTION wnull_mi(int8, int4) RETURNS int8 AS $$ SELECT $1 - $2 $$ LANGUAGE sql IMMUTABLE");
+    try run("CREATE AGGREGATE wnull (int4) (stype = int8, sfunc = wsum_s, mstype = int8, msfunc = wnull_ms, minvfunc = wnull_mi, minitcond = '0')");
+    try failsWith("SELECT wnull(i) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM generate_series(1, 2) i", error.NullValueNotAllowed, "moving-aggregate transition function must not return null");
+    for ([_][]const u8{ "DROP AGGREGATE wlog(anyelement)", "DROP AGGREGATE wlog_init(anyelement)", "DROP AGGREGATE wlog_strict(text)", "DROP AGGREGATE wlog_strict_init(anyelement)",
+        "DROP AGGREGATE wsum(int4)", "DROP AGGREGATE wsum_rw(int4)", "DROP AGGREGATE wnull(int4)",
+        "DROP FUNCTION wlog_s(text, anyelement)", "DROP FUNCTION wlog_ms(text, anyelement)", "DROP FUNCTION wlog_mi(text, anyelement)",
+        "DROP FUNCTION wlog_ss(text, anyelement)", "DROP FUNCTION wlog_mss(text, anyelement)", "DROP FUNCTION wlog_mis(text, anyelement)",
+        "DROP FUNCTION wsum_final(int8)", "DROP FUNCTION wsum_s(int8, int4)", "DROP FUNCTION wnull_ms(int8, int4)", "DROP FUNCTION wnull_mi(int8, int4)" }) |text| try run(text);
+}
+
 fn fixedClock() ?i64 {
     return 850735620123456;
 }
@@ -950,6 +1009,7 @@ pub fn main() !void {
     try aggregates();
     try operators();
     try opFamilyMembers();
+    try windowAggregates();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
     // Several functions zip their rows, the shorter NULL-padded.
