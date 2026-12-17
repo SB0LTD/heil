@@ -29061,6 +29061,11 @@ pub fn Database(comptime config: Config) type {
             try self.checkRelationTypeName(slot, create.namespace, create.name.slice(), snap);
             const temporary = self.temporaryNamespace(create.namespace);
             try self.checkPersistence(create, temporary, snap);
+            // PARTITION OF beside a DEFAULT partition: its rows must not
+            // belong to the new bound (check_default_partition_contents;
+            // round 6 ddl).
+            if (create.extras.parent != 0 and create.extras.partition.bound != .none and create.extras.partition.bound != .default)
+                try self.checkDefaultPartition(slot, create.extras.parent, &create.extras.partition, snap);
             // Nobody else creates in a temporary schema (F531).
             if (if (temporary) self.catalog.creatorIn(create.namespace, create.name.slice(), snap) else self.catalog.creator(create.name.slice(), snap)) |owner| {
                 var waits: L.Set = .{};
@@ -29155,6 +29160,44 @@ pub fn Database(comptime config: Config) type {
             };
             if (create.plan != ast.none) return self.fillFromPlan(slot, index, source, create.plan, snap);
             return 0;
+        }
+
+        /// check_default_partition_contents for CREATE TABLE ... PARTITION
+        /// OF: no row of the parent's DEFAULT partition (or its own
+        /// partitions) may fall in the new bound (23514).
+        noinline fn checkDefaultPartition(self: *Self, slot: u16, parent_oid: u32, bound: *const S.Partition, snap: Snapshot) Error!void {
+            const parent_index = self.visibleTableSlot(parent_oid, snap) orelse return;
+            const parent = &self.tables[parent_index];
+            var relations: [K.relation_rows]K.Found = undefined;
+            const relation_count = self.catalog.visibleRelations(snap, &relations);
+            const default = for (relations[0..relation_count]) |found| {
+                if (found.kind == 'S') continue;
+                const candidate = &self.tables[found.slot];
+                if (candidate.parent == parent_oid and candidate.partition.bound == .default) break found.slot;
+            } else return;
+            try self.lockTable(slot, default, .access_exclusive);
+            var row_scratch: S.VersionRowScratch = undefined;
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(default, snap, &members);
+            for (members[0..count]) |member| {
+                const other = &self.tables[member];
+                for (0..other.row_high) |row| {
+                    if (other.rows[row].newest == 0) continue;
+                    const version = S.visibleAt(other, row, snap) orelse continue;
+                    try self.session.checkpoint();
+                    const stored = S.borrowVersionRow(other, version, &row_scratch);
+                    var parent_cells: E.Row = undefined;
+                    const cells = if (sameLayout(other, parent)) stored else blk: {
+                        remapRow(other, parent, stored, &parent_cells);
+                        break :blk &parent_cells;
+                    };
+                    var key: [S.partition_keys]Cell = undefined;
+                    const n = try S.partitionKeyValues(&parent.partition, cells, &key);
+                    const hash: ?u64 = if (parent.partition.strategy == .hash) S.partitionRowHash(&parent.partition, key[0..n]) else null;
+                    if (S.partitionContains(bound, key[0..n], hash))
+                        return self.raiseWith(error.CheckViolation).message("updated partition constraint for default partition \"{s}\" would be violated by some row", .{self.tables[default].name.slice()}).raise();
+                }
+            }
         }
 
         /// Inserts the rows of a bound query into table `index` (CREATE
@@ -35820,14 +35863,21 @@ pub fn Database(comptime config: Config) type {
         /// temporary and a temporary partition's parent is temporary
         /// (42809); a temporary schema holds Config.temp_relations
         /// relations (54000).
-        fn checkPersistence(self: *const Self, create: *const B.Create, temporary: bool, snap: Snapshot) Error!void {
+        fn checkPersistence(self: *Self, create: *const B.Create, temporary: bool, snap: Snapshot) Error!void {
             if (temporary) try self.checkTemporaryCapacity(create.namespace, snap);
             try self.checkReferencePersistence(create.constraints[0..create.constraint_count], 0, temporary);
             const parent = create.extras.parent;
             if (parent == 0) return;
             const parent_temporary = self.temporaryOid(parent);
-            if (!temporary and parent_temporary) return error.WrongObjectType;
-            if (temporary and !parent_temporary and create.extras.partition.bound != .none) return error.WrongObjectType;
+            // MergeAttributes' 42809 texts (round 6 ddl).
+            const partition = create.extras.partition.bound != .none;
+            const parent_name: []const u8 = if (self.visibleTableSlot(parent, snap)) |at| self.tables[at].name.slice() else "";
+            if (temporary and !parent_temporary and partition)
+                return self.raiseWith(error.WrongObjectType).message("cannot create a temporary relation as partition of permanent relation \"{s}\"", .{parent_name}).raise();
+            if (!temporary and parent_temporary) {
+                if (partition) return self.raiseWith(error.WrongObjectType).message("cannot create a permanent relation as partition of temporary relation \"{s}\"", .{parent_name}).raise();
+                return self.raiseWith(error.WrongObjectType).message("cannot inherit from temporary relation \"{s}\"", .{parent_name}).raise();
+            }
         }
 
         /// "constraints on permanent tables may reference only permanent

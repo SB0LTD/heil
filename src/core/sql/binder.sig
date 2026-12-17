@@ -26681,6 +26681,16 @@ pub fn Binder(comptime config: types.Config) type {
                 if (entry.relkind == 'r') return fail(context, error.WrongObjectType).message("\"{s}\" is not partitioned", .{entry.name.slice()}).raise();
                 return error.WrongObjectType;
             }
+            // MergeAttributes' persistence checks come before the bound
+            // is transformed (42809; round 6 ddl).
+            if (context.temp_namespace != 0) {
+                const temporary_child = namespace == context.temp_namespace;
+                const temporary_parent = entry.namespace == context.temp_namespace;
+                if (temporary_child and !temporary_parent)
+                    return fail(context, error.WrongObjectType).message("cannot create a temporary relation as partition of permanent relation \"{s}\"", .{entry.name.slice()}).raise();
+                if (!temporary_child and temporary_parent)
+                    return fail(context, error.WrongObjectType).message("cannot create a permanent relation as partition of temporary relation \"{s}\"", .{entry.name.slice()}).raise();
+            }
             const out = (try ddlSlot(context)).create();
             out.* = .{ .name = name, .columns = @splat(.{}), .count = 0, .namespace = namespace };
             result.* = .{ .create_table = out };
@@ -26980,6 +26990,8 @@ pub fn Binder(comptime config: types.Config) type {
                 else => {},
             }
             if (n.window != none) return failAt(context, error.WindowingError, start).message("window functions are not allowed in partition bound", .{}).raise();
+            if (n.kind == .function and n.name.len != 0 and P.builtinAggregateName(toName(context, n.name).slice()))
+                return failAt(context, error.GroupingError, start).message("aggregate functions are not allowed in partition bound", .{}).raise();
             if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
                 return failAt(context, error.UnsupportedStatement, start).message("set-returning functions are not allowed in partition bound", .{}).raise();
             try boundForbidden(context, n.a, start);
