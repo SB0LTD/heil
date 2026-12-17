@@ -198,6 +198,13 @@ pub fn Sessions(comptime config: types.Config) type {
             count: usize = 0,
             types: [config.statement_parameters]types.Type = undefined,
             typmods: [config.statement_parameters]i32 = undefined,
+            /// pg_prepared_statements: `text` holds the client's whole
+            /// PREPARE statement, then one DataType byte per result column
+            /// (`result_count`); the statement EXECUTE runs starts at
+            /// `body` within it.
+            body: u32 = 0,
+            result_count: u16 = 0,
+            prepared_us: ?i64 = null,
         };
 
         pub const ListenKind = enum(u8) { listen, unlisten, unlisten_all };
@@ -324,14 +331,35 @@ pub fn Sessions(comptime config: types.Config) type {
                 return if (self.values.authorization == 0) self.session_role else self.values.authorization;
             }
 
+            /// The statement EXECUTE runs (the PREPARE body).
             pub fn preparedSource(self: *const State, entry: *const Prepared) []const u8 {
-                return spanText(&self.prepared_text, entry.text);
+                const whole = spanText(&self.prepared_text, entry.text);
+                const end = whole.len -| entry.result_count;
+                return whole[@min(entry.body, end)..end];
+            }
+
+            /// The client's PREPARE statement (pg_prepared_statements.statement).
+            pub fn preparedStatement(self: *const State, entry: *const Prepared) []const u8 {
+                const whole = spanText(&self.prepared_text, entry.text);
+                return whole[0 .. whole.len -| entry.result_count];
+            }
+
+            /// The result columns' DataType bytes.
+            pub fn preparedResults(self: *const State, entry: *const Prepared) []const u8 {
+                const whole = spanText(&self.prepared_text, entry.text);
+                return whole[whole.len -| entry.result_count ..];
             }
 
             /// Room for `bytes` in prepared_text (compacting the texts of
             /// live statements first when needed); SessionCapacity beyond.
             pub fn appendPrepared(self: *State, bytes: []const u8) Error!Span {
-                if (bytes.len > config.prepared_text_bytes - self.prepared_used) {
+                return self.appendPreparedParts(bytes, "");
+            }
+
+            /// appendPrepared of `bytes` then `tail` as one span.
+            pub fn appendPreparedParts(self: *State, head: []const u8, tail: []const u8) Error!Span {
+                const total = head.len + tail.len;
+                if (total > config.prepared_text_bytes - self.prepared_used) {
                     // Slide live texts down in their order (PREPARE is not
                     // transactional: no other copy refers to them).
                     var write: u32 = 0;
@@ -351,12 +379,13 @@ pub fn Sessions(comptime config: types.Config) type {
                         write += entry.text.len;
                     }
                     self.prepared_used = write;
-                    if (bytes.len > config.prepared_text_bytes - self.prepared_used) return error.SessionCapacity;
+                    if (total > config.prepared_text_bytes - self.prepared_used) return error.SessionCapacity;
                 }
                 const start = self.prepared_used;
-                @memcpy(self.prepared_text[start..][0..bytes.len], bytes);
-                self.prepared_used += @intCast(bytes.len);
-                return .{ .start = start, .len = @intCast(bytes.len) };
+                @memcpy(self.prepared_text[start..][0..head.len], head);
+                @memcpy(self.prepared_text[start + head.len ..][0..tail.len], tail);
+                self.prepared_used += @intCast(total);
+                return .{ .start = start, .len = @intCast(total) };
             }
 
             pub fn findPrepared(self: *const State, name: []const u8) ?usize {
@@ -515,6 +544,12 @@ pub fn Sessions(comptime config: types.Config) type {
             /// Cursors.rowids), or null.
             table: ?usize = null,
             table_oid: u32 = 0,
+            /// DECLARE ... FOR UPDATE / SHARE (WHERE CURRENT OF's 24000
+            /// wording for another table).
+            locking: bool = false,
+            /// DECLARE ... BINARY (pg_cursors.is_binary; rows still go out
+            /// in the client's format).
+            binary: bool = false,
             /// pg_cursors (E121-08): the DECLARE text, kept in the cursor's
             /// value bytes at this offset from value_base, and its time.
             statement_offset: usize = 0,

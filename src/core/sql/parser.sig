@@ -77,6 +77,12 @@ pub fn Parser(comptime config: types.Config) type {
         b_expr: bool = false,
         /// Parsing PARTITION OF column options: no type follows the name.
         typed_column: bool = false,
+        /// SELECT ... INTO (PostgreSQL's IntoClause): the recursion depth of
+        /// the top-level query whose first SELECT may carry INTO (0: none),
+        /// what a refused INTO reports, and the target once read.
+        into_depth: usize = 0,
+        into_context: IntoContext = .none,
+        into_target: ?SelectInto = null,
 
         /// Parses exactly one statement. The pool is reset first.
         pub fn parse(source: []const u8, pool: *Ast.Pool, mode: Mode) Error!Ast.Statement {
@@ -108,6 +114,10 @@ pub fn Parser(comptime config: types.Config) type {
         fn noteSyntax(self: *Self, err: Error) Error {
             if (err != error.Syntax or self.source.len == 0) return err;
             const pool = self.pool;
+            switch (pool.syntax_kind) {
+                .select_into_here, .select_into_view, .select_into_copy => return err,
+                else => {},
+            }
             const failure = self.tokens.failure;
             if (failure != .none) {
                 pool.syntax_start = self.tokens.token_start;
@@ -653,6 +663,38 @@ pub fn Parser(comptime config: types.Config) type {
                 return chain;
             }
         };
+
+        const IntoContext = enum(u8) { none, view, copy };
+        const SelectInto = struct { reference: Ast.TableRef, temporary: bool, at: usize };
+
+        /// SELECT targets INTO [TEMPORARY | TEMP | UNLOGGED] [TABLE] name:
+        /// read at the top-level query's first SELECT (topQueryInto turns
+        /// the statement into CREATE TABLE AS); anywhere else PostgreSQL's
+        /// "SELECT ... INTO is not allowed here" (42601), a view's or
+        /// COPY's own wording.
+        fn selectInto(self: *Self) Error!void {
+            const at = self.tokenStart();
+            if (self.into_depth == 0 or self.recursion != self.into_depth or self.into_target != null) {
+                self.pool.syntax_start = at;
+                self.pool.syntax_end = at;
+                self.pool.syntax_kind = switch (self.into_context) {
+                    .view => .select_into_view,
+                    .copy => .select_into_copy,
+                    .none => .select_into_here,
+                };
+                return error.Syntax;
+            }
+            try self.advance();
+            var temporary = false;
+            if (try self.takeRaw("temporary") or try self.takeRaw("temp")) {
+                temporary = true;
+            } else if (try self.takeRaw("local") or try self.takeRaw("global")) {
+                if (!try self.takeRaw("temporary") and !try self.takeRaw("temp")) return error.Syntax;
+                temporary = true;
+            } else _ = try self.takeRaw("unlogged");
+            _ = try self.takeWord("TABLE");
+            self.into_target = .{ .reference = try self.qualifiedName(), .temporary = temporary, .at = at };
+        }
 
         fn enter(self: *Self) Error!void {
             self.recursion += 1;
@@ -1351,7 +1393,9 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("AS");
             if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
             const start = self.tokenStart();
+            self.into_context = .view;
             out.query = try self.query();
+            self.into_context = .none;
             out.text = try self.storedSpan(start);
             if (materialized) out.with_data = try self.withData();
             // WITH [CASCADED | LOCAL] CHECK OPTION (F311-04, F751).
@@ -1409,8 +1453,12 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("USING");
             const block = try self.pool.newQuery();
             try self.fromItem(&self.pool.queries[block], .first);
+            // USING a joined table (the MERGE's own ON follows it).
+            var joined = false;
+            while (try self.joinClause(&self.pool.queries[block])) joined = true;
+            if (joined) self.pool.complex = true;
             const q = &self.pool.queries[block];
-            if (q.items[0].query == none) q.from = .{ .schema = q.items[0].schema, .name = q.items[0].name, .alias = q.items[0].alias };
+            if (q.items[0].query == none and !joined) q.from = .{ .schema = q.items[0].schema, .name = q.items[0].name, .alias = q.items[0].alias };
             try self.pool.pushTarget(q, .{ .star = true });
             out.source = block;
             try self.expectWord("ON");
@@ -1481,7 +1529,7 @@ pub fn Parser(comptime config: types.Config) type {
                 out.when_count += 1;
             }
             if (out.when_count == 0) return error.Syntax;
-            if (self.isWord("RETURNING")) return error.UnsupportedStatement;
+            try self.returningClause(&out.returning);
             try self.finish();
             return out;
         }
@@ -1575,22 +1623,52 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.ViewOptions = .{};
             try self.expectSymbol(.lparen);
             while (true) {
+                const name_token = self.current;
                 const which: u8 = if (try self.takeRaw("check_option")) 1 else if (try self.takeRaw("security_barrier")) 2 else if (try self.takeRaw("security_invoker")) 4 else blk: {
                     if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
                     break :blk 0;
                 };
-                if (which == 0) return error.InvalidParameterValue;
+                if (which == 0) {
+                    // "unrecognized parameter" (the binder words it).
+                    if (out.bad == 0) {
+                        out.bad = 1;
+                        out.bad_name = .{ .start = name_token.start, .len = name_token.end - name_token.start };
+                    }
+                    try self.advance();
+                    if (try self.takeSymbol(.eq)) try self.advance();
+                    if (!try self.takeSymbol(.comma)) break;
+                    continue;
+                }
+                if (which == 4 and out.set & 2 == 0) out.invoker_first = true;
                 if (reset) {
                     out.reset |= which;
                 } else {
                     out.set |= which;
                     out.reset &= ~which;
                     const given = try self.takeSymbol(.eq);
+                    const value_token = self.current;
+                    const value_span: ast.Span = .{ .start = value_token.start, .len = value_token.end - value_token.start };
                     if (which == 1) {
                         if (!given) return error.InvalidParameterValue;
-                        out.check_option = try self.checkOptionValue();
+                        out.check_option = self.checkOptionValue() catch |err| blk: {
+                            if (err != error.InvalidParameterValue) return err;
+                            if (out.bad == 0) {
+                                out.bad = 3;
+                                out.bad_option = which;
+                                out.bad_value = value_span;
+                            }
+                            break :blk 0;
+                        };
                     } else {
-                        const value = if (given) try self.booleanOptionValue() else true;
+                        const value = if (given) self.booleanOptionValue() catch |err| blk: {
+                            if (err != error.InvalidParameterValue) return err;
+                            if (out.bad == 0) {
+                                out.bad = 2;
+                                out.bad_option = which;
+                                out.bad_value = value_span;
+                            }
+                            break :blk false;
+                        } else true;
                         if (which == 2) out.barrier = value else out.invoker = value;
                     }
                 }
@@ -1997,6 +2075,11 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 const start = self.tokenStart();
                 var depth: usize = 1;
+                // COPY (SELECT ... INTO ...): PostgreSQL's 0A000 (the query
+                // is bound later from its text). INSERT INTO / MERGE INTO
+                // are a data-modifying query's own words.
+                const selecting = self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen);
+                var after_dml = false;
                 while (true) {
                     if (self.current.kind == .end) return error.Syntax;
                     if (self.isSymbol(.lparen)) depth += 1;
@@ -2004,6 +2087,13 @@ pub fn Parser(comptime config: types.Config) type {
                         depth -= 1;
                         if (depth == 0) break;
                     }
+                    if (selecting and self.isWord("INTO") and !after_dml and self.tokens.dialect == .postgres) {
+                        self.pool.syntax_start = self.tokenStart();
+                        self.pool.syntax_end = self.pool.syntax_start;
+                        self.pool.syntax_kind = .select_into_copy;
+                        return error.Syntax;
+                    }
+                    after_dml = self.isWord("INSERT") or self.rawWord("merge");
                     try self.advance();
                 }
                 out.query = self.spanTo(start);
@@ -2803,6 +2893,12 @@ pub fn Parser(comptime config: types.Config) type {
             if (!(self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE"))) return error.Syntax;
             var declared: Ast.Statement = undefined;
             try self.topQueryInto(&declared);
+            if (self.into_target) |into| {
+                self.pool.syntax_start = into.at;
+                self.pool.syntax_end = into.at;
+                self.pool.syntax_kind = .select_into_here;
+                return error.Syntax;
+            }
             return .{ .declare = .{ .name = name, .scroll = scroll, .hold = hold, .binary = binary, .body = body } };
         }
 
@@ -3945,6 +4041,23 @@ pub fn Parser(comptime config: types.Config) type {
         /// CREATE TABLE ... AS query [WITH [NO] DATA].
         fn createAs(self: *Self, initial: Ast.CreateTable) Error!Ast.CreateTable {
             var out = initial;
+            if (self.rawWord("execute")) {
+                // CREATE TABLE ... AS EXECUTE name [(args)] [WITH [NO] DATA].
+                out.as_execute_at = self.current.start;
+                try self.advance();
+                out.as_execute = try self.identifier();
+                if (try self.takeSymbol(.lparen)) {
+                    var args: ArgList = .{};
+                    try self.expressionList(&args);
+                    try self.expectSymbol(.rparen);
+                    out.as_execute_args = args.head;
+                    var item = args.head;
+                    while (item != ast.none) : (item = self.pool.nodes[item].next) out.as_execute_count += 1;
+                }
+                out.with_data = try self.withData();
+                try self.finish();
+                return out;
+            }
             if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
             out.as_query = try self.query();
             out.with_data = try self.withData();
@@ -4316,7 +4429,16 @@ pub fn Parser(comptime config: types.Config) type {
         /// stay on the simple path (`.select`); the rest use the general
         /// query engine (`.query`).
         fn topQueryInto(self: *Self, dest: *Ast.Statement) Error!void {
+            self.into_depth = self.recursion + 1;
             const top = try self.query();
+            self.into_depth = 0;
+            if (self.into_target) |into| {
+                // SELECT ... INTO: CREATE TABLE name AS the query.
+                if (self.with_dml != none) return error.Syntax;
+                try self.finish();
+                dest.* = .{ .create_table = .{ .schema = into.reference.schema, .name = into.reference.name, .temporary = into.temporary, .as_query = top } };
+                return;
+            }
             if (self.with_dml != none) {
                 const with = self.with_dml;
                 self.with_dml = none;
@@ -5056,6 +5178,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.pool.pushTarget(out, target);
                 if (!try self.takeSymbol(.comma)) break;
             }
+            if (self.mode == .standard and self.tokens.dialect == .postgres and self.isWord("INTO")) try self.selectInto();
             if (try self.takeWord("FROM")) {
                 try self.fromList(out);
             } else if (star) return error.Syntax;
@@ -5498,9 +5621,34 @@ pub fn Parser(comptime config: types.Config) type {
                 if (index != 0) try self.expectSymbol(.comma);
                 if (items.len == config.columns) return error.DuplicateColumn;
                 const value = try self.valueItem();
+                if (index == 0 and width > 1 and self.isSymbol(.rparen)) return self.singleSourceSet(items, names, row, value);
                 try self.pool.pushAssignment(items, .{ .column = column, .value = value });
             }
             try self.expectSymbol(.rparen);
+        }
+
+        /// `(a, b) = ROW(v.*)`: the star's fields by position, one per
+        /// column (transformMultiAssignRef over the expanded RowExpr).
+        /// `(a, b) = (expr)` is no RowExpr: a field_select marked
+        /// `boolean` the binder refuses with PostgreSQL's 42601.
+        fn singleSourceSet(self: *Self, items: *ast.Run, names: ast.Run, row: bool, value: u16) Error!void {
+            try self.expectSymbol(.rparen);
+            const source = self.pool.nodes[value];
+            if (!row) {
+                const marker = try self.pool.add(.{ .kind = .field_select, .a = value, .boolean = true });
+                try self.pool.raise(marker, value);
+                return self.pool.pushAssignment(items, .{ .column = self.pool.names[names.start], .value = marker });
+            }
+            if (source.kind != .column or !source.star) return error.Syntax;
+            for (0..names.len) |index| {
+                if (index != 0 and items.len == config.columns) return error.DuplicateColumn;
+                const base = if (index == 0) value else try self.pool.add(.{ .kind = .column, .star = true, .qualifier = source.qualifier });
+                const record = try self.pool.add(.{ .kind = .row_constructor, .b = base });
+                try self.pool.raise(record, base);
+                const field = try self.pool.add(.{ .kind = .field_select, .a = record, .integer = @intCast(index) });
+                try self.pool.raise(field, record);
+                try self.pool.pushAssignment(items, .{ .column = self.pool.names[names.start + index], .value = field });
+            }
         }
 
         /// `column[...] = value` (B11 wave 4): the column becomes

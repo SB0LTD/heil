@@ -238,6 +238,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         const Rte = struct {
             kind: RteKind = .relation,
             refname: Name = .{},
+            /// The name printed for the entry: refname, or refname_N when
+            /// an outer level or an earlier entry has it (set_rtable_names).
+            /// Empty: refname.
+            display: Name = .{},
             /// FROM item index in its block (none for OLD / NEW / the
             /// expression owner).
             item: usize = 0,
@@ -349,6 +353,35 @@ pub fn Ruleutils(comptime config: types.Config) type {
 
         // ---- scopes --------------------------------------------------------
 
+        /// set_rtable_names: a name no entry of this level or an outer one
+        /// prints, `name_N` (the first free N from 1) when `name` is taken.
+        fn uniqueName(scope: *const Scope, name: Name) Name {
+            if (!nameTaken(scope, name.slice())) return name;
+            var number: usize = 1;
+            while (number < 10000) : (number += 1) {
+                var candidate = name;
+                var digits: [8]u8 = undefined;
+                const suffix = std.fmt.bufPrint(&digits, "_{d}", .{number}) catch return name;
+                const keep = @min(candidate.len, candidate.bytes.len - suffix.len);
+                @memcpy(candidate.bytes[keep..][0..suffix.len], suffix);
+                candidate.len = keep + suffix.len;
+                if (!nameTaken(scope, candidate.slice())) return candidate;
+            }
+            return name;
+        }
+
+        fn nameTaken(scope: *const Scope, name: []const u8) bool {
+            var level: ?*const Scope = scope;
+            while (level) |current| : (level = current.parent) {
+                for (current.rtes[0..current.count]) |*rte| if (std.mem.eql(u8, displayName(rte), name)) return true;
+            }
+            return false;
+        }
+
+        fn displayName(rte: *const Rte) []const u8 {
+            return if (rte.display.len != 0) rte.display.slice() else rte.refname.slice();
+        }
+
         fn addRte(scope: *Scope, rte: Rte) Error!void {
             if (scope.count == max_rtes) return error.StatementTooComplex;
             scope.rtes[scope.count] = rte;
@@ -393,6 +426,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     rte.refname = name;
                 }
                 if (item.alias) |alias| rte.refname = self.ident(alias);
+                rte.display = uniqueName(scope, rte.refname);
                 rte.width = try self.rteWidth(&rte);
                 try addRte(scope, rte);
                 if (index != 0 and !item.comma_separated) scope.rtable += 1;
@@ -876,6 +910,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn castExpr(self: *Self, scope: *const Scope, id: u16) Error!void {
             const n = self.node(id);
             if (n.domain_cast or n.enum_cast or n.flat_record_cast) return error.UnsupportedStatement;
+            // `'literal'::unknown` is the literal (an unknown Const).
+            if (n.cast_type == .unknown and !n.star and n.name.len != 0 and types.same(self.ident(n.name).slice(), "unknown")) {
+                try self.expr(scope, n.a);
+                const inner = self.node(n.a);
+                if (typeOf(inner) != R.UNKNOWN) return error.UnsupportedStatement;
+                const next = n.next;
+                n.* = inner.*;
+                n.next = next;
+                return;
+            }
             const target = try castTarget(n);
             try self.expr(scope, n.a);
             const inner = self.node(n.a);
@@ -1585,7 +1629,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 while (level > 0) : (level -= 1) scope = scope.parent orelse return error.UnsupportedStatement;
                 const rte = &scope.rtes[n.relation];
                 if (self.varprefix) {
-                    try self.quote(rte.refname.slice());
+                    try self.quote(displayName(rte));
                     try self.out.byte('.');
                 }
                 var scratch: Name = .{};
@@ -1943,7 +1987,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         try printer.out.byte('.');
                     }
                     try printer.quote(rte.relation.name);
-                    if (print_alias and types.same(rte.refname.slice(), rte.relation.name) and item.column_aliases == none) print_alias = true;
+                    // get_rte_alias: a written alias, or a name
+                    // set_rtable_names had to change.
+                    if (!std.mem.eql(u8, displayName(rte), rte.relation.name)) print_alias = true;
                 },
                 .query => {
                     try printer.out.byte('(');
@@ -1962,12 +2008,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 },
                 .cte => {
                     try printer.quote(self.ident(item.name).slice());
-                    print_alias = !types.same(rte.refname.slice(), self.ident(item.name).slice());
+                    print_alias = !types.same(displayName(rte), self.ident(item.name).slice());
                 },
             }
             if (print_alias) {
                 try printer.out.byte(' ');
-                try printer.quote(rte.refname.slice());
+                try printer.quote(displayName(rte));
             }
             if (item.column_aliases != none or rte.kind == .values) {
                 try printer.out.byte('(');

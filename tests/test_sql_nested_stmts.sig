@@ -784,8 +784,9 @@ fn ruleRecords() !void {
     @memcpy(crafted[0..used], record[0..used]);
     crafted[at] = 0;
     if (replica.applyChangeRecord(crafted[0..used], &scratch)) |_| return error.InvalidRecordAccepted else |err| try check(err == error.InvalidChangeRecord);
-    try expect("SELECT count(*) FROM pg_rules", "1");
-    try same(try query(&replica, "SELECT count(*) FROM pg_rules"), "0");
+    // pg_rules also lists pg_settings' two system rules.
+    try expect("SELECT count(*) FROM pg_rules WHERE schemaname <> 'pg_catalog'", "1");
+    try same(try query(&replica, "SELECT count(*) FROM pg_rules WHERE schemaname <> 'pg_catalog'"), "0");
     try replica.applyChangeRecord(record[0..used], &scratch);
     records_applied += 1;
     try sameState(&.{rule_probe});
