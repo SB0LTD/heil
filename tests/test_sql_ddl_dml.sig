@@ -1010,6 +1010,7 @@ pub fn main() !void {
     try satisfiesHashPartition();
     try referencedPartitions();
     try reorderedPartitions();
+    try reorderedReturning();
     try partitionTrees();
     try partitionIndexes();
     try truncateForeignKeys();
@@ -1565,4 +1566,41 @@ fn reorderedPartitions() !void {
     try rejectsSaying("INSERT INTO lp VALUES (1, 'b', 'c')", error.CheckViolation, "no partition of relation \"lc\" found for row", "Partition key of the failing row contains (b) = (b).", "SELECT COUNT(*) FROM lp", "1");
     try expect("SELECT tableoid::regclass::text, a, b, c FROM lp", "lg|1|a|c");
     try expect("SELECT * FROM lg", "c|a|1");
+}
+
+/// RETURNING through a partitioned table whose partitions order their
+/// columns otherwise: the list is bound against the parent, so every row a
+/// partition wrote is read in the parent's numbering on each write path
+/// (a misread cell once panicked in RETURNING's arithmetic).
+fn reorderedReturning() !void {
+    reset();
+    try run("CREATE TABLE rr (a INT, b INT, c TEXT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE rr1 PARTITION OF rr FOR VALUES FROM (0) TO (10)");
+    try run("CREATE TABLE rr2 (c TEXT, b INT, a INT)");
+    try run("ALTER TABLE rr ATTACH PARTITION rr2 FOR VALUES FROM (10) TO (20)");
+    try run("CREATE TABLE rr3 (b INT, c TEXT, a INT)");
+    try run("ALTER TABLE rr ATTACH PARTITION rr3 FOR VALUES FROM (20) TO (30)");
+    const probe = "SELECT tableoid::regclass::text, a, b, c FROM rr ORDER BY a";
+    // INSERT routed into each partition.
+    try affects("INSERT INTO rr VALUES (1, 100, 'x'), (12, 200, 'y'), (25, 300, 'z') RETURNING a + b, c, rr", 3, "101|x|(1,100,x);212|y|(12,200,y);325|z|(25,300,z)");
+    // UPDATE in place, inside a reordered partition.
+    try affects("UPDATE rr SET b = b + 1 WHERE a >= 10 RETURNING a, b - a, c", 2, "12|189|y;25|276|z");
+    // UPDATE moving rows out of, into and between reordered partitions;
+    // OLD and NEW read the parent's numbering too.
+    try affects("UPDATE rr SET a = a + 10 WHERE a = 12 RETURNING a + b, c, new.b", 1, "223|y|201");
+    try affects("UPDATE rr SET a = 15 WHERE a = 1 RETURNING a + b, c", 1, "115|x");
+    try affects("UPDATE rr SET a = a - 20 WHERE a = 22 RETURNING a * b, c", 1, "402|y");
+    try expect(probe, "rr1|2|201|y;rr2|15|100|x;rr3|25|301|z");
+    // DELETE from a reordered partition.
+    try affects("DELETE FROM rr WHERE a > 20 RETURNING a + b, c", 1, "326|z");
+    // INSERT ... ON CONFLICT DO NOTHING routed into a reordered partition.
+    try affects("INSERT INTO rr VALUES (16, 5, 'w') ON CONFLICT DO NOTHING RETURNING a + b, c", 1, "21|w");
+    // A data-modifying WITH query returns the rows its partitions got.
+    const with_rows = try replicate("WITH w AS (INSERT INTO rr VALUES (17, 7, 'v') RETURNING a + b AS s, c) SELECT s, c FROM w");
+    try same(try render(&with_rows), "24|v");
+    try expect(probe, "rr1|2|201|y;rr2|15|100|x;rr2|16|5|w;rr2|17|7|v");
+    try sameState(&.{probe});
+    // MERGE into a reordered partition itself, RETURNING its own numbering.
+    try affects("MERGE INTO rr2 t USING (VALUES (15, 9)) s(a, b) ON t.a = s.a WHEN MATCHED THEN UPDATE SET b = s.b RETURNING merge_action(), t.a + t.b, t.c", 1, "UPDATE|24|x");
+    try sameState(&.{probe});
 }

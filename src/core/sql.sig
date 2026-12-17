@@ -7707,7 +7707,9 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const writes = tx.writes[first..last];
             var count: usize = 0;
-            for (writes) |entry| if (rowWrite(entry.kind) and entry.table == table_index and self.writeCid(entry) == cid) {
+            // Through a partitioned table the rows land in its partitions.
+            const routed = self.tables[table_index].relkind == 'p';
+            for (writes) |entry| if (rowWrite(entry.kind) and (entry.table == table_index or routed and self.descends(entry.table, table_index)) and self.writeCid(entry) == cid) {
                 count += 1;
             };
             const work = &self.workspace.query;
@@ -7718,12 +7720,16 @@ pub fn Database(comptime config: Config) type {
             const out: X.List = .{ .start = @intCast(work.ref_high), .count = @intCast(count) };
             var ctx = self.evalContext(source);
             var row_scratch: [3]S.VersionRowScratch = undefined;
-            const table = &self.tables[table_index];
+            const bound_table = &self.tables[table_index];
+            var mapped: [3]E.Row = undefined;
             var row: usize = 0;
             for (writes) |entry| {
-                if (!rowWrite(entry.kind) or entry.table != table_index or self.writeCid(entry) != cid) continue;
+                if (!rowWrite(entry.kind) or self.writeCid(entry) != cid) continue;
+                if (entry.table != table_index and !(routed and self.descends(entry.table, table_index))) continue;
                 try self.session.checkpoint();
+                const table = &self.tables[entry.table];
                 returningImages(&ctx, table, entry, &row_scratch);
+                if (entry.table != table_index and !sameLayout(table, bound_table)) remapImages(&ctx, table, bound_table, &mapped);
                 const at = work.cell_high + row * width;
                 for (list.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
                 work.refs[out.start + row] = @intCast(at);
@@ -7764,20 +7770,33 @@ pub fn Database(comptime config: Config) type {
             const base = try X.stageCells(work, count * width);
             var row_scratch: [3]S.VersionRowScratch = undefined;
             var cell_scratch: Cell = undefined;
+            // A member numbering its columns otherwise than the statement's
+            // target (an attached partition) shows RETURNING its rows in the
+            // target's numbering, as the list was bound against the target.
+            const bound_table = &self.tables[table_index];
+            var mapped: [3]E.Row = undefined;
+            var layout_table: usize = table_index;
+            var layout_same = true;
             var row: usize = 0;
             for (writes) |entry| {
                 if (!self.returnedWrite(entry.kind) or (entry.table != table_index and !self.descends(entry.table, table_index))) continue;
                 if (self.writeCid(entry) != cid) continue;
                 const table = &self.tables[entry.table];
+                if (entry.table != layout_table) {
+                    layout_table = entry.table;
+                    layout_same = sameLayout(table, bound_table);
+                }
                 if (list.output) {
                     try self.session.checkpoint();
                     for (list.targets[0..width], 0..) |id, column| {
                         const version = if (list.deleted_columns.isSet(column)) entry.old else entry.new;
-                        const source_column = self.workspace.pool().nodes[id].column;
+                        const bound_column = self.workspace.pool().nodes[id].column;
+                        const source_column = if (layout_same) bound_column else columnIn(bound_table, bound_column, table) orelse return error.UnsupportedStatement;
                         work.cells[base + row * width + column] = S.borrowVersionCell(table, version, source_column, &cell_scratch).*;
                     }
                 } else {
                     returningImages(&ctx, table, entry, &row_scratch);
+                    if (!layout_same) remapImages(&ctx, table, bound_table, &mapped);
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
                 }
                 row += 1;
@@ -7787,6 +7806,18 @@ pub fn Database(comptime config: Config) type {
             @memcpy(returned.types[0..width], list.types[0..width]);
             @memcpy(returned.typmods[0..width], list.typmods[0..width]);
             self.outcome.returning = returned;
+        }
+
+        /// RETURNING's images of a member row (returningImages) in the
+        /// numbering of `target`, the family table the list was bound to.
+        fn remapImages(ctx: *E.Context, member: *const S.Table, bound_table: *const S.Table, mapped: *[3]E.Row) void {
+            remapRow(member, bound_table, @ptrCast(ctx.row.?), &mapped[0]);
+            ctx.row = &mapped[0];
+            if (comptime config.relations < 3) return;
+            for (ctx.tuple[1..3], mapped[1..3]) |*image, *out| if (image.*) |cells| {
+                remapRow(member, bound_table, @ptrCast(cells), out);
+                image.* = out;
+            };
         }
 
         /// RETURNING's rows of one write: relation 0 the statement's image
@@ -31186,11 +31217,19 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const table = &self.tables[merge.table];
             var scratch: [2]S.VersionRowScratch = undefined;
+            var mapped: E.Row = undefined;
             var new_row: ?[*]const Cell = null;
             if (old == null or !std.mem.eql(u8, action, "DELETE")) {
                 for (tx.writes[written..tx.write_len]) |entry| {
                     if ((entry.kind != .insert and entry.kind != .update) or (entry.table != merge.table and !self.descends(entry.table, merge.table))) continue;
-                    new_row = S.borrowVersionRow(&self.tables[entry.table], entry.new, &scratch[1]);
+                    const member = &self.tables[entry.table];
+                    const stored = S.borrowVersionRow(member, entry.new, &scratch[1]);
+                    // A partition numbering its columns otherwise: RETURNING
+                    // was bound against the target's numbering.
+                    if (entry.table != merge.table and !sameLayout(member, table)) {
+                        remapRow(member, table, stored, &mapped);
+                        new_row = &mapped;
+                    } else new_row = stored;
                     break;
                 }
                 if (new_row == null) return;
