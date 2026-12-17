@@ -691,6 +691,11 @@ fn refused(outcome: anyerror!void) bool {
 /// next single-table SELECT must find it free again, not fail with
 /// "needs more than the N value cells" (the round-5 timestamptz failure:
 /// timestamp.sql's generate_series to infinity on the same reactor).
+fn workspaceRefused(outcome: anyerror!void) bool {
+    outcome catch |err| return err == error.WorkspaceCapacity;
+    return false;
+}
+
 fn workspaceReuseAfterRefusal() !void {
     cases += 1;
     const SmallDB = sql.Database(.{ .tables = 2, .columns = 4, .rows_per_table = 16, .work_rows = 16, .text_bytes = 16, .transactions = 2 });
@@ -701,16 +706,16 @@ fn workspaceReuseAfterRefusal() !void {
     };
     try S.db.execute("CREATE TABLE tz (d INT, e INT, f INT, g INT)", &S.result);
     for (0..8) |_| try S.db.execute("INSERT INTO tz VALUES (1, 2, 3, 4)", &S.result);
-    const exhaust = "SELECT generate_series(1, 1000000)";
+    const exhaust = "SELECT generate_series(1, 1000000) FROM tz";
     const simple = "SELECT d, e, f, g FROM tz WHERE d > 0";
     for (0..2) |_| {
         // The detached path: the same context, statement after statement.
-        try check(refused(S.reader.execute(&S.db, exhaust, .{ .csn = S.db.csn }, &S.result)));
+        try check(workspaceRefused(S.reader.execute(&S.db, exhaust, .{ .csn = S.db.csn }, &S.result)));
         try check(S.reader.workspace.query.cell_high - S.reader.workspace.query.cell_low < 4);
         try S.reader.execute(&S.db, simple, .{ .csn = S.db.csn }, &S.result);
         try check(S.result.row_count == 8 and S.result.row(7)[3].integer == 4);
         // The serialized path.
-        try check(refused(S.db.execute(exhaust, &S.result)));
+        try check(workspaceRefused(S.db.execute(exhaust, &S.result)));
         try S.db.execute(simple, &S.result);
         try check(S.result.row_count == 8);
     }
