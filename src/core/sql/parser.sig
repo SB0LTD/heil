@@ -5149,7 +5149,22 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 if (!self.isSymbol(.lparen)) return error.Syntax;
                 item.function = try self.functionCall(item.name);
-                if (self.isSymbol(.comma)) return error.UnsupportedStatement;
+                // Several functions: the calls chain through `next`
+                // (binder bindRowsFrom zips their rows).
+                var last = item.function;
+                while (try self.takeSymbol(.comma)) {
+                    var name = try self.identifier();
+                    var qualifier: ?ast.Ident = null;
+                    if (try self.takeSymbol(.dot)) {
+                        qualifier = name;
+                        name = try self.identifier();
+                    }
+                    if (!self.isSymbol(.lparen)) return error.Syntax;
+                    const call = try self.functionCall(name);
+                    if (qualifier) |schema| self.pool.nodes[call].qualifier = schema;
+                    self.pool.nodes[last].next = call;
+                    last = call;
+                }
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
                 if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "ordinality")) {
@@ -5873,10 +5888,13 @@ pub fn Parser(comptime config: types.Config) type {
             while (true) {
                 const qualified = self.mode == .standard and self.tokens.dialect == .postgres and
                     self.rawWord("operator") and lparenNext(try self.peek());
+                // OPERATOR(schema.op) of a user operator: its schema.
+                var op_schema: ast.Ident = .{};
                 if (qualified) {
                     try self.advance();
                     try self.expectSymbol(.lparen);
                     const qualifier = try self.identifier();
+                    op_schema = qualifier;
                     try self.expectSymbol(.dot);
                     if (self.current.kind != .symbol) return error.Syntax;
                     // A user operator may live in any schema (resolved on
@@ -5953,7 +5971,7 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 const right = try self.additive();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = if (qualified and op_len == 0) 0 else op_at, .end = 0, .len = op_len },
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = if (qualified and op_len == 0) 0 else op_at, .end = 0, .len = op_len }, .qualifier = if (op_len != 0) op_schema else .{},
                     .insensitive = symbol == .regex_icase or symbol == .not_regex_icase, .negated = symbol == .not_regex or symbol == .not_regex_icase });
             }
             return runs.finish(self, left);

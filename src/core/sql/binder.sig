@@ -1353,7 +1353,11 @@ pub fn Binder(comptime config: types.Config) type {
             transition,
             // JSON set-returning functions and string_to_table (B11 wave
             // 7, functions lane): `function` is the json_set_call.
-            json_set };
+            json_set,
+            // ROWS FROM (f1(...), f2(...), ...) (round 2, routines lane):
+            // `function` heads integer nodes naming each function's plan;
+            // their rows are zipped, the shorter NULL-padded.
+            rows_from };
 
         /// A bound query block of the general engine (design §4.9). Its
         /// materialized rows are `width` cells: the `count` visible output
@@ -8212,7 +8216,9 @@ pub fn Binder(comptime config: types.Config) type {
             const right_oid = operandOid(context, right_id);
             const objects = compositeCatalog(context) orelse return userOperatorMissing(context, n, left_oid, right_oid);
             var single: [1]u32 = .{catalog.public_namespace};
-            const path: []const u32 = if (context.routine_path_known) context.routine_path else &single;
+            // OPERATOR(schema.op): only that schema.
+            if (n.qualifier.len != 0) single[0] = try qualifierNamespace(context, n.qualifier);
+            const path: []const u32 = if (n.qualifier.len != 0 or !context.routine_path_known) &single else context.routine_path;
             var best: ?usize = null;
             var best_score: u32 = 0;
             var best_rank: usize = 0;
@@ -15729,6 +15735,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// after the function, or the table alias; ORDINALITY adds a bigint
         /// `ordinality` column.
         fn bindTableFunction(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
+            if (context.node(item.function).next != none) return bindRowsFrom(context, scope, item, env);
             if (context.node(item.function).func == .json_table) return bindJsonTable(context, scope, item, env);
             if (context.node(item.function).func == .xmltable) return bindXmlTable(context, scope, item, env);
             const plans = plansOf(context);
@@ -15921,6 +15928,68 @@ pub fn Binder(comptime config: types.Config) type {
             p.width = p.count;
             return id;
         }
+
+        /// ROWS FROM with several functions (nodeFunctionscan): each binds
+        /// as a function in FROM of its own; the plan's columns are theirs
+        /// in order, then ORDINALITY.
+        fn bindRowsFrom(context: *const Context, scope: *Scope, item: *const Ast.FromItem, env: ?*const CteEnv) Error!u16 {
+            const plans = plansOf(context);
+            var children: [rows_from_functions]u16 = undefined;
+            var count: usize = 0;
+            var call = item.function;
+            while (call != none) {
+                const next = context.node(call).next;
+                context.node(call).next = none;
+                if (count == children.len) return overList(context, "functions of a ROWS FROM", children.len, error.StatementTooComplex);
+                var single = item.*;
+                single.function = call;
+                single.name = context.node(call).name;
+                if (call != item.function) single.schema = if (context.node(call).qualifier.len != 0) context.node(call).qualifier else null;
+                single.ordinality = false;
+                single.alias = null;
+                single.column_aliases = none;
+                children[count] = try bindTableFunction(context, scope, &single, env);
+                count += 1;
+                call = next;
+            }
+            const id = try newPlan(context);
+            const p = &plans.items[id];
+            var head: u16 = none;
+            var tail: u16 = none;
+            var column: usize = 0;
+            for (children[0..count]) |child_id| {
+                const marker = try context.pool.add(.{ .kind = .int_literal, .integer = child_id, .ty = .int4 });
+                if (tail == none) head = marker else context.node(tail).next = marker;
+                tail = marker;
+                const child = &plans.items[child_id];
+                try roomColumns(context, p, column + child.count + 1);
+                for (0..child.count) |position| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = child.tys[position], .typmod = child.typmods[position], .constant = true });
+                    p.names[column] = child.names[position];
+                    p.tys[column] = child.tys[position];
+                    p.typmods[column] = child.typmods[position];
+                    column += 1;
+                }
+                inheritOuter(p, child);
+            }
+            p.function = head;
+            p.series = .rows_from;
+            p.ordinality = item.ordinality;
+            p.count = column;
+            if (item.ordinality) {
+                try roomColumns(context, p, column + 1);
+                p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = .int8, .constant = true });
+                p.names[column] = literalName("ordinality");
+                p.tys[column] = .int8;
+                p.typmods[column] = -1;
+                p.count += 1;
+            }
+            p.width = p.count;
+            return id;
+        }
+
+        /// The functions one ROWS FROM zips (a stack array of plan ids).
+        pub const rows_from_functions = 16;
 
         /// A user routine's FROM plan (B11 wave 4): its result columns are
         /// the OUT / TABLE parameters (named after them), else one column

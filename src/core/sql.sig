@@ -11297,21 +11297,59 @@ pub fn Database(comptime config: Config) type {
                 const index = entry orelse continue;
                 // The same operator named twice is dropped once.
                 if (std.mem.indexOfScalar(?usize, found[0..at], index) != null) continue;
-                const info = operatorInfo(&self.catalog_objects.items[index]);
-                const own_oid = self.catalog_objects.items[index].oid;
-                try self.reserveWrites(slot, 5);
-                for ([_]u32{ info.commutator, info.negator }, 0..) |link, which| {
-                    if (link == 0 or link == own_oid) continue;
-                    if (which == 1 and link == info.commutator) continue;
-                    const other = self.catalog_objects.byOid(.operator, link, latest) orelse continue;
-                    if (std.mem.indexOfScalar(?usize, found[0..drop.count], other) != null) continue;
-                    var links = self.userOperatorTarget(other);
-                    if (link == info.commutator) links.commutator = 0;
-                    if (link == info.negator) links.negator = 0;
-                    try self.operatorRelink(slot, other, links, snap);
-                }
-                self.objectDelete(slot, index, snap);
-                try self.dropObjectsOf(slot, own_oid, snap);
+                try self.removeOperator(slot, index, found[0..drop.count], snap);
+            }
+        }
+
+        /// RemoveOperatorById: clears the links of its commutator and
+        /// negator (those not dropped too, `dropped`), then deletes the
+        /// operator and its comment.
+        fn removeOperator(self: *Self, slot: u16, index: usize, dropped: []const ?usize, snap: Snapshot) Error!void {
+            var latest = snap;
+            latest.csn = self.csn;
+            const info = operatorInfo(&self.catalog_objects.items[index]);
+            const own_oid = self.catalog_objects.items[index].oid;
+            try self.reserveWrites(slot, 5);
+            for ([_]u32{ info.commutator, info.negator }, 0..) |link, which| {
+                if (link == 0 or link == own_oid) continue;
+                if (which == 1 and link == info.commutator) continue;
+                const other = self.catalog_objects.byOid(.operator, link, latest) orelse continue;
+                if (std.mem.indexOfScalar(?usize, dropped, other) != null) continue;
+                var links = self.userOperatorTarget(other);
+                if (link == info.commutator) links.commutator = 0;
+                if (link == info.negator) links.negator = 0;
+                try self.operatorRelink(slot, other, links, snap);
+            }
+            self.objectDelete(slot, index, snap);
+            try self.dropObjectsOf(slot, own_oid, snap);
+        }
+
+        /// getObjectDescription of a user operator: `operator name(left,right)`.
+        fn operatorDescription(self: *const Self, o: *const O.Object, out: []u8) []const u8 {
+            var writer: std.Io.Writer = .fixed(out);
+            var buffer: [type_text_bytes]u8 = undefined;
+            writer.print("operator {s}(", .{o.name.slice()}) catch {};
+            writer.writeAll(if (o.grantee == 0) "NONE" else self.aggregateTypeName(o.grantee, &buffer)) catch {};
+            writer.print(",{s})", .{self.aggregateTypeName(@bitCast(o.sub), &buffer)}) catch {};
+            return out[0..writer.end];
+        }
+
+        /// The operators whose function is routine `oid` (pg_depend's
+        /// oprcode reference): 2BP01 naming the first, or with CASCADE
+        /// dropped (a NOTICE each).
+        fn dropRoutineOperators(self: *Self, slot: u16, routine: *const RC.Routine, cascade: bool, snap: Snapshot) Error!void {
+            for (&self.catalog_objects.items, 0..) |*o, index| {
+                if (o.kind != .operator or !O.visible(o, snap)) continue;
+                const info = operatorInfo(o);
+                if (info.code != routine.oid) continue;
+                if (O.pendingOf(o, snap)) |other| return self.objectPark(slot, other);
+                var described: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+                const description = self.operatorDescription(o, &described);
+                var text: [2 * type_text_bytes]u8 = undefined;
+                if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{self.procedureText(routine, &text)})
+                    .detail("{s} depends on function {s}", .{ description, self.procedureText(routine, &text) }).hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.notice(.notice).message("drop cascades to {s}", .{description}).send();
+                try self.removeOperator(slot, index, &.{}, snap);
             }
         }
 
@@ -32262,6 +32300,7 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.WrongObjectType).message("{s} is an aggregate function", .{self.procedureTextSpaced(routine, &text)}).hint("Use DROP AGGREGATE to drop aggregate functions.", .{}).raise();
             }
             if (!self.ownsRoutine(routine, snap)) return error.InsufficientPrivilege;
+            try self.dropRoutineOperators(slot, routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
                 if (!trigger.live or trigger.function_oid != routine.oid or !trigger.stamp.visible(snap)) continue;
                 if (!drop.cascade) return error.DependentObjects;

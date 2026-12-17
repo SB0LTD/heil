@@ -834,6 +834,8 @@ fn operators() !void {
     try run("CREATE SCHEMA opschema");
     try run("ALTER OPERATOR <+> (int, int) SET SCHEMA opschema");
     try failsWith("SELECT 4 <+> 2", error.UndefinedFunction, "operator does not exist: integer <+> integer");
+    try expect("SELECT 4 OPERATOR(opschema.<+>) 2", "42");
+    try failsWith("SELECT 4 OPERATOR(public.<+>) 2", error.UndefinedFunction, "operator does not exist: integer <+> integer");
     try run("ALTER OPERATOR opschema.<+> (int, int) SET SCHEMA public");
     try expect("SELECT 4 <+> 2", "42");
     // COMMENT ON OPERATOR resolves the signature as DROP does.
@@ -848,6 +850,11 @@ fn operators() !void {
     try failsWith("DROP OPERATOR ###### (int4, int8)", error.UndefinedFunction, "operator does not exist: integer ###### bigint");
     try run("DROP OPERATOR IF EXISTS ###### (int4, int8)");
     try failsWith("DROP OPERATOR = (int4, int4)", error.DependentObjects, "cannot drop operator =(integer,integer) because it is required by the database system");
+    try failsWith("DROP FUNCTION opadd(int, int)", error.DependentObjects, "cannot drop function opadd(integer,integer) because other objects depend on it");
+    try run("CREATE FUNCTION opmul(int, int) RETURNS int AS 'SELECT $1 * $2' LANGUAGE sql");
+    try run("CREATE OPERATOR <*> (leftarg = int, rightarg = int, function = opmul)");
+    try run("DROP FUNCTION opmul(int, int) CASCADE");
+    try failsWith("SELECT 2 <*> 3", error.UndefinedFunction, "operator does not exist: integer <*> integer");
     try run("DROP OPERATOR !==== (boolean, boolean)");
     try expect("SELECT oprcom <> 0, oprnegate FROM pg_operator WHERE oprname = '====='", "t|0");
     try expect("SELECT count(*) FROM pg_operator WHERE oid >= 16384 AND (oprnegate <> 0 OR oprname = '!====')", "0");
@@ -874,7 +881,10 @@ pub fn main() !void {
     try operators();
     // ROWS FROM with one function is that function in FROM (round 2).
     try expect("SELECT * FROM ROWS FROM (generate_series(1, 3)) WITH ORDINALITY AS t(v, o)", "1|1;2|2;3|3");
-    try fails("SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(1, 3))", error.UnsupportedStatement);
+    // Several functions zip their rows, the shorter NULL-padded.
+    try expect("SELECT * FROM ROWS FROM (generate_series(1, 2), generate_series(10, 13)) WITH ORDINALITY AS t(a, b, o)", "1|10|1;2|11|2;NULL|12|3;NULL|13|4");
+    try expect("SELECT b, a FROM ROWS FROM (unnest(ARRAY['x', 'y', 'z']), generate_series(1, 2)) AS t(a, b) WHERE a <> 'x'", "2|y;NULL|z");
+    try expect("SELECT x, t.* FROM (VALUES (1), (2)) v(x), LATERAL ROWS FROM (generate_series(1, x), generate_series(5, 5)) AS t(a, b) ORDER BY 1, 2", "1|1|5;2|1|5;2|2|NULL");
     // STRICT INTO: P0003 with exec_stmt_execsql's HINT; P0002 without.
     try run("CREATE FUNCTION stricttest(n int) RETURNS int AS $$DECLARE x int; BEGIN SELECT a INTO STRICT x FROM generate_series(1, n) a; RETURN x; END$$ LANGUAGE plpgsql");
     try failsWithHint("SELECT stricttest(2)", error.TooManyRows, "query returned more than one row", "Make sure the query returns a single row, or use LIMIT 1.");

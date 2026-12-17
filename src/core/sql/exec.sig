@@ -1000,6 +1000,39 @@ pub fn Exec(comptime config: types.Config) type {
                 return rows;
             }
 
+            /// ROWS FROM (round 2, routines lane): every function's rows,
+            /// zipped by position; a shorter one's columns are NULL past its
+            /// end; ORDINALITY numbers the zipped rows.
+            fn rowsFromRows(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!List {
+                var lists: [B.rows_from_functions]List = undefined;
+                var widths: [B.rows_from_functions]usize = undefined;
+                var count: usize = 0;
+                var longest: u32 = 0;
+                var node = p.function;
+                while (node != none) : (node = self.pool.nodes[node].next) {
+                    if (count == lists.len) return error.StatementTooComplex;
+                    const child = &self.plans.items[@intCast(self.pool.nodes[node].integer)];
+                    lists[count] = try self.tableFunction(child, outer);
+                    widths[count] = child.count;
+                    longest = @max(longest, lists[count].count);
+                    count += 1;
+                }
+                var out: List = .{ .start = @intCast(self.work.ref_low) };
+                for (0..longest) |index| {
+                    const at = try self.cells(p.width);
+                    var column: usize = 0;
+                    for (lists[0..count], widths[0..count]) |list, width| {
+                        for (0..width) |offset| {
+                            self.work.cells[at + column + offset] = if (index < list.count) self.work.cells[self.handles(list)[index] + offset] else .null_value;
+                        }
+                        column += width;
+                    }
+                    if (p.ordinality) self.work.cells[at + column] = .{ .integer = @intCast(index + 1) };
+                    try self.push(&out, at);
+                }
+                return self.finish(p, out);
+            }
+
             /// A function in FROM (B11). generate_series follows PostgreSQL:
             /// a NULL argument yields no rows, a zero step is 22023, integer
             /// series stop at the type's overflow, numeric NaN / infinite
@@ -1021,6 +1054,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .set_function) return self.setFunctionRows(p, &ctx);
                 if (p.series == .json_set) return self.jsonSetRows(p, &ctx);
                 if (p.series == .transition) return self.transitionRows(p);
+                if (p.series == .rows_from) return self.rowsFromRows(p, outer);
                 if (p.series == .none) {
                     const at = try self.cells(p.width);
                     const columns = p.count - @intFromBool(p.ordinality);
@@ -1062,7 +1096,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
+                    .none, .json_table, .partition_ancestors, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .rows_from => unreachable,
                 }
                 if (direction == 0) return error.InvalidParameterValue;
                 var current = args[0];
