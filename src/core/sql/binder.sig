@@ -26489,6 +26489,9 @@ pub fn Binder(comptime config: types.Config) type {
                 else => {},
             }
             if (n.window != none) return failAt(context, error.WindowingError, start).message("window functions are not allowed in partition key expressions", .{}).raise();
+            // A built-in aggregate parses as a call (bound later).
+            if (n.kind == .function and n.name.len != 0 and P.builtinAggregateName(toName(context, n.name).slice()))
+                return failAt(context, error.GroupingError, start).message("aggregate functions are not allowed in partition key expressions", .{}).raise();
             if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
                 return failAt(context, error.UnsupportedStatement, start).message("set-returning functions are not allowed in partition key expressions", .{}).raise();
             var reads = try partitionExpressionWalk(context, n.a, start);
