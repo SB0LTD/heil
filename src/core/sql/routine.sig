@@ -397,6 +397,8 @@ pub fn Routines(comptime config: types.Config) type {
             grantor: ?catalog_objects.Grantee = null,
             option: bool = false,
             cascade: bool = false,
+            /// A privilege routines lack (routine_privilege_words, 1-based).
+            invalid_privilege: u8 = 0,
             /// ON ALL FUNCTIONS / PROCEDURES / ROUTINES IN SCHEMA (privileges
             /// lane, wave 6): the schemas, and the prokind ('f', 'p', or 0
             /// for every routine).
@@ -671,6 +673,15 @@ pub fn Routines(comptime config: types.Config) type {
                     cursor.advance() catch return null;
                 }
                 if (cursor.is("execute")) return if (grant) .grant_execute else .revoke_execute;
+                // Another privilege ON FUNCTION / PROCEDURE / ROUTINE: the
+                // executor reports it as ExecuteGrantStmt does (0LP01).
+                if (routinePrivilegeIndex(cursor) != 0) {
+                    cursor.advance() catch return null;
+                    if (!cursor.is("on")) return null;
+                    cursor.advance() catch return null;
+                    if (!cursor.is("function") and !cursor.is("procedure") and !cursor.is("routine")) return null;
+                    return if (grant) .grant_execute else .revoke_execute;
+                }
                 if (!cursor.is("all")) return null;
                 cursor.advance() catch return null;
                 if (cursor.is("privileges")) cursor.advance() catch return null;
@@ -2019,6 +2030,19 @@ pub fn Routines(comptime config: types.Config) type {
             }
         }
 
+        /// Privilege words other than EXECUTE (1-based into
+        /// routine_privilege_words; 0 for none).
+        pub const routine_privilege_words = [_][]const u8{ "USAGE", "SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "CREATE", "CONNECT", "TEMPORARY", "TEMP", "MAINTAIN" };
+
+        fn routinePrivilegeIndex(cursor: Cursor) u8 {
+            if (cursor.current.kind != .word) return 0;
+            const raw = cursor.current.raw(cursor.source);
+            for (routine_privilege_words, 1..) |word, index| {
+                if (std.ascii.eqlIgnoreCase(raw, word)) return @intCast(index);
+            }
+            return 0;
+        }
+
         fn executeGrant(cursor: *Cursor, pool: anytype, out: *ExecuteGrant, comptime revoke: bool) Error!void {
             try cursor.expect(if (revoke) "revoke" else "grant");
             if (revoke and try cursor.take("grant")) {
@@ -2026,7 +2050,12 @@ pub fn Routines(comptime config: types.Config) type {
                 try cursor.expect("for");
                 out.option = true;
             }
-            if (try cursor.take("all")) _ = try cursor.take("privileges") else try cursor.expect("execute");
+            if (try cursor.take("all")) {
+                _ = try cursor.take("privileges");
+            } else if (routinePrivilegeIndex(cursor.*) != 0) {
+                out.invalid_privilege = routinePrivilegeIndex(cursor.*);
+                try cursor.advance();
+            } else try cursor.expect("execute");
             try cursor.expect("on");
             if (try cursor.take("all")) {
                 out.all_kind = if (try cursor.take("functions")) 'f' else if (try cursor.take("procedures")) 'p' else blk: {

@@ -39036,7 +39036,11 @@ pub fn Database(comptime config: Config) type {
             var targets: [CO.list_capacity]ExecuteTarget = undefined;
             var target_count: usize = 0;
             for (grant.targets[0..grant.target_count]) |*item| {
-                const execute_target = try self.resolveExecuteTarget(slot, item, snap);
+                const execute_target = self.resolveExecuteTarget(slot, item, snap) catch |err| {
+                    // LookupFuncWithArgs: "function f(integer) does not exist".
+                    if (err == error.UndefinedFunction and !(self.messages.active and self.messages.err == err)) try self.routineMissing(&item.routine);
+                    return err;
+                };
                 const duplicate = for (targets[0..target_count]) |earlier| {
                     switch (execute_target) {
                         .builtin => |oid| if (earlier == .builtin and earlier.builtin == oid) break true,
@@ -39062,6 +39066,12 @@ pub fn Database(comptime config: Config) type {
                 }
                 roles[role_count] = role;
                 role_count += 1;
+            }
+            // ExecuteGrantStmt checks the privileges after the objects and
+            // grantees (0LP01).
+            if (grant.invalid_privilege != 0) {
+                const kind = if (grant.target_count != 0 and grant.targets[0].routine.procedure) "procedure" else if (grant.target_count != 0 and grant.targets[0].routine.any_kind) "routine" else "function";
+                return self.raiseWith(error.InvalidGrantOperation).message("invalid privilege type {s} for {s}", .{ R.routine_privilege_words[grant.invalid_privilege - 1], kind }).raise();
             }
             // Publish each execute_target once with all grantees. Repeated names and
             // aliases refer to one MVCC version, and the surrounding statement
