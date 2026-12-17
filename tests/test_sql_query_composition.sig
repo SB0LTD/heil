@@ -272,9 +272,9 @@ fn joinTrees() !void {
     try rejects("SELECT * FROM tdd_a a JOIN (tdd_b b JOIN tdd_b c ON c.id=a.id) ON true", error.TableNotFound);
     try rejects("SELECT * FROM tdd_a a JOIN (tdd_b b JOIN tdd_b c ON c.id=g) ON true", error.ColumnNotFound);
     try rejects("SELECT * FROM tdd_a a JOIN (tdd_b b JOIN na ON na.k=b.id) USING (id)", error.AmbiguousColumn);
-    // An alias on a join tree is outside the subset; `(t)` is not a join.
-    try rejects("SELECT * FROM (tdd_a a JOIN tdd_b b ON a.id=b.id) j", error.UnsupportedStatement);
-    try rejects("SELECT * FROM (tdd_a a JOIN tdd_b b ON a.id=b.id) AS j", error.UnsupportedStatement);
+    // An alias on a join tree names the group (PostgreSQL accepts it); `(t)` is not a join.
+    try expect("SELECT * FROM (tdd_a a JOIN tdd_b b ON a.id=b.id) j ORDER BY 1", "1|1|10|1|11;3|2|30|3|33");
+    try expect("SELECT * FROM (tdd_a a JOIN tdd_b b ON a.id=b.id) AS j ORDER BY 1", "1|1|10|1|11;3|2|30|3|33");
     try rejects("SELECT * FROM (tdd_a a)", error.Syntax);
     try rejects("SELECT * FROM (tdd_a a, tdd_b b)", error.Syntax);
     try rejects("SELECT * FROM (tdd_a a JOIN tdd_b b ON true", error.Syntax);
