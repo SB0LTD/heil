@@ -14325,18 +14325,44 @@ pub fn Binder(comptime config: types.Config) type {
             if (definition.user_type.len == 0) return error.InvalidTableDefinition;
             if (try compositeLookup(context, definition.user_type, definition.user_type_schema, true)) |oid| return @intCast(oid);
             const name = toName(context, definition.user_type);
-            if (definition.user_type_schema.len == 0 and types.keyword(name.slice(), "record")) return error.InvalidTableDefinition;
+            // CheckAttributeType: a pseudo-type column (42P16; round 6 ddl).
+            if (definition.user_type_schema.len == 0 or types.same(toName(context, definition.user_type_schema).slice(), "pg_catalog")) {
+                if (pseudoTypeName(name.slice())) |pseudo| {
+                    if (definition.name.len == 0) return error.InvalidTableDefinition;
+                    return fail(context, error.InvalidTableDefinition).message("column \"{s}\" has pseudo-type {s}{s}", .{ toName(context, definition.name).slice(), pseudo, if (definition.user_array) "[]" else "" }).raise();
+                }
+            }
             const user_types = compositeCatalog(context) orelse return error.UnsupportedStatement;
             if (definition.user_type_schema.len != 0) {
                 const namespace = try qualifierNamespace(context, definition.user_type_schema);
                 if (user_types.userTypeNameTaken(namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;
-                return error.UndefinedObject;
+                return missingColumnType(context, definition);
             }
             for (context.routine_path) |namespace| {
                 if (user_types.userTypeNameTaken(namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;
             }
             if (user_types.userTypeNameTaken(catalog.public_namespace, name.slice(), context.snapshot)) return error.UnsupportedStatement;
-            return error.UndefinedObject;
+            return missingColumnType(context, definition);
+        }
+
+        /// typenameTypeId's 42704 for a column's type name, at the name.
+        noinline fn missingColumnType(context: *const Context, definition: *const Ast.ColumnDef) Error {
+            const name = toName(context, definition.user_type);
+            if (definition.user_type_schema.len != 0) {
+                const schema = toName(context, definition.user_type_schema);
+                return fail(context, error.UndefinedObject).message("type \"{s}.{s}{s}\" does not exist", .{ schema.slice(), name.slice(), if (definition.user_array) "[]" else "" }).position(identStart(definition.user_type_schema)).raise();
+            }
+            return fail(context, error.UndefinedObject).message("type \"{s}{s}\" does not exist", .{ name.slice(), if (definition.user_array) "[]" else "" }).position(identStart(definition.user_type)).raise();
+        }
+
+        /// The pg_catalog pseudo-types (typtype 'p') a column cannot have.
+        fn pseudoTypeName(name: []const u8) ?[]const u8 {
+            const pseudo = [_][]const u8{ "record", "unknown", "any", "anyelement", "anyarray", "anynonarray", "anyenum", "anyrange", "anymultirange",
+                "anycompatible", "anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange",
+                "cstring", "internal", "language_handler", "fdw_handler", "table_am_handler", "index_am_handler", "tsm_handler",
+                "trigger", "event_trigger", "void", "pg_ddl_command" };
+            for (pseudo) |item| if (types.keyword(name, item)) return item;
+            return null;
         }
 
         /// A select-list `(a).*`.
