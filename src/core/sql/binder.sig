@@ -4181,6 +4181,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
                 .pg_statistics_obj_is_visible, .pg_collation_is_visible => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .boolean),
+                .pg_basetype => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{.oid}, .oid);
+                    n.reg = .regtype;
+                },
                 .float8_accum, .float8_regr_accum, .float8_combine, .float8_regr_combine => {
                     const float8_array = types.arrayType(.float8).?;
                     return switch (f) {

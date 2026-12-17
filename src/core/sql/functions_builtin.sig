@@ -96,6 +96,8 @@ pub const Fn = enum(u8) {
     pg_opfamily_is_visible, pg_opclass_is_visible, pg_operator_is_visible, pg_conversion_is_visible,
     pg_ts_config_is_visible, pg_ts_dict_is_visible, pg_ts_parser_is_visible, pg_ts_template_is_visible,
     pg_statistics_obj_is_visible, pg_collation_is_visible,
+    // pg_basetype(regtype) (types lane round 5).
+    pg_basetype,
     // The aggregate support functions
     // the aggregates test calls directly: float8_accum,
     // float8_regr_accum, float8_combine, float8_regr_combine (Youngs-
@@ -189,6 +191,7 @@ const entries = [_]Entry{
     .{ .name = "pg_ts_template_is_visible", .f = .pg_ts_template_is_visible },
     .{ .name = "pg_statistics_obj_is_visible", .f = .pg_statistics_obj_is_visible },
     .{ .name = "pg_collation_is_visible", .f = .pg_collation_is_visible },
+    .{ .name = "pg_basetype", .f = .pg_basetype },
     .{ .name = "float8_accum", .f = .float8_accum },       .{ .name = "float8_regr_accum", .f = .float8_regr_accum },
     .{ .name = "float8_combine", .f = .float8_combine },   .{ .name = "float8_regr_combine", .f = .float8_regr_combine },
     .{ .name = "booland_statefunc", .f = .booland_statefunc }, .{ .name = "boolor_statefunc", .f = .boolor_statefunc },
@@ -249,7 +252,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_notification_queue_usage, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v',
         .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
         .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
-        .pg_statistics_obj_is_visible, .pg_collation_is_visible, .pg_char_to_encoding => 's',
+        .pg_statistics_obj_is_visible, .pg_collation_is_visible, .pg_char_to_encoding, .pg_basetype => 's',
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
         .pg_settings_get_flags, .pg_describe_object, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
@@ -1097,6 +1100,20 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             }
         }
 
+        /// pg_basetype(regtype): the domain chain's base type; NULL for an
+        /// OID that is no type.
+        fn baseType(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            var buffer: [4]u8 = undefined;
+            const len = (try text_fn(hook.ptr, .domain_base_type, @intCast(cells[0].integer & 0xffff_ffff), 0, 0, &buffer)) orelse return .null_value;
+            if (len != 4) return .null_value;
+            return .{ .integer = std.mem.readInt(u32, &buffer, .little) };
+        }
+
         /// dbsize.c pg_size_pretty(bigint): bytes below 10 kB, then kB,
         /// MB, GB, TB and PB below 20 * 1024 - 1, half rounded.
         fn sizePretty(size_in: i64) Error!V.Cell {
@@ -1190,6 +1207,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
                 .pg_statistics_obj_is_visible, .pg_collation_is_visible => return catalogCall(ctx, n, f),
                 .pg_settings_get_flags => return settingsFlags(ctx, n),
+                .pg_basetype => return baseType(ctx, n),
                 .pg_describe_object => return describeObject(ctx, n),
                 .pg_identify_object => return identifyObject(ctx, n, false),
                 .pg_identify_object_as_address => return identifyObject(ctx, n, true),

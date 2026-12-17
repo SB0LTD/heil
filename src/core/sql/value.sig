@@ -500,6 +500,9 @@ pub const CatalogText = enum { description, shared_description, role_name, funct
     function_definition,
     // pg_describe_object (getObjectDescription).
     object_description,
+    // pg_basetype(regtype) (types lane round 5): the type under a domain
+    // chain, its OID as 4 little-endian bytes; null for no type.
+    domain_base_type,
     // pg_identify_object(_as_address): type, schema, name, identity,
     // address names and arguments, NUL-terminated (0x1f between list
     // elements).

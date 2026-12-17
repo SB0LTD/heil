@@ -21558,6 +21558,7 @@ pub fn Database(comptime config: Config) type {
                 .description => self.catalog_objects.description(object, classoid, sub, snap) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
+                .domain_base_type => return self.domainBaseType(object, snap, out),
                 .object_identity => return self.identifyObject(classoid, object, sub, snap, out),
                 .object_address => return self.objectAddress(object, snap, out),
                 .event_object => return self.eventObject(classoid, object, out),
@@ -21566,6 +21567,28 @@ pub fn Database(comptime config: Config) type {
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
             return text.len;
+        }
+
+        /// pg_basetype: the base type of a domain (through domains over
+        /// domains), any other type itself; null when `oid` is no type.
+        fn domainBaseType(self: *const Self, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
+            var current = oid;
+            var depth: usize = 0;
+            while (depth < 64) : (depth += 1) {
+                if (self.catalog_objects.byOid(.domain, current, snap)) |index| {
+                    current = self.catalog_objects.items[index].domain.baseOid();
+                    continue;
+                }
+                if (types.typeFromOid(current) != null) break;
+                const user = for (&self.catalog_objects.items) |*o| {
+                    if (CO.userType(o.kind) and o.oid == current and O.visible(o, snap)) break true;
+                } else false;
+                if (!user) return null;
+                break;
+            }
+            if (out.len < 4) return error.TextCapacity;
+            std.mem.writeInt(u32, out[0..4], current, .little);
+            return 4;
         }
 
         /// getObjectDescription: `table t`, `column a of table s.t`,
