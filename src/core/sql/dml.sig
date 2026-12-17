@@ -61,13 +61,15 @@ pub fn Dml(comptime config: types.Config) type {
         /// a stored value: PostgreSQL's 22001 and 22003 messages.
         noinline fn storeFailure(session: *const value.Session, column: *const V.Column, err: Error) Error {
             const report = session.report orelse return err;
+            // An array column's typmod is its elements' (varchar(n)[]).
+            const element = types.elementData(column.data_type) orelse column.data_type;
             switch (err) {
-                error.StringDataRightTruncation => switch (column.data_type) {
+                error.StringDataRightTruncation => switch (element) {
                     .varchar => _ = report.begin(err).message("value too long for type character varying({d})", .{column.typmod - 4}),
                     .bpchar => _ = report.begin(err).message("value too long for type character({d})", .{column.typmod - 4}),
                     else => {},
                 },
-                error.NumericValueOutOfRange, error.IntegerOverflow => switch (column.data_type) {
+                error.NumericValueOutOfRange, error.IntegerOverflow => switch (element) {
                     .numeric => if (column.typmod >= 4) {
                         const precision: i32 = ((column.typmod - 4) >> 16) & 0xffff;
                         const scale: i32 = (column.typmod - 4) & 0xffff;

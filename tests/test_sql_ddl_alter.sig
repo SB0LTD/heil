@@ -1048,6 +1048,14 @@ fn likeComments() !void {
     try sameState(&.{"SELECT objsubid, description FROM pg_description WHERE objoid IN ('lall'::regclass, 'lcom'::regclass) ORDER BY objoid, objsubid"});
 }
 
+/// varchar(n)[] messages: the element type's typmod.
+fn catalogAndArrayTypmod() !void {
+    reset();
+    try run("CREATE TABLE vat (c varchar(3)[])");
+    try rejectsSaying("INSERT INTO vat VALUES ('{abcd}')", error.StringDataRightTruncation, "value too long for type character varying(3)", null, "SELECT count(*) FROM vat", "0");
+    try expect("SELECT '{abcd}'::varchar(3)[]", "{abc}");
+}
+
 /// Typed tables (CREATE TABLE ... OF type; transformOfType).
 fn typedTables() !void {
     reset();
@@ -1196,6 +1204,7 @@ pub fn main() !void {
     try rowTypeInUse();
     try temporalPartitioned();
     try likeComments();
+    try catalogAndArrayTypmod();
     try typedTables();
     try insertTargetBounds();
     try tableddlMessages();
