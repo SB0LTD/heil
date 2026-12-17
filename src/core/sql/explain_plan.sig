@@ -3075,8 +3075,21 @@ pub fn Explain(comptime config: types.Config) type {
             if (p.agg_count == 0 or p.agg_count > 8 or keysOf(p).len != 0 or p.rollup or p.grouping_sets != none) return null;
             if (p.window_count != 0 or p.set_op != .none or p.having != none) return null;
             if (self.minmax_count + p.agg_count > self.minmax.len) return null;
+            // Only what the executor runs (exec.sig indexAggregates /
+            // pathAggregates, binder minmaxIndex): with a WHERE, every
+            // aggregate reads the same column, and WHERE has no sublinks.
+            const where = whereOf(p);
+            if (where != none) {
+                if (self.hasSublink(where)) return null;
+                for (p.aggs[0..p.agg_count]) |*agg| {
+                    if (agg.arg == none or p.aggs[0].arg == none) return null;
+                    if (!self.sameExpr(agg.arg, p.aggs[0].arg)) return null;
+                }
+            }
             const pl = &js.planner;
             const rel = &pl.rels[0];
+            const t = self.plan(js.rel_plan[0]).sources[js.rel_item[0]].table orelse return null;
+            const table = &self.tables[t];
             var picks: [8]planner.Node = undefined;
             var total: f64 = 0;
             for (p.aggs[0..p.agg_count], 0..) |*agg, i| {
@@ -3094,6 +3107,8 @@ pub fn Explain(comptime config: types.Config) type {
                 var best: ?planner.Node = null;
                 var best_cost: f64 = std.math.inf(f64);
                 for (rel.indexes[0..rel.index_count], 0..) |*index, position| {
+                    // The executor reads secondary ordered, non-partial indexes.
+                    if (index.handle == pkey_index or index.handle >= table.index_count or table.indexes[index.handle].predicate.len != 0) continue;
                     const direction = self.indexDirection(js, 0, position, &want);
                     if (direction == 0) continue;
                     const only = index.covering and !index.hash and pl.params.enable_indexonlyscan;

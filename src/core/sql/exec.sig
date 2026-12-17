@@ -16998,16 +16998,71 @@ pub fn Exec(comptime config: types.Config) type {
                 return .null_value;
             }
 
+            /// min() / max() of one column with a WHERE (binder minmaxIndex,
+            /// planagg.c): the item's index path pins the leading key
+            /// elements and bounds the column's range; each aggregate walks
+            /// it from the end that holds its extreme and stops at the first
+            /// visible entry with a non-NULL value that WHERE keeps. Null
+            /// when the path does not serve the aggregates (the full pass).
+            fn pathAggregates(self: *Query, p: *const B.Plan, outer: ?*const E.Context, table: *const S.Table) Error!?List {
+                const path = &p.sources[0].index;
+                if (path.which == B.no_index or path.hash or path.list != none or path.primary_list != none) return null;
+                const which: usize = path.which;
+                if (which >= table.index_count or !S.hasIndexTree(table, which)) return null;
+                const index = &table.indexes[which];
+                if (index.predicate.len != 0 or path.eq_count >= index.key_count) return null;
+                const column = index.keys[path.eq_count];
+                for (p.aggs[0..p.agg_count], 0..) |*agg, i| {
+                    if (!p.aggregate_required[i]) continue;
+                    if ((agg.kind != .min and agg.kind != .max) or agg.distinct or agg.filter != none or agg.arg == none) return null;
+                    const arg = &self.pool.nodes[agg.arg];
+                    if (arg.kind != .column or arg.level != 0 or arg.relation != 0 or arg.column != column) return null;
+                }
+                var ctx = self.context(outer);
+                var span: S.Span = .{};
+                ctx.row = null;
+                const empty = evalSpan(&ctx, path, &span) catch |err| switch (err) {
+                    error.QueryCanceled, error.QueryWorkLimit => return err,
+                    else => return null,
+                };
+                const row_scratch_rows = try self.work.takeRows(self.tables, 1);
+                defer self.work.giveRows(&row_scratch_rows);
+                const row_scratch = row_scratch_rows.get(0);
+                var out: List = .{ .start = @intCast(self.work.ref_low) };
+                const group_row = try self.cells(p.key_count + p.agg_count);
+                const descending = index.options[path.eq_count] & 1 != 0;
+                for (p.aggs[0..p.agg_count], 0..) |*agg, i| {
+                    self.work.cells[group_row + i] = .null_value;
+                    if (!p.aggregate_required[i] or empty) continue;
+                    var scan = S.indexScan(table, which, &span, (agg.kind == .max) != descending);
+                    self.work.stream_stats.index_probes += 1;
+                    while (S.scanNext(table, which, &scan)) |version| {
+                        try self.session.checkpoint();
+                        if (S.visibleAt(table, table.versions[version].rowSlot(), self.snap) != version) continue;
+                        const entry = S.borrowRow(table, version, row_scratch);
+                        if (entry[column] == .null_value) continue;
+                        if (!try keep(&ctx, p.where, entry)) continue;
+                        self.work.cells[group_row + i] = entry[column];
+                        break;
+                    }
+                }
+                var group_ctx = self.context(outer);
+                group_ctx.tuple[group_relation] = self.row(group_row);
+                if (try keep(&group_ctx, p.having, null)) try self.projectRow(p, &group_ctx, &out);
+                return out;
+            }
+
             /// One ungrouped row of min() / max() calls over columns that
             /// lead ordered indexes, without WHERE, FILTER or DISTINCT, read
             /// from the indexes' ends (B11 wave 5). Null for other plans.
             fn indexAggregates(self: *Query, p: *const B.Plan, outer: ?*const E.Context) Error!?List {
-                if (!p.grouped or p.key_count != 0 or p.source_count != 1 or p.where != none or p.agg_count == 0 or p.general_join) return null;
+                if (!p.grouped or p.key_count != 0 or p.source_count != 1 or p.agg_count == 0 or p.general_join) return null;
                 const source = &p.sources[0];
                 const table_index = source.table orelse return null;
                 if (source.sample_method != 0) return null;
                 const table = &self.tables[table_index];
                 if (table.index_count == 0) return null;
+                if (p.where != none) return self.pathAggregates(p, outer, table);
                 for (p.aggs[0..p.agg_count], 0..) |*agg, index| {
                     if (p.aggregate_required[index] and self.extremeIndex(table, agg) == null) return null;
                 }
