@@ -9713,6 +9713,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (operand.ty == .unknown) return 705;
             if (types.enumType(operand.ty) and outputTypmod(context, id) > 0)
                 return @as(u32, @intCast(outputTypmod(context, id))) + @intFromBool(operand.ty != .enum_value);
+            if (types.userBaseType(operand.ty) and outputTypmod(context, id) > 0) return types.userBaseOid(types.dataTypeOf(operand.ty), outputTypmod(context, id));
             return types.typeOid(types.dataTypeOf(operand.ty));
         }
 
@@ -9752,12 +9753,57 @@ pub fn Binder(comptime config: types.Config) type {
             const binary = n.kind == .binary;
             try typeExpr(context, scope, n.a);
             if (binary) try typeExpr(context, scope, n.b);
-            const name = userOperatorName(context, n);
+            return selectUserOperator(context, scope, id, userOperatorName(context, n));
+        }
+
+        /// The operator symbol of a built-in binary operator node, for a
+        /// user base type operand's user operator (round 4, ddl lane).
+        fn baseOperatorName(op: ast.Op) ?[]const u8 {
+            return switch (op) {
+                .eq => "=", .ne => "<>", .lt => "<", .le => "<=", .gt => ">", .ge => ">=",
+                .add => "+", .sub => "-", .mul => "*", .div => "/", .mod => "%",
+                else => null,
+            };
+        }
+
+        /// `x [NOT] IN (list)` over a user base type (round 4, ddl lane):
+        /// `x = ANY` / `x <> ALL` through the type's user operators, as an
+        /// OR / AND of one comparison per element (ScalarArrayOpExpr's
+        /// three-valued result). Each comparison reads `x` through its own
+        /// relabel node (argument lists link nodes).
+        fn bindBaseIn(context: *const Context, scope: *const Scope, id: u16) Error!void {
+            const n = context.node(id);
+            const negated = n.negated;
+            const left = n.a;
+            const left_ty = context.node(left).ty;
+            const left_typmod = outputTypmod(context, left);
+            var chain: u16 = none;
+            var item = n.b;
+            while (item != none) {
+                const following = context.node(item).next;
+                context.node(item).next = none;
+                const operand = if (left_ty == .unknown) left else try recordCastNode(context, left, left_ty, left_typmod);
+                const comparison = try context.pool.add(.{ .kind = .binary, .op = if (negated) .ne else .eq, .a = operand, .b = item, .text = n.text });
+                try selectUserOperator(context, scope, comparison, if (negated) "<>" else "=");
+                chain = if (chain == none) comparison else try context.pool.add(.{ .kind = if (negated) .and_op else .or_op, .a = chain, .b = comparison, .ty = .boolean });
+                item = following;
+            }
+            const next = n.next;
+            n.* = context.node(chain).*;
+            n.next = next;
+            n.ty = .boolean;
+            n.constant = false;
+        }
+
+        /// oper_select_candidate for typed operands (typeUserOperator).
+        fn selectUserOperator(context: *const Context, scope: *const Scope, id: u16, name: []const u8) Error!void {
+            const n = context.node(id);
+            const binary = n.kind == .binary;
             const left_id: u16 = if (binary) n.a else none;
             const right_id: u16 = if (binary) n.b else n.a;
             const left_oid: u32 = if (binary) operandOid(context, left_id) else 0;
             const right_oid = operandOid(context, right_id);
-            const objects = compositeCatalog(context) orelse return userOperatorMissing(context, n, left_oid, right_oid);
+            const objects = compositeCatalog(context) orelse return userOperatorMissing(context, n, name, left_oid, right_oid);
             var single: [1]u32 = .{catalog.public_namespace};
             // OPERATOR(schema.op): only that schema.
             if (n.qualifier.len != 0) single[0] = try qualifierNamespace(context, n.qualifier);
@@ -9792,17 +9838,17 @@ pub fn Binder(comptime config: types.Config) type {
                     ties = 0;
                 } else if (score == best_score) ties += 1;
             }
-            const chosen = best orelse return userOperatorMissing(context, n, left_oid, right_oid);
+            const chosen = best orelse return userOperatorMissing(context, n, name, left_oid, right_oid);
             var signature_buffer: [256]u8 = undefined;
             if (ties != 0) {
-                _ = failAt(context, error.AmbiguousFunction, n.text.start - 1).message("operator is not unique: {s}", .{operatorSignature(name, left_oid, right_oid, &signature_buffer)})
+                _ = failAt(context, error.AmbiguousFunction, n.text.start - 1).message("operator is not unique: {s}", .{operatorSignature(context, name, left_oid, right_oid, &signature_buffer)})
                     .hint("Could not choose a best candidate operator. You might need to add explicit type casts.", .{});
                 return error.AmbiguousFunction;
             }
             const o = &objects.items[chosen];
             const info = catalog_objects.decodeOperatorInfo(o.textSlice()) orelse catalog_objects.OperatorInfo{};
             if (info.code == 0) {
-                _ = failAt(context, error.UndefinedFunction, n.text.start - 1).message("operator is only a shell: {s}", .{operatorSignature(name, o.grantee, @bitCast(o.sub), &signature_buffer)});
+                _ = failAt(context, error.UndefinedFunction, n.text.start - 1).message("operator is only a shell: {s}", .{operatorSignature(context, name, o.grantee, @bitCast(o.sub), &signature_buffer)});
                 return error.UndefinedFunction;
             }
             const declared = [2]u32{ o.grantee, @bitCast(o.sub) };
@@ -9875,11 +9921,27 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// op_signature_string.
-        fn operatorSignature(name: []const u8, left: u32, right: u32, out: []u8) []const u8 {
+        fn operatorSignature(context: *const Context, name: []const u8, left: u32, right: u32, out: []u8) []const u8 {
             var writer: std.Io.Writer = .fixed(out);
-            if (left != 0) writer.print("{s} ", .{operandTypeName(left)}) catch {};
-            writer.print("{s} {s}", .{ name, operandTypeName(right) }) catch {};
+            if (left != 0) writeOperandTypeName(context, &writer, left);
+            if (left != 0) writer.writeByte(' ') catch {};
+            writer.print("{s} ", .{name}) catch {};
+            writeOperandTypeName(context, &writer, right);
             return out[0..writer.end];
+        }
+
+        /// format_type_be of an operand type: a user type by its name.
+        fn writeOperandTypeName(context: *const Context, writer: *std.Io.Writer, oid: u32) void {
+            if (oid >= catalog_objects.first_oid) if (compositeCatalog(context)) |user_types| {
+                for ([_]catalog_objects.Kind{ .base_type, .enum_type, .composite_type, .domain }) |kind| {
+                    if (user_types.byOid(kind, oid, context.snapshot)) |index| return writer.writeAll(user_types.items[index].name.slice()) catch {};
+                    if (user_types.byOid(kind, oid - 1, context.snapshot)) |index| return writer.print("{s}[]", .{user_types.items[index].name.slice()}) catch {};
+                }
+                writer.print("{d}", .{oid}) catch {};
+                return;
+            };
+            const name = operandTypeName(oid);
+            if (name.len == 0) writer.print("{d}", .{oid}) catch {} else writer.writeAll(name) catch {};
         }
 
         fn operandTypeName(oid: u32) []const u8 {
@@ -9889,10 +9951,9 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// op_error's 42883 for a user operator name no operator takes.
-        fn userOperatorMissing(context: *const Context, n: *const ast.Node, left: u32, right: u32) Error {
-            const name = userOperatorName(context, n);
+        fn userOperatorMissing(context: *const Context, n: *const ast.Node, name: []const u8, left: u32, right: u32) Error {
             var signature_buffer: [256]u8 = undefined;
-            const builder = failAt(context, error.UndefinedFunction, n.text.start - 1).message("operator does not exist: {s}", .{operatorSignature(name, left, right, &signature_buffer)});
+            const builder = (if (n.text.start != 0) failAt(context, error.UndefinedFunction, n.text.start - 1) else fail(context, error.UndefinedFunction)).message("operator does not exist: {s}", .{operatorSignature(context, name, left, right, &signature_buffer)});
             if (left != 0) {
                 _ = builder.hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
             } else _ = builder.hint("No operator matches the given name and argument type. You might need to add an explicit type cast.", .{});
@@ -10283,6 +10344,9 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
                     n.constant = isConstant(context, n.a) and isConstant(context, n.b);
+                    // A user base type has only user operators (round 4).
+                    if (types.userBaseType(context.node(n.a).ty) or types.userBaseType(context.node(n.b).ty)) if (baseOperatorName(n.op)) |symbol|
+                        return selectUserOperator(context, scope, id, symbol);
                     if (patternOp(n.op)) return patternOperator(context, n);
                     if (try trigramOperator(context, n)) return;
 
@@ -10420,11 +10484,14 @@ pub fn Binder(comptime config: types.Config) type {
                     var result: ast.Type = context.node(n.a).ty;
                     var unsigned = result == .mysql_bigint_unsigned;
                     var item = n.b;
+                    var base_operand = types.userBaseType(result);
                     while (item != none) : (item = context.node(item).next) {
                         try typeExpr(context, scope, item);
                         try regLiteral(context, item, context.node(n.a).reg);
                         unsigned = unsigned or context.node(item).ty == .mysql_bigint_unsigned;
+                        base_operand = base_operand or types.userBaseType(context.node(item).ty);
                     }
+                    if (base_operand) return bindBaseIn(context, scope, id);
                     if (unsigned) {
                         n.a = try unsignedComparisonOperand(context, n.a);
                         var previous: u16 = none;
@@ -12026,13 +12093,15 @@ pub fn Binder(comptime config: types.Config) type {
         /// of its text (`lower`, a cast's column, `coalesce`, else `expr`),
         /// and a name equal to an earlier one gets the first free number
         /// (lower, lower1).
-        fn chooseIndexName(context: *const Context, table_name: []const u8, namespace: u32, table_columns: []const V.Column, columns: []const S.ColumnNumber, expression_texts: []const u8, taken: []const S.Index) V.Name {
+        fn chooseIndexName(context: *const Context, table_name: []const u8, namespace: u32, table_columns: []const V.Column, columns: []const S.ColumnNumber, includes: []const S.ColumnNumber, expression_texts: []const u8, taken: []const S.Index) V.Name {
             var name2: [256]u8 = undefined;
             var length: usize = 0;
-            var names: [config.columns]V.Name = undefined;
+            // ChooseIndexColumnNames: the key columns, then INCLUDE ones.
+            var names: [2 * config.columns]V.Name = undefined;
             var parts = std_split(expression_texts);
-            for (columns, 0..) |column, position| {
-                if (position != 0) {
+            for (0..columns.len + includes.len) |position| {
+                const column = if (position < columns.len) columns[position] else includes[position - columns.len];
+                if (position != 0 and length < name2.len) {
                     name2[length] = '_';
                     length += 1;
                 }
@@ -12120,12 +12189,15 @@ pub fn Binder(comptime config: types.Config) type {
                     .message("cannot create index on partitioned table \"{s}\"", .{entry.name.slice()}).raise();
             }
             var definition: S.Index = .{ .unique = create.unique, .nulls_not_distinct = create.nulls_not_distinct, .hash = create.hash, .method = create.method };
+            if (create.rtree) skipNotice(context, "00000", "substituting access method \"gist\" for obsolete method \"rtree\"", .{});
             // gin, gist, brin and spgist (B11 wave 7, functions lane):
             // catalog-only definitions with PostgreSQL's restrictions.
             if (create.method != 0) {
                 const am = IC.methodName(@enumFromInt(create.method), false);
                 if (create.unique) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support unique indexes", .{am}).raise();
-                if (create.includes.len != 0) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support included columns", .{am}).raise();
+                // amcaninclude: gist and spgist take INCLUDE columns.
+                const includes_ok = create.method == @intFromEnum(IC.Method.gist) or create.method == @intFromEnum(IC.Method.spgist);
+                if (create.includes.len != 0 and !includes_ok) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support included columns", .{am}).raise();
                 if (create.method == @intFromEnum(IC.Method.spgist) and create.elements.len > 1) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support multicolumn indexes", .{am}).raise();
                 for (context.pool.indexElementsOf(create.elements)) |*element| {
                     if (element.descending) return fail(context, error.UnsupportedStatement).message("access method \"{s}\" does not support ASC/DESC options", .{am}).raise();
@@ -12135,7 +12207,9 @@ pub fn Binder(comptime config: types.Config) type {
             // PostgreSQL's hash access method (DefineIndex order): no
             // unique, INCLUDE or multicolumn indexes, no ordering options.
             if (create.hash) {
-                if (create.unique or create.includes.len != 0 or create.elements.len != 1) return error.UnsupportedStatement;
+                if (create.unique) return fail(context, error.UnsupportedStatement).message("access method \"hash\" does not support unique indexes", .{}).raise();
+                if (create.includes.len != 0) return fail(context, error.UnsupportedStatement).message("access method \"hash\" does not support included columns", .{}).raise();
+                if (create.elements.len != 1) return fail(context, error.UnsupportedStatement).message("access method \"hash\" does not support multicolumn indexes", .{}).raise();
                 for (context.pool.indexElementsOf(create.elements)) |*element| {
                     if (element.descending or element.nulls_first != null) return error.UnsupportedStatement;
                 }
@@ -12203,7 +12277,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return;
                     }
                 }
-                definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.expressions.slice(), entry.indexes[0..entry.index_count]);
+                definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.includes[0..definition.include_count], definition.expressions.slice(), entry.indexes[0..entry.index_count]);
             } else if (create.name) |ident| {
                 definition.name = toName(context, ident);
                 if (relationNameTaken(context, entry.namespace, definition.name.slice())) {
@@ -12211,7 +12285,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (create.if_not_exists) { bound.* = .{ .noop = .create_index }; return; }
                     return described;
                 }
-            } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.expressions.slice(), entry.indexes[0..entry.index_count]);
+            } else definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.includes[0..definition.include_count], definition.expressions.slice(), entry.indexes[0..entry.index_count]);
             if (entry.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
@@ -22084,6 +22158,10 @@ pub fn Binder(comptime config: types.Config) type {
                 } else for (constraint.keyColumns()) |key| {
                     if (key == position) uses = true;
                 }
+                // INCLUDE columns (round 4): the constraint's index uses them.
+                var included: [S.key_capacity]S.ColumnNumber = undefined;
+                const extra = constraint.includeColumns(&included);
+                for (extra) |key| uses = uses or key == position;
                 if (uses) {
                     removeConstraint(out, at);
                     continue;
@@ -22091,6 +22169,11 @@ pub fn Binder(comptime config: types.Config) type {
                 for (constraint.columns[0..constraint.column_count]) |*key| {
                     if (key.* > position) key.* -= 1;
                 }
+                for (extra, 0..) |key, slot| if (key > position) {
+                    const number: u16 = @intCast(key - 1);
+                    constraint.expression.bytes[2 * slot] = @truncate(number);
+                    constraint.expression.bytes[2 * slot + 1] = @truncate(number >> 8);
+                };
                 at += 1;
             }
             // A partitioned table's key columns after it move down (a key
@@ -22214,6 +22297,47 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// RenameRelation of an index (round 4, ddl lane): a secondary
+        /// index's name, or its constraint's for a UNIQUE / PRIMARY KEY /
+        /// EXCLUDE index (the constraint renames with it). False when no
+        /// index of the schema has the name.
+        fn bindIndexRename(context: *const Context, namespace: u32, name: []const u8, to: V.Name, bound: *Bound) Error!bool {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const entry = &context.tables[slot];
+                if (entry.namespace != namespace) continue;
+                var secondary: ?usize = null;
+                for (entry.indexes[0..entry.index_count], 0..) |*index, at| if (index.oid != 0 and types.same(index.name.slice(), name)) {
+                    secondary = at;
+                };
+                var constraint: ?usize = null;
+                for (entry.constraints[0..entry.constraint_count], 0..) |*item, at| {
+                    if ((item.kind == .unique or item.kind == .primary or item.kind == .exclusion) and types.same(item.name.slice(), name)) constraint = at;
+                }
+                const pkey = objectName(entry.name.slice(), "", "pkey");
+                const implicit = entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(pkey.slice(), name);
+                if (secondary == null and constraint == null and !implicit) continue;
+                if (relationNameTaken(context, namespace, to.slice())) return relationExists(context, to.slice(), false);
+                const out = (try ddlSlot(context)).alter();
+                bound.* = .{ .alter_table = out };
+                alterOfInto(context, slot, .alter_table, out);
+                if (secondary) |at| {
+                    out.extras.indexes[at].name = to;
+                } else if (constraint) |at| {
+                    out.constraints[at].name = to;
+                } else {
+                    if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
+                    var primary: S.Constraint = .{ .kind = .primary, .name = to, .column_count = 1 };
+                    primary.columns[0] = @intCast(entry.primary_column.?);
+                    out.constraints[out.constraint_count] = primary;
+                    out.constraint_count += 1;
+                }
+                return true;
+            }
+            return false;
+        }
+
         fn bindAlter(context: *const Context, alter: *const Ast.AlterTable, bound: *Bound) Error!void {
             const wanted = toName(context, alter.table.name);
             const namespace = relationPathNamespace(context, alter.table.schema, alter.table.name) catch |err| {
@@ -22225,6 +22349,11 @@ pub fn Binder(comptime config: types.Config) type {
                 return err;
             };
             const found = context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse {
+                // An index's RENAME TO (ALTER INDEX or ALTER TABLE).
+                if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
+                    .rename_table => |ident| if (try bindIndexRename(context, namespace, wanted.slice(), toName(context, ident), bound)) return,
+                    else => {},
+                };
                 const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
                 if (alter.if_exists) { bound.* = .{ .noop = if (alter.view) .alter_view else .alter_table }; return; }
                 return described;
@@ -23719,6 +23848,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (constraint.columns[0..constraint.column_count]) |*column| {
                     column.* = @intCast(definitionColumn(out.columns[0..out.count], parent.columns[column.*].name.slice()) orelse column.*);
                 }
+                mapIncludes(constraint, parent.columns[0..parent.column_count], out.columns[0..out.count], 0);
             }
             for (keys[0..key_count]) |*constraint| {
                 var present = constraint.column_count == 1 and out.columns[constraint.columns[0]].primary_key;
@@ -24217,6 +24347,19 @@ pub fn Binder(comptime config: types.Config) type {
             return .{ .name = out.name, .namespace = out.namespace, .columns = out.columns[0..out.count], .constraints = &out.constraints, .constraint_count = &out.constraint_count };
         }
 
+        /// A copied UNIQUE / PRIMARY KEY constraint's INCLUDE columns in its
+        /// new table's numbering: by name from `from` to `to` when given,
+        /// else moved by `offset` (S.Constraint.includeColumns).
+        fn mapIncludes(constraint: *S.Constraint, from: []const V.Column, to: []const V.Column, offset: usize) void {
+            var included: [S.key_capacity]S.ColumnNumber = undefined;
+            for (constraint.includeColumns(&included), 0..) |key, slot| {
+                const moved: usize = if (from.len != 0) definitionColumn(to, from[key].name.slice()) orelse key else key + offset;
+                const number: u16 = @intCast(moved);
+                constraint.expression.bytes[2 * slot] = @truncate(number);
+                constraint.expression.bytes[2 * slot + 1] = @truncate(number >> 8);
+            }
+        }
+
         fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *const TableDraft, retain_single_primary: bool) Error!void {
             const columns = out.columns;
             // Explicit names first, so generated names avoid them.
@@ -24257,6 +24400,17 @@ pub fn Binder(comptime config: types.Config) type {
                     entry.columns[entry.column_count] = column;
                     entry.column_count += 1;
                 }
+                // INCLUDE (columns): kept in `expression` (S.Constraint.includeColumns).
+                for (context.pool.namesOf(definition.includes)) |ident| {
+                    const wanted = toName(context, ident);
+                    const column = definitionColumn(columns, wanted.slice()) orelse
+                        return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise();
+                    if (entry.expression.len + 2 > config.text_bytes or entry.expression.len / 2 + entry.column_count >= S.key_capacity) return error.ColumnCapacity;
+                    const number: u16 = @intCast(column);
+                    entry.expression.bytes[entry.expression.len] = @truncate(number);
+                    entry.expression.bytes[entry.expression.len + 1] = @truncate(number >> 8);
+                    entry.expression.len += 2;
+                }
                 var name2: [256]u8 = undefined;
                 var name2_len: usize = 0;
                 if (definition.without_overlaps) try bindWithoutOverlaps(context, definition, out, &entry);
@@ -24280,15 +24434,21 @@ pub fn Binder(comptime config: types.Config) type {
                             name2_len = column_name.len;
                         }
                     },
-                    .unique => for (entry.keyColumns(), 0..) |column, position| {
-                        const column_name = columns[column].name.slice();
-                        if (position != 0) {
-                            name2[name2_len] = '_';
-                            name2_len += 1;
+                    .unique => {
+                        // ChooseIndexColumnNames: key then INCLUDE columns.
+                        var included: [S.key_capacity]S.ColumnNumber = undefined;
+                        const extra = entry.includeColumns(&included);
+                        for (0..entry.column_count + extra.len) |position| {
+                            const column = if (position < entry.column_count) entry.columns[position] else extra[position - entry.column_count];
+                            const column_name = columns[column].name.slice();
+                            if (position != 0 and name2_len < name2.len) {
+                                name2[name2_len] = '_';
+                                name2_len += 1;
+                            }
+                            const take = @min(column_name.len, name2.len - name2_len);
+                            @memcpy(name2[name2_len..][0..take], column_name[0..take]);
+                            name2_len += take;
                         }
-                        const take = @min(column_name.len, name2.len - name2_len);
-                        @memcpy(name2[name2_len..][0..take], column_name[0..take]);
-                        name2_len += take;
                     },
                     .foreign => try bindForeignKey(context, definition, out, &entry, &name2, &name2_len),
                     .exclusion => try bindExclusion(context, definition, out, &entry, &name2, &name2_len),
@@ -24300,7 +24460,7 @@ pub fn Binder(comptime config: types.Config) type {
                         } else if (entry.column_count == 1) {
                             for (columns, 0..) |*column, index| if (column.primary_key and index != entry.columns[0]) return error.InvalidTableDefinition;
                             out.columns[entry.columns[0]].primary_key = true;
-                            if (definition.name == null and !retain_single_primary) continue;
+                            if (definition.name == null and !retain_single_primary and entry.expression.len == 0) continue;
                         } else for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
                     },
                 }
@@ -25000,6 +25160,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
                 var copy = constraint.*;
                 for (copy.columns[0..copy.column_count]) |*column| column.* += offset;
+                mapIncludes(&copy, &.{}, &.{}, offset);
                 // CHECK texts name columns, not positions: they keep theirs.
                 if (constraint.kind != .check) {
                     var name2: [256]u8 = undefined;
@@ -25034,7 +25195,7 @@ pub fn Binder(comptime config: types.Config) type {
                     key.* += offset;
                 };
                 for (copy.includes[0..copy.include_count]) |*key| key.* += offset;
-                copy.name = chooseIndexName(context, out.name.slice(), out.namespace, out.columns[0..out.count], copy.keyColumns(), copy.expressions.slice(), out.extras.indexes[0..out.extras.index_count]);
+                copy.name = chooseIndexName(context, out.name.slice(), out.namespace, out.columns[0..out.count], copy.keyColumns(), copy.includes[0..copy.include_count], copy.expressions.slice(), out.extras.indexes[0..out.extras.index_count]);
                 out.extras.indexes[out.extras.index_count] = copy;
                 out.extras.index_count += 1;
             };

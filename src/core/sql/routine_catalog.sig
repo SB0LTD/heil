@@ -439,6 +439,9 @@ pub fn Catalog(comptime config: types.Config) type {
             /// pg_proc.provolatile: 'i', 's' or 'v'.
             volatility: u8 = 'v',
             strict: bool = false,
+            /// pg_proc.proleakproof (round 4, ddl lane; bit 1 of the logged
+            /// strictness byte).
+            leakproof: bool = false,
             arg_count: usize = 0,
             arg_names: [config.routine_args]Name = @splat(.{}),
             arg_oids: [config.routine_args]u32 = @splat(0),
@@ -1150,7 +1153,7 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.int(u8, item.kind);
             try out.int(u8, item.language);
             try out.int(u8, item.volatility);
-            try out.int(u8, @intFromBool(item.strict));
+            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1));
             try out.int(u8, @intCast(item.arg_count));
             for (0..item.arg_count) |index| {
                 try out.name(item.arg_names[index].slice());
@@ -1378,11 +1381,12 @@ pub fn Catalog(comptime config: types.Config) type {
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language) or strict > 1 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language) or strict > 3 or count > config.routine_args) return error.InvalidChangeRecord;
             // A user aggregate (round 2): kind 'a' with the aggregate body.
             if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
-            out.strict = strict == 1;
+            out.strict = strict & 1 != 0;
+            out.leakproof = strict & 2 != 0;
             out.arg_count = count;
             for (0..count) |index| {
                 // Unnamed arguments (`f(INT)`) have an empty name.

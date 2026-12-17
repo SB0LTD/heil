@@ -151,6 +151,8 @@ pub fn Routines(comptime config: types.Config) type {
             retset: bool = false,
             record: bool = false,
             security_definer: bool = false,
+            /// [NOT] LEAKPROOF (proleakproof; round 4, ddl lane).
+            leakproof: bool = false,
             /// The body is SQL-standard (RETURN / BEGIN ATOMIC).
             sql_body: bool = false,
             settings: [RC.arg_bytes]u8 = @splat(0),
@@ -367,6 +369,7 @@ pub fn Routines(comptime config: types.Config) type {
             volatility: u8 = 0,
             strict: ?bool = null,
             security_definer: ?bool = null,
+            leakproof: ?bool = null,
             /// SET name = value entries (`name=value`, NUL-terminated, a
             /// value of `\x00`-free DEFAULT text removes it), RESET names
             /// (`name=` with an empty value) and RESET ALL.
@@ -1444,8 +1447,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (strictness) return error.Syntax;
                     strictness = true;
                 } else if (cursor.is("not") or cursor.is("leakproof")) {
-                    _ = try cursor.take("not");
+                    const not = try cursor.take("not");
                     try cursor.expect("leakproof");
+                    out.leakproof = !not;
                 } else if (try cursor.take("security")) {
                     if (try cursor.take("definer")) {
                         out.security_definer = true;
@@ -1659,8 +1663,9 @@ pub fn Routines(comptime config: types.Config) type {
                     try cursor.expect("input");
                     out.strict = true;
                 } else if (cursor.is("not") or cursor.is("leakproof")) {
-                    _ = try cursor.take("not");
+                    const not = try cursor.take("not");
                     try cursor.expect("leakproof");
+                    out.leakproof = !not;
                 } else if (cursor.is("external") or cursor.is("security")) {
                     if (try cursor.take("external")) try cursor.expect("security") else try cursor.expect("security");
                     const definer = try cursor.take("definer");

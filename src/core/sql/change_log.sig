@@ -2573,7 +2573,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                 @memcpy(constraint.expression.bytes[0..text_len], text);
                 switch (constraint.kind) {
                     .check => if (constraint.column_count != 0 or text_len == 0 or constraint.deferrable) return error.InvalidChangeRecord,
-                    .unique => if (constraint.column_count == 0 or text_len != 0) return error.InvalidChangeRecord,
+                    .unique => if (constraint.column_count == 0 or !includeText(&constraint, out.count)) return error.InvalidChangeRecord,
                     .foreign => {
                         if (constraint.column_count == 0 or text_len != 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
                         constraint.ref_oid = try reader.int(u32);
@@ -2621,7 +2621,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     },
                     .primary => {
                         primary_entries += 1;
-                        if (constraint.column_count == 0 or text_len != 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
+                        if (constraint.column_count == 0 or !includeText(&constraint, out.count) or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
                         if (constraint.column_count == 1) {
                             if (flagged != constraint.columns[0]) return error.InvalidChangeRecord;
                         } else {
@@ -2634,6 +2634,19 @@ pub fn ChangeLog(comptime config: types.Config) type {
             }
             if (primary_entries > 1) return error.InvalidChangeRecord;
             out.constraint_count = count;
+        }
+
+        /// A UNIQUE / PRIMARY KEY constraint's text: its INCLUDE columns, a
+        /// little-endian u16 each (S.Constraint.includeColumns), every one
+        /// a column of the table.
+        fn includeText(constraint: *const S.Constraint, column_count: usize) bool {
+            const bytes = constraint.expression.slice();
+            if (bytes.len % 2 != 0 or bytes.len / 2 + constraint.column_count > S.key_capacity) return false;
+            var position: usize = 0;
+            while (position < bytes.len) : (position += 2) {
+                if ((@as(usize, bytes[position]) | (@as(usize, bytes[position + 1]) << 8)) >= column_count) return false;
+            }
+            return true;
         }
 
         fn decodeText(reader: *Reader, out: anytype) Error!void {
@@ -3200,7 +3213,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             const bank_bytes = bank.len * @sizeOf(u32);
             if (rangesOverlap(bank_start, bank_bytes, @intFromPtr(record.ptr), record.len) or
                 rangesOverlap(bank_start, bank_bytes, @intFromPtr(scratch), @sizeOf(Scratch))) return error.InvalidParameterValue;
-            S.validatePrimaryColumns(table, columns, definitions, storage.committed_view, null) catch return error.ChangeRecordConflict;
+            var duplicate: u32 = 0;
+            S.validatePrimaryColumns(table, columns, definitions, storage.committed_view, null, &duplicate) catch return error.ChangeRecordConflict;
         }
 
         pub const BaseImageRecord = struct {

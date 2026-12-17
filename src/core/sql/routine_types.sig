@@ -48,7 +48,7 @@ pub fn resolve(items: anytype, oid: u32, typmod: i32) ?ValueType {
         if (find(items, .enum_type, oid) != null) return .{ .kind = .enum_type, .ty = .enum_value, .typmod = @intCast(oid) };
         // A user base (or shell) type (round 4, ddl lane): its
         // representation's value type with the type's OID as typmod.
-        if (find(items, .base_type, oid)) |index| return .{ .kind = .base_type, .ty = baseValue(&items[index]), .typmod = @intCast(oid) };
+        if (find(items, .base_type, oid) != null) return .{ .kind = .base_type, .ty = baseValueOf(items, oid), .typmod = @intCast(oid) };
         if (oid > first_oid) {
             if (find(items, .domain, oid - 1)) |index| {
                 const info = &items[index].domain;
@@ -57,7 +57,7 @@ pub fn resolve(items: anytype, oid: u32, typmod: i32) ?ValueType {
                 return .{ .kind = .domain_array, .ty = array, .typmod = info.typmod, .domain = oid };
             }
             if (find(items, .enum_type, oid - 1) != null) return .{ .kind = .enum_array, .ty = types.arrayType(.enum_value).?, .typmod = @intCast(oid - 1) };
-            if (find(items, .base_type, oid - 1)) |index| return .{ .kind = .base_array, .ty = types.arrayType(baseValue(&items[index])).?, .typmod = @intCast(oid - 1) };
+            if (find(items, .base_type, oid - 1) != null) return .{ .kind = .base_array, .ty = types.arrayType(baseValueOf(items, oid - 1)).?, .typmod = @intCast(oid - 1) };
         }
     }
     const typed = types.oidType(oid, typmod) orelse return null;
@@ -65,10 +65,16 @@ pub fn resolve(items: anytype, oid: u32, typmod: i32) ?ValueType {
     return .{ .kind = if (user) .composite else .builtin, .ty = typed.ty, .typmod = typed.typmod };
 }
 
-/// The value type of a base type object (a shell type's: text).
-fn baseValue(object: anytype) types.Type {
-    const info = object.baseInfo() orelse return .ub_text;
-    return types.typeOfData(types.userBaseData(info.repr) orelse .ub_text);
+/// The value type of base type `oid` (a shell type's: text). Its shell
+/// version may still be kept beside the defined one: any defined version
+/// answers (the representation never changes after CREATE TYPE).
+fn baseValueOf(items: anytype, oid: u32) types.Type {
+    for (items) |*o| {
+        if (!o.used or o.kind != .base_type or o.oid != oid) continue;
+        const info = o.baseInfo() orelse continue;
+        return types.typeOfData(types.userBaseData(info.repr) orelse .ub_text);
+    }
+    return .ub_text;
 }
 
 /// Whether `oid` is a user type OID that names a composite or table row

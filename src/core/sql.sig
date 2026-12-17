@@ -8683,19 +8683,22 @@ pub fn Database(comptime config: Config) type {
             }
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(current, &relations);
+            // findDependentObjects' order (round 4, ddl lane): every member
+            // of the schema in OID order; the drops below then repeat none.
+            const noted_used = self.cascade_used;
+            if (drop.cascade) self.noteSchemaMembers(drop.oid, relations[0..count], current);
+            const members_used = self.cascade_used;
             for (relations[0..count]) |found| {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
                     if (seq.namespace != drop.oid or seq.owner != 0) continue;
                     if (!drop.cascade) return self.schemaRestricted(drop.oid, schema.name.slice(), relations[0..count]);
-                    self.noteCascade("sequence {s}.{s}", .{ schema.name.slice(), seq.name.slice() });
                     try self.dropSequence(slot, found.slot, current);
                     continue;
                 }
                 if (self.tables[found.slot].namespace != drop.oid) continue;
                 if (self.tables[found.slot].pending_drop) continue;
                 if (!drop.cascade) return self.schemaRestricted(drop.oid, schema.name.slice(), relations[0..count]);
-                self.noteCascade("{f}", .{self.relationLabel(&self.tables[found.slot])});
                 _ = try self.dropTable(slot, found.slot, true, current);
             }
             if (drop.cascade) {
@@ -8771,8 +8774,8 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog_objects.items[type_index].target == drop.oid) self.objectDelete(slot, index, current);
             }
             // Operator families and classes, text search objects and
-            // conversions of the schema (DDL-objects lane).
-            self.noteDdlCascade(drop.oid, current);
+            // conversions of the schema (DDL-objects lane): noted above.
+            if (drop.cascade) self.dropRepeatedCascade(noted_used, members_used);
             for (&self.catalog_objects.items, 0..) |*o, index| {
                 if ((CO.userType(o.kind) or o.kind == .collation or schemaDdlObject(o.kind)) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
             }
@@ -16338,9 +16341,9 @@ pub fn Database(comptime config: Config) type {
                     const raw = source[create.for_type.start..][0..create.for_type.len];
                     if (raw.len > type_buffer.len) return error.NameCapacity;
                     const lowered = std.ascii.lowerString(&type_buffer, raw);
-                    const data_type = types.typeByCatalogName(lowered) orelse
+                    // A built-in type, else a user type (round 4: base types).
+                    object.flags = if (types.typeByCatalogName(lowered)) |data_type| types.typeOid(data_type) else (try self.namedTypeOid(raw)) orelse
                         return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{raw}).raise();
-                    object.flags = types.typeOid(data_type);
                     object.grant_flags = @intFromBool(create.is_default);
                     if (create.family) |family_name| {
                         const family = (try self.findDdlObject(source, .opfamily, family_name, object.grantee, latest)) orelse {
@@ -16565,22 +16568,103 @@ pub fn Database(comptime config: Config) type {
 
         /// DROP SCHEMA ... CASCADE: the NOTICE lines of its lane objects
         /// (by kind, then creation order; classes go with their families).
-        fn noteDdlCascade(self: *Self, namespace: u32, snap: Snapshot) void {
-            const order = [_]CO.Kind{ .conversion, .opfamily, .ts_dict, .ts_config, .ts_template, .ts_parser };
-            for (order) |kind| {
-                var last: u32 = 0;
-                while (true) {
-                    var next: ?usize = null;
-                    for (&self.catalog_objects.items, 0..) |*o, index| {
-                        if (o.kind != kind or o.target != namespace or !O.visible(o, snap) or o.oid <= last) continue;
-                        if (next == null or o.oid < self.catalog_objects.items[next.?].oid) next = index;
+        /// DROP SCHEMA ... CASCADE's `drop cascades to` lines: its tables,
+        /// views and sequences (not one a column owns), routines, types,
+        /// collations, operator families, text search objects and
+        /// conversions, in OID order (pg_depend's order on the namespace).
+        fn noteSchemaMembers(self: *Self, namespace: u32, relations: []const K.Found, snap: Snapshot) void {
+            const ddl_kinds = [_]CO.Kind{ .conversion, .opfamily, .ts_dict, .ts_config, .ts_template, .ts_parser };
+            const type_kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .base_type };
+            const Next = union(enum) { none, relation: K.Found, routine: usize, object: usize };
+            var last: u32 = 0;
+            while (true) {
+                var next: Next = .none;
+                var next_oid: u32 = std.math.maxInt(u32);
+                for (relations) |found| {
+                    const oid = if (found.kind == 'S') blk: {
+                        const seq = &self.seqs[found.slot];
+                        if (seq.namespace != namespace or seq.owner != 0) continue;
+                        break :blk seq.oid;
+                    } else blk: {
+                        const table = &self.tables[found.slot];
+                        if (table.namespace != namespace or table.pending_drop) continue;
+                        break :blk table.oid;
+                    };
+                    if (oid > last and oid < next_oid) {
+                        next = .{ .relation = found };
+                        next_oid = oid;
                     }
-                    const index = next orelse break;
-                    last = self.catalog_objects.items[index].oid;
-                    var buffer: [3 * config.name_bytes + 64]u8 = undefined;
-                    self.noteCascade("{s}", .{self.ddlDescription(&self.catalog_objects.items[index], &buffer)});
                 }
+                for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                    if (!routine.live or routine.namespace != namespace or !routine.stamp.visible(snap)) continue;
+                    if (routine.oid > last and routine.oid < next_oid) {
+                        next = .{ .routine = index };
+                        next_oid = routine.oid;
+                    }
+                }
+                for (&self.catalog_objects.items, 0..) |*o, index| {
+                    if (o.target != namespace or !O.visible(o, snap) or o.oid <= last or o.oid >= next_oid) continue;
+                    const listed = std.mem.indexOfScalar(CO.Kind, &ddl_kinds, o.kind) != null or std.mem.indexOfScalar(CO.Kind, &type_kinds, o.kind) != null or o.kind == .collation;
+                    if (!listed) continue;
+                    next = .{ .object = index };
+                    next_oid = o.oid;
+                }
+                switch (next) {
+                    .none => return,
+                    .relation => |found| if (found.kind == 'S') {
+                        const seq = &self.seqs[found.slot];
+                        self.noteCascade("sequence {s}.{s}", .{ self.namespaceName(namespace), seq.name.slice() });
+                    } else self.noteCascade("{f}", .{self.relationLabel(&self.tables[found.slot])}),
+                    .routine => |index| {
+                        var signature: [2 * type_text_bytes]u8 = undefined;
+                        var writer: ContextWriter = .{ .out = &signature };
+                        self.writeRoutineSignature(&writer, index);
+                        const noun: []const u8 = if (self.objects.routines[index].kind == 'p') "procedure" else "function";
+                        self.noteCascade("{s} {s}", .{ noun, signature[0..writer.len] });
+                    },
+                    .object => |index| {
+                        const o = &self.catalog_objects.items[index];
+                        if (std.mem.indexOfScalar(CO.Kind, &ddl_kinds, o.kind) != null) {
+                            var buffer: [3 * config.name_bytes + 64]u8 = undefined;
+                            self.noteCascade("{s}", .{self.ddlDescription(o, &buffer)});
+                        } else {
+                            const noun: []const u8 = if (o.kind == .collation) "collation" else "type";
+                            if (self.namespaceOnPath(namespace)) self.noteCascade("{s} {s}", .{ noun, o.name.slice() }) else self.noteCascade("{s} {s}.{s}", .{ noun, self.namespaceName(namespace), o.name.slice() });
+                        }
+                    },
+                }
+                last = next_oid;
             }
+        }
+
+        /// Drops the `drop cascades to` lines written after `members_used`
+        /// that repeat one of the lines from `noted_used` to it (a member
+        /// the schema's own list already named).
+        fn dropRepeatedCascade(self: *Self, noted_used: usize, members_used: usize) void {
+            const bytes = &self.cascade_bytes;
+            if (members_used >= self.cascade_used or noted_used > members_used) return;
+            var write = members_used;
+            var read = members_used;
+            while (read < self.cascade_used) {
+                // A line after the first starts with its '\n' separator.
+                const start = read;
+                var end = read + 1;
+                while (end < self.cascade_used and bytes[end] != '\n') end += 1;
+                const line = std.mem.trimStart(u8, bytes[start..end], "\n");
+                read = end;
+                var repeated = false;
+                var lines = std.mem.splitScalar(u8, bytes[noted_used..members_used], '\n');
+                while (lines.next()) |earlier| {
+                    if (std.mem.eql(u8, earlier, line)) repeated = true;
+                }
+                if (repeated) {
+                    self.cascade_count -= 1;
+                    continue;
+                }
+                std.mem.copyForwards(u8, bytes[write..], bytes[start..end]);
+                write += end - start;
+            }
+            self.cascade_used = write;
         }
 
         /// Catalog rows of the lane objects (after the built-in ones).
@@ -22224,6 +22308,7 @@ pub fn Database(comptime config: Config) type {
                     if (routine.volatility == 'i') writer.add(" IMMUTABLE") else if (routine.volatility == 's') writer.add(" STABLE");
                     if (routine.strict) writer.add(" STRICT");
                     if (routine.security_definer) writer.add(" SECURITY DEFINER");
+                    if (routine.leakproof) writer.add(" LEAKPROOF");
                     if (routine.retset) writer.add(" ROWS 1000");
                     if (writer.len != options) {
                         // ROWS 1000 is the default for set-returning functions.
@@ -25637,9 +25722,18 @@ pub fn Database(comptime config: Config) type {
             keys: []const S.ColumnNumber,
             index: ?*const S.Index = null,
             constraint: ?*const S.Constraint = null,
+            /// A UNIQUE / PRIMARY KEY constraint's INCLUDE columns.
+            constraint_includes: [S.key_capacity]S.ColumnNumber = undefined,
+            constraint_include_count: usize = 0,
 
             fn includes(self: *const IndexEntry) []const S.ColumnNumber {
-                return if (self.index) |index| index.includes[0..index.include_count] else &.{};
+                return if (self.index) |index| index.includes[0..index.include_count] else self.constraint_includes[0..self.constraint_include_count];
+            }
+
+            fn withIncludes(entry: IndexEntry) IndexEntry {
+                var out = entry;
+                if (entry.constraint) |constraint| out.constraint_include_count = constraint.includeColumns(&out.constraint_includes).len;
+                return out;
             }
 
             fn hash(self: *const IndexEntry) bool {
@@ -25712,7 +25806,7 @@ pub fn Database(comptime config: Config) type {
                     if (step == 0) {
                         if (!S.keyed(table)) continue;
                         const constraint = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
-                        return .{ .oid = S.primaryIndexOid(table), .name = self.primary_name.slice(), .primary = true, .keys = self.primary_keys[0..self.primary_count], .constraint = constraint };
+                        return IndexEntry.withIncludes(.{ .oid = S.primaryIndexOid(table), .name = self.primary_name.slice(), .primary = true, .keys = self.primary_keys[0..self.primary_count], .constraint = constraint });
                     }
                     const position = step - 1;
                     if (position < table.constraint_count) {
@@ -25723,7 +25817,7 @@ pub fn Database(comptime config: Config) type {
                         // An EXCLUDE constraint's gist index; a WITHOUT
                         // OVERLAPS key's is unique (tableddl lane).
                         if (constraint.kind == .exclusion) return .{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint, .primary = constraint.period == 'p', .unique = constraint.period != 0 };
-                        return .{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint };
+                        return IndexEntry.withIncludes(.{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint });
                     }
                     const secondary = position - table.constraint_count;
                     if (secondary >= table.index_count) return null;
@@ -25991,16 +26085,17 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             text.add(")");
-            if (entry.nullsNotDistinct() and index == null) text.add(" NULLS NOT DISTINCT");
-            const secondary = index orelse return;
-            if (secondary.include_count != 0) {
+            const included = entry.includes();
+            if (included.len != 0) {
                 text.add(" INCLUDE (");
-                for (secondary.includes[0..secondary.include_count], 0..) |column, position| {
+                for (included, 0..) |column, position| {
                     if (position != 0) text.add(", ");
                     text.ident(table.columns[column].name.slice());
                 }
                 text.add(")");
             }
+            if (entry.nullsNotDistinct() and index == null) text.add(" NULLS NOT DISTINCT");
+            const secondary = index orelse return;
             if (secondary.nulls_not_distinct) text.add(" NULLS NOT DISTINCT");
             if (secondary.predicate.len != 0) {
                 text.add(" WHERE ");
@@ -27643,6 +27738,15 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// ` INCLUDE (columns)` of a UNIQUE / PRIMARY KEY constraint.
+        fn writeIncludeColumns(table: *const S.Table, constraint: *const S.Constraint, text: *CatalogTextWriter) void {
+            var included: [S.key_capacity]S.ColumnNumber = undefined;
+            const columns = constraint.includeColumns(&included);
+            if (columns.len == 0) return;
+            text.add(" INCLUDE ");
+            writeConstraintColumns(table, columns, text);
+        }
+
         fn renderConstraint(self: *const Self, table: *const S.Table, constraint: ?*const S.Constraint, kind: S.ConstraintKind, pretty: bool, out: []u8) Error!usize {
             const scope = self.writerScope();
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
@@ -27651,11 +27755,13 @@ pub fn Database(comptime config: Config) type {
                     var keys: [config.columns]S.ColumnNumber = undefined;
                     text.add("PRIMARY KEY ");
                     writeConstraintColumns(table, primaryColumns(table, &keys), &text);
+                    if (constraint) |item| writeIncludeColumns(table, item, &text);
                 },
                 .unique => {
                     const item = constraint.?;
                     text.add(if (item.nulls_not_distinct) "UNIQUE NULLS NOT DISTINCT " else "UNIQUE ");
                     writeConstraintColumns(table, item.keyColumns(), &text);
+                    writeIncludeColumns(table, item, &text);
                 },
                 .check => {
                     const expression = constraint.?.expression.slice();
@@ -29293,7 +29399,13 @@ pub fn Database(comptime config: Config) type {
             if (table.primary_column == null) {
                 if (S.primaryConstraint(table)) |primary| {
                     if (alter.check_constraint[primary]) {
-                        try S.validatePrimaryColumns(table, table.constraints[primary].keyColumns(), table.columns[0..table.column_count], snap, self.session.control);
+                        var duplicate: u32 = 0;
+                        S.validatePrimaryColumns(table, table.constraints[primary].keyColumns(), table.columns[0..table.column_count], snap, self.session.control, &duplicate) catch |err| {
+                            if (err != error.PrimaryKeyViolation) return err;
+                            var scratch: S.VersionRowScratch = undefined;
+                            const name = indexName(table) catch return err;
+                            return self.uniqueCreateViolation(table, name.slice(), table.constraints[primary].keyColumns(), S.borrowVersionRow(table, duplicate, &scratch));
+                        };
                     }
                 }
             }
@@ -29395,7 +29507,14 @@ pub fn Database(comptime config: Config) type {
                         continue;
                     switch (status) {
                         .free => {},
-                        .taken => return error.PrimaryKeyViolation,
+                        .taken => {
+                            if (constraint.kind == .primary) {
+                                const primary_name = indexName(table) catch return error.PrimaryKeyViolation;
+                                var single = [1]S.ColumnNumber{@intCast(table.primary_column.?)};
+                                return self.uniqueCreateViolation(table, primary_name.slice(), &single, cells);
+                            }
+                            return self.uniqueCreateViolation(table, constraint.name.slice(), constraint.keyColumns(), cells);
+                        },
                         .wait => |owner| {
                             var waits: L.Set = .{};
                             waits.add(owner);
@@ -29405,7 +29524,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (alter.check_index) |which| switch (try S.indexUniqueCheck(table, which, cells, @intCast(row), snap, self.session.control)) {
                     .free => {},
-                    .taken => return error.PrimaryKeyViolation,
+                    .taken => return self.uniqueCreateViolation(table, table.indexes[which].name.slice(), table.indexes[which].keyColumns(), cells),
                     .wait => |owner| {
                         var waits: L.Set = .{};
                         waits.add(owner);
@@ -29863,6 +29982,21 @@ pub fn Database(comptime config: Config) type {
             return error.PrimaryKeyViolation;
         }
 
+        /// _bt_load's 23505 building a unique index over existing rows:
+        /// `could not create unique index`, `Key (a)=(1) is duplicated.`
+        noinline fn uniqueCreateViolation(self: *Self, table: *const S.Table, name: []const u8, columns: []const S.ColumnNumber, cells: *const E.Row) Error {
+            _ = self.raiseWith(error.PrimaryKeyViolation).message("could not create unique index \"{s}\"", .{name});
+            var plain = true;
+            for (columns) |column| plain = plain and column < table.column_count;
+            if (plain) {
+                self.messages.put(.detail, "Key ");
+                self.appendKey(table, columns, cells, columns);
+                self.messages.append(.detail, " is duplicated.");
+            }
+            _ = self.amendFailure(error.PrimaryKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(name);
+            return error.PrimaryKeyViolation;
+        }
+
         /// check_exclusion_or_unique_constraint's 23P01.
         noinline fn exclusionViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, existing: u32) Error {
             return self.exclusionReport(table, constraint, cells, existing, false);
@@ -29976,9 +30110,15 @@ pub fn Database(comptime config: Config) type {
         fn noteCascade(self: *Self, comptime format: []const u8, args: anytype) void {
             if (self.cascade_used >= self.cascade_bytes.len) return;
             var writer: std.Io.Writer = .fixed(self.cascade_bytes[self.cascade_used..]);
-            if (self.cascade_count != 0) writer.writeByte('\n') catch {};
-            writer.print("drop cascades to " ++ format, args) catch {};
-            self.cascade_used += messages.utf8Complete(self.cascade_bytes[self.cascade_used..][0..writer.end]);
+            var complete = true;
+            if (self.cascade_count != 0) writer.writeByte('\n') catch {
+                complete = false;
+            };
+            writer.print("drop cascades to " ++ format, args) catch {
+                complete = false;
+            };
+            // A line that does not fit is left out whole (the count keeps it).
+            if (complete) self.cascade_used += messages.utf8Complete(self.cascade_bytes[self.cascade_used..][0..writer.end]);
             self.cascade_count += 1;
         }
 
@@ -37501,6 +37641,8 @@ pub fn Database(comptime config: Config) type {
         /// CREATE [OR REPLACE] FUNCTION / PROCEDURE: validates the signature
         /// and optionally analyzes the quoted body before writing its version.
         fn createRoutine(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateRoutine, snap: Snapshot) Error!void {
+            // CreateFunction: only a superuser defines a LEAKPROOF function.
+            if (definition.leakproof and !self.privilegedRole(snap)) return self.denied("only superuser can define a leakproof function", .{});
             if (routineNamesUserTypes(definition)) return self.createUserTypedRoutine(slot, source, definition, snap);
             if (definition.has_setof_table) return self.createSetofRoutine(slot, source, definition, snap);
             return self.createRoutineFrom(slot, source, definition, snap);
@@ -37876,7 +38018,7 @@ pub fn Database(comptime config: Config) type {
             // neither arguments nor results are rounded or truncated. A
             // RETURNS SETOF table keeps its columns' (the row type's).
             const keep = definition.rowtype;
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;
@@ -38179,6 +38321,13 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.declareSignature(frame, if (routine.rowtype) "" else routine.out_names[output].slice(), routine.out_oids[output], routine.out_typmods[output]);
             }
             frame.variables.parameters = frame.variables.count;
+            // A built-in (LANGUAGE internal) sees a base type's value as its
+            // representation, as the C function reads the Datum (round 4).
+            if (routine.language == R.internal_language) for (frame.variables.items[0..frame.variables.count]) |*variable| {
+                if (!types.userBaseType(variable.ty)) continue;
+                variable.ty = types.userBaseReprType(variable.ty);
+                variable.typmod = -1;
+            };
             frame.variables.routine_name = routine.name;
             frame.variables.conflict_error = routine.language == 1;
             if (routine.language == 1) {
@@ -38759,6 +38908,11 @@ pub fn Database(comptime config: Config) type {
                     if (change.volatility != 0) updated.volatility = change.volatility;
                     if (change.strict) |strict| updated.strict = strict;
                     if (change.security_definer) |definer| updated.security_definer = definer;
+                    // AlterFunction: only a superuser marks a function LEAKPROOF.
+                    if (change.leakproof) |leakproof| {
+                        if (leakproof and !self.privilegedRole(snap)) return self.denied("only superuser can define a leakproof function", .{});
+                        updated.leakproof = leakproof;
+                    }
                     if (change.reset_all) {
                         updated.setting_count = 0;
                         updated.settings_len = 0;
@@ -44963,12 +45117,12 @@ pub fn Database(comptime config: Config) type {
             var modes: V.Text = .{};
             var names: V.Text = .{};
             const parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
-            return procRowParameters(sink, base, retset, definer, settings, &parameters, if (routine) |item| item.oid else 0);
+            return procRowParameters(sink, base, retset, definer, settings, &parameters, if (routine) |item| item.oid else 0, if (routine) |item| item.leakproof else false);
         }
 
         /// A pg_proc row with its parameter list given (`defaults_oid`: the
         /// routine whose ARGDEFAULTS reference the row carries).
-        noinline fn procRowParameters(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, parameters: *const ProcParameters, defaults_oid: u32) Error!void {
+        noinline fn procRowParameters(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, parameters: *const ProcParameters, defaults_oid: u32, leakproof: bool) Error!void {
             var cells: [30]Cell = undefined;
             @memcpy(cells[0..13], base);
             // proargtypes: the space-separated OIDs as an oidvector.
@@ -44989,7 +45143,7 @@ pub fn Database(comptime config: Config) type {
             // per-routine settings, transforms or planner support callback.
             cells[13..23].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
                 .{ .float4 = if (base[4].integer == operator_catalog.internal_language_oid) 1 else 100 },
-                .{ .float4 = if (retset) 1000 else 0 }, boolCell(false), .null_value, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
+                .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof), .null_value, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
             try sink.add(&cells);
         }
 
@@ -45054,7 +45208,7 @@ pub fn Database(comptime config: Config) type {
                 parameters.modes = try arrayCell(.pg_internal_char, mode_cells[0..total], &modes);
             }
             if (names.len != 0) parameters.names = try arrayCell(.text, name_cells[0..total], &names_text);
-            return procRowParameters(sink, base, false, false, .null_value, &parameters, 0);
+            return procRowParameters(sink, base, false, false, .null_value, &parameters, 0, false);
         }
 
         /// pg_proc rows of installed extensions' functions (B11 wave 7,

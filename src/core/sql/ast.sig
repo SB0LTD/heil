@@ -1541,6 +1541,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// KEY (..., PERIOD last) REFERENCES t (..., PERIOD last)
             /// (PostgreSQL 18 temporal keys; tableddl lane).
             without_overlaps: bool = false,
+            /// UNIQUE / PRIMARY KEY (...) INCLUDE (columns) (Pool.namesOf).
+            includes: Run = .{},
             period: bool = false,
             ref_period: bool = false,
         };
@@ -1714,6 +1716,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// USING gin / gist / brin / spgist (B11 wave 7, functions lane:
             /// an index_catalog.Method; 0 btree or hash).
             method: u8 = 0,
+            /// USING rtree: gist, with DefineIndex's NOTICE.
+            rtree: bool = false,
         };
 
         /// CREATE [OR REPLACE] [TEMP] VIEW / CREATE MATERIALIZED VIEW name
@@ -2266,6 +2270,8 @@ pub fn Ast(comptime config: types.Config) type {
             if_exists: bool = false,
             /// ALTER VIEW (B11 wave 6): the relation must be a view.
             view: bool = false,
+            /// ALTER INDEX ... RENAME TO (round 4, ddl lane).
+            index: bool = false,
             table: TableRef = .{},
             /// Pool.actionsOf.
             actions: Run = .{},

@@ -1268,6 +1268,19 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.advance();
                 if (try self.takeWord("TABLE")) { dest.* = .{ .alter_table = try self.alterTable() }; return; }
                 if (try self.takeRaw("view")) { dest.* = .{ .alter_table = try self.alterView() }; return; }
+                // ALTER INDEX [IF EXISTS] name RENAME TO new (RenameRelation:
+                // any relation kind renames).
+                if (self.rawWord("index") and !wordIs(self.source, try self.peek(), "all")) {
+                    try self.advance();
+                    var out: Ast.AlterTable = .{ .if_exists = try self.ifExists(), .index = true };
+                    out.table = try self.qualifiedName();
+                    if (!try self.takeRaw("rename")) return error.UnsupportedStatement;
+                    try self.expectWord("TO");
+                    try self.pushAction(&out, .{ .rename_table = try self.identifier() });
+                    try self.finish();
+                    dest.* = .{ .alter_table = out };
+                    return;
+                }
                 if (try self.takeWord("SEQUENCE")) {
                     var out: Ast.AlterSequence = .{ .if_exists = try self.ifExists() };
                     out.name = try self.qualifiedName();
@@ -1432,6 +1445,9 @@ pub fn Parser(comptime config: types.Config) type {
                 const method = identText(self.source, ident, &buffer) orelse return error.UndefinedObject;
                 if (types.same(method, "hash")) {
                     out.hash = true;
+                } else if (types.same(method, "rtree")) {
+                    out.method = @intFromEnum(index_catalog.Method.gist);
+                    out.rtree = true;
                 } else if (index_catalog.methodByName(method)) |known| {
                     out.method = @intFromEnum(known);
                 } else return error.UndefinedObject;
@@ -4057,6 +4073,18 @@ pub fn Parser(comptime config: types.Config) type {
             return not_distinct;
         }
 
+        /// A table-level UNIQUE / PRIMARY KEY's `INCLUDE (column, ...)`.
+        fn includeColumns(self: *Self, out: *Ast.ConstraintDef) Error!void {
+            if (!try self.takeRaw("include")) return;
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (out.includes.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                try self.pool.pushName(&out.includes, try self.identifier(), 0);
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
         /// `(column, ...)` of a table-level UNIQUE or PRIMARY KEY.
         fn keyColumns(self: *Self, out: *Ast.ConstraintDef) Error!void {
             try self.expectSymbol(.lparen);
@@ -4166,6 +4194,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeRaw("unique")) {
                 var out: Ast.ConstraintDef = .{ .name = name, .kind = .unique, .nulls_not_distinct = try self.nullsDistinct() };
                 try self.keyColumns(&out);
+                try self.includeColumns(&out);
                 try self.deferrability(&out);
                 return out;
             }
@@ -4173,6 +4202,7 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectWord("KEY");
                 var out: Ast.ConstraintDef = .{ .name = name, .kind = .primary };
                 try self.keyColumns(&out);
+                try self.includeColumns(&out);
                 try self.deferrability(&out);
                 return out;
             }
