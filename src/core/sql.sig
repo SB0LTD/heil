@@ -12654,7 +12654,9 @@ pub fn Database(comptime config: Config) type {
             for (alter.columns[0..alter.count], alter.sources[0..alter.count], 0..) |*column, origin, position| {
                 if (alter.rewrites[position] != ast.none) rewrite = true;
                 if (origin == S.added_column) {
-                    if (alter.fills[position] != ast.none) rewrite = true;
+                    // DEFAULT NULL stores nothing: old rows read the new
+                    // field as NULL (types); any other value rewrites.
+                    if (alter.fills[position] != ast.none and !self.nullFill(alter.fills[position])) rewrite = true;
                 } else if (origin < source.column_count) {
                     const old = &source.columns[origin];
                     if (column.data_type != old.data_type or column.typmod != old.typmod) rewrite = true;
@@ -12671,6 +12673,19 @@ pub fn Database(comptime config: Config) type {
 
         /// The first column of another table storing row type `oid` (or an
         /// array of it), as rowTypeColumnUsed finds it.
+        /// Whether ADD COLUMN fill `id` is a NULL literal (through casts).
+        fn nullFill(self: *Self, id: u16) bool {
+            const pool = &self.workspace.nodes;
+            var at = id;
+            while (at != ast.none) {
+                const node = &pool.nodes[at];
+                if (node.kind == .null_literal) return true;
+                if (node.kind != .cast) return false;
+                at = node.a;
+            }
+            return false;
+        }
+
         fn rowTypeColumnUser(self: *const Self, slot: u16, oid: u32) ?struct { table: usize, column: usize } {
             const tx = &self.txs[slot];
             for (self.tables[0..], 0..) |*table, index| {

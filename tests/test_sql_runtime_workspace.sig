@@ -39,7 +39,8 @@ pub fn main(init:std.process.Init) !void {
     // protocol statements) sits in Prepared's padding. The round-2 lanes
     // together (viewsdml +1536 bytes, security +640, query +320, psqlcopy
     // +192, planner +128, tableddl with partitioning -640 against base
-    // 1187a782's 1130816) put the image at 1133184 bytes, hence 1107 KiB.
+    // 1187a782's 1130816) put the image at 1133184 bytes; with types and routines it is
+    // 1133248 bytes, hence 1107 KiB.
     try check(@sizeOf(DB)<1107*1024);
     try check(try DB.queryWorkspaceBytes(1000000)==1000000*2*cfg.columns*@sizeOf(DB.Cell));
     if(DB.queryWorkspaceBytes(0)) |_| return error.ZeroAccepted else |err| try check(err==error.InvalidParameterValue);
