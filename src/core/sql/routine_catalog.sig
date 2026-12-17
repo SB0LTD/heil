@@ -217,6 +217,16 @@ const internal_operators = [_]Internal{
     .{ .symbol = "smaller", .body = "SELECT least($1, $2)" },
 };
 const internal_routines = [_]Internal{
+    // Round 4 (ddl lane): type I/O functions a base type names (CREATE
+    // TYPE reads its representation from them; a direct call relabels).
+    .{ .symbol = "int4in", .body = "SELECT $1" },    .{ .symbol = "int4out", .body = "SELECT $1" },
+    .{ .symbol = "int8in", .body = "SELECT $1" },    .{ .symbol = "int8out", .body = "SELECT $1" },
+    .{ .symbol = "textin", .body = "SELECT $1" },    .{ .symbol = "textout", .body = "SELECT $1" },
+    .{ .symbol = "boolin", .body = "SELECT $1" },    .{ .symbol = "boolout", .body = "SELECT $1" },
+    .{ .symbol = "varcharin", .body = "SELECT $1" }, .{ .symbol = "varcharout", .body = "SELECT $1" },
+    .{ .symbol = "varcharsend", .body = "SELECT $1" }, .{ .symbol = "varcharrecv", .body = "SELECT $1" },
+    .{ .symbol = "lower", .body = "SELECT lower($1)" },
+    .{ .symbol = "hashint4", .body = "SELECT hashint4($1::int4)" },
     .{ .symbol = "numeric_add", .body = "SELECT $1 + $2" }, .{ .symbol = "numeric_sub", .body = "SELECT $1 - $2" },
     .{ .symbol = "numeric_mul", .body = "SELECT $1 * $2" }, .{ .symbol = "numeric_div", .body = "SELECT $1 / $2" },
     .{ .symbol = "numeric_mod", .body = "SELECT $1 % $2" }, .{ .symbol = "numeric_eq", .body = "SELECT $1 = $2" },
@@ -429,6 +439,9 @@ pub fn Catalog(comptime config: types.Config) type {
             /// pg_proc.provolatile: 'i', 's' or 'v'.
             volatility: u8 = 'v',
             strict: bool = false,
+            /// pg_proc.proleakproof (round 4, ddl lane; bit 1 of the logged
+            /// strictness byte).
+            leakproof: bool = false,
             arg_count: usize = 0,
             arg_names: [config.routine_args]Name = @splat(.{}),
             arg_oids: [config.routine_args]u32 = @splat(0),
@@ -834,7 +847,10 @@ pub fn Catalog(comptime config: types.Config) type {
             typmod: i32 = -1,
             /// A domain value's domain (or domain array type) OID; 0 for
             /// others (B11 wave 6, domain-routines lane).
-            nominal: u32 = 0 };
+            nominal: u32 = 0,
+            /// User base types this argument's type converts to by an
+            /// implicit pg_cast entry (round 4, ddl lane); 0 ends the list.
+            implicit_to: [4]u32 = @splat(0) };
 
         pub const default_slot: u8 = 0xff;
         pub const expanded_slot: u8 = 0xfe;
@@ -1017,6 +1033,7 @@ pub fn Catalog(comptime config: types.Config) type {
             if (arg.nominal != 0) return arg.nominal;
             if (arg.ty == .record) return types.recordTypeOid(arg.typmod);
             if (types.enumType(arg.ty)) return if (arg.typmod > 0) @as(u32, @intCast(arg.typmod)) + @intFromBool(arg.ty != .enum_value) else 0;
+            if (types.userBaseType(arg.ty)) return if (arg.typmod > 0) types.userBaseOid(types.dataTypeOf(arg.ty), arg.typmod) else 0;
             return types.typeOid(types.dataTypeOf(arg.ty));
         }
 
@@ -1047,6 +1064,16 @@ pub fn Catalog(comptime config: types.Config) type {
                     if (arg.ty != typed.ty or arg.typmod != typed.typmod) return false;
                     exact.* += 2;
                     return true;
+                },
+                // A base type takes itself, or a type with an implicit cast
+                // to it (round 4, ddl lane).
+                .base_type, .base_array => {
+                    if (arg.ty == typed.ty and arg.typmod == typed.typmod) {
+                        exact.* += 2;
+                        return true;
+                    }
+                    for (arg.implicit_to) |target| if (target != 0 and target == oid) return true;
+                    return false;
                 },
                 .domain, .domain_array => {
                     // A domain over an enum or composite type takes values
@@ -1126,7 +1153,7 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.int(u8, item.kind);
             try out.int(u8, item.language);
             try out.int(u8, item.volatility);
-            try out.int(u8, @intFromBool(item.strict));
+            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1));
             try out.int(u8, @intCast(item.arg_count));
             for (0..item.arg_count) |index| {
                 try out.name(item.arg_names[index].slice());
@@ -1354,11 +1381,12 @@ pub fn Catalog(comptime config: types.Config) type {
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language) or strict > 1 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language) or strict > 3 or count > config.routine_args) return error.InvalidChangeRecord;
             // A user aggregate (round 2): kind 'a' with the aggregate body.
             if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
-            out.strict = strict == 1;
+            out.strict = strict & 1 != 0;
+            out.leakproof = strict & 2 != 0;
             out.arg_count = count;
             for (0..count) |index| {
                 // Unnamed arguments (`f(INT)`) have an empty name.

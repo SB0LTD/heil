@@ -181,6 +181,9 @@ pub fn Dml(comptime config: types.Config) type {
                 // (domains lane, B11 wave 6).
                 var cell: V.Cell = .null_value;
                 if (table.columns[column].domain != 0) _ = try value.domainDefault(ctx.session, table.columns[column].domain, &cell);
+                // A base type column takes the type's default (round 4).
+                if (table.columns[column].domain == 0 and types.userBaseValue(table.columns[column].data_type) and table.columns[column].typmod > 0)
+                    _ = try value.domainDefault(ctx.session, @intCast(table.columns[column].typmod), &cell);
                 return cell;
             }
             var sub = ctx.*;

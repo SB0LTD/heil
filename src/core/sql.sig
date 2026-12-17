@@ -829,6 +829,9 @@ pub fn Database(comptime config: Config) type {
                     const record_array = types.elementData(self.column_types[column]) == .record;
                     const identity: types.NominalColumnType = if ((self.column_types[column] == .record or record_array) and typmod > 0)
                         .{ .oid = if (record_array) row_types.recordArrayTypeOid(typmod) else @intCast(typmod), .len = -1 }
+                    else if (types.userBaseType(types.typeOfData(self.column_types[column])) and typmod > 0)
+                        // A user base type (round 4, ddl lane): its OID, or its array type's.
+                        .{ .oid = types.userBaseOid(self.column_types[column], typmod), .len = types.typeInfo(self.column_types[column]).len }
                     else markerIdentity(self.column_types[column], typmod) orelse {
                         if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod or typmod == ast.pg_node_tree_typmod) self.column_typmods[column] = -1;
                         continue;
@@ -8690,19 +8693,22 @@ pub fn Database(comptime config: Config) type {
             }
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(current, &relations);
+            // findDependentObjects' order (round 4, ddl lane): every member
+            // of the schema in OID order; the drops below then repeat none.
+            const noted_used = self.cascade_used;
+            if (drop.cascade) self.noteSchemaMembers(drop.oid, relations[0..count], current);
+            const members_used = self.cascade_used;
             for (relations[0..count]) |found| {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
                     if (seq.namespace != drop.oid or seq.owner != 0) continue;
                     if (!drop.cascade) return self.schemaRestricted(drop.oid, schema.name.slice(), relations[0..count]);
-                    self.noteCascade("sequence {s}.{s}", .{ schema.name.slice(), seq.name.slice() });
                     try self.dropSequence(slot, found.slot, current);
                     continue;
                 }
                 if (self.tables[found.slot].namespace != drop.oid) continue;
                 if (self.tables[found.slot].pending_drop) continue;
                 if (!drop.cascade) return self.schemaRestricted(drop.oid, schema.name.slice(), relations[0..count]);
-                self.noteCascade("{f}", .{self.relationLabel(&self.tables[found.slot])});
                 _ = try self.dropTable(slot, found.slot, true, current);
             }
             if (drop.cascade) {
@@ -8778,8 +8784,8 @@ pub fn Database(comptime config: Config) type {
                 if (self.catalog_objects.items[type_index].target == drop.oid) self.objectDelete(slot, index, current);
             }
             // Operator families and classes, text search objects and
-            // conversions of the schema (DDL-objects lane).
-            self.noteDdlCascade(drop.oid, current);
+            // conversions of the schema (DDL-objects lane): noted above.
+            if (drop.cascade) self.dropRepeatedCascade(noted_used, members_used);
             for (&self.catalog_objects.items, 0..) |*o, index| {
                 if ((CO.userType(o.kind) or o.kind == .collation or schemaDdlObject(o.kind)) and o.target == drop.oid and O.visible(o, current)) self.objectDelete(slot, index, current);
             }
@@ -10524,6 +10530,10 @@ pub fn Database(comptime config: Config) type {
                     try self.createRangeType(slot, source, definition, snap);
                     break :blk .create_type;
                 },
+                .create_base => |*definition| blk: {
+                    try self.createBaseType(slot, source, definition, snap);
+                    break :blk .create_type;
+                },
                 .drop_type => |*drop| blk: {
                     try self.dropTypes(slot, source, drop, false, snap);
                     break :blk .drop_type;
@@ -10971,6 +10981,382 @@ pub fn Database(comptime config: Config) type {
             if (object.kind != .multirange_type) try self.applyDefaultAcl(slot, 'T', .type_acl, object.oid, owner, namespace, snap);
         }
 
+        // ---- base and shell types (round 4, ddl lane) ----------------------
+
+        /// The attributes DefineType reads, in its order.
+        const base_attribute_names = [_][]const u8{ "like", "internallength", "input", "output", "receive", "send", "typmod_in", "typmod_out", "analyze", "analyse", "subscript", "category", "preferred", "delimiter", "element", "default", "passedbyvalue", "alignment", "storage", "collatable" };
+
+        /// A (qualified) name an attribute value spells: unquoted parts fold
+        /// to lower case.
+        const AttributeName = struct { schema: V.Name = .{}, name: V.Name = .{}, has_schema: bool = false };
+
+        fn attributeName(text: []const u8) Error!AttributeName {
+            var out: AttributeName = .{};
+            var part: *V.Name = &out.name;
+            var index: usize = 0;
+            while (index < text.len) {
+                const byte = text[index];
+                if (byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r') {
+                    index += 1;
+                    continue;
+                }
+                if (byte == '.') {
+                    if (out.has_schema) return error.Syntax;
+                    out.schema = out.name;
+                    out.name = .{};
+                    out.has_schema = true;
+                    part = &out.name;
+                    index += 1;
+                    continue;
+                }
+                if (byte == '"') {
+                    index += 1;
+                    while (index < text.len) : (index += 1) {
+                        if (text[index] == '"') {
+                            if (index + 1 < text.len and text[index + 1] == '"') {
+                                index += 1;
+                            } else break;
+                        }
+                        if (part.len == part.bytes.len) return error.NameCapacity;
+                        part.bytes[part.len] = text[index];
+                        part.len += 1;
+                    }
+                    index += 1;
+                    continue;
+                }
+                if (part.len == part.bytes.len) return error.NameCapacity;
+                part.bytes[part.len] = std.ascii.toLower(byte);
+                part.len += 1;
+                index += 1;
+            }
+            if (out.name.len == 0) return error.Syntax;
+            return out;
+        }
+
+        /// defGetString of an attribute value: a string literal's text
+        /// (doubled quotes undone) or the value's source text.
+        fn attributeString(source: []const u8, attribute: *const CO.BaseAttribute, out: []u8) []const u8 {
+            const raw = source[attribute.value.start..][0..attribute.value.len];
+            if (!attribute.string) return raw;
+            var len: usize = 0;
+            var index: usize = 0;
+            while (index < raw.len and len < out.len) : (index += 1) {
+                out[len] = raw[index];
+                len += 1;
+                if (raw[index] == '\'' and index + 1 < raw.len and raw[index + 1] == '\'') index += 1;
+            }
+            return out[0..len];
+        }
+
+        /// defGetBoolean: no value is true; true/false/on/off/1/0.
+        fn attributeBoolean(self: *Self, source: []const u8, attribute: *const CO.BaseAttribute, name: []const u8) Error!bool {
+            if (attribute.value.len == 0) return true;
+            var buffer: [16]u8 = undefined;
+            const text = attributeString(source, attribute, &buffer);
+            for ([_][]const u8{ "true", "on", "1", "t", "yes" }) |word| if (types.keyword(text, word)) return true;
+            for ([_][]const u8{ "false", "off", "0", "f", "no" }) |word| if (types.keyword(text, word)) return false;
+            return self.raiseWith(error.Syntax).message("{s} requires a Boolean value", .{name}).raise();
+        }
+
+        /// The base type representation a LANGUAGE internal I/O function's
+        /// symbol reads or writes (null: none this engine stores).
+        fn internalRepr(symbol: []const u8) ?types.DataType {
+            const pairs = [_]struct { []const u8, types.DataType }{
+                .{ "int4in", .integer32 }, .{ "int4out", .integer32 }, .{ "int8in", .integer }, .{ "int8out", .integer },
+                .{ "textin", .text },      .{ "textout", .text },      .{ "varcharin", .text }, .{ "varcharout", .text },
+                .{ "boolin", .boolean },   .{ "boolout", .boolean },
+            };
+            for (pairs) |pair| if (std.mem.eql(u8, pair[0], symbol)) return pair[1];
+            return null;
+        }
+
+        /// A user function `name` taking `args` on the search path (or in
+        /// its schema), as findTypeInputFunction and kin look it up.
+        fn baseSupportRoutine(self: *Self, name: *const AttributeName, args: []const u32, snap: Snapshot) Error!?usize {
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = try self.routineSearch(name.has_schema, name.schema, snap, &path);
+            for (path[0..count]) |namespace| {
+                if (self.objects.findRoutine(namespace, name.name.slice(), args, snap)) |index| return index;
+            }
+            return null;
+        }
+
+        /// The built-in typmod / analyze / subscript support functions a
+        /// base type may borrow (pg_proc OIDs).
+        const builtin_support = [_]struct { name: []const u8, oid: u32, slot: u8 }{
+            .{ .name = "varchartypmodin", .oid = 2915, .slot = 6 },             .{ .name = "varchartypmodout", .oid = 2916, .slot = 7 },
+            .{ .name = "numerictypmodin", .oid = 2917, .slot = 6 },             .{ .name = "numerictypmodout", .oid = 2918, .slot = 7 },
+            .{ .name = "bpchartypmodin", .oid = 2913, .slot = 6 },              .{ .name = "bpchartypmodout", .oid = 2914, .slot = 7 },
+            .{ .name = "ts_typanalyze", .oid = 3688, .slot = 8 },               .{ .name = "array_typanalyze", .oid = 3816, .slot = 8 },
+            .{ .name = "raw_array_subscript_handler", .oid = 6180, .slot = 10 }, .{ .name = "array_subscript_handler", .oid = 6179, .slot = 10 },
+        };
+
+        /// A base type's typmod_in / typmod_out / analyze / subscript
+        /// function (attribute slot `which`): a built-in one by name, else
+        /// a user function of PostgreSQL's signature (42883).
+        fn baseOptionalSupport(self: *Self, source: []const u8, attribute: *const CO.BaseAttribute, which: usize, type_oid: u32, snap: Snapshot) Error!u32 {
+            const name = try attributeName(source[attribute.value.start..][0..attribute.value.len]);
+            if (!name.has_schema or types.same(name.schema.slice(), "pg_catalog")) {
+                for (builtin_support) |entry| if (entry.slot == which and std.mem.eql(u8, entry.name, name.name.slice())) return entry.oid;
+            }
+            const signature: []const u32 = switch (which) {
+                6 => &.{1263}, // cstring[]
+                7, 10 => &.{types.typeOid(.integer32)},
+                else => &.{2281},
+            };
+            _ = type_oid;
+            const index = (try self.baseSupportRoutine(&name, signature, snap)) orelse
+                return self.raiseWith(error.UndefinedFunction).message("function {s} does not exist", .{name.name.slice()}).raise();
+            return self.objects.routines[index].oid;
+        }
+
+        /// ALTER TYPE name SET (attribute = value, ...) of a base type
+        /// (AlterType, round 4, ddl lane): STORAGE, RECEIVE, SEND,
+        /// TYPMOD_IN, TYPMOD_OUT, ANALYZE and SUBSCRIPT change; a shell type
+        /// is 42704 (typenameType), other attributes 42601.
+        fn alterBaseType(self: *Self, slot: u16, source: []const u8, change: *const CO.AlterType, snap: Snapshot) Error!void {
+            const namespace = try self.typeNamespace(source, change.name, snap);
+            const wanted = objectName(source, change.name.name);
+            const index = self.catalog_objects.byName(.base_type, namespace, wanted.slice(), snap) orelse {
+                if (self.catalog_objects.userTypeNameTaken(namespace, wanted.slice(), snap)) return error.UnsupportedStatement;
+                return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{wanted.slice()}).raise();
+            };
+            const current = &self.catalog_objects.items[index];
+            if (O.pendingOf(current, snap)) |other| return self.objectPark(slot, other);
+            if (current.xmax_csn > snap.csn) return error.SerializationFailure;
+            var info = current.baseInfo() orelse return self.raiseWith(error.UndefinedObject).message("type \"{s}\" is only a shell", .{wanted.slice()}).raise();
+            if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, current.owner, true, snap)) return self.denied("must be owner of type {s}", .{wanted.slice()});
+            var attributes: [CO.base_attribute_capacity]CO.BaseAttribute = undefined;
+            const count = try CO.baseAttributes(source, .{ .start = change.label.start, .len = change.label.len }, &attributes);
+            var type_name_buffer: [type_text_bytes]u8 = undefined;
+            const type_name = self.typeText(current.oid, current.name.slice(), &type_name_buffer);
+            var buffer: [64]u8 = undefined;
+            for (attributes[0..count]) |*attribute| {
+                const raw = source[attribute.name.start..][0..attribute.name.len];
+                const at = if (attribute.quoted) null else for (base_attribute_names, 0..) |known, position| {
+                    if (types.keyword(raw, known)) break position;
+                } else null;
+                switch (at orelse 255) {
+                    18 => {
+                        const text = attributeString(source, attribute, &buffer);
+                        const wanted_storage: u8 = for ([_]struct { []const u8, u8 }{ .{ "plain", 'p' }, .{ "external", 'e' }, .{ "extended", 'x' }, .{ "main", 'm' } }) |pair| {
+                            if (types.keyword(text, pair[0])) break pair[1];
+                        } else return self.raiseWith(error.InvalidParameterValue).message("storage \"{s}\" not recognized", .{text}).raise();
+                        if (info.len != -1 and wanted_storage != 'p') return self.raiseWith(error.InvalidObjectDefinition).message("fixed-size types must have storage PLAIN", .{}).raise();
+                        if (info.len == -1 and wanted_storage == 'p' and info.storage != 'p') return self.raiseWith(error.InvalidObjectDefinition).message("cannot change type's storage to PLAIN", .{}).raise();
+                        info.storage = wanted_storage;
+                    },
+                    4 => {
+                        const receive_name = try attributeName(source[attribute.value.start..][0..attribute.value.len]);
+                        const receive_index = (try self.baseSupportRoutine(&receive_name, &.{2281}, snap)) orelse
+                            (try self.baseSupportRoutine(&receive_name, &.{ 2281, types.typeOid(.oid), types.typeOid(.integer32) }, snap)) orelse
+                            return self.raiseWith(error.UndefinedFunction).message("function {s}(internal) does not exist", .{receive_name.name.slice()}).raise();
+                        info.receive = self.objects.routines[receive_index].oid;
+                    },
+                    5 => {
+                        const send_name = try attributeName(source[attribute.value.start..][0..attribute.value.len]);
+                        const send_index = (try self.baseSupportRoutine(&send_name, &.{current.oid}, snap)) orelse
+                            return self.raiseWith(error.UndefinedFunction).message("function {s}({s}) does not exist", .{ send_name.name.slice(), type_name }).raise();
+                        info.send = self.objects.routines[send_index].oid;
+                    },
+                    6 => info.typmod_in = try self.baseOptionalSupport(source, attribute, 6, current.oid, snap),
+                    7 => info.typmod_out = try self.baseOptionalSupport(source, attribute, 7, current.oid, snap),
+                    8, 9 => info.analyze = try self.baseOptionalSupport(source, attribute, 8, current.oid, snap),
+                    10 => info.subscript = try self.baseOptionalSupport(source, attribute, 10, current.oid, snap),
+                    255 => return self.raiseWith(error.Syntax).message("type attribute \"{s}\" not recognized", .{raw}).raise(),
+                    else => return self.raiseWith(error.Syntax).message("type attribute \"{s}\" cannot be changed", .{raw}).raise(),
+                }
+            }
+            var next = current.*;
+            CO.encodeBaseInfo(info, next.text[next.split..][0..CO.base_info_bytes]);
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
+        /// Whether `name` is a built-in type input function (array_in,
+        /// int4in, ...): it returns that type, never a new one.
+        fn builtinInputName(name: []const u8) bool {
+            if (std.mem.eql(u8, name, "array_in")) return true;
+            inline for (@typeInfo(types.DataType).@"enum".field_names) |field| {
+                if (std.mem.eql(u8, types.typeInputName(@field(types.DataType, field)), name)) return true;
+            }
+            return false;
+        }
+
+        /// CREATE TYPE name (a shell type) and CREATE TYPE name (attribute
+        /// = value, ...) (DefineType): the shell type gets its definition.
+        /// The I/O functions must be LANGUAGE internal ones over a
+        /// representation user_base_reprs holds (0A000 otherwise).
+        noinline fn createBaseType(self: *Self, slot: u16, source: []const u8, create: *const CO.CreateBase, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres or self.routine_frame != null) return error.UnsupportedStatement;
+            if (create.body.len == 0) {
+                var object: O.Object = .{ .kind = .base_type };
+                return self.createUserType(slot, source, create.name, &object, .none, snap);
+            }
+            if (create.name.has_schema and types.same(objectName(source, create.name.schema).slice(), "pg_temp")) return error.UnsupportedStatement;
+            const namespace = try self.typeNamespace(source, create.name, snap);
+            try bindNamespaceCreate(self, self.session.role, namespace, snap, true);
+            const name = objectName(source, create.name.name);
+            if (self.catalog_objects.pendingUserTypeName(namespace, name.slice(), snap)) |other| return self.objectPark(slot, other);
+            const shell_index = self.catalog_objects.byName(.base_type, namespace, name.slice(), snap);
+            if (shell_index) |index| {
+                if (self.catalog_objects.items[index].flags & CO.base_type_defined != 0) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{name.slice()}).raise();
+            } else {
+                if (self.typeNameOccupied(namespace, name.slice(), snap)) return self.raiseWith(error.DuplicateObject).message("type \"{s}\" already exists", .{name.slice()}).raise();
+                return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()})
+                    .hint("Create the type as a shell type, then create its I/O functions, then do a full CREATE TYPE.", .{}).raise();
+            }
+            const index = shell_index.?;
+            const shell = &self.catalog_objects.items[index];
+            if (!self.privilegedRole(snap) and !self.catalog_objects.memberOf(self.session.role, shell.owner, true, snap)) return self.denied("must be owner of type {s}", .{name.slice()});
+            const type_oid = shell.oid;
+            var attributes: [CO.base_attribute_capacity]CO.BaseAttribute = undefined;
+            const count = try CO.baseAttributes(source, create.body, &attributes);
+            var chosen: [base_attribute_names.len]?usize = @splat(null);
+            for (attributes[0..count], 0..) |*attribute, position| {
+                const raw = source[attribute.name.start..][0..attribute.name.len];
+                const slot_index = if (attribute.quoted) null else for (base_attribute_names, 0..) |known, at| {
+                    if (types.keyword(raw, known)) break at;
+                } else null;
+                const at = slot_index orelse {
+                    self.notice(.warning).state("42601").at(attribute.name.start - @intFromBool(attribute.quoted)).message("type attribute \"{s}\" not recognized", .{raw}).send();
+                    continue;
+                };
+                // analyse is analyze.
+                const kept = if (at == 9) 8 else at;
+                if (chosen[kept] != null) return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(attribute.name.start).raise();
+                chosen[kept] = position;
+            }
+            var info: CO.BaseInfo = .{ .len = -1, .alignment = 'i', .storage = 'p' };
+            var buffer: [256]u8 = undefined;
+            if (chosen[0]) |position| {
+                const attribute = &attributes[position];
+                const text = source[attribute.value.start..][0..attribute.value.len];
+                const like = types.typeByName(text) orelse {
+                    const named = attributeName(text) catch return error.Syntax;
+                    return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{named.name.slice()}).position(attribute.value.start).raise();
+                };
+                const like_info = types.typeInfo(like);
+                info.len = like_info.len;
+                info.byval = switch (like) {
+                    .smallint, .integer32, .integer, .real, .double, .boolean, .oid, .xid, .date, .time, .timestamp, .timestamptz, .money, .pg_internal_char, .pg_lsn, .xid8, .regtype, .regproc => true,
+                    else => false,
+                };
+                info.alignment = like_info.alignment;
+                if (like == .smallint) info.alignment = 's';
+                if (like == .boolean or like == .pg_internal_char or like == .name or like == .uuid) info.alignment = 'c';
+                info.storage = types.typeStorage(like);
+            }
+            if (chosen[1]) |position| {
+                const attribute = &attributes[position];
+                const text = source[attribute.value.start..][0..attribute.value.len];
+                if (types.keyword(text, "variable")) {
+                    info.len = -1;
+                } else {
+                    info.len = std.fmt.parseInt(i16, text, 10) catch return self.raiseWith(error.Syntax).message("invalid argument for {s}: \"{s}\"", .{ "internallength", text }).raise();
+                }
+            }
+            if (chosen[11]) |position| {
+                const text = attributeString(source, &attributes[position], &buffer);
+                if (text.len == 0 or text[0] < 32 or text[0] > 126) return self.raiseWith(error.InvalidParameterValue).message("invalid type category \"{s}\": must be simple ASCII", .{text}).raise();
+                info.category = text[0];
+            }
+            if (chosen[12]) |position| info.preferred = try self.attributeBoolean(source, &attributes[position], "preferred");
+            if (chosen[13]) |position| {
+                const text = attributeString(source, &attributes[position], &buffer);
+                if (text.len != 0) info.delimiter = text[0];
+            }
+            if (chosen[14]) |position| {
+                const attribute = &attributes[position];
+                const text = source[attribute.value.start..][0..attribute.value.len];
+                const element = types.typeByName(text) orelse return error.UnsupportedStatement;
+                info.element = types.typeOid(element);
+            }
+            var default_text: []const u8 = "";
+            var default_buffer: [128]u8 = undefined;
+            if (chosen[15]) |position| default_text = attributeString(source, &attributes[position], &default_buffer);
+            if (chosen[16]) |position| info.byval = try self.attributeBoolean(source, &attributes[position], "passedbyvalue");
+            if (chosen[17]) |position| {
+                const text = attributeString(source, &attributes[position], &buffer);
+                info.alignment = for ([_]struct { []const u8, u8 }{
+                    .{ "double", 'd' }, .{ "float8", 'd' }, .{ "pg_catalog.float8", 'd' },
+                    .{ "int4", 'i' },   .{ "pg_catalog.int4", 'i' }, .{ "integer", 'i' },
+                    .{ "int2", 's' },   .{ "pg_catalog.int2", 's' }, .{ "smallint", 's' },
+                    .{ "char", 'c' },   .{ "pg_catalog.bpchar", 'c' },
+                }) |pair| {
+                    if (types.keyword(text, pair[0])) break pair[1];
+                } else return self.raiseWith(error.InvalidParameterValue).message("alignment \"{s}\" not recognized", .{text}).raise();
+            }
+            if (chosen[18]) |position| {
+                const text = attributeString(source, &attributes[position], &buffer);
+                info.storage = for ([_]struct { []const u8, u8 }{ .{ "plain", 'p' }, .{ "external", 'e' }, .{ "extended", 'x' }, .{ "main", 'm' } }) |pair| {
+                    if (types.keyword(text, pair[0])) break pair[1];
+                } else return self.raiseWith(error.InvalidParameterValue).message("storage \"{s}\" not recognized", .{text}).raise();
+            }
+            if (chosen[19]) |position| info.collatable = try self.attributeBoolean(source, &attributes[position], "collatable");
+            const input_at = chosen[2] orelse return self.raiseWith(error.InvalidObjectDefinition).message("type input function must be specified", .{}).raise();
+            const output_at = chosen[3] orelse return self.raiseWith(error.InvalidObjectDefinition).message("type output function must be specified", .{}).raise();
+            if (chosen[6] == null and chosen[7] != null) return self.raiseWith(error.InvalidObjectDefinition).message("type modifier output function is useless without a type modifier input function", .{}).raise();
+            var type_name_buffer: [type_text_bytes]u8 = undefined;
+            const type_name = self.typeText(type_oid, name.slice(), &type_name_buffer);
+            // findTypeInputFunction: (cstring), else (cstring, oid, int4).
+            const input_name = try attributeName(source[attributes[input_at].value.start..][0..attributes[input_at].value.len]);
+            const input_index = (try self.baseSupportRoutine(&input_name, &.{cstring_oid}, snap)) orelse
+                (try self.baseSupportRoutine(&input_name, &.{ cstring_oid, types.typeOid(.oid), types.typeOid(.integer32) }, snap)) orelse {
+                if (!input_name.has_schema and builtinInputName(input_name.name.slice()))
+                    return self.raiseWith(error.InvalidObjectDefinition).message("type input function {s} must return type {s}", .{ input_name.name.slice(), type_name }).raise();
+                return self.raiseWith(error.UndefinedFunction).message("function {s}(cstring) does not exist", .{input_name.name.slice()}).raise();
+            };
+            const input = &self.objects.routines[input_index];
+            if (input.return_oid != type_oid) return self.raiseWith(error.InvalidObjectDefinition).message("type input function {s} must return type {s}", .{ input.name.slice(), type_name }).raise();
+            const output_name = try attributeName(source[attributes[output_at].value.start..][0..attributes[output_at].value.len]);
+            const output_index = (try self.baseSupportRoutine(&output_name, &.{type_oid}, snap)) orelse
+                return self.raiseWith(error.UndefinedFunction).message("function {s}({s}) does not exist", .{ output_name.name.slice(), type_name }).raise();
+            const output = &self.objects.routines[output_index];
+            if (output.return_oid != cstring_oid) return self.raiseWith(error.InvalidObjectDefinition).message("type output function {s} must return type cstring", .{output.name.slice()}).raise();
+            info.input = input.oid;
+            info.output = output.oid;
+            if (chosen[4]) |position| {
+                const receive_name = try attributeName(source[attributes[position].value.start..][0..attributes[position].value.len]);
+                const receive_index = (try self.baseSupportRoutine(&receive_name, &.{2281}, snap)) orelse
+                    (try self.baseSupportRoutine(&receive_name, &.{ 2281, types.typeOid(.oid), types.typeOid(.integer32) }, snap)) orelse
+                    return self.raiseWith(error.UndefinedFunction).message("function {s}(internal) does not exist", .{receive_name.name.slice()}).raise();
+                info.receive = self.objects.routines[receive_index].oid;
+            }
+            if (chosen[6]) |position| info.typmod_in = try self.baseOptionalSupport(source, &attributes[position], 6, type_oid, snap);
+            if (chosen[7]) |position| info.typmod_out = try self.baseOptionalSupport(source, &attributes[position], 7, type_oid, snap);
+            if (chosen[8]) |position| info.analyze = try self.baseOptionalSupport(source, &attributes[position], 8, type_oid, snap);
+            if (chosen[10]) |position| info.subscript = try self.baseOptionalSupport(source, &attributes[position], 10, type_oid, snap);
+            if (chosen[5]) |position| {
+                const send_name = try attributeName(source[attributes[position].value.start..][0..attributes[position].value.len]);
+                const send_index = (try self.baseSupportRoutine(&send_name, &.{type_oid}, snap)) orelse
+                    return self.raiseWith(error.UndefinedFunction).message("function {s}({s}) does not exist", .{ send_name.name.slice(), type_name }).raise();
+                info.send = self.objects.routines[send_index].oid;
+            }
+            // The representation the internal I/O functions agree on.
+            if (input.language != R.internal_language or output.language != R.internal_language) return error.UnsupportedStatement;
+            const repr = internalRepr(input.body.slice()) orelse return error.UnsupportedStatement;
+            if (internalRepr(output.body.slice()) != repr) return error.UnsupportedStatement;
+            info.repr = repr;
+            if (info.byval and info.len != 1 and info.len != 2 and info.len != 4 and info.len != 8)
+                return self.raiseWith(error.InvalidObjectDefinition).message("internal size {d} is invalid for passed-by-value type", .{info.len}).raise();
+            if (info.len != -1 and info.storage != 'p') return self.raiseWith(error.InvalidObjectDefinition).message("fixed-size types must have storage PLAIN", .{}).raise();
+            var next = shell.*;
+            // The shell's text is its array type's name (createUserTypeIn).
+            if (next.split == 0) next.split = next.text_len;
+            if (CO.base_info_bytes + default_text.len > O.text_capacity - next.split) return error.TextCapacity;
+            next.flags |= CO.base_type_defined;
+            next.text_len = next.split;
+            CO.encodeBaseInfo(info, next.text[next.split..][0..CO.base_info_bytes]);
+            next.text_len += CO.base_info_bytes;
+            @memcpy(next.text[next.text_len..][0..default_text.len], default_text);
+            next.text_len += @intCast(default_text.len);
+            try self.reserveWrites(slot, 2);
+            self.objectDelete(slot, index, snap);
+            _ = try self.objectInsert(slot, &next, false, snap);
+        }
+
         /// CREATE TYPE name AS RANGE (...) (range types lane, after
         /// DefineRange): the range type, its array type, its multirange
         /// type (MULTIRANGE_TYPE_NAME, else the name with its first `range`
@@ -11191,6 +11577,7 @@ pub fn Database(comptime config: Config) type {
             const namespace = try self.typeNamespace(source, change.name, snap);
             const wanted = objectName(source, change.name.name);
             if (self.catalog_objects.pendingUserTypeName(namespace, wanted.slice(), snap)) |other| return self.objectPark(slot, other);
+            if (change.form == .set_options) return self.alterBaseType(slot, source, change, snap);
             if (self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) != null or
                 self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) != null) return self.alterEnumOrDomain(slot, source, change, snap);
             // A composite type has no values (42809).
@@ -11244,7 +11631,7 @@ pub fn Database(comptime config: Config) type {
                     next.target = destination;
                 },
                 .attributes => try self.alterAttributes(source, change, &next, snap),
-                .add_value, .rename_value => return error.WrongObjectType,
+                .add_value, .rename_value, .set_options => return error.WrongObjectType,
             }
             try self.reserveWrites(slot, 2);
             self.objectDelete(slot, index, snap);
@@ -11537,21 +11924,43 @@ pub fn Database(comptime config: Config) type {
 
         fn castTypeOid(self: *const Self, arg: *const R.Arg, snap: Snapshot) Error!u32 {
             if (!arg.user_type.named()) return arg.oid;
-            return (try self.dependedCompositeOid(&arg.user_type, snap)) orelse error.UndefinedObject;
+            // A domain, enum or base type (round 4, ddl lane), else a
+            // composite type.
+            return (try self.signatureUserOid(&arg.user_type, snap, true)) orelse error.UndefinedObject;
         }
 
         /// Whether the session's role owns type `oid` (built-in types: the
         /// bootstrap superuser).
         fn ownsType(self: *const Self, oid: u32, snap: Snapshot) bool {
-            const index = self.catalog_objects.byOid(.composite_type, oid, snap) orelse return false;
-            return self.catalog_objects.memberOf(self.session.role, self.catalog_objects.items[index].owner, true, snap);
+            for ([_]CO.Kind{ .composite_type, .domain, .enum_type, .base_type, .range_type }) |kind| {
+                const index = self.catalog_objects.byOid(kind, oid, snap) orelse continue;
+                return self.catalog_objects.memberOf(self.session.role, self.catalog_objects.items[index].owner, true, snap);
+            }
+            return false;
+        }
+
+        /// typlen and typalign of a built-in or user base type (null for
+        /// other types): what binary coercion needs to agree on.
+        fn typeLayout(self: *const Self, oid: u32, snap: Snapshot) ?struct { len: i16, alignment: u8 } {
+            if (types.typeFromOid(oid)) |data_type| {
+                const info = types.typeInfo(data_type);
+                const alignment: u8 = switch (data_type) {
+                    .smallint => 's',
+                    .boolean, .pg_internal_char, .name, .uuid => 'c',
+                    else => info.alignment,
+                };
+                return .{ .len = info.len, .alignment = alignment };
+            }
+            const index = self.catalog_objects.byOid(.base_type, oid, snap) orelse return null;
+            const info = self.catalog_objects.items[index].baseInfo() orelse return null;
+            return .{ .len = info.len, .alignment = info.alignment };
         }
 
         /// has_type_privilege(role, oid, 'USAGE') (privileges lane): a user
         /// type's ACL, PUBLIC USAGE until it is materialized; built-in
         /// types grant USAGE to PUBLIC.
         fn typeUsable(self: *const Self, oid: u32, role: u32, snap: Snapshot) bool {
-            for ([_]CO.Kind{ .composite_type, .domain, .enum_type, .range_type, .multirange_type }) |kind| {
+            for ([_]CO.Kind{ .composite_type, .domain, .enum_type, .range_type, .multirange_type, .base_type }) |kind| {
                 const index = self.catalog_objects.byOid(kind, oid, snap) orelse continue;
                 const owner = self.catalog_objects.items[index].owner;
                 return self.catalog_objects.objectPrivilegeMask(.type_acl, oid, owner, role, CO.priv_usage, snap) & CO.priv_usage != 0;
@@ -11599,6 +12008,14 @@ pub fn Database(comptime config: Config) type {
             return value_module.castable(a, b, .explicit);
         }
 
+        /// IsBinaryCoercible's pg_cast step: an implicit WITHOUT FUNCTION
+        /// cast from `from` to `to` (round 4, ddl lane).
+        fn binaryCoercible(self: *const Self, from: u32, to: u32, snap: Snapshot) bool {
+            const index = self.objects.findCast(from, to, snap) orelse return false;
+            const cast = &self.objects.casts[index];
+            return cast.method == 'b' and cast.context == 'i';
+        }
+
         /// CREATE CAST (PostgreSQL's CreateCast checks): types exist and
         /// differ (42P17), no pseudo-type (42809), the caller owns one of
         /// them (42501), no cast exists yet (42710); WITH FUNCTION names a
@@ -11621,10 +12038,12 @@ pub fn Database(comptime config: Config) type {
                     const routine = &self.objects.routines[index];
                     if (routine.kind != 'f') return error.InvalidObjectDefinition;
                     if (routine.arg_count < 1 or routine.arg_count > 3) return error.InvalidObjectDefinition;
-                    if (routine.arg_oids[0] != source) return error.InvalidObjectDefinition;
+                    // Match or be binary-coercible (IsBinaryCoercible: an
+                    // implicit WITHOUT FUNCTION pg_cast entry; round 4).
+                    if (routine.arg_oids[0] != source and !self.binaryCoercible(source, routine.arg_oids[0], snap)) return error.InvalidObjectDefinition;
                     if (routine.arg_count > 1 and routine.arg_oids[1] != types.typeOid(.integer32)) return error.InvalidObjectDefinition;
                     if (routine.arg_count > 2 and routine.arg_oids[2] != types.typeOid(.boolean)) return error.InvalidObjectDefinition;
-                    if (routine.return_oid != destination) return error.InvalidObjectDefinition;
+                    if (routine.return_oid != destination and !self.binaryCoercible(routine.return_oid, destination, snap)) return error.InvalidObjectDefinition;
                     if (routine.retset) return error.InvalidObjectDefinition;
                     cast.function = routine.oid;
                 },
@@ -11632,12 +12051,18 @@ pub fn Database(comptime config: Config) type {
                     // Binary coercion: superuser only, never composite types,
                     // and here only between types of one representation.
                     if (!self.privilegedRole(snap)) return error.InsufficientPrivilege;
-                    const from = types.typeFromOid(source) orelse return error.InvalidObjectDefinition;
-                    const to = types.typeFromOid(destination) orelse return error.InvalidObjectDefinition;
-                    const left = types.typeInfo(from);
-                    const right = types.typeInfo(to);
+                    const left = self.typeLayout(source, snap) orelse return error.InvalidObjectDefinition;
+                    const right = self.typeLayout(destination, snap) orelse return error.InvalidObjectDefinition;
                     if (left.len != right.len or left.alignment != right.alignment) return error.InvalidObjectDefinition;
-                    if (V.cellTag(from) != V.cellTag(to)) return error.UnsupportedStatement;
+                    // Built-in types of one representation, or a user base
+                    // type over one (its bits reinterpreted; ddl lane).
+                    const from_base = self.catalog_objects.byOid(.base_type, source, snap) != null;
+                    const to_base = self.catalog_objects.byOid(.base_type, destination, snap) != null;
+                    if (!from_base and !to_base) {
+                        const from = types.typeFromOid(source) orelse return error.InvalidObjectDefinition;
+                        const to = types.typeFromOid(destination) orelse return error.InvalidObjectDefinition;
+                        if (V.cellTag(from) != V.cellTag(to)) return error.UnsupportedStatement;
+                    }
                 },
                 else => {},
             }
@@ -13169,7 +13594,8 @@ pub fn Database(comptime config: Config) type {
                 const index = self.catalog_objects.byName(.domain, namespace, wanted.slice(), snap) orelse
                     self.catalog_objects.byName(.enum_type, namespace, wanted.slice(), snap) orelse
                     self.catalog_objects.byName(.composite_type, namespace, wanted.slice(), snap) orelse
-                    self.catalog_objects.byName(.range_type, namespace, wanted.slice(), snap) orelse {
+                    self.catalog_objects.byName(.range_type, namespace, wanted.slice(), snap) orelse
+                    self.catalog_objects.byName(.base_type, namespace, wanted.slice(), snap) orelse {
                     // A multirange type goes with its range type (2BP01).
                     if (!domain_only) if (self.catalog_objects.byName(.multirange_type, namespace, wanted.slice(), snap)) |multirange_index| {
                         var buffer: [type_text_bytes]u8 = undefined;
@@ -13253,11 +13679,15 @@ pub fn Database(comptime config: Config) type {
             if (routines != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
             const columns = self.typedColumns(&doomed);
             if (columns != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
+            // Casts from or to a doomed base type (round 4, ddl lane).
+            const base_casts = self.baseTypeCasts(&doomed, snap);
+            if (base_casts != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
             // Typed tables of a doomed composite type (tableddl lane).
             const typed_tables = self.typedTablesOf(&doomed, snap);
             if (typed_tables != 0 and !drop.cascade) return self.dropTypesRestricted(&named, snap);
             if (drop.cascade) self.noteTypeCascade(&named, snap);
             if (routines != 0) try self.dropTypedRoutines(slot, &doomed, snap);
+            if (base_casts != 0) try self.dropBaseTypeCasts(slot, &doomed, snap);
             if (typed_tables != 0) try self.dropTypedTables(slot, &doomed);
             if (columns != 0) {
                 try self.dropTypedColumns(slot, &doomed, snap);
@@ -13269,6 +13699,34 @@ pub fn Database(comptime config: Config) type {
             // Their constraints and USAGE grants go with them.
             iterator = doomed.iterator(.{});
             while (iterator.next()) |index| try self.dropObjectsOf(slot, self.catalog_objects.items[index].oid, after);
+        }
+
+        /// Whether a cast names a doomed base type (or its array type).
+        fn castNamesDoomedBase(self: *const Self, cast: *const RC.Cast, doomed: *const std.StaticBitSet(O.capacity)) bool {
+            var iterator = doomed.iterator(.{});
+            while (iterator.next()) |index| {
+                const object = &self.catalog_objects.items[index];
+                if (object.kind != .base_type) continue;
+                for ([_]u32{ object.oid, object.oid + 1 }) |oid| if (cast.source == oid or cast.target == oid) return true;
+            }
+            return false;
+        }
+
+        fn baseTypeCasts(self: *const Self, doomed: *const std.StaticBitSet(O.capacity), snap: Snapshot) usize {
+            var count: usize = 0;
+            for (self.objects.casts[0..self.objects.casts_end]) |*cast| {
+                if (cast.live and cast.stamp.visible(snap) and self.castNamesDoomedBase(cast, doomed)) count += 1;
+            }
+            return count;
+        }
+
+        /// DROP TYPE ... CASCADE: the casts of a doomed base type go (those
+        /// a dropped routine took are gone already).
+        noinline fn dropBaseTypeCasts(self: *Self, slot: u16, doomed: *const std.StaticBitSet(O.capacity), snap: Snapshot) Error!void {
+            for (self.objects.casts[0..self.objects.casts_end], 0..) |*cast, index| {
+                if (!cast.live or !cast.stamp.visible(snap) or ownDropped(&cast.stamp, snap) or !self.castNamesDoomedBase(cast, doomed)) continue;
+                try self.dropObject(slot, .cast, index, snap);
+            }
         }
 
         /// The multirange types of the doomed range types join them.
@@ -13287,6 +13745,8 @@ pub fn Database(comptime config: Config) type {
             if (column.typmod <= 0) return 0;
             // A user range or multirange column (range types lane).
             if (types.userRangeValue(types.elementData(column.data_type) orelse column.data_type)) return types.userRangeOid(column.data_type, column.typmod);
+            // A user base type column (round 4, ddl lane).
+            if (types.userBaseType(types.typeOfData(column.data_type))) return types.userBaseOid(column.data_type, column.typmod);
             const element = column.data_type == .enum_value or column.data_type == .record;
             const array = types.elementData(column.data_type) == .enum_value or types.elementData(column.data_type) == .record;
             if (!element and !array) return 0;
@@ -13308,7 +13768,7 @@ pub fn Database(comptime config: Config) type {
             var last: u32 = 0;
             while (true) {
                 var key: u32 = std.math.maxInt(u32);
-                var kind: enum { none, array_type, domain, table, typed_table, routine } = .none;
+                var kind: enum { none, array_type, domain, table, typed_table, routine, cast } = .none;
                 var at: usize = 0;
                 if (!array and oid +% 1 > last and oid +% 1 < key) {
                     key = oid +% 1;
@@ -13347,6 +13807,14 @@ pub fn Database(comptime config: Config) type {
                     kind = .routine;
                     at = index;
                 }
+                // Casts from or to the type (round 4, ddl lane).
+                for (self.objects.casts[0..self.objects.casts_end], 0..) |*cast, index| {
+                    if (!cast.live or !cast.stamp.visible(snap) or cast.oid <= last or cast.oid >= key) continue;
+                    if (cast.source != oid and cast.target != oid) continue;
+                    key = cast.oid;
+                    kind = .cast;
+                    at = index;
+                }
                 last = key;
                 const type_name = self.typeText(oid, "", &other);
                 switch (kind) {
@@ -13375,6 +13843,21 @@ pub fn Database(comptime config: Config) type {
                             .restrict => {
                                 if (lines.* != 0) self.messages.append(.detail, "\n");
                                 self.messages.appendPrint(.detail, "function {s} depends on type {s}", .{ signature[0..writer.len], type_name });
+                            },
+                        }
+                        lines.* += 1;
+                    },
+                    .cast => {
+                        const cast = &self.objects.casts[at];
+                        var from: [type_text_bytes]u8 = undefined;
+                        var to: [type_text_bytes]u8 = undefined;
+                        const from_len = self.castTypeText(cast.source, &from);
+                        const to_len = self.castTypeText(cast.target, &to);
+                        switch (mode) {
+                            .cascade => self.noteCascade("cast from {s} to {s}", .{ from[0..from_len], to[0..to_len] }),
+                            .restrict => {
+                                if (lines.* != 0) self.messages.append(.detail, "\n");
+                                self.messages.appendPrint(.detail, "cast from {s} to {s} depends on type {s}", .{ from[0..from_len], to[0..to_len], type_name });
                             },
                         }
                         lines.* += 1;
@@ -13430,6 +13913,46 @@ pub fn Database(comptime config: Config) type {
             return error.DependentObjects;
         }
 
+        /// The base types whose support function routine `routine` is
+        /// (pg_depend 'n' from the type, round 4, ddl lane): 2BP01 naming
+        /// the type and the type's other dependent routines (OID order);
+        /// CASCADE (dropping the type too) stays open.
+        fn routineBaseTypes(self: *Self, routine: *const RC.Routine, cascade: bool, snap: Snapshot) Error!void {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .base_type or !O.visible(o, snap)) continue;
+                const info = o.baseInfo() orelse continue;
+                const uses = for ([_]u32{ info.input, info.output, info.receive, info.send, info.typmod_in, info.typmod_out, info.analyze, info.subscript }) |support| {
+                    if (support != 0 and support == routine.oid) break true;
+                } else false;
+                if (!uses) continue;
+                if (cascade) return error.UnsupportedStatement;
+                var text: [2 * type_text_bytes]u8 = undefined;
+                var buffer: [type_text_bytes]u8 = undefined;
+                const type_name = self.typeText(o.oid, o.name.slice(), &buffer);
+                _ = self.raiseWith(error.DependentObjects).message("cannot drop function {s} because other objects depend on it", .{self.procedureText(routine, &text)})
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{});
+                self.messages.appendPrint(.detail, "type {s} depends on function {s}", .{ type_name, self.procedureText(routine, &text) });
+                var last: u32 = 0;
+                while (true) {
+                    var key: u32 = std.math.maxInt(u32);
+                    var at: ?usize = null;
+                    for (self.objects.routines[0..self.objects.routines_end], 0..) |*other, index| {
+                        if (!other.live or !other.stamp.visible(snap) or other.oid == routine.oid or other.oid <= last or other.oid >= key) continue;
+                        if (!routineNamesType(other, o.oid)) continue;
+                        key = other.oid;
+                        at = index;
+                    }
+                    const index = at orelse break;
+                    last = key;
+                    var signature: [2 * type_text_bytes]u8 = undefined;
+                    var writer: ContextWriter = .{ .out = &signature };
+                    self.writeRoutineSignature(&writer, index);
+                    self.messages.appendPrint(.detail, "\nfunction {s} depends on type {s}", .{ signature[0..writer.len], type_name });
+                }
+                return error.DependentObjects;
+            }
+        }
+
         /// Whether routine `routine` names user type `oid` (an argument, OUT
         /// parameter or the result).
         fn routineNamesType(routine: *const RC.Routine, oid: u32) bool {
@@ -13445,7 +13968,7 @@ pub fn Database(comptime config: Config) type {
             var iterator = doomed.iterator(.{});
             while (iterator.next()) |index| {
                 const object = &self.catalog_objects.items[index];
-                if (object.kind != .domain and object.kind != .enum_type and object.kind != .composite_type) continue;
+                if (object.kind != .domain and object.kind != .enum_type and object.kind != .composite_type and object.kind != .base_type) continue;
                 if (routineNamesType(routine, object.oid) or routineNamesType(routine, object.oid +% 1)) return true;
             }
             return false;
@@ -13634,7 +14157,7 @@ pub fn Database(comptime config: Config) type {
         fn userTypeIn(self: *const Self, namespace: u32, name: []const u8, snap: Snapshot) ?usize {
             return self.catalog_objects.byName(.domain, namespace, name, snap) orelse self.catalog_objects.byName(.enum_type, namespace, name, snap) orelse
                 self.catalog_objects.byName(.composite_type, namespace, name, snap) orelse self.catalog_objects.byName(.range_type, namespace, name, snap) orelse
-                self.catalog_objects.byName(.multirange_type, namespace, name, snap);
+                self.catalog_objects.byName(.multirange_type, namespace, name, snap) orelse self.catalog_objects.byName(.base_type, namespace, name, snap);
         }
 
         /// PostgreSQL's makeObjectName for a domain constraint:
@@ -13849,6 +14372,16 @@ pub fn Database(comptime config: Config) type {
         /// Domain `oid`'s DEFAULT (a domain without its own copies its base
         /// domain's at creation) into `out`; false when it has none.
         noinline fn domainDefaultValue(self: *Self, oid: u32, out: *Cell, snap: Snapshot) Error!bool {
+            // A base type's typdefault, read by its input function (round 4,
+            // ddl lane).
+            if (self.catalog_objects.byOid(.base_type, oid, snap)) |base_index| {
+                const object = &self.catalog_objects.items[base_index];
+                const info = object.baseInfo() orelse return false;
+                const text = object.baseDefault();
+                if (text.len == 0) return false;
+                out.* = try Io.parse(types.typeOfData(info.repr), -1, text, &self.session);
+                return true;
+            }
             const index = self.catalog_objects.byOid(.domain, oid, snap) orelse return false;
             const object = &self.catalog_objects.items[index];
             const text = object.domainDefault();
@@ -14516,6 +15049,16 @@ pub fn Database(comptime config: Config) type {
                     result.column_typmods[column] = -1;
                     continue;
                 }
+                // A user base type column reports its type (round 4, ddl lane).
+                if (types.userBaseType(types.typeOfData(data_type)) and result.column_typmods[column] > 0) {
+                    if (!result.has_nominal_types) {
+                        @memset(result.nominal_types[0..result.column_count], .{});
+                        result.has_nominal_types = true;
+                    }
+                    result.nominal_types[column] = .{ .oid = types.userBaseOid(data_type, result.column_typmods[column]), .len = types.typeInfo(data_type).len };
+                    result.column_typmods[column] = -1;
+                    continue;
+                }
                 const scalar = data_type == .enum_value;
                 if (!scalar and types.elementData(data_type) != .enum_value) continue;
                 var type_oid: u32 = if (result.column_typmods[column] > 0) @intCast(result.column_typmods[column]) else 0;
@@ -14595,7 +15138,7 @@ pub fn Database(comptime config: Config) type {
             object.used = false;
             var old_owner: u32 = 0;
             switch (change.form) {
-                .attributes => unreachable,
+                .attributes, .set_options => unreachable,
                 .add_value => {
                     var label_buffer: [CO.enum_label_bytes + 1]u8 = undefined;
                     const label = try self.enumLabelChecked(source, change.label, &label_buffer);
@@ -15808,9 +16351,9 @@ pub fn Database(comptime config: Config) type {
                     const raw = source[create.for_type.start..][0..create.for_type.len];
                     if (raw.len > type_buffer.len) return error.NameCapacity;
                     const lowered = std.ascii.lowerString(&type_buffer, raw);
-                    const data_type = types.typeByCatalogName(lowered) orelse
+                    // A built-in type, else a user type (round 4: base types).
+                    object.flags = if (types.typeByCatalogName(lowered)) |data_type| types.typeOid(data_type) else (try self.namedTypeOid(raw)) orelse
                         return self.raiseWith(error.UndefinedObject).message("type \"{s}\" does not exist", .{raw}).raise();
-                    object.flags = types.typeOid(data_type);
                     object.grant_flags = @intFromBool(create.is_default);
                     if (create.family) |family_name| {
                         const family = (try self.findDdlObject(source, .opfamily, family_name, object.grantee, latest)) orelse {
@@ -16035,22 +16578,103 @@ pub fn Database(comptime config: Config) type {
 
         /// DROP SCHEMA ... CASCADE: the NOTICE lines of its lane objects
         /// (by kind, then creation order; classes go with their families).
-        fn noteDdlCascade(self: *Self, namespace: u32, snap: Snapshot) void {
-            const order = [_]CO.Kind{ .conversion, .opfamily, .ts_dict, .ts_config, .ts_template, .ts_parser };
-            for (order) |kind| {
-                var last: u32 = 0;
-                while (true) {
-                    var next: ?usize = null;
-                    for (&self.catalog_objects.items, 0..) |*o, index| {
-                        if (o.kind != kind or o.target != namespace or !O.visible(o, snap) or o.oid <= last) continue;
-                        if (next == null or o.oid < self.catalog_objects.items[next.?].oid) next = index;
+        /// DROP SCHEMA ... CASCADE's `drop cascades to` lines: its tables,
+        /// views and sequences (not one a column owns), routines, types,
+        /// collations, operator families, text search objects and
+        /// conversions, in OID order (pg_depend's order on the namespace).
+        fn noteSchemaMembers(self: *Self, namespace: u32, relations: []const K.Found, snap: Snapshot) void {
+            const ddl_kinds = [_]CO.Kind{ .conversion, .opfamily, .ts_dict, .ts_config, .ts_template, .ts_parser };
+            const type_kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .base_type };
+            const Next = union(enum) { none, relation: K.Found, routine: usize, object: usize };
+            var last: u32 = 0;
+            while (true) {
+                var next: Next = .none;
+                var next_oid: u32 = std.math.maxInt(u32);
+                for (relations) |found| {
+                    const oid = if (found.kind == 'S') blk: {
+                        const seq = &self.seqs[found.slot];
+                        if (seq.namespace != namespace or seq.owner != 0) continue;
+                        break :blk seq.oid;
+                    } else blk: {
+                        const table = &self.tables[found.slot];
+                        if (table.namespace != namespace or table.pending_drop) continue;
+                        break :blk table.oid;
+                    };
+                    if (oid > last and oid < next_oid) {
+                        next = .{ .relation = found };
+                        next_oid = oid;
                     }
-                    const index = next orelse break;
-                    last = self.catalog_objects.items[index].oid;
-                    var buffer: [3 * config.name_bytes + 64]u8 = undefined;
-                    self.noteCascade("{s}", .{self.ddlDescription(&self.catalog_objects.items[index], &buffer)});
                 }
+                for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
+                    if (!routine.live or routine.namespace != namespace or !routine.stamp.visible(snap)) continue;
+                    if (routine.oid > last and routine.oid < next_oid) {
+                        next = .{ .routine = index };
+                        next_oid = routine.oid;
+                    }
+                }
+                for (&self.catalog_objects.items, 0..) |*o, index| {
+                    if (o.target != namespace or !O.visible(o, snap) or o.oid <= last or o.oid >= next_oid) continue;
+                    const listed = std.mem.indexOfScalar(CO.Kind, &ddl_kinds, o.kind) != null or std.mem.indexOfScalar(CO.Kind, &type_kinds, o.kind) != null or o.kind == .collation;
+                    if (!listed) continue;
+                    next = .{ .object = index };
+                    next_oid = o.oid;
+                }
+                switch (next) {
+                    .none => return,
+                    .relation => |found| if (found.kind == 'S') {
+                        const seq = &self.seqs[found.slot];
+                        self.noteCascade("sequence {s}.{s}", .{ self.namespaceName(namespace), seq.name.slice() });
+                    } else self.noteCascade("{f}", .{self.relationLabel(&self.tables[found.slot])}),
+                    .routine => |index| {
+                        var signature: [2 * type_text_bytes]u8 = undefined;
+                        var writer: ContextWriter = .{ .out = &signature };
+                        self.writeRoutineSignature(&writer, index);
+                        const noun: []const u8 = if (self.objects.routines[index].kind == 'p') "procedure" else "function";
+                        self.noteCascade("{s} {s}", .{ noun, signature[0..writer.len] });
+                    },
+                    .object => |index| {
+                        const o = &self.catalog_objects.items[index];
+                        if (std.mem.indexOfScalar(CO.Kind, &ddl_kinds, o.kind) != null) {
+                            var buffer: [3 * config.name_bytes + 64]u8 = undefined;
+                            self.noteCascade("{s}", .{self.ddlDescription(o, &buffer)});
+                        } else {
+                            const noun: []const u8 = if (o.kind == .collation) "collation" else "type";
+                            if (self.namespaceOnPath(namespace)) self.noteCascade("{s} {s}", .{ noun, o.name.slice() }) else self.noteCascade("{s} {s}.{s}", .{ noun, self.namespaceName(namespace), o.name.slice() });
+                        }
+                    },
+                }
+                last = next_oid;
             }
+        }
+
+        /// Drops the `drop cascades to` lines written after `members_used`
+        /// that repeat one of the lines from `noted_used` to it (a member
+        /// the schema's own list already named).
+        fn dropRepeatedCascade(self: *Self, noted_used: usize, members_used: usize) void {
+            const bytes = &self.cascade_bytes;
+            if (members_used >= self.cascade_used or noted_used > members_used) return;
+            var write = members_used;
+            var read = members_used;
+            while (read < self.cascade_used) {
+                // A line after the first starts with its '\n' separator.
+                const start = read;
+                var end = read + 1;
+                while (end < self.cascade_used and bytes[end] != '\n') end += 1;
+                const line = std.mem.trimStart(u8, bytes[start..end], "\n");
+                read = end;
+                var repeated = false;
+                var lines = std.mem.splitScalar(u8, bytes[noted_used..members_used], '\n');
+                while (lines.next()) |earlier| {
+                    if (std.mem.eql(u8, earlier, line)) repeated = true;
+                }
+                if (repeated) {
+                    self.cascade_count -= 1;
+                    continue;
+                }
+                std.mem.copyForwards(u8, bytes[write..], bytes[start..end]);
+                write += end - start;
+            }
+            self.cascade_used = write;
         }
 
         /// Catalog rows of the lane objects (after the built-in ones).
@@ -17172,7 +17796,7 @@ pub fn Database(comptime config: Config) type {
             const Owned = struct {
                 fn has(db: *const Self, owners: []const u32, oid: u32, s: Snapshot) bool {
                     if (db.visibleTableSlot(oid, s) != null) return std.mem.indexOfScalar(u32, owners, db.catalog_objects.owner(oid, s)) != null;
-                    for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
+                    for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
                         if (db.catalog_objects.byOid(kind, oid, s)) |index| return std.mem.indexOfScalar(u32, owners, db.catalog_objects.items[index].owner) != null;
                     }
                     return false;
@@ -17334,7 +17958,7 @@ pub fn Database(comptime config: Config) type {
                         }
                     },
                     .type_acl => {
-                        for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
+                        for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
                             if (self.catalog_objects.byOid(kind, object_oid, s)) |type_index| {
                                 try self.grantType(slot, &grant, type_index, &roles, true, s);
                                 break;
@@ -18083,7 +18707,7 @@ pub fn Database(comptime config: Config) type {
         fn grantTypeTarget(self: *Self, source: []const u8, name: CO.Qualified, domain: bool, snap: Snapshot) Error!usize {
             const wanted = objectName(source, name.name);
             const namespace = try self.typeNamespace(source, name, snap);
-            for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
+            for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
                 const index = self.catalog_objects.byName(kind, namespace, wanted.slice(), snap) orelse continue;
                 if (domain and kind != .domain) return error.WrongObjectType;
                 return index;
@@ -20758,7 +21382,7 @@ pub fn Database(comptime config: Config) type {
                         .oid => |value| blk: {
                             if (value < 0 or value > 0xffff_ffff) return null;
                             const oid: u32 = @intCast(value);
-                            for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
+                            for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
                                 // An array type's OID follows its element's (oid 0
                                 // has none: no u32 underflow, RB-10).
                                 if (self.catalog_objects.byOid(kind, oid, snap) orelse if (oid != 0) self.catalog_objects.byOid(kind, oid - 1, snap) else null) |index| break :blk index;
@@ -20769,7 +21393,7 @@ pub fn Database(comptime config: Config) type {
                         .name => |name| blk: {
                             var path: [routine_path_capacity]u32 = undefined;
                             const count = self.routinePath(snap, &path);
-                            for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type }) |kind| {
+                            for (path[0..count]) |namespace| for ([_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type }) |kind| {
                                 if (self.catalog_objects.byName(kind, namespace, name, snap)) |index| break :blk index;
                             };
                             break :blk null;
@@ -20982,7 +21606,7 @@ pub fn Database(comptime config: Config) type {
         /// pg_catalog-qualified and user types schema-qualified.
         fn qualifiedTypeName(self: *Self, oid: u32, out: *CatalogTextWriter) Error!bool {
             var buffer: [type_text_bytes]u8 = undefined;
-            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
             var snap = self.seq_snap;
             snap.csn = @max(snap.csn, self.csn);
             for ([_]u32{ oid, oid -% 1 }, 0..) |candidate, array| {
@@ -21131,7 +21755,7 @@ pub fn Database(comptime config: Config) type {
                 1247 => {
                     var schema: []const u8 = "pg_catalog";
                     var typname: []const u8 = undefined;
-                    const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
+                    const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
                     const found = for ([_]u32{ oid, oid -% 1 }, 0..) |candidate, array| {
                         const hit = for (kinds) |kind| {
                             if (self.catalog_objects.byOid(kind, candidate, snap)) |index| break index;
@@ -21694,6 +22318,7 @@ pub fn Database(comptime config: Config) type {
                     if (routine.volatility == 'i') writer.add(" IMMUTABLE") else if (routine.volatility == 's') writer.add(" STABLE");
                     if (routine.strict) writer.add(" STRICT");
                     if (routine.security_definer) writer.add(" SECURITY DEFINER");
+                    if (routine.leakproof) writer.add(" LEAKPROOF");
                     if (routine.retset) writer.add(" ROWS 1000");
                     if (writer.len != options) {
                         // ROWS 1000 is the default for set-returning functions.
@@ -23301,7 +23926,7 @@ pub fn Database(comptime config: Config) type {
                 path[0] = (try self.tempQualifier(schema.slice())) orelse namespaceFor(&self.catalog, schema.slice(), snap) orelse return self.missingSchema(schema.slice());
                 count = 1;
             } else count = self.relationPath(snap, &path);
-            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
             for (path[0..count]) |namespace| {
                 for (kinds) |kind| {
                     if (self.catalog_objects.byName(kind, namespace, name.slice(), snap)) |index| return self.catalog_objects.items[index].oid;
@@ -23338,7 +23963,7 @@ pub fn Database(comptime config: Config) type {
             // committed catalog (and the statement's own changes).
             var snap = self.seq_snap;
             snap.csn = @max(snap.csn, self.csn);
-            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
             var name: []const u8 = undefined;
             var home: u32 = undefined;
             var array = false;
@@ -23524,7 +24149,7 @@ pub fn Database(comptime config: Config) type {
             if (types.typeFromOid(oid) != null or types.regtypeName(oid) != null) return true;
             for (catalog_module.builtin_pseudo_types) |pseudo| if (pseudo.oid == oid) return true;
             for (catalog_module.catalog_types) |info| if (info.oid == oid or info.array == oid) return true;
-            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type };
+            const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
             var array = false;
             const found = for (kinds) |kind| {
                 if (self.catalog_objects.byOid(kind, oid, self.seq_snap)) |index| break index;
@@ -24206,8 +24831,8 @@ pub fn Database(comptime config: Config) type {
             // (domains lane).
             const record_array = types.elementData(data_type) == .record;
             const enum_column = data_type == .enum_value or types.elementData(data_type) == .enum_value;
-            const range_column = types.userRangeValue(types.elementData(data_type) orelse data_type);
-            const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (range_column) types.userRangeOid(data_type, typmod) else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
+            const range_column = types.userRangeValue(types.elementData(data_type) orelse data_type) or types.userBaseType(types.typeOfData(data_type));
+            const type_oid: u32 = if (metadata.domain != 0) metadata.domain else if (types.userBaseType(types.typeOfData(data_type))) types.userBaseOid(data_type, typmod) else if (range_column) types.userRangeOid(data_type, typmod) else if (data_type == .record) types.recordTypeOid(typmod) else if (record_array) row_types.recordArrayTypeOid(typmod) else if (enum_column and typmod > 0)
                 @as(u32, @intCast(typmod)) + @intFromBool(data_type != .enum_value)
             else info.oid;
             const attribute_typmod: i32 = if (data_type == .record or record_array or metadata.domain != 0 or enum_column or range_column) -1 else typmod;
@@ -24807,6 +25432,12 @@ pub fn Database(comptime config: Config) type {
         /// One pg_type row: the producers' columns, then the I/O columns
         /// (U-06) from the type's kind, element and base type.
         fn typeRow(sink: *X.RowSink, cells: []const Cell) Error!void {
+            return typeRowIo(sink, cells, null);
+        }
+
+        /// A pg_type row with its support functions given (`given`, a user
+        /// base type's; round 4, ddl lane) or derived from its kind.
+        fn typeRowIo(sink: *X.RowSink, cells: []const Cell, given: ?catalog_module.TypeIo) Error!void {
             if (cells.len != catalog_module.pg_type_base_columns) return error.InternalError;
             var row: [catalog_module.pg_type_base_columns + 11]Cell = undefined;
             @memcpy(row[0..cells.len], cells);
@@ -24815,7 +25446,7 @@ pub fn Database(comptime config: Config) type {
             const element: u32 = if (cells[10] == .integer) @intCast(cells[10].integer) else 0;
             const base: u32 = if (cells[9] == .integer) @intCast(cells[9].integer) else 0;
             const length: i64 = if (cells[3] == .integer) cells[3].integer else -1;
-            var io: catalog_module.TypeIo = catalog_module.typeIo(oid) orelse switch (kind) {
+            var io: catalog_module.TypeIo = given orelse catalog_module.typeIo(oid) orelse switch (kind) {
                 'e' => catalog_module.enum_io,
                 'c' => catalog_module.record_io,
                 'r' => catalog_module.range_io,
@@ -24865,7 +25496,7 @@ pub fn Database(comptime config: Config) type {
             for (std.enums.values(DataType)) |data_type| {
                 // void and record are builtin pseudo-type rows above; enum
                 // values are listed by their enum types (domains lane).
-                if (data_type == .mysql_bigint_unsigned or data_type == .void or data_type == .record or data_type == .enum_value or types.userRangeValue(data_type)) continue;
+                if (data_type == .mysql_bigint_unsigned or data_type == .void or data_type == .record or data_type == .enum_value or types.userRangeValue(data_type) or types.userBaseValue(data_type)) continue;
                 const info = types.typeInfo(data_type);
                 const type_collation = intCell(collation.typeCollation(types.typeOfData(data_type)));
                 const kind: u8 = if (types.rangeSubtype(types.typeOfData(data_type)) != null) 'r' else if (@import("sql/multirange.sig").rangeOf(data_type) != null) 'm' else 'b';
@@ -24902,6 +25533,30 @@ pub fn Database(comptime config: Config) type {
                         const range = object.kind == .range_type;
                         const acl_oid = if (range) object.oid else object.multirangeRange();
                         try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(-1), .{ .pg_internal_char = if (range) 'r' else 'm' }, .{ .pg_internal_char = 'R' }, intCell(object.oid + 1), .{ .pg_internal_char = ',' }, nameCell(if (range) "range_in" else "multirange_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(0), try self.aclCell(.type_acl, acl_oid, object.owner, snapshot, sink.valueBytes()), boolCell(true), .{ .pg_internal_char = 'x' }, .null_value });
+                    },
+                    // Round 4 (ddl lane): a base type (typtype 'b') with its
+                    // input function, or a shell type (typtype 'p', no array).
+                    .base_type => {
+                        const acl = try self.aclCell(.type_acl, object.oid, object.owner, snapshot, sink.valueBytes());
+                        const info = object.baseInfo() orelse {
+                            try typeRow(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(4), .{ .pg_internal_char = 'p' }, .{ .pg_internal_char = 'P' }, intCell(0), .{ .pg_internal_char = ',' }, nameCell("shell_in"), intCell(0), intCell(0), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(0), acl, boolCell(false), .{ .pg_internal_char = 'p' }, .null_value });
+                            continue;
+                        };
+                        const input_name = for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                            if (routine.live and routine.oid == info.input and routine.stamp.visible(snapshot)) break routine.name.slice();
+                        } else "-";
+                        const default_text = object.baseDefault();
+                        const default_cell: Cell = if (default_text.len == 0) .null_value else try E.textCell(default_text);
+                        const io: catalog_module.TypeIo = .{ .oid = object.oid, .receive = info.receive, .send = info.send, .output = info.output, .modin = info.typmod_in, .modout = info.typmod_out, .analyze = info.analyze, .subscript = info.subscript, .alignment = info.alignment, .byval = info.byval, .preferred = info.preferred };
+                        try typeRowIo(sink, &.{ intCell(object.oid), nameCell(object.name.slice()), intCell(object.target), intCell(info.len), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = info.category }, intCell(object.oid + 1), .{ .pg_internal_char = info.delimiter }, nameCell(input_name), intCell(0), intCell(info.element), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(if (info.collatable) 100 else 0), acl, boolCell(true), .{ .pg_internal_char = info.storage }, default_cell }, io);
+                        // Its array type: array_in etc. with the element's
+                        // typmod functions (DefineType's array type).
+                        var array_io = catalog_module.array_io;
+                        array_io.modin = info.typmod_in;
+                        array_io.modout = info.typmod_out;
+                        array_io.alignment = if (info.alignment == 'd') 'd' else 'i';
+                        try typeRowIo(sink, &.{ intCell(object.oid + 1), nameCell(object.arrayName()), intCell(object.target), intCell(-1), .{ .pg_internal_char = 'b' }, .{ .pg_internal_char = 'A' }, intCell(0), .{ .pg_internal_char = info.delimiter }, nameCell("array_in"), intCell(0), intCell(object.oid), intCell(object.owner), intCell(-1), boolCell(false), intCell(0), intCell(if (info.collatable) 100 else 0), .null_value, boolCell(true), .{ .pg_internal_char = 'x' }, .null_value }, array_io);
+                        continue;
                     },
                     else => unreachable,
                 }
@@ -25077,9 +25732,18 @@ pub fn Database(comptime config: Config) type {
             keys: []const S.ColumnNumber,
             index: ?*const S.Index = null,
             constraint: ?*const S.Constraint = null,
+            /// A UNIQUE / PRIMARY KEY constraint's INCLUDE columns.
+            constraint_includes: [S.key_capacity]S.ColumnNumber = undefined,
+            constraint_include_count: usize = 0,
 
             fn includes(self: *const IndexEntry) []const S.ColumnNumber {
-                return if (self.index) |index| index.includes[0..index.include_count] else &.{};
+                return if (self.index) |index| index.includes[0..index.include_count] else self.constraint_includes[0..self.constraint_include_count];
+            }
+
+            fn withIncludes(entry: IndexEntry) IndexEntry {
+                var out = entry;
+                if (entry.constraint) |constraint| out.constraint_include_count = constraint.includeColumns(&out.constraint_includes).len;
+                return out;
             }
 
             fn hash(self: *const IndexEntry) bool {
@@ -25152,7 +25816,7 @@ pub fn Database(comptime config: Config) type {
                     if (step == 0) {
                         if (!S.keyed(table)) continue;
                         const constraint = if (S.primaryConstraint(table)) |position| &table.constraints[position] else null;
-                        return .{ .oid = S.primaryIndexOid(table), .name = self.primary_name.slice(), .primary = true, .keys = self.primary_keys[0..self.primary_count], .constraint = constraint };
+                        return IndexEntry.withIncludes(.{ .oid = S.primaryIndexOid(table), .name = self.primary_name.slice(), .primary = true, .keys = self.primary_keys[0..self.primary_count], .constraint = constraint });
                     }
                     const position = step - 1;
                     if (position < table.constraint_count) {
@@ -25163,7 +25827,7 @@ pub fn Database(comptime config: Config) type {
                         // An EXCLUDE constraint's gist index; a WITHOUT
                         // OVERLAPS key's is unique (tableddl lane).
                         if (constraint.kind == .exclusion) return .{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint, .primary = constraint.period == 'p', .unique = constraint.period != 0 };
-                        return .{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint };
+                        return IndexEntry.withIncludes(.{ .oid = oid, .name = constraint.name.slice(), .keys = constraint.keyColumns(), .constraint = constraint });
                     }
                     const secondary = position - table.constraint_count;
                     if (secondary >= table.index_count) return null;
@@ -25431,16 +26095,17 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             text.add(")");
-            if (entry.nullsNotDistinct() and index == null) text.add(" NULLS NOT DISTINCT");
-            const secondary = index orelse return;
-            if (secondary.include_count != 0) {
+            const included = entry.includes();
+            if (included.len != 0) {
                 text.add(" INCLUDE (");
-                for (secondary.includes[0..secondary.include_count], 0..) |column, position| {
+                for (included, 0..) |column, position| {
                     if (position != 0) text.add(", ");
                     text.ident(table.columns[column].name.slice());
                 }
                 text.add(")");
             }
+            if (entry.nullsNotDistinct() and index == null) text.add(" NULLS NOT DISTINCT");
+            const secondary = index orelse return;
             if (secondary.nulls_not_distinct) text.add(" NULLS NOT DISTINCT");
             if (secondary.predicate.len != 0) {
                 text.add(" WHERE ");
@@ -27083,6 +27748,15 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// ` INCLUDE (columns)` of a UNIQUE / PRIMARY KEY constraint.
+        fn writeIncludeColumns(table: *const S.Table, constraint: *const S.Constraint, text: *CatalogTextWriter) void {
+            var included: [S.key_capacity]S.ColumnNumber = undefined;
+            const columns = constraint.includeColumns(&included);
+            if (columns.len == 0) return;
+            text.add(" INCLUDE ");
+            writeConstraintColumns(table, columns, text);
+        }
+
         fn renderConstraint(self: *const Self, table: *const S.Table, constraint: ?*const S.Constraint, kind: S.ConstraintKind, pretty: bool, out: []u8) Error!usize {
             const scope = self.writerScope();
             var text: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
@@ -27091,11 +27765,13 @@ pub fn Database(comptime config: Config) type {
                     var keys: [config.columns]S.ColumnNumber = undefined;
                     text.add("PRIMARY KEY ");
                     writeConstraintColumns(table, primaryColumns(table, &keys), &text);
+                    if (constraint) |item| writeIncludeColumns(table, item, &text);
                 },
                 .unique => {
                     const item = constraint.?;
                     text.add(if (item.nulls_not_distinct) "UNIQUE NULLS NOT DISTINCT " else "UNIQUE ");
                     writeConstraintColumns(table, item.keyColumns(), &text);
+                    writeIncludeColumns(table, item, &text);
                 },
                 .check => {
                     const expression = constraint.?.expression.slice();
@@ -28733,7 +29409,13 @@ pub fn Database(comptime config: Config) type {
             if (table.primary_column == null) {
                 if (S.primaryConstraint(table)) |primary| {
                     if (alter.check_constraint[primary]) {
-                        try S.validatePrimaryColumns(table, table.constraints[primary].keyColumns(), table.columns[0..table.column_count], snap, self.session.control);
+                        var duplicate: u32 = 0;
+                        S.validatePrimaryColumns(table, table.constraints[primary].keyColumns(), table.columns[0..table.column_count], snap, self.session.control, &duplicate) catch |err| {
+                            if (err != error.PrimaryKeyViolation) return err;
+                            var scratch: S.VersionRowScratch = undefined;
+                            const name = indexName(table) catch return err;
+                            return self.uniqueCreateViolation(table, name.slice(), table.constraints[primary].keyColumns(), S.borrowVersionRow(table, duplicate, &scratch));
+                        };
                     }
                 }
             }
@@ -28835,7 +29517,14 @@ pub fn Database(comptime config: Config) type {
                         continue;
                     switch (status) {
                         .free => {},
-                        .taken => return error.PrimaryKeyViolation,
+                        .taken => {
+                            if (constraint.kind == .primary) {
+                                const primary_name = indexName(table) catch return error.PrimaryKeyViolation;
+                                var single = [1]S.ColumnNumber{@intCast(table.primary_column.?)};
+                                return self.uniqueCreateViolation(table, primary_name.slice(), &single, cells);
+                            }
+                            return self.uniqueCreateViolation(table, constraint.name.slice(), constraint.keyColumns(), cells);
+                        },
                         .wait => |owner| {
                             var waits: L.Set = .{};
                             waits.add(owner);
@@ -28845,7 +29534,7 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (alter.check_index) |which| switch (try S.indexUniqueCheck(table, which, cells, @intCast(row), snap, self.session.control)) {
                     .free => {},
-                    .taken => return error.PrimaryKeyViolation,
+                    .taken => return self.uniqueCreateViolation(table, table.indexes[which].name.slice(), table.indexes[which].keyColumns(), cells),
                     .wait => |owner| {
                         var waits: L.Set = .{};
                         waits.add(owner);
@@ -29303,6 +29992,21 @@ pub fn Database(comptime config: Config) type {
             return error.PrimaryKeyViolation;
         }
 
+        /// _bt_load's 23505 building a unique index over existing rows:
+        /// `could not create unique index`, `Key (a)=(1) is duplicated.`
+        noinline fn uniqueCreateViolation(self: *Self, table: *const S.Table, name: []const u8, columns: []const S.ColumnNumber, cells: *const E.Row) Error {
+            _ = self.raiseWith(error.PrimaryKeyViolation).message("could not create unique index \"{s}\"", .{name});
+            var plain = true;
+            for (columns) |column| plain = plain and column < table.column_count;
+            if (plain) {
+                self.messages.put(.detail, "Key ");
+                self.appendKey(table, columns, cells, columns);
+                self.messages.append(.detail, " is duplicated.");
+            }
+            _ = self.amendFailure(error.PrimaryKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(name);
+            return error.PrimaryKeyViolation;
+        }
+
         /// check_exclusion_or_unique_constraint's 23P01.
         noinline fn exclusionViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, existing: u32) Error {
             return self.exclusionReport(table, constraint, cells, existing, false);
@@ -29416,9 +30120,15 @@ pub fn Database(comptime config: Config) type {
         fn noteCascade(self: *Self, comptime format: []const u8, args: anytype) void {
             if (self.cascade_used >= self.cascade_bytes.len) return;
             var writer: std.Io.Writer = .fixed(self.cascade_bytes[self.cascade_used..]);
-            if (self.cascade_count != 0) writer.writeByte('\n') catch {};
-            writer.print("drop cascades to " ++ format, args) catch {};
-            self.cascade_used += messages.utf8Complete(self.cascade_bytes[self.cascade_used..][0..writer.end]);
+            var complete = true;
+            if (self.cascade_count != 0) writer.writeByte('\n') catch {
+                complete = false;
+            };
+            writer.print("drop cascades to " ++ format, args) catch {
+                complete = false;
+            };
+            // A line that does not fit is left out whole (the count keeps it).
+            if (complete) self.cascade_used += messages.utf8Complete(self.cascade_bytes[self.cascade_used..][0..writer.end]);
             self.cascade_count += 1;
         }
 
@@ -36943,6 +37653,8 @@ pub fn Database(comptime config: Config) type {
         /// CREATE [OR REPLACE] FUNCTION / PROCEDURE: validates the signature
         /// and optionally analyzes the quoted body before writing its version.
         fn createRoutine(self: *Self, slot: u16, source: []const u8, definition: *const R.CreateRoutine, snap: Snapshot) Error!void {
+            // CreateFunction: only a superuser defines a LEAKPROOF function.
+            if (definition.leakproof and !self.privilegedRole(snap)) return self.denied("only superuser can define a leakproof function", .{});
             if (routineNamesUserTypes(definition)) return self.createUserTypedRoutine(slot, source, definition, snap);
             if (definition.has_setof_table) return self.createSetofRoutine(slot, source, definition, snap);
             return self.createRoutineFrom(slot, source, definition, snap);
@@ -37001,7 +37713,7 @@ pub fn Database(comptime config: Config) type {
             for (path[0..count]) |namespace| {
                 if (self.catalog_objects.userTypeNameTaken(namespace, name, snap)) {
                     for (&self.catalog_objects.items) |*object| {
-                        if ((object.kind != .domain and object.kind != .enum_type) or object.target != namespace or !O.visible(object, snap)) continue;
+                        if ((object.kind != .domain and object.kind != .enum_type and object.kind != .base_type) or object.target != namespace or !O.visible(object, snap)) continue;
                         // `_name` spells the array type.
                         const element = types.same(object.name.slice(), name);
                         if (!element and !types.same(object.arrayName(), name)) continue;
@@ -37067,6 +37779,36 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        const cstring_oid: u32 = 2275;
+
+        /// `cstring` (optionally pg_catalog-qualified).
+        fn cstringType(user: *const R.UserType) bool {
+            if (user.array or user.percent_type) return false;
+            if (user.has_schema and !types.same(user.schema.slice(), "pg_catalog")) return false;
+            return types.same(user.name.slice(), "cstring");
+        }
+
+        /// A type modifier on a routine's user type (round 4, ddl lane):
+        /// a shell type takes none, a base type only with a typmod_in
+        /// function (42601; the modifier itself is not stored); other user
+        /// types stay open.
+        fn routineTypmodCheck(self: *Self, oid: u32, at: ?u32, snap: Snapshot) Error!void {
+            const index = self.catalog_objects.byOid(.base_type, oid, snap) orelse return error.UnsupportedStatement;
+            const object = &self.catalog_objects.items[index];
+            const builder = self.raiseWith(error.Syntax);
+            if (at) |offset| _ = builder.position(offset);
+            const info = object.baseInfo() orelse return builder.message("type modifier cannot be specified for shell type \"{s}\"", .{object.name.slice()}).raise();
+            if (info.typmod_in == 0) return builder.message("type modifier is not allowed for type \"{s}\"", .{object.name.slice()}).raise();
+        }
+
+        /// The name of a shell type (a base type not yet defined), or null.
+        fn shellTypeName(self: *const Self, oid: u32, snap: Snapshot) ?[]const u8 {
+            const index = self.catalog_objects.byOid(.base_type, oid, snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            if (object.flags & CO.base_type_defined != 0) return null;
+            return object.name.slice();
+        }
+
         noinline fn createUserTypedRoutine(self: *Self, slot: u16, source: []const u8, given: *const R.CreateRoutine, snap: Snapshot) Error!void {
             var resolved = given.*;
             for (resolved.args[0..resolved.arg_count]) |*arg| {
@@ -37092,8 +37834,20 @@ pub fn Database(comptime config: Config) type {
                         arg.user_type = .{};
                         continue;
                     }
+                    // A type input function takes `cstring` (round 4, ddl lane).
+                    if (cstringType(&arg.user_type) and (resolved.language == R.internal_language or resolved.language == R.c_language)) {
+                        arg.oid = cstring_oid;
+                        arg.typmod = -1;
+                        arg.user_type = .{};
+                        continue;
+                    }
                     return error.UndefinedObject;
                 };
+                // interpret_function_parameter_list: a type modifier, then
+                // a shell type's NOTICE.
+                if (arg.user_type.typmod) try self.routineTypmodCheck(arg.oid, arg.user_type.at, snap);
+                if (self.shellTypeName(arg.oid, snap)) |shell|
+                    self.notice(.notice).at(arg.user_type.at).message("argument type {s} is only a shell", .{shell}).send();
                 // interpret_function_parameter_list: USAGE on the type.
                 try self.needTypeUsage(self.usageTypeOid(arg.oid), snap);
                 // VARIADIC takes an array type (42P13).
@@ -37115,6 +37869,30 @@ pub fn Database(comptime config: Config) type {
                 resolved.has_setof_table = false;
                 resolved.return_user = .{};
             }
+            // compute_return_type (round 4, ddl lane): `cstring` (a type
+            // output function), a shell type's NOTICE, and for a C or
+            // internal function a missing type made a shell type.
+            if (resolved.return_user.named() and cstringType(&resolved.return_user) and (resolved.language == R.internal_language or resolved.language == R.c_language)) {
+                resolved.return_oid = cstring_oid;
+                resolved.return_typmod = -1;
+                resolved.return_user = .{};
+            }
+            if (resolved.return_user.named() and !resolved.has_setof_table and !resolved.return_user.array and !resolved.return_user.typmod and
+                (resolved.language == R.internal_language or resolved.language == R.c_language) and
+                (try self.signatureUserOid(&resolved.return_user, snap, true)) == null)
+            {
+                const user = &resolved.return_user;
+                var shell: O.Object = .{ .kind = .base_type };
+                const namespace = try self.routineCreateNamespace(user.has_schema, user.schema, snap);
+                try self.createUserTypeIn(slot, namespace, user.name, source, &shell, .none, snap);
+                self.notice(.notice).message("type \"{s}\" is not yet defined", .{user.name.slice()}).detail("Creating a shell type definition.", .{}).send();
+                resolved.return_oid = shell.oid;
+                resolved.return_typmod = -1;
+                resolved.return_user = .{};
+            } else if (resolved.return_user.named()) if (try self.signatureUserOid(&resolved.return_user, snap, true)) |oid| {
+                if (resolved.return_user.typmod) try self.routineTypmodCheck(oid, null, snap);
+                if (self.shellTypeName(oid, snap)) |shell| self.notice(.notice).message("return type {s} is only a shell", .{shell}).send();
+            };
             if (resolved.return_user.named()) {
                 if (try self.signatureUserOid(&resolved.return_user, snap, true)) |oid| {
                     // CREATE FUNCTION: the result agrees with the OUT
@@ -37252,7 +38030,7 @@ pub fn Database(comptime config: Config) type {
             // neither arguments nor results are rounded or truncated. A
             // RETURNS SETOF table keeps its columns' (the row type's).
             const keep = definition.rowtype;
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;
@@ -37555,6 +38333,13 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.declareSignature(frame, if (routine.rowtype) "" else routine.out_names[output].slice(), routine.out_oids[output], routine.out_typmods[output]);
             }
             frame.variables.parameters = frame.variables.count;
+            // A built-in (LANGUAGE internal) sees a base type's value as its
+            // representation, as the C function reads the Datum (round 4).
+            if (routine.language == R.internal_language) for (frame.variables.items[0..frame.variables.count]) |*variable| {
+                if (!types.userBaseType(variable.ty)) continue;
+                variable.ty = types.userBaseReprType(variable.ty);
+                variable.typmod = -1;
+            };
             frame.variables.routine_name = routine.name;
             frame.variables.conflict_error = routine.language == 1;
             if (routine.language == 1) {
@@ -37780,6 +38565,15 @@ pub fn Database(comptime config: Config) type {
                 var args = drop.args;
                 for (drop.arg_users[0..drop.arg_count], 0..) |*user, position| {
                     if (!user.named()) continue;
+                    // A type I/O function's `cstring` / `internal` (round 4).
+                    if (cstringType(user)) {
+                        args[position] = cstring_oid;
+                        continue;
+                    }
+                    if (!user.array and !user.percent_type and types.same(user.name.slice(), "internal") and (!user.has_schema or types.same(user.schema.slice(), "pg_catalog"))) {
+                        args[position] = 2281;
+                        continue;
+                    }
                     args[position] = (self.signatureUserOid(user, snap, false) catch |err| {
                         if (drop.if_exists and err == error.UndefinedSchema) return null;
                         return err;
@@ -38126,6 +38920,11 @@ pub fn Database(comptime config: Config) type {
                     if (change.volatility != 0) updated.volatility = change.volatility;
                     if (change.strict) |strict| updated.strict = strict;
                     if (change.security_definer) |definer| updated.security_definer = definer;
+                    // AlterFunction: only a superuser marks a function LEAKPROOF.
+                    if (change.leakproof) |leakproof| {
+                        if (leakproof and !self.privilegedRole(snap)) return self.denied("only superuser can define a leakproof function", .{});
+                        updated.leakproof = leakproof;
+                    }
                     if (change.reset_all) {
                         updated.setting_count = 0;
                         updated.settings_len = 0;
@@ -38188,6 +38987,7 @@ pub fn Database(comptime config: Config) type {
             }
             if (!self.ownsRoutine(routine, snap)) return error.InsufficientPrivilege;
             try self.dropRoutineOperators(slot, routine, drop.cascade, snap);
+            try self.routineBaseTypes(routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
                 if (!trigger.live or trigger.function_oid != routine.oid or !trigger.stamp.visible(snap)) continue;
                 if (!drop.cascade) return error.DependentObjects;
@@ -39381,7 +40181,7 @@ pub fn Database(comptime config: Config) type {
                 .publication => CO.class_publication,
                 .extension => 3079,
                 .collation => CO.class_collation,
-                .domain, .enum_type, .composite_type, .range_type, .multirange_type => 1247,
+                .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type => 1247,
                 else => null,
             };
         }
@@ -44329,12 +45129,12 @@ pub fn Database(comptime config: Config) type {
             var modes: V.Text = .{};
             var names: V.Text = .{};
             const parameters: ProcParameters = if (routine) |item| try procParameters(item, &all_types, &modes, &names) else .{};
-            return procRowParameters(sink, base, retset, definer, settings, &parameters, if (routine) |item| item.oid else 0);
+            return procRowParameters(sink, base, retset, definer, settings, &parameters, if (routine) |item| item.oid else 0, if (routine) |item| item.leakproof else false);
         }
 
         /// A pg_proc row with its parameter list given (`defaults_oid`: the
         /// routine whose ARGDEFAULTS reference the row carries).
-        noinline fn procRowParameters(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, parameters: *const ProcParameters, defaults_oid: u32) Error!void {
+        noinline fn procRowParameters(sink: *X.RowSink, base: *const [13]Cell, retset: bool, definer: bool, settings: Cell, parameters: *const ProcParameters, defaults_oid: u32, leakproof: bool) Error!void {
             var cells: [30]Cell = undefined;
             @memcpy(cells[0..13], base);
             // proargtypes: the space-separated OIDs as an oidvector.
@@ -44355,7 +45155,7 @@ pub fn Database(comptime config: Config) type {
             // per-routine settings, transforms or planner support callback.
             cells[13..23].* = .{ boolCell(retset), .null_value, boolCell(definer), settings,
                 .{ .float4 = if (base[4].integer == operator_catalog.internal_language_oid) 1 else 100 },
-                .{ .float4 = if (retset) 1000 else 0 }, boolCell(false), .null_value, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
+                .{ .float4 = if (retset) 1000 else 0 }, boolCell(leakproof), .null_value, .{ .pg_internal_char = 'u' }, .{ .regproc = 0 } };
             try sink.add(&cells);
         }
 
@@ -44420,7 +45220,7 @@ pub fn Database(comptime config: Config) type {
                 parameters.modes = try arrayCell(.pg_internal_char, mode_cells[0..total], &modes);
             }
             if (names.len != 0) parameters.names = try arrayCell(.text, name_cells[0..total], &names_text);
-            return procRowParameters(sink, base, false, false, .null_value, &parameters, 0);
+            return procRowParameters(sink, base, false, false, .null_value, &parameters, 0, false);
         }
 
         /// pg_proc rows of installed extensions' functions (B11 wave 7,

@@ -51,7 +51,7 @@ pub fn Routines(comptime config: types.Config) type {
 
         /// CreateRoutine.language of a LANGUAGE C routine while it parses
         /// (B11 wave 5; never stored: it is 58P01).
-        const c_language: u8 = 2;
+        pub const c_language: u8 = 2;
         /// CreateRoutine.language of LANGUAGE internal (B11 wave 6): the body
         /// names a built-in C function; pg_proc reports language 12.
         pub const internal_language: u8 = routine_catalog.internal_language;
@@ -100,6 +100,11 @@ pub fn Routines(comptime config: types.Config) type {
             /// `table.column%TYPE` (`schema` holds the table): the column's
             /// type, resolved at CREATE.
             percent_type: bool = false,
+            /// Source offset of the type name (parser_errposition).
+            at: u32 = 0,
+            /// `name(typmod, ...)`: a type modifier was written (checked
+            /// against the type at CREATE, not stored; round 4, ddl lane).
+            typmod: bool = false,
             pub fn named(self: *const UserType) bool {
                 return self.name.len != 0;
             }
@@ -146,6 +151,8 @@ pub fn Routines(comptime config: types.Config) type {
             retset: bool = false,
             record: bool = false,
             security_definer: bool = false,
+            /// [NOT] LEAKPROOF (proleakproof; round 4, ddl lane).
+            leakproof: bool = false,
             /// The body is SQL-standard (RETURN / BEGIN ATOMIC).
             sql_body: bool = false,
             settings: [RC.arg_bytes]u8 = @splat(0),
@@ -362,6 +369,7 @@ pub fn Routines(comptime config: types.Config) type {
             volatility: u8 = 0,
             strict: ?bool = null,
             security_definer: ?bool = null,
+            leakproof: ?bool = null,
             /// SET name = value entries (`name=value`, NUL-terminated, a
             /// value of `\x00`-free DEFAULT text removes it), RESET names
             /// (`name=` with an empty value) and RESET ALL.
@@ -1132,13 +1140,25 @@ pub fn Routines(comptime config: types.Config) type {
                 if (before.current.kind != .word and before.current.kind != .quoted_word) return err;
                 cursor.* = before;
                 var out: Arg = .{};
+                out.user_type.at = @intCast(cursor.start());
                 out.user_type.name = cursor.identifier() catch return err;
                 if (try cursor.takeSymbol(.dot)) {
                     out.user_type.has_schema = true;
                     out.user_type.schema = out.user_type.name;
                     out.user_type.name = try cursor.identifier();
                 }
-                if (cursor.symbol(.lparen)) return error.UnsupportedStatement;
+                if (cursor.symbol(.lparen)) {
+                    // A type modifier list of constants (typenameTypeMod).
+                    try cursor.advance();
+                    while (true) {
+                        if (cursor.current.kind != .integer and cursor.current.kind != .word and cursor.current.kind != .string) return error.Syntax;
+                        try cursor.advance();
+                        if (try cursor.takeSymbol(.comma)) continue;
+                        try cursor.expectSymbol(.rparen);
+                        break;
+                    }
+                    out.user_type.typmod = true;
+                }
                 // `table.column%TYPE` (parse_type.c LookupTypeName).
                 if (out.user_type.has_schema and cursor.symbol(.percent)) {
                     try cursor.advance();
@@ -1427,8 +1447,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (strictness) return error.Syntax;
                     strictness = true;
                 } else if (cursor.is("not") or cursor.is("leakproof")) {
-                    _ = try cursor.take("not");
+                    const not = try cursor.take("not");
                     try cursor.expect("leakproof");
+                    out.leakproof = !not;
                 } else if (try cursor.take("security")) {
                     if (try cursor.take("definer")) {
                         out.security_definer = true;
@@ -1642,8 +1663,9 @@ pub fn Routines(comptime config: types.Config) type {
                     try cursor.expect("input");
                     out.strict = true;
                 } else if (cursor.is("not") or cursor.is("leakproof")) {
-                    _ = try cursor.take("not");
+                    const not = try cursor.take("not");
                     try cursor.expect("leakproof");
+                    out.leakproof = !not;
                 } else if (cursor.is("external") or cursor.is("security")) {
                     if (try cursor.take("external")) try cursor.expect("security") else try cursor.expect("security");
                     const definer = try cursor.take("definer");

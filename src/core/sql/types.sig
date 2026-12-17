@@ -999,7 +999,11 @@ pub const DataType = enum(u8) { integer, integer32, boolean, text, smallint, num
     ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
     umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr,
     // Transaction snapshots (xid8funcs.c / txid.c): canonical text cells.
-    pg_snapshot, txid_snapshot, _ };
+    pg_snapshot, txid_snapshot,
+    // User base types (CREATE TYPE name (INPUT = ..., OUTPUT = ...)): one
+    // value type per built-in representation its I/O functions read and
+    // write (user_base_reprs); the typmod holds the base type's OID.
+    ub_int4, ub_int8, ub_text, ub_bool, _ };
 
 /// Bound expression type. `unknown` is an untyped string or NULL literal
 /// that has not been resolved by context yet. Unnamed values are array
@@ -1016,7 +1020,11 @@ pub const Type = enum(u8) { unknown, int2, int4, int8, numeric, float4, float8, 
     ur_int2, ur_int4, ur_int8, ur_numeric, ur_float4, ur_float8, ur_text, ur_varchar, ur_bpchar, ur_name, ur_oid, ur_date, ur_timestamp, ur_timestamptz, ur_time, ur_timetz, ur_interval, ur_uuid, ur_inet, ur_bit, ur_varbit, ur_bytea, ur_money, ur_macaddr,
     umr_int2, umr_int4, umr_int8, umr_numeric, umr_float4, umr_float8, umr_text, umr_varchar, umr_bpchar, umr_name, umr_oid, umr_date, umr_timestamp, umr_timestamptz, umr_time, umr_timetz, umr_interval, umr_uuid, umr_inet, umr_bit, umr_varbit, umr_bytea, umr_money, umr_macaddr,
     // Transaction snapshots (xid8funcs.c / txid.c): canonical text cells.
-    pg_snapshot, txid_snapshot, _ };
+    pg_snapshot, txid_snapshot,
+    // User base types (CREATE TYPE name (INPUT = ..., OUTPUT = ...)): one
+    // value type per built-in representation its I/O functions read and
+    // write (user_base_reprs); the typmod holds the base type's OID.
+    ub_int4, ub_int8, ub_text, ub_bool, _ };
 
 /// Array types set this bit over the element type's ordinal.
 pub const array_bit: u8 = 0x80;
@@ -1173,6 +1181,51 @@ pub fn userMultirangeData(data_type: DataType) bool {
     return raw >= @intFromEnum(DataType.umr_int2) and raw <= @intFromEnum(DataType.umr_macaddr);
 }
 
+/// The built-in representations of user base types (ub_int4 ...): the
+/// value types of the internal I/O functions a base type may name.
+pub const user_base_reprs = [_]DataType{ .integer32, .integer, .text, .boolean };
+
+/// The user base value type stored like `repr` (null: none).
+pub fn userBaseData(repr: DataType) ?DataType {
+    for (user_base_reprs, 0..) |candidate, index| if (candidate == repr) return @enumFromInt(@intFromEnum(DataType.ub_int4) + index);
+    return null;
+}
+
+/// A user base value type (not an array of one): its representation.
+pub fn userBaseRepr(data_type: DataType) ?DataType {
+    const raw = @intFromEnum(data_type);
+    if (raw >= @intFromEnum(DataType.ub_int4) and raw <= @intFromEnum(DataType.ub_bool)) return user_base_reprs[raw - @intFromEnum(DataType.ub_int4)];
+    return null;
+}
+
+pub fn userBaseValue(data_type: DataType) bool {
+    return userBaseRepr(data_type) != null;
+}
+
+/// A user base value type or an array of one; its typmod is the base
+/// type's OID.
+pub fn userBaseType(ty: Type) bool {
+    return userBaseValue(dataTypeOf(elementType(ty) orelse ty));
+}
+
+/// The built-in value type a user base value is stored as (itself
+/// otherwise; arrays map their elements).
+pub fn userBaseReprType(ty: Type) Type {
+    if (elementType(ty)) |element| {
+        const repr = userBaseRepr(dataTypeOf(element)) orelse return ty;
+        return arrayType(typeOfData(repr)) orelse ty;
+    }
+    const repr = userBaseRepr(dataTypeOf(ty)) orelse return ty;
+    return typeOfData(repr);
+}
+
+/// pg_type OID of a user base value type whose typmod is the base type's
+/// OID: the type and its array type take two consecutive OIDs.
+pub fn userBaseOid(data_type: DataType, typmod: i32) u32 {
+    if (typmod <= 0) return 0;
+    return @as(u32, @intCast(typmod)) + @intFromBool(elementData(data_type) != null);
+}
+
 /// pg_type OID of a user range value type whose typmod is the range type's
 /// OID: the range, its array, the multirange and its array take four
 /// consecutive OIDs.
@@ -1293,6 +1346,10 @@ pub fn dataTypeOf(ty: Type) DataType {
         .refcursor => .refcursor,
         .pg_snapshot => .pg_snapshot,
         .txid_snapshot => .txid_snapshot,
+        .ub_int4 => .ub_int4,
+        .ub_int8 => .ub_int8,
+        .ub_text => .ub_text,
+        .ub_bool => .ub_bool,
         else => if (elementType(ty)) |element| arrayData(dataTypeOf(element)).? else .text,
     };
 }
@@ -1372,6 +1429,10 @@ pub fn typeOfData(data_type: DataType) Type {
         .pg_snapshot => .pg_snapshot,
         .txid_snapshot => .txid_snapshot,
         .refcursor => .refcursor,
+        .ub_int4 => .ub_int4,
+        .ub_int8 => .ub_int8,
+        .ub_text => .ub_text,
+        .ub_bool => .ub_bool,
         else => if (elementData(data_type)) |element| arrayType(typeOfData(element)).? else .text,
     };
 }
@@ -1409,7 +1470,7 @@ pub fn validTypeTypmod(comptime config: Config, data_type: DataType, typmod: i32
         .bit, .varbit => bit_string.validTypmod(typmod),
         // A composite column's typmod is its type's OID (composite lane);
         // so is an enum column's (domains lane).
-        .record, .enum_value => typmod > 0,
+        .record, .enum_value, .ub_int4, .ub_int8, .ub_text, .ub_bool => typmod > 0,
         else => typmod == -1 or (userRangeValue(elementData(data_type) orelse data_type) and typmod > 0),
     };
 }
@@ -1512,6 +1573,12 @@ fn baseInfo(data_type: DataType) TypeInfo {
         .refcursor => .{ .oid = 1790, .name = "refcursor", .len = -1, .category = 'U', .array = 2201 },
         .pg_snapshot => .{ .oid = 5038, .name = "pg_snapshot", .len = -1, .category = 'U', .array = 5039, .alignment = 'd' },
         .txid_snapshot => .{ .oid = 2970, .name = "txid_snapshot", .len = -1, .category = 'U', .array = 2949, .alignment = 'd' },
+        // User base values: no identity of their own; the base type's OID
+        // is the typmod (userBaseOid).
+        .ub_int4 => .{ .oid = 0, .name = "", .len = 4, .category = 'U', .array = 0 },
+        .ub_int8 => .{ .oid = 0, .name = "", .len = 8, .category = 'U', .array = 0, .alignment = 'd' },
+        .ub_text => .{ .oid = 0, .name = "", .len = -1, .category = 'U', .array = 0 },
+        .ub_bool => .{ .oid = 0, .name = "", .len = 1, .category = 'U', .array = 0, .alignment = 'c' },
         // User range values: pseudo identities; the range type's OID is
         // the typmod (userRangeOid).
         else => if (userRangeIndex(data_type) != null)
@@ -1714,7 +1781,7 @@ pub fn typeByCatalogName(name: []const u8) ?DataType {
     const base = if (array) name[1..] else name;
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         const data_type = @field(DataType, field);
-        if (data_type != .mysql_bigint_unsigned and data_type != .enum_value and !userRangeValue(data_type) and same(base, typeInfo(data_type).name)) {
+        if (data_type != .mysql_bigint_unsigned and data_type != .enum_value and !userRangeValue(data_type) and !userBaseValue(data_type) and same(base, typeInfo(data_type).name)) {
             return if (array) arrayData(data_type) else data_type;
         }
     }
@@ -1758,7 +1825,7 @@ fn scalarByName(input: []const u8) ?DataType {
     inline for (@typeInfo(DataType).@"enum".field_names) |field| {
         const data_type = @field(DataType, field);
         // anyenum is a pseudo-type, not a cast target (domains lane).
-        if (comptime (data_type == .enum_value or userRangeValue(data_type))) continue;
+        if (comptime (data_type == .enum_value or userRangeValue(data_type) or userBaseValue(data_type))) continue;
         if (same(name, typeInfo(data_type).name)) return data_type;
         // `_element`: the array type's typname.
         if (name.len > 1 and name[0] == '_' and same(name[1..], typeInfo(data_type).name)) return arrayData(data_type);
@@ -2254,6 +2321,9 @@ pub fn Values(comptime config: Config) type {
                 .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => .multirange,
                 .record => .record,
                 .enum_value => .enum_value,
+                .ub_int4, .ub_int8 => .integer,
+                .ub_text => .text,
+                .ub_bool => .boolean,
                 else => if (userRangeIndex(data_type) != null) (if (userMultirangeData(data_type)) CellTag.multirange else CellTag.range) else .array,
             };
         }

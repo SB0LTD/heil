@@ -787,6 +787,17 @@ pub fn Storage(comptime config: types.Config) type {
             pub fn refColumns(self: *const Constraint) []const ColumnNumber {
                 return self.ref_columns[0..self.column_count];
             }
+
+            /// A UNIQUE / PRIMARY KEY constraint's INCLUDE columns (round 4,
+            /// ddl lane): kept in `expression` as a little-endian u16 per
+            /// column (these kinds have no expression of their own).
+            pub fn includeColumns(self: *const Constraint, out: *[key_capacity]ColumnNumber) []const ColumnNumber {
+                if (self.kind != .unique and self.kind != .primary) return out[0..0];
+                const bytes = self.expression.slice();
+                const count = @min(bytes.len / 2, key_capacity);
+                for (0..count) |position| out[position] = @intCast(@as(u16, bytes[2 * position]) | (@as(u16, bytes[2 * position + 1]) << 8));
+                return out[0..count];
+            }
         };
 
         /// Secondary indexes per table and entries per index (types.Config).
@@ -5252,7 +5263,7 @@ pub fn Storage(comptime config: types.Config) type {
 
         /// An exclusive DDL or replay caller may borrow an empty scalar
         /// index bank to validate an entire primary key without query scratch.
-        pub fn validatePrimaryColumns(table: *Table, columns: []const ColumnNumber, definitions: []const V.Column, snap: Snapshot, control: ?*types.ExecutionControl) types.Error!void {
+        pub fn validatePrimaryColumns(table: *Table, columns: []const ColumnNumber, definitions: []const V.Column, snap: Snapshot, control: ?*types.ExecutionControl, duplicate: *u32) types.Error!void {
             exclusive.require();
             const bank = table.key_index[0..];
             if (columns.len == 0 or bank.len == 0 or bank.len & (bank.len - 1) != 0) return error.IndexCapacity;
@@ -5278,7 +5289,10 @@ pub fn Storage(comptime config: types.Config) type {
                         var scratch: V.Cell = undefined;
                         const candidate = borrowVersionCell(table, version, column, &scratch);
                         if (!versionCellEquals(table, bank[position] - 1, column, candidate)) break;
-                    } else return error.PrimaryKeyViolation;
+                    } else {
+                        duplicate.* = @intCast(version);
+                        return error.PrimaryKeyViolation;
+                    }
                 }
                 bank[position] = version + 1;
                 entries += 1;
