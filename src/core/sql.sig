@@ -19426,7 +19426,8 @@ pub fn Database(comptime config: Config) type {
             const table_slot = try self.objectTable(slot, source, policy.table, .access_exclusive, snap);
             const table = &self.tables[table_slot];
             if (table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
-            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return error.InsufficientPrivilege;
+            // RangeVarCallbackForPolicy (aclcheck_error ACLCHECK_NOT_OWNER).
+            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return self.denied("must be owner of table {s}", .{table.name.slice()});
             try policyShape(policy.command, policy.has_using, policy.has_check);
             var object: O.Object = .{ .kind = .policy, .target = table.oid, .flags = @intFromEnum(policy.command) | (if (policy.permissive) CO.policy_permissive else 0) };
             try object.setName(objectName(source, policy.name).slice());
@@ -19438,9 +19439,13 @@ pub fn Database(comptime config: Config) type {
             _ = try self.objectInsert(slot, &object, true, snap);
         }
 
-        fn findPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, snap: Snapshot) Error!?struct { table: usize, index: usize } {
+        /// ALTER POLICY checks the table's owner as it opens the table
+        /// (RangeVarCallbackForPolicy: "table"); DROP POLICY once the
+        /// policy is found (check_object_ownership: "relation").
+        fn findPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, drop: bool, snap: Snapshot) Error!?struct { table: usize, index: usize } {
             const table_slot = try self.objectTable(slot, source, policy.table, .access_exclusive, snap);
             const table = &self.tables[table_slot];
+            if (!drop and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return self.denied("must be owner of table {s}", .{table.name.slice()});
             const index = self.catalog_objects.byName(.policy, table.oid, objectName(source, policy.name).slice(), snap) orelse {
                 const policy_name = objectName(source, policy.name);
                 if (policy.if_exists) {
@@ -19449,13 +19454,13 @@ pub fn Database(comptime config: Config) type {
                 }
                 return self.raiseWith(error.UndefinedObject).message("policy \"{s}\" for table \"{s}\" does not exist", .{ policy_name.slice(), table.name.slice() }).raise();
             };
-            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return error.InsufficientPrivilege;
+            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return self.denied("must be owner of relation {s}", .{table.name.slice()});
             if (self.catalog_objects.pendingConflict(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
             return .{ .table = table_slot, .index = index };
         }
 
         fn alterPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, snap: Snapshot) Error!void {
-            const found = (try self.findPolicy(slot, source, policy, snap)).?;
+            const found = (try self.findPolicy(slot, source, policy, false, snap)).?;
             var next = self.catalog_objects.items[found.index];
             if (policy.rename) {
                 const new_name = objectName(source, policy.new_name);
@@ -19474,7 +19479,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn dropPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, snap: Snapshot) Error!void {
-            const found = (try self.findPolicy(slot, source, policy, snap)) orelse return;
+            const found = (try self.findPolicy(slot, source, policy, true, snap)) orelse return;
             const oid = self.catalog_objects.items[found.index].oid;
             if (self.catalog_objects.pendingReference(oid, snap)) |other| return self.objectPark(slot, other);
             try self.reserveWrites(slot, 2);
