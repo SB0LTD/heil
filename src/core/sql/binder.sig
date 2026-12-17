@@ -9121,7 +9121,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (!definition.options_only and !varlenaColumn(column.data_type) and definition.name.len != 0 and identEnd(definition.name) < context.source.len) {
                 if (keywordAfter(context.source, identEnd(definition.name), "storage")) |at| {
                     var rest = context.source[at + "storage".len ..];
-                    rest = std.mem.trimLeft(u8, rest, " \t\r\n");
+                    rest = std.mem.trimStart(u8, rest, " \t\r\n");
                     var end: usize = 0;
                     while (end < rest.len and std.ascii.isAlphabetic(rest[end])) end += 1;
                     const word = rest[0..end];
@@ -15057,9 +15057,9 @@ pub fn Binder(comptime config: types.Config) type {
             const report = context.report orelse return error.WrongObjectType;
             const builder = failAt(context, error.WrongObjectType, identStart(if (n.qualifier.len != 0) n.qualifier else n.name));
             _ = builder.message("{s}(", .{name});
-            for (values, 0..) |value, position| {
+            for (values, 0..) |argument, position| {
                 if (position != 0) report.append(.message, ", ");
-                report.append(.message, typeDisplayName(context.node(value).ty));
+                report.append(.message, typeDisplayName(context.node(argument).ty));
             }
             report.append(.message, ") is a procedure");
             return builder.hint("To call a procedure, use CALL.", .{}).raise();
