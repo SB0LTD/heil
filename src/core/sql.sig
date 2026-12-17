@@ -16523,7 +16523,15 @@ pub fn Database(comptime config: Config) type {
             if (current.xmax_csn > snap.csn) return error.SerializationFailure;
             var next = current.*;
             const family = kind == .opfamily or kind == .opclass;
-            switch (alter.action) {
+            if (alter.text_search != .none) {
+                // ALTER TEXT SEARCH DICTIONARY (options) / CONFIGURATION
+                // ... MAPPING (types lane round 5).
+                if (kind != (if (alter.text_search == .dictionary_options) CO.Kind.ts_dict else CO.Kind.ts_config)) return error.Syntax;
+                try self.ddlOwnerCheck(at, snap);
+                if (alter.text_search == .dictionary_options) {
+                    try self.alterTextSearchDictionary(source, alter, &next);
+                } else try self.alterTextSearchMapping(source, alter, &next, latest);
+            } else switch (alter.action) {
                 .rename => {
                     try self.ddlOwnerCheck(at, snap);
                     const name = objectName(source, alter.new_name);
@@ -16569,16 +16577,6 @@ pub fn Database(comptime config: Config) type {
                     if (taken) return self.ddlConflict(kind, current.name.slice(), namespace, if (family) current.grantee else 0);
                 },
                 .refresh_version => return error.UnsupportedStatement,
-                .dictionary_options => {
-                    if (kind != .ts_dict) return error.Syntax;
-                    try self.ddlOwnerCheck(at, snap);
-                    try self.alterTextSearchDictionary(source, alter, &next);
-                },
-                .add_mapping, .alter_mapping, .replace_mapping, .drop_mapping => {
-                    if (kind != .ts_config) return error.Syntax;
-                    try self.ddlOwnerCheck(at, snap);
-                    try self.alterTextSearchMapping(source, alter, &next, latest);
-                },
             }
             try self.reserveWrites(slot, 2);
             self.objectDelete(slot, at, snap);
@@ -23837,7 +23835,7 @@ pub fn Database(comptime config: Config) type {
             var dicts: [CO.mapping_capacity]u32 = undefined;
             const dict_count = alter.dict_count;
             for (alter.dicts[0..dict_count], 0..) |name, index| dicts[index] = try self.textSearchDictionaryOid(source, name, snap);
-            switch (alter.action) {
+            switch (alter.text_search) {
                 .drop_mapping => {
                     for (tokens[0..token_count]) |id| {
                         const alias = text_search_module.token_kinds[id - 1].alias;

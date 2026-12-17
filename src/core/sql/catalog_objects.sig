@@ -1244,7 +1244,10 @@ pub const CreateCollation = struct {
     rules: CollationOptionValue = .{},
     version: CollationOptionValue = .{},
 };
-pub const AlterCollationAction = enum { rename, owner, set_schema, refresh_version, dictionary_options, add_mapping, alter_mapping, replace_mapping, drop_mapping };
+pub const AlterCollationAction = enum { rename, owner, set_schema, refresh_version };
+/// ALTER TEXT SEARCH DICTIONARY (options) and ALTER TEXT SEARCH
+/// CONFIGURATION ... MAPPING (types lane round 5).
+pub const TextSearchAction = enum { none, dictionary_options, add_mapping, alter_mapping, replace_mapping, drop_mapping };
 pub const AlterCollation = struct {
     name: Qualified = .{},
     action: AlterCollationAction = .rename,
@@ -1368,6 +1371,7 @@ pub const DdlObject = struct {
     action: AlterCollationAction = .rename,
     new_name: Ident = .{},
     owner: Grantee = .{},
+    text_search: TextSearchAction = .none,
     /// ALTER TEXT SEARCH CONFIGURATION ... MAPPING: the token types (FOR
     /// ...), the dictionaries (WITH ...; REPLACE old WITH new uses the
     /// first two) and DROP's IF EXISTS.
@@ -2083,7 +2087,7 @@ const Parser = struct {
             out.owner = try probe.grantee();
             if (out.owner.kind == .public) return error.Syntax;
         } else if (kind == .ts_dict and probe.current.kind == .symbol and probe.current.symbol == .lparen) {
-            out.action = .dictionary_options;
+            out.text_search = .dictionary_options;
             try probe.definitionList(&out);
         } else if (kind == .ts_config and (probe.word("add") or probe.word("alter") or probe.word("drop"))) {
             try probe.mappingTail(&out);
@@ -2127,18 +2131,18 @@ const Parser = struct {
             }
         } else if (add or drop or !self.word("replace")) return error.Syntax;
         if (drop) {
-            out.action = .drop_mapping;
+            out.text_search = .drop_mapping;
             return;
         }
         if (!add and try self.take("replace")) {
-            out.action = .replace_mapping;
+            out.text_search = .replace_mapping;
             out.dicts[0] = try self.qualified();
             try self.expect("with");
             out.dicts[1] = try self.qualified();
             out.dict_count = 2;
             return;
         }
-        out.action = if (add) .add_mapping else .alter_mapping;
+        out.text_search = if (add) .add_mapping else .alter_mapping;
         try self.expect("with");
         while (true) {
             if (out.dict_count == mapping_capacity) return error.ProgramLimitExceeded;

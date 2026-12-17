@@ -1453,7 +1453,7 @@ pub fn Exec(comptime config: types.Config) type {
                         row_cells[2] = .null_value;
                     } else {
                         var numbers: V.Text = .{};
-                        var number_writer = try V.Arrays.Writer.begin(&numbers, &.{ .element = .int2, .ndim = 1, .dims = .{ @intCast(positions.len), 0, 0, 0, 0, 0 } });
+                        var number_writer = try V.Arrays.Writer.begin(&numbers, &.{ .element = .smallint, .ndim = 1, .dims = .{ @intCast(positions.len), 0, 0, 0, 0, 0 } });
                         for (positions) |position| {
                             const cell: V.Cell = .{ .integer = position & 0x3fff };
                             try number_writer.append(&cell);
