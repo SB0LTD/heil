@@ -2980,7 +2980,14 @@ pub fn Parser(comptime config: types.Config) type {
                     return .{ .set_session_characteristics = modes };
                 }
                 if (try self.takeWord("TRANSACTION")) {
-                    if (self.rawWord("snapshot")) return error.UnsupportedStatement;
+                    if (self.rawWord("snapshot")) {
+                        try self.advance();
+                        const token = self.current;
+                        if (token.kind != .string) return error.Syntax;
+                        try self.advance();
+                        try self.finish();
+                        return .{ .set_transaction = .{ .snapshot = self.source[token.start..token.end] } };
+                    }
                     const modes = try self.transactionModes();
                     if (modes.isolation == .default and modes.read_only == null and modes.deferrable == null) return error.Syntax;
                     try self.finish();

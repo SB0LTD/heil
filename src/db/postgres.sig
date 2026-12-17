@@ -3022,6 +3022,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     // Rows past result_rows stream in result batches, one
                     // output buffer at a time (continueCopyOut).
                     try self.executeRows(db, query);
+                    try self.writeNotice(db, w);
                     if (resultStreamActive(db)) {
                         self.copy.info = info;
                         self.result_response = .{ .kind = .copy, .copy_portal = portal_index };
@@ -3029,7 +3030,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         _ = try self.copyOutStream(db, query, w);
                         return;
                     }
-                } else try self.execute(db, query);
+                } else {
+                    try self.execute(db, query);
+                    try self.writeNotice(db, w);
+                }
                 try self.copyOut(db, &info, w);
                 if (portal_index) |index| self.completeCopyPortal(index, self.result.row_count);
                 return;

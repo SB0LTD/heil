@@ -30481,6 +30481,7 @@ pub fn Database(comptime config: Config) type {
                 var used: usize = 0;
                 try appendText(select, &used, span.slice(source));
                 info.select_len = used;
+                try self.copyQueryRules(span.slice(source), snap);
                 try self.copyToPath(&info);
                 return info;
             }
@@ -30512,6 +30513,78 @@ pub fn Database(comptime config: Config) type {
             }
             try self.copyToPath(&info);
             return info;
+        }
+
+        /// BeginCopyTo's checks of a data-modifying COPY (query) after the
+        /// rewriter (copyto.c, all 0A000): the rule actions replacing it,
+        /// a utility action, and its RETURNING list.
+        fn copyQueryRules(self: *Self, text: []const u8, snap: Snapshot) Error!void {
+            const parsed = P.parse(text, self.workspace.pool(), .standard) catch return;
+            var event: u8 = undefined;
+            var returning = false;
+            var schema: ?ast.Ident = null;
+            var table: ast.Ident = undefined;
+            switch (parsed) {
+                .insert => |insert| {
+                    event = '3';
+                    returning = insert.returning.targets.len != 0;
+                    schema = insert.schema;
+                    table = insert.table;
+                },
+                .update => |update| {
+                    event = '2';
+                    returning = update.returning.targets.len != 0;
+                    schema = update.schema;
+                    table = update.table;
+                },
+                .delete => |delete| {
+                    event = '4';
+                    returning = delete.returning.targets.len != 0;
+                    schema = delete.schema;
+                    table = delete.table;
+                },
+                else => return,
+            }
+            const name = identName(text, table);
+            const qualifier = if (schema) |ident| identName(text, ident) else null;
+            const namespace = (self.relationNamespace(self.session.role, if (qualifier) |q| q.slice() else null, name.slice(), snap) catch return) orelse return;
+            const found = self.catalog.findIn(namespace, name.slice(), snap) orelse return;
+            var list: [config.rules]u8 = undefined;
+            const count = self.objects.tableRules(self.tables[found.slot].oid, event, snap, &list);
+            var replaced = false;
+            var conditional = false;
+            var also = false;
+            var actions: usize = 0;
+            var action: []const u8 = "";
+            for (list[0..count]) |position| {
+                const rule = &self.objects.rules[position];
+                if (!rule.instead) also = true else if (rule.where.len == 0) replaced = true else conditional = true;
+                if (rule.multiple) {
+                    var statements: R.Statements = .{ .source = rule.action.slice() };
+                    while (try statements.next()) |piece| {
+                        actions += 1;
+                        action = rule.action.slice()[piece.start..piece.end];
+                    }
+                } else if (rule.action.len != 0) {
+                    actions += 1;
+                    action = rule.action.slice();
+                }
+            }
+            const queries = actions + @intFromBool(!replaced);
+            if (queries == 0) return self.raiseWith(error.UnsupportedStatement).message("DO INSTEAD NOTHING rules are not supported for COPY", .{}).raise();
+            if (queries > 1) {
+                if (conditional) return self.raiseWith(error.UnsupportedStatement).message("conditional DO INSTEAD rules are not supported for COPY", .{}).raise();
+                if (also) return self.raiseWith(error.UnsupportedStatement).message("DO ALSO rules are not supported for COPY", .{}).raise();
+                return self.raiseWith(error.UnsupportedStatement).message("multi-statement DO INSTEAD rules are not supported for COPY", .{}).raise();
+            }
+            if (replaced) {
+                const first = R.firstWordOf(action);
+                const dml = types.keyword(first, "insert") or types.keyword(first, "update") or types.keyword(first, "delete") or
+                    types.keyword(first, "select") or types.keyword(first, "with") or types.keyword(first, "values") or types.keyword(first, "merge");
+                if (!dml) return self.raiseWith(error.UnsupportedStatement).message("COPY query must not be a utility command", .{}).raise();
+                returning = types.keyword(first, "select") or types.keyword(first, "values") or returningStart(action) != null;
+            }
+            if (!returning) return self.raiseWith(error.UnsupportedStatement).message("COPY query must have a RETURNING clause", .{}).raise();
         }
 
         /// Opens a COPY FROM in transaction `slot`: a statement
@@ -31962,6 +32035,16 @@ pub fn Database(comptime config: Config) type {
         fn applyModesStarted(self: *Self, slot: u16, modes: ast.Characteristics, from_begin: bool, started: bool) Error!void {
             const tx = &self.txs[slot];
             const in_sub = tx.userSavepoints() != 0;
+            // ImportSnapshot: no snapshot is ever exported here, so a valid
+            // identifier names no file (42704).
+            if (modes.snapshot) |id| {
+                if (started or in_sub) return self.raiseWith(error.ActiveSqlTransaction).message("SET TRANSACTION SNAPSHOT must be called before any query", .{}).raise();
+                if (tx.isolation != .repeatable_read and tx.isolation != .serializable)
+                    return self.raiseWith(error.UnsupportedStatement).message("a snapshot-importing transaction must have isolation level SERIALIZABLE or REPEATABLE READ", .{}).raise();
+                for (id) |byte| if (!(types.digit(byte) or (byte >= 'A' and byte <= 'F') or byte == '-'))
+                    return self.raiseWith(error.InvalidParameterValue).message("invalid snapshot identifier: \"{s}\"", .{id}).raise();
+                return self.raiseWith(error.UndefinedObject).message("snapshot \"{s}\" does not exist", .{id}).raise();
+            }
             const level = levelOf(modes.isolation, tx.isolation);
             // variable.c's check_transaction_isolation / _read_only /
             // _deferrable (25001).
@@ -32896,13 +32979,11 @@ pub fn Database(comptime config: Config) type {
 
         /// The characteristics COMMIT / ROLLBACK AND CHAIN carries into the
         /// next transaction (T261): the ending transaction's isolation level,
-        /// READ ONLY and DEFERRABLE. A transaction that failed outside any
-        /// savepoint has had its transaction settings undone, as
-        /// PostgreSQL's abort does: the next one takes the session defaults
-        /// (null).
+        /// READ ONLY and DEFERRABLE, failed or not (CommitTransactionCommand
+        /// saves them before the abort cleans up, TBLOCK_ABORT_END).
         pub fn chainCharacteristics(self: *const Self, slot: u16, failed: bool) ?ast.Characteristics {
+            _ = failed;
             const tx = &self.txs[slot];
-            if (failed and tx.userSavepoints() == 0) return null;
             const isolation: ast.Isolation = switch (tx.isolation) {
                 .read_committed => .read_committed,
                 .repeatable_read => .repeatable_read,
@@ -33385,7 +33466,9 @@ pub fn Database(comptime config: Config) type {
                         const other = &self.tables[other_found.slot];
                         if (other.pending_drop or (other.namespace == namespace and other.on_commit == 1)) continue;
                         for (other.constraints[0..other.constraint_count]) |*constraint| {
-                            if (constraint.kind == .foreign and constraint.ref_oid == table.oid) return error.UnsupportedStatement;
+                            if (constraint.kind == .foreign and constraint.ref_oid == table.oid)
+                                return self.raiseWith(error.UnsupportedStatement).message("unsupported ON COMMIT and foreign key combination", .{})
+                                    .detail("Table \"{s}\" references \"{s}\", but they do not have the same ON COMMIT setting.", .{ other.name.slice(), table.name.slice() }).raise();
                         }
                     }
                 }
@@ -35728,7 +35811,14 @@ pub fn Database(comptime config: Config) type {
             // (PostgreSQL: "SELECT FOR UPDATE / INSERT is not allowed in a
             // non-volatile function", 0A000).
             if (read_only) for (self.workspace.pool().queries[0..self.workspace.pool().query_len]) |*block| {
-                if (block.lock.strength != .none) return error.UnsupportedStatement;
+                const tag: []const u8 = switch (block.lock.strength) {
+                    .none => continue,
+                    .update => "SELECT FOR UPDATE",
+                    .no_key_update => "SELECT FOR NO KEY UPDATE",
+                    .share => "SELECT FOR SHARE",
+                    .key_share => "SELECT FOR KEY SHARE",
+                };
+                return self.raiseWith(error.UnsupportedStatement).message("{s} is not allowed in a non-volatile function", .{tag}).raise();
             };
             if (parsed.* != .query) {
                 const result = self.routine_result orelse return error.UnsupportedStatement;
@@ -36604,6 +36694,20 @@ pub fn Database(comptime config: Config) type {
 
         fn validateSettings(self: *Self, routine: *const RC.Routine) Error!void {
             if (routine.setting_count == 0) return;
+            // GUC_NO_RESET parameters refuse GUC_ACTION_SAVE (guc.c, 0A000).
+            for (0..routine.setting_count) |index| {
+                const entry = routine.setting(index);
+                const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+                switch (settingKind(entry[0..eq]) orelse continue) {
+                    .transaction_isolation, .transaction_read_only, .transaction_deferrable => {
+                        var lowered: [64]u8 = undefined;
+                        const length = @min(eq, lowered.len);
+                        for (entry[0..length], 0..) |byte, at| lowered[at] = types.lower(byte);
+                        return self.raiseWith(error.UnsupportedStatement).message("parameter \"{s}\" cannot be set locally in functions", .{lowered[0..length]}).raise();
+                    },
+                    else => {},
+                }
+            }
             var scratch_values = self.sessionState().values;
             try routineSettingValues(self.sessionState(), routine, &scratch_values);
         }

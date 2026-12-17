@@ -3015,6 +3015,12 @@ pub fn Store(comptime Raw: type) type {
                                     self.endTransaction(false);
                                     return err;
                                 };
+                                if (comptime @hasDecl(Raw, "touchedTemporaryObjects")) if (self.db().touchedTemporaryObjects(slot)) {
+                                    const err = self.described(error.UnsupportedStatement, "cannot PREPARE a transaction that has operated on temporary objects", .{});
+                                    self.db().abort(slot);
+                                    self.endTransaction(false);
+                                    return err;
+                                };
                                 self.store.prepareTransaction(slot, prepared.gid orelse {
                                     self.db().abort(slot);
                                     self.endTransaction(false);
