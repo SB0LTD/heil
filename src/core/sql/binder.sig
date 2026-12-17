@@ -10223,6 +10223,12 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!collation.collatable(node.ty)) return;
                     // A collatable input without a collation (InvalidOid).
                     if (node.collation_state == .none and node.collation == collation.no_collation) into.missing = true;
+                    // Two explicit collations (merge_collation_state, 42P21).
+                    if (node.collation_state == .explicit and into.state == .explicit and node.collation != into.oid) {
+                        const first = collation.nameOfOid(into.oid);
+                        const second = collation.nameOfOid(node.collation);
+                        if (first.len != 0 and second.len != 0) return fail(c, error.CollationMismatch).message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
+                    }
                     try into.add(node.collation, node.collation_state);
                 }
             };
