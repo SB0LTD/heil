@@ -21567,11 +21567,23 @@ pub fn Database(comptime config: Config) type {
                         table_options | self.columnOptions(table.oid, column, role, snap));
                 },
                 .sequence => {
+                    // has_sequence_privilege_*: a name is looked up before
+                    // the privilege string; a non-sequence is 42809.
+                    const relation = if (request.object == .name) try self.inquiryRelation(request.object) else null;
                     const mode = try self.privilegeTextReported(request.privileges, &sequence_privilege_names, &sequence_privilege_bits, false);
-                    const relation = (try self.inquiryRelation(request.object)) orelse return null;
-                    const slot = switch (relation) {
+                    const found = relation orelse (try self.inquiryRelation(request.object)) orelse return null;
+                    const slot = switch (found) {
                         .sequence => |slot| slot,
-                        else => return error.WrongObjectType,
+                        else => {
+                            const shown = switch (request.object) {
+                                .name => |name| name,
+                                else => switch (found) {
+                                    .table => |table_slot| self.tables[table_slot].name.slice(),
+                                    else => "",
+                                },
+                            };
+                            return self.raiseWith(error.WrongObjectType).message("\"{s}\" is not a sequence", .{shown}).raise();
+                        },
                     };
                     return privilegeGranted(mode, self.sequencePrivileges(slot, role, snap), self.objectOptions(.sequence_acl, self.seqs[slot].oid, self.sequenceOwner(slot, snap), role, snap));
                 },
