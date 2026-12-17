@@ -3436,6 +3436,8 @@ pub fn Routines(comptime config: types.Config) type {
                     const c = &self.cursor;
                     const saved = self.frame.variables.count;
                     defer self.frame.variables.count = saved;
+                    // A labeled block qualifies its variables (`label.name`).
+                    if (name.len != 0) _ = try self.frame.variables.markBlock(name.slice());
                     const statement_current = self.current;
                     if (mode == .run) self.current = .{ .start = c.start(), .during = true };
                     if (try c.take("declare")) {
@@ -3679,6 +3681,14 @@ pub fn Routines(comptime config: types.Config) type {
                         try c.advance();
                     } else {
                         const other = try c.identifier();
+                        // ALIAS FOR new / old: the trigger's row.
+                        const row = if (self.purpose == .trigger) self.frame.variables.rowRecord(other.slice()) else 0;
+                        if (row != 0 and self.frame.variables.find(other.slice()) == null) {
+                            try c.expectSymbol(.semicolon);
+                            const index = try self.frame.declare(name.slice(), .record, -1);
+                            self.frame.variables.items[index].row_alias = row;
+                            return;
+                        }
                         aliased = self.frame.variables.find(other.slice()) orelse return error.Syntax;
                     }
                     try c.expectSymbol(.semicolon);
@@ -3723,7 +3733,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const first = try c.identifier();
                     if (try c.takeSymbol(.dot)) {
                         const field = try c.identifier();
-                        const record: u8 = if (types.same(first.slice(), "new")) 1 else if (types.same(first.slice(), "old")) 2 else 0;
+                        const record = self.frame.variables.rowRecord(first.slice());
                         if (record == 0) return self.fieldTarget(first, field, mode);
                         const table = self.frame.variables.record_table orelse {
                             if (mode == .check) return .{ .record = record };
@@ -4928,7 +4938,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (self.purpose == .function and self.voidResult()) return error.TypeMismatch;
                     if (self.purpose == .trigger) {
                         // RETURN NEW / OLD / NULL.
-                        const which: Record = if (c.is("new")) .new else if (c.is("old")) .old else if (c.is("null")) .null_row else return error.UnsupportedStatement;
+                        var probe = c.*;
+                        const row: u8 = if (c.is("new")) 1 else if (c.is("old")) 2 else if (probe.identifier()) |word| self.frame.variables.rowRecord(word.slice()) else |_| 0;
+                        const which: Record = if (row == 1) .new else if (row == 2) .old else if (c.is("null")) .null_row else return error.UnsupportedStatement;
                         try c.advance();
                         try c.expectSymbol(.semicolon);
                         if (mode == .run) {
@@ -5217,6 +5229,10 @@ pub fn Routines(comptime config: types.Config) type {
                                 next += 1;
                                 if (raw == .boolean) {
                                     piece = if (raw.boolean) "t" else "f";
+                                } else if (raw == .bpchar) {
+                                    // bpcharout keeps the padding the text cast drops.
+                                    value = raw;
+                                    piece = value.bpchar.slice();
                                 } else {
                                     value = if (raw == .null_value) raw else try self.castValue(raw, from, .text, -1);
                                     piece = if (value == .text) value.text.slice() else "<NULL>";
@@ -5626,7 +5642,11 @@ pub fn Routines(comptime config: types.Config) type {
                     self.frame.row_count = rows;
                     self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
                     if (strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false, params);
-                    if (strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, true, params);
+                    // INSERT / UPDATE / DELETE / MERGE ... RETURNING INTO
+                    // takes at most one row, STRICT or not (mod_stmt).
+                    const first = firstWord(text);
+                    const modifying = params == .static and (types.keyword(first, "insert") or types.keyword(first, "update") or types.keyword(first, "delete") or types.keyword(first, "merge"));
+                    if ((strict or modifying) and capture.rows > 1) return self.strictFailure(error.TooManyRows, true, params);
                     // plpgsql.extra_warnings / extra_errors run-time checks.
                     const errors = self.host.routineExtraChecks(true);
                     const warnings = self.host.routineExtraChecks(false);
@@ -5778,6 +5798,13 @@ pub fn Routines(comptime config: types.Config) type {
                         const params: StrictParams = .{ .dynamic = .{ .frame = &frame, .count = parts.using_count } };
                         if (parts.strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false, params);
                         if (parts.strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, false, params);
+                        // A lone `record` variable takes the row and its shape,
+                        // as with a static INTO.
+                        const lone = parts.targets[0];
+                        if (parts.target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record and lone.typmod <= 0) {
+                            self.frame.cells[lone.index] = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
+                            return .normal;
+                        }
                         for (parts.targets[0..parts.target_count], 0..) |place, index| {
                             const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
                             try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);

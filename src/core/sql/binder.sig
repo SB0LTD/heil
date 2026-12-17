@@ -1153,6 +1153,8 @@ pub fn Binder(comptime config: types.Config) type {
             shape: u8 = 0,
             /// PL/pgSQL ALIAS FOR (B11 wave 6): the aliased variable's index + 1.
             alias: u16 = 0,
+            /// `name ALIAS FOR new | old` in a trigger: 1 (NEW) or 2 (OLD).
+            row_alias: u8 = 0,
             /// A domain-typed parameter or variable's domain (or domain array
             /// type): assignments pass its constraints and pg_typeof names it
             /// (B11 wave 6, domain-routines lane); 0 for others.
@@ -1242,6 +1244,51 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 self.record_shapes[shape] = .{ .start = self.record_bytes_len, .len = 0 };
                 return .{ .variables = self, .index = shape };
+            }
+
+            /// A labeled PL/pgSQL block's marker: an item named 0x01 +
+            /// the label, which no variable name matches, before the
+            /// block's own declarations.
+            pub fn markBlock(self: *RoutineVariables, label: []const u8) error{ ColumnCapacity, NameCapacity }!usize {
+                if (self.count == config.routine_variables) return error.ColumnCapacity;
+                if (label.len + 1 > config.name_bytes) return error.NameCapacity;
+                const index = self.count;
+                self.items[index] = .{ .ty = .unknown };
+                self.items[index].name.bytes[0] = 1;
+                @memcpy(self.items[index].name.bytes[1..][0..label.len], label);
+                self.items[index].name.len = @intCast(label.len + 1);
+                self.count = index + 1;
+                return index;
+            }
+
+            /// `label.name` (plpgsql_ns_lookup): the variable `name`
+            /// declared in the innermost visible block labeled `label`.
+            pub fn findInBlock(self: *const RoutineVariables, label: []const u8, name: []const u8) ?usize {
+                var index = self.count;
+                while (index != 0) {
+                    index -= 1;
+                    const marker = self.items[index].name.slice();
+                    if (marker.len == 0 or marker[0] != 1 or !types.same(marker[1..], label)) continue;
+                    for (self.items[index + 1 .. self.count], index + 1..) |*item, at| {
+                        if (item.name.len != 0 and item.name.bytes[0] == 1) continue;
+                        if (types.same(item.name.slice(), name)) return if (item.alias != 0) item.alias - 1 else at;
+                    }
+                    return null;
+                }
+                return null;
+            }
+
+            /// A trigger's NEW (1) / OLD (2) row under its own name or an
+            /// ALIAS FOR it; 0 for any other name.
+            pub fn rowRecord(self: *const RoutineVariables, name: []const u8) u8 {
+                if (types.same(name, "new")) return 1;
+                if (types.same(name, "old")) return 2;
+                var index = self.count;
+                while (index != 0) {
+                    index -= 1;
+                    if (types.same(self.items[index].name.slice(), name)) return self.items[index].row_alias;
+                }
+                return 0;
             }
 
             pub fn find(self: *const RoutineVariables, name: []const u8) ?usize {
@@ -15132,7 +15179,7 @@ pub fn Binder(comptime config: types.Config) type {
         fn resolveVariable(context: *const Context, scope: *const Scope, variables: *const RoutineVariables, n: *ast.Node, wanted: V.Name, qualifier: ?V.Name) Error!bool {
             if (!variables.covers(context.pool, n)) return false;
             if (qualifier) |q| {
-                const record: u8 = if (types.same(q.slice(), "new")) 1 else if (types.same(q.slice(), "old")) 2 else 0;
+                const record = variables.rowRecord(q.slice());
                 if (record != 0) if (variables.record_table) |table| {
                     if (relationNamed(scope, q.slice())) return false;
                     for (table.columns[0..table.column_count], 0..) |*column, index| {
@@ -15146,6 +15193,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (relationNamed(scope, q.slice())) return false;
                     const index = variables.find(wanted.slice()) orelse return false;
                     if (index >= variables.parameters) return false;
+                    const item = &variables.items[index];
+                    bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
+                    variableNominal(context, n, item);
+                    return true;
+                }
+                // `label.variable` of a labeled block.
+                if (variables.findInBlock(q.slice(), wanted.slice())) |index| {
+                    if (relationNamed(scope, q.slice())) return false;
                     const item = &variables.items[index];
                     bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
                     variableNominal(context, n, item);
@@ -15170,8 +15225,9 @@ pub fn Binder(comptime config: types.Config) type {
             // A trigger's bare NEW / OLD: the whole row, typed as the
             // table's row type (PL/pgSQL's row variables).
             if (variables.record_table) |table| if (n.qualifier.len == 0 and !columnVisible(context, scope, wanted.slice())) {
-                const record: u8 = if (types.same(wanted.slice(), "new")) 1 else if (types.same(wanted.slice(), "old")) 2 else 0;
-                if (record != 0 and variables.find(wanted.slice()) == null) {
+                const record = variables.rowRecord(wanted.slice());
+                const named = variables.find(wanted.slice());
+                if (record != 0 and (named == null or variables.items[named.?].row_alias != 0)) {
                     const id = nodeIndex(context, n);
                     var head: u16 = none;
                     var last: u16 = none;
@@ -15329,6 +15385,20 @@ pub fn Binder(comptime config: types.Config) type {
                 types.same(toName(context, schema_ident).slice(), variables.routine_name.slice()))
             {
                 if (variables.find(q.slice())) |index| if (index < variables.parameters and variables.items[index].ty == .record) {
+                    const item = &variables.items[index];
+                    if (item.typmod <= 0 and item.shape == 0) return error.ObjectNotInPrerequisiteState;
+                    const base = try context.pool.add(.{});
+                    bindVariableNode(context.node(base), 0, index, 0, item.ty, item.typmod);
+                    const field = (try recordField(context, scope, base, wanted.slice(), 0)) orelse return error.ColumnNotFound;
+                    const name = n.name;
+                    n.* = .{ .kind = .field_select, .a = base, .name = name, .integer = @intCast(field.index), .ty = field.ty, .typmod = field.typmod, .next = n.next };
+                    try context.pool.raise(nodeIndex(context, n), base);
+                    return;
+                };
+            };
+            // `label.record.field` of a labeled block's record variable.
+            if (context.variables) |variables| if (schema) |schema_ident| if (qualifier) |q| if (variables.covers(context.pool, n)) {
+                if (variables.findInBlock(toName(context, schema_ident).slice(), q.slice())) |index| if (variables.items[index].ty == .record) {
                     const item = &variables.items[index];
                     if (item.typmod <= 0 and item.shape == 0) return error.ObjectNotInPrerequisiteState;
                     const base = try context.pool.add(.{});
