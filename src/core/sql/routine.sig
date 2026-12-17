@@ -2735,6 +2735,11 @@ pub fn Routines(comptime config: types.Config) type {
         /// GET STACKED DIAGNOSTICS). RAISE and ASSERT fill one in the host
         /// (routineRaise) before raising; other errors are described from
         /// the conditions table (routineDiagnostics).
+        /// plpgsql.extra_warnings / extra_errors checks (plpgsql_extra_checks).
+        pub const extra_shadowed_variables: u8 = 1;
+        pub const extra_too_many_rows: u8 = 2;
+        pub const extra_strict_multi_assignment: u8 = 4;
+
         pub const Diagnostics = struct {
             active: bool = false,
             err: Error = error.RaiseException,
@@ -3266,6 +3271,7 @@ pub fn Routines(comptime config: types.Config) type {
                 fn declaration(self: *Self, mode: Mode) Error!void {
                     const c = &self.cursor;
                     const name = try c.identifier();
+                    if (mode == .check) try self.shadowCheck(name.slice());
                     // ALIAS FOR and bound cursors (B11 wave 6).
                     if (c.is("alias")) return self.aliasDeclaration(name);
                     if (c.is("cursor") or c.is("scroll") or (c.is("no") and try self.nextWordIs("scroll"))) return self.cursorDeclaration(name, mode);
@@ -4980,6 +4986,45 @@ pub fn Routines(comptime config: types.Config) type {
                     return err;
                 }
 
+                /// shadowed_variables (compile time): a declaration whose
+                /// name an outer block or a parameter already declares is
+                /// 42712 under extra_errors, else a WARNING.
+                fn shadowCheck(self: *Self, name: []const u8) Error!void {
+                    const errors = self.host.routineExtraChecks(true);
+                    const warnings = self.host.routineExtraChecks(false);
+                    if ((errors | warnings) & extra_shadowed_variables == 0) return;
+                    const variables = &self.frame.variables;
+                    var shadows = false;
+                    for (variables.items[0..variables.count]) |*item| {
+                        if (types.same(item.name.slice(), name)) shadows = true;
+                    }
+                    if (!shadows) return;
+                    var diag: Diagnostics = .{ .active = true, .err = error.DuplicateAlias, .state = "42712".* };
+                    var writer: std.Io.Writer = .fixed(&diag.message.bytes);
+                    writer.print("variable \"{s}\" shadows a previously defined variable", .{name}) catch {};
+                    diag.message.len = writer.end;
+                    if (errors & extra_shadowed_variables != 0) {
+                        self.host.routineRaise(&diag);
+                        return error.DuplicateAlias;
+                    }
+                    self.host.routineNotice(.warning, &diag, true);
+                }
+
+                /// strict_multi_assignment: an error (42804) under
+                /// extra_errors, else a WARNING.
+                fn multiAssignment(self: *Self, errors: u8) Error!void {
+                    const fatal = errors & extra_strict_multi_assignment != 0;
+                    var diag: Diagnostics = .{ .active = true, .err = error.TypeMismatch, .state = "42804".* };
+                    setText(&diag.message, "number of source and target fields in assignment does not match");
+                    setText(&diag.detail, if (fatal) "strict_multi_assignment check of extra_errors is active." else "strict_multi_assignment check of extra_warnings is active.");
+                    setText(&diag.hint, "Make sure the query returns the exact list of columns.");
+                    if (fatal) {
+                        self.host.routineRaise(&diag);
+                        return error.TypeMismatch;
+                    }
+                    self.host.routineNotice(.warning, &diag, true);
+                }
+
                 /// The parameters a STRICT failure's DETAIL lists: the
                 /// variables a static statement reads (the text outside
                 /// INTO), or the USING values of an EXECUTE.
@@ -5257,11 +5302,34 @@ pub fn Routines(comptime config: types.Config) type {
                     self.frame.cells[self.frame.found] = .{ .boolean = rows != 0 };
                     if (strict and capture.rows == 0) return self.strictFailure(error.NoDataFound, false, params);
                     if (strict and capture.rows > 1) return self.strictFailure(error.TooManyRows, true, params);
+                    // plpgsql.extra_warnings / extra_errors run-time checks.
+                    const errors = self.host.routineExtraChecks(true);
+                    const warnings = self.host.routineExtraChecks(false);
+                    if (!strict and capture.rows > 1 and (errors | warnings) & extra_too_many_rows != 0) {
+                        var diag: Diagnostics = .{ .active = true, .err = error.TooManyRows, .state = "P0003".* };
+                        setText(&diag.message, "query returned more than one row");
+                        setText(&diag.hint, "Make sure the query returns a single row, or use LIMIT 1.");
+                        if (errors & extra_too_many_rows != 0) {
+                            self.host.routineRaise(&diag);
+                            return error.TooManyRows;
+                        }
+                        self.host.routineNotice(.warning, &diag, true);
+                    }
                     const lone = targets[0];
                     // A composite variable takes the columns as its fields
                     // even from one record column (records lane: PostgreSQL
                     // assigns that record to the first field).
                     if (target_count == 1 and lone.record == 0 and lone.field == null and lone.ty == .record) {
+                        if (lone.typmod > 0 and capture.rows != 0 and (errors | warnings) & extra_strict_multi_assignment != 0) {
+                            const item = &self.frame.variables.items[lone.index];
+                            if (item.typmod > 0) {
+                                const layout = value_module.compositeLayout(self.host.routineSession(), @intCast(item.typmod)) orelse return error.UndefinedObject;
+                                var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                                var count: usize = 0;
+                                while (fields.next()) |_| count += 1;
+                                if (count != capture.count) try self.multiAssignment(errors);
+                            }
+                        }
                         if (lone.typmod > 0 and capture.rows != 0) try self.ioRecordColumns(lone, &capture);
                         const row = if (capture.rows == 0) V.Cell.null_value else try self.rowRecord(lone, &capture);
                         // A record variable keeps the row's own shape.
@@ -5270,7 +5338,9 @@ pub fn Routines(comptime config: types.Config) type {
                         } else try self.storeCast(lone, row, .record);
                         return .normal;
                     }
-                    if (capture.count != target_count and !(capture.rows == 0)) return error.Syntax;
+                    // Missing columns leave NULL, extra ones are ignored,
+                    // unless strict_multi_assignment checks (exec_move_row).
+                    if (capture.count != target_count and capture.rows != 0 and (errors | warnings) & extra_strict_multi_assignment != 0) try self.multiAssignment(errors);
                     for (targets[0..target_count], 0..) |place, index| {
                         const value: V.Cell = if (capture.rows == 0 or index >= capture.count) .null_value else capture.cells[index];
                         try self.storeCast(place, value, if (index < capture.count) capture.tys[index] else .unknown);

@@ -36318,6 +36318,22 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// plpgsql.extra_errors (`errors`) or extra_warnings: the checks
+        /// named ("all", "none", or a comma list), as R.extra_* bits.
+        pub fn routineExtraChecks(self: *Self, errors: bool) u8 {
+            var buffer: [96]u8 = undefined;
+            const length = self.settingText(self.routine_slot, if (errors) "plpgsql.extra_errors" else "plpgsql.extra_warnings", &buffer) catch return 0;
+            var bits: u8 = 0;
+            var words = std.mem.tokenizeAny(u8, buffer[0..length], ", \t");
+            while (words.next()) |word| {
+                if (types.keyword(word, "all")) bits = R.extra_shadowed_variables | R.extra_too_many_rows | R.extra_strict_multi_assignment
+                else if (types.keyword(word, "shadowed_variables")) bits |= R.extra_shadowed_variables
+                else if (types.keyword(word, "too_many_rows")) bits |= R.extra_too_many_rows
+                else if (types.keyword(word, "strict_multi_assignment")) bits |= R.extra_strict_multi_assignment;
+            }
+            return bits;
+        }
+
         /// plpgsql.check_asserts (default on): off skips ASSERT.
         pub fn routineCheckAsserts(self: *Self) bool {
             var buffer: [16]u8 = undefined;
