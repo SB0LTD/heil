@@ -979,13 +979,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.number(wide, table.depend_count);
             for (table.depends[0..table.depend_count]) |oid| try writer.int(u32, oid);
             try writer.int(u32, table.parent);
-            const partition = &table.partition;
-            try writer.int(u8, @intFromEnum(partition.strategy));
-            try writer.number(wide, partition.key);
-            try writer.int(u8, @intFromEnum(partition.bound));
-            try writer.int(u8, partition.count);
-            try writer.int(u8, partition.unbounded);
-            for (partition.values[0..partition.count]) |*cell| try encodeValue(writer, cell);
+            try encodePartition(writer, wide, &table.partition);
             if (v4) {
                 try writer.int(u32, table.primary_constraint_oid);
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
@@ -2712,19 +2706,99 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (extras.depend_count > S.depend_capacity) return error.ChangeRecordConflict;
             for (extras.depends[0..extras.depend_count]) |*oid| oid.* = try reader.int(u32);
             extras.parent = try reader.int(u32);
+            try decodePartition(reader, wide, extras, out.count);
+        }
+
+        /// The partitioning part of a definition. Round 2 (partitioning
+        /// lane) writes strategy | 0x80, then the key (element count u8;
+        /// per element its column number or the expression sentinel, data
+        /// type u8, collation u32, operator class u32), the expression
+        /// texts (u16 + bytes), bound kind u8, value count u8, eight range
+        /// datum kinds, modulus u32, remainder u32 and the values. Earlier
+        /// definitions (strategy without 0x80: one key column, unbounded
+        /// flags) still decode.
+        fn encodePartition(writer: anytype, wide: bool, partition: *const S.Partition) Error!void {
+            try writer.int(u8, @intFromEnum(partition.strategy) | 0x80);
+            try writer.int(u8, partition.key_count);
+            for (partition.keyColumns(), 0..) |column, position| {
+                try writer.number(wide, if (column != S.expression_key) @as(usize, column) else if (wide) 0xffff else 0xff);
+                try writer.int(u8, @intFromEnum(partition.key_types[position]));
+                try writer.int(u32, partition.collations[position]);
+                try writer.int(u32, partition.opclasses[position]);
+            }
+            const text = partition.expressions.slice();
+            try writer.int(u16, try shortLength(text.len));
+            try writer.bytes(text);
+            try writer.int(u8, @intFromEnum(partition.bound));
+            try writer.int(u8, partition.count);
+            try writer.bytes(&partition.kinds);
+            try writer.int(u32, partition.modulus);
+            try writer.int(u32, partition.remainder);
+            for (0..partition.count) |position| {
+                const cell = partition.value(position);
+                try encodeValue(writer, &cell);
+            }
+        }
+
+        fn decodePartition(reader: *Reader, wide: bool, extras: *S.Extras, column_count: usize) Error!void {
             const partition = &extras.partition;
-            const strategy = try reader.int(u8);
-            partition.key = std.math.cast(Column, try reader.number(wide)) orelse return error.InvalidChangeRecord;
-            const bound = try reader.int(u8);
-            partition.count = try reader.int(u8);
-            partition.unbounded = try reader.int(u8);
-            if (strategy > 2 or bound > 3 or partition.count > S.partition_values or partition.unbounded > 3) return error.InvalidChangeRecord;
-            partition.strategy = @enumFromInt(strategy);
-            partition.bound = @enumFromInt(bound);
+            partition.* = .{};
+            const first = try reader.int(u8);
+            if (first & 0x80 == 0) {
+                const key = std.math.cast(Column, try reader.number(wide)) orelse return error.InvalidChangeRecord;
+                const bound = try reader.int(u8);
+                const count = try reader.int(u8);
+                const unbounded = try reader.int(u8);
+                if (first > 2 or bound > 3 or count > 4 or unbounded > 3) return error.InvalidChangeRecord;
+                partition.strategy = @enumFromInt(first);
+                partition.bound = @enumFromInt(bound);
+                if (partition.strategy != .none) {
+                    if (key >= column_count) return error.InvalidChangeRecord;
+                    partition.key_count = 1;
+                    partition.keys[0] = key;
+                }
+                for (0..count) |position| {
+                    const cell = (try decodeValue(reader)).cell;
+                    if (partition.bound == .range and (unbounded >> @intCast(position)) & 1 != 0) {
+                        partition.kinds[position] = if (position == 0) 1 else 2;
+                    }
+                    partition.push(&cell) catch return error.InvalidChangeRecord;
+                }
+            } else {
+                const strategy = first & 0x7f;
+                const key_count = try reader.int(u8);
+                if (strategy > 3 or key_count > S.partition_keys or (strategy == 0) != (key_count == 0)) return error.InvalidChangeRecord;
+                partition.strategy = @enumFromInt(strategy);
+                partition.key_count = key_count;
+                for (0..key_count) |position| {
+                    const raw = try reader.number(wide);
+                    const sentinel: usize = if (wide) 0xffff else 0xff;
+                    if (raw == sentinel) partition.keys[position] = S.expression_key else {
+                        if (raw >= column_count) return error.InvalidChangeRecord;
+                        partition.keys[position] = std.math.cast(Column, raw) orelse return error.InvalidChangeRecord;
+                    }
+                    partition.key_types[position] = @enumFromInt(try reader.int(u8));
+                    partition.collations[position] = try reader.int(u32);
+                    partition.opclasses[position] = try reader.int(u32);
+                }
+                try decodeText(reader, &partition.expressions);
+                const bound = try reader.int(u8);
+                if (bound > 4) return error.InvalidChangeRecord;
+                partition.bound = @enumFromInt(bound);
+                const count = try reader.int(u8);
+                for (&partition.kinds) |*kind| {
+                    kind.* = try reader.int(u8);
+                    if (kind.* > 2) return error.InvalidChangeRecord;
+                }
+                partition.modulus = try reader.int(u32);
+                partition.remainder = try reader.int(u32);
+                for (0..count) |_| {
+                    const cell = (try decodeValue(reader)).cell;
+                    partition.push(&cell) catch return error.InvalidChangeRecord;
+                }
+            }
             if ((partition.strategy == .none) != (extras.relkind != 'p')) return error.InvalidChangeRecord;
-            if (partition.strategy != .none and partition.key >= out.count) return error.InvalidChangeRecord;
             if (partition.bound != .none and extras.parent == 0) return error.InvalidChangeRecord;
-            for (partition.values[0..partition.count]) |*cell| cell.* = (try decodeValue(reader)).cell;
         }
 
         fn decodeDefinition(reader: *Reader, out: *Definition) Error!void {

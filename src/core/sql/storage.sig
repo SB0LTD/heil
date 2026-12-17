@@ -28,6 +28,7 @@ const types = @import("types.sig");
 const value_heap = @import("value_heap.sig");
 const character = @import("character.sig");
 const index_key = @import("index_key.sig");
+const partition_key = @import("partition_key.sig");
 const scan_zones = @import("scan_zones.sig");
 const exclusive = @import("exclusive.sig");
 const schema_arena = @import("schema_arena.sig");
@@ -955,20 +956,126 @@ pub fn Storage(comptime config: types.Config) type {
         }
 
         /// PARTITION BY strategy of a partitioned table ('p') and the bound
-        /// of a partition (`parent` != 0 with relkind 'r').
-        pub const PartitionStrategy = enum(u8) { none = 0, range = 1, list = 2 };
-        pub const PartitionBound = enum(u8) { none = 0, range = 1, list = 2, default = 3 };
-        pub const partition_values: usize = 4;
+        /// of a partition (`parent` != 0 with a bound). A sub-partitioned
+        /// partition has both (regression round 2, partitioning lane).
+        pub const PartitionStrategy = enum(u8) { none = 0, range = 1, list = 2, hash = 3 };
+        pub const PartitionBound = enum(u8) { none = 0, range = 1, list = 2, default = 3, hash = 4 };
+        /// Key elements of one partition key (PostgreSQL allows 32; more
+        /// here is ProgramLimitExceeded at CREATE TABLE).
+        pub const partition_keys: usize = 4;
+        /// Values of one bound: LIST values, or a RANGE bound's lower then
+        /// upper datums (2 x key elements).
+        pub const partition_values: usize = 255;
+        pub const PartitionBounds = partition_key.Bounds(config);
         pub const Partition = struct {
             strategy: PartitionStrategy = .none,
-            key: ColumnNumber = 0,
+            /// Key elements: a column, or expression_key (its text is the
+            /// next of `expressions`, its value the next program element).
+            key_count: u8 = 0,
+            keys: [partition_keys]ColumnNumber = @splat(0),
+            /// Each element's type, collation OID (0: the type's default)
+            /// and operator class OID (0: the type's default class).
+            key_types: [partition_keys]types.DataType = @splat(.integer),
+            collations: [partition_keys]u32 = @splat(0),
+            opclasses: [partition_keys]u32 = @splat(0),
+            /// Expression elements' source texts in key order, NUL-separated.
+            expressions: V.Text = .{},
+            /// The expression elements compiled (index_key.sig); derived
+            /// from `expressions` whenever a definition is installed.
+            program: KeyPrograms.Program = .{},
             bound: PartitionBound = .none,
-            /// RANGE: values[0] FROM, values[1] TO; bit 0 / bit 1 of
-            /// `unbounded` mark MINVALUE / MAXVALUE. LIST: `count` values.
+            /// LIST: values; RANGE: 2 x key elements (lower, then upper).
             count: u8 = 0,
-            unbounded: u8 = 0,
-            values: [partition_values]V.Cell = @splat(.null_value),
+            /// RANGE datum kinds (partition_key.RangeKind) per position.
+            kinds: [2 * partition_keys]u8 = @splat(0),
+            /// HASH: WITH (MODULUS m, REMAINDER r).
+            modulus: u32 = 0,
+            remainder: u32 = 0,
+            /// The bound values encoded (partition_key.Bounds.encode).
+            data_len: u16 = 0,
+            data: [config.partition_bound_bytes]u8 = @splat(0),
+
+            pub fn keyColumns(self: *const Partition) []const ColumnNumber {
+                return self.keys[0..self.key_count];
+            }
+
+            /// Bound value `position` (decoded).
+            pub fn value(self: *const Partition, position: usize) V.Cell {
+                var at: usize = 0;
+                var index: usize = 0;
+                while (index < position) : (index += 1) _ = PartitionBounds.decode(&self.data, &at);
+                return PartitionBounds.decode(&self.data, &at);
+            }
+
+            /// All bound values decoded (count of them).
+            pub fn values(self: *const Partition, out: []V.Cell) usize {
+                var at: usize = 0;
+                const n = @min(out.len, self.count);
+                for (out[0..n]) |*cell| cell.* = PartitionBounds.decode(&self.data, &at);
+                return n;
+            }
+
+            /// Appends a bound value (54000 when it does not fit).
+            pub fn push(self: *Partition, cell: *const V.Cell) Error!void {
+                if (self.count == partition_values or !PartitionBounds.encode(&self.data, &self.data_len, cell)) return error.ProgramLimitExceeded;
+                self.count += 1;
+            }
+
+            /// Drops the bound (DETACH PARTITION, NO INHERIT).
+            pub fn clearBound(self: *Partition) void {
+                self.bound = .none;
+                self.count = 0;
+                self.kinds = @splat(0);
+                self.modulus = 0;
+                self.remainder = 0;
+                self.data_len = 0;
+            }
+
+            /// Copies another partition's bound part (ATTACH PARTITION).
+            pub fn setBound(self: *Partition, other: *const Partition) void {
+                self.bound = other.bound;
+                self.count = other.count;
+                self.kinds = other.kinds;
+                self.modulus = other.modulus;
+                self.remainder = other.remainder;
+                self.data_len = other.data_len;
+                self.data = other.data;
+            }
+
+            /// Whether key element `element` is the column `column` (or an
+            /// expression reading it: see keyUsesColumn in the binder).
+            pub fn keyHasColumn(self: *const Partition, column: usize) bool {
+                for (self.keyColumns()) |key| if (key != expression_key and key == column) return true;
+                return false;
+            }
         };
+
+        /// The key values of a row of a partitioned table (its column and
+        /// expression elements, in key order).
+        pub fn partitionKeyValues(partition: *const Partition, cells: []const V.Cell, out: *[partition_keys]V.Cell) Error!usize {
+            var element: usize = 0;
+            for (partition.keyColumns(), 0..) |column, position| {
+                if (column == expression_key) {
+                    if (!partition.program.ready() or element >= partition.program.elements) return error.UnsupportedStatement;
+                    out[position] = try KeyPrograms.eval(&partition.program, element, cells);
+                    element += 1;
+                } else out[position] = cells[column];
+            }
+            return partition.key_count;
+        }
+
+        /// compute_partition_hash_value: the row hash of key values (NULL
+        /// elements are skipped). Null when an element's type has no
+        /// default hash support here.
+        pub fn partitionRowHash(parent: *const Partition, key: []const V.Cell) ?u64 {
+            var row: u64 = 0;
+            for (key, 0..) |*cell, position| {
+                if (cell.* == .null_value) continue;
+                const hash = PartitionBounds.hashCell(cell, parent.key_types[position], partition_key.hash_partition_seed) orelse return null;
+                row = partition_key.hashCombine64(row, hash);
+            }
+            return row;
+        }
 
         const ScanHint = struct { slot: u32 align(64) = 0 };
 
@@ -1455,42 +1562,38 @@ pub fn Storage(comptime config: types.Config) type {
             table.view_flags = extras.view_flags;
         }
 
-        /// Whether a partition bound admits a key value (NULL only into a
-        /// DEFAULT partition or a list naming NULL).
-        pub fn partitionContains(partition: *const Partition, key: *const V.Cell) bool {
+        /// Whether a partition's bound admits the key values `key` of its
+        /// parent's key (NULL only into a DEFAULT partition or a list
+        /// naming NULL; `row_hash` for a hash bound). DEFAULT admits
+        /// nothing here: callers check its siblings.
+        pub fn partitionContains(partition: *const Partition, key: []const V.Cell, row_hash: ?u64) bool {
             switch (partition.bound) {
                 .none, .default => return false,
+                .hash => {
+                    const hash = row_hash orelse return false;
+                    return partition.modulus != 0 and hash % partition.modulus == partition.remainder;
+                },
                 .range => {
-                    if (key.* == .null_value) return false;
-                    if (partition.unbounded & 1 == 0 and V.compare(key, &partition.values[0]) < 0) return false;
-                    if (partition.unbounded & 2 == 0 and V.compare(key, &partition.values[1]) >= 0) return false;
+                    for (key) |*cell| if (cell.* == .null_value) return false;
+                    const n = key.len;
+                    if (n == 0 or 2 * n != partition.count) return false;
+                    var datums: [2 * partition_keys]V.Cell = undefined;
+                    _ = partition.values(datums[0 .. 2 * n]);
+                    if (PartitionBounds.rangeDatumCompare(datums[0..n], partition.kinds[0..n], key) > 0) return false;
+                    if (PartitionBounds.rangeDatumCompare(datums[n .. 2 * n], partition.kinds[n .. 2 * n], key) <= 0) return false;
                     return true;
                 },
                 .list => {
-                    for (partition.values[0..partition.count]) |*value| {
-                        if (key.* != .null_value and V.compare(key, value) == 0) return true;
+                    if (key.len == 0) return false;
+                    var at: usize = 0;
+                    for (0..partition.count) |_| {
+                        const listed = PartitionBounds.decode(&partition.data, &at);
+                        if (listed == .null_value) {
+                            if (key[0] == .null_value) return true;
+                        } else if (key[0] != .null_value and V.compare(&key[0], &listed) == 0) return true;
                     }
                     return false;
                 },
-            }
-        }
-
-        /// Whether two sibling partition bounds share a key value.
-        pub fn partitionsOverlap(a: *const Partition, b: *const Partition) bool {
-            if (a.bound == .default and b.bound == .default) return true;
-            if (a.bound != b.bound) return false;
-            switch (a.bound) {
-                .range => {
-                    // [a0, a1) and [b0, b1) meet iff a0 < b1 and b0 < a1.
-                    const a_below = (a.unbounded & 1 != 0) or (b.unbounded & 2 != 0) or V.compare(&a.values[0], &b.values[1]) < 0;
-                    const b_below = (b.unbounded & 1 != 0) or (a.unbounded & 2 != 0) or V.compare(&b.values[0], &a.values[1]) < 0;
-                    return a_below and b_below;
-                },
-                .list => {
-                    for (a.values[0..a.count]) |*value| if (partitionContains(b, value)) return true;
-                    return false;
-                },
-                else => return false,
             }
         }
 

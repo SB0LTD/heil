@@ -1013,6 +1013,26 @@ fn rowTypeInUse() !void {
     try rejectsSaying("ALTER TABLE at_tab1 ALTER COLUMN b TYPE varchar", error.UnsupportedStatement, "cannot alter table \"at_tab1\" because column \"at_tab3.y\" uses its row type", null, "SELECT atttypid FROM pg_attribute WHERE attrelid = 'at_tab1'::regclass AND attname = 'b'", "25");
 }
 
+/// WITHOUT OVERLAPS keys and PERIOD foreign keys on partitioned tables.
+fn temporalPartitioned() !void {
+    reset();
+    try run("CREATE TABLE tpr (id int4range, valid_at daterange, name text, CONSTRAINT tpr_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)) PARTITION BY LIST (id)");
+    try run("CREATE TABLE tp1 PARTITION OF tpr FOR VALUES IN ('[1,2)', '[2,3)')");
+    try run("CREATE TABLE tp2 PARTITION OF tpr FOR VALUES IN ('[3,4)', '[4,5)')");
+    try run("INSERT INTO tpr (id, valid_at, name) VALUES ('[1,2)', daterange('2000-01-01', '2000-02-01'), 'one'), ('[1,2)', daterange('2000-02-01', '2000-03-01'), 'one'), ('[3,4)', daterange('2000-01-01', '2010-01-01'), 'three')");
+    try expect("SELECT id, valid_at FROM tp1 ORDER BY id, valid_at", "[1,2)|[2000-01-01,2000-02-01);[1,2)|[2000-02-01,2000-03-01)");
+    try expect("SELECT conname FROM pg_constraint WHERE contype = 'p' ORDER BY 1", "tp1_pkey;tp2_pkey;tpr_pk");
+    try rejectsSaying("INSERT INTO tpr VALUES ('[1,2)', daterange('2000-01-15', '2000-01-20'), 'x')", error.ExclusionViolation, "conflicting key value violates exclusion constraint \"tp1_pkey\"", "Key (id, valid_at)=([1,2), [2000-01-15,2000-01-20)) conflicts with existing key (id, valid_at)=([1,2), [2000-01-01,2000-02-01)).", "SELECT count(*) FROM tpr", "3");
+    try rejectsSaying("CREATE TABLE tbad (id int4range, valid_at daterange, CONSTRAINT tbad_pk PRIMARY KEY (id, valid_at WITHOUT OVERLAPS)) PARTITION BY LIST (valid_at)", error.UnsupportedStatement, "cannot match partition key to index on column \"valid_at\" using non-equal operator \"&&\"", null, "SELECT count(*) FROM pg_class WHERE relname = 'tbad'", "0");
+    // A PERIOD foreign key covered across the referenced rows of a partition.
+    try run("CREATE TABLE tfk (id int4range, valid_at daterange, parent_id int4range, CONSTRAINT tfk_fk FOREIGN KEY (parent_id, PERIOD valid_at) REFERENCES tpr (id, PERIOD valid_at))");
+    try run("INSERT INTO tfk VALUES ('[1,2)', daterange('2000-01-05', '2000-02-15'), '[1,2)')");
+    try rejectsSaying("INSERT INTO tfk VALUES ('[2,3)', daterange('2000-01-05', '2000-04-15'), '[1,2)')", error.ForeignKeyViolation, "insert or update on table \"tfk\" violates foreign key constraint \"tfk_fk\"", "Key (parent_id, valid_at)=([1,2), [2000-01-05,2000-04-15)) is not present in table \"tpr\".", "SELECT count(*) FROM tfk", "1");
+    try rejectsSaying("DELETE FROM tpr WHERE id = '[1,2)' AND valid_at = daterange('2000-02-01', '2000-03-01')", error.ForeignKeyViolation, "update or delete on table \"tpr\" violates foreign key constraint \"tfk_fk\" on table \"tfk\"", "Key (id, valid_at)=([1,2), [2000-02-01,2000-03-01)) is still referenced from table \"tfk\".", "SELECT count(*) FROM tpr", "3");
+    try run("DELETE FROM tpr WHERE id = '[3,4)'");
+    try expect("SELECT count(*) FROM tp2", "0");
+}
+
 /// Typed tables (CREATE TABLE ... OF type; transformOfType).
 fn typedTables() !void {
     reset();
@@ -1159,6 +1179,7 @@ pub fn main() !void {
     try deleteSetColumns();
     try foreignKeyForms();
     try rowTypeInUse();
+    try temporalPartitioned();
     try typedTables();
     try insertTargetBounds();
     try tableddlMessages();
