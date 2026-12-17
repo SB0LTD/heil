@@ -20983,6 +20983,23 @@ pub fn Database(comptime config: Config) type {
         /// convert_any_priv_string: privilege names separated by commas (any
         /// case, blanks around each ignored), each optionally WITH GRANT
         /// OPTION (pg_has_role: also WITH ADMIN OPTION); 22023 otherwise.
+        /// convert_any_priv_string: an unknown privilege word is
+        /// "unrecognized privilege type: \"x\"" (22023).
+        noinline fn privilegeTextReported(self: *Self, text: []const u8, names: []const []const u8, bits: []const u32, admin: bool) Error!PrivilegeMode {
+            return privilegeText(text, names, bits, admin) catch |err| {
+                if (err != error.InvalidParameterValue) return err;
+                var rest = text;
+                while (true) {
+                    const comma = std.mem.indexOfScalar(u8, rest, ',');
+                    const chunk = std.mem.trim(u8, if (comma) |at| rest[0..at] else rest, " \t\n\r\x0b\x0c");
+                    _ = privilegeText(chunk, names, bits, admin) catch
+                        return self.raiseWith(err).message("unrecognized privilege type: \"{s}\"", .{chunk}).raise();
+                    rest = rest[(comma orelse break) + 1 ..];
+                }
+                return err;
+            };
+        }
+
         fn privilegeText(text: []const u8, names: []const []const u8, bits: []const u32, admin: bool) Error!PrivilegeMode {
             var mode: PrivilegeMode = .{};
             var rest = text;
@@ -21061,7 +21078,7 @@ pub fn Database(comptime config: Config) type {
             const all: u32 = ~@as(u32, 0);
             switch (request.inquiry) {
                 .function => {
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"EXECUTE"}, &[_]u32{CO.priv_execute}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"EXECUTE"}, &[_]u32{CO.priv_execute}, false);
                     const found_function = (try self.inquiryFunction(request.object, snap)) orelse return null;
                     return switch (found_function) {
                         .routine => |index| blk: {
@@ -21084,7 +21101,7 @@ pub fn Database(comptime config: Config) type {
                     };
                 },
                 .language => {
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
                     const oid: u32 = switch (request.object) {
                         .none => return null,
                         .name => |name| try languageOid(name, false),
@@ -21098,7 +21115,7 @@ pub fn Database(comptime config: Config) type {
                 .tablespace => {
                     // pg_default and pg_global: acldefault grants the owner
                     // (the bootstrap superuser) CREATE only.
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"CREATE"}, &[_]u32{CO.priv_create}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"CREATE"}, &[_]u32{CO.priv_create}, false);
                     switch (request.object) {
                         .none => return null,
                         .name => |name| if (!types.same(name, "pg_default") and !types.same(name, "pg_global")) return error.UndefinedObject,
@@ -21110,7 +21127,7 @@ pub fn Database(comptime config: Config) type {
                 .foreign_data_wrapper, .server => {
                     // No USAGE grants exist on wrappers and servers here:
                     // their owners (and superusers) hold USAGE.
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
                     const kind: CO.Kind = if (request.inquiry == .server) .server else .fdw;
                     const index: usize = switch (request.object) {
                         .none => return null,
@@ -21123,12 +21140,12 @@ pub fn Database(comptime config: Config) type {
                 .parameter => {
                     // pg_parameter_acl holds no grants here (GRANT ... ON
                     // PARAMETER is not supported): superusers only.
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{ "SET", "ALTER SYSTEM" }, &[_]u32{ CO.priv_set, CO.priv_alter_system }, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{ "SET", "ALTER SYSTEM" }, &[_]u32{ CO.priv_set, CO.priv_alter_system }, false);
                     if (request.object == .none) return null;
                     return privilegeGranted(mode, if (superuser) all else 0, if (superuser) all else 0);
                 },
                 .large_object => {
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{ "SELECT", "UPDATE" }, &[_]u32{ CO.priv_select, CO.priv_update }, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{ "SELECT", "UPDATE" }, &[_]u32{ CO.priv_select, CO.priv_update }, false);
                     const oid: u32 = switch (request.object) {
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
                         else => return null,
@@ -21469,7 +21486,7 @@ pub fn Database(comptime config: Config) type {
             const oid: u32 = switch (subject) {
                 .none => return null,
                 .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
-                .name => |name| @intCast(try self.regclassOid(name, true)),
+                .name => |name| @intCast(self.regclassOid(name, true) catch |err| return if (err == error.TableNotFound) @constCast(self).regclassMissing(name) else err),
             };
             if (self.visibleTableSlot(oid, self.seq_snap)) |slot| return .{ .table = slot };
             for (&self.seqs, 0..) |*seq, slot| if (seq.live and seq.oid == oid and seq.dead_csn == 0) return .{ .sequence = slot };
@@ -21508,14 +21525,14 @@ pub fn Database(comptime config: Config) type {
                     const relation: u32 = switch (request.object) {
                         .none => return null,
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return false else @intCast(value),
-                        .name => |name| @intCast(try self.regclassOid(name, true)),
+                        .name => |name| @intCast(self.regclassOid(name, true) catch |err| return if (err == error.TableNotFound) @constCast(self).regclassMissing(name) else err),
                     };
                     return self.catalog_objects.rowSecurity(role, relation, snap);
                 },
                 .table, .column, .any_column => {
                     const relation = (try self.inquiryRelation(request.object)) orelse return null;
                     if (request.inquiry == .table) {
-                        const mode = try privilegeText(request.privileges, &table_privilege_names, &table_privilege_bits, false);
+                        const mode = try self.privilegeTextReported(request.privileges, &table_privilege_names, &table_privilege_bits, false);
                         return switch (relation) {
                             .table => |slot| privilegeGranted(mode, self.catalog_objects.tablePrivilegeMask(role, self.tables[slot].oid, snap),
                                 self.objectOptions(.acl, self.tables[slot].oid, self.catalog_objects.owner(self.tables[slot].oid, snap), role, snap)),
@@ -21524,7 +21541,7 @@ pub fn Database(comptime config: Config) type {
                             .catalog => privilegeGranted(mode, if (superuser or role == CO.bootstrap_role) CO.table_privileges else CO.priv_select, if (superuser) CO.table_privileges else 0),
                         };
                     }
-                    const mode = try privilegeText(request.privileges, &column_privilege_names, &column_privilege_bits, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &column_privilege_names, &column_privilege_bits, false);
                     const slot = switch (relation) {
                         .table => |slot| slot,
                         else => return privilegeGranted(mode, if (superuser) CO.column_privileges else CO.priv_select, if (superuser) CO.column_privileges else 0),
@@ -21550,7 +21567,7 @@ pub fn Database(comptime config: Config) type {
                         table_options | self.columnOptions(table.oid, column, role, snap));
                 },
                 .sequence => {
-                    const mode = try privilegeText(request.privileges, &sequence_privilege_names, &sequence_privilege_bits, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &sequence_privilege_names, &sequence_privilege_bits, false);
                     const relation = (try self.inquiryRelation(request.object)) orelse return null;
                     const slot = switch (relation) {
                         .sequence => |slot| slot,
@@ -21559,7 +21576,7 @@ pub fn Database(comptime config: Config) type {
                     return privilegeGranted(mode, self.sequencePrivileges(slot, role, snap), self.objectOptions(.sequence_acl, self.seqs[slot].oid, self.sequenceOwner(slot, snap), role, snap));
                 },
                 .schema => {
-                    const mode = try privilegeText(request.privileges, &schema_privilege_names, &schema_privilege_bits, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &schema_privilege_names, &schema_privilege_bits, false);
                     const namespace: u32 = switch (request.object) {
                         .none => return null,
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
@@ -21582,7 +21599,7 @@ pub fn Database(comptime config: Config) type {
                     return null;
                 },
                 .type_usage => {
-                    const mode = try privilegeText(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &[_][]const u8{"USAGE"}, &[_]u32{CO.priv_usage}, false);
                     const found: ?usize = switch (request.object) {
                         .none => return null,
                         .oid => |value| blk: {
@@ -21611,7 +21628,7 @@ pub fn Database(comptime config: Config) type {
                         self.objectOptions(.type_acl, object.oid, object.owner, role, snap));
                 },
                 .database => {
-                    const mode = try privilegeText(request.privileges, &database_privilege_names, &database_privilege_bits, false);
+                    const mode = try self.privilegeTextReported(request.privileges, &database_privilege_names, &database_privilege_bits, false);
                     const found = (try self.inquiryDatabase(request.object)) orelse return null;
                     if (found.current) return privilegeGranted(mode, self.databasePrivileges(role, snap),
                         self.objectOptions(.database_acl, CO.database_target, CO.database_owner, role, snap));
@@ -21622,7 +21639,7 @@ pub fn Database(comptime config: Config) type {
                 },
                 .function, .language, .foreign_data_wrapper, .server, .tablespace, .parameter, .large_object => return self.otherPrivilegeInquiry(request, role, superuser, snap),
                 .role => {
-                    const mode = try privilegeText(request.privileges, &role_privilege_names, &role_privilege_bits, true);
+                    const mode = try self.privilegeTextReported(request.privileges, &role_privilege_names, &role_privilege_bits, true);
                     const group: u32 = switch (request.object) {
                         .none => return null,
                         .oid => |value| if (value < 0 or value > 0xffff_ffff) return null else @intCast(value),
