@@ -42005,7 +42005,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const when = source[definition.when.start..definition.when.end];
             if (when.len > config.routine_bytes) return error.TextCapacity;
-            if (when.len != 0) try self.validateRecordCondition(table_index, when, kind, row, true);
+            if (when.len != 0) try self.validateRecordCondition(table_index, when, definition.when.start, kind, row, true);
             if (self.objects.triggerWriter(table.oid, definition.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const existing = self.objects.findTrigger(table.oid, definition.name.slice(), snap);
             if (existing != null and !definition.replace)
@@ -42030,26 +42030,44 @@ pub fn Database(comptime config: Config) type {
         /// A trigger WHEN or rule WHERE condition: binds over NEW / OLD;
         /// statement-level conditions cannot read them, INSERT not OLD and
         /// DELETE not NEW (42P17); subqueries are 0A000.
-        fn validateRecordCondition(self: *Self, table_index: usize, text: []const u8, events: u8, row: bool, trigger: bool) Error!void {
+        /// `at`: where the condition text starts in the statement (positions).
+        fn validateRecordCondition(self: *Self, table_index: usize, text: []const u8, at: ?usize, events: u8, row: bool, trigger: bool) Error!void {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const id = try P.parseExpressionAt(text, 0, text.len, pool);
+            // The first NEW / OLD reference as written (the Var's location).
+            var first_new: ?usize = null;
+            var first_old: ?usize = null;
+            for (pool.nodes[mark.len..pool.len]) |*n| {
+                if (n.qualifier.len == 0 or (n.kind != .column and n.kind != .row_constructor)) continue;
+                const qualifier = identName(text, n.qualifier);
+                const offset = if (n.qualifier.quoted and n.qualifier.span.start != 0) n.qualifier.span.start - 1 else n.qualifier.span.start;
+                if (types.same(qualifier.slice(), "new")) first_new = @min(first_new orelse offset, offset);
+                if (types.same(qualifier.slice(), "old")) first_old = @min(first_old orelse offset, offset);
+            }
+            const Place = struct {
+                fn of(base: ?usize, offset: ?usize) ?usize {
+                    return if (base != null and offset != null) base.? + offset.? else null;
+                }
+            };
             // A BEFORE row trigger's NEW has no system columns yet (42P17).
             if (trigger and row and events & tg.tg_before != 0) for (pool.nodes[mark.len..pool.len]) |*n| {
                 if (n.kind != .column or n.qualifier.len == 0 or !types.same(identName(text, n.qualifier).slice(), "new")) continue;
                 const column_name = identName(text, n.name);
                 for ([_][]const u8{ "tableoid", "ctid", "xmin", "cmin", "xmax", "cmax" }) |system| {
-                    if (types.same(column_name.slice(), system))
-                        return self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW system columns", .{}).raise();
+                    if (types.same(column_name.slice(), system)) {
+                        const offset = if (n.qualifier.quoted and n.qualifier.span.start != 0) n.qualifier.span.start - 1 else n.qualifier.span.start;
+                        const builder = self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW system columns", .{});
+                        return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
+                    }
                 }
             };
             // A statement trigger's WHEN names no NEW / OLD (round 2).
-            if (trigger and !row) for (pool.nodes[mark.len..pool.len]) |*n| {
-                if (n.kind != .column or n.qualifier.len == 0) continue;
-                const qualifier = identName(text, n.qualifier);
-                if (types.same(qualifier.slice(), "new") or types.same(qualifier.slice(), "old"))
-                    return self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{}).raise();
+            if (trigger and !row) if (first_new orelse first_old) |_| {
+                const offset = @min(first_new orelse std.math.maxInt(usize), first_old orelse std.math.maxInt(usize));
+                const builder = self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{});
+                return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
             };
             var frame: R.Frame = .{};
             frame.variables.record_table = &self.tables[table_index];
@@ -42075,8 +42093,14 @@ pub fn Database(comptime config: Config) type {
                 if (deletes and uses_new) return error.InvalidObjectDefinition;
                 return;
             }
-            if (inserts and uses_old) return self.raiseWith(error.InvalidObjectDefinition).message("INSERT trigger's WHEN condition cannot reference OLD values", .{}).raise();
-            if (deletes and uses_new) return self.raiseWith(error.InvalidObjectDefinition).message("DELETE trigger's WHEN condition cannot reference NEW values", .{}).raise();
+            if (inserts and uses_old) {
+                const builder = self.raiseWith(error.InvalidObjectDefinition).message("INSERT trigger's WHEN condition cannot reference OLD values", .{});
+                return (if (Place.of(at, first_old)) |place| builder.position(place) else builder).raise();
+            }
+            if (deletes and uses_new) {
+                const builder = self.raiseWith(error.InvalidObjectDefinition).message("DELETE trigger's WHEN condition cannot reference NEW values", .{});
+                return (if (Place.of(at, first_new)) |place| builder.position(place) else builder).raise();
+            }
         }
 
         /// A table or view named by a trigger / rule statement.
@@ -42246,7 +42270,7 @@ pub fn Database(comptime config: Config) type {
             var qualified_where: [config.routine_bytes]u8 = undefined;
             const where = try self.qualifyRuleCondition(table_index, source[definition.where.start..definition.where.end], definition.event, &qualified_where);
             if (where.len > config.routine_bytes) return error.TextCapacity;
-            if (where.len != 0) try self.validateRecordCondition(table_index, where, definition.event, true, false);
+            if (where.len != 0) try self.validateRecordCondition(table_index, where, null, definition.event, true, false);
             const action = source[definition.action.start..definition.action.end];
             if (action.len > config.routine_bytes) return error.TextCapacity;
             if (action.len != 0) try self.validateRuleAction(action, definition.event);
