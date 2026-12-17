@@ -472,7 +472,8 @@ pub fn Routines(comptime config: types.Config) type {
         pub const AlterRule = struct { name: Name = .{}, table: TableName = .{}, new_name: Name = .{},
             /// ALTER TABLE ... ENABLE / DISABLE TRIGGER (as .alter_trigger;
             /// round 2): the new tgenabled ('O', 'D', 'R', 'A'), 0 for a
-            /// rename; an empty `name` is ALL / USER.
+            /// rename; an empty `name` is ALL / USER. As .alter_rule, ENABLE
+            /// / DISABLE RULE's ev_enabled.
             enable: u8 = 0,
             if_exists: bool = false };
 
@@ -629,7 +630,7 @@ pub fn Routines(comptime config: types.Config) type {
                 try cursor.advance();
                 if (cursor.is("replica") or cursor.is("always")) try cursor.advance();
             } else return false;
-            return cursor.is("trigger");
+            return cursor.is("trigger") or cursor.is("rule");
         }
 
         /// The statement kind of `source` from its leading words; null for
@@ -2524,6 +2525,14 @@ pub fn Routines(comptime config: types.Config) type {
                         } else {
                             try cursor.expect("enable");
                             target.enable = if (try cursor.take("replica")) 'R' else if (try cursor.take("always")) 'A' else 'O';
+                        }
+                        // ALTER TABLE ... ENABLE / DISABLE RULE name.
+                        if (try cursor.take("rule")) {
+                            const rule = target.*;
+                            out.* = .{ .alter_rule = rule };
+                            out.alter_rule.name = try cursor.identifier();
+                            try finish(cursor);
+                            return;
                         }
                         try cursor.expect("trigger");
                         if (!(try cursor.take("all")) and !(try cursor.take("user"))) target.name = try cursor.identifier();

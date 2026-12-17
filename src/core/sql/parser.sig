@@ -4472,10 +4472,13 @@ pub fn Parser(comptime config: types.Config) type {
                     if (has_primary.*) {if(if_not_exists) invalid.*=true else return error.InvalidTableDefinition;}
                     try self.expectWord("KEY");
                     has_primary.* = true;
-                    column.primary_key = true;
                     column.not_null = true;
-                    if (name != null) {
-                        var definition: Ast.ConstraintDef = .{ .name = name, .kind = .primary };
+                    var definition: Ast.ConstraintDef = .{ .name = name, .kind = .primary };
+                    if (self.mode == .standard) try self.deferrability(&definition);
+                    // A DEFERRABLE key is checked like a UNIQUE constraint
+                    // (at statement end or COMMIT), not by the key index.
+                    column.primary_key = !definition.deferrable;
+                    if (name != null or definition.deferrable) {
                         try self.pool.pushName(&definition.columns, column.name, 0);
                         try self.pushConstraint(sink, definition);
                     }
@@ -4498,8 +4501,8 @@ pub fn Parser(comptime config: types.Config) type {
                     // ENFORCED after a constraint that cannot take it.
                     return self.syntaxMessage(at, "misplaced {s}ENFORCED clause", .{if (self.isWord("NOT")) "NOT " else ""});
                 } else if (self.mode == .standard and (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))) {
-                    // After an unnamed column PRIMARY KEY: a deferrable
-                    // primary key index is outside the subset.
+                    // Deferrability after a constraint that cannot take it
+                    // (transformConstraintAttrs: misplaced clause).
                     var probe: Ast.ConstraintDef = .{};
                     try self.deferrability(&probe);
                     if (probe.deferrable) return error.UnsupportedStatement;

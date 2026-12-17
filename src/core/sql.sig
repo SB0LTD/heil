@@ -2801,7 +2801,7 @@ pub fn Database(comptime config: Config) type {
                         // user type's name (format_type) too.
                         .pg_get_expr,.format_type=>return error.UnsupportedStatement,
                         .obj_description,.col_description,.shobj_description,.current_user,.session_user=>return error.UnsupportedStatement,
-                        .current_setting,.set_config,.pg_backend_pid,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
+                        .current_setting,.set_config,.pg_backend_pid,.pg_trigger_depth,.pg_is_in_recovery,.pg_my_temp_schema,.pg_is_other_temp_schema,.pg_cancel_backend,.pg_terminate_backend,
                         .pg_try_advisory_lock,.pg_try_advisory_lock_shared,
                         .pg_try_advisory_xact_lock,.pg_try_advisory_xact_lock_shared,
                         .pg_advisory_unlock,.pg_advisory_unlock_shared,
@@ -3864,6 +3864,8 @@ pub fn Database(comptime config: Config) type {
         replica_role: u8 = 0,
         /// The statement's AFTER triggers are firing (Notice.after_rows).
         after_phase: bool = false,
+        /// Trigger functions running (pg_trigger_depth, MyTriggerDepth).
+        trigger_depth: u16 = 0,
         /// PostgreSQL's errdetail of the last view error (lastErrorDetail).
         error_detail: []const u8 = "",
         /// A MERGE on a view: unqualified names that are no view column
@@ -8438,6 +8440,19 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
+        /// `DROP TABLE | VIEW | MATERIALIZED VIEW | FOREIGN TABLE ... CASCADE`.
+        fn dropListCascades(head: []const u8, tail: []const u8) bool {
+            var after: lexer.Tokenizer = .{ .source = tail, .text_limit = config.text_bytes, .dialect = .postgres };
+            const option = after.next() catch return false;
+            if (option.kind != .word or !types.keyword(option.raw(tail), "cascade")) return false;
+            var tokens: lexer.Tokenizer = .{ .source = head, .text_limit = config.text_bytes, .dialect = .postgres };
+            _ = tokens.next() catch return false;
+            const kind = tokens.next() catch return false;
+            if (kind.kind != .word) return false;
+            const word = kind.raw(head);
+            return types.keyword(word, "table") or types.keyword(word, "view") or types.keyword(word, "materialized") or types.keyword(word, "foreign");
+        }
+
         /// A DROP naming several objects (PostgreSQL drops them together,
         /// in one statement): each runs as its own command of the
         /// transaction, in statement order; one that other listed objects
@@ -8449,62 +8464,115 @@ pub fn Database(comptime config: Config) type {
             const tx = &self.txs[slot];
             const write_start = tx.write_len;
             const lock_start = tx.lock_len;
-            var done: [config.drop_list_items]bool = @splat(false);
-            var remaining = list.count;
+            var done: [config.drop_list_items]bool = undefined;
+            var remaining: usize = undefined;
             const head = source[0..list.head_end];
             const tail = source[list.tail_start..];
             var item_options = options;
             if (item_options.event_before == null) item_options.event_before = self.routineSnapshot(slot, false);
             var started = false;
             var failure: ?Error = null;
-            // An object named twice is dropped once: PostgreSQL collects the
-            // objects first, so `DROP TABLE t, T, t` is not an error.
-            for (list.items[0..list.count], 0..) |span, index| {
-                for (list.items[0..index]) |earlier| {
-                    if (!sameDropName(source[earlier[0]..earlier[1]], source[span[0]..span[1]])) continue;
-                    done[index] = true;
-                    remaining -= 1;
-                    break;
-                }
-            }
-            while (remaining != 0) {
-                var progress = false;
-                failure = null;
+            const cascade_list = dropListCascades(head, tail);
+            // A listed relation an earlier item took with it (a partition
+            // listed after its partitioned table: PostgreSQL deletes the
+            // listed objects together) is gone when its turn comes. The list
+            // then runs again in reverse order; when that also misses one,
+            // a last forward run reports the first missing name.
+            var reversed = false;
+            var last_run = false;
+            restart: while (true) {
+                done = @splat(false);
+                remaining = list.count;
+                var dropped_any = false;
+                // An object named twice is dropped once: PostgreSQL collects the
+                // objects first, so `DROP TABLE t, T, t` is not an error.
                 for (list.items[0..list.count], 0..) |span, index| {
-                    if (done[index]) continue;
-                    const item = source[span[0]..span[1]];
-                    const length = head.len + item.len + 1 + tail.len;
-                    if (length > self.drop_item_text.len) return error.StatementTooComplex;
-                    @memcpy(self.drop_item_text[0..head.len], head);
-                    @memcpy(self.drop_item_text[head.len..][0..item.len], item);
-                    self.drop_item_text[head.len + item.len] = ' ';
-                    @memcpy(self.drop_item_text[head.len + item.len + 1 ..][0..tail.len], tail);
-                    item_options.event_start = options.event_start and !started;
-                    item_options.event_end = options.event_end and remaining == 1;
-                    started = true;
-                    self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
-                        if (err == error.WouldBlock) {
-                            self.abortStatement(slot);
-                            tx.pin = null;
-                            tx.waiting_for = .{};
-                            tx.fresh = false;
-                            self.setTableWait(slot, null);
-                        }
-                        // Any item still depended on waits for a later pass
-                        // (a parent listed before its children).
-                        if (err == error.DependentObjects) {
-                            if (failure == null) failure = err;
+                    for (list.items[0..index]) |earlier| {
+                        if (!sameDropName(source[earlier[0]..earlier[1]], source[span[0]..span[1]])) continue;
+                        done[index] = true;
+                        remaining -= 1;
+                        break;
+                    }
+                }
+                // DROP TABLE / VIEW ... CASCADE: PostgreSQL deletes the listed
+                // relations together, so one listed relation is never a cascade
+                // of another (no `drop cascades to` line, no "does not exist"
+                // for a child listed after its parent). The items first run
+                // RESTRICT, dependents before what they depend on; only those
+                // still depended on from outside the list then cascade (last
+                // listed first), and an item such a cascade dropped is done.
+                var restrict = cascade_list;
+                var cascaded = false;
+                while (remaining != 0) {
+                    var progress = false;
+                    failure = null;
+                    for (0..list.count) |position| {
+                        // The cascading items go last first: a later item is
+                        // more often a member of an earlier one's family.
+                        const index = if ((cascade_list and !restrict) or reversed) list.count - 1 - position else position;
+                        const span = list.items[index];
+                        if (done[index]) continue;
+                        const item = source[span[0]..span[1]];
+                        const item_tail = if (restrict) "" else tail;
+                        const length = head.len + item.len + 1 + item_tail.len;
+                        if (length > self.drop_item_text.len) return error.StatementTooComplex;
+                        @memcpy(self.drop_item_text[0..head.len], head);
+                        @memcpy(self.drop_item_text[head.len..][0..item.len], item);
+                        self.drop_item_text[head.len + item.len] = ' ';
+                        @memcpy(self.drop_item_text[head.len + item.len + 1 ..][0..item_tail.len], item_tail);
+                        item_options.event_start = options.event_start and !started;
+                        item_options.event_end = options.event_end and remaining == 1;
+                        started = true;
+                        self.statement(slot, self.drop_item_text[0..length], result, item_options) catch |err| {
+                            if (err == error.WouldBlock) {
+                                self.abortStatement(slot);
+                                tx.pin = null;
+                                tx.waiting_for = .{};
+                                tx.fresh = false;
+                                self.setTableWait(slot, null);
+                            }
+                            // Any item still depended on waits for a later pass
+                            // (a parent listed before its children).
+                            if (err == error.DependentObjects) {
+                                if (failure == null) failure = err;
+                                continue;
+                            }
+                            // Found in the RESTRICT pass, gone now: an earlier
+                            // item's cascade dropped it.
+                            if (cascaded and err == error.TableNotFound) {
+                                self.clearMessages();
+                                done[index] = true;
+                                remaining -= 1;
+                                progress = true;
+                                continue;
+                            }
+                            if (err == error.TableNotFound and (dropped_any or reversed) and !cascade_list and !last_run) {
+                                M.abortSlice(self, slot, write_start, lock_start);
+                                self.clearMessages();
+                                if (reversed) last_run = true;
+                                reversed = !reversed;
+                                started = false;
+                                continue :restart;
+                            }
+                            M.abortSlice(self, slot, write_start, lock_start);
+                            self.wake_epoch +%= 1;
+                            return if (err == error.WouldBlock) error.LockNotAvailable else err;
+                        };
+                        if (cascade_list and !restrict) cascaded = true;
+                        dropped_any = true;
+                        done[index] = true;
+                        remaining -= 1;
+                        progress = true;
+                    }
+                    if (!progress) {
+                        if (restrict) {
+                            restrict = false;
                             continue;
                         }
-                        M.abortSlice(self, slot, write_start, lock_start);
-                        self.wake_epoch +%= 1;
-                        return if (err == error.WouldBlock) error.LockNotAvailable else err;
-                    };
-                    done[index] = true;
-                    remaining -= 1;
-                    progress = true;
+                        break;
+                    }
                 }
-                if (!progress) break;
+                break;
             }
             if (remaining != 0) {
                 M.abortSlice(self, slot, write_start, lock_start);
@@ -29191,7 +29259,7 @@ pub fn Database(comptime config: Config) type {
                 if (origin == S.added_column) continue;
                 moved[origin] = @intCast(column);
             }
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(source.oid, snap, &list);
             // Creation (OID) order, as PostgreSQL's dependency scan reports.
             if (count == 0) return;
@@ -29775,7 +29843,7 @@ pub fn Database(comptime config: Config) type {
                 if (column.default_kind == .identity_always or column.default_kind == .identity_by_default)
                     return error.UnsupportedStatement;
             }
-            var triggers: [config.triggers]u8 = undefined;
+            var triggers: [config.triggers]RC.TriggerIndex = undefined;
             if (self.objects.tableTriggers(table.oid, snap, &triggers) != 0 or
                 self.ruleKind(table_index, '3', snap) != .none or self.ruleKind(table_index, '4', snap) != .none) return error.UnsupportedStatement;
             var relations: [K.relation_rows]K.Found = undefined;
@@ -31822,7 +31890,7 @@ pub fn Database(comptime config: Config) type {
             const qualifier = if (schema) |ident| identName(text, ident) else null;
             const namespace = (self.relationNamespace(self.session.role, if (qualifier) |q| q.slice() else null, name.slice(), snap) catch return) orelse return;
             const found = self.catalog.findIn(namespace, name.slice(), snap) orelse return;
-            var list: [config.rules]u8 = undefined;
+            var list: [config.rules]RC.RuleIndex = undefined;
             const count = self.objects.tableRules(self.tables[found.slot].oid, event, snap, &list);
             var replaced = false;
             var conditional = false;
@@ -31971,7 +32039,7 @@ pub fn Database(comptime config: Config) type {
         fn copyTriggers(self: *Self, slot: u16, timing: u8) Error!void {
             const tx = &self.txs[slot];
             const table_index = tx.copy_table orelse return;
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             if (self.objects.tableTriggers(self.tables[table_index].oid, tx.copy_snap, &list) == 0) return;
             const snap = tx.copy_snap;
             self.statementHooks(slot, snap);
@@ -32323,7 +32391,7 @@ pub fn Database(comptime config: Config) type {
         /// Whether table `index` (or a partitioned ancestor) has BEFORE ROW
         /// triggers for `event`.
         fn beforeRowTriggers(self: *const Self, index: usize, event: u8, snap: Snapshot) bool {
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.rowTriggerList(index, snap, &list);
             for (list[0..count]) |position| {
                 if (self.triggerMatches(&self.objects.triggers[position], routine_catalog.tg_before, true, event)) return true;
@@ -32516,6 +32584,10 @@ pub fn Database(comptime config: Config) type {
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
             const joined = (try self.joinedRows(source, merge.source, &merge.offsets, snap)) orelse return tx.progress_affected;
+            // Subqueries in ON, WHEN conditions and actions run above the
+            // joined source rows (as UPDATE FROM's).
+            var queries: X.StatementQueries = .{};
+            self.statementQueries(&queries, source, snap, false, &ctx);
             const work = &self.workspace.query;
             for (0..joined.list.count) |index| {
                 defer position.* += 1;
@@ -36351,6 +36423,7 @@ pub fn Database(comptime config: Config) type {
             switch (kind) {
                 .collation_name => return .{ .len = self.collationName(@intCast(x), out) orelse return .{ .null_value = true } },
                 .backend_pid => return .{ .integer = self.sessionState().pid },
+                .trigger_depth => return .{ .integer = self.trigger_depth },
                 .cancel_backend, .terminate_backend => return .{ .integer = @intFromBool(try self.signalBackend(x, if (kind == .cancel_backend) .cancel else .terminate)) },
                 .my_temp_schema => {
                     const oid = self.ownTempNamespace();
@@ -37406,7 +37479,7 @@ pub fn Database(comptime config: Config) type {
                 .drop_trigger => |*drop| try self.dropTrigger(slot, drop, snap),
                 .create_rule => |*definition| try self.createRule(slot, source, definition, snap),
                 .drop_rule => |*drop| try self.dropRule(slot, drop, snap),
-                .alter_rule => |*alter| try self.renameRule(slot, alter, snap),
+                .alter_rule => |*alter| if (alter.enable != 0) try self.enableRule(slot, alter, snap) else try self.renameRule(slot, alter, snap),
                 .alter_trigger => |*alter| if (alter.enable != 0) try self.enableTriggers(slot, alter, snap) else try self.renameTrigger(slot, alter, snap),
                 .create_cast => |*definition| try self.createCast(slot, definition, snap),
                 .drop_cast => |*drop| try self.dropCast(slot, drop, snap),
@@ -37486,7 +37559,13 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (attempt == 0) self.reclaimTables(self.horizon());
             }
-            return error.TableCapacity;
+            const kind: []const u8, const limit: []const u8, const capacity: usize = switch (class) {
+                .routine => .{ "function and procedure", "routines", config.routines },
+                .trigger => .{ "trigger", "triggers", config.triggers },
+                .rule => .{ "rewrite rule", "rules", config.rules },
+                .cast => .{ "cast", "casts", config.casts },
+            };
+            return self.raiseWith(error.TableCapacity).message("the database has no free {s} slot: every one holds a live or still visible version (the {s} limit, a build option: {d})", .{ kind, limit, capacity }).raise();
         }
 
         /// The first slot of `class` holding no version (the whole pool is
@@ -40514,9 +40593,26 @@ pub fn Database(comptime config: Config) type {
             return .{ .text = text };
         }
 
+        /// The partitioned table above partition `index` whose row trigger
+        /// named `name` is cloned onto it, if any.
+        fn clonedTriggerOwner(self: *const Self, index: usize, name: []const u8, snap: Snapshot) ?usize {
+            var current = index;
+            var guard: usize = 0;
+            while (guard < config.tables) : (guard += 1) {
+                const table = &self.tables[current];
+                if (table.parent == 0 or table.partition.bound == .none) return null;
+                const parent = self.visibleTableSlot(table.parent, snap) orelse return null;
+                if (self.objects.findTrigger(self.tables[parent].oid, name, snap)) |trigger| {
+                    if (self.objects.triggers[trigger].tgtype & tg.tg_row != 0) return parent;
+                }
+                current = parent;
+            }
+            return null;
+        }
+
         /// Triggers of table `index` and of the partitioned tables above it
         /// (their triggers are cloned onto partitions), in name order.
-        fn rowTriggerList(self: *const Self, index: usize, snap: Snapshot, out: *[config.triggers]u8) usize {
+        fn rowTriggerList(self: *const Self, index: usize, snap: Snapshot, out: *[config.triggers]RC.TriggerIndex) usize {
             var count = self.objects.tableTriggers(self.tables[index].oid, snap, out);
             var current = index;
             var guard: usize = 0;
@@ -40524,7 +40620,7 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[current];
                 if (table.parent == 0 or table.partition.bound == .none) break;
                 const parent = self.visibleTableSlot(table.parent, snap) orelse break;
-                var more: [config.triggers]u8 = undefined;
+                var more: [config.triggers]RC.TriggerIndex = undefined;
                 const extra = self.objects.tableTriggers(self.tables[parent].oid, snap, &more);
                 for (more[0..extra]) |trigger| {
                     if (count == out.len) break;
@@ -40600,6 +40696,8 @@ pub fn Database(comptime config: Config) type {
             defer self.routine_depth -= 1;
             self.routine_nested += 1;
             defer self.routine_nested -= 1;
+            self.trigger_depth +|= 1;
+            defer self.trigger_depth -|= 1;
             // SECURITY DEFINER and SET clauses of the trigger function.
             var scope: RoutineScope = .{};
             try self.enterScope(routine, &scope);
@@ -40717,7 +40815,7 @@ pub fn Database(comptime config: Config) type {
         /// trigger returned NULL (the row is skipped).
         fn beforeRow(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*const E.Row, assigned: ?*const [config.columns]u16, snap: Snapshot) Error!bool {
             try stack_guard.check();
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.rowTriggerList(table_index, snap, &list);
             for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
@@ -40755,7 +40853,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Statement-level triggers of the named table for each event.
         fn statementTriggers(self: *Self, table_index: usize, timing: u8, events: []const u8, snap: Snapshot) Error!void {
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(self.tables[table_index].oid, snap, &list);
             if (count == 0) return;
             if (timing == 0 and self.routine_depth == 0) self.after_phase = true;
@@ -40835,7 +40933,7 @@ pub fn Database(comptime config: Config) type {
         /// A referential action on `child` (`event` its DELETE or UPDATE)
         /// begins: its BEFORE STATEMENT triggers fire once per statement.
         fn referentialBegin(self: *Self, child: usize, event: u8, snap: Snapshot) Error!?usize {
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(self.tables[child].oid, snap, &list);
             var statement_triggers = false;
             for (list[0..count]) |position| {
@@ -40881,7 +40979,7 @@ pub fn Database(comptime config: Config) type {
                     if (own == scope.cascaded) continue;
                     if (scope.cascaded) try self.cascadedStatements(snap, index);
                 }
-                var list: [config.triggers]u8 = undefined;
+                var list: [config.triggers]RC.TriggerIndex = undefined;
                 const count = self.rowTriggerList(entry.table, snap, &list);
                 if (count == 0) continue;
                 const table = &self.tables[entry.table];
@@ -40977,7 +41075,7 @@ pub fn Database(comptime config: Config) type {
         /// are handled by their own statements.
         noinline fn firePendingTriggers(self: *Self, slot: u16, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
-            var order: [config.triggers]u8 = undefined;
+            var order: [config.triggers]RC.TriggerIndex = undefined;
             var count: usize = 0;
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, index| {
                 if (!trigger.live or !trigger.constraint or !trigger.stamp.visible(snap) or self.triggerDeferred(slot, trigger)) continue;
@@ -41037,7 +41135,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn rowHooks(self: *const Self, table_index: usize, event: u8, rule_event: u8, snap: Snapshot) bool {
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.rowTriggerList(table_index, snap, &list);
             for (list[0..count]) |position| {
                 if (self.triggerMatches(&self.objects.triggers[position], tg.tg_before, true, event)) return true;
@@ -41240,6 +41338,14 @@ pub fn Database(comptime config: Config) type {
             const oid = self.tables[table_index].oid;
             if (self.objects.triggerWriter(oid, drop.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const index = self.objects.findTrigger(oid, drop.name.slice(), snap) orelse {
+                // A row trigger of a partitioned table above is a partition's
+                // clone there (findDependentObjects: the parent requires it).
+                if (self.clonedTriggerOwner(table_index, drop.name.slice(), snap)) |owner| {
+                    const table_name = self.tables[table_index].name.slice();
+                    const owner_name = self.tables[owner].name.slice();
+                    return self.raiseWith(error.DependentObjects).message("cannot drop trigger {s} on table {s} because trigger {s} on table {s} requires it", .{ drop.name.slice(), table_name, drop.name.slice(), owner_name })
+                        .hint("You can drop trigger {s} on table {s} instead.", .{ drop.name.slice(), owner_name }).raise();
+                }
                 if (drop.if_exists) {
                     self.notice(.notice).message("trigger \"{s}\" for relation \"{s}\" does not exist, skipping", .{ drop.name.slice(), self.tables[table_index].name.slice() }).send();
                     return;
@@ -41257,7 +41363,7 @@ pub fn Database(comptime config: Config) type {
         /// with a qualification (rows matching it are skipped), or an
         /// unconditional one (the statement does nothing).
         fn ruleKind(self: *const Self, table_index: usize, event: u8, snap: Snapshot) RuleKind {
-            var list: [config.rules]u8 = undefined;
+            var list: [config.rules]RC.RuleIndex = undefined;
             const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
             var out: RuleKind = .none;
             for (list[0..count]) |position| {
@@ -41277,7 +41383,7 @@ pub fn Database(comptime config: Config) type {
 
         fn anyRule(self: *const Self, table_index: usize, snap: Snapshot) bool {
             for ([_]u8{ '2', '3', '4' }) |event| {
-                var list: [config.rules]u8 = undefined;
+                var list: [config.rules]RC.RuleIndex = undefined;
                 if (self.objects.tableRules(self.tables[table_index].oid, event, snap, &list) != 0) return true;
             }
             return false;
@@ -41286,7 +41392,7 @@ pub fn Database(comptime config: Config) type {
         /// A conditional INSTEAD NOTHING rule whose qualification is TRUE
         /// for this row (PostgreSQL adds `qual IS NOT TRUE` to the query).
         fn ruleSkips(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*const E.Row, snap: Snapshot) Error!bool {
-            var list: [config.rules]u8 = undefined;
+            var list: [config.rules]RC.RuleIndex = undefined;
             const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
             for (list[0..count]) |position| {
                 const rule = &self.objects.rules[position];
@@ -41344,7 +41450,7 @@ pub fn Database(comptime config: Config) type {
 
         /// Whether an INSTEAD rule action of the event has a RETURNING list.
         fn ruleReturns(self: *const Self, table_index: usize, event: u8, snap: Snapshot) bool {
-            var list: [config.rules]u8 = undefined;
+            var list: [config.rules]RC.RuleIndex = undefined;
             const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
             for (list[0..count]) |position| {
                 const rule = &self.objects.rules[position];
@@ -41499,9 +41605,38 @@ pub fn Database(comptime config: Config) type {
             const copy = self.objects.rules[old];
             try self.dropObject(slot, .rule, old, snap);
             const item = &self.objects.rules[index];
-            item.* = .{ .oid = copy.oid, .name = alter.new_name, .table_oid = copy.table_oid, .event = copy.event, .instead = copy.instead, .multiple = copy.multiple };
+            item.* = .{ .oid = copy.oid, .name = alter.new_name, .table_oid = copy.table_oid, .event = copy.event, .instead = copy.instead, .multiple = copy.multiple, .enabled = copy.enabled };
             item.where = copy.where;
             item.action = copy.action;
+            self.createdObject(slot, .rule, index, snap);
+        }
+
+        /// ALTER TABLE t ENABLE [REPLICA | ALWAYS] / DISABLE RULE name
+        /// (EnableDisableRule): the rule gets a new version with its
+        /// ev_enabled.
+        fn enableRule(self: *Self, slot: u16, alter: *const R.AlterRule, snap: Snapshot) Error!void {
+            const table_index = self.namedTable(&alter.table, snap) catch |err| {
+                if (err == error.TableNotFound and alter.if_exists) return;
+                return err;
+            };
+            try self.lockTable(slot, table_index, .access_exclusive);
+            const table = &self.tables[table_index];
+            if (!self.privilegedRole(snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap))
+                return self.raiseWith(error.InsufficientPrivilege).message("must be owner of table {s}", .{table.name.slice()}).raise();
+            const name = alter.name.slice();
+            if (self.objects.ruleWriter(table.oid, name, snap)) |other| return self.waitObject(slot, other);
+            const old = self.objects.findRule(table.oid, name, snap) orelse
+                return self.raiseWith(error.UndefinedObject).message("rule \"{s}\" for relation \"{s}\" does not exist", .{ name, table.name.slice() }).raise();
+            if (self.objects.rules[old].enabled == alter.enable) return;
+            try self.reserveWrites(slot, 2);
+            const index = try self.objectSlot(.rule);
+            const copy = self.objects.rules[old];
+            try self.dropObject(slot, .rule, old, snap);
+            const item = &self.objects.rules[index];
+            item.* = copy;
+            item.live = false;
+            item.stamp = .{};
+            item.enabled = alter.enable;
             self.createdObject(slot, .rule, index, snap);
         }
 
@@ -41518,7 +41653,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.privilegedRole(snap) and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap))
                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of table {s}", .{table.name.slice()}).raise();
             const every = alter.name.len == 0;
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(table.oid, snap, &list);
             var found = false;
             for (list[0..count]) |position| {
@@ -41658,8 +41793,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         /// The rules with actions of a relation for an event, in name order.
-        fn ruleActionList(self: *const Self, table_index: usize, event: u8, snap: Snapshot, out: *[config.rules]u8) usize {
-            var list: [config.rules]u8 = undefined;
+        fn ruleActionList(self: *const Self, table_index: usize, event: u8, snap: Snapshot, out: *[config.rules]RC.RuleIndex) usize {
+            var list: [config.rules]RC.RuleIndex = undefined;
             const count = self.objects.tableRules(self.tables[table_index].oid, event, snap, &list);
             var used: usize = 0;
             for (list[0..count]) |position| {
@@ -41673,7 +41808,7 @@ pub fn Database(comptime config: Config) type {
         /// Marks a relation's rule actions as running; true when it has any.
         /// Reaching a relation whose actions run already is 42P17.
         fn ruleEnter(self: *Self, table_index: usize, event: u8, snap: Snapshot) Error!bool {
-            var list: [config.rules]u8 = undefined;
+            var list: [config.rules]RC.RuleIndex = undefined;
             if (self.ruleActionList(table_index, event, snap, &list) == 0) return false;
             const key = (@as(u64, self.tables[table_index].oid) << 8) | event;
             for (self.rule_active[0..self.rule_active_len]) |running| if (running == key) return error.InvalidObjectDefinition;
@@ -41718,7 +41853,7 @@ pub fn Database(comptime config: Config) type {
         /// runs its statements in order. `count` collects the rows of the
         /// last INSTEAD action of `kind` ('3' INSERT, '2' UPDATE, '4' DELETE).
         fn applyRuleActions(self: *Self, table_index: usize, event: u8, new: ?*E.Row, old: ?*E.Row, kind: u8, count: *RuleCount, snap: Snapshot, returning: ?RuleReturn) Error!void {
-            var list: [config.rules]u8 = undefined;
+            var list: [config.rules]RC.RuleIndex = undefined;
             const rules = self.ruleActionList(table_index, event, snap, &list);
             for (list[0..rules]) |position| {
                 const rule = &self.objects.rules[position];
@@ -41849,7 +41984,7 @@ pub fn Database(comptime config: Config) type {
         /// rows it changed, as PostgreSQL runs a utility action
         /// unconditionally; rules in name order.
         fn notifyRuleActions(self: *Self, table_index: usize, event: u8, snap: Snapshot) Error!void {
-            var list: [config.rules]u8 = undefined;
+            var list: [config.rules]RC.RuleIndex = undefined;
             const rules = self.ruleActionList(table_index, event, snap, &list);
             for (list[0..rules]) |position| {
                 var text_copy: RC.Text = self.objects.rules[position].action;
@@ -41945,7 +42080,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn insteadTriggers(self: *const Self, view: usize, event: u8, snap: Snapshot) bool {
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(self.tables[view].oid, snap, &list);
             for (list[0..count]) |position| {
                 if (self.triggerMatches(&self.objects.triggers[position], tg.tg_instead, true, event)) return true;
@@ -42137,7 +42272,7 @@ pub fn Database(comptime config: Config) type {
                 tg.tg_update => '2',
                 else => '4',
             };
-            var list: [config.rules]u8 = undefined;
+            var list: [config.rules]RC.RuleIndex = undefined;
             return self.objects.tableRules(self.tables[view].oid, rule_event, snap, &list) != 0;
         }
 
@@ -42159,7 +42294,7 @@ pub fn Database(comptime config: Config) type {
         /// INSTEAD OF row triggers of `view` in name order: each receives
         /// the row the previous one returned; false when one returned NULL.
         fn insteadRow(self: *Self, view: usize, event: u8, new: ?*E.Row, old: ?*E.Row, snap: Snapshot) Error!bool {
-            var list: [config.triggers]u8 = undefined;
+            var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(self.tables[view].oid, snap, &list);
             for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
@@ -45343,7 +45478,7 @@ pub fn Database(comptime config: Config) type {
             _ = view;
             for (self.objects.rules[0..self.objects.rules_end]) |*rule| {
                 if (!rule.live or !rule.stamp.visible(snapshot)) continue;
-                try sink.add(&.{ intCell(rule.oid), nameCell(rule.name.slice()), intCell(rule.table_oid), .{ .pg_internal_char = rule.event }, .{ .pg_internal_char = 'O' }, boolCell(rule.instead) });
+                try sink.add(&.{ intCell(rule.oid), nameCell(rule.name.slice()), intCell(rule.table_oid), .{ .pg_internal_char = rule.event }, .{ .pg_internal_char = rule.enabled }, boolCell(rule.instead) });
             }
             var visible: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &visible);
