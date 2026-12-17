@@ -804,7 +804,11 @@ fn namespaceCreateAuthority() !void {
     try run("CREATE TABLE create_space.member_data (id INT PRIMARY KEY)");
     try run("INSERT INTO create_space.member_data VALUES (9)");
     try expect("SELECT id FROM create_space.member_data", "9");
-    try fails("CREATE TABLE create_space.derived AS SELECT id FROM create_space.member_data", error.InsufficientPrivilege);
+    // PostgreSQL: CREATE TABLE AS needs CREATE on the schema and SELECT on
+    // its sources, both held here (round 3: CTAS by non-superusers).
+    try run("CREATE TABLE create_space.derived AS SELECT id FROM create_space.member_data");
+    try expect("SELECT id FROM create_space.derived", "9");
+    try run("DROP TABLE create_space.derived");
 
     try as("create_owner");
     try fails("SELECT id FROM create_space.member_data", error.InsufficientPrivilege);
