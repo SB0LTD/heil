@@ -51,6 +51,9 @@ pub const TypeName = types.Type;
 /// array_any's `integer` for `x [NOT] [I]LIKE ANY|ALL (array)`.
 pub const like_any_flag: i64 = 1;
 pub const not_like_any_flag: i64 = 2;
+/// array_any's `integer` for `x ~ ANY|ALL (array)` (~*, !~, !~*: with
+/// `insensitive` and not_like_any_flag).
+pub const regex_any_flag: i64 = 4;
 
 pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, neg, pos, arrow, arrow_text, path, path_text, contains, contained, exists, is_distinct, is_not_distinct,
     // Integer bitwise operators (B11): & | # << >> and prefix ~.

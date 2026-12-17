@@ -7547,7 +7547,7 @@ pub fn Binder(comptime config: types.Config) type {
                         n.constant = isConstant(context, left) and isConstant(context, right);
                         return;
                     }
-                    if (n.integer & ast.like_any_flag != 0) return typeLikeAny(context, n);
+                    if (n.integer & (ast.like_any_flag | ast.regex_any_flag) != 0) return typeLikeAny(context, n);
                     switch (n.op) {
                         .eq, .ne, .lt, .le, .gt, .ge => {},
                         else => return quantifiedArithmeticFailure(context, n, right),

@@ -7056,6 +7056,24 @@ pub fn Parser(comptime config: types.Config) type {
             return value;
         }
 
+        /// `x ~ ANY|ALL (array)` (~*, !~, !~*): an array_any whose
+        /// `integer` has regex_any_flag, and not_like_any_flag for the
+        /// negated operators; `negated` is ALL, as for comparisons.
+        fn quantifiedRegex(self: *Self, left: u16, not_match: bool, insensitive: bool) Error!u16 {
+            const all = self.isWord("ALL");
+            try self.advance();
+            try self.expectSymbol(.lparen);
+            if (self.isWord("SELECT") or self.isWord("WITH") or self.isSymbol(.lparen)) return error.Syntax;
+            const array = try self.expression();
+            try self.expectSymbol(.rparen);
+            const flags: i64 = ast.regex_any_flag | if (not_match) ast.not_like_any_flag else 0;
+            const value = try self.pool.add(.{ .kind = .function, .func = .array_any, .op = .eq, .negated = all, .insensitive = insensitive, .integer = flags, .b = left });
+            self.pool.nodes[left].next = array;
+            try self.pool.raise(value, left);
+            try self.pool.raise(value, array);
+            return value;
+        }
+
         fn oppositeComparison(op: ast.Op) ast.Op {
             return switch (op) {
                 .eq => .ne, .ne => .eq, .lt => .ge,
@@ -7251,6 +7269,16 @@ pub fn Parser(comptime config: types.Config) type {
                     const after = try self.peek();
                     if (after.kind == .symbol and after.symbol == .lparen) {
                         left = try self.quantified(left, op);
+                        runs.mixed = true;
+                        continue;
+                    }
+                }
+                // `a ~ ANY (array)` and ~*, !~, !~*: textregexeq and friends
+                // over the array's elements.
+                if (comparison_op == null and (symbol == .tilde or symbol == .regex_icase or symbol == .not_regex or symbol == .not_regex_icase) and self.hasQuantifier()) {
+                    const after = try self.peek();
+                    if (after.kind == .symbol and after.symbol == .lparen) {
+                        left = try self.quantifiedRegex(left, symbol == .not_regex or symbol == .not_regex_icase, symbol == .regex_icase or symbol == .not_regex_icase);
                         runs.mixed = true;
                         continue;
                     }
