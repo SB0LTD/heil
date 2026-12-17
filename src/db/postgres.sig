@@ -3400,7 +3400,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 return true;
             }
             // NOTICEs the rows raised (triggers, ON_ERROR) come first.
-            writeNotice(db, w) catch {};
+            self.writeNotice(db, w) catch {};
             db.copyFail();
             try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
@@ -3675,12 +3675,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// pg_verify_mbstr over the line (report_invalid_encoding: the
         /// character's bytes, cut at the end of the data; 22021).
         fn copyVerifyEncoding(self: *Self, db: *DB, encoding: u8, row: []const u8) !void {
-            const failure = sql.encoding.verify(encoding, row) orelse return;
+            const bad = sql.encoding.verify(encoding, row) orelse return;
             if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
                 var list: [64]u8 = undefined;
                 var context: [512]u8 = undefined;
                 const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
-                _ = db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"{s}\": {s}", .{ sql.encoding_names[failure.encoding], sql.encoding.byteList(row[failure.at..][0..failure.len], &list) }).field(.context, text);
+                _ = db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"{s}\": {s}", .{ sql.encoding_names[bad.encoding], sql.encoding.byteList(row[bad.at..][0..bad.len], &list) }).field(.context, text);
             }
             return error.CharacterNotInRepertoire;
         }
@@ -3702,22 +3702,22 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                         field.* = result;
                         if (result.ptr == out[used..].ptr) used += result.len;
                     },
-                    .failure => |failure| {
-                        if (failure.kind == .capacity) return error.CopyLineCapacity;
+                    .failure => |bad| {
+                        if (bad.kind == .capacity) return error.CopyLineCapacity;
                         if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
                             var list: [64]u8 = undefined;
                             var context: [512]u8 = undefined;
                             const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
                             const names = sql.encoding_names;
-                            const piece = bytes[@min(failure.at, bytes.len)..][0..@min(failure.len, bytes.len - @min(failure.at, bytes.len))];
-                            const builder = switch (failure.kind) {
-                                .untranslatable => db.copyRaise(error.UntranslatableCharacter).message("character with byte sequence {s} in encoding \"{s}\" has no equivalent in encoding \"{s}\"", .{ sql.encoding.byteList(piece, &list), names[failure.encoding], names[failure.target] }),
-                                .invalid => db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"{s}\": {s}", .{ names[failure.encoding], sql.encoding.byteList(piece, &list) }),
+                            const piece = bytes[@min(bad.at, bytes.len)..][0..@min(bad.len, bytes.len - @min(bad.at, bytes.len))];
+                            const builder = switch (bad.kind) {
+                                .untranslatable => db.copyRaise(error.UntranslatableCharacter).message("character with byte sequence {s} in encoding \"{s}\" has no equivalent in encoding \"{s}\"", .{ sql.encoding.byteList(piece, &list), names[bad.encoding], names[bad.target] }),
+                                .invalid => db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"{s}\": {s}", .{ names[bad.encoding], sql.encoding.byteList(piece, &list) }),
                                 else => db.copyRaise(error.UnsupportedStatement).message("conversion from {s} to UTF8 is not supported", .{names[encoding]}),
                             };
                             _ = builder.field(.context, text);
                         }
-                        return switch (failure.kind) {
+                        return switch (bad.kind) {
                             .untranslatable => error.UntranslatableCharacter,
                             .invalid => error.CharacterNotInRepertoire,
                             else => error.UnsupportedStatement,
@@ -3764,7 +3764,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             if (self.copy.binary_header) return error.BadCopyFormat;
             const copied = try db.copyEnd();
-            try writeNotice(db, w);
+            try self.writeNotice(db, w);
             if (comptime has_simple_batch) {
                 if (self.continuingSimpleQuery() and self.simple_batch.remaining == 0) {
                     try db.finishSimpleQueryBatch(true);

@@ -11390,20 +11390,21 @@ pub fn Database(comptime config: Config) type {
             if (!reshaped) for (alter.columns[0..source.column_count], source.columns[0..source.column_count]) |*new, *old| {
                 if (new.data_type != old.data_type or new.typmod != old.typmod) reshaped = true;
             };
-            if (reshaped and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) {
-                // A retyped column, or a new one existing rows give a value
-                // (a default, generation, identity), would need the stored
-                // values rewritten: find_composite_type_dependencies' 0A000.
-                var rewrite = alter.identity_fill != null;
-                for (alter.columns[0..alter.count], alter.sources[0..alter.count], 0..) |*column, origin, position| {
-                    if (alter.rewrites[position] != ast.none) rewrite = true;
-                    if (origin == S.added_column) {
-                        if (alter.fills[position] != ast.none) rewrite = true;
-                    } else if (origin < source.column_count) {
-                        const old = &source.columns[origin];
-                        if (column.data_type != old.data_type or column.typmod != old.typmod) rewrite = true;
-                    }
+            // A retyped column, or a new one existing rows give a value (a
+            // default, generation, identity), would need the stored values
+            // rewritten: find_composite_type_dependencies' 0A000 (tableddl).
+            // A new column without one reads as NULL (types).
+            var rewrite = alter.identity_fill != null;
+            for (alter.columns[0..alter.count], alter.sources[0..alter.count], 0..) |*column, origin, position| {
+                if (alter.rewrites[position] != ast.none) rewrite = true;
+                if (origin == S.added_column) {
+                    if (alter.fills[position] != ast.none) rewrite = true;
+                } else if (origin < source.column_count) {
+                    const old = &source.columns[origin];
+                    if (column.data_type != old.data_type or column.typmod != old.typmod) rewrite = true;
                 }
+            }
+            if ((reshaped or rewrite) and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) {
                 if (rewrite) if (self.rowTypeColumnUser(slot, row_type)) |user| {
                     const table = &self.tables[user.table];
                     return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because column \"{s}.{s}\" uses its row type", .{ source.name.slice(), table.name.slice(), table.columns[user.column].name.slice() }).raise();
