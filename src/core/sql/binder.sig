@@ -15472,8 +15472,11 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 if (variables.routine_name.len != 0 and types.same(q.slice(), variables.routine_name.slice())) {
                     if (relationNamed(scope, q.slice())) return false;
-                    const index = variables.find(wanted.slice()) orelse return false;
-                    if (index >= variables.parameters) return false;
+                    // The function's own label names its parameters, even
+                    // where a block variable of the same name hides them.
+                    const index = for (variables.items[0..@min(variables.parameters, variables.count)], 0..) |*param, at| {
+                        if (types.same(param.name.slice(), wanted.slice())) break if (param.alias != 0) param.alias - 1 else at;
+                    } else return false;
                     const item = &variables.items[index];
                     bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
                     variableNominal(context, n, item);
