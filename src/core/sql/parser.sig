@@ -1098,7 +1098,13 @@ pub fn Parser(comptime config: types.Config) type {
 
         fn statementInto(self: *Self, dest: *Ast.Statement) Error!void {
             if (self.mode == .standard) {
-                if (try catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect)) |object| { dest.* = .{ .catalog_object = object }; return; }
+                // A bad escape its scan meets is the statement parser's to
+                // report, at its position (scan.l).
+                const object = catalog_objects.parseWithDialect(self.source, config.name_bytes, config.text_bytes, self.tokens.dialect) catch |err| switch (err) {
+                    error.InvalidEscapeSequence => null,
+                    else => return err,
+                };
+                if (object) |found| { dest.* = .{ .catalog_object = found }; return; }
             }
             if (self.tokens.dialect == .mysql and try self.takeRaw("replace")) {
                 _ = try self.takeWord("INTO");
