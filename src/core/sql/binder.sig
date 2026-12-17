@@ -8094,21 +8094,50 @@ pub fn Binder(comptime config: types.Config) type {
                 .{ .name = "range_overleft", .op = .over_left },     .{ .name = "range_overright", .op = .over_right },
                 .{ .name = "range_union", .op = .add },              .{ .name = "range_minus", .op = .sub },
                 .{ .name = "range_intersect", .op = .mul },
+                // The multirange ones (multirangetypes.c).
+                .{ .name = "range_overlaps_multirange", .op = .overlap },      .{ .name = "multirange_overlaps_range", .op = .overlap },
+                .{ .name = "multirange_overlaps_multirange", .op = .overlap }, .{ .name = "multirange_contains_elem", .op = .contains },
+                .{ .name = "multirange_contains_range", .op = .contains },     .{ .name = "multirange_contains_multirange", .op = .contains },
+                .{ .name = "range_contains_multirange", .op = .contains },     .{ .name = "elem_contained_by_multirange", .op = .contained },
+                .{ .name = "range_contained_by_multirange", .op = .contained }, .{ .name = "multirange_contained_by_range", .op = .contained },
+                .{ .name = "multirange_contained_by_multirange", .op = .contained }, .{ .name = "range_adjacent_multirange", .op = .adjacent },
+                .{ .name = "multirange_adjacent_range", .op = .adjacent },     .{ .name = "multirange_adjacent_multirange", .op = .adjacent },
+                .{ .name = "range_before_multirange", .op = .shift_left },     .{ .name = "multirange_before_range", .op = .shift_left },
+                .{ .name = "multirange_before_multirange", .op = .shift_left }, .{ .name = "range_after_multirange", .op = .shift_right },
+                .{ .name = "multirange_after_range", .op = .shift_right },     .{ .name = "multirange_after_multirange", .op = .shift_right },
+                .{ .name = "range_overleft_multirange", .op = .over_left },    .{ .name = "multirange_overleft_range", .op = .over_left },
+                .{ .name = "multirange_overleft_multirange", .op = .over_left }, .{ .name = "range_overright_multirange", .op = .over_right },
+                .{ .name = "multirange_overright_range", .op = .over_right },  .{ .name = "multirange_overright_multirange", .op = .over_right },
+                .{ .name = "multirange_union", .op = .add },                   .{ .name = "multirange_minus", .op = .sub },
+                .{ .name = "multirange_intersect", .op = .mul },
             };
             const op = for (aliases) |alias| {
                 if (types.same(name.slice(), alias.name)) break alias.op;
             } else return false;
             const first = n.b;
             const second = context.node(first).next;
-            if (!types.isRange(context.node(first).ty) and !types.isRange(context.node(second).ty)) return false;
+            const rangeLike = struct {
+                fn of(ty: ast.Type) bool {
+                    return types.isRange(ty) or multirange_module.isMultirange(ty);
+                }
+            }.of;
+            if (!rangeLike(context.node(first).ty) and !rangeLike(context.node(second).ty)) return false;
             if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
             context.node(first).next = none;
             const binary = try context.pool.add(.{ .kind = .binary, .op = op, .a = first, .b = second });
-            try rangeOperator(context, context.node(binary));
+            if (try multirangeOperator(context, context.node(binary))) {
+                // An ext_op call over its two arguments.
+                const call = context.node(binary);
+                try context.pool.raise(binary, call.b);
+                try context.pool.raise(binary, context.node(call.b).next);
+            } else {
+                try rangeOperator(context, context.node(binary));
+                const bound = context.node(binary);
+                bound.constant = isConstant(context, bound.a) and isConstant(context, bound.b);
+                try context.pool.raise(binary, bound.a);
+                try context.pool.raise(binary, bound.b);
+            }
             const bound = context.node(binary);
-            bound.constant = isConstant(context, bound.a) and isConstant(context, bound.b);
-            try context.pool.raise(binary, bound.a);
-            try context.pool.raise(binary, bound.b);
             n.integer = @intFromEnum(FB.Fn.type_cast);
             n.func = .builtin_immutable;
             finishBuiltin(context, n, &.{binary}, bound.ty, true);
