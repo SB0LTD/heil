@@ -4885,6 +4885,17 @@ pub fn Binder(comptime config: types.Config) type {
                 try typeExpr(context, &inner, n.c);
                 try booleanArgument(context, n.c);
             }
+            // percentile_disc / mode return their sort input: its
+            // collation too (assign_collations_walker).
+            var result_collation: u32 = 0;
+            var result_state: collation.State = .none;
+            if ((kind == .percentile_disc or kind == .mode) and spec.order_count == 1) {
+                const key_node = context.node(context.pool.orderOf(spec)[0].expr);
+                if (collation.collatable(key_node.ty) and (key_node.collation_state == .implicit or key_node.collation_state == .explicit)) {
+                    result_collation = key_node.collation;
+                    result_state = .implicit;
+                }
+            }
             n.kind = .aggregate;
             n.agg = kind;
             n.a = n.b;
@@ -4892,6 +4903,10 @@ pub fn Binder(comptime config: types.Config) type {
             n.ty = result;
             n.typmod = -1;
             n.constant = false;
+            if (result_state != .none) {
+                n.collation = result_collation;
+                n.collation_state = result_state;
+            }
             if (scope.saw_aggregate) |flag| flag.* = true;
         }
 
