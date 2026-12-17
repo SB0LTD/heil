@@ -7,6 +7,7 @@
 //! uniqueness is checked per row as PostgreSQL's immediate unique index
 //! does: a key is taken by any committed row this statement has not already
 //! replaced, or by a version this statement created.
+const std = @import("std");
 const types = @import("types.sig");
 const ast = @import("ast.sig");
 const storage = @import("storage.sig");
@@ -109,8 +110,11 @@ pub fn Dml(comptime config: types.Config) type {
 
         /// PostgreSQL ExecConstraints after NOT NULL: a CHECK that yields
         /// FALSE rejects the row (23514); NULL satisfies it.
+        /// The failing constraint reported is the first by name, as
+        /// PostgreSQL's relcache sorts the CHECKs (CheckConstraintFetch).
         fn checkConstraints(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *const E.Row) Error!void {
             const checks = derived.checks orelse return;
+            var failed: ?*const S.Constraint = null;
             for (table.constraints[0..table.constraint_count], 0..) |*constraint, index| {
                 if (constraint.kind != .check) continue;
                 const id = checks[index];
@@ -119,8 +123,11 @@ pub fn Dml(comptime config: types.Config) type {
                 sub.source = constraint.expression.slice();
                 sub.row = cells;
                 const verdict = try E.eval(&sub, id);
-                if (verdict == .boolean and !verdict.boolean) return checkViolation(ctx.session, table, constraint, cells);
+                if (verdict == .boolean and !verdict.boolean) {
+                    if (failed == null or std.mem.order(u8, constraint.name.slice(), failed.?.name.slice()) == .lt) failed = constraint;
+                }
             }
+            if (failed) |constraint| return checkViolation(ctx.session, table, constraint, cells);
         }
 
         // ---- client messages (B11 wave 6) ------------------------------------
