@@ -19565,17 +19565,19 @@ pub fn Database(comptime config: Config) type {
                         else => true,
                     };
                     if (!kind_ok) return error.WrongObjectType;
-                    if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
                     key.grantee = CO.class_relation;
                     key.target = table.oid;
+                    // get_object_address finds the column before
+                    // check_object_ownership (42703 first).
                     if (comment.target == .column) {
                         const column_name = objectName(source, comment.column);
                         var position: ?usize = null;
                         for (table.columns[0..table.column_count], 0..) |*column, index| {
                             if (types.same(column.name.slice(), column_name.slice())) position = index;
                         }
-                        key.sub = @intCast((position orelse return error.ColumnNotFound) + 1);
+                        key.sub = @intCast((position orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column_name.slice(), table.name.slice() }).raise()) + 1);
                     }
+                    if (!self.catalog_objects.ownsTable(role, table.oid, snap)) return error.InsufficientPrivilege;
                 },
                 .sequence => {
                     const schema_name = if (comment.object.has_schema) objectName(source, comment.object.schema) else Name{};
