@@ -394,11 +394,14 @@ fn inheritsMerge() !void {
     try run("CREATE TABLE me () INHERITS (m)");
     try expect("SELECT column_name FROM information_schema.columns WHERE table_name = 'me' ORDER BY ordinal_position", "id;v;w");
     const names = "SELECT relname FROM pg_class WHERE relname LIKE 'm%' AND relkind = 'r' ORDER BY relname";
-    // Type (and typmod) conflicts are 42804; merging identity or generated
-    // columns is outside the subset (0A000).
+    // Type (and typmod) conflicts are 42804.
     try rejects("CREATE TABLE bad (id BIGINT) INHERITS (m)", error.TypeMismatch, names, "m;mc;mc4;me");
     try rejects("CREATE TABLE bad (v VARCHAR(3)) INHERITS (m)", error.TypeMismatch, names, "m;mc;mc4;me");
-    try rejects("CREATE TABLE bad (id INT GENERATED ALWAYS AS IDENTITY) INHERITS (m)", error.UnsupportedStatement, names, "m;mc;mc4;me");
+    // MergeChildAttribute: a local identity column merges into the inherited
+    // one with its own sequence (PostgreSQL accepts it).
+    try run("CREATE TABLE bad (id INT GENERATED ALWAYS AS IDENTITY) INHERITS (m)");
+    try expect("SELECT attidentity FROM pg_attribute WHERE attrelid = 'bad'::regclass AND attname = 'id'", "a");
+    try run("DROP TABLE bad");
     // Neither a partitioned table nor a partition can be a parent (42809).
     try run("CREATE TABLE pa (a INT) PARTITION BY LIST (a)");
     try run("CREATE TABLE pa1 PARTITION OF pa FOR VALUES IN (1)");

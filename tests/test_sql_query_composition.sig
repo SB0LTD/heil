@@ -557,7 +557,9 @@ fn lateralJoins() !void {
     try rejects("SELECT * FROM tdd_a a, (SELECT a.id) x", error.TableNotFound);
     try rejects("SELECT * FROM tdd_a a RIGHT JOIN LATERAL (SELECT a.id) x ON true", error.InvalidColumnReference);
     try rejects("SELECT * FROM tdd_a a FULL JOIN LATERAL (SELECT a.id) x ON true", error.InvalidColumnReference);
-    try rejects("SELECT * FROM tdd_a a JOIN (tdd_b b CROSS JOIN LATERAL (SELECT a.id) s) ON true", error.TableNotFound);
+    // transformFromClauseItem: the left side of every enclosing join is
+    // visible to LATERAL (join.out's ambiguous `x` case relies on it).
+    try expect("SELECT COUNT(*) = (SELECT COUNT(*) FROM tdd_a) * (SELECT COUNT(*) FROM tdd_b) FROM tdd_a a JOIN (tdd_b b CROSS JOIN LATERAL (SELECT a.id) s) ON true", "t");
     try rejects("SELECT * FROM tdd_a a, LATERAL tdd_b", error.Syntax);
     try rejects("SELECT * FROM tdd_a a, LATERAL (tdd_b b JOIN tdd_b c ON true)", error.Syntax);
     try rejects("SELECT * FROM tdd_a a, LATERAL (SELECT 1/(a.id-1)) x", error.DivisionByZero);
