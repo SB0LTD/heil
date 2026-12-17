@@ -29266,7 +29266,7 @@ pub fn Database(comptime config: Config) type {
             if (count == 0) return;
             for (1..count) |index| {
                 var at = index;
-                while (at > 0 and self.objects.triggers[list[at - 1]].oid > self.objects.triggers[list[at]].oid) : (at -= 1) std.mem.swap(u8, &list[at - 1], &list[at]);
+                while (at > 0 and self.objects.triggers[list[at - 1]].oid > self.objects.triggers[list[at]].oid) : (at -= 1) std.mem.swap(RC.TriggerIndex, &list[at - 1], &list[at]);
             }
             var dropped_column: ?usize = null;
             for (list[0..count]) |position| {
