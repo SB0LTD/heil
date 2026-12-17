@@ -356,7 +356,7 @@ pub const XmlQuerySink = struct {
     row: *const fn (context: *anyopaque, cells: *const anyopaque) Error!void,
 };
 
-pub const SessionCall = enum { current_setting, set_config, advisory_lock, advisory_try_lock, advisory_unlock, advisory_unlock_all, notify, backend_pid, recovery_status,
+pub const SessionCall = enum { current_setting, set_config, advisory_lock, advisory_try_lock, advisory_unlock, advisory_unlock_all, notify, backend_pid, trigger_depth, recovery_status,
     // A pseudo-random 64-bit word (array_sample / array_shuffle, B11 wave 4).
     random,
     // generate_collation_name of collation OID `x` (B11 wave 6).

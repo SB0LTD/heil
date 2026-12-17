@@ -262,6 +262,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "pg_advisory_unlock", .func = .pg_advisory_unlock },
         .{ .name = "pg_advisory_unlock_shared", .func = .pg_advisory_unlock_shared },
         .{ .name = "pg_backend_pid", .func = .pg_backend_pid },
+        .{ .name = "pg_trigger_depth", .func = .pg_trigger_depth },
         .{ .name = "pg_cancel_backend", .func = .pg_cancel_backend },
         .{ .name = "pg_terminate_backend", .func = .pg_terminate_backend },
         // Access privilege inquiry (privileges lane, B11 wave 5).
@@ -6420,7 +6421,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, &.{.oid}, .boolean, true);
                     n.constant = false;
                 },
-                .pg_backend_pid => {
+                .pg_backend_pid, .pg_trigger_depth => {
                     try bindSignature(context, n, &[_]ast.Type{}, .int4, true);
                     n.constant = false;
                 },
@@ -21532,6 +21533,47 @@ pub fn Binder(comptime config: types.Config) type {
             out.len += bytes.len;
         }
 
+        /// A view over an inheritance parent or partitioned table depends
+        /// on that table only (PostgreSQL records no dependency on the
+        /// members its expansion reads): a member another listed member
+        /// is a parent of, and which the view text does not name, is
+        /// dropped from `extras.depends`.
+        fn pruneFamilyDepends(context: *const Context, text: []const u8, extras: anytype) void {
+            var kept: usize = 0;
+            for (extras.depends[0..extras.depend_count]) |oid| {
+                const listed = for (context.tables) |*table| {
+                    if (table.live and table.oid == oid) break table;
+                } else null;
+                var inherited = false;
+                if (listed) |table| for (extras.depends[0..extras.depend_count]) |other| {
+                    if (other != oid and S.inheritsFrom(table, other)) inherited = true;
+                };
+                if (inherited and !textNames(text, listed.?.name.slice())) continue;
+                extras.depends[kept] = oid;
+                kept += 1;
+            }
+            extras.depend_count = kept;
+        }
+
+        /// `name` appears in `text` as an identifier token.
+        fn textNames(text: []const u8, name: []const u8) bool {
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = config.text_bytes };
+            while (true) {
+                const token = tokens.next() catch return true;
+                switch (token.kind) {
+                    .end => return false,
+                    .word => if (types.keyword(token.raw(text), name)) return true,
+                    .quoted_word => if (token.len == name.len) {
+                        var decoded: [config.name_bytes]u8 = undefined;
+                        if (token.len > decoded.len) continue;
+                        lexer.decodeQuotedWith(text, token.quoted(), '"', &decoded);
+                        if (std.mem.eql(u8, decoded[0..token.len], name)) return true;
+                    },
+                    else => {},
+                }
+            }
+        }
+
         /// Rewrites column references `from` -> `to` in stored expression
         /// text (CHECK, generation) token by token. A name followed by `(`
         /// (a call) or `.` (a qualifier) is kept; other bytes are copied.
@@ -24706,6 +24748,7 @@ pub fn Binder(comptime config: types.Config) type {
                 out.extras.depends[out.extras.depend_count] = oid;
                 out.extras.depend_count += 1;
             };
+            pruneFamilyDepends(context, text, &out.extras);
             if (create.materialized) {
                 out.extras.populated = create.with_data;
                 if (create.with_data) out.plan = root;
