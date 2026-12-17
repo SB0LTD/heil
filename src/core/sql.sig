@@ -23166,6 +23166,11 @@ pub fn Database(comptime config: Config) type {
                 if (!depends) continue;
                 var columns_used: B.ColumnUsage = .{ .table = alter.table };
                 try self.viewColumnUsage(slot, found.slot, &columns_used, snap);
+                if (alter.dropped_primary) |constraint| if (columns_used.primary_key) {
+                    return self.raiseWith(error.DependentObjects).message("cannot drop constraint {s} on {f} because other objects depend on it", .{ constraint.slice(), self.relationLabel(source) })
+                        .detail("{f} depends on constraint {s} on {f}", .{ self.relationLabel(view), constraint.slice(), self.relationLabel(source) })
+                        .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                };
                 var dropped: ?usize = null;
                 for (0..source.column_count) |column| {
                     if (!columns_used.used[column]) continue;

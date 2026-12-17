@@ -790,6 +790,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// Views reading the table are checked column by column by the
             /// engine (dropped or retyped columns they use).
             view_check: bool = false,
+            /// DROP CONSTRAINT of the primary key: views grouping by it are
+            /// checked too (2BP01).
+            dropped_primary: ?V.Name = null,
             /// ALTER COLUMN TYPE on an inheritance parent or a partitioned
             /// table (wave 6 planner): the engine binds the statement again
             /// for every descendant and alters it the same way.
@@ -847,7 +850,10 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Columns of base table slot `table` a bound query references
         /// (view dependencies of DROP COLUMN / ALTER COLUMN TYPE, ddl-alter).
-        pub const ColumnUsage = struct { table: usize, used: [config.columns]bool = @splat(false) };
+        pub const ColumnUsage = struct { table: usize, used: [config.columns]bool = @splat(false),
+            /// A block groups by the table's primary key and reads other
+            /// columns through it (the view depends on the constraint).
+            primary_key: bool = false };
 
         /// A relation CREATE VIEW names unqualified at source offset `at`
         /// that resolves in schema `schema` (not public): stored qualified.
@@ -14791,6 +14797,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (n.level != 0 or n.relation >= scope.rel_count) return;
                     if (!primaryKeyGrouped(context, scope, p, user_keys, n.relation)) return;
                     sortableType(n.ty) catch return;
+                    if (context.column_usage) |usage| if (scope.rels[n.relation].table) |table| {
+                        if (table == usage.table) usage.primary_key = true;
+                    };
                     if (p.key_count == p.keys.len) return;
                     const copy = try context.pool.add(n.*);
                     context.node(copy).next = none;
@@ -19721,9 +19730,11 @@ pub fn Binder(comptime config: types.Config) type {
                     var dropped = false;
                     for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
-                        if (constraint.kind == .primary) for (out.columns[0..out.count]) |*column| {
-                            column.primary_key = false;
-                        };
+                        if (constraint.kind == .primary) {
+                            for (out.columns[0..out.count]) |*column| column.primary_key = false;
+                            out.dropped_primary = name;
+                            out.view_check = true;
+                        }
                         removeConstraint(out, at);
                         dropped = true;
                         break;
@@ -19734,6 +19745,8 @@ pub fn Binder(comptime config: types.Config) type {
                         for (out.columns[0..out.count]) |*column| if (column.primary_key and types.same(pkey.slice(), name.slice())) {
                             column.primary_key = false;
                             dropped = true;
+                            out.dropped_primary = name;
+                            out.view_check = true;
                         };
                     }
                     // A NOT NULL constraint (PostgreSQL 18, ddl-alter): DROP

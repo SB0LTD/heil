@@ -277,6 +277,19 @@ fn unusedOutputs() !void {
     try rows("SELECT a, (SELECT max(b.a) FROM g b WHERE b.a < g.a) FROM g ORDER BY 1", &.{ "1|NULL", "2|1", "3|2" });
 }
 
+fn primaryKeyViews() !void {
+    // A view grouping by the primary key and reading other columns through
+    // it depends on the constraint (check_functional_grouping).
+    try db.execute("CREATE TABLE pk(id INTEGER PRIMARY KEY, v TEXT)", &result);
+    try db.execute("CREATE VIEW pkv AS SELECT id, v FROM pk GROUP BY id", &result);
+    try db.execute("CREATE VIEW pkw AS SELECT id, v FROM pk", &result);
+    try fails("ALTER TABLE pk DROP CONSTRAINT pk_pkey", "cannot drop constraint pk_pkey on table pk because other objects depend on it", null, "Use DROP ... CASCADE to drop the dependent objects too.");
+    try check(std.mem.eql(u8, db.messages.text(.detail), "view pkv depends on constraint pk_pkey on table pk"));
+    try db.execute("DROP VIEW pkv", &result);
+    try db.execute("ALTER TABLE pk DROP CONSTRAINT pk_pkey", &result);
+    try fails("CREATE VIEW pkv AS SELECT id, v FROM pk GROUP BY id", "column \"pk.v\" must appear in the GROUP BY clause or be used in an aggregate function", null, null);
+}
+
 pub fn main() !void {
     db.session.clock = &fixedClock;
     try grouping();
@@ -289,5 +302,6 @@ pub fn main() !void {
     try outerAggregates();
     try recursiveForms();
     try unusedOutputs();
+    try primaryKeyViews();
     std.debug.print("{{\"suite\":\"query-lane\",\"pass\":true,\"assertions\":{d}}}\n", .{assertions});
 }
