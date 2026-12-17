@@ -265,6 +265,43 @@ fn roleOid(name: []const u8) !u32 {
     return std.fmt.parseInt(u32, text, 10);
 }
 
+/// Materialized views of roles other than superusers (viewsdml #464 and
+/// security #458 together): CREATE on the schema suffices, the query runs
+/// with the creator's privileges (a relation it cannot read is refused at
+/// CREATE and at REFRESH), and readers granted SELECT on the materialized
+/// view see its rows without any right on the relations under it.
+fn ownedMaterializedViews() !void {
+    try run("CREATE SCHEMA pm_schema");
+    try run("GRANT ALL ON SCHEMA pm_schema TO public");
+    try run("CREATE ROLE pm_owner");
+    try run("CREATE ROLE pm_reader");
+    try run("CREATE TABLE pm_schema.pm_secret (a INTEGER, b TEXT)");
+    try run("INSERT INTO pm_schema.pm_secret VALUES (1, 'x')");
+    try as("pm_owner");
+    try run("CREATE TABLE pm_schema.pm_base (a INTEGER, b TEXT)");
+    try run("INSERT INTO pm_schema.pm_base VALUES (1, 'one'), (2, 'two'), (3, 'three')");
+    try run("CREATE MATERIALIZED VIEW pm_schema.pm1 AS SELECT a, b FROM pm_schema.pm_base WHERE a > 1");
+    try expect("SELECT a FROM pm_schema.pm1 ORDER BY a", "2;3");
+    try failsMessage("CREATE MATERIALIZED VIEW pm_schema.pm_steal AS SELECT * FROM pm_schema.pm_secret", error.InsufficientPrivilege, "permission denied for table pm_secret");
+    try run("CREATE MATERIALIZED VIEW pm_schema.pm_empty AS SELECT * FROM pm_schema.pm_base WITH NO DATA");
+    try run("GRANT SELECT ON pm_schema.pm1 TO pm_reader");
+    try as("pm_reader");
+    try failsMessage("SELECT * FROM pm_schema.pm_base", error.InsufficientPrivilege, "permission denied for table pm_base");
+    try expect("SELECT a FROM pm_schema.pm1 ORDER BY a", "2;3");
+    // REFRESH runs the query as the owner and sees the owner's new rows.
+    try as("pm_owner");
+    try run("INSERT INTO pm_schema.pm_base VALUES (4, 'four')");
+    try run("REFRESH MATERIALIZED VIEW pm_schema.pm1");
+    try run("REFRESH MATERIALIZED VIEW pm_schema.pm_empty");
+    try expect("SELECT count(*) FROM pm_schema.pm_empty", "4");
+    try as("pm_reader");
+    try expect("SELECT a FROM pm_schema.pm1 ORDER BY a", "2;3;4");
+    try as("ramsql");
+    try run("DROP SCHEMA pm_schema CASCADE");
+    try run("DROP ROLE pm_owner");
+    try run("DROP ROLE pm_reader");
+}
+
 /// SET ROLE as the session's setting (RESET ROLE for the bootstrap user).
 /// Views of roles other than superusers: CREATE on the schema suffices;
 /// a view reads its relations with its owner's privileges and row
@@ -2488,6 +2525,7 @@ pub fn main() !void {
     try eventTriggers();
     try regTypes();
     try ownedViews();
+    try ownedMaterializedViews();
     try largeObjectDefaultPrivileges();
     try largeObjectAclValues();
     try largeObjectDelegation();
