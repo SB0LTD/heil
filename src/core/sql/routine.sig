@@ -5360,7 +5360,7 @@ pub fn Routines(comptime config: types.Config) type {
                 fn sqlStatement(self: *Self, mode: Mode) Error!Signal {
                     const c = &self.cursor;
                     const begin = c.start();
-                    const dml_into = c.is("insert");
+                    const dml_into = c.is("insert") or c.is("merge");
                     var into_start: ?usize = null;
                     var into_end: usize = 0;
                     var strict = false;

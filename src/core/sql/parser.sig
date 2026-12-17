@@ -1199,9 +1199,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const name = try self.qualifiedName();
                 const with_data = try self.withData();
                 try self.finish();
-                // PostgreSQL: "CONCURRENTLY and WITH NO DATA options cannot
-                // be used together" (42601).
-                if (concurrently and !with_data) return error.Syntax;
+                // "CONCURRENTLY and WITH NO DATA options cannot be used
+                // together" (42601) is bindRefresh's.
                 dest.* = .{ .refresh_view = .{ .name = name, .with_data = with_data, .concurrently = concurrently } };
                 return;
             }
@@ -7346,7 +7345,11 @@ pub fn Parser(comptime config: types.Config) type {
         }
 
         fn aggregateName(self: *const Self, name: ast.Ident) bool {
-            const raw = name.span.slice(self.source);
+            return builtinAggregateName(name.span.slice(self.source));
+        }
+
+        /// A built-in aggregate's name (case-insensitive).
+        pub fn builtinAggregateName(raw: []const u8) bool {
             for ([_][]const u8{ "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every",
                 "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop", "var_samp", "corr", "covar_pop", "covar_samp",
                 "regr_count", "regr_sxx", "regr_syy", "regr_sxy", "regr_avgx", "regr_avgy", "regr_slope", "regr_intercept",

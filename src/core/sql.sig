@@ -3789,6 +3789,11 @@ pub fn Database(comptime config: Config) type {
         ri_len: usize = 0,
         ri_base: usize = 0,
         routine_volatility: u8 = 0,
+        /// session_replication_role for the running statement, read on
+        /// the first trigger it checks (0 unknown, 1 origin, 2 replica).
+        replica_role: u8 = 0,
+        /// The statement's AFTER triggers are firing (Notice.after_rows).
+        after_phase: bool = false,
         /// PostgreSQL's errdetail of the last view error (lastErrorDetail).
         error_detail: []const u8 = "",
         /// A MERGE on a view: unqualified names that are no view column
@@ -5148,6 +5153,9 @@ pub fn Database(comptime config: Config) type {
                 result.nominal_types[column] = if (data_type == .enum_value) .{ .oid = oid, .len = 4 } else .{ .oid = oid + 1, .len = -1 };
                 result.column_typmods[column] = -1;
             }
+            // RETURNING regclass / composite columns report their wire
+            // identity, as a query's do.
+            result.recordIdentities();
         }
 
         // ---- transactions -------------------------------------------------
@@ -6221,7 +6229,10 @@ pub fn Database(comptime config: Config) type {
                 view_owner = self.catalog_objects.owner(self.tables[view].oid, snap);
             }
             // UPDATE / DELETE through an inheritance parent or a partitioned table (ddl-dml, wave 4).
-            if (explain == null and view_owner == null) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root| return self.familyMutation(slot, original, root, snap, result, mode);
+            if (explain == null and view_owner == null) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root| {
+                if (statement_copy == .merge) return self.familyMerge(slot, original, root, snap, result, mode);
+                return self.familyMutation(slot, original, root, snap, result, mode);
+            };
             const expanded = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
             const source = try self.secureTarget(&statement_copy, expanded, text, snap);
             // A user function in a single-table SELECT runs once per row in
@@ -6385,7 +6396,9 @@ pub fn Database(comptime config: Config) type {
                     try self.statementTriggers(insert.table, routine_catalog.tg_before, events, snap);
                     const affected = try self.insertRows(slot, source, insert, snap);
                     try self.afterTriggers(slot, self.statement_start, if (upsert) &insert.conflict.update.values else null, snap);
-                    try self.statementTriggers(insert.table, 0, events, snap);
+                    // fireASTriggers: AFTER UPDATE before AFTER INSERT.
+                    const after_events: []const u8 = if (upsert) &.{ routine_catalog.tg_update, routine_catalog.tg_insert } else events;
+                    try self.statementTriggers(insert.table, 0, after_events, snap);
                     try self.cascadedStatements(snap, null);
                     if (actions) _ = try self.insertRuleActions(source, insert, snap, null);
                     break :blk affected;
@@ -6511,8 +6524,28 @@ pub fn Database(comptime config: Config) type {
                     self.merge_returned = &returned;
                     defer self.merge_returned = null;
                     self.merge_rows = 0;
+                    // ExecBSMergeTriggers / ExecASMergeTriggers: statement
+                    // triggers of every action kind the MERGE names (BEFORE
+                    // INSERT, UPDATE, DELETE; AFTER the reverse).
+                    var kinds = [3]bool{ false, false, false };
+                    for (merge.whens[0..merge.when_count]) |*when| switch (when.action) {
+                        .insert => kinds[0] = true,
+                        .update => kinds[1] = true,
+                        .delete => kinds[2] = true,
+                        .nothing => {},
+                    };
+                    var before_events: [3]u8 = undefined;
+                    var after_events: [3]u8 = undefined;
+                    var event_count: usize = 0;
+                    for ([_]u8{ routine_catalog.tg_insert, routine_catalog.tg_update, routine_catalog.tg_delete }, kinds) |event, present| if (present) {
+                        before_events[event_count] = event;
+                        event_count += 1;
+                    };
+                    for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
+                    try self.statementTriggers(merge.table, routine_catalog.tg_before, before_events[0..event_count], snap);
                     const affected = try self.mergeRows(slot, source, merge, snap);
                     try self.afterTriggers(slot, self.statement_start, null, snap);
+                    try self.statementTriggers(merge.table, 0, after_events[0..event_count], snap);
                     try self.cascadedStatements(snap, null);
                     if (returned.on) try self.mergeReturnedRows(merge, &returned, result.cells.len);
                     break :blk affected;
@@ -6576,6 +6609,7 @@ pub fn Database(comptime config: Config) type {
             const schema: ?ast.Ident, const name: ast.Ident = switch (statement_copy.*) {
                 .update => |*update| if (update.only) return null else .{ update.schema, update.table },
                 .delete => |*delete| if (delete.only) return null else .{ delete.schema, delete.table },
+                .merge => |*merge| .{ merge.table.schema, merge.table.name },
                 else => return null,
             };
             const context = self.bindContext(original, mode, snap);
@@ -6745,10 +6779,71 @@ pub fn Database(comptime config: Config) type {
             context.family_target = member;
             try B.bindInto(&context, &statement_copy, bound);
             switch (bound.*) {
-                .update, .delete => {},
+                .update, .delete, .merge => {},
                 else => return error.UnsupportedStatement,
             }
             return source;
+        }
+
+        /// MERGE into an inheritance parent or a partitioned table: every
+        /// leaf member is bound as the target in turn and runs its MATCHED
+        /// and NOT MATCHED BY SOURCE actions; then the root, bound as the
+        /// target, inserts (routed) the source rows no member matched.
+        /// Privileges, rules and statement triggers are the root's.
+        noinline fn familyMerge(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
+            _ = result;
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(root, snap, &members);
+            self.family_root = root;
+            defer self.family_root = null;
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            var bound: B.Bound = undefined;
+            _ = try self.bindFamily(original, mode, root, snap, &bound);
+            // RETURNING through a family is outside the subset (0A000).
+            if (bound.merge.returning.count != 0) return error.UnsupportedStatement;
+            if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
+            try self.checkPrivileges(&bound, snap);
+            self.workspace.security_check = ast.none;
+            try self.lockTable(slot, root, .row_exclusive);
+            if (self.anyRule(root, snap)) return self.mergeRules(root);
+            var kinds = [3]bool{ false, false, false };
+            for (bound.merge.whens[0..bound.merge.when_count]) |*when| switch (when.action) {
+                .insert => kinds[0] = true,
+                .update => kinds[1] = true,
+                .delete => kinds[2] = true,
+                .nothing => {},
+            };
+            var before_events: [3]u8 = undefined;
+            var after_events: [3]u8 = undefined;
+            var event_count: usize = 0;
+            for ([_]u8{ routine_catalog.tg_insert, routine_catalog.tg_update, routine_catalog.tg_delete }, kinds) |event, present| if (present) {
+                before_events[event_count] = event;
+                event_count += 1;
+            };
+            for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
+            try self.statementTriggers(root, routine_catalog.tg_before, before_events[0..event_count], snap);
+            self.merge_rows = 0;
+            var position: usize = 0;
+            if (kinds[1] or kinds[2]) for (members[0..count]) |member| {
+                if (self.tables[member].relkind == 'p') continue;
+                const source = try self.bindFamily(original, mode, member, snap, &bound);
+                try self.secureNewRows(&bound, source, snap);
+                try self.lockTable(slot, member, .row_exclusive);
+                try self.ssiRead(slot, member);
+                try self.lockSources(slot);
+                _ = try self.mergePass(slot, source, &bound.merge, snap, .matched, &position);
+            };
+            if (kinds[0]) {
+                const source = try self.bindFamily(original, mode, root, snap, &bound);
+                try self.secureNewRows(&bound, source, snap);
+                try self.lockSources(slot);
+                _ = try self.mergePass(slot, source, &bound.merge, snap, .inserts, &position);
+            }
+            try self.afterTriggers(slot, self.statement_start, null, snap);
+            try self.statementTriggers(root, 0, after_events[0..event_count], snap);
+            try self.cascadedStatements(snap, null);
+            self.outcome = .{ .affected = self.txs[slot].progress_affected, .command = .merge };
         }
 
         /// UPDATE / DELETE through an inheritance parent or a partitioned
@@ -7748,6 +7843,7 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[entry.table];
                 returningImages(&ctx, table, entry, &row_scratch);
                 if (entry.table != table_index and !sameLayout(table, bound_table)) remapImages(&ctx, table, bound_table, &mapped);
+                ctx.row_tableoid = table.oid;
                 const at = work.cell_high + row * width;
                 for (list.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(&ctx, id);
                 work.refs[out.start + row] = @intCast(at);
@@ -7796,7 +7892,7 @@ pub fn Database(comptime config: Config) type {
             var layout_table: usize = table_index;
             var layout_same = true;
             var row: usize = 0;
-            for (writes) |entry| {
+            for (writes, 0..) |entry, write_index| {
                 if (!self.returnedWrite(entry.kind) or (entry.table != table_index and !self.descends(entry.table, table_index))) continue;
                 if (self.writeCid(entry) != cid) continue;
                 const table = &self.tables[entry.table];
@@ -7815,6 +7911,22 @@ pub fn Database(comptime config: Config) type {
                 } else {
                     returningImages(&ctx, table, entry, &row_scratch);
                     if (!layout_same) remapImages(&ctx, table, bound_table, &mapped);
+                    ctx.row_tableoid = table.oid;
+                    // A row an UPDATE moved to another partition (moveRow:
+                    // the delete right before its insert) keeps its OLD.
+                    if (comptime config.relations >= 3) if (entry.kind == .insert and self.family_returning == .update and write_index > 0) {
+                        const moved = writes[write_index - 1];
+                        if (moved.kind == .delete and self.writeCid(moved) == cid and (moved.table == table_index or self.descends(moved.table, table_index))) {
+                            const from = &self.tables[moved.table];
+                            const image = S.borrowVersionRow(from, moved.old, &row_scratch[1]);
+                            if (sameLayout(from, bound_table)) {
+                                ctx.tuple[1] = image;
+                            } else {
+                                remapRow(from, bound_table, @ptrCast(image), &mapped[1]);
+                                ctx.tuple[1] = &mapped[1];
+                            }
+                        }
+                    };
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
                 }
                 row += 1;
@@ -19144,7 +19256,7 @@ pub fn Database(comptime config: Config) type {
                     // CREATE [MATERIALIZED] VIEW: CREATE on the schema was
                     // checked at bind time; the view reads its relations
                     // with its owner's rights when used.
-                    const view = create.command == .create_view or create.command == .create_materialized_view;
+                    const view = create.command == .create_view or create.command == .create_materialized_view or create.command == .create_table_as;
                     if (self.dialect != .postgres or (!create.plain_definition and !view)) return error.InsufficientPrivilege;
                     // INHERITS / PARTITION OF: the new table's owner must own
                     // every parent (MergeAttributes, "must be owner of table").
@@ -28444,17 +28556,23 @@ pub fn Database(comptime config: Config) type {
         /// writer or locker (the whole row is retried on resume), 21000 when
         /// this statement already wrote the row, WHERE false locks the row
         /// and skips it. Returns rows affected (0 or 1).
+        /// ExecOnConflictUpdate's 21000.
+        fn conflictTwice(self: *Self) Error {
+            return self.raiseWith(error.CardinalityViolation).message("ON CONFLICT DO UPDATE command cannot affect row a second time", .{})
+                .hint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.", .{}).raise();
+        }
+
         fn conflictUpdate(self: *Self, slot: u16, ctx: *E.Context, table_index: usize, update: *const B.Update, version: u32, proposed: *const E.Row, snap: Snapshot) Error!usize {
             const table = &self.tables[table_index];
             const entry = &table.versions[version];
             if (entry.pendingCreation()) |creation| {
-                if (snap.own(creation.tx) and creation.cid == snap.cid) return error.CardinalityViolation;
+                if (snap.own(creation.tx) and creation.cid == snap.cid) return self.conflictTwice();
             }
             var waits: L.Set = .{};
             const goal = switch (try self.target(slot, table_index, version, snap, .write, &waits)) {
                 .wait => return self.parkRow(slot, waits, table_index, version, .write),
                 .ready => |newest| newest,
-                .skip, .authored => return error.CardinalityViolation,
+                .skip, .authored => return self.conflictTwice(),
             };
             // REPEATABLE READ: the conflicting row must be visible to the
             // snapshot (ExecCheckTupleVisible).
@@ -28592,7 +28710,16 @@ pub fn Database(comptime config: Config) type {
             if (hooked) {
                 if (!try self.beforeRow(table_index, routine_catalog.tg_insert, &cells, null, null, snap)) return 0;
                 if (!secured_row) try D.finishRow(ctx, &self.tables[insert.table], derived, &cells);
-                if (table_index != insert.table) try self.checkPartitionBound(table_index, &cells, snap);
+                if (table_index != insert.table) {
+                    // The bound reads the partition's own numbering.
+                    if (sameLayout(&self.tables[insert.table], &self.tables[table_index])) {
+                        try self.checkPartitionBound(table_index, &cells, snap);
+                    } else {
+                        var leaf_cells: E.Row = undefined;
+                        remapRow(&self.tables[insert.table], &self.tables[table_index], &cells, &leaf_cells);
+                        try self.checkPartitionBound(table_index, &leaf_cells, snap);
+                    }
+                }
             }
             // Row security checks the row the triggers produced (B11 wave 3).
             if (secured_row and auto == null) {
@@ -30793,6 +30920,8 @@ pub fn Database(comptime config: Config) type {
             self.nested_depth = 0;
             self.nested_ran = false;
             self.routine_volatility = 0;
+            self.replica_role = 0;
+            self.after_phase = false;
             self.error_detail = "";
             self.rule_active_len = 0;
             self.nested_tables = @splat(0);
@@ -31024,7 +31153,7 @@ pub fn Database(comptime config: Config) type {
             var list: [config.triggers]u8 = undefined;
             const count = self.rowTriggerList(index, snap, &list);
             for (list[0..count]) |position| {
-                if (triggerMatches(&self.objects.triggers[position], routine_catalog.tg_before, true, event)) return true;
+                if (self.triggerMatches(&self.objects.triggers[position], routine_catalog.tg_before, true, event)) return true;
             }
             return false;
         }
@@ -31196,20 +31325,36 @@ pub fn Database(comptime config: Config) type {
         /// the newest version; a row that no longer matches is left alone).
         /// A resumed statement continues after the source rows it handled.
         noinline fn mergeRows(self: *Self, slot: u16, source: []const u8, merge: *const B.Merge, snap: Snapshot) Error!usize {
+            var position: usize = 0;
+            return self.mergePass(slot, source, merge, snap, .all, &position);
+        }
+
+        /// One pass of a MERGE: `.all` a plain table's; through a family
+        /// (familyMerge) `.matched` runs one member's MATCHED and NOT
+        /// MATCHED BY SOURCE actions, `.inserts` (bound to the root) the
+        /// NOT MATCHED ones for source rows no member matches. `position`
+        /// numbers the rows across passes (a parked statement resumes).
+        const MergePass = enum { all, matched, inserts };
+
+        noinline fn mergePass(self: *Self, slot: u16, source: []const u8, merge: *const B.Merge, snap: Snapshot, pass: MergePass, position: *usize) Error!usize {
             const tx = &self.txs[slot];
             const done = tx.progress;
             const table = &self.tables[merge.table];
             var ctx = self.evalContext(source);
             var row_scratch: S.VersionRowScratch = undefined;
-            const joined = (try self.joinedRows(source, merge.source, &merge.offsets, snap)) orelse return 0;
+            const joined = (try self.joinedRows(source, merge.source, &merge.offsets, snap)) orelse return tx.progress_affected;
             const work = &self.workspace.query;
-            var position: usize = 0;
             for (0..joined.list.count) |index| {
-                defer position += 1;
-                if (position < done) continue;
+                defer position.* += 1;
+                if (position.* < done) continue;
                 try self.session.checkpoint();
                 const row = X.rowAt(work, joined.list, index);
                 for (1..config.relations) |relation| ctx.tuple[relation] = row + joined.offsets[relation];
+                if (pass == .inserts) {
+                    if (!try self.familyMatched(&ctx, merge, snap)) try self.mergeInsert(slot, &ctx, merge, snap);
+                    tx.progress = position.* + 1;
+                    continue;
+                }
                 var matched = false;
                 for (0..table.row_high) |target_row| {
                     if (table.rows[target_row].newest == 0) continue;
@@ -31220,14 +31365,15 @@ pub fn Database(comptime config: Config) type {
                     matched = true;
                     try self.mergeMatched(slot, &ctx, &row_scratch, merge, @intCast(target_row), version, false, snap);
                 }
-                if (!matched) try self.mergeInsert(slot, &ctx, merge, snap);
-                tx.progress = position + 1;
+                if (!matched and pass == .all) try self.mergeInsert(slot, &ctx, merge, snap);
+                tx.progress = position.* + 1;
             }
             var by_source = false;
             for (merge.whens[0..merge.when_count]) |*when| by_source = by_source or when.by_source;
+            if (pass == .inserts) by_source = false;
             if (by_source) for (0..table.row_high) |target_row| {
-                defer position += 1;
-                if (position < done) continue;
+                defer position.* += 1;
+                if (position.* < done) continue;
                 try self.session.checkpoint();
                 if (table.rows[target_row].newest == 0) continue;
                 const version = S.visibleAt(table, target_row, snap) orelse continue;
@@ -31243,9 +31389,37 @@ pub fn Database(comptime config: Config) type {
                     for (1..config.relations) |relation| ctx.tuple[relation] = null;
                     try self.mergeMatched(slot, &ctx, &row_scratch, merge, @intCast(target_row), version, true, snap);
                 }
-                tx.progress = position + 1;
+                tx.progress = position.* + 1;
             };
             return tx.progress_affected;
+        }
+
+        /// Whether a row of any leaf of the family `merge` (bound to its
+        /// root) meets the join condition with the bound source row, as
+        /// the statement's snapshot sees the family.
+        fn familyMatched(self: *Self, ctx: *E.Context, merge: *const B.Merge, snap: Snapshot) Error!bool {
+            const root = &self.tables[merge.table];
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(merge.table, snap, &members);
+            var row_scratch: S.VersionRowScratch = undefined;
+            var mapped: E.Row = undefined;
+            for (members[0..count]) |member| {
+                const table = &self.tables[member];
+                if (table.relkind == 'p') continue;
+                const same = member == merge.table or sameLayout(table, root);
+                for (0..table.row_high) |target_row| {
+                    if (table.rows[target_row].newest == 0) continue;
+                    const version = S.visibleAt(table, target_row, snap) orelse continue;
+                    var cells: *const E.Row = @ptrCast(S.borrowVersionRow(table, version, &row_scratch));
+                    if (!same) {
+                        remapRow(table, root, cells, &mapped);
+                        cells = &mapped;
+                    }
+                    if (merge.target_where != ast.none and !try X.keep(ctx, merge.target_where, cells)) continue;
+                    if (try X.keep(ctx, merge.on, cells)) return true;
+                }
+            }
+            return false;
         }
 
         fn mergeMatched(self: *Self, slot: u16, ctx: *E.Context, row_scratch: *S.VersionRowScratch, merge: *const B.Merge, row: u32, version: u32, by_source: bool, snap: Snapshot) Error!void {
@@ -36888,8 +37062,23 @@ pub fn Database(comptime config: Config) type {
                         final_count = delete.returning.count;
                         final_type = types.typeOfData(delete.returning.types[0]);
                     },
+                    .merge => |*merge| if (merge.returning.count != 0) {
+                        final_count = merge.returning.count;
+                        final_type = types.typeOfData(merge.returning.types[0]);
+                    },
                     else => {},
                 }
+                // A data-modifying final statement's RETURNING columns.
+                const returned: ?*const B.Returning = switch (bound) {
+                    .insert => |*insert| &insert.returning,
+                    .update => |*update| &update.returning,
+                    .delete => |*delete| &delete.returning,
+                    .merge => |*merge| &merge.returning,
+                    else => null,
+                };
+                if (returned) |list| for (0..@min(list.count, final_types.len)) |column| {
+                    final_types[column] = types.typeOfData(list.types[column]);
+                };
             }
             if (definition.out_count > 1 or (definition.kind == 'p' and definition.out_count != 0)) {
                 // Several result columns (or a procedure's outputs): the
@@ -38884,9 +39073,14 @@ pub fn Database(comptime config: Config) type {
             return count;
         }
 
-        fn triggerMatches(trigger: *const RC.Trigger, timing: u8, row: bool, event: u8) bool {
-            // ALTER TABLE ... DISABLE TRIGGER (sessions run as origin).
-            if (!trigger.fires(false)) return false;
+        fn triggerMatches(self: *const Self, trigger: *const RC.Trigger, timing: u8, row: bool, event: u8) bool {
+            // ALTER TABLE ... DISABLE TRIGGER; session_replication_role
+            // (read once per statement; the cache is statement state).
+            if (self.replica_role == 0) {
+                const mutable = @constCast(self);
+                mutable.replica_role = if (types.same(mutable.knownSettingText("session_replication_role"), "replica")) 2 else 1;
+            }
+            if (!trigger.fires(self.replica_role == 2)) return false;
             const kind = trigger.tgtype;
             if ((kind & tg.tg_row != 0) != row) return false;
             if (kind & event == 0) return false;
@@ -39003,8 +39197,21 @@ pub fn Database(comptime config: Config) type {
             var row: E.Row = undefined;
             var cells: [config.columns]V.Cell = @splat(.null_value);
             var position = window.start;
-            while (position < @min(window.end, tx.write_len)) : (position += 1) {
-                const entry = tx.writes[position];
+            const end = @min(window.end, tx.write_len);
+            while (position < end) : (position += 1) {
+                var entry = tx.writes[position];
+                if (entry.table != window.table and !self.descends(entry.table, window.table)) continue;
+                if (self.writeCid(entry) != window.cid) continue;
+                // An UPDATE that moved a row to another partition wrote it
+                // as a delete and the insert right after it (moveRow).
+                if (window.event == tg.tg_update and entry.kind == .delete and position + 1 < end) {
+                    const moved = tx.writes[position + 1];
+                    if (moved.kind == .insert and self.writeCid(moved) == window.cid and (moved.table == window.table or self.descends(moved.table, window.table))) {
+                        position += 1;
+                        if (!old) entry = moved;
+                        entry.kind = .update;
+                    }
+                }
                 const wanted = switch (entry.kind) {
                     .insert => window.event == tg.tg_insert and !old,
                     .update => window.event == tg.tg_update,
@@ -39012,8 +39219,6 @@ pub fn Database(comptime config: Config) type {
                     else => false,
                 };
                 if (!wanted) continue;
-                if (entry.table != window.table and !self.descends(entry.table, window.table)) continue;
-                if (self.writeCid(entry) != window.cid) continue;
                 try self.session.checkpoint();
                 const table = &self.tables[entry.table];
                 S.copyVersionRow(table, if (old) entry.old else entry.new, &row);
@@ -39032,7 +39237,7 @@ pub fn Database(comptime config: Config) type {
 
         fn anyTrigger(self: *const Self, timing: u8, row: bool, event: u8, snap: Snapshot) bool {
             for (self.objects.triggers[0..self.objects.triggers_end]) |*trigger| {
-                if (trigger.live and trigger.stamp.visible(snap) and triggerMatches(trigger, timing, row, event)) return true;
+                if (trigger.live and trigger.stamp.visible(snap) and self.triggerMatches(trigger, timing, row, event)) return true;
             }
             return false;
         }
@@ -39045,14 +39250,20 @@ pub fn Database(comptime config: Config) type {
             const count = self.rowTriggerList(table_index, snap, &list);
             for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
-                if (!triggerMatches(trigger, tg.tg_before, true, event)) continue;
+                if (!self.triggerMatches(trigger, tg.tg_before, true, event)) continue;
                 if (!updateOfFires(trigger, event, assigned, new, old)) continue;
                 var old_copy: E.Row = undefined;
                 if (old) |row| old_copy = row.*;
                 const old_row: ?*E.Row = if (old != null) &old_copy else null;
                 if (!try self.triggerWhen(trigger, table_index, new, old_row)) continue;
                 switch (try self.callTrigger(trigger, table_index, tg.tg_before, true, event, new, old_row, snap)) {
-                    .new => if (new == null) return false,
+                    .new => {
+                        const row = new orelse return false;
+                        // ExecBRInsertTriggers: a partition's inherited
+                        // trigger may not move the row out of it.
+                        if (event == tg.tg_insert and trigger.table_oid != self.tables[table_index].oid)
+                            try self.triggerKeepsPartition(trigger, table_index, row, snap);
+                    },
                     .old => {
                         const row = old_row orelse return false;
                         if (new) |target_row| target_row.* = row.*;
@@ -39063,14 +39274,23 @@ pub fn Database(comptime config: Config) type {
             return true;
         }
 
+        noinline fn triggerKeepsPartition(self: *Self, trigger: *const RC.Trigger, table_index: usize, row: *const E.Row, snap: Snapshot) Error!void {
+            const table = &self.tables[table_index];
+            self.partitionBound(table_index, row, snap) catch |err| {
+                if (err != error.CheckViolation) return err;
+                return self.raiseWith(error.UnsupportedStatement).message("moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported", .{}).detail("Before executing trigger \"{s}\", the row was to be in partition \"{s}.{s}\".", .{ trigger.name.slice(), self.namespaceName(table.namespace), table.name.slice() }).raise();
+            };
+        }
+
         /// Statement-level triggers of the named table for each event.
         fn statementTriggers(self: *Self, table_index: usize, timing: u8, events: []const u8, snap: Snapshot) Error!void {
             var list: [config.triggers]u8 = undefined;
             const count = self.objects.tableTriggers(self.tables[table_index].oid, snap, &list);
             if (count == 0) return;
+            if (timing == 0 and self.routine_depth == 0) self.after_phase = true;
             for (events) |event| for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
-                if (!triggerMatches(trigger, timing, false, event)) continue;
+                if (!self.triggerMatches(trigger, timing, false, event)) continue;
                 if (!try self.triggerWhen(trigger, table_index, null, null)) continue;
                 _ = try self.callTrigger(trigger, table_index, timing, false, event, null, null, snap);
             };
@@ -39163,6 +39383,7 @@ pub fn Database(comptime config: Config) type {
 
         fn afterTriggersIn(self: *Self, slot: u16, start: usize, assigned: ?*const [config.columns]u16, snap: Snapshot, scope: AfterScope) Error!void {
             try stack_guard.check();
+            if (self.routine_depth == 0) self.after_phase = true;
             if (!self.anyTrigger(0, true, tg.tg_insert, snap) and !self.anyTrigger(0, true, tg.tg_update, snap) and !self.anyTrigger(0, true, tg.tg_delete, snap)) {
                 if (scope.cascaded) try self.cascadedStatements(snap, null);
                 return;
@@ -39200,7 +39421,7 @@ pub fn Database(comptime config: Config) type {
                 for (list[0..count]) |position| {
                     try self.session.checkpoint();
                     const trigger = &self.objects.triggers[position];
-                    if (!triggerMatches(trigger, 0, true, event)) continue;
+                    if (!self.triggerMatches(trigger, 0, true, event)) continue;
                     // A deferred constraint trigger fires at COMMIT or SET
                     // CONSTRAINTS ... IMMEDIATE (B11 wave 5).
                     if (self.triggerDeferred(slot, trigger)) continue;
@@ -39346,7 +39567,7 @@ pub fn Database(comptime config: Config) type {
             var list: [config.triggers]u8 = undefined;
             const count = self.rowTriggerList(table_index, snap, &list);
             for (list[0..count]) |position| {
-                if (triggerMatches(&self.objects.triggers[position], tg.tg_before, true, event)) return true;
+                if (self.triggerMatches(&self.objects.triggers[position], tg.tg_before, true, event)) return true;
             }
             return self.ruleKind(table_index, rule_event, snap) == .conditional;
         }
@@ -40254,7 +40475,7 @@ pub fn Database(comptime config: Config) type {
             var list: [config.triggers]u8 = undefined;
             const count = self.objects.tableTriggers(self.tables[view].oid, snap, &list);
             for (list[0..count]) |position| {
-                if (triggerMatches(&self.objects.triggers[position], tg.tg_instead, true, event)) return true;
+                if (self.triggerMatches(&self.objects.triggers[position], tg.tg_instead, true, event)) return true;
             }
             return false;
         }
@@ -40469,7 +40690,7 @@ pub fn Database(comptime config: Config) type {
             const count = self.objects.tableTriggers(self.tables[view].oid, snap, &list);
             for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
-                if (!triggerMatches(trigger, tg.tg_instead, true, event)) continue;
+                if (!self.triggerMatches(trigger, tg.tg_instead, true, event)) continue;
                 switch (try self.callTrigger(trigger, view, tg.tg_instead, true, event, new, old, snap)) {
                     .new => if (new == null) return false,
                     .old => {
@@ -40941,7 +41162,7 @@ pub fn Database(comptime config: Config) type {
                 const record = &self.db.notice_record;
                 var code = self.code;
                 if (self.level == .warning and std.mem.eql(u8, &code, "00000")) code = "01000".*;
-                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context), .parse_time = self.parse_time, .position = self.position });
+                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context), .parse_time = self.parse_time, .position = self.position, .after_rows = self.db.after_phase });
             }
         };
 
@@ -41229,7 +41450,7 @@ pub fn Database(comptime config: Config) type {
                     star = true;
                     continue;
                 }
-                if (containsKind(pool, item_target.expr, .aggregate)) return self.viewError(view_details.aggregate);
+                if (containsKind(pool, item_target.expr, .aggregate) or containsAggregateCall(pool, text.bytes[0..text.len], item_target.expr)) return self.viewError(view_details.aggregate);
                 if (containsWindow(pool, item_target.expr)) return self.viewError(view_details.window);
             }
             for (q.targets[0..q.count]) |item_target| {
@@ -41309,6 +41530,19 @@ pub fn Database(comptime config: Config) type {
             for ([_]u16{ n.a, n.b, n.c }) |child| {
                 var item = child;
                 while (item != ast.none) : (item = pool.nodes[item].next) if (containsSetCall(pool, source, item)) return true;
+            }
+            return false;
+        }
+
+        /// A built-in aggregate call outside a window (hasAggs).
+        fn containsAggregateCall(pool: *const A.Pool, source: []const u8, id: u16) bool {
+            if (id == ast.none) return false;
+            const n = &pool.nodes[id];
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return false;
+            if (n.kind == .function and n.func == .none and n.window == ast.none and n.name.len != 0 and P.builtinAggregateName(identName(source, n.name).slice())) return true;
+            for ([_]u16{ n.a, n.b, n.c }) |child| {
+                var item = child;
+                while (item != ast.none) : (item = pool.nodes[item].next) if (containsAggregateCall(pool, source, item)) return true;
             }
             return false;
         }
