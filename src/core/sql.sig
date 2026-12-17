@@ -10525,9 +10525,14 @@ pub fn Database(comptime config: Config) type {
             }).send();
         }
 
+        /// ExecuteGrantStmt: GRANTED BY names only the current user (0A000).
+        noinline fn grantorNotCurrent(self: *Self) Error {
+            return self.raiseWith(error.UnsupportedStatement).message("grantor must be current user", .{}).raise();
+        }
+
         fn grantLargeObjects(self: *Self, slot: u16, source: []const u8, grant: *const CO.Grant, revoke: bool, snap: Snapshot) Error!void {
             if (grant.grantor) |specified| {
-                if (try self.objectRole(source, specified, snap) != self.session.role) return error.UnsupportedStatement;
+                if (try self.objectRole(source, specified, snap) != self.session.role) return self.grantorNotCurrent();
             }
             var grantees: [CO.list_capacity]u32 = undefined;
             var count: usize = 0;
@@ -18261,7 +18266,14 @@ pub fn Database(comptime config: Config) type {
             const explicit: ?u32 = if (grant.grantor) |grantor| try self.objectRole(source, grantor, latest) else null;
             if (explicit) |grantor| {
                 if (grantor == CO.public_role) return error.UndefinedObject;
-                if (!superuser and !self.catalog_objects.memberOf(actor, grantor, true, latest)) return error.InsufficientPrivilege;
+                // check_role_grantor (42501).
+                if (!superuser and !self.catalog_objects.memberOf(actor, grantor, true, latest)) {
+                    const grantor_name = self.catalog_objects.roleName(grantor, latest) orelse "";
+                    if (revoke) return self.raiseWith(error.InsufficientPrivilege).message("permission denied to revoke privileges granted by role \"{s}\"", .{grantor_name})
+                        .detail("Only roles with privileges of role \"{s}\" may revoke privileges granted by this role.", .{grantor_name}).raise();
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to grant privileges as role \"{s}\"", .{grantor_name})
+                        .detail("Only roles with privileges of role \"{s}\" may grant privileges as this role.", .{grantor_name}).raise();
+                }
             }
             var groups: [CO.list_capacity]u32 = undefined;
             var grantors: [CO.list_capacity]u32 = undefined;
@@ -18276,7 +18288,12 @@ pub fn Database(comptime config: Config) type {
                 groups[index] = group;
                 if (!superuser and self.catalog_objects.superuser(group, latest)) return error.InsufficientPrivilege;
                 grantors[index] = if (explicit) |grantor| blk: {
-                    if (!revoke and grantor != CO.bootstrap_role and self.bestAdmin(grantor, group, latest) != grantor) return error.InsufficientPrivilege;
+                    if (!revoke and grantor != CO.bootstrap_role and self.bestAdmin(grantor, group, latest) != grantor) {
+                        const grantor_name = self.catalog_objects.roleName(grantor, latest) orelse "";
+                        const group_name = self.catalog_objects.roleName(group, latest) orelse "";
+                        return self.raiseWith(error.InsufficientPrivilege).message("permission denied to grant privileges as role \"{s}\"", .{grantor_name})
+                            .detail("The grantor must have the ADMIN option on role \"{s}\".", .{group_name}).raise();
+                    }
                     break :blk grantor;
                 } else if (superuser) CO.bootstrap_role else self.bestAdmin(actor, group, latest) orelse {
                     // check_role_membership_authorization / AlterRole.
@@ -18763,7 +18780,7 @@ pub fn Database(comptime config: Config) type {
             var latest = snap;
             latest.csn = self.csn;
             if (grant.grantor) |grantor| {
-                if (try self.objectRole(source, grantor, latest) != self.session.role) return error.UnsupportedStatement;
+                if (try self.objectRole(source, grantor, latest) != self.session.role) return self.grantorNotCurrent();
             }
             var targets: [CO.list_capacity]GrantTarget = undefined;
             var namespaces: [CO.list_capacity]u32 = undefined;
@@ -39007,7 +39024,7 @@ pub fn Database(comptime config: Config) type {
             // owner/inherited grant-option selection used for ACL entries.
             if (grant.grantor) |specified| {
                 if (specified.kind == .public) return error.UndefinedObject;
-                if (try self.objectRole(source, specified, snap) != self.session.role) return error.UnsupportedStatement;
+                if (try self.objectRole(source, specified, snap) != self.session.role) return self.grantorNotCurrent();
             }
             // ON ALL FUNCTIONS / PROCEDURES / ROUTINES IN SCHEMA: every
             // routine of the kind in each schema (3F000 first).
