@@ -5970,6 +5970,10 @@ pub fn Parser(comptime config: types.Config) type {
                     const like_pattern = try self.additive();
                     runs.mixed = true;
                     left = try self.pool.add(.{ .kind = .like, .negated = symbol == .not_like_op or symbol == .not_ilike_op, .insensitive = symbol == .ilike_op or symbol == .not_ilike_op, .a = left, .b = like_pattern, .c = none, .text = .{ .start = like_at, .end = 0, .len = 0 } });
+                    // The operator form takes no ESCAPE clause: the error
+                    // is at ESCAPE (not read as a column label).
+                    if (self.rawWord("escape")) return error.Syntax;
+
                     continue;
                 }
                 const op: ast.Op = switch (symbol) {

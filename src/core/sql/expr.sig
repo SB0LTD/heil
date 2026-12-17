@@ -2820,7 +2820,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const base = try eval(ctx, n.a);
                     if (base == .null_value) return .null_value;
                     if (base != .record) return error.TypeMismatch;
-                    const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse return error.ColumnNotFound;
+                    // A field added to the type after the value was stored
+                    // (ADD COLUMN on a table's row type) reads as NULL.
+                    const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse
+                        return if (n.integer >= @import("record.sig").fieldCount(base.record.slice())) .null_value else error.ColumnNotFound;
+
                     return field.cell;
                 },
                 .row_compare, .row_in => return boolCell(try truth(ctx, id)),

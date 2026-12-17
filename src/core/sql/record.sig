@@ -496,8 +496,24 @@ pub fn Records(comptime V: type) type {
                 const order = V.compare(&p.cell, &q.cell);
                 if (order != 0) return order;
             }
-            if (x.total != y.total) return if (x.total < y.total) -1 else 1;
+            if (x.total != y.total) {
+                if (!sameNamedType(a, b)) return if (x.total < y.total) -1 else 1;
+                // Fields the type gained after a value was stored read as
+                // NULL there (NULLs sort after every value).
+                const longer = if (x.total > y.total) &x else &y;
+                while (longer.next(&p)) {
+                    if (p.cell != .null_value) return if (x.total > y.total) -1 else 1;
+                }
+            }
             return 0;
+        }
+
+        /// Two values of the same composite type, one stored before the type
+        /// gained trailing fields (ADD COLUMN on a table's row type): the
+        /// shorter one's missing fields are NULL.
+        fn sameNamedType(a: []const u8, b: []const u8) bool {
+            const oid = typeOid(a);
+            return oid != types.record_oid and oid == typeOid(b);
         }
 
         /// record_cmp / record_eq look a column's comparison function
@@ -559,13 +575,13 @@ pub fn Records(comptime V: type) type {
         /// record_eq / record_cmp's column checks (rowtypes.c): the same
         /// field count and field types, else 42804.
         pub fn comparable(a: []const u8, b: []const u8) Error!void {
-            if (fieldCount(a) != fieldCount(b)) return error.TypeMismatch;
+            if (fieldCount(a) != fieldCount(b) and !sameNamedType(a, b)) return error.TypeMismatch;
             var x = Reader.init(a);
             var y = Reader.init(b);
             var p: Field = .{};
             var q: Field = .{};
             while (x.next(&p)) {
-                _ = y.next(&q);
+                if (!y.next(&q)) break;
                 if (p.data_type != q.data_type) return error.TypeMismatch;
             }
         }
@@ -781,18 +797,31 @@ pub fn Records(comptime V: type) type {
             return orderBytes(left, right);
         }
 
-        /// Consistent with compare: the type OID does not take part.
+        /// Consistent with compare: the type OID does not take part, and
+        /// trailing NULL fields do not either (a value stored before its
+        /// type gained fields equals one with those fields NULL).
         pub fn hash(bytes: []const u8) u64 {
-            var code: u64 = 0x243f6a8885a308d3 ^ @as(u64, fieldCount(bytes));
+            var code: u64 = 0x243f6a8885a308d3;
             var reader = Reader.init(bytes);
             var item: Field = .{};
+            var nulls: usize = 0;
             while (reader.next(&item)) {
-                const word: u64 = if (item.cell == .null_value) 0x6a09e667f3bcc908 else V.hash(&item.cell);
-                code = (code ^ word) *% 0xff51afd7ed558ccd;
-                code ^= code >> 29;
+                if (item.cell == .null_value) {
+                    nulls += 1;
+                    continue;
+                }
+                while (nulls > 0) : (nulls -= 1) code = mixHash(code, 0x6a09e667f3bcc908);
+                code = mixHash(code, V.hash(&item.cell));
             }
             return code;
         }
+
+        fn mixHash(code: u64, word: u64) u64 {
+            var next = (code ^ word) *% 0xff51afd7ed558ccd;
+            next ^= next >> 29;
+            return next;
+        }
+
 
         /// Whether every field is NULL (`IS NULL`) or none is (`IS NOT
         /// NULL`), as PostgreSQL's row null tests.

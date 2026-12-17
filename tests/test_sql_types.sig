@@ -630,6 +630,7 @@ fn typesLaneFollowUp() !void {
     try says("SELECT CAST(interval '02:03' AS time with time zone)", "cannot cast type interval to time with time zone", null, null);
     try says("SELECT 1::int4::point", "cannot cast type integer to point", null, null);
     try typesLaneRound3();
+    try typesLaneRound4();
 }
 
 /// Round 3 (types lane): pg_convert, int2vector / oidvector, row pattern
@@ -682,6 +683,32 @@ fn typesLaneRound3() !void {
     try says("SELECT U&'d\\0061t'", "unsafe use of string constant with Unicode escapes", "String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.", null);
     try row("SELECT 'tricky' AS U&\"\\\" UESCAPE '!'", "tricky");
 }
+
+/// Types lane, fourth part: ADD COLUMN ... DEFAULT NULL on a table whose
+/// row type is stored (the stored values read the new field as NULL), and
+/// the `~~` operator taking no ESCAPE clause.
+fn typesLaneRound4() !void {
+    try exec("DROP TABLE r3_people");
+    try exec("DROP TABLE r3_name");
+    try exec("CREATE TABLE r4_name (first text, last text)");
+    try exec("CREATE TABLE r4_people (fn r4_name, bd date)");
+    try exec("INSERT INTO r4_people VALUES ('(Joe,Blow)', '1984-01-10')");
+    try exec("ALTER TABLE r4_name ADD COLUMN suffix text DEFAULT NULL");
+    try row("SELECT fn, (fn).suffix IS NULL, (fn).last FROM r4_people", "(Joe,Blow,)|t|Blow");
+    try row("SELECT fn = '(Joe,Blow,)'::r4_name, fn < '(Joe,Blow,Jr)'::r4_name, fn IS NOT DISTINCT FROM ROW('Joe', 'Blow', NULL)::r4_name FROM r4_people", "t|f|t");
+    try exec("INSERT INTO r4_people VALUES ('(Joe,Blow,)', '1984-01-11')");
+    try row("SELECT count(DISTINCT fn), count(*) FROM r4_people", "1|2");
+    try exec("UPDATE r4_people SET fn.suffix = 'Jr' WHERE bd = '1984-01-10'");
+    try row("SELECT fn FROM r4_people WHERE bd = '1984-01-10'", "(Joe,Blow,Jr)");
+    try says("ALTER TABLE r4_name ADD COLUMN x int DEFAULT 1", "cannot alter table \"r4_name\" because column \"r4_people.fn\" uses its row type", null, null);
+    try exec("DROP TABLE r4_people");
+    try exec("DROP TABLE r4_name");
+    // `~~` is an operator: an ESCAPE after it is a syntax error there.
+    try says("SELECT 'abc' ~~ 'a%' ESCAPE 'x'", "syntax error at or near \"ESCAPE\"", null, null);
+    try says("SELECT 'abc' !~~* 'a%' escape 'x'", "syntax error at or near \"escape\"", null, null);
+    try row("SELECT 'abc' ~~ 'a%', 'abc' LIKE 'a!%' ESCAPE '!', 'a%' ~~ 'a\\%'", "t|f|t");
+}
+
 
 
 

@@ -933,8 +933,22 @@ pub fn Io(comptime config: types.Config) type {
                     used = try quoteInPlace(buffer, used, inner.len);
                 } else used = try appendFieldText(&item.cell, session, buffer, used);
             }
+            // Fields the type gained after the value was stored print as
+            // NULLs (a table's row type after ADD COLUMN).
+            if (record_module.typeOid(bytes) != types.record_oid) if (compositeLayout(session, record_module.typeOid(bytes))) |layout| {
+                var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                var count: usize = 0;
+                while (fields.next()) |_| count += 1;
+                var at = record_module.fieldCount(bytes);
+                while (at < count) : (at += 1) {
+                    if (used == buffer.len) return error.TextCapacity;
+                    buffer[used] = ',';
+                    used += 1;
+                }
+            };
             if (used == buffer.len) return error.TextCapacity;
             buffer[used] = ')';
+
             return buffer[0 .. used + 1];
         }
 

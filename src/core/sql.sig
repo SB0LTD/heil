@@ -10699,11 +10699,16 @@ pub fn Database(comptime config: Config) type {
                 if (column.data_type != .record or column.typmod <= 0) continue;
                 if (try self.rowTypeReaches(@intCast(column.typmod), row_type, snap)) return error.InvalidTableDefinition;
             }
-            var reshaped = alter.count != source.column_count;
-            if (!reshaped) for (alter.columns[0..alter.count], source.columns[0..source.column_count]) |*new, *old| {
+            // Columns appended after the existing ones (ADD COLUMN, whose
+            // default the binder allows only as NULL while the row type is
+            // stored): stored values read the missing trailing fields as
+            // NULL, as heap tuples with fewer attributes do.
+            var reshaped = alter.count < source.column_count;
+            if (!reshaped) for (alter.columns[0..source.column_count], source.columns[0..source.column_count]) |*new, *old| {
                 if (new.data_type != old.data_type or new.typmod != old.typmod) reshaped = true;
             };
             if (reshaped and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) return error.UnsupportedStatement;
+
         }
 
         /// Whether row type `from` is `target` or holds a field that
