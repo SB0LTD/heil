@@ -24265,9 +24265,13 @@ pub fn Binder(comptime config: types.Config) type {
                     .foreign => try bindForeignKey(context, definition, out, &entry, &name2, &name2_len),
                     .exclusion => try bindExclusion(context, definition, out, &entry, &name2, &name2_len),
                     .primary => {
-                        if (definition.deferrable) return error.UnsupportedStatement;
                         for (entry.keyColumns()) |column| out.columns[column].not_null = true;
-                        if (entry.period != 0) {
+                        if (definition.deferrable) {
+                            // A DEFERRABLE key stays a scanned constraint
+                            // (storage scannedUnique), checked at statement
+                            // end or COMMIT; the key index cannot defer.
+                            for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                        } else if (entry.period != 0) {
                             for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
                         } else if (entry.column_count == 1) {
                             for (columns, 0..) |*column, index| if (column.primary_key and index != entry.columns[0]) return error.InvalidTableDefinition;
