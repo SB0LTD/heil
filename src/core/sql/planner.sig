@@ -611,9 +611,11 @@ pub const Planner = struct {
         const cpu_per_tuple = p.cpu_tuple_cost + p.cpu_operator_cost * @as(f64, @floatFromInt(residual_quals));
         run += cpu_per_tuple * tuples_fetched;
         startup += 0;
+        // costsize.c: enable_indexscan disables index-only scans too
+        // (indxpath.c checks enable_indexonlyscan).
         var disabled: u16 = 0;
         if (only and !p.enable_indexonlyscan) disabled = 1;
-        if (!only and !p.enable_indexscan) disabled = 1;
+        if (!p.enable_indexscan) disabled = 1;
         return .{ .startup = startup, .total = startup + run, .disabled = disabled };
     }
 
@@ -938,6 +940,7 @@ pub const Planner = struct {
         const joined = a | b;
         var match: u8 = no_rel;
         var reversed = false;
+        var must_be_leftjoin = false;
         for (self.specials[0..self.special_count], 0..) |*sj, index| {
             if (!overlap(sj.min_rhs, joined)) continue;
             if (subset(joined, sj.min_rhs)) continue;
@@ -966,8 +969,16 @@ pub const Planner = struct {
                 // when both inputs already overlap the RHS (an earlier
                 // commutation), and never for semi / anti joins.
                 if (overlap(a, sj.min_rhs) and overlap(b, sj.min_rhs) and sj.kind != .semi and sj.kind != .anti) continue;
-                return .{ .ok = false };
+                // Identity 3: a strict left join may move into the RHS of
+                // this left join when it does not touch its LHS.
+                if (sj.kind != .left or overlap(joined, sj.min_lhs)) return .{ .ok = false };
+                must_be_leftjoin = true;
             }
+        }
+        if (must_be_leftjoin) {
+            if (match == no_rel) return .{ .ok = false };
+            const m = &self.specials[match];
+            if (m.kind != .left or !overlap(m.strict, m.syn_lhs)) return .{ .ok = false };
         }
         return .{ .ok = true, .special = match, .reversed = reversed };
     }

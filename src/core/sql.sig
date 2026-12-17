@@ -7653,6 +7653,7 @@ pub fn Database(comptime config: Config) type {
                 .snap = snap,
                 .params = self.plannerParams(slot),
                 .verbose = options.verbose,
+                .composite_types = &self.catalog_objects,
             };
             if (self.workspace.plans.dml_len != 0) return error.UnsupportedStatement;
             const top = try ep.planStatement(root);

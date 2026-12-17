@@ -36,6 +36,7 @@ const binder_module = @import("binder.sig");
 const lexer = @import("lexer.sig");
 const activity = @import("activity.sig");
 const planner = @import("planner.sig");
+const catalog_objects = @import("catalog_objects.sig");
 const none = ast.none;
 
 pub fn Explain(comptime config: types.Config) type {
@@ -184,6 +185,9 @@ pub fn Explain(comptime config: types.Config) type {
             count: u32 = 0,
             /// Qualify every column (join and upper nodes).
             prefix: bool = false,
+            /// Keys that reference the input's output columns (OUTER_VAR):
+            /// a non-Var output prints parenthesized (ruleutils get_variable).
+            outer: bool = false,
         };
 
         pub const Out = struct {
@@ -213,6 +217,9 @@ pub fn Explain(comptime config: types.Config) type {
             width: f64 = 0,
             cost: planner.Cost = .{},
             binary_cache: bool = false,
+            /// Subquery Scan: the parent block reads every column of the
+            /// subquery (its tlist is the subquery's own, in order).
+            full_tlist: bool = false,
             /// Family members whose columns this subtree's quals print by
             /// the member's refname (FamilyMember index, 0xff none).
             aliases: [4]u8 = @splat(0xff),
@@ -268,8 +275,13 @@ pub fn Explain(comptime config: types.Config) type {
         snap: storage.Snapshot,
         params: planner.Params = .{},
         verbose: bool = false,
+        /// User composite types (a named row type's fields decide its
+        /// hashability for set operations).
+        composite_types: ?*const catalog_objects.Objects(config) = null,
 
         // ---- output tree ----
+        minmax: [8]MinMax = undefined,
+        minmax_count: u8 = 0,
         outs: [max_out]Out = undefined,
         out_count: u16 = 0,
         refs: [max_refs]Ref = undefined,
@@ -318,6 +330,13 @@ pub fn Explain(comptime config: types.Config) type {
         /// joins print t1_1.a for the family t1).
         alias_stack: [16]u8 = undefined,
         alias_depth: u8 = 0,
+        /// FROM items (bit per item of each plan) whose Subquery Scan
+        /// setrefs.c removed as trivial: their columns print as the
+        /// subquery's output expressions.
+        sub_removed: [max_plans]u32 = @splat(0),
+        /// Nodes removeTrivialScans visited (a shared subtree, such as an
+        /// inlined CTE, is walked once).
+        trivial_seen: std.StaticBitSet(max_out) = .empty,
 
         fn plan(self: *const Self, id: u16) *const B.Plan {
             return &self.plans.items[id];
@@ -466,6 +485,8 @@ pub fn Explain(comptime config: types.Config) type {
                 const p = self.plan(id);
                 if (p.set_op != .none) {
                     for ([_]u16{ p.left, p.right }) |child| if (child != none and child < max_plans and !seen[child]) {
+                        // Each leaf is a "*SELECT* n" range table entry.
+                        if (self.plan(child).set_op == .none) self.rtable_size += 1;
                         seen[child] = true;
                         self.parent[child] = id;
                         if (tail < max_plans) {
@@ -1422,7 +1443,13 @@ pub fn Explain(comptime config: types.Config) type {
 
         /// `ordered`: the join tree already returns the rows in the order
         /// the upper plan wants (an ordered index scan; query_pathkeys).
-        pub const Planned = struct { out: u16, rows: f64, width: f64, cost: planner.Cost, ordered: bool = false };
+        pub const Planned = struct { out: u16, rows: f64, width: f64, cost: planner.Cost, ordered: bool = false,
+            /// planagg.c replaced the block's MIN/MAX aggregates by
+            /// InitPlans: the upper plan computes no aggregation.
+            minmax: bool = false };
+
+        /// One MIN/MAX aggregate planned as an InitPlan (planagg.c).
+        const MinMax = struct { out: u16, number: u16, plan: u16, agg: u8, parent: u16 = none };
 
         /// Plans block `plan_id` with everything above its join tree.
         pub fn planBlock(self: *Self, plan_id: u16) Error!Planned {
@@ -1438,7 +1465,7 @@ pub fn Explain(comptime config: types.Config) type {
                 var rows: f64 = 0;
                 var item = p.values;
                 while (item != none) : (item = self.nd(item).next) rows += 1;
-                const id = try self.newOut(.{ .kind = .values_scan, .name = self.internName("*VALUES*"), .rows = rows, .width = 4 * @as(f64, @floatFromInt(p.count)) });
+                const id = try self.newOut(.{ .kind = .values_scan, .name = self.uniqueName("*VALUES*"), .rows = rows, .width = 4 * @as(f64, @floatFromInt(p.count)) });
                 result = .{ .out = id, .rows = rows, .width = self.outs[id].width, .cost = .{ .total = self.params.cpu_tuple_cost * rows } };
             } else {
                 // Subqueries first: their costs feed this block's planner.
@@ -1446,6 +1473,11 @@ pub fn Explain(comptime config: types.Config) type {
                 result = try self.planJoin(plan_id);
             }
             const upper = try self.planUpper(plan_id, result);
+            // SS_attach_initplans: the MIN/MAX InitPlans hang on the
+            // block's top node.
+            for (self.minmax[0..self.minmax_count]) |*m| {
+                if (m.plan == plan_id and m.parent == none) m.parent = upper.out;
+            }
             if (plan_id < max_plans) self.block_top[plan_id] = upper.out;
             return upper;
         }
@@ -1534,6 +1566,7 @@ pub fn Explain(comptime config: types.Config) type {
             var n = js.planner.pathNode(root).*;
             var ordered = false;
             if (js.planner.rel_count == 1 and js.planner.rels[0].kind == .table and js.constant_count == 0) {
+                if (try self.minmaxAggregates(&js, plan_id, n)) |planned| return planned;
                 if (self.orderedScan(&js, plan_id, n)) |choice| {
                     n = choice.node;
                     ordered = choice.ordered;
@@ -1872,12 +1905,12 @@ pub fn Explain(comptime config: types.Config) type {
                     // inner, when both sides are forced non-null).
                     var nonnull: planner.Set = 0;
                     for (js.restrict[0..js.restrict_count]) |*rs| {
-                        if (rs.rel != planner.no_rel and self.isPushedWhere(rs.ref)) nonnull |= self.strictRels(rs.ref.plan, rs.ref.node);
+                        if (rs.rel != planner.no_rel and self.whereAbove(js, rs.ref, sj)) nonnull |= self.strictRels(rs.ref.plan, rs.ref.node);
                     }
                     for (pl.clauses[0..pl.clause_count], 0..) |*c, ci| {
                         if (c.special != planner.no_rel) continue;
                         const ref = js.clause_refs[ci];
-                        if (self.isPushedWhere(ref)) nonnull |= self.strictRels(ref.plan, ref.node);
+                        if (self.whereAbove(js, ref, sj)) nonnull |= self.strictRels(ref.plan, ref.node);
                     }
                     const left_forced = planner.overlap(nonnull, sj.syn_lhs);
                     const right_forced = planner.overlap(nonnull, sj.syn_rhs);
@@ -1902,12 +1935,12 @@ pub fn Explain(comptime config: types.Config) type {
                 // (A qual an earlier anti join consumed has no relation.)
                 for (js.restrict[0..js.restrict_count]) |*rs| {
                     if (rs.rel == planner.no_rel) continue;
-                    if (planner.overlap(planner.bit(rs.rel), sj.syn_rhs) and self.isPushedWhere(rs.ref)) nonnull |= self.strictRels(rs.ref.plan, rs.ref.node);
+                    if (planner.overlap(planner.bit(rs.rel), sj.syn_rhs) and self.whereAbove(js, rs.ref, sj)) nonnull |= self.strictRels(rs.ref.plan, rs.ref.node);
                 }
                 for (pl.clauses[0..pl.clause_count], 0..) |*c, ci| {
                     if (c.special != planner.no_rel) continue;
                     const ref = js.clause_refs[ci];
-                    if (!self.isPushedWhere(ref)) continue;
+                    if (!self.whereAbove(js, ref, sj)) continue;
                     nonnull |= self.strictRels(ref.plan, ref.node);
                 }
                 if (planner.overlap(nonnull, sj.syn_rhs)) {
@@ -1939,8 +1972,9 @@ pub fn Explain(comptime config: types.Config) type {
             // outer join until that join is formed.
             for (pl.specials[0..pl.special_count]) |*sj| {
                 if (sj.kind != .left and sj.kind != .full) continue;
-                for (pl.clauses[0..pl.clause_count]) |*c| {
+                for (pl.clauses[0..pl.clause_count], 0..) |*c, ci| {
                     if (c.special != planner.no_rel) continue;
+                    if (!self.whereAbove(js, js.clause_refs[ci], sj)) continue;
                     if (planner.overlap(c.required, sj.syn_rhs) or (sj.kind == .full and planner.overlap(c.required, sj.syn_lhs))) c.delay |= sj.min_lhs | sj.min_rhs;
                 }
                 var i: u8 = 0;
@@ -1948,7 +1982,7 @@ pub fn Explain(comptime config: types.Config) type {
                     const rs = js.restrict[i];
                     if (rs.rel == planner.no_rel) continue;
                     if (!planner.overlap(planner.bit(rs.rel), sj.syn_rhs) and !(sj.kind == .full and planner.overlap(planner.bit(rs.rel), sj.syn_lhs))) continue;
-                    if (!self.isPushedWhere(rs.ref)) continue;
+                    if (!self.whereAbove(js, rs.ref, sj)) continue;
                     // Becomes a clause evaluated at the outer join.
                     var clause: planner.Clause = .{ .required = planner.bit(rs.rel), .sel = rs.sel, .delay = (sj.min_lhs | sj.min_rhs) & ~planner.bit(rs.rel) };
                     clause.ops = 1;
@@ -2283,6 +2317,36 @@ pub fn Explain(comptime config: types.Config) type {
         /// WHERE quals were recorded with their plan; ON quals are not
         /// pushed WHERE quals. A restriction whose node is a conjunct of its
         /// plan's WHERE is a WHERE qual.
+        /// A WHERE qual sits above outer join `sj` (reduce_outer_joins and
+        /// qual placement): a pulled-up subquery's own WHERE inside one
+        /// side of the join stays below it.
+        fn whereAbove(self: *const Self, js: *const JoinState, ref: Ref, sj: *const planner.Special) bool {
+            if (!self.isPushedWhere(ref)) return false;
+            const block = self.blockRels(js, ref.plan);
+            if (block == 0) return true;
+            if (planner.subset(block, sj.syn_rhs)) return false;
+            if (sj.kind == .full and planner.subset(block, sj.syn_lhs)) return false;
+            return true;
+        }
+
+        /// The relations of block `plan_id` and the blocks flattened into it.
+        fn blockRels(self: *const Self, js: *const JoinState, plan_id: u16) planner.Set {
+            var set: planner.Set = 0;
+            for (0..js.planner.rel_count) |r| {
+                var p = js.rel_plan[r];
+                var hops: usize = 0;
+                while (p != none and hops < max_plans) : (hops += 1) {
+                    if (p == plan_id) {
+                        set |= planner.bit(@intCast(r));
+                        break;
+                    }
+                    if (p >= max_plans) break;
+                    p = self.parent[p];
+                }
+            }
+            return set;
+        }
+
         fn isPushedWhere(self: *const Self, ref: Ref) bool {
             const p = self.plan(ref.plan);
             return self.conjunctOf(whereOf(p), ref.node);
@@ -2396,7 +2460,7 @@ pub fn Explain(comptime config: types.Config) type {
                 }
                 if (self.baseColumn(plan_id, root)) |c| if (ownRel(js, c)) {
                     const source = &self.plan(js.rel_plan[c.rel]).sources[js.rel_item[c.rel]];
-                    if (source.table != null or source.family) {
+                    if (source.table != null or source.family or source.plan != none) {
                         js.used[c.rel] |= @as(u64, 1) << @intCast(@min(c.column, 63));
                     }
                 };
@@ -2670,6 +2734,21 @@ pub fn Explain(comptime config: types.Config) type {
             if (self.ref_count != start) self.addProp(out, .{ .label = .sort_key, .start = start, .len = self.ref_count - start, .prefix = true, .count = 0xffff });
         }
 
+        /// FROM item `item` of `plan_id` is a VALUES list: the name of its
+        /// "*VALUES*" scan (PostgreSQL pulls the subquery up, so its rows
+        /// and columns print as "*VALUES*".columnN).
+        fn valuesName(self: *const Self, plan_id: u16, item: usize) ?u8 {
+            if (plan_id >= self.plans.len) return null;
+            const p = self.plan(plan_id);
+            if (item >= p.source_count) return null;
+            const s = &p.sources[item];
+            if (s.plan == none or s.plan >= max_plans or self.planned[s.plan] == none) return null;
+            if (self.plan(s.plan).values == none) return null;
+            const o = &self.outs[self.planned[s.plan]];
+            if (o.kind != .values_scan or o.name == 0xff) return null;
+            return o.name;
+        }
+
         fn emitScan(self: *Self, js: *JoinState, n: planner.Node) Error!u16 {
             const r = n.rel;
             const plan_id = js.rel_plan[r];
@@ -2690,10 +2769,19 @@ pub fn Explain(comptime config: types.Config) type {
                         .values_scan => .values_scan,
                         else => .cte_scan,
                     };
-                    const out = try self.newOut(.{ .kind = kind, .name = name, .rows = n.rows, .width = n.width, .cost = n.cost, .table = null, .item_plan = plan_id, .item = item });
+                    // A VALUES list in FROM scans the pulled-up "*VALUES*" entry.
+                    const scan_name = if (kind == .values_scan) (self.valuesName(plan_id, item) orelse name) else name;
+                    const out = try self.newOut(.{ .kind = kind, .name = scan_name, .rows = n.rows, .width = n.width, .cost = n.cost, .table = null, .item_plan = plan_id, .item = item });
                     try self.restrictProps(js, out, r, 0, .filter);
+                    // show_scan_qual: a Subquery Scan always qualifies.
+                    if (kind == .subquery_scan) for (self.outs[out].props[0..self.outs[out].prop_count]) |*prop| {
+                        prop.prefix = true;
+                    };
                     if (kind == .subquery_scan and s.plan != none and s.plan < max_plans and self.planned[s.plan] != none) {
                         self.outs[out].first = self.planned[s.plan];
+                        const count = @min(self.plan(s.plan).count, 64);
+                        const all: u64 = if (count == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(count)) - 1;
+                        self.outs[out].full_tlist = js.used[r] & all == all;
                     }
                     if (kind == .values_scan or kind == .function_scan) {
                         // Pulled-up VALUES / function: the child is the scan itself.
@@ -2976,6 +3064,101 @@ pub fn Explain(comptime config: types.Config) type {
             return if (forward) 1 else if (backward) -1 else 0;
         }
 
+        /// planagg.c preprocess_minmax_aggregates: a block over one table
+        /// whose aggregates are all MIN / MAX of its columns, without
+        /// grouping, reads each as `SELECT col FROM t WHERE quals AND col
+        /// IS NOT NULL ORDER BY col LIMIT 1` through an ordered index
+        /// scan (an InitPlan) when that beats aggregating the cheapest
+        /// path. Null when the block does not qualify.
+        fn minmaxAggregates(self: *Self, js: *JoinState, plan_id: u16, cheapest: planner.Node) Error!?Planned {
+            const p = self.plan(plan_id);
+            if (p.agg_count == 0 or p.agg_count > 8 or keysOf(p).len != 0 or p.rollup or p.grouping_sets != none) return null;
+            if (p.window_count != 0 or p.set_op != .none or p.having != none) return null;
+            if (self.minmax_count + p.agg_count > self.minmax.len) return null;
+            const pl = &js.planner;
+            const rel = &pl.rels[0];
+            var picks: [8]planner.Node = undefined;
+            var total: f64 = 0;
+            for (p.aggs[0..p.agg_count], 0..) |*agg, i| {
+                if ((agg.kind != .min and agg.kind != .max) or agg.distinct or agg.filter != none or self.aggInput(agg) != null) return null;
+                if (agg.arg == none or self.nd(agg.arg).kind != .column) return null;
+                const c = self.baseColumn(plan_id, agg.arg) orelse return null;
+                if (c.rel != 0) return null;
+                // max's sort operator is ">": DESC NULLS FIRST.
+                var want: Want = .{};
+                want.col[0] = c.column;
+                want.desc[0] = agg.kind == .max;
+                want.nulls_first[0] = agg.kind == .max;
+                want.count = 1;
+                const fraction: f64 = if (rel.rows > 1) 1.0 / rel.rows else 1.0;
+                var best: ?planner.Node = null;
+                var best_cost: f64 = std.math.inf(f64);
+                for (rel.indexes[0..rel.index_count], 0..) |*index, position| {
+                    const direction = self.indexDirection(js, 0, position, &want);
+                    if (direction == 0) continue;
+                    const only = index.covering and !index.hash and pl.params.enable_indexonlyscan;
+                    const residual: u8 = rel.quals -| index.quals;
+                    const cost = pl.costIndex(rel, index, only, 1, 0, 1, residual);
+                    if (cost.disabled != 0) continue;
+                    const at = planner.Planner.fractional(cost, fraction);
+                    if (at < best_cost) {
+                        best_cost = at;
+                        best = .{ .kind = if (only) .index_only_scan else .index_scan, .rel = 0, .index = @intCast(position), .backward = direction < 0, .set = planner.bit(0), .rows = rel.rows, .width = rel.width, .cost = cost };
+                    }
+                }
+                picks[i] = best orelse return null;
+                total += best_cost;
+            }
+            const aggs: f64 = @floatFromInt(p.agg_count);
+            const plain = pl.costAgg(.plain, aggs, 0, 1, cheapest.cost, cheapest.rows, cheapest.width);
+            if (cheapest.cost.disabled == 0 and plain.total <= total) return null;
+            for (p.aggs[0..p.agg_count], 0..) |*agg, i| {
+                const scan = try self.emitScan(js, picks[i]);
+                try self.nullTestCond(js, scan, &rel.indexes[picks[i].index], agg.arg, plan_id);
+                const limit_cost: planner.Cost = .{ .startup = picks[i].cost.startup, .total = planner.Planner.fractional(picks[i].cost, if (rel.rows > 1) 1.0 / rel.rows else 1.0) };
+                const limit = try self.wrap(.limit, scan, 1, picks[i].width, limit_cost);
+                self.minmax[self.minmax_count] = .{ .out = limit, .number = self.next_subplan, .plan = plan_id, .agg = @intCast(i) };
+                self.minmax_count += 1;
+                self.next_subplan += 1;
+            }
+            const width = 4 * @as(f64, @floatFromInt(@max(p.count, 1)));
+            const cost: planner.Cost = .{ .startup = total, .total = total + pl.params.cpu_tuple_cost };
+            const id = try self.newOut(.{ .kind = .result, .rows = 1, .width = width, .cost = cost });
+            return .{ .out = id, .rows = 1, .width = width, .cost = cost, .minmax = true };
+        }
+
+        /// Adds the MIN/MAX subquery's `col IS NOT NULL` to an index scan's
+        /// Index Cond, in index column order (before the column's own quals).
+        fn nullTestCond(self: *Self, js: *JoinState, scan: u16, index: *const planner.Index, arg: u16, plan_id: u16) Error!void {
+            const c = self.baseColumn(plan_id, arg) orelse return;
+            const test_node = self.pool.add(.{ .kind = .test_op, .test_kind = .is_not_null, .a = arg }) catch return error.StatementTooComplex;
+            const o = &self.outs[scan];
+            var at: ?usize = null;
+            for (o.props[0..o.prop_count], 0..) |prop, i| if (prop.label == .index_cond) {
+                at = i;
+            };
+            const old: Prop = if (at) |i| o.props[i] else .{ .label = .index_cond, .start = self.ref_count, .len = 0 };
+            const start = self.ref_count;
+            for (index.keys[0..index.key_count]) |key| {
+                if (key == c.column) try self.pushRef(.{ .node = test_node, .plan = plan_id });
+                for (self.refs[old.start..][0..old.len]) |ref| {
+                    if (self.indexOp(ref, 0, key) != null) try self.pushRef(ref);
+                }
+            }
+            _ = js;
+            var prop = old;
+            prop.start = start;
+            prop.len = self.ref_count - start;
+            if (at) |i| {
+                o.props[i] = prop;
+            } else if (o.prop_count < max_props) {
+                var k: usize = o.prop_count;
+                while (k > 0) : (k -= 1) o.props[k] = o.props[k - 1];
+                o.props[0] = prop;
+                o.prop_count += 1;
+            }
+        }
+
         const OrderedChoice = struct { node: planner.Node, ordered: bool };
 
         /// For a block over one plain table: the cheapest of its cheapest
@@ -3039,6 +3222,8 @@ pub fn Explain(comptime config: types.Config) type {
             if (self.plainDistinct(plan_id) and self.distinctAllRedundant(plan_id)) {
                 const id = try self.wrap(.limit, cur.out, 1, cur.width, cur.cost);
                 cur = .{ .out = id, .rows = 1, .width = cur.width, .cost = cur.cost, .ordered = true };
+            } else if (input.minmax) {
+                // The Result computes the aggregates from their InitPlans.
             } else if (p.grouped or p.agg_count != 0) {
                 const aggs: f64 = @floatFromInt(p.agg_count);
                 var presort: AggSort = .{};
@@ -3181,9 +3366,25 @@ pub fn Explain(comptime config: types.Config) type {
             }
             if (p.limit != 0xffffffffffffffff or p.offset != 0 or p.limit_expr != none or p.offset_expr != none) {
                 var rows = cur.rows;
-                if (p.limit != 0xffffffffffffffff) rows = @min(rows, @as(f64, @floatFromInt(p.limit)));
-                const id = try self.wrap(.limit, cur.out, rows, cur.width, cur.cost);
-                cur = .{ .out = id, .rows = rows, .width = cur.width, .cost = cur.cost };
+                // adjust_limit_rows_costs: the input runs only for the
+                // OFFSET + LIMIT rows it returns.
+                var cost = cur.cost;
+                const input_rows = @max(cur.rows, 1);
+                const run = cost.total - cost.startup;
+                if (p.offset != 0) {
+                    const skip = @min(@as(f64, @floatFromInt(p.offset)), input_rows);
+                    cost.startup += run * skip / input_rows;
+                    rows = @max(rows - skip, 1);
+                }
+                if (p.limit != 0xffffffffffffffff) {
+                    const count = @as(f64, @floatFromInt(p.limit));
+                    if (count < rows) {
+                        rows = @max(count, 1);
+                        cost.total = cost.startup + run * rows / input_rows;
+                    }
+                }
+                const id = try self.wrap(.limit, cur.out, rows, cur.width, cost);
+                cur = .{ .out = id, .rows = rows, .width = cur.width, .cost = cost };
             }
             cur.width = 4 * @as(f64, @floatFromInt(@max(p.count, 1)));
             return cur;
@@ -3519,43 +3720,215 @@ pub fn Explain(comptime config: types.Config) type {
                 const append = try self.newOut(.{ .kind = .append });
                 var rows: f64 = 0;
                 var cost: planner.Cost = .{};
-                try self.appendBranches(append, plan_id, p.set_all, &rows, &cost);
+                var branches: Branches = .{};
+                try self.appendBranches(append, plan_id, p.set_all, &rows, &cost, &branches);
                 self.outs[append].rows = rows;
                 self.outs[append].cost = cost;
                 const width = 4 * @as(f64, @floatFromInt(p.count));
                 if (p.set_all) return .{ .out = append, .rows = rows, .width = width, .cost = cost };
                 const groups = planner.clampRows(rows * 0.5);
                 const cols: f64 = @floatFromInt(p.count);
-                const hashed = pl.costAgg(.hashed, 0, cols, groups, cost, rows, width);
-                const sort = pl.costSort(cost, rows, width, 0);
+                var hashed = pl.costAgg(.hashed, 0, cols, groups, cost, rows, width);
+                if (!self.setOpHashable(plan_id)) hashed.disabled += 1;
+                // No columns: the Append is already "sorted".
+                const sort = if (p.count == 0) cost else pl.costSort(cost, rows, width, 0);
                 const unique = pl.costUnique(sort, rows, cols);
-                if (self.params.enable_hashagg and planner.Planner.costLess(hashed, unique)) {
+                // Unique over a Merge Append of sorted inputs.
+                var merge: planner.Cost = .{ .disabled = 0xffff };
+                if (p.count != 0 and branches.complete and branches.count >= 2) {
+                    var input: planner.Cost = .{};
+                    for (branches.items[0..branches.count]) |*b| {
+                        b.sorted = self.sortedOnOutputs(b.plan, b.out);
+                        const c = if (b.sorted) b.cost else pl.costSort(b.cost, b.rows, width, 0);
+                        input.startup += c.startup;
+                        input.total += c.total;
+                        input.disabled += c.disabled;
+                    }
+                    const n: f64 = @floatFromInt(branches.count);
+                    const log_n = @log2(n);
+                    const comparison = 2.0 * self.params.cpu_operator_cost;
+                    const startup = comparison * n * log_n;
+                    const run = rows * comparison * log_n + self.params.cpu_tuple_cost * 0.5 * rows;
+                    const merged: planner.Cost = .{ .startup = startup + input.startup, .total = startup + run + input.total, .disabled = input.disabled };
+                    merge = pl.costUnique(merged, rows, cols);
+                }
+                if (planner.Planner.costLess(hashed, unique) and planner.Planner.costLess(hashed, merge)) {
                     const id = try self.wrap(.hash_aggregate, append, groups, width, hashed);
                     try self.setOpKeys(id, plan_id, .group_key);
                     return .{ .out = id, .rows = groups, .width = width, .cost = hashed };
                 }
-                const s = try self.wrap(.sort, append, rows, width, sort);
-                try self.setOpKeys(s, plan_id, .sort_key);
-                const id = try self.wrap(.unique, s, groups, width, unique);
+                if (planner.Planner.costLess(merge, unique)) {
+                    self.outs[append].kind = .merge_append;
+                    try self.setOpKeys(append, plan_id, .sort_key);
+                    // Unsorted inputs get their own Sort.
+                    var prev: u16 = none;
+                    for (branches.items[0..branches.count]) |b| {
+                        var child = b.out;
+                        if (!b.sorted) {
+                            const next = self.outs[child].next;
+                            self.outs[child].next = none;
+                            child = try self.wrap(.sort, child, b.rows, width, pl.costSort(b.cost, b.rows, width, 0));
+                            try self.setOpKeys(child, b.plan, .sort_key);
+                            self.outs[child].next = next;
+                            if (prev == none) self.outs[append].first = child else self.outs[prev].next = child;
+                        }
+                        prev = child;
+                    }
+                    const id = try self.wrap(.unique, append, groups, width, merge);
+                    return .{ .out = id, .rows = groups, .width = width, .cost = merge };
+                }
+                var below = append;
+                if (p.count != 0) {
+                    below = try self.wrap(.sort, append, rows, width, sort);
+                    try self.setOpKeys(below, plan_id, .sort_key);
+                }
+                const id = try self.wrap(.unique, below, groups, width, unique);
                 return .{ .out = id, .rows = groups, .width = width, .cost = unique };
             }
-            const left = try self.planBlock(p.left);
-            const right = try self.planBlock(p.right);
+            // generate_nonunion_paths (PostgreSQL 18).
+            var left = try self.planBlock(p.left);
+            var right = try self.planBlock(p.right);
+            var lplan = p.left;
+            var rplan = p.right;
             const width = 4 * @as(f64, @floatFromInt(p.count));
-            const rows = @max(left.rows, 1);
-            const cost: planner.Cost = .{ .startup = left.cost.total + right.cost.total, .total = left.cost.total + right.cost.total + self.params.cpu_operator_cost * (left.rows + right.rows) };
-            const id = try self.newOut(.{ .kind = if (self.params.enable_hashagg) .hash_setop else .setop, .setop = (if (p.set_op == .intersect) @as(u8, 1) else 2) + @as(u8, if (p.set_all) 4 else 0), .rows = rows, .width = width, .cost = cost });
+            const cols: f64 = @floatFromInt(p.count);
+            var lgroups = self.setOpGroups(lplan, left.rows);
+            var rgroups = self.setOpGroups(rplan, right.rows);
+            // INTERSECT puts the input with fewer groups first.
+            if (p.set_op == .intersect and lgroups > rgroups) {
+                std.mem.swap(Planned, &left, &right);
+                std.mem.swap(u16, &lplan, &rplan);
+                std.mem.swap(f64, &lgroups, &rgroups);
+                // The flattened range table follows the plan: the inputs'
+                // entries are named in their new order.
+                if (lplan < max_plans and rplan < max_plans and self.plan(lplan).set_op == .none and self.plan(rplan).set_op == .none and self.plan(lplan).source_count == self.plan(rplan).source_count) {
+                    const a = self.refname[lplan];
+                    const b = self.refname[rplan];
+                    self.refname[lplan] = b;
+                    self.refname[rplan] = a;
+                    const n = @min(self.plan(lplan).source_count, max_items);
+                    self.swapNames(left.out, a[0..n], b[0..n]);
+                    self.swapNames(right.out, a[0..n], b[0..n]);
+                }
+            }
+            const groups = lgroups;
+            const rows = if (p.set_op == .except) (if (p.set_all) left.rows else groups) else (if (p.set_all) @min(left.rows, right.rows) else groups);
+            const op = self.params.cpu_operator_cost;
+            const compare = op * (left.rows + right.rows) * cols;
+            var hashed: planner.Cost = .{ .startup = left.cost.total + right.cost.total + compare };
+            hashed.total = hashed.startup + op * rows;
+            hashed.disabled = left.cost.disabled + right.cost.disabled;
+            if (!self.params.enable_hashagg) hashed.disabled += 1;
+            const hashable = self.setOpHashable(p.left);
+            if ((planner.maxAlign(width) + 16) * groups > self.params.hashMemBytes()) hashed.disabled += 1;
+            const lsorted = p.count == 0 or self.sortedOnOutputs(lplan, left.out);
+            const rsorted = p.count == 0 or self.sortedOnOutputs(rplan, right.out);
+            const lcost = if (lsorted) left.cost else pl.costSort(left.cost, left.rows, width, 0);
+            const rcost = if (rsorted) right.cost else pl.costSort(right.cost, right.rows, width, 0);
+            var sorted: planner.Cost = .{ .startup = lcost.startup + rcost.startup, .total = lcost.total + rcost.total + compare + op * rows };
+            sorted.disabled = lcost.disabled + rcost.disabled;
+            // add_path: equal (fuzzy) totals keep the cheaper startup.
+            const use_sorted = !hashable or sorted.disabled < hashed.disabled or (sorted.disabled == hashed.disabled and sorted.total <= hashed.total * 1.01);
+            const cost = if (use_sorted) sorted else hashed;
+            const id = try self.newOut(.{ .kind = if (use_sorted) .setop else .hash_setop, .setop = (if (p.set_op == .intersect) @as(u8, 1) else 2) + @as(u8, if (p.set_all) 4 else 0), .rows = rows, .width = width, .cost = cost });
             var l = left.out;
             var r = right.out;
-            if (!self.params.enable_hashagg) {
-                l = try self.wrap(.sort, l, left.rows, width, left.cost);
-                try self.setOpKeys(l, p.left, .sort_key);
-                r = try self.wrap(.sort, r, right.rows, width, right.cost);
-                try self.setOpKeys(r, p.right, .sort_key);
+            if (use_sorted) {
+                if (!lsorted) {
+                    l = try self.wrap(.sort, l, left.rows, width, lcost);
+                    try self.setOpKeys(l, lplan, .sort_key);
+                }
+                if (!rsorted) {
+                    r = try self.wrap(.sort, r, right.rows, width, rcost);
+                    try self.setOpKeys(r, rplan, .sort_key);
+                }
             }
             self.outs[id].first = l;
             self.outs[l].next = r;
             return .{ .out = id, .rows = rows, .width = width, .cost = cost };
+        }
+
+        fn swapNames(self: *Self, id: u16, a: []const u8, b: []const u8) void {
+            if (id == none) return;
+            const o = &self.outs[id];
+            for (a, b) |x, y| {
+                if (o.name == x and x != 0xff) {
+                    o.name = y;
+                    break;
+                }
+                if (o.name == y and y != 0xff) {
+                    o.name = x;
+                    break;
+                }
+            }
+            var c = o.first;
+            while (c != none) : (c = self.outs[c].next) self.swapNames(c, a, b);
+        }
+
+        /// The groups a set operation input yields (estimate_num_groups
+        /// over its output columns; a set operation: its rows).
+        fn setOpGroups(self: *Self, plan_id: u16, rows: f64) f64 {
+            const c = self.plan(plan_id);
+            if (c.set_op != .none or c.values != none or c.source_count == 0) return rows;
+            return self.estimateOutputGroups(plan_id, rows);
+        }
+
+        /// grouping_is_hashable over the output columns: varbit has no hash
+        /// opclass, an anonymous record's typcache reports none, arrays
+        /// hash as their element.
+        const varbit_oid: u32 = 1562;
+        const record_oid: u32 = 2249;
+
+        fn setOpHashable(self: *const Self, plan_id: u16) bool {
+            var leaf = plan_id;
+            while (self.plan(leaf).set_op != .none and self.plan(leaf).left != none) leaf = self.plan(leaf).left;
+            const p = self.plan(leaf);
+            for (p.tys[0..@min(p.tys.len, p.count)], 0..) |ty, c| {
+                const base = types.elementType(ty) orelse ty;
+                if (base == .varbit) return false;
+                if (base == .record) {
+                    // An anonymous record cannot be hashed; a named
+                    // composite can unless one of its fields cannot
+                    // (the typcache's per-field check).
+                    if (c >= p.typmods.len or p.typmods[c] <= 0) return false;
+                    const user_types = self.composite_types orelse continue;
+                    const index = user_types.byOid(.composite_type, @intCast(p.typmods[c]), self.snap) orelse continue;
+                    var fields = user_types.items[index].compositeFields();
+                    while (fields.next()) |field| if (field.oid == varbit_oid or field.oid == record_oid) return false;
+                }
+            }
+            return true;
+        }
+
+        /// The planned input already comes in its output columns' order
+        /// (an ascending index scan on those columns).
+        fn sortedOnOutputs(self: *const Self, plan_id: u16, out: u16) bool {
+            const o = &self.outs[out];
+            if ((o.kind != .index_scan and o.kind != .index_only_scan) or o.backward) return false;
+            const t = o.table orelse return false;
+            const table = &self.tables[t];
+            const p = self.plan(plan_id);
+            if (p.set_op != .none or p.count == 0) return false;
+            var keys: [8]u16 = undefined;
+            var key_count: usize = 0;
+            if (o.index == pkey_index) {
+                keys[0] = @intCast(table.primary_column orelse return false);
+                key_count = 1;
+            } else {
+                if (o.index >= table.index_count) return false;
+                const index = &table.indexes[o.index];
+                key_count = @min(index.key_count, keys.len);
+                for (0..key_count) |k| {
+                    if (index.options[k] != 0) return false;
+                    keys[k] = @intCast(index.keys[k]);
+                }
+            }
+            if (p.count > key_count) return false;
+            for (0..p.count) |c| {
+                const bc = self.baseColumn(plan_id, self.outputExpr(p, @intCast(c))) orelse return false;
+                if (bc.column != keys[c]) return false;
+            }
+            return true;
         }
 
         fn setOpKeys(self: *Self, out: u16, plan_id: u16, label: Label) Error!void {
@@ -3565,20 +3938,30 @@ pub fn Explain(comptime config: types.Config) type {
             const p = self.plan(leaf);
             const start = self.ref_count;
             for (0..p.count) |c| try self.pushRef(.{ .node = self.outputExpr(p, @intCast(c)), .plan = leaf });
-            self.addProp(out, .{ .label = label, .start = start, .len = self.ref_count - start, .prefix = true, .count = 0xffff });
+            self.addProp(out, .{ .label = label, .start = start, .len = self.ref_count - start, .prefix = true, .count = 0xffff, .outer = true });
         }
 
-        fn appendBranches(self: *Self, append: u16, plan_id: u16, all: bool, rows: *f64, cost: *planner.Cost) Error!void {
+        /// A UNION's inputs as the Append holds them (Merge Append
+        /// candidates); `complete` is false once one is a flattened
+        /// Append or they do not fit.
+        const Branches = struct {
+            items: [16]struct { out: u16, plan: u16, rows: f64, cost: planner.Cost, sorted: bool = false } = undefined,
+            count: u8 = 0,
+            complete: bool = true,
+        };
+
+        fn appendBranches(self: *Self, append: u16, plan_id: u16, all: bool, rows: *f64, cost: *planner.Cost, branches: *Branches) Error!void {
             const p = self.plan(plan_id);
             for ([_]u16{ p.left, p.right }) |child| {
                 const c = self.plan(child);
                 if (c.set_op == .@"union" and c.set_all == all and c.order_count == 0 and c.limit == 0xffffffffffffffff) {
-                    try self.appendBranches(append, child, all, rows, cost);
+                    try self.appendBranches(append, child, all, rows, cost, branches);
                     continue;
                 }
                 const planned = try self.planBlock(child);
                 // A branch that is itself an Append (UNION ALL view) flattens.
                 if (self.outs[planned.out].kind == .append and all) {
+                    branches.complete = false;
                     var at = self.outs[planned.out].first;
                     while (at != none) {
                         const next = self.outs[at].next;
@@ -3586,9 +3969,16 @@ pub fn Explain(comptime config: types.Config) type {
                         self.addChild(append, at);
                         at = next;
                     }
-                } else self.addChild(append, planned.out);
+                } else {
+                    self.addChild(append, planned.out);
+                    if (branches.count < branches.items.len) {
+                        branches.items[branches.count] = .{ .out = planned.out, .plan = child, .rows = planned.rows, .cost = planned.cost };
+                        branches.count += 1;
+                    } else branches.complete = false;
+                }
                 rows.* += planned.rows;
                 cost.total += planned.cost.total;
+                cost.disabled += planned.cost.disabled;
                 if (cost.startup == 0) cost.startup = planned.cost.startup;
             }
         }
@@ -3674,6 +4064,12 @@ pub fn Explain(comptime config: types.Config) type {
                 var digits: [32]u8 = undefined;
                 try line(sink, prop_indent, std.fmt.bufPrint(&digits, "InitPlan {d}", .{self.subplan_number[child]}) catch "");
                 try self.renderNode(self.sub_out[child], prop_indent + 2, true, costs, sink);
+            }
+            for (self.minmax[0..self.minmax_count]) |m| {
+                if (m.parent != id) continue;
+                var digits: [32]u8 = undefined;
+                try line(sink, prop_indent, std.fmt.bufPrint(&digits, "InitPlan {d}", .{m.number}) catch "");
+                try self.renderNode(m.out, prop_indent + 2, true, costs, sink);
             }
             var child = o.first;
             while (child != none) : (child = self.outs[child].next) {
@@ -3773,11 +4169,36 @@ pub fn Explain(comptime config: types.Config) type {
                             w.add("\"");
                             w.add(name);
                             w.add("\"");
+                        } else if (o.kind == .function_scan) {
+                            // explain.c: the function's name, then the
+                            // refname when it differs.
+                            const fname = self.scanFunctionName(o) orelse name;
+                            w.add(fname);
+                            if (!std.mem.eql(u8, fname, name)) {
+                                w.add(" ");
+                                w.add(name);
+                            }
                         } else w.add(name);
                     }
                 },
                 else => {},
             }
+        }
+
+        /// The function a Function Scan calls (its FROM item's call).
+        fn scanFunctionName(self: *const Self, o: *const Out) ?[]const u8 {
+            if (o.item_plan == none or o.item_plan >= self.plans.len or o.item == 0xff) return null;
+            const p = self.plan(o.item_plan);
+            if (o.item >= p.source_count) return null;
+            const s = &p.sources[o.item];
+            if (s.plan == none or s.plan >= self.plans.len) return null;
+            const c = self.plan(s.plan);
+            if (c.function == none) return null;
+            // A user function returning one value is a SQL function that
+            // inline_function replaces by its body: no FuncExpr is left.
+            const n = self.nd(c.function);
+            if (n.func == .routine and !n.boolean) return null;
+            return self.functionName(c.function);
         }
 
         fn indexName(self: *const Self, o: *const Out, w: *Writer) void {
@@ -3823,9 +4244,21 @@ pub fn Explain(comptime config: types.Config) type {
             }
             const keys = prop.count == 0xffff;
             if (keys) {
+                // show_sort_group_keys deparses the tlist of the node (Sort,
+                // Merge Append) or of its input (Agg's group keys): when that
+                // node does not project, its entries reference the input's
+                // outputs and a non-Var prints parenthesized.
+                const outer_ref = prop.outer or switch (prop.label) {
+                    .sort_key, .presorted_key => o.kind == .sort or o.kind == .incremental_sort or o.kind == .merge_append,
+                    .group_key => o.first != none and nonProjecting(self.outs[o.first].kind),
+                    else => false,
+                };
                 for (list, 0..) |ref, i| {
                     if (i != 0) w.add(", ");
+                    const paren = outer_ref and !self.simpleVar(ref.node, ref.plan & 0x3fff, 0);
+                    if (paren) w.add("(");
                     self.deparse(ref.node, ref.plan & 0x3fff, prop.prefix, true, w);
+                    if (paren) w.add(")");
                     if (i < 32 and prop.desc & (@as(u32, 1) << @intCast(i)) != 0) w.add(" DESC");
                     if (i < 32 and prop.nulls_first & (@as(u32, 1) << @intCast(i)) != 0) w.add(if (prop.desc & (@as(u32, 1) << @intCast(i)) != 0) " NULLS LAST" else " NULLS FIRST");
                 }
@@ -3867,6 +4300,37 @@ pub fn Explain(comptime config: types.Config) type {
                 self.deparseQual(ref.node, ref.plan & 0x3fff, prop.prefix, w);
             }
             if (count > 1) w.add(")");
+        }
+
+        /// Plan nodes that return their input's tuples without projecting.
+        fn nonProjecting(kind: Kind) bool {
+            return switch (kind) {
+                .sort, .incremental_sort, .material, .memoize, .unique, .limit, .lock_rows, .append, .merge_append, .hash, .hash_setop, .setop, .gather => true,
+                else => false,
+            };
+        }
+
+        /// A plain column (a Var once planned).
+        /// (Group keys resolve to their expression; a column of a removed
+        /// Subquery Scan parenthesizes itself in deparseColumn.)
+        fn simpleVar(self: *const Self, id: u16, plan_id: u16, hops: u8) bool {
+            if (id == none or id >= self.pool.len or hops > 16) return false;
+            const n = self.nd(id);
+            if (n.kind != .column) return false;
+            const scope = self.up(plan_id, n.level);
+            if (scope == none or scope >= max_plans) return true;
+            const p = self.plan(scope);
+            if (n.relation == group_relation) {
+                return n.column < p.key_count and self.simpleVar(p.keys[n.column], scope, hops + 1);
+            }
+            if (n.relation >= p.source_count or n.relation >= max_items) return true;
+            if (n.relation < 32 and self.sub_removed[scope] & (@as(u32, 1) << @intCast(n.relation)) != 0) return true;
+            if (self.map[scope][n.relation].flattened) {
+                const child = self.plan(p.sources[n.relation].plan);
+                if (n.column >= child.targets.len) return true;
+                return self.simpleVar(child.targets[n.column], p.sources[n.relation].plan, hops + 1);
+            }
+            return true;
         }
 
         /// A qual at the top of a qual list: always parenthesized as an
@@ -4182,6 +4646,11 @@ pub fn Explain(comptime config: types.Config) type {
             if (n.relation == group_relation) {
                 if (n.column < p.key_count) return self.deparse(p.keys[n.column], scope, prefix, top_key, w);
                 const a = n.column - p.key_count;
+                for (self.minmax[0..self.minmax_count]) |m| if (m.plan == scope and m.agg == a) {
+                    var digits: [32]u8 = undefined;
+                    w.add(std.fmt.bufPrint(&digits, "(InitPlan {d}).col1", .{m.number}) catch "");
+                    return;
+                };
                 if (a < p.agg_count) return self.deparseAgg(&p.aggs[a], scope, prefix, w);
                 w.add("?column?");
                 return;
@@ -4195,8 +4664,24 @@ pub fn Explain(comptime config: types.Config) type {
                 const child = self.plan(s.plan);
                 if (n.column < child.targets.len) return self.deparse(child.targets[n.column], s.plan, force, top_key, w);
             }
+            if (scope < max_plans and n.relation < 32 and self.sub_removed[scope] & (@as(u32, 1) << @intCast(n.relation)) != 0 and s.plan != none) {
+                // setrefs.c resolves the Var to the subplan's output; a
+                // non-Var output prints parenthesized (ruleutils get_variable).
+                var leaf = s.plan;
+                while (self.plan(leaf).set_op != .none and self.plan(leaf).left != none) leaf = self.plan(leaf).left;
+                const expr = self.outputExpr(self.plan(leaf), n.column);
+                if (expr != none) {
+                    const e = self.nd(expr);
+                    const simple = e.kind == .column and e.relation != group_relation;
+                    if (!simple) w.add("(");
+                    self.deparse(expr, leaf, true, false, w);
+                    if (!simple) w.add(")");
+                    return;
+                }
+            }
+            const values_name = self.valuesName(scope, n.relation);
             if (force) {
-                var name = self.refname[scope][n.relation];
+                var name = values_name orelse self.refname[scope][n.relation];
                 var k = self.alias_depth;
                 while (k > 0) {
                     k -= 1;
@@ -4207,9 +4692,14 @@ pub fn Explain(comptime config: types.Config) type {
                     }
                 }
                 if (name != 0xff) {
-                    w.add(self.names[name].slice());
+                    identText(self.names[name].slice(), w);
                     w.add(".");
                 }
+            }
+            if (values_name != null) {
+                var digits: [24]u8 = undefined;
+                w.add(std.fmt.bufPrint(&digits, "column{d}", .{n.column + 1}) catch "?column?");
+                return;
             }
             if (s.table) |t| {
                 const table = &self.tables[t];
@@ -4310,6 +4800,62 @@ pub fn Explain(comptime config: types.Config) type {
             try self.sublinksIn(n.next, plan_id);
         }
 
+        /// setrefs.c trivial_subqueryscan: a Subquery Scan without quals
+        /// whose tlist is the subquery's output in order is replaced by
+        /// its child. `loose`: the parent asked for no particular tlist
+        /// (create_plan_recurse flags 0 or CP_LABEL_TLIST), so the scan
+        /// returns the physical tlist; otherwise (the top, Sort, Hash,
+        /// Material, WindowAgg, Append children ...) only a scan whose
+        /// block reads every column is trivial.
+        fn removeTrivialScans(self: *Self, id: u16, loose: bool) u16 {
+            if (id == none or id >= max_out or self.trivial_seen.isSet(id)) return id;
+            self.trivial_seen.set(id);
+            const o = &self.outs[id];
+            const child_loose: bool = switch (o.kind) {
+                .aggregate, .hash_aggregate, .group_aggregate, .mixed_aggregate, .group, .unique, .nest_loop, .merge_join, .hash_join, .result, .gather, .hash_setop, .setop => true,
+                .limit, .lock_rows => loose,
+                else => false,
+            };
+            var prev: u16 = none;
+            var c = o.first;
+            while (c != none) {
+                const next = self.outs[c].next;
+                const replaced = self.removeTrivialScans(c, child_loose);
+                if (replaced != c) {
+                    self.outs[replaced].next = next;
+                    if (prev == none) self.outs[id].first = replaced else self.outs[prev].next = replaced;
+                }
+                prev = replaced;
+                c = next;
+            }
+            if (o.kind != .subquery_scan or o.prop_count != 0 or o.first == none) return id;
+            if (!loose and !o.full_tlist) return id;
+            if (o.item_plan >= max_plans or o.item >= 32) return id;
+            // SubPlans parked on the scan stay with it.
+            for (0..@min(self.plans.len, max_plans)) |sp| if (self.sub_parent[sp] == id) return id;
+            self.sub_removed[o.item_plan] |= @as(u32, 1) << @intCast(o.item);
+            const child = o.first;
+            self.outs[child].caption = o.caption;
+            self.outs[child].caption_number = o.caption_number;
+            self.outs[child].caption_name = o.caption_name;
+            for (o.aliases) |a| if (a != 0xff) {
+                for (&self.outs[child].aliases) |*slot| {
+                    if (slot.* == a) break;
+                    if (slot.* == 0xff) {
+                        slot.* = a;
+                        break;
+                    }
+                }
+            };
+            return child;
+        }
+
+        fn removedScan(self: *const Self, id: u16) bool {
+            const o = &self.outs[id];
+            if (o.kind != .subquery_scan or o.item_plan >= max_plans or o.item >= 32) return false;
+            return self.sub_removed[o.item_plan] & (@as(u32, 1) << @intCast(o.item)) != 0 and o.prop_count == 0 and o.first != none;
+        }
+
         fn pulled(self: *const Self, child: u16) bool {
             return child < max_plans and self.pulled_up[child];
         }
@@ -4317,9 +4863,19 @@ pub fn Explain(comptime config: types.Config) type {
         /// Plans the whole statement: the root block, its subplans.
         pub fn planStatement(self: *Self, root: u16) Error!u16 {
             self.assignNames(root);
-            const planned = try self.planBlock(root);
+            var planned = try self.planBlock(root);
             if (root < max_plans) self.block_top[root] = planned.out;
             try self.planSublinks(root);
+            planned.out = self.removeTrivialScans(planned.out, false);
+            if (root < max_plans) self.block_top[root] = planned.out;
+            for (0..@min(self.plans.len, max_plans)) |child| {
+                if (self.sub_out[child] == none) continue;
+                self.sub_out[child] = self.removeTrivialScans(self.sub_out[child], false);
+            }
+            // Block tops that were removed scans: their children.
+            for (&self.block_top) |*top| {
+                while (top.* != none and self.removedScan(top.*)) top.* = self.outs[top.*].first;
+            }
             // Each sublink's plan hangs under the top node of the block
             // whose expression evaluates it (SubPlans move to the node
             // that prints the expression when one does).
