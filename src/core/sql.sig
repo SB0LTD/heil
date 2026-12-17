@@ -2625,6 +2625,12 @@ pub fn Database(comptime config: Config) type {
                 return db.enumOidOf(type_oid, key, db.detachedEnumSnapshot(self.snapshot));
             }
 
+            fn readEnumKeys(ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return error.InvalidParameterValue;
+                return db.enumKeysAt(type_oid, out, db.detachedEnumSnapshot(self.snapshot));
+            }
+
             fn readEnumKey(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
                 const self: *Context = @ptrCast(@alignCast(ptr));
                 const db = self.database orelse return error.InvalidParameterValue;
@@ -2664,7 +2670,7 @@ pub fn Database(comptime config: Config) type {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
                 self.installComposites();
-                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey,.enum_oid=&readEnumOid};
+                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey,.enum_keys=&readEnumKeys,.enum_oid=&readEnumOid};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;
                 try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
@@ -14141,7 +14147,12 @@ pub fn Database(comptime config: Config) type {
 
         fn enumKeysHook(ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
-            const object = self.enumObject(type_oid, self.enumSnapshot()) orelse return error.UndefinedObject;
+            return self.enumKeysAt(type_oid, out, self.enumSnapshot());
+        }
+
+        /// The sort keys of enum type `type_oid` visible at `snap`, ascending.
+        fn enumKeysAt(self: *const Self, type_oid: u32, out: []u64, snap: Snapshot) Error!usize {
+            const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
             var entries = object.enumEntries();
             var count: usize = 0;
             while (entries.next()) |entry| {

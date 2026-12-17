@@ -12719,6 +12719,14 @@ pub fn Binder(comptime config: types.Config) type {
             return typeDisplayName(ty);
         }
 
+        /// An enum type's name from its OID (a column's typmod).
+        fn enumTypeName(context: *const Context, typmod: i32) []const u8 {
+            if (typmod <= 0) return "anyenum";
+            const user_types = compositeCatalog(context) orelse return "anyenum";
+            const index = user_types.byOid(.enum_type, @intCast(typmod), context.snapshot) orelse return "anyenum";
+            return user_types.items[index].name.slice();
+        }
+
         /// The fields of composite type `oid` (catalog_objects layout).
         fn compositeLayout(context: *const Context, oid: u32) ?[]const u8 {
             const user_types = compositeCatalog(context) orelse return null;
@@ -23878,12 +23886,17 @@ pub fn Binder(comptime config: types.Config) type {
                 // The referencing type coerces implicitly to the referenced
                 // key's (ATAddForeignKeyConstraint's can_coerce_type): the
                 // engine compares these pairs by value.
-                if (a != b and !integral and !textual and !foreignWidening(a, b)) {
+                // Two enum columns compare only within one enum type (its
+                // OID is the column typmod).
+                const other_enum = a == .enum_value and b == .enum_value and columns[child].typmod != parent_columns[key].typmod;
+                if ((a != b and !integral and !textual and !foreignWidening(a, b)) or other_enum) {
                     var a_buffer: [64]u8 = undefined;
                     var b_buffer: [64]u8 = undefined;
                     const constraint_name = if (definition.name) |ident| toName(context, ident) else objectName(out.name.slice(), name2[0..name2_len.*], "fkey");
+                    const a_name = if (other_enum) enumTypeName(context, columns[child].typmod) else typeNameText(a, &a_buffer);
+                    const b_name = if (other_enum) enumTypeName(context, parent_columns[key].typmod) else typeNameText(b, &b_buffer);
                     return fail(context, error.TypeMismatch).message("foreign key constraint \"{s}\" cannot be implemented", .{constraint_name.slice()})
-                        .detail("Key columns \"{s}\" of the referencing table and \"{s}\" of the referenced table are of incompatible types: {s} and {s}.", .{ columns[child].name.slice(), parent_columns[key].name.slice(), typeNameText(a, &a_buffer), typeNameText(b, &b_buffer) }).raise();
+                        .detail("Key columns \"{s}\" of the referencing table and \"{s}\" of the referenced table are of incompatible types: {s} and {s}.", .{ columns[child].name.slice(), parent_columns[key].name.slice(), a_name, b_name }).raise();
                 }
             }
         }
