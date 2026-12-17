@@ -4417,6 +4417,28 @@ pub fn Parser(comptime config: types.Config) type {
                     column.type_name = if (mysql_bigint and spec.ty == .int8 and try self.takeRaw("unsigned")) .mysql_bigint_unsigned else spec.ty;
                     column.typmod = spec.typmod;
                 }
+                // opt_column_storage / opt_column_compression (PostgreSQL
+                // 16+): checked as ALTER COLUMN SET STORAGE / COMPRESSION
+                // are, nothing stored; the binder refuses a non-PLAIN
+                // storage of a fixed-length type.
+                if (self.mode == .standard and self.tokens.dialect == .postgres) {
+                    if (try self.takeRaw("storage")) {
+                        if (!try self.takeWord("DEFAULT")) {
+                            var buffer: [64]u8 = undefined;
+                            const word = identText(self.source, try self.identifier(), &buffer) orelse return error.InvalidParameterValue;
+                            for ([_][]const u8{ "plain", "external", "extended", "main" }) |candidate| {
+                                if (types.same(word, candidate)) break;
+                            } else return error.InvalidParameterValue;
+                        }
+                    }
+                    if (try self.takeRaw("compression")) {
+                        if (!try self.takeWord("DEFAULT")) {
+                            var buffer: [64]u8 = undefined;
+                            const word = identText(self.source, try self.identifier(), &buffer) orelse return error.InvalidParameterValue;
+                            if (!types.same(word, "pglz") and !types.same(word, "lz4")) return error.InvalidParameterValue;
+                        }
+                    }
+                }
             }
             // transformColumnDefinition's clause checks (42601).
             var saw_nullable = false;

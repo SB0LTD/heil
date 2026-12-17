@@ -2500,6 +2500,11 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// The first byte of an identifier as written (its opening quote).
+        /// The offset just past an identifier (its closing quote included).
+        fn identEnd(ident: ast.Ident) usize {
+            return ident.span.start + ident.span.len + @intFromBool(ident.quoted);
+        }
+
         fn identStart(ident: ast.Ident) usize {
             return if (ident.quoted and ident.span.start != 0) ident.span.start - 1 else ident.span.start;
         }
@@ -9074,11 +9079,24 @@ pub fn Binder(comptime config: types.Config) type {
         /// is resolved first: a domain's collation is the column's unless
         /// COLLATE names another (domains lane).
         fn columnAttributes(context: *const Context, table: V.Name, definition: *const Ast.ColumnDef, column: *V.Column) Error!void {
+            // `name type STORAGE EXTERNAL | EXTENDED | MAIN` of a
+            // fixed-length type (GetAttributeStorage, 22023).
+            if (!definition.options_only and !varlenaColumn(column.data_type) and definition.name.len != 0 and identEnd(definition.name) < context.source.len) {
+                if (keywordAfter(context.source, identEnd(definition.name), "storage")) |at| {
+                    var rest = context.source[at + "storage".len ..];
+                    rest = std.mem.trimLeft(u8, rest, " \t\r\n");
+                    var end: usize = 0;
+                    while (end < rest.len and std.ascii.isAlphabetic(rest[end])) end += 1;
+                    const word = rest[0..end];
+                    if (std.ascii.eqlIgnoreCase(word, "external") or std.ascii.eqlIgnoreCase(word, "extended") or std.ascii.eqlIgnoreCase(word, "main"))
+                        return fail(context, error.InvalidParameterValue).message("column data type {s} can only have storage PLAIN", .{typeDisplayName(types.typeOfData(column.data_type))}).raise();
+                }
+            }
             if (definition.collation.state != .none) {
                 // A composite or enum type has no collation (42804); a
                 // domain has its value type's.
                 const declared: ast.Type = if (definition.user_type.len == 0) definition.type_name else types.typeOfData(column.data_type);
-                if (!collation.collatable(declared)) return notCollatable(context, declared, definition.name.span.start);
+                if (!collation.collatable(declared)) return notCollatable(context, declared, if (definition.name.len != 0) identEnd(definition.name) else null);
                 const oid = try clauseCollation(context, definition.collation);
                 column.collation = if (oid == collation.default_oid) 0 else oid;
             }
@@ -10108,10 +10126,16 @@ pub fn Binder(comptime config: types.Config) type {
             return builder.raise();
         }
 
-        /// The offset of the next COLLATE keyword at or after `from`,
-        /// outside quoted text; null past the end of the clause.
         fn collateKeyword(source: []const u8, from: usize) ?usize {
+            return keywordAfter(source, from, "collate");
+        }
+
+        /// The offset of the next `word` at or after `from`, outside quoted
+        /// text and parentheses; null past the end of the column clause
+        /// (a comma, closing parenthesis or semicolon at its level).
+        fn keywordAfter(source: []const u8, from: usize, word: []const u8) ?usize {
             var at = from;
+            var depth: usize = 0;
             while (at < source.len) {
                 const byte = source[at];
                 if (byte == '"' or byte == '\'') {
@@ -10120,11 +10144,16 @@ pub fn Binder(comptime config: types.Config) type {
                     at += 1;
                     continue;
                 }
-                if (byte == ',' or byte == ';') return null;
+                if (byte == '(') depth += 1;
+                if (byte == ')') {
+                    if (depth == 0) return null;
+                    depth -= 1;
+                }
+                if (depth == 0 and (byte == ',' or byte == ';')) return null;
                 if (std.ascii.isAlphabetic(byte) or byte == '_') {
                     const word_start = at;
                     while (at < source.len and (std.ascii.isAlphanumeric(source[at]) or source[at] == '_' or source[at] == '$')) at += 1;
-                    if (std.ascii.eqlIgnoreCase(source[word_start..at], "collate")) return word_start;
+                    if (depth == 0 and std.ascii.eqlIgnoreCase(source[word_start..at], word)) return word_start;
                     continue;
                 }
                 at += 1;
@@ -22707,7 +22736,7 @@ pub fn Binder(comptime config: types.Config) type {
             target.collation = 0;
             if (target.data_type == .record or types.elementData(target.data_type) == .record) try userColumnType(context, &definition, &target);
             if (change.collation.state != .none) {
-                if (!collation.collatable(types.typeOfData(target.data_type))) return notCollatable(context, types.typeOfData(target.data_type), change.column.span.start);
+                if (!collation.collatable(types.typeOfData(target.data_type))) return notCollatable(context, types.typeOfData(target.data_type), identEnd(change.column));
                 const oid = try clauseCollation(context, change.collation);
                 target.collation = if (oid != collation.default_oid) oid else 0;
             }
