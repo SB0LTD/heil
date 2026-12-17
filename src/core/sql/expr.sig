@@ -854,6 +854,7 @@ pub fn Eval(comptime config: types.Config) type {
                     return if (visible(hook.ptr, @intCast(first.integer & 0xffff_ffff))) |found| boolCell(found) else .null_value;
                 },
                 .to_regtype, .regtype_in => {
+                    if (n.func == .regtype_in) try value_module.regtypeNameCheck(ctx.session, first.text.slice());
                     if (types.typeByName(first.text.slice())) |data_type| return .{ .integer = types.typeOid(data_type) };
                     // A built-in name with type modifiers (`varchar(32)`):
                     // parseTypeString's type, without the typmod.

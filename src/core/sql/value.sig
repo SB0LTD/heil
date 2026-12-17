@@ -334,6 +334,44 @@ pub const SequenceHook = struct {
 pub const SequenceState = struct { last_value: i64, is_called: bool };
 
 /// The fields of composite type `oid` through the session's catalog hook.
+/// regtypein's hard failures (parseTypeString): a name of more
+/// than three dotted parts, a three-part name in another database,
+/// and numeric's type modifier count. PostgreSQL raises them even
+/// in a soft input check, so they carry their SQLSTATE on errors
+/// the check does not treat as soft.
+pub fn regtypeNameCheck(session: *const Session, text: []const u8) Error!void {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    const open = std.mem.indexOfScalar(u8, trimmed, '(') orelse trimmed.len;
+    const name = std.mem.trim(u8, trimmed[0..open], " \t\r\n");
+    var dots: usize = 0;
+    var first_dot: usize = 0;
+    var quoted = false;
+    for (name, 0..) |byte, index| {
+        if (byte == '"') quoted = !quoted;
+        if (byte == '.' and !quoted) {
+            if (dots == 0) first_dot = index;
+            dots += 1;
+        }
+    }
+    const report = session.report;
+    if (dots > 2) {
+        if (report) |r| _ = r.begin(error.InvalidName).message("improper qualified name (too many dotted names): {s}", .{name}).state("42601");
+        return error.InvalidName;
+    }
+    if (dots == 2 and !types.same(name[0..first_dot], session.database)) {
+        if (report) |r| _ = r.begin(error.UnsupportedStatement).message("cross-database references are not implemented: {s}", .{name});
+        return error.UnsupportedStatement;
+    }
+    if (open < trimmed.len and types.same(name, "numeric")) {
+        var commas: usize = 0;
+        for (trimmed[open..]) |byte| commas += @intFromBool(byte == ',');
+        if (commas > 1) {
+            if (report) |r| _ = r.begin(error.InvalidName).message("invalid NUMERIC type modifier", .{}).state("22023");
+            return error.InvalidName;
+        }
+    }
+}
+
 pub fn compositeLayout(session: *const Session, oid: u32) ?[]const u8 {
     if (session.sequences) |hook| if (hook.composite_layout) |layout| return layout(hook.ptr, oid);
     const composites = session.composites orelse return null;
@@ -1914,7 +1952,7 @@ pub fn Io(comptime config: types.Config) type {
                     region.used += printed.len;
                     break :blk .{ .text = V.Text.fromValueBytes(printed) };
                 },
-                .regtype => .{ .regtype = types.regtypeInput(input) catch |err| blk: {
+                .regtype => .{ .regtype = (if (regtypeNameCheck(session, input)) |_| types.regtypeInput(input) else |hard| hard) catch |err| blk: {
                     // A user type name through the catalog hook (composite lane).
                     if (err != error.UndefinedObject) return err;
                     const hook = session.sequences orelse return err;
