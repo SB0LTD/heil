@@ -12255,7 +12255,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// A FROM table: views, partitioned tables and inheritance parents
         /// were expanded before binding (Database.expandRelations).
         fn readableTable(context: *const Context, index: usize) Error!usize {
-            try context.session.restricted_relation_kinds.check(context.tables[index].relkind);
+            try restrictedRelation(context, index);
             switch (context.tables[index].relkind) {
                 // A partitioned table holds no rows of its own (FROM ONLY).
                 'r', 'm', 'p' => {},
@@ -12282,8 +12282,17 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn modifyingTable(context: *const Context, index: usize, routed: bool) Error!usize {
-            try context.session.restricted_relation_kinds.check(context.tables[index].relkind);
+            try restrictedRelation(context, index);
             return writableTable(context, index, routed);
+        }
+
+        /// restrict_nonsystem_relation_kind (55000): a view is named
+        /// (rewriteHandler.c), a foreign table is not.
+        fn restrictedRelation(context: *const Context, index: usize) Error!void {
+            context.session.restricted_relation_kinds.check(context.tables[index].relkind) catch |err| {
+                if (err == error.RestrictedNonSystemView) return fail(context, err).message("access to non-system view \"{s}\" is restricted", .{context.tables[index].name.slice()}).raise();
+                return err;
+            };
         }
 
         /// Visible table slots (every relation kind but sequences).

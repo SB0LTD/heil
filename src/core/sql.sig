@@ -1970,7 +1970,13 @@ pub fn Database(comptime config: Config) type {
                         else => {},
                     };
                     const found = catalog.findIn(namespace orelse continue, name.slice(), snap) orelse continue;
-                    if (executes_query) try session.restricted_relation_kinds.check(found.kind);
+                    if (executes_query) session.restricted_relation_kinds.check(found.kind) catch |err| {
+                        // rewriteHandler.c names the view (55000).
+                        if (err == error.RestrictedNonSystemView) {
+                            if (session.report) |report| _ = report.begin(err).message("access to non-system view \"{s}\" is restricted", .{tables[found.slot].name.slice()});
+                        }
+                        return err;
+                    };
                     // Items the statement names (not view or expansion texts).
                     const item_privileged = if (own) privileged else item_role == 0 or item_role == CO.bootstrap_role or db.catalog_objects.superuser(item_role, snap);
                     // A view definition is checked when it is used.
@@ -6328,7 +6334,7 @@ pub fn Database(comptime config: Config) type {
                 // restrict_nonsystem_relation_kind applies to writes through a
                 // view as well as reads (55000), before any INSTEAD OF trigger,
                 // rule or automatic rewrite runs.
-                try self.session.restricted_relation_kinds.check(self.tables[view].relkind);
+                try self.restrictedView(view);
                 if (explain != null) return error.UnsupportedStatement;
                 if (parsed.* == .merge) {
                     // matchLocks: non-SELECT rules refuse MERGE.
@@ -30060,6 +30066,15 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// restrict_nonsystem_relation_kind on a DML target view (55000,
+        /// rewriteHandler.c: the view is named).
+        fn restrictedView(self: *Self, view: usize) Error!void {
+            self.session.restricted_relation_kinds.check(self.tables[view].relkind) catch |err| {
+                if (err == error.RestrictedNonSystemView) return self.raiseWith(err).message("access to non-system view \"{s}\" is restricted", .{self.tables[view].name.slice()}).raise();
+                return err;
+            };
+        }
+
         /// RENAME, RENAME COLUMN or SET SCHEMA of a relation views read:
         /// PostgreSQL's views name it by OID, RamSQL's by text, so each
         /// view reading it stores ruleutils' text of its query written
@@ -44442,7 +44457,7 @@ pub fn Database(comptime config: Config) type {
             while (true) : (depth += 1) {
                 if (depth == config.tables) return error.StackDepthExceeded;
                 // Every view on the way to the base relation is restricted.
-                try self.session.restricted_relation_kinds.check(self.tables[view].relkind);
+                try self.restrictedView(view);
                 // Privileges on the view itself belong to the user.
                 if (!self.privilegedRole(snap)) {
                     if (rewritten.* == .merge) {
