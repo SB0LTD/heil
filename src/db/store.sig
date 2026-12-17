@@ -1773,17 +1773,20 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "quote_all_identifiers")) {
                     session.quote_all_identifiers = self.engine_session.values.quote_all_identifiers;
                 }
-                if (comptime has_engine_session and @hasField(Raw.SessionValues, "bytea_escape")) {
-                    const state = &self.engine_session;
-                    session.bytea_escape = if (state.values.findCustom(&state.custom_text, "bytea_output")) |index|
-                        std.ascii.eqlIgnoreCase(state.customValue(&state.values.custom[index]), "escape")
-                    else
-                        false;
-                }
+                if (comptime has_engine_session and @hasField(Raw.SessionValues, "bytea_escape")) session.bytea_escape = self.byteaEscape();
                 if (comptime has_engine_session and @hasField(Raw.SessionValues, "restricted_relation_kinds")) {
                     session.restricted_relation_kinds = self.engine_session.values.restricted_relation_kinds;
                 }
                 return session;
+            }
+
+            /// bytea_output = escape in this session (an engine custom
+            /// setting): output of both lanes formats bytea with it.
+            fn byteaEscape(self: *const Connection) bool {
+                if (comptime !has_engine_session) return false;
+                const state = &self.engine_session;
+                const index = state.values.findCustom(&state.custom_text, "bytea_output") orelse return false;
+                return std.ascii.eqlIgnoreCase(state.customValue(&state.values.custom[index]), "escape");
             }
 
             pub fn prepareDetachedRead(self: *const Connection, context: *Raw.ReadContext,
@@ -1879,6 +1882,10 @@ pub fn Store(comptime Raw: type) type {
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "extra_float_digits")) raw.session.extra_float_digits = self.settings.extra_float_digits;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "interval_style")) raw.session.interval_style = @enumFromInt(@intFromEnum(self.settings.interval_style));
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "date_style")) raw.session.date_style = .{ .style = @enumFromInt(@intFromEnum(self.settings.date_style)), .order = @enumFromInt(@intFromEnum(self.settings.date_order)) };
+                // Rows are formatted through this session after the
+                // statement (valueSession): without it a serialized read
+                // printed bytea in hex under bytea_output = escape.
+                if (comptime has_session and @hasField(@TypeOf(raw.session), "bytea_escape")) raw.session.bytea_escape = self.byteaEscape();
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "entropy")) raw.session.entropy = self.store.entropy;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "sleep")) raw.session.sleep = self.store.sleep;
                 if (comptime has_session and @hasField(@TypeOf(raw.session), "monotonic_clock")) raw.session.monotonic_clock = self.store.monotonic_clock;

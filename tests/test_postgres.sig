@@ -2648,6 +2648,37 @@ fn detachedSearchPath() !void {
     db.disconnect();
 }
 
+/// bytea_output = escape formats bytea in escape form on both lanes: the
+/// serialized lane (whose rows format through the database session after
+/// the statement) and a detached read (its own session copy).
+fn byteaOutputBothLanes() !void {
+    const store = &struct { var fixture: Store = undefined; }.fixture;
+        store.* = .{};
+    const db = &struct { var fixture: Store.Connection = undefined; }.fixture;
+        db.* = .{ .store = store, .id = 1 };
+    const session = &struct { var fixture: StoreSession = undefined; }.fixture;
+        session.* = .{};
+    const context = &struct { var fixture: Raw.ReadContext = undefined; }.fixture;
+        context.* = .{};
+    _ = try storeStartup(session, db, "");
+    _ = try storeQuery(session, db, "SET bytea_output = escape");
+    const bytea_query = "SELECT E'\\\\000ab'::bytea";
+    try check(std.mem.indexOf(u8, try storeQuery(session, db, bytea_query), "\\000ab") != null);
+    try check(db.detachedReadEligible());
+    context.session = db.detachedReadSession(&db.execution, null);
+    try check(context.session.bytea_escape);
+    try context.prepare(&store.database, bytea_query, .{ .csn = store.database.csn });
+    db.read_context = context;
+    db.running_statement = true;
+    const wire = try storeQuery(session, db, bytea_query);
+    db.read_context = null;
+    db.running_statement = false;
+    try check(std.mem.indexOf(u8, wire, "\\000ab") != null);
+    _ = try storeQuery(session, db, "SET bytea_output = hex");
+    try check(std.mem.indexOf(u8, try storeQuery(session, db, bytea_query), "\\x006162") != null);
+    db.disconnect();
+}
+
 fn postgresVersionProfiles() !void {
     for ([_]stores.PostgresVersion{ .pg16, .pg18 }) |profile_version| {
         const store = &struct { var fixture: Store = undefined; }.fixture;
@@ -2846,6 +2877,7 @@ pub fn main(init: std.process.Init) !void {
     try detachedCandidates();
     try detachedTransactionDescriptions();
     try detachedSearchPath();
+    try byteaOutputBothLanes();
     try postgresVersionProfiles();
     try detachedPrimaryKeys();
     try oversizedFrames();

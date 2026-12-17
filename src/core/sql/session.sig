@@ -91,10 +91,11 @@ pub fn Sessions(comptime config: types.Config) type {
         /// first schema after "$user" and pg_temp (current_schema of a
         /// detached read; the session's temporary schema and a "$user"
         /// schema keep the serialized path).
-        pub const PathClass = struct {
+        pub const PathClass = packed struct(u8) {
             simple: bool = true,
             public_on_path: bool = true,
             first: @import("value.sig").PathFirst = .public,
+            unused: u4 = 0,
 
             fn of(text: []const u8) PathClass {
                 var out: PathClass = .{ .public_on_path = false, .first = .none };
