@@ -448,7 +448,7 @@ pub fn canonical(guc: *const Guc, input: []const u8, out: *[96]u8) ValueError![]
             const value = if (guc.kind == .integer) @round(base) else base;
             if (!(value >= guc.min and value <= guc.max)) return error.OutOfRange;
             if (guc.kind == .integer) return formatInteger(@intFromFloat(value), guc.unit, out);
-            return std.fmt.bufPrint(out, "{d}{s}", .{ value, if (value > 0) unitName(guc.unit) else "" }) catch error.InvalidSettingValue;
+            return formatReal(value, guc.unit, out);
         },
     }
 }
@@ -563,6 +563,26 @@ pub fn rangeMessage(guc: *const Guc, input: []const u8, out: *[160]u8) []const u
             @as(i64, @intFromFloat(@round(std.math.clamp(value, -9.0e18, 9.0e18)))), space, unit, guc.name, @as(i64, @intFromFloat(guc.min)), space, unit, @as(i64, @intFromFloat(guc.max)), space, unit,
         }) catch "value is outside the valid range";
     return std.fmt.bufPrint(out, "{d}{s}{s} is outside the valid range for parameter \"{s}\" ({d}{s}{s} .. {d}{s}{s})", .{ value, space, unit, guc.name, guc.min, space, unit, guc.max, space, unit }) catch "value is outside the valid range";
+}
+
+/// ShowGUCOption of a real (convert_real_from_base_unit): the first unit,
+/// largest first, that leaves a whole number within 1e-8; else the
+/// smallest one.
+pub fn formatReal(value: f64, unit: Unit, out: *[96]u8) ValueError![]const u8 {
+    if (!(value > 0) or unit == .none or memoryUnit(unit)) return std.fmt.bufPrint(out, "{d}{s}", .{ value, if (value > 0) unitName(unit) else "" }) catch error.InvalidSettingValue;
+    const units = [_]struct { name: []const u8, ms: f64 }{
+        .{ .name = "d", .ms = 86400000 }, .{ .name = "h", .ms = 3600000 }, .{ .name = "min", .ms = 60000 }, .{ .name = "s", .ms = 1000 }, .{ .name = "ms", .ms = 1 }, .{ .name = "us", .ms = 0.001 },
+    };
+    const base = value * unitScale(unit);
+    var shown = base;
+    var name: []const u8 = "ms";
+    for (units) |entry| {
+        shown = base / entry.ms;
+        name = entry.name;
+        if (@abs(@round(shown) / shown - 1.0) <= 1e-8 and @abs(shown) < 9.0e15)
+            return std.fmt.bufPrint(out, "{d}{s}", .{ @as(i64, @intFromFloat(@round(shown))), name }) catch error.InvalidSettingValue;
+    }
+    return std.fmt.bufPrint(out, "{d}{s}", .{ shown, name }) catch error.InvalidSettingValue;
 }
 
 /// ShowGUCOption of an integer: the largest unit that divides it.

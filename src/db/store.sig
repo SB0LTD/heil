@@ -1608,7 +1608,7 @@ pub fn Store(comptime Raw: type) type {
             fn setParameter(self: *Connection, which: Parameter, local: bool, reset: bool, value: []const u8) !void {
                 if (readOnly(which)) return self.describedState(error.ObjectNotInPrerequisiteState, "55P02", "parameter \"{s}\" cannot be changed", .{canonical(which)});
                 self.applySet(which, local, reset, value) catch |err| return switch (err) {
-                    error.InvalidSettingValue => if (which == .datestyle) self.dateStyleFailure(value) else self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value }),
+                    error.InvalidSettingValue => if (which == .datestyle) self.dateStyleFailure(value) else self.invalidSetting(which, value),
                     else => err,
                 };
                 // check_application_name keeps NAMEDATALEN - 1 bytes.
@@ -2362,6 +2362,22 @@ pub fn Store(comptime Raw: type) type {
             }
 
             /// `described` with a DETAIL.
+            /// guc.c's invalid value, with an enum's visible values as HINT.
+            fn invalidSetting(self: *Connection, which: Parameter, value: []const u8) error{InvalidSettingValue} {
+                const options: []const u8 = switch (which) {
+                    .intervalstyle => "postgres, postgres_verbose, sql_standard, iso_8601",
+                    .xmloption => "content, document",
+                    .xmlbinary => "base64, hex",
+                    .client_min_messages => "debug5, debug4, debug3, debug2, debug1, log, notice, warning, error",
+                    else => "",
+                };
+                if (comptime @hasDecl(Raw, "raiseWith")) {
+                    const builder = self.raise(error.InvalidSettingValue).message("invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value });
+                    if (options.len != 0) _ = builder.hint("Available values: {s}.", .{options});
+                }
+                return error.InvalidSettingValue;
+            }
+
             fn describedDetail(self: *Connection, comptime err: anytype, comptime format: []const u8, args: anytype, comptime detail_format: []const u8, detail_args: anytype) @TypeOf(err) {
                 if (comptime @hasDecl(Raw, "raiseWith")) _ = self.raise(err).message(format, args).detail(detail_format, detail_args);
                 return err;
@@ -2626,7 +2642,7 @@ pub fn Store(comptime Raw: type) type {
             /// PostgreSQL's text for a store setting's failed assignment.
             fn settingFailure(self: *Connection, err: anyerror, which: Parameter, value: []const u8) anyerror {
                 if (err == error.InvalidSettingValue and which == .datestyle) return self.dateStyleFailure(value);
-                if (err == error.InvalidSettingValue) return self.described(error.InvalidSettingValue, "invalid value for parameter \"{s}\": \"{s}\"", .{ canonical(which), value });
+                if (err == error.InvalidSettingValue) return self.invalidSetting(which, value);
                 return err;
             }
 

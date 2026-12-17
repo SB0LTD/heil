@@ -854,6 +854,9 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         /// Bytes of a SCRAM client's startup packet kept in copy.sql until
         /// it authenticates (its settings then apply; RB-30).
         deferred_startup: usize = 0,
+        /// The result being described is a SELECT of no columns (a
+        /// RowDescription of zero fields, not NoData).
+        zero_column_rows: bool = false,
         failed: bool = false,
         waiting_for_command: bool = false,
         oversize_remaining: usize = 0,
@@ -2475,10 +2478,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return true;
         }
 
-        fn simpleResult(self: *Self, db: *DB, w: *Writer) !void {
+        fn simpleResult(self: *Self, db: *DB, w: *Writer, source: []const u8) !void {
             // PostgreSQL describes a query's rows before running it: the
             // notices it raised follow the RowDescription.
-            if (self.result.column_count == 0) return self.writeNotice(db, w);
+            if (!self.returnsRows(source)) return self.writeNotice(db, w);
+            self.zero_column_rows = true;
+            defer self.zero_column_rows = false;
             // Parse-time notices (identifier truncation) come first.
             if (comptime @hasDecl(DB, "takeParseNotice")) {
                 while (db.takeParseNotice()) |notice| try self.writeOneNotice(w, notice);
@@ -2580,7 +2585,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 if (!resuming) {
                     try self.executeRows(db, command_source);
                     self.discardProtocolState(null);
-                    try self.simpleResult(db, w);
+                    try self.simpleResult(db, w, command_source);
                     if (resultStreamActive(db)) self.result_response = .{ .kind = .batch };
                 }
                 if (self.result_response.kind == .batch) {
@@ -2675,7 +2680,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     } else {
                         try self.executeRows(db, source);
                         self.discardProtocolState(null);
-                        try self.simpleResult(db, w);
+                        try self.simpleResult(db, w, source);
                         if (resultStreamActive(db)) {
                             self.result_response = .{ .kind = .simple, .source_start = @intFromPtr(source.ptr) - @intFromPtr(query_text.ptr), .source_len = source.len };
                             if (!try self.resultBatch(db, w, &.{}, source)) return false;
@@ -2726,8 +2731,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             // binding (compaction may move `s`: read it after).
                             if (!self.heapEnsure(s.count)) return self.capacityError(.heap);
                             const source = self.statementSource(s);
+                            // Errors point into the statement's text.
+                            self.messageQuery(source, 0);
                             if (!utilityStatement(source)) try db.describeParameters(source, self.statementOids(s), self.heapTail()[0..s.count], &self.result);
-                            if (self.result.column_count != 0) try self.description(w, null) else try w.empty('n');
+                            self.zero_column_rows = self.returnsRows(source);
+                            defer self.zero_column_rows = false;
+                            if (self.zero_column_rows) try self.description(w, null) else try w.empty('n');
                         } else if (!nulls_fit) {
                             return self.capacityError(.heap);
                         } else if (@hasDecl(DB, "describe")) {
@@ -2756,8 +2765,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                             }
                         }
                         if (@hasDecl(DB, "describe")) {
+                            // Errors point into the statement's text, as far
+                            // as the portal's rendering keeps it.
+                            self.messageQuery(self.portalSource(p), 0);
+                            self.message_limit = p.shared;
                             try self.describeOnly(db, self.portalSource(p));
-                            if (self.result.column_count != 0) try self.description(w, p) else try w.empty('n');
+                            self.zero_column_rows = self.returnsRows(self.portalSource(p));
+                            defer self.zero_column_rows = false;
+                            if (self.zero_column_rows) try self.description(w, p) else try w.empty('n');
                         } else if (word(self.portalSource(p), "select")) {
                             try self.execute(db, self.portalSource(p));
                             try self.description(w, p);
@@ -4125,7 +4140,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             @memcpy(tail[0..source.len], source);
             const oids = oidView(tail[oid_at..][0 .. total * 4]);
             for (oids, 0..) |*oid, index| oid.* = if (index < count) read32(declared[4 * index ..][0..4]) else 0;
-            if (unknown) try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            if (unknown) {
+                // check_variable_parameters: a parameter the statement never
+                // names and the client left untyped has no type (42P18).
+                for (oids, 1..) |oid, n| {
+                    if (oid != 0 or referencesParameter(source, n)) continue;
+                    if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.IndeterminateDatatype).message("could not determine data type of parameter ${d}", .{n});
+                    return error.IndeterminateDatatype;
+                }
+                try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            }
             // StorePreparedStatement: a named statement shares PREPARE's
             // namespace (42P05) and shows in pg_prepared_statements.
             if (comptime @hasDecl(DB, "registerStatement")) {
@@ -4404,8 +4428,14 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             p.complete = true;
         }
 
+        /// The result is rows (a RowDescription, even with no columns: a
+        /// SELECT of an empty target list) rather than a command's tag.
+        fn returnsRows(self: *const Self, source: []const u8) bool {
+            return self.result.column_count != 0 or emptyTargetSelect(source);
+        }
+
         fn description(self: *Self, w: *Writer, portal_value: ?*const Portal) !void {
-            if (self.result.column_count == 0) {
+            if (self.result.column_count == 0 and !self.zero_column_rows) {
                 try w.empty('n');
                 return;
             }
@@ -5318,6 +5348,31 @@ fn scan(source: []const u8, values: ?[]const []const u8, w: ?*Writer, single: ?*
     }
     if (w) |out| try out.append(source[copied..]);
     return highest;
+}
+/// A SELECT with an empty target list (`SELECT;`, `SELECT FROM t`): its
+/// rows have no columns, still described by a RowDescription.
+fn emptyTargetSelect(source: []const u8) bool {
+    var tokenizer: sql.Tokenizer = .{ .source = source, .text_limit = source.len };
+    const first = tokenizer.next() catch return false;
+    if (first.kind == .end or !keyword(source[first.start..first.end], "select")) return false;
+    var next = tokenizer.next() catch return false;
+    if (keyword(source[next.start..next.end], "distinct") or keyword(source[next.start..next.end], "all")) next = tokenizer.next() catch return false;
+    if (next.kind == .end) return true;
+    const text = source[next.start..next.end];
+    if (equal(text, ";")) return true;
+    for ([_][]const u8{ "from", "where", "group", "having", "window", "union", "intersect", "except", "order", "limit", "offset", "fetch", "for" }) |follow| {
+        if (keyword(text, follow)) return true;
+    }
+    return false;
+}
+/// Whether the statement names parameter `$n`.
+fn referencesParameter(source: []const u8, n: usize) bool {
+    var tokenizer: sql.Tokenizer = .{ .source = source, .text_limit = source.len };
+    while (true) {
+        const token = tokenizer.next() catch return true;
+        if (token.kind == .end) return false;
+        if (token.kind == .parameter and token.integer > 0 and @as(usize, @intCast(token.integer)) == n) return true;
+    }
 }
 /// A byte that can continue a word, number, string or quoted identifier.
 fn tokenByte(c: u8) bool {

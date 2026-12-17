@@ -16081,10 +16081,10 @@ pub fn Database(comptime config: Config) type {
             if (!superuser) {
                 // CreateRole: SUPERUSER, then CREATEDB, REPLICATION and
                 // BYPASSRLS need the creator to hold them.
-                if (flags & CO.role_superuser != 0) return self.roleAttributeDenied("create role", "create roles with", "SUPERUSER");
-                if (flags & ~actor & CO.role_createdb != 0) return self.roleAttributeDenied("create role", "create roles with", "CREATEDB");
-                if (flags & ~actor & CO.role_replication != 0) return self.roleAttributeDenied("create role", "create roles with", "REPLICATION");
-                if (flags & ~actor & CO.role_bypassrls != 0) return self.roleAttributeDenied("create role", "create roles with", "BYPASSRLS");
+                if (flags & CO.role_superuser != 0) return self.roleAttributeDenied("create role", "create roles with the", "SUPERUSER");
+                if (flags & ~actor & CO.role_createdb != 0) return self.roleAttributeDenied("create role", "create roles with the", "CREATEDB");
+                if (flags & ~actor & CO.role_replication != 0) return self.roleAttributeDenied("create role", "create roles with the", "REPLICATION");
+                if (flags & ~actor & CO.role_bypassrls != 0) return self.roleAttributeDenied("create role", "create roles with the", "BYPASSRLS");
             }
             if (spec.sysid) self.notice(.notice).message("SYSID can no longer be specified", .{}).send();
             var role: O.Object = .{ .kind = .role, .flags = flags, .grant_flags = @bitCast(spec.connlimit) };
@@ -18160,13 +18160,23 @@ pub fn Database(comptime config: Config) type {
             }
             // Subqueries (and forms outside the plain deparser): ruleutils'
             // pg_get_expr text, as PostgreSQL stores the policy's tree.
-            const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false };
+            const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true };
             var buffer: [O.text_capacity]u8 = undefined;
             const length = (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, &buffer)) orelse return error.UnsupportedStatement;
             out.* = .{};
             if (length > out.bytes.len) return error.TextCapacity;
             @memcpy(out.bytes[0..length], buffer[0..length]);
             out.len = @intCast(length);
+        }
+
+        /// pg_get_expr of a stored policy expression: a text with queries
+        /// (stored with relations outside public qualified) deparsed again
+        /// against the reader's search path; others as stored.
+        fn policyDisplay(self: *const Self, scope: *const CatalogScope, table_slot: ?usize, text: []const u8, buffer: *[O.text_capacity]u8) Error![]const u8 {
+            const slot = table_slot orelse return text;
+            if (std.mem.indexOf(u8, text, "SELECT") == null) return text;
+            const length = (self.deparseExpression(scope, &self.tables[slot], text, ruleutils_types.BOOL, -1, false, false, buffer) catch return text) orelse return text;
+            return buffer[0..length];
         }
 
         /// The policy expressions a policy command allows (42601 otherwise).
@@ -21451,7 +21461,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_user, .pg_shadow, .pg_group => try self.objectRowsPgUser(snapshot, view, sink),
                 .pg_auth_members => try self.objectRowsPgAuthMembers(snapshot, view, sink),
                 .pg_db_role_setting => try self.objectRowsPgDbRoleSetting(snapshot, view, sink),
-                .pg_policy, .pg_policies => try self.objectRowsPgPolicy(snapshot, view, sink),
+                .pg_policy, .pg_policies => {},
                 .pg_description, .pg_shdescription => try self.objectRowsPgDescription(snapshot, view, sink),
                 .pg_foreign_data_wrapper => try self.objectRowsPgForeignDataWrapper(snapshot, view, sink),
                 .pg_foreign_server => try self.objectRowsPgForeignServer(snapshot, view, sink),
@@ -21620,11 +21630,13 @@ pub fn Database(comptime config: Config) type {
         /// .pg_policy, .pg_policies rows (split out of catalogObjectRows: in Debug every
         /// row literal has its own wide slot, and the 4 MiB stack gate runs
         /// catalog-row queries under deep expression frames).
-        noinline fn objectRowsPgPolicy(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
+        noinline fn objectRowsPgPolicy(self: *const Self, scope: *const CatalogScope, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             for (&self.catalog_objects.items) |*o| if (o.kind == .policy and O.visible(o, snapshot)) {
                 const command: CO.Command = @enumFromInt(@as(u8, @truncate(o.flags)));
-                const qual: Cell = if (o.flags & CO.policy_using != 0) try sinkTextCell(sink, o.usingText()) else .null_value;
-                const check: Cell = if (o.flags & CO.policy_check != 0) try sinkTextCell(sink, o.checkText()) else .null_value;
+                const owner_slot = self.visibleTableSlot(o.target, snapshot);
+                var buffer: [O.text_capacity]u8 = undefined;
+                const qual: Cell = if (o.flags & CO.policy_using != 0) try sinkTextCell(sink, try self.policyDisplay(scope, owner_slot, o.usingText(), &buffer)) else .null_value;
+                const check: Cell = if (o.flags & CO.policy_check != 0) try sinkTextCell(sink, try self.policyDisplay(scope, owner_slot, o.checkText(), &buffer)) else .null_value;
                 if (view == .pg_policy) {
                     const code: []const u8 = switch (command) {
                         .all => "*",
@@ -22959,6 +22971,7 @@ pub fn Database(comptime config: Config) type {
         /// pg_catalog first, then the search path's first holder.
         fn inScopePath(self: *const Self, scope: *const CatalogScope, namespace: u32, name: []const u8) bool {
             if (namespace == catalog_module.catalog_namespace) return true;
+            if (scope.stored_form) return namespace == catalog_module.public_namespace;
             if (self.catalog.findSystemView(null, name) != null) return false;
             var path: [relation_path_capacity]u32 = undefined;
             const count = self.scopePath(scope, true, &path);
@@ -23922,8 +23935,9 @@ pub fn Database(comptime config: Config) type {
                     return self.fillSchemaViewRows(session_values, snapshot, pool, view, sink);
                 },
                 // Built-in ACL defaults come from acldefault() and have no stored row.
+                .pg_policy, .pg_policies => self.objectRowsPgPolicy(&scope, snapshot, view, sink),
                 .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
-                .pg_db_role_setting, .pg_policy, .pg_policies, .pg_description, .pg_shdescription,
+                .pg_db_role_setting, .pg_description, .pg_shdescription,
                 .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel,
                 .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables,
                 => self.catalogObjectRows(session_values, snapshot, view, sink),
@@ -25604,6 +25618,10 @@ pub fn Database(comptime config: Config) type {
             /// session's path lists it (detached reads need a simple path
             /// and no temporary schema, Store.detachedIdentity).
             reader: bool,
+            /// A stored definition's text: a relation outside public (and
+            /// pg_catalog) is written qualified, as stored texts resolve
+            /// through public (ddl-alter); display deparses it again.
+            stored_form: bool = false,
         };
 
         fn writerScope(self: *const Self) CatalogScope {
@@ -32596,7 +32614,13 @@ pub fn Database(comptime config: Config) type {
             if (self.messages.active and self.messages.err == err) return err;
             return switch (err) {
                 error.UndefinedSetting => self.raiseWith(err).message("unrecognized configuration parameter \"{s}\"", .{name}).raise(),
-                error.InvalidSettingValue => self.raiseWith(err).message("invalid value for parameter \"{s}\": \"{s}\"", .{ name, value }).raise(),
+                error.InvalidSettingValue => invalid: {
+                    const builder = self.raiseWith(err).message("invalid value for parameter \"{s}\": \"{s}\"", .{ name, value });
+                    // parse_and_validate_value's enum hint (config_enum_get_options).
+                    var list: [256]u8 = undefined;
+                    const options = enumOptions(name, &list) orelse break :invalid builder.raise();
+                    break :invalid builder.hint("Available values: {s}.", .{options}).raise();
+                },
                 // A no-op parameter's value past its range (U-16).
                 error.NumericValueOutOfRange => range: {
                     var text: [160]u8 = undefined;
@@ -32605,6 +32629,34 @@ pub fn Database(comptime config: Config) type {
                 },
                 else => err,
             };
+        }
+
+        /// An enum parameter's visible values, ", "-separated.
+        fn enumOptions(name: []const u8, out: *[256]u8) ?[]const u8 {
+            const native = [_][2][]const u8{
+                .{ "IntervalStyle", "postgres, postgres_verbose, sql_standard, iso_8601" },
+                .{ "client_min_messages", "debug5, debug4, debug3, debug2, debug1, log, notice, warning, error" },
+                .{ "xmloption", "content, document" },
+                .{ "xmlbinary", "base64, hex" },
+                .{ "default_transaction_isolation", "serializable, repeatable read, read committed, read uncommitted" },
+                .{ "transaction_isolation", "serializable, repeatable read, read committed, read uncommitted" },
+            };
+            for (native) |entry| if (Sess.sameInsensitive(entry[0], name)) return entry[1];
+            const guc = guc_catalog.find(name) orelse return null;
+            if (guc.kind != .@"enum") return null;
+            var used: usize = 0;
+            var rest = guc.values;
+            while (rest.len != 0) {
+                const end = std.mem.indexOfScalar(u8, rest, ',') orelse rest.len;
+                const sep: []const u8 = if (used == 0) "" else ", ";
+                if (used + sep.len + end > out.len) return null;
+                @memcpy(out[used..][0..sep.len], sep);
+                used += sep.len;
+                @memcpy(out[used..][0..end], rest[0..end]);
+                used += end;
+                rest = if (end < rest.len) rest[end + 1 ..] else rest[rest.len..];
+            }
+            return out[0..used];
         }
 
         fn setSettingRaw(self: *Self, slot: ?u16, local: bool, name: []const u8, kind: SettingValueKind, value: []const u8) Error!void {
