@@ -13486,7 +13486,7 @@ pub fn Database(comptime config: Config) type {
             if (existing) |index| {
                 const old = &self.objects.routines[index];
                 if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("function \"{s}\" already exists with same argument types", .{name}).raise();
-                if (!self.ownsRoutine(old, snap)) return error.InsufficientPrivilege;
+                if (!self.ownsRoutine(old, snap)) return self.routineOwnerDenied(old);
                 if (old.kind != 'a') return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
                 if (old.return_oid != built.return_oid) {
                     var drop_text: [2 * type_text_bytes]u8 = undefined;
@@ -38192,7 +38192,7 @@ pub fn Database(comptime config: Config) type {
             if (existing) |index| {
                 if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("{s} \"{s}\" already exists with same argument types", .{ if (kind == 'p') "procedure" else "function", name }).raise();
                 const old = &self.objects.routines[index];
-                if (!self.ownsRoutine(old, snap)) return error.InsufficientPrivilege;
+                if (!self.ownsRoutine(old, snap)) return self.routineOwnerDenied(old);
                 if (old.kind != kind) return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
                 // PostgreSQL: the result type (OUT parameters included),
                 // input names and existing defaults stay (42P13).
@@ -38788,7 +38788,18 @@ pub fn Database(comptime config: Config) type {
         /// are 2BP01 unless CASCADE drops them.
         /// aclcheck_error for EXECUTE: `permission denied for function f`.
         fn routineDenied(self: *const Self, routine: *const RC.Routine) Error {
-            return self.denied("permission denied for {s} {s}", .{ if (routine.kind == 'p') "procedure" else "function", routine.name.slice() });
+            // An aggregate is OBJECT_AGGREGATE's "aggregate".
+            return self.denied("permission denied for {s} {s}", .{ if (routine.kind == 'p') "procedure" else if (routine.kind == 'a') "aggregate" else "function", routine.name.slice() });
+        }
+
+        /// aclcheck_error(ACLCHECK_NOT_OWNER) for a routine (42501).
+        noinline fn routineOwnerDenied(self: *const Self, routine: *const RC.Routine) Error {
+            const noun = switch (routine.kind) {
+                'p' => "procedure",
+                'a' => "aggregate",
+                else => "function",
+            };
+            return self.denied("must be owner of {s} {s}", .{ noun, routine.name.slice() });
         }
 
         fn ownsRoutine(self: *const Self, routine: *const RC.Routine, snap: Snapshot) bool {
@@ -39251,7 +39262,7 @@ pub fn Database(comptime config: Config) type {
                 var text: [2 * type_text_bytes]u8 = undefined;
                 return self.raiseWith(error.WrongObjectType).message("{s} is an aggregate function", .{self.procedureTextSpaced(routine, &text)}).hint("Use DROP AGGREGATE to drop aggregate functions.", .{}).raise();
             }
-            if (!self.ownsRoutine(routine, snap)) return error.InsufficientPrivilege;
+            if (!self.ownsRoutine(routine, snap)) return self.routineOwnerDenied(routine);
             try self.dropRoutineOperators(slot, routine, drop.cascade, snap);
             try self.routineBaseTypes(routine, drop.cascade, snap);
             for (self.objects.triggers[0..self.objects.triggers_end], 0..) |*trigger, position| {
