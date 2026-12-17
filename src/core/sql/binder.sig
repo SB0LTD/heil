@@ -8522,6 +8522,9 @@ pub fn Binder(comptime config: types.Config) type {
             const start = context.pool.len;
             const id = try P.parseExpression(sub.source, context.pool);
             if (row_table != null) try generatedSubqueries(&sub, id);
+            // A column DEFAULT at CREATE / ALTER (transformExpr with
+            // EXPR_KIND_COLUMN_DEFAULT), positioned in the statement.
+            if (row_table == null and source_owner == -1) try defaultExpressionWalk(context, &sub, id, std.mem.indexOf(u8, context.source, sub.source));
             const scope: Scope = if (row_table) |table| tableScope(&sub, table) else .{};
             try typeExpr(&sub, &scope, id);
             const assigned = try assignment(&sub, id, column);
@@ -8536,6 +8539,40 @@ pub fn Binder(comptime config: types.Config) type {
             }
             markStoredSources(&sub, assigned, source_owner);
             return assigned;
+        }
+
+        /// What a DEFAULT expression may not contain, in transformExpr's
+        /// order: a column reference or subquery as it is met, an
+        /// aggregate, window or set-returning call after its arguments.
+        /// `sub` parsed the expression text, which starts at `base` in the
+        /// statement when it is found there.
+        fn defaultExpressionWalk(context: *const Context, sub: *const Context, id: u16, base: ?usize) Error!void {
+            if (id == none) return;
+            const n = sub.node(id);
+            const Raise = struct {
+                fn at(c: *const Context, b: ?usize, err: Error, offset: usize, comptime text: []const u8) Error {
+                    return (if (b) |start| failAt(c, err, start + offset) else fail(c, err)).message(text, .{}).raise();
+                }
+            };
+            switch (n.kind) {
+                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement).message("cannot use subquery in DEFAULT expression", .{}).raise(),
+                .column => return Raise.at(context, base, error.InvalidColumnReference, identStart(if (n.qualifier.len != 0) n.qualifier else n.name), "cannot use column reference in DEFAULT expression"),
+                else => {},
+            }
+            try defaultExpressionWalk(context, sub, n.a, base);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = sub.node(item).next) try defaultExpressionWalk(context, sub, item, base);
+            } else try defaultExpressionWalk(context, sub, n.b, base);
+            try defaultExpressionWalk(context, sub, n.c, base);
+            const call = n.kind == .aggregate or n.kind == .function;
+            if (!call or n.name.len == 0) return;
+            const name = toName(sub, n.name);
+            if (n.window != none) return Raise.at(context, base, error.WindowingError, callStart(n), "window functions are not allowed in DEFAULT expressions");
+            if (n.kind == .aggregate or P.builtinAggregateName(name.slice()))
+                return Raise.at(context, base, error.GroupingError, callStart(n), "aggregate functions are not allowed in DEFAULT expressions");
+            if (setReturningName(name.slice()))
+                return Raise.at(context, base, error.UnsupportedStatement, callStart(n), "set-returning functions are not allowed in DEFAULT expressions");
         }
 
         fn markStoredSources(context: *const Context, id: u16, owner: i64) void {
