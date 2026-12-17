@@ -15227,6 +15227,25 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!types.same(rel.name.slice(), wanted.slice())) continue;
                     return bindWholeRow(context, scope, n, s, level, index);
                 }
+                // `alias.*` of JOIN ... USING (...) AS alias: a row of the
+                // merged columns.
+                for (s.rels[s.rel_first..s.rel_count], s.rel_first..) |*rel, index| {
+                    if (rel.using_alias.len == 0 or !types.same(toName(context, rel.using_alias).slice(), wanted.slice())) continue;
+                    var head: u16 = none;
+                    var last: u16 = none;
+                    for (s.using[0..s.using_count]) |*entry| {
+                        if (entry.item != index) continue;
+                        const id = try context.pool.add(.{ .kind = .column });
+                        try bindUsing(context, scope, context.node(id), s, level, entry);
+                        if (last == none) head = id else context.node(last).next = id;
+                        last = id;
+                    }
+                    if (head == none) return error.TableNotFound;
+                    const next = n.next;
+                    const name = n.name;
+                    n.* = .{ .kind = .row_constructor, .b = head, .next = next, .name = name };
+                    return bindRecordValue(context, scope, nodeIndex(context, n));
+                }
             }
             // `new.*` / `v.*` of a routine variable in an expression: a row
             // of its fields (round 2, routines lane).
@@ -17126,6 +17145,12 @@ pub fn Binder(comptime config: types.Config) type {
                 var exempt = context.*;
                 exempt.column_reads = null;
                 exempt.star_exempt = none;
+                // UPDATE FROM / DELETE USING items (bindSources): every
+                // item's own columns in order, USING joins unmerged.
+                if (target.expr == none and scope.using_count != 0) {
+                    for (scope.rels[0..scope.rel_count], 0..) |*rel, index| try starColumns(&exempt, scope, p, index, rel, false);
+                    return;
+                }
                 return expandStarColumns(&exempt, scope, q, p, target);
             }
             return expandStarColumns(context, scope, q, p, target);
