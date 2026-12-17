@@ -208,6 +208,9 @@ pub const LargeObjectFileHook = struct {
     call: *const fn (ptr: *anyopaque, operation: @import("large_object_file.sig").Operation, oid: u32, path: []const u8) Error!u32,
 };
 
+pub const VisibleKind = enum { opfamily, opclass, operator, conversion, ts_config, ts_dict, ts_parser, ts_template, statistics_obj, collation };
+pub const SizeKind = enum { relation, table, indexes, total };
+
 pub const SequenceHook = struct {
     large_object_file: ?LargeObjectFileHook = null,
     large_object_truncate: ?*const fn (ptr: *anyopaque, fd: i32, length: i64) Error!i32 = null,
@@ -233,6 +236,12 @@ pub const SequenceHook = struct {
     function_visible: ?*const fn (ptr: *anyopaque, oid: u32) ?bool = null,
     /// pg_type_is_visible (B11 wave 6, catalog lane).
     type_visible: ?*const fn (ptr: *anyopaque, oid: u32) ?bool = null,
+    /// pg_{opfamily,opclass,operator,conversion,ts_*,statistics_obj,
+    /// collation}_is_visible: `kind` is VisibleKind (null: no such object).
+    object_visible: ?*const fn (ptr: *anyopaque, kind: VisibleKind, oid: u32) ?bool = null,
+    /// pg_relation_size / pg_table_size / pg_indexes_size /
+    /// pg_total_relation_size in bytes (null: no such relation).
+    relation_size: ?*const fn (ptr: *anyopaque, kind: SizeKind, oid: u32) ?i64 = null,
     /// Index definition or one index attribute in the owning snapshot.
     index_definition: ?*const fn (ptr: *anyopaque, oid: u32, column: i32, pretty: bool, out: []u8) Error!?usize = null,
     constraint_definition: ?*const fn (ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize = null,

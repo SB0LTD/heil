@@ -174,6 +174,13 @@ pub fn Mvcc(comptime config: types.Config) type {
             copy_table: ?u32 = null,
             copy_snap: storage.Snapshot = .{ .csn = 0 },
             copy_rows: usize = 0,
+            /// The COPY FROM passed CopyFrom's checks and BEFORE STATEMENT
+            /// triggers (run with its first row, after CopyInResponse),
+            /// and the rows ON_ERROR IGNORE skipped.
+            copy_started: bool = false,
+            copy_skipped: u64 = 0,
+            copy_freeze: bool = false,
+            copy_silent: bool = false,
             /// A deferred constraint skipped a check: COMMIT (or SET
             /// CONSTRAINTS ... IMMEDIATE) re-checks this transaction's rows.
             deferred_checks: bool = false,

@@ -273,6 +273,10 @@ pub const StatementOptions = struct {
     /// The statement runs in an implicit (autocommit) transaction: LOCK
     /// TABLE and DECLARE without WITH HOLD are 25P01 there.
     implicit: bool = false,
+    /// The first statement of an extended-protocol implicit group (before
+    /// PostgreSQL's XACT_FLAGS_PIPELINING): no transaction block for
+    /// PreventInTransactionBlock / RequireTransactionBlock, as `implicit`.
+    outside_block: bool = false,
     /// The caller runs the statement non-atomically (PostgreSQL's top-level
     /// CALL / DO outside a transaction block, B11 wave 5 proc-tx): a
     /// procedure's COMMIT / ROLLBACK ends the transaction through it in the
@@ -3509,6 +3513,9 @@ pub fn Database(comptime config: Config) type {
         /// A startup option is being applied (backend-context parameters).
         setting_startup: bool = false,
         statement_implicit: bool = false,
+        /// statement_implicit, or the first statement of an extended group
+        /// (StatementOptions.outside_block): no transaction block.
+        statement_outside_block: bool = false,
         /// Settings before the running statement's first set_config (a
         /// failed statement restores them).
         statement_settings: Sess.Values = .{},
@@ -5750,6 +5757,7 @@ pub fn Database(comptime config: Config) type {
                 tx.sub_len += 1;
             }
             self.statement_implicit = options.implicit;
+            self.statement_outside_block = options.implicit or options.outside_block;
             self.statement_control = options.transaction_control;
             self.call_commits = 0;
             self.routine_atomic = 0;
@@ -5914,8 +5922,8 @@ pub fn Database(comptime config: Config) type {
             // (under their stronger lock) and, as PostgreSQL, never run
             // inside a transaction block (25001).
             switch (parsed.*) {
-                .create_index => |*create| if (create.concurrently and !self.statement_implicit) return error.ActiveSqlTransaction,
-                .drop_index => |*drop| if (drop.concurrently and !self.statement_implicit) return error.ActiveSqlTransaction,
+                .create_index => |*create| if (create.concurrently and !self.statement_outside_block) return error.ActiveSqlTransaction,
+                .drop_index => |*drop| if (drop.concurrently and !self.statement_outside_block) return error.ActiveSqlTransaction,
                 else => {},
             }
             var statement_copy: A.Statement = undefined;
@@ -19383,6 +19391,147 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// The *_is_visible tests of the lane catalogs (OpfamilyIsVisible,
+        /// OpclassIsVisible, ConversionIsVisible, TSConfigIsVisible ...):
+        /// built-in objects live in pg_catalog; a user object is visible
+        /// when its schema is on the path and no earlier schema holds an
+        /// object of the same kind and name (for operator classes and
+        /// families: of the same access method).
+        fn objectVisible(ptr: *anyopaque, kind: value_module.VisibleKind, oid: u32) ?bool {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const ops = @import("sql/index_operator_catalog.sig");
+            switch (kind) {
+                .opfamily => for (ops.btree_families) |family| if (family.oid == oid) return true,
+                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (class.oid == oid) return true,
+                .operator => {
+                    for (operator_catalog.operators) |op| if (op.oid == oid) return true;
+                    return null;
+                },
+                .ts_config => if (oid == catalog_module.simple_configuration.oid) return true,
+                .ts_dict => if (oid == catalog_module.simple_dictionary.oid) return true,
+                .ts_parser => if (oid == catalog_module.text_parser.oid) return true,
+                .ts_template => if (oid == catalog_module.simple_template.oid) return true,
+                .collation => for (collation.oids) |builtin| if (builtin == oid) return true,
+                .conversion, .statistics_obj => {},
+            }
+            const object_kind: CO.Kind = switch (kind) {
+                .opfamily => .opfamily,
+                .opclass => .opclass,
+                .conversion => .conversion,
+                .ts_config => .ts_config,
+                .ts_dict => .ts_dict,
+                .ts_parser => .ts_parser,
+                .ts_template => .ts_template,
+                .statistics_obj => .statistics,
+                .collation => .collation,
+                .operator => unreachable,
+            };
+            const index = self.catalog_objects.byOid(object_kind, oid, self.seq_snap) orelse return null;
+            const object = &self.catalog_objects.items[index];
+            var path: [routine_path_capacity]u32 = undefined;
+            const count = self.routinePath(self.seq_snap, &path);
+            for (path[0..count]) |namespace| {
+                if (namespace == object.target) return true;
+                for (&self.catalog_objects.items) |*other| {
+                    if (other.kind != object_kind or other.target != namespace or !O.visible(other, self.seq_snap)) continue;
+                    if ((object_kind == .opfamily or object_kind == .opclass) and other.grantee != object.grantee) continue;
+                    if (types.same(other.name.slice(), object.name.slice())) return false;
+                }
+                // A built-in of that name in pg_catalog hides it too.
+                if (namespace == catalog_module.catalog_namespace and builtinObjectNamed(kind, object.name.slice())) return false;
+            }
+            return false;
+        }
+
+        fn builtinObjectNamed(kind: value_module.VisibleKind, name: []const u8) bool {
+            const ops = @import("sql/index_operator_catalog.sig");
+            switch (kind) {
+                .opfamily => for (ops.btree_families) |family| if (types.same(family.name, name)) return true,
+                .opclass => for (ops.btree_families) |family| for (family.classes) |class| if (types.same(class.name, name)) return true,
+                .ts_config => return types.same(catalog_module.simple_configuration.name, name),
+                .ts_dict => return types.same(catalog_module.simple_dictionary.name, name),
+                .ts_parser => return types.same(catalog_module.text_parser.name, name),
+                .ts_template => return types.same(catalog_module.simple_template.name, name),
+                .collation => for (collation.names) |builtin| if (types.same(builtin, name)) return true,
+                else => {},
+            }
+            return false;
+        }
+
+        /// PostgreSQL's block size: relation sizes are whole blocks.
+        const size_block: i64 = 8192;
+
+        fn sizeBlocks(bytes: u64) i64 {
+            const blocks = (bytes + @as(u64, size_block) - 1) / @as(u64, size_block);
+            return @as(i64, @intCast(blocks)) * size_block;
+        }
+
+        /// A stored column's bytes in a heap tuple: the type's fixed
+        /// length, 16 for variable-length values.
+        fn columnBytes(data_type: DataType) u64 {
+            return switch (data_type) {
+                .boolean, .pg_internal_char => 1,
+                .smallint => 2,
+                .integer32, .oid, .real, .date, .xid, .regproc, .regtype => 4,
+                .integer, .double, .timestamp, .timestamptz, .time, .money, .pg_lsn, .xid8, .macaddr8 => 8,
+                .timetz => 12,
+                .uuid, .interval, .point => 16,
+                else => 16,
+            };
+        }
+
+        /// pg_relation_size and friends, from RamSQL's storage in
+        /// PostgreSQL's 8192-byte blocks: a table's main fork is its
+        /// stored row versions (live and not yet vacuumed) times the
+        /// heap tuple width (24-byte header, 4-byte line pointer, the
+        /// columns' bytes); an index is its metapage plus one entry per
+        /// live row (8-byte tuple header and pointer plus 8 bytes a key
+        /// column). Views and partitioned tables have no storage (0); a
+        /// sequence is one block.
+        fn relationSize(ptr: *anyopaque, kind: value_module.SizeKind, oid: u32) ?i64 {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(self.seq_snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') {
+                    if (self.seqs[found.slot].oid == oid) return if (kind == .indexes) 0 else size_block;
+                    continue;
+                }
+                const table = &self.tables[found.slot];
+                const stored = table.relkind == 'r' or table.relkind == 'm';
+                const rows: u64 = if (stored) S.liveRows(table) else 0;
+                if (table.oid == oid) {
+                    var heap: i64 = 0;
+                    if (stored) {
+                        var width: u64 = 28;
+                        for (table.columns[0..table.column_count]) |*column| width += columnBytes(column.data_type);
+                        heap = sizeBlocks(@as(u64, table.version_used) * width);
+                    }
+                    var indexes: i64 = 0;
+                    var entries = IndexEntries.init(table);
+                    while (entries.next()) |entry| indexes += if (stored) indexSize(rows, entry.keys.len) else 0;
+                    return switch (kind) {
+                        .relation, .table => heap,
+                        .indexes => indexes,
+                        .total => heap + indexes,
+                    };
+                }
+                var entries = IndexEntries.init(table);
+                while (entries.next()) |entry| {
+                    if (entry.oid != oid) continue;
+                    return switch (kind) {
+                        .relation, .table, .total => if (stored) indexSize(rows, entry.keys.len) else 0,
+                        .indexes => 0,
+                    };
+                }
+            }
+            return null;
+        }
+
+        fn indexSize(rows: u64, keys: usize) i64 {
+            return size_block + sizeBlocks(rows * (16 + 8 * @as(u64, keys)));
+        }
+
         fn relationPublishable(ptr: *anyopaque, oid: u32) ?bool {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             if (self.visibleTableSlot(oid, self.seq_snap)) |index| return CO.publicationRelationKind(self.tables[index].relkind);
@@ -25749,9 +25898,26 @@ pub fn Database(comptime config: Config) type {
             quote: u8 = '"',
             escape: u8 = '"',
             header: ast.CopyHeader = .off,
+            /// DEFAULT 'marker' (COPY FROM): a field equal to it (unquoted,
+            /// unescaped) takes its column's default.
+            default_bytes: [64]u8 = @splat(0),
+            default_len: usize = 0,
+            has_default: bool = false,
+            on_error_ignore: bool = false,
+            verbosity: ast.CopyVerbosity = .default,
+            /// REJECT_LIMIT (0: none).
+            reject_limit: i64 = 0,
+            freeze: bool = false,
+            /// The file's encoding (catalog.encoding_names; UTF8 unless
+            /// ENCODING names another).
+            encoding: u8 = 6,
 
             pub fn nullString(self: *const CopyOptions) []const u8 {
                 return self.null_bytes[0..self.null_len];
+            }
+
+            pub fn defaultString(self: *const CopyOptions) ?[]const u8 {
+                return if (self.has_default) self.default_bytes[0..self.default_len] else null;
             }
         };
 
@@ -25779,6 +25945,8 @@ pub fn Database(comptime config: Config) type {
             typmods: [config.columns]i32 = @splat(-1),
             select_len: usize = 0,
             force_quote: CopyForceQuote = .none,
+            /// The target table (COPY FROM's error context lines).
+            table: Name = .{},
             /// FROM 'file' / TO 'file': the server reads or writes the
             /// file (copyFileOpen) instead of the client's copy stream.
             file: bool = false,
@@ -25913,24 +26081,38 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        /// PostgreSQL ProcessCopyOptions (PostgreSQL 16 SQLSTATEs): binary
-        /// with DELIMITER/NULL 42601; non-single-byte DELIMITER/QUOTE/ESCAPE,
-        /// QUOTE/ESCAPE outside CSV, HEADER in binary and HEADER MATCH in
-        /// COPY TO 0A000; newline delimiters/NULL, a text delimiter from
-        /// `\.a-z0-9`, delimiter = quote and delimiter or quote inside NULL
-        /// 22023. NULL longer than 64 bytes is TextCapacity (54000).
-        fn copyOptions(copy: *const A.Copy) Error!CopyOptions {
+        /// PostgreSQL ProcessCopyOptions: the first error of its option
+        /// loop the parser recorded, then the checks of the combination in
+        /// PostgreSQL's order, with its messages and SQLSTATEs.
+        fn copyOptions(self: *Self, copy: *const A.Copy) Error!CopyOptions {
             const given = &copy.options;
-            const direction = copy.direction;
+            const from = copy.direction == .from;
+            const at: usize = if (given.bad_at != 0) given.bad_at - 1 else 0;
+            const value = given.bad_value.slice();
+            switch (given.bad) {
+                .none => {},
+                .conflict => return self.raiseWith(error.Syntax).message("conflicting or redundant options", .{}).position(at).raise(),
+                .format => return self.raiseWith(error.InvalidParameterValue).message("COPY format \"{s}\" not recognized", .{value}).position(at).raise(),
+                .header_value => return self.raiseWith(error.Syntax).message("{s} requires a Boolean value or \"match\"", .{value}).raise(),
+                .header_match_to => return self.raiseWith(error.UnsupportedStatement).message("cannot use \"{s}\" with HEADER in COPY TO", .{value}).raise(),
+                .on_error_to => return self.raiseWith(error.InvalidParameterValue).message("COPY ON_ERROR cannot be used with COPY TO", .{}).position(at).raise(),
+                .on_error_value => return self.raiseWith(error.InvalidParameterValue).message("COPY ON_ERROR \"{s}\" not recognized", .{value}).position(at).raise(),
+                .verbosity_value => return self.raiseWith(error.InvalidParameterValue).message("COPY LOG_VERBOSITY \"{s}\" not recognized", .{value}).position(at).raise(),
+                .unknown_option => return self.raiseWith(error.Syntax).message("option \"{s}\" not recognized", .{value}).position(at).raise(),
+                .column_list => return self.raiseWith(error.InvalidParameterValue).message("argument to option \"{s}\" must be a list of column names", .{value}).position(at).raise(),
+                .needs_parameter => return self.raiseWith(error.Syntax).message("{s} requires a parameter", .{value}).raise(),
+                .needs_boolean => return self.raiseWith(error.Syntax).message("{s} requires a Boolean value", .{value}).raise(),
+                .encoding => return self.raiseWith(error.InvalidParameterValue).message("argument to option \"{s}\" must be a valid encoding name", .{value}).position(at).raise(),
+                .reject_limit_numeric => return self.raiseWith(error.Syntax).message("{s} requires a numeric value", .{value}).raise(),
+                .reject_limit_value => return self.raiseWith(error.InvalidParameterValue).message("REJECT_LIMIT ({s}) must be greater than zero", .{value}).raise(),
+            }
             const binary = given.format == .binary;
             const csv = given.format == .csv;
-            if (binary and given.delimiter.set) return error.Syntax;
-            if (binary and given.null_string.set) return error.Syntax;
-            var out: CopyOptions = .{ .format = given.format, .header = given.header };
-            if (given.delimiter.set) {
-                if (given.delimiter.len != 1) return error.UnsupportedStatement;
-                out.delimiter = given.delimiter.bytes[0];
-            } else out.delimiter = if (csv) ',' else '\t';
+            if (binary and given.delimiter.set) return self.raiseWith(error.Syntax).message("cannot specify DELIMITER in BINARY mode", .{}).raise();
+            if (binary and given.null_string.set) return self.raiseWith(error.Syntax).message("cannot specify NULL in BINARY mode", .{}).raise();
+            if (binary and given.default_string.set) return self.raiseWith(error.Syntax).message("cannot specify DEFAULT in BINARY mode", .{}).raise();
+            var out: CopyOptions = .{ .format = given.format, .header = given.header, .freeze = given.freeze };
+            const delimiter: []const u8 = if (given.delimiter.set) given.delimiter.slice() else if (csv) "," else "\t";
             if (given.null_string.set) {
                 if (given.null_string.len > out.null_bytes.len) return error.TextCapacity;
                 out.null_len = given.null_string.len;
@@ -25939,42 +26121,102 @@ pub fn Database(comptime config: Config) type {
                 out.null_len = 2;
                 @memcpy(out.null_bytes[0..2], "\\N");
             }
+            const quote: []const u8 = if (given.quote.set) given.quote.slice() else "\"";
+            const escape: []const u8 = if (given.escape.set) given.escape.slice() else quote;
+            if (given.delimiter.len != 1 and given.delimiter.set) return self.raiseWith(error.UnsupportedStatement).message("COPY delimiter must be a single one-byte character", .{}).raise();
+            out.delimiter = delimiter[0];
             const null_text = out.nullString();
-            if (out.delimiter == '\r' or out.delimiter == '\n') return error.InvalidParameterValue;
-            for (null_text) |byte| if (byte == '\r' or byte == '\n') return error.InvalidParameterValue;
-            if (!csv) {
-                for ("\\.abcdefghijklmnopqrstuvwxyz0123456789") |byte| if (out.delimiter == byte) return error.InvalidParameterValue;
+            if (std.mem.indexOfAny(u8, delimiter, "\r\n") != null) return self.raiseWith(error.InvalidParameterValue).message("COPY delimiter cannot be newline or carriage return", .{}).raise();
+            if (std.mem.indexOfAny(u8, null_text, "\r\n") != null) return self.raiseWith(error.InvalidParameterValue).message("COPY null representation cannot use newline or carriage return", .{}).raise();
+            if (given.default_string.set) {
+                if (given.default_string.len > out.default_bytes.len) return error.TextCapacity;
+                out.default_len = given.default_string.len;
+                @memcpy(out.default_bytes[0..out.default_len], given.default_string.bytes[0..out.default_len]);
+                out.has_default = true;
+                if (std.mem.indexOfAny(u8, out.default_bytes[0..out.default_len], "\r\n") != null) return self.raiseWith(error.InvalidParameterValue).message("COPY default representation cannot use newline or carriage return", .{}).raise();
             }
-            if (binary and given.header != .off) return error.UnsupportedStatement;
-            if (given.header == .match and direction == .to) return error.UnsupportedStatement;
-            if (!csv and given.quote.set) return error.UnsupportedStatement;
-            if (csv) {
-                if (given.quote.set) {
-                    if (given.quote.len != 1) return error.UnsupportedStatement;
-                    out.quote = given.quote.bytes[0];
-                }
-                if (out.delimiter == out.quote) return error.InvalidParameterValue;
+            if (!csv and std.mem.indexOfScalar(u8, "\\.abcdefghijklmnopqrstuvwxyz0123456789", out.delimiter) != null)
+                return self.raiseWith(error.InvalidParameterValue).message("COPY delimiter cannot be \"{s}\"", .{delimiter}).raise();
+            if (binary and given.header != .off) return self.raiseWith(error.UnsupportedStatement).message("cannot specify HEADER in BINARY mode", .{}).raise();
+            if (!csv and given.quote.set) return self.raiseWith(error.UnsupportedStatement).message("COPY QUOTE requires CSV mode", .{}).raise();
+            if (csv and quote.len != 1) return self.raiseWith(error.UnsupportedStatement).message("COPY quote must be a single one-byte character", .{}).raise();
+            if (csv) out.quote = quote[0];
+            if (csv and out.delimiter == out.quote) return self.raiseWith(error.InvalidParameterValue).message("COPY delimiter and quote must be different", .{}).raise();
+            if (!csv and given.escape.set) return self.raiseWith(error.UnsupportedStatement).message("COPY ESCAPE requires CSV mode", .{}).raise();
+            if (csv and escape.len != 1) return self.raiseWith(error.UnsupportedStatement).message("COPY escape must be a single one-byte character", .{}).raise();
+            out.escape = if (csv) escape[0] else out.quote;
+            const force_quote = copy.force_quote_all or copy.force_quote_columns.len != 0;
+            if (!csv and force_quote) return self.raiseWith(error.UnsupportedStatement).message("COPY FORCE_QUOTE requires CSV mode", .{}).raise();
+            if (force_quote and from) return self.raiseWith(error.UnsupportedStatement).message("COPY FORCE_QUOTE cannot be used with COPY FROM", .{}).raise();
+            const force_not_null = given.force_not_null_all or copy.force_not_null_columns.len != 0;
+            if (!csv and force_not_null) return self.raiseWith(error.UnsupportedStatement).message("COPY FORCE_NOT_NULL requires CSV mode", .{}).raise();
+            if (force_not_null and !from) return self.raiseWith(error.InvalidParameterValue).message("COPY FORCE_NOT_NULL cannot be used with COPY TO", .{}).raise();
+            const force_null = given.force_null_all or copy.force_null_columns.len != 0;
+            if (!csv and force_null) return self.raiseWith(error.UnsupportedStatement).message("COPY FORCE_NULL requires CSV mode", .{}).raise();
+            if (force_null and !from) return self.raiseWith(error.InvalidParameterValue).message("COPY FORCE_NULL cannot be used with COPY TO", .{}).raise();
+            if (std.mem.indexOfScalar(u8, null_text, out.delimiter) != null) return self.raiseWith(error.InvalidParameterValue).message("COPY delimiter character must not appear in the NULL specification", .{}).raise();
+            if (csv and std.mem.indexOfScalar(u8, null_text, out.quote) != null) return self.raiseWith(error.InvalidParameterValue).message("CSV quote character must not appear in the NULL specification", .{}).raise();
+            if (given.freeze and !from) return self.raiseWith(error.InvalidParameterValue).message("COPY FREEZE cannot be used with COPY TO", .{}).raise();
+            if (out.defaultString()) |marker| {
+                if (!from) return self.raiseWith(error.UnsupportedStatement).message("COPY DEFAULT cannot be used with COPY TO", .{}).raise();
+                if (std.mem.indexOfScalar(u8, marker, out.delimiter) != null) return self.raiseWith(error.UnsupportedStatement).message("COPY delimiter character must not appear in the DEFAULT specification", .{}).raise();
+                if (csv and std.mem.indexOfScalar(u8, marker, out.quote) != null) return self.raiseWith(error.UnsupportedStatement).message("CSV quote character must not appear in the DEFAULT specification", .{}).raise();
+                if (std.mem.eql(u8, marker, null_text)) return self.raiseWith(error.UnsupportedStatement).message("NULL specification and DEFAULT specification cannot be the same", .{}).raise();
             }
-            if (!csv and given.escape.set) return error.UnsupportedStatement;
-            if (csv) {
-                out.escape = out.quote;
-                if (given.escape.set) {
-                    if (given.escape.len != 1) return error.UnsupportedStatement;
-                    out.escape = given.escape.bytes[0];
-                }
-            }
-            if ((copy.force_quote_all or copy.force_quote_columns.len != 0) and (!csv or direction != .to)) return error.UnsupportedStatement;
-            for (null_text) |byte| if (byte == out.delimiter) return error.InvalidParameterValue;
-            if (csv) for (null_text) |byte| if (byte == out.quote) return error.InvalidParameterValue;
+            out.on_error_ignore = given.on_error == .ignore;
+            if (binary and out.on_error_ignore) return self.raiseWith(error.Syntax).message("only ON_ERROR STOP is allowed in BINARY mode", .{}).raise();
+            if (given.reject_limit_set and given.on_error != .ignore) return self.raiseWith(error.InvalidParameterValue).message("COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE", .{}).raise();
+            out.reject_limit = if (given.reject_limit_set) given.reject_limit else 0;
+            out.verbosity = if (given.log_verbosity == .unset) .default else given.log_verbosity;
+            if (given.encoding_set) out.encoding = catalog_module.encodingId(given.encoding.slice()) orelse 6;
             return out;
         }
 
+        /// Parses a COPY statement; a syntax error is described as gram.y
+        /// does (and COPY TO's WHERE is refused there).
         fn parseCopy(self: *Self, source: []const u8) Error!A.Copy {
-            const parsed = try P.parse(source, self.workspace.pool(), .standard);
-            return switch (parsed) {
-                .copy => |copy| copy,
-                else => error.UnsupportedStatement,
+            const parsed = P.parse(source, self.workspace.pool(), .standard) catch |err| {
+                if (err == error.Syntax) {
+                    // gram.y refuses COPY (SELECT ... INTO ...) by name.
+                    if (std.mem.indexOfScalar(u8, source, '(')) |open| if (copySelectInto(source[open + 1 ..]))
+                        return self.raiseWith(error.UnsupportedStatement).message("COPY (SELECT INTO) is not supported", .{}).raise();
+                    self.syntaxFailure(source);
+                }
+                return err;
             };
+            const copy = switch (parsed) {
+                .copy => |copy| copy,
+                else => return error.UnsupportedStatement,
+            };
+            if (copy.direction == .to and copy.where_at != 0)
+                return self.raiseWith(error.UnsupportedStatement).message("WHERE clause not allowed with COPY TO", .{}).position(copy.where_at - 1).raise();
+            return copy;
+        }
+
+        /// A COPY (query) that is SELECT ... INTO (gram.y's 0A000).
+        fn copySelectInto(text: []const u8) bool {
+            var tokens: lexer.Tokenizer = .{ .source = text, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            var first = true;
+            var select = false;
+            while (true) {
+                const token = tokens.next() catch return false;
+                switch (token.kind) {
+                    .end => return false,
+                    .symbol => switch (token.symbol) {
+                        .lparen => depth += 1,
+                        .rparen => depth -|= 1,
+                        else => {},
+                    },
+                    .word => {
+                        const word = text[token.start..token.end];
+                        if (first and depth == 0) select = std.ascii.eqlIgnoreCase(word, "select");
+                        if (select and depth == 0 and std.ascii.eqlIgnoreCase(word, "into")) return true;
+                    },
+                    else => {},
+                }
+                if (depth == 0 and token.kind != .symbol) first = false;
+            }
         }
 
         fn appendText(out: []u8, used: *usize, bytes: []const u8) Error!void {
@@ -26005,9 +26247,10 @@ pub fn Database(comptime config: Config) type {
             };
             var info: CopyInfo = .{ .direction = copy.direction };
             try self.copyFileTarget(&copy, source, snap, &info);
-            info.options = try copyOptions(&copy);
+            info.options = try self.copyOptions(&copy);
             if (copy.force_quote_all) info.force_quote = .all;
             if (copy.query) |span| {
+                if (copySelectInto(span.slice(source))) return self.raiseWith(error.UnsupportedStatement).message("COPY (SELECT INTO) is not supported", .{}).raise();
                 if (copy.force_quote_columns.len != 0) {
                     const names = self.workspace.pool().quoteNamesOf(copy.force_quote_columns);
                     info.force_quote = .{ .names = .{ .columns = undefined, .count = names.len } };
@@ -26067,7 +26310,7 @@ pub fn Database(comptime config: Config) type {
                 if (tx.pin != null or tx.copy_table != null) return error.QueryCanceled;
                 const copy = try self.parseCopy(source);
                 if (copy.direction != .from) return error.UnsupportedStatement;
-                _ = try copyOptions(&copy);
+                _ = try self.copyOptions(&copy);
                 if (tx.sub_len >= M.sub_capacity) return error.SavepointCapacity;
                 tx.cid +%= 1;
                 snap = .{ .csn = self.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid };
@@ -26091,13 +26334,57 @@ pub fn Database(comptime config: Config) type {
                 self.wake_epoch +%= 1;
                 return err;
             };
-            // BEFORE STATEMENT triggers of the target (B11 wave 5).
-            self.copyTriggers(slot, routine_catalog.tg_before) catch |err| {
-                self.dropStatement(slot);
-                self.wake_epoch +%= 1;
-                return if (err == error.WouldBlock) error.LockNotAvailable else err;
-            };
+            // CopyFrom's checks and BEFORE STATEMENT triggers run with the
+            // first row (copyStart), after the client got CopyInResponse.
             return info;
+        }
+
+        /// CopyFrom's FREEZE precondition: the table was created or
+        /// truncated since the innermost savepoint (the statement's own
+        /// subtransaction does not count).
+        fn copyFreezeAllowed(self: *const Self, slot: u16, table_index: usize) bool {
+            const tx = &self.txs[slot];
+            var start: usize = 0;
+            var depth = tx.sub_len;
+            while (depth > 0) {
+                depth -= 1;
+                if (!tx.subs[depth].statement) {
+                    start = tx.subs[depth].write_start;
+                    break;
+                }
+            }
+            const oid = self.tables[table_index].oid;
+            for (tx.writes[start..tx.write_len]) |entry| switch (entry.kind) {
+                .create_table, .truncate => if (self.tables[entry.table].oid == oid) return true,
+                else => {},
+            };
+            return false;
+        }
+
+        /// CopyFrom's start, once per COPY FROM before its first row (or
+        /// its end): the relation kinds it cannot fill, FREEZE's
+        /// preconditions, then the BEFORE STATEMENT triggers (B11 wave 5).
+        fn copyStart(self: *Self, slot: u16, freeze: bool) Error!void {
+            const tx = &self.txs[slot];
+            if (tx.copy_started) return;
+            const table_index = tx.copy_table orelse return error.NoActiveTransaction;
+            const table = &self.tables[table_index];
+            const name = table.name.slice();
+            switch (table.relkind) {
+                'r', 'p' => {},
+                'v' => if (!self.insteadTriggers(table_index, routine_catalog.tg_insert, tx.copy_snap))
+                    return self.raiseWith(error.WrongObjectType).message("cannot copy to view \"{s}\"", .{name}).hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger.", .{}).raise(),
+                'm' => return self.raiseWith(error.WrongObjectType).message("cannot copy to materialized view \"{s}\"", .{name}).raise(),
+                'S' => return self.raiseWith(error.WrongObjectType).message("cannot copy to sequence \"{s}\"", .{name}).raise(),
+                else => return self.raiseWith(error.WrongObjectType).message("cannot copy to non-table relation \"{s}\"", .{name}).raise(),
+            }
+            if (freeze) {
+                if (table.relkind == 'p') return self.raiseWith(error.UnsupportedStatement).message("cannot perform COPY FREEZE on a partitioned table", .{}).raise();
+                if (!self.copyFreezeAllowed(slot, table_index))
+                    return self.raiseWith(error.ObjectNotInPrerequisiteState).message("cannot perform COPY FREEZE because the table was not created or truncated in the current subtransaction", .{}).raise();
+            }
+            tx.copy_started = true;
+            self.copyTriggers(slot, routine_catalog.tg_before) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
         }
 
         /// Statement storage for the triggers COPY FROM fires (the caller's
@@ -26140,9 +26427,10 @@ pub fn Database(comptime config: Config) type {
                 // COPY FROM is not supported with row-level security (0A000).
                 if (try self.checkRowSecurity(self.session.role, self.tables[bound.table].oid, self.session.row_security, snap)) return error.UnsupportedStatement;
             }
-            info.options = try copyOptions(&copy);
+            info.options = try self.copyOptions(&copy);
             info.count = bound.count;
             const table = &self.tables[bound.table];
+            info.table = table.name;
             for (bound.mapping[0..bound.count], 0..) |column, field| {
                 info.names[field] = table.columns[column].name;
                 info.types[field] = table.columns[column].data_type;
@@ -26153,6 +26441,10 @@ pub fn Database(comptime config: Config) type {
             tx.copy_table = @intCast(bound.table);
             tx.copy_snap = snap;
             tx.copy_rows = 0;
+            tx.copy_started = false;
+            tx.copy_skipped = 0;
+            tx.copy_freeze = info.options.freeze;
+            tx.copy_silent = info.options.verbosity == .silent;
             return info;
         }
 
@@ -26168,7 +26460,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn statementHooks(self: *Self, slot: u16, snap: Snapshot) void {
-            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .hash_partition_satisfies = &postgresHashPartitionSatisfies, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
+            self.seq_hook = .{ .ptr = self, .call = &sequenceCall, .large_object = &largeObjectCall, .large_object_data = &largeObjectDataCall, .large_object_truncate = &truncateLargeObject, .large_object_file = .{ .authorize = &authorizeLargeObjectFile, .call = &largeObjectFileCall }, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .catalog_text = &catalogText, .schema_path = &catalogSchemaPath, .serial_sequence = &serialSequence, .relation_visible = &relationVisible, .function_visible = &functionVisible, .type_visible = &typeVisible, .object_visible = &objectVisible, .relation_size = &relationSize, .index_definition = &postgresIndexDefinition, .constraint_definition = &postgresConstraintDefinition, .view_definition = &postgresViewDefinition, .expression_text = &postgresExpressionText, .trigger_definition = &postgresTriggerDefinition, .rule_definition = &postgresRuleDefinition, .statistics_columns = &postgresStatisticsColumns, .relation_publishable = &relationPublishable, .partition_key_definition = &postgresPartitionKey, .partition_constraint_definition = &postgresPartitionConstraint, .partition_tree = &postgresPartitionTree, .partition_ancestors = &postgresPartitionAncestors, .hash_partition_satisfies = &postgresHashPartitionSatisfies, .namespace_lookup = &postgresNamespaceLookup, .namespace_name = &postgresNamespaceName, .routine_lookup = &postgresRoutineLookup, .routine_name = &postgresRoutineName, .privilege = &privilegeInquiry, .role_oid = &roleOidHook, .xml_query = &xmlQuery, .xml_cursor = &xmlCursor, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_lookup = &postgresProcedureLookup, .procedure_name = &postgresProcedureName, .role_lookup = &postgresRoleLookup, .role_name = &postgresRoleName, .sequence_data = &sequenceData };
             self.session.sequences = &self.seq_hook;
             // Evaluation describes its errors here (messages lane).
             self.messageStorage();
@@ -26224,17 +26516,99 @@ pub fn Database(comptime config: Config) type {
         /// columns and generated columns, and validates like INSERT. Writes
         /// nothing; a sequence value drawn by a default is consumed as in
         /// PostgreSQL. Errors are terminal for the COPY.
+        /// Where a COPY FROM row came from, for PostgreSQL's error context
+        /// ("COPY t, line N[, column c]: ..."): its line number (0: not
+        /// known), the line's text (terminator stripped; null for binary
+        /// rows or a line not kept), whether the line held more fields
+        /// than the COPY reads, and the fields that were the DEFAULT
+        /// marker.
+        pub const CopyAt = struct {
+            line: u64 = 0,
+            text: ?[]const u8 = null,
+            binary: bool = false,
+            extra: bool = false,
+            defaults: ?[]const bool = null,
+        };
+
         pub fn copyBuild(self: *Self, slot: u16, source: []const u8, fields: []const ?[]const u8, out: *Row) Error!void {
+            return self.copyBuildAt(slot, source, fields, .{}, out);
+        }
+
+        /// copyBuild with the row's origin: its errors carry PostgreSQL's
+        /// CONTEXT line, and ON_ERROR IGNORE skips a row whose input a
+        /// column's type refuses (copy_skip; counted, NOTICEd when
+        /// verbose, REJECT_LIMIT enforced).
+        pub fn copyBuildAt(self: *Self, slot: u16, source: []const u8, fields: []const ?[]const u8, at: CopyAt, out: *Row) Error!void {
             if (!self.active(slot)) return error.NoActiveTransaction;
             const tx = &self.txs[slot];
             const table_index = tx.copy_table orelse return error.NoActiveTransaction;
             const copy = try self.parseCopy(source);
+            const options = try self.copyOptions(&copy);
+            try self.copyStart(slot, options.freeze);
+            var described = false;
+            self.copyBuildRow(slot, table_index, source, &copy, &options, fields, at, out, &described) catch |err| {
+                if (!described) self.copyContext(err, table_index, at, .line, "", "");
+                return err;
+            };
+        }
+
+        const CopyContextKind = enum { line, column, null_column, relation };
+
+        /// CopyFromErrorCallback's CONTEXT line, after any the error has.
+        fn copyContext(self: *Self, err: Error, table_index: usize, at: CopyAt, kind: CopyContextKind, column: []const u8, value: []const u8) void {
+            if (at.line == 0) return;
+            const report = &self.messages;
+            if (!report.describes(err)) _ = report.begin(err);
+            const name = self.tables[table_index].name.slice();
+            const had = report.text(.context).len != 0;
+            const separator: []const u8 = if (had) "\n" else "";
+            switch (kind) {
+                .relation => report.appendPrint(.context, "{s}COPY {s}", .{ separator, name }),
+                .column => if (at.binary)
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}, column {s}", .{ separator, name, at.line, column })
+                else
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}, column {s}: \"{s}{s}\"", .{ separator, name, at.line, column, copyPrintout(value), copyEllipsis(value) }),
+                .null_column => if (at.binary)
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}, column {s}", .{ separator, name, at.line, column })
+                else
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}, column {s}: null input", .{ separator, name, at.line, column }),
+                .line => if (at.text) |text|
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}: \"{s}{s}\"", .{ separator, name, at.line, copyPrintout(text), copyEllipsis(text) })
+                else
+                    report.appendPrint(.context, "{s}COPY {s}, line {d}", .{ separator, name, at.line }),
+            }
+        }
+
+        /// CopyLimitPrintoutLength: at most 100 bytes (whole characters),
+        /// then "...".
+        fn copyPrintout(text: []const u8) []const u8 {
+            if (text.len <= 100) return text;
+            return text[0..messages.utf8Prefix(text, 100)];
+        }
+
+        fn copyEllipsis(text: []const u8) []const u8 {
+            return if (text.len > 100) "..." else "";
+        }
+
+        fn copyBuildRow(self: *Self, slot: u16, table_index: usize, source: []const u8, copy: *const A.Copy, options: *const CopyOptions, fields: []const ?[]const u8, at: CopyAt, out: *Row, described: *bool) Error!void {
+            const tx = &self.txs[slot];
             const snap = tx.copy_snap;
             const context = self.bindContext(source, .standard, snap);
-            const bound = try B.bindCopy(&context, &copy, true);
+            const bound = try B.bindCopy(&context, copy, true);
             if (bound.table != table_index) return error.TableNotFound;
-            if (fields.len != bound.count) return error.BadCopyFormat;
             const table = &self.tables[table_index];
+            // CopyReadAttributes: a DEFAULT marker for a column without one.
+            if (at.defaults) |marks| for (marks[0..@min(marks.len, fields.len, bound.count)], 0..) |marked, position| {
+                if (!marked) continue;
+                const column = &table.columns[bound.mapping[position]];
+                if (column.default_kind == .none)
+                    return self.raiseWith(error.BadCopyFormat).message("unexpected default marker in COPY data", .{}).detail("Column \"{s}\" has no default value.", .{column.name.slice()}).raise();
+            };
+            // NextCopyFrom: more fields than columns.
+            if (at.extra or fields.len > bound.count) {
+                if (at.binary) return self.raiseWith(error.BadCopyFormat).message("row field count is {d}, expected {d}", .{ fields.len, bound.count }).raise();
+                return self.raiseWith(error.BadCopyFormat).message("extra data after last expected column", .{}).raise();
+            }
             self.statementHooks(slot, snap);
             // Fields longer than a cell holds inline (and defaults built
             // from them) spill into the database's statement value region:
@@ -26247,14 +26621,55 @@ pub fn Database(comptime config: Config) type {
                 work.values = .{ .bytes = work.valueBacking() };
                 self.session.value_bytes = &work.values;
             }
+            self.copy_skip = false;
+            const null_text = options.nullString();
             var provided: [config.columns]?Cell = @splat(null);
-            for (fields, 0..) |field, position| {
-                const column = &table.columns[bound.mapping[position]];
-                provided[bound.mapping[position]] = if (field) |text| try Io.parse(types.typeOfData(column.data_type), column.typmod, text, &self.session) else .null_value;
+            for (0..bound.count) |position| {
+                const column_index = bound.mapping[position];
+                const column = &table.columns[column_index];
+                if (position >= fields.len)
+                    return self.raiseWith(error.BadCopyFormat).message("missing data for column \"{s}\"", .{column.name.slice()}).raise();
+                if (at.defaults) |marks| if (position < marks.len and marks[position]) continue;
+                var field = fields[position];
+                if (options.format == .csv) {
+                    if (field == null and bound.force_not_null[position]) {
+                        field = null_text;
+                    } else if (field != null and bound.force_null[position] and std.mem.eql(u8, field.?, null_text)) field = null;
+                }
+                const cell: Cell = if (field) |text| Io.parse(types.typeOfData(column.data_type), column.typmod, text, &self.session) catch |err| {
+                    if (options.on_error_ignore and messages.softInputState(err) != null) return self.copySkipRow(slot, table_index, options, at, column.name.slice(), field);
+                    if (!self.messages.describes(err)) messages.describeInput(&self.messages, err, types.typeOfData(column.data_type), text);
+                    self.copyContext(err, table_index, at, .column, column.name.slice(), text);
+                    described.* = true;
+                    return err;
+                } else .null_value;
+                // A domain's constraints refuse the input softly too.
+                if (options.on_error_ignore and column.domain != 0) {
+                    self.checkDomainValue(column.domain, &cell, snap) catch |err| {
+                        if (messages.softInputState(err) != null or err == error.CheckViolation or err == error.NotNullViolation)
+                            return self.copySkipRow(slot, table_index, options, at, column.name.slice(), field);
+                        return err;
+                    };
+                }
+                provided[column_index] = cell;
             }
             var ctx = self.evalContext(source);
             const derived: D.Derived = .{ .defaults = &bound.defaults, .generated = &bound.generated, .checks = &bound.checks };
-            self.copy_skip = false;
+            // A view with INSTEAD OF INSERT triggers: they take the row
+            // (counted when processed; nothing is inserted here).
+            if (table.relkind == 'v') {
+                var cells: E.Row = undefined;
+                try D.copiedRowDeferred(&ctx, table, &provided, derived, &cells);
+                try self.copyWhere(source, &bound, &cells);
+                if (self.copy_skip) return;
+                self.routine_result = self.copy_result;
+                self.statement_start = tx.subs[tx.sub_len - 1].write_start;
+                const processed = self.insteadRow(table_index, routine_catalog.tg_insert, &cells, null, snap) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
+                if (processed) tx.copy_rows += 1;
+                self.copy_skip = true;
+                out.cells = cells;
+                return;
+            }
             // BEFORE ROW triggers between the defaults and NOT NULL,
             // generated columns and CHECK (B11 wave 5; COPY applies no rules).
             if (self.beforeRowTriggers(table_index, routine_catalog.tg_insert, snap)) {
@@ -26269,10 +26684,41 @@ pub fn Database(comptime config: Config) type {
                 }
                 var check_ctx = self.evalContext(source);
                 try D.finishRow(&check_ctx, table, derived, &cells);
+                try self.copyWhere(source, &bound, &cells);
                 out.cells = cells;
                 return;
             }
             try D.copiedRow(&ctx, table, &provided, derived, &out.cells);
+            try self.copyWhere(source, &bound, &out.cells);
+        }
+
+        /// COPY FROM ... WHERE: a row the condition does not accept is
+        /// not inserted (copy_skip).
+        fn copyWhere(self: *Self, source: []const u8, bound: *const B.Copy, cells: *const E.Row) Error!void {
+            if (bound.where == ast.none) return;
+            var ctx = self.evalContext(source);
+            ctx.row = cells;
+            const verdict = try E.eval(&ctx, bound.where);
+            if (!(verdict == .boolean and verdict.boolean)) self.copy_skip = true;
+        }
+
+        /// ON_ERROR IGNORE: the row is skipped (counted; a verbose NOTICE
+        /// names it); past REJECT_LIMIT the COPY fails.
+        fn copySkipRow(self: *Self, slot: u16, table_index: usize, options: *const CopyOptions, at: CopyAt, column: []const u8, field: ?[]const u8) Error!void {
+            const tx = &self.txs[slot];
+            tx.copy_skipped += 1;
+            self.messages.reset();
+            if (options.verbosity == .verbose) {
+                var line: [160]u8 = undefined;
+                const context = std.fmt.bufPrint(&line, "COPY {s}", .{self.tables[table_index].name.slice()}) catch "";
+                if (field) |text|
+                    self.notice(.notice).message("skipping row due to data type incompatibility at line {d} for column \"{s}\": \"{s}{s}\"", .{ at.line, column, copyPrintout(text), copyEllipsis(text) }).field(.context, context).send()
+                else
+                    self.notice(.notice).message("skipping row due to data type incompatibility at line {d} for column \"{s}\": null input", .{ at.line, column }).field(.context, context).send();
+            }
+            if (options.reject_limit > 0 and tx.copy_skipped > @as(u64, @intCast(options.reject_limit)))
+                return self.raiseWith(error.InvalidTextRepresentation).message("skipped more than REJECT_LIMIT ({d}) rows due to data type incompatibility", .{options.reject_limit}).raise();
+            self.copy_skip = true;
         }
 
         /// Whether table `index` (or a partitioned ancestor) has BEFORE ROW
@@ -26303,6 +26749,18 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
+        /// copyInsert of the row copyBuildAt built from `at`: errors while
+        /// inserting (routing, constraints, triggers) carry the line's
+        /// CONTEXT too, as CopyFromErrorCallback covers the whole row.
+        pub fn copyInsertAt(self: *Self, slot: u16, row: *const Row, at: CopyAt) Error!void {
+            self.copyInsert(slot, row) catch |err| {
+                if (err != error.WouldBlock and self.active(slot)) if (self.txs[slot].copy_table) |table_index| {
+                    self.copyContext(err, table_index, at, .line, "", "");
+                };
+                return err;
+            };
+        }
+
         fn copyInsertRow(self: *Self, slot: u16, row: *const Row) Error!void {
             if (!self.active(slot)) return error.NoActiveTransaction;
             const tx = &self.txs[slot];
@@ -26316,10 +26774,20 @@ pub fn Database(comptime config: Config) type {
             tx.pin = null;
             tx.waiting_for = .{};
             const snap = tx.copy_snap;
-            const table = &self.tables[table_index];
-            if (table.primary_column) |column| switch (S.primaryKeyCheck(table, &row.cells[column], 0xffffffff, snap)) {
+            // A partitioned target routes each row to its leaf (CopyFrom's
+            // ExecFindPartition).
+            const leaf = if (self.tables[table_index].relkind == 'p') try self.routeRow(slot, table_index, &row.cells, snap) else table_index;
+            // The routed partition's own column numbering (an attached
+            // partition may order its columns otherwise).
+            var leaf_cells: E.Row = undefined;
+            const cells: *const E.Row = if (leaf != table_index and !sameLayout(&self.tables[table_index], &self.tables[leaf])) blk: {
+                remapRow(&self.tables[table_index], &self.tables[leaf], &row.cells, &leaf_cells);
+                break :blk &leaf_cells;
+            } else &row.cells;
+            const table = &self.tables[leaf];
+            if (table.primary_column) |column| switch (S.primaryKeyCheck(table, &cells[column], 0xffffffff, snap)) {
                 .free => {},
-                .taken => return self.uniqueViolation(table_index, .primary, &row.cells),
+                .taken => return self.uniqueViolation(leaf, .primary, cells),
                 .wait => |owner| {
                     var waits: L.Set = .{};
                     waits.add(owner);
@@ -26327,22 +26795,22 @@ pub fn Database(comptime config: Config) type {
                     return self.park(slot, waits);
                 },
             };
-            if (self.uniqueTaken(slot, table_index, &row.cells, 0xffffffff, null, snap)) |taken| {
+            if (self.uniqueTaken(slot, leaf, cells, 0xffffffff, null, snap)) |taken| {
                 if (taken != null) return error.PrimaryKeyViolation;
             } else |err| {
                 if (err == error.WouldBlock) tx.pin = snap;
                 return err;
             }
-            self.exclusionTaken(slot, table_index, &row.cells, 0xffffffff, null, snap) catch |err| {
+            self.exclusionTaken(slot, leaf, cells, 0xffffffff, null, snap) catch |err| {
                 if (err == error.WouldBlock) tx.pin = snap;
                 return err;
             };
-            self.checkReferences(slot, table_index, &row.cells, null, snap) catch |err| {
+            self.checkReferences(slot, leaf, cells, null, snap) catch |err| {
                 if (err == error.WouldBlock) tx.pin = snap;
                 return err;
             };
-            try self.checkPartitionBound(table_index, &row.cells, snap);
-            try self.appendRow(slot, table_index, &row.cells, snap);
+            try self.checkPartitionBound(leaf, cells, snap);
+            try self.appendRow(slot, leaf, cells, snap);
             tx.copy_rows += 1;
         }
 
@@ -26352,9 +26820,17 @@ pub fn Database(comptime config: Config) type {
             if (!self.active(slot)) return error.NoActiveTransaction;
             const tx = &self.txs[slot];
             if (tx.copy_table == null) return error.NoActiveTransaction;
+            try self.copyStart(slot, tx.copy_freeze);
             // AFTER ROW, then AFTER STATEMENT triggers (B11 wave 5); an
             // error leaves the COPY to the caller's rollback.
             self.copyTriggers(slot, 0) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err;
+            // CopyFrom's summary of rows ON_ERROR IGNORE skipped.
+            if (tx.copy_skipped != 0 and !tx.copy_silent) {
+                if (tx.copy_skipped == 1)
+                    self.notice(.notice).message("{d} row was skipped due to data type incompatibility", .{tx.copy_skipped}).send()
+                else
+                    self.notice(.notice).message("{d} rows were skipped due to data type incompatibility", .{tx.copy_skipped}).send();
+            }
             const rows = tx.copy_rows;
             tx.copy_table = null;
             tx.copy_rows = 0;
@@ -27335,8 +27811,9 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
-        /// pg_prepared_statements: this session's SQL PREPARE statements
-        /// (from_sql true; plans are not cached, so both counts are 0).
+        /// pg_prepared_statements: this session's PREPAREd statements and
+        /// named protocol statements (from_sql false; the wire session
+        /// registers them). Plans are not cached, so both counts are 0.
         fn preparedRows(self: *Self, sink: *X.RowSink) Error!void {
             const state = self.sessionState();
             for (&state.prepared) |*entry| {
@@ -27349,7 +27826,7 @@ pub fn Database(comptime config: Config) type {
                 try sink.add(&.{ try objectTextCell(entry.name.slice()), try definitionCell(state.preparedStatement(entry), sink),
                     if (entry.prepared_us) |us| Cell{ .timestamptz = us } else .null_value,
                     try regtypeArrayCell(parameter_oids[0..entry.count], sink), if (results.len == 0) .null_value else try regtypeArrayCell(result_oids[0..results.len], sink),
-                    boolCell(true), .{ .integer = 0 }, .{ .integer = 0 } });
+                    boolCell(entry.from_sql), .{ .integer = 0 }, .{ .integer = 0 } });
             }
         }
 
@@ -28815,7 +29292,7 @@ pub fn Database(comptime config: Config) type {
                     self.checkpoint_requested = true;
                 },
                 .vacuum, .analyze => {
-                    if (spec.operation == .vacuum and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
+                    if (spec.operation == .vacuum and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("VACUUM cannot run inside a transaction block", .{}).raise();
                     if (spec.target_count == 0) {
                         // Every table of the database the role may maintain.
                         for (0..config.tables) |index| {
@@ -28863,7 +29340,7 @@ pub fn Database(comptime config: Config) type {
                     }
                 },
                 .reindex => {
-                    if (spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise();
+                    if (spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise();
                     switch (spec.reindex) {
                         .index, .table => {
                             const context = self.bindContext(source, .standard, snap);
@@ -28878,7 +29355,7 @@ pub fn Database(comptime config: Config) type {
                         .schema => {
                             const name = identName(source, spec.targets[0].name);
                             const namespace = namespaceFor(&self.catalog, name.slice(), snap) orelse return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{name.slice()}).raise();
-                            if (!spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
+                            if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("REINDEX SCHEMA cannot run inside a transaction block", .{}).raise();
                             if (!self.ownsNamespace(namespace, snap)) return self.raiseWith(error.InsufficientPrivilege).message("must be owner of schema {s}", .{name.slice()}).raise();
                         },
                         .database, .system => {
@@ -28887,7 +29364,7 @@ pub fn Database(comptime config: Config) type {
                                 if (!std.mem.eql(u8, name.slice(), self.session.database)) return self.raiseWith(error.UnsupportedStatement).message("can only reindex the currently open database", .{}).raise();
                             }
                             if (spec.reindex == .system and spec.concurrently) return self.raiseWith(error.UnsupportedStatement).message("cannot reindex system catalogs concurrently", .{}).raise();
-                            if (!spec.concurrently and !self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
+                            if (!spec.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("{s} cannot run inside a transaction block", .{if (spec.reindex == .system) "REINDEX SYSTEM" else "REINDEX DATABASE"}).raise();
                             if (!self.catalog_objects.superuser(role, snap) and !self.catalog_objects.memberOf(role, CO.database_owner, true, snap))
                                 return self.raiseWith(error.InsufficientPrivilege).message("must be owner of database {s}", .{self.session.database}).raise();
                         },
@@ -28898,7 +29375,7 @@ pub fn Database(comptime config: Config) type {
                     if (spec.target_count == 0) {
                         // Re-clusters the tables clustered before: the engine
                         // records none (pg_index.indisclustered stays false).
-                        if (!self.statement_implicit) return self.raiseWith(error.ActiveSqlTransaction).message("CLUSTER cannot run inside a transaction block", .{}).raise();
+                        if (!self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("CLUSTER cannot run inside a transaction block", .{}).raise();
                     } else {
                         const context = self.bindContext(source, .standard, snap);
                         const item = &spec.targets[0];
@@ -29164,7 +29641,7 @@ pub fn Database(comptime config: Config) type {
                 .temp => if (state.temp_namespace != 0) try self.dropTemporaryRelations(slot, state.temp_namespace, snap),
                 .all => {
                     // PreventInTransactionBlock: a top-level statement only.
-                    if (!self.statement_implicit and self.statement_control == null)
+                    if (!self.statement_outside_block and self.statement_control == null)
                         return self.raiseWith(error.ActiveSqlTransaction).message("DISCARD ALL cannot run inside a transaction block", .{}).raise();
                     self.cursors.closeSession(state.id);
                     self.syncCursorStreams();
@@ -29199,7 +29676,7 @@ pub fn Database(comptime config: Config) type {
         /// block (25P01); modes above ROW EXCLUSIVE are 25006 in a READ ONLY
         /// transaction. Views are 0A000, sequences 42809.
         noinline fn lockTables(self: *Self, slot: u16, source: []const u8, lock: anytype, snap: Snapshot) Error!void {
-            if (self.statement_implicit) return error.NoActiveTransaction;
+            if (self.statement_outside_block) return self.raiseWith(error.NoActiveTransaction).message("LOCK TABLE can only be used in transaction blocks", .{}).raise();
             if (self.txs[slot].read_only and @intFromEnum(lock.mode) > @intFromEnum(ast.TableLockMode.row_exclusive)) return error.ReadOnlyTransaction;
             const mode: locks_module.TableMode = switch (lock.mode) {
                 .access_share => .access_share,
@@ -37639,6 +38116,33 @@ pub fn Database(comptime config: Config) type {
                 try decodeIdent(source, fetch.name, &name);
                 if (!try self.describeCursor(name.slice(), result)) return error.PortalNotFound;
                 return;
+            }
+            // LOCK returns no rows (a pipelined LOCK is described first).
+            if (parsed.* == .session and parsed.session == .lock_table and top.explain == null) {
+                result.clear(0);
+                result.command = .lock_table;
+                return;
+            }
+            // EXECUTE returns its prepared statement's rows (UtilityTupleDescriptor:
+            // FetchPreparedStatementResultDesc); EXPLAIN EXECUTE the plan text.
+            if (parsed.* == .session and parsed.session == .execute) {
+                if (top.explain) |options| {
+                    explainHeader(result);
+                    if (!options.json) result.column_types[0] = .text;
+                    return;
+                }
+                const state = self.sessionState();
+                var name: ControlText = .{};
+                try decodeIdent(source, parsed.session.execute.name, &name);
+                const index = state.findPrepared(name.slice()) orelse
+                    return self.raiseWith(error.StatementNotFound).message("prepared statement \"{s}\" does not exist", .{name.slice()}).raise();
+                const prepared = &state.prepared[index];
+                var params: B.Parameters = .{ .count = prepared.count };
+                for (0..prepared.count) |position| params.types[position] = prepared.types[position];
+                const saved = self.active_params;
+                self.active_params = &params;
+                defer self.active_params = saved;
+                return self.describeBody(slot, state.preparedSource(prepared), result);
             }
             // A described CREATE TEMP binds in the session's temporary
             // schema too (claimed as the execution would, F531).

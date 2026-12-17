@@ -204,6 +204,9 @@ pub fn Sessions(comptime config: types.Config) type {
             /// `body` within it.
             body: u32 = 0,
             result_count: u16 = 0,
+            /// PREPARE (true) or a named protocol Parse (false; the wire
+            /// session registers it, registerProtocolStatement).
+            from_sql: bool = true,
             prepared_us: ?i64 = null,
         };
 
@@ -393,6 +396,44 @@ pub fn Sessions(comptime config: types.Config) type {
                     if (entry.used and types.same(entry.name.slice(), name)) return index;
                 }
                 return null;
+            }
+
+            /// A named extended-protocol statement (Parse) as PostgreSQL's
+            /// StorePreparedStatement keeps it: one namespace with PREPARE
+            /// (42P05 for a taken name), listed by pg_prepared_statements
+            /// with from_sql false, executable by EXECUTE. The wire session
+            /// keeps its own copy for Bind; this one is the catalog's.
+            pub fn registerProtocolStatement(self: *State, name: []const u8, source: []const u8, oids: []const u32, now_us: ?i64) Error!void {
+                if (name.len == 0) return;
+                if (name.len > config.name_bytes) return error.NameCapacity;
+                if (self.findPrepared(name) != null) return error.DuplicateStatement;
+                if (oids.len > config.statement_parameters) return error.SessionCapacity;
+                if (source.len > config.prepared_bytes) return error.SessionCapacity;
+                var slot_index: ?usize = null;
+                for (&self.prepared, 0..) |*entry, index| if (!entry.used) {
+                    slot_index = index;
+                    break;
+                };
+                const index = slot_index orelse return error.SessionCapacity;
+                // The statement is its own body; result types are not known
+                // before Bind (result_types NULL).
+                const stored = try self.appendPrepared(source);
+                const entry = &self.prepared[index];
+                entry.* = .{ .used = true, .count = oids.len, .text = stored, .body = 0, .result_count = 0, .from_sql = false, .prepared_us = now_us };
+                @memcpy(entry.name.bytes[0..name.len], name);
+                entry.name.len = name.len;
+                for (oids, 0..) |oid, position| {
+                    entry.types[position] = if (oid == 0) .unknown else if (types.typeFromOid(oid)) |data_type| types.typeOfData(data_type) else .unknown;
+                    entry.typmods[position] = -1;
+                }
+            }
+
+            /// Close of a named protocol statement (or its replacement):
+            /// the catalog entry goes with the wire session's.
+            pub fn dropProtocolStatement(self: *State, name: []const u8) void {
+                if (name.len == 0) return;
+                const index = self.findPrepared(name) orelse return;
+                if (!self.prepared[index].from_sql) self.prepared[index].used = false;
             }
 
             /// Transaction start: empty savepoint stack; the settings

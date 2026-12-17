@@ -39,6 +39,7 @@ const text_search_headline = @import("text_search_headline.sig");
 const text_search_rewrite = @import("text_search_rewrite.sig");
 const messages = @import("messages.sig");
 const sequence_data = @import("sequence_data.sig");
+const catalog = @import("catalog.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -80,6 +81,15 @@ pub const Fn = enum(u8) {
     // ts_rewrite(tsquery, tsquery, tsquery) and ts_rewrite(tsquery, text)
     // (jsontext lane; text_search_rewrite.sig).
     ts_rewrite,
+    // psql's catalog queries (psqlcopy lane): pg_notification_queue_usage(),
+    // pg_char_to_encoding(name), pg_size_pretty(bigint), the relation sizes
+    // (RamSQL keeps no relation files: 0 bytes), and the *_is_visible tests
+    // of catalogs whose objects all live in pg_catalog.
+    pg_notification_queue_usage, pg_char_to_encoding, pg_size_pretty,
+    pg_table_size, pg_relation_size, pg_total_relation_size, pg_indexes_size,
+    pg_opfamily_is_visible, pg_opclass_is_visible, pg_operator_is_visible, pg_conversion_is_visible,
+    pg_ts_config_is_visible, pg_ts_dict_is_visible, pg_ts_parser_is_visible, pg_ts_template_is_visible,
+    pg_statistics_obj_is_visible, pg_collation_is_visible,
     _,
 };
 
@@ -125,6 +135,23 @@ const entries = [_]Entry{
     .{ .name = "pg_column_size", .f = .pg_column_size },
     .{ .name = "ts_headline", .f = .ts_headline },
     .{ .name = "ts_rewrite", .f = .ts_rewrite },
+    .{ .name = "pg_notification_queue_usage", .f = .pg_notification_queue_usage },
+    .{ .name = "pg_char_to_encoding", .f = .pg_char_to_encoding },
+    .{ .name = "pg_size_pretty", .f = .pg_size_pretty },
+    .{ .name = "pg_table_size", .f = .pg_table_size },
+    .{ .name = "pg_relation_size", .f = .pg_relation_size },
+    .{ .name = "pg_total_relation_size", .f = .pg_total_relation_size },
+    .{ .name = "pg_indexes_size", .f = .pg_indexes_size },
+    .{ .name = "pg_opfamily_is_visible", .f = .pg_opfamily_is_visible },
+    .{ .name = "pg_opclass_is_visible", .f = .pg_opclass_is_visible },
+    .{ .name = "pg_operator_is_visible", .f = .pg_operator_is_visible },
+    .{ .name = "pg_conversion_is_visible", .f = .pg_conversion_is_visible },
+    .{ .name = "pg_ts_config_is_visible", .f = .pg_ts_config_is_visible },
+    .{ .name = "pg_ts_dict_is_visible", .f = .pg_ts_dict_is_visible },
+    .{ .name = "pg_ts_parser_is_visible", .f = .pg_ts_parser_is_visible },
+    .{ .name = "pg_ts_template_is_visible", .f = .pg_ts_template_is_visible },
+    .{ .name = "pg_statistics_obj_is_visible", .f = .pg_statistics_obj_is_visible },
+    .{ .name = "pg_collation_is_visible", .f = .pg_collation_is_visible },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -149,6 +176,10 @@ pub fn volatility(f: Fn) u8 {
         .pg_get_sequence_data => 'v',
         .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size => 's',
         .ts_rewrite => 'v',
+        .pg_notification_queue_usage, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => 'v',
+        .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
+        .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
+        .pg_statistics_obj_is_visible, .pg_collation_is_visible, .pg_char_to_encoding => 's',
         else => 'i',
     };
 }
@@ -690,6 +721,74 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return err;
         }
 
+        /// psql's catalog helpers (strict).
+        fn catalogCall(ctx: *const E.Context, n: *const ast.Node, f: Fn) Error!V.Cell {
+            var cells: [2]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            switch (f) {
+                // pg_char_to_encoding: -1 for a name no encoding has.
+                .pg_char_to_encoding => return .{ .integer = if (catalog.encodingId(cells[0].text.slice())) |id| id else -1 },
+                .pg_size_pretty => return sizePretty(cells[0].integer),
+                .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const size = hook.relation_size orelse return error.UnsupportedStatement;
+                    const kind: value_module.SizeKind = switch (f) {
+                        .pg_table_size => .table,
+                        .pg_relation_size => .relation,
+                        .pg_indexes_size => .indexes,
+                        else => .total,
+                    };
+                    return if (size(hook.ptr, kind, @intCast(cells[0].integer & 0xffff_ffff))) |bytes| .{ .integer = bytes } else .null_value;
+                },
+                else => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const visible = hook.object_visible orelse return error.UnsupportedStatement;
+                    const kind: value_module.VisibleKind = switch (f) {
+                        .pg_opfamily_is_visible => .opfamily,
+                        .pg_opclass_is_visible => .opclass,
+                        .pg_operator_is_visible => .operator,
+                        .pg_conversion_is_visible => .conversion,
+                        .pg_ts_config_is_visible => .ts_config,
+                        .pg_ts_dict_is_visible => .ts_dict,
+                        .pg_ts_parser_is_visible => .ts_parser,
+                        .pg_ts_template_is_visible => .ts_template,
+                        .pg_statistics_obj_is_visible => .statistics_obj,
+                        else => .collation,
+                    };
+                    return if (visible(hook.ptr, kind, @intCast(cells[0].integer & 0xffff_ffff))) |found| .{ .boolean = found } else .null_value;
+                },
+            }
+        }
+
+        /// dbsize.c pg_size_pretty(bigint): bytes below 10 kB, then kB,
+        /// MB, GB, TB and PB below 20 * 1024 - 1, half rounded.
+        fn sizePretty(size_in: i64) Error!V.Cell {
+            const Unit = struct { name: []const u8, limit: u64, round: bool, bits: u8 };
+            const units = [_]Unit{
+                .{ .name = "bytes", .limit = 10 * 1024, .round = false, .bits = 0 },
+                .{ .name = "kB", .limit = 20 * 1024 - 1, .round = true, .bits = 10 },
+                .{ .name = "MB", .limit = 20 * 1024 - 1, .round = true, .bits = 20 },
+                .{ .name = "GB", .limit = 20 * 1024 - 1, .round = true, .bits = 30 },
+                .{ .name = "TB", .limit = 20 * 1024 - 1, .round = true, .bits = 40 },
+                .{ .name = "PB", .limit = 20 * 1024 - 1, .round = true, .bits = 50 },
+            };
+            var size = size_in;
+            var buffer: [48]u8 = undefined;
+            for (units, 0..) |unit, index| {
+                const magnitude: u64 = if (size < 0) 0 -% @as(u64, @bitCast(size)) else @intCast(size);
+                if (index + 1 == units.len or magnitude < unit.limit) {
+                    if (unit.round) size = @divTrunc(size + @as(i64, if (size < 0) -1 else 1), 2);
+                    const text = std.fmt.bufPrint(&buffer, "{d} {s}", .{ size, unit.name }) catch unreachable;
+                    return E.textCell(text);
+                }
+                const next = units[index + 1];
+                const bits: u6 = @intCast(next.bits - unit.bits - @as(u8, @intFromBool(next.round)) + @as(u8, @intFromBool(unit.round)));
+                size = @divTrunc(size, @as(i64, 1) << bits);
+            }
+            unreachable;
+        }
+
         /// Evaluates every argument (strict: any NULL makes the result NULL).
         fn arguments(ctx: *const E.Context, n: *const ast.Node, cells: []V.Cell) Error!struct { count: usize, any_null: bool } {
             var count: usize = 0;
@@ -747,6 +846,11 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .array_to_json => return arrayToJson(ctx, n),
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
                 .getdatabaseencoding => return E.textCell("UTF8"),
+                .pg_notification_queue_usage => return .{ .float8 = 0 },
+                .pg_char_to_encoding, .pg_size_pretty, .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size,
+                .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
+                .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
+                .pg_statistics_obj_is_visible, .pg_collation_is_visible => return catalogCall(ctx, n, f),
                 .json_strip_nulls => return stripNulls(ctx, n),
                 .pg_column_size => return columnSize(ctx, n),
                 .ts_headline => return headlineCall(ctx, n),

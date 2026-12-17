@@ -3601,6 +3601,11 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// Converts each argument to its parameter type (implicit casts).
+        /// transformParamRef's 42P02, at the `$n`.
+        fn noParameter(context: *const Context, n: *const ast.Node) Error {
+            return failAt(context, error.UndefinedParameter, n.text.start).message("there is no parameter ${d}", .{n.integer}).raise();
+        }
+
         fn builtinSignature(context: *const Context, n: *ast.Node, args: []u16, params: []const ast.Type, result: ast.Type) Error!void {
             if (args.len != params.len) return error.UndefinedFunction;
             for (params, args) |target, arg| {
@@ -3769,6 +3774,13 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.node(args[0]).ty == .unknown) try coerce(context, args[0], .text);
                     finishBuiltin(context, n, args[0..1], .int4, true);
                 },
+                .pg_notification_queue_usage => return builtinSignature(context, n, args[0..count], &[_]T{}, .float8),
+                .pg_char_to_encoding => return builtinSignature(context, n, args[0..count], &[_]T{.name}, .int4),
+                .pg_size_pretty => return builtinSignature(context, n, args[0..count], &[_]T{.int8}, .text),
+                .pg_table_size, .pg_relation_size, .pg_total_relation_size, .pg_indexes_size => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .int8),
+                .pg_opfamily_is_visible, .pg_opclass_is_visible, .pg_operator_is_visible, .pg_conversion_is_visible,
+                .pg_ts_config_is_visible, .pg_ts_dict_is_visible, .pg_ts_parser_is_visible, .pg_ts_template_is_visible,
+                .pg_statistics_obj_is_visible, .pg_collation_is_visible => return builtinSignature(context, n, args[0..count], &[_]T{.oid}, .boolean),
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);
@@ -8409,11 +8421,11 @@ pub fn Binder(comptime config: types.Config) type {
                         bindVariableNode(n, 0, index, 0, item.ty, item.typmod);
                         return;
                     };
-                    const params = context.params orelse return error.UndefinedParameter;
+                    const params = context.params orelse return noParameter(context, n);
                     // Extended-protocol parameters: a declared type, or
                     // unknown until the context types it (U-02).
                     if (params.inferred) |list| {
-                        if (n.integer < 1 or n.integer > list.len) return error.UndefinedParameter;
+                        if (n.integer < 1 or n.integer > list.len) return noParameter(context, n);
                         n.ty = list[@intCast(n.integer - 1)];
                         n.typmod = -1;
                         n.constant = false;
@@ -22252,32 +22264,115 @@ pub fn Binder(comptime config: types.Config) type {
         /// COPY's target: field p fills column mapping[p]; every other
         /// column takes its default (identity, DEFAULT, NULL) and generated
         /// columns are computed. COPY TO lists the columns it emits.
+        /// COPY FROM: FORCE_NOT_NULL / FORCE_NULL by field and the bound
+        /// WHERE condition over the built row.
         pub const Copy = struct {
             table: usize,
             mapping: [config.columns]S.ColumnNumber = undefined,
             count: usize = 0,
             force_quote: [config.columns]bool = @splat(false),
+            force_not_null: [config.columns]bool = @splat(false),
+            force_null: [config.columns]bool = @splat(false),
             defaults: [config.columns]u16 = @splat(none),
             generated: [config.columns]u16 = @splat(none),
             checks: [config.table_constraints]u16 = @splat(none),
+            where: u16 = none,
         };
+
+        /// CopyGetAttnums for one name: the column, with PostgreSQL's
+        /// 42703 (no position) and the generated-column 42P10.
+        fn copyColumn(context: *const Context, entry: *const S.Table, wanted: []const u8) Error!usize {
+            const column = namedColumn(entry, wanted) catch |err| {
+                if (err == error.ColumnNotFound) return fail(context, err).message("column \"{s}\" of relation \"{s}\" does not exist", .{ wanted, entry.name.slice() }).raise();
+                return err;
+            };
+            if (entry.columns[column].default_kind == .generated)
+                return fail(context, error.InvalidColumnReference).message("column \"{s}\" is a generated column", .{wanted}).detail("Generated columns cannot be used in COPY.", .{}).raise();
+            return column;
+        }
+
+        /// A FORCE_QUOTE / FORCE_NOT_NULL / FORCE_NULL list: flags by field
+        /// (each column must be one COPY copies: 42P10).
+        fn copyForceList(context: *const Context, entry: *const S.Table, out: *const Copy, run: ast.Run, all: bool, comptime option: []const u8, flags: *[config.columns]bool) Error!void {
+            if (all) {
+                for (flags[0..out.count]) |*flag| flag.* = true;
+                return;
+            }
+            var requested: [config.columns]bool = @splat(false);
+            for (context.pool.quoteNamesOf(run)) |*name| {
+                const column = try copyColumn(context, entry, name.slice());
+                if (requested[column]) return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{name.slice()}).raise();
+                requested[column] = true;
+                for (out.mapping[0..out.count], 0..) |mapped, field| {
+                    if (mapped == column) {
+                        flags[field] = true;
+                        break;
+                    }
+                } else return fail(context, error.InvalidColumnReference).message(option ++ " column \"{s}\" not referenced by COPY", .{name.slice()}).raise();
+            }
+        }
+
+        /// BeginCopyTo's refusals of relations other than tables (and
+        /// populated materialized views).
+        fn copyToRelation(context: *const Context, entry: *const S.Table) Error!void {
+            const name = entry.name.slice();
+            switch (entry.relkind) {
+                'r' => {},
+                'm' => if (!entry.populated) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot copy from unpopulated materialized view \"{s}\"", .{name}).hint("Use the REFRESH MATERIALIZED VIEW command.", .{}).raise(),
+                'v' => return fail(context, error.WrongObjectType).message("cannot copy from view \"{s}\"", .{name}).hint("Try the COPY (SELECT ...) TO variant.", .{}).raise(),
+                'f' => return fail(context, error.WrongObjectType).message("cannot copy from foreign table \"{s}\"", .{name}).hint("Try the COPY (SELECT ...) TO variant.", .{}).raise(),
+                'S' => return fail(context, error.WrongObjectType).message("cannot copy from sequence \"{s}\"", .{name}).raise(),
+                'p' => return fail(context, error.WrongObjectType).message("cannot copy from partitioned table \"{s}\"", .{name}).hint("Try the COPY (SELECT ...) TO variant.", .{}).raise(),
+                else => return fail(context, error.WrongObjectType).message("cannot copy from non-table relation \"{s}\"", .{name}).raise(),
+            }
+        }
+
+        /// The first aggregate, window function, set-returning function or
+        /// subquery of a COPY FROM WHERE condition (PostgreSQL's
+        /// EXPR_KIND_COPY_WHERE refusals, at the call's position).
+        fn copyWhereForbidden(context: *const Context, id: u16, bound: bool) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .aggregate => if (bound) return failAt(context, error.GroupingError, identStart(n.name)).message("aggregate functions are not allowed in COPY FROM WHERE conditions", .{}).raise(),
+                .scalar_subquery, .exists_subquery, .in_subquery => {
+                    const builder = fail(context, error.UnsupportedStatement).message("cannot use subquery in COPY FROM WHERE condition", .{});
+                    if (n.kind == .in_subquery and n.text.start != 0) _ = builder.position(n.text.start);
+                    return builder.raise();
+                },
+                .function => {
+                    if (!bound and n.window != none) return failAt(context, error.WindowingError, identStart(n.name)).message("window functions are not allowed in COPY FROM WHERE conditions", .{}).raise();
+                    if (bound and ast.selectSetCall(n)) return failAt(context, error.UnsupportedStatement, identStart(n.name)).message("set-returning functions are not allowed in COPY FROM WHERE conditions", .{}).raise();
+                },
+                else => {},
+            }
+            try copyWhereForbidden(context, n.a, bound);
+            try copyWhereForbidden(context, n.c, bound);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try copyWhereForbidden(context, item, bound);
+            } else try copyWhereForbidden(context, n.b, bound);
+        }
 
         /// PostgreSQL CopyGetAttnums: without a column list every
         /// non-generated column in order; listed generated columns are
         /// 42P10, repeated ones 42701. Identity columns accept the supplied
-        /// value (COPY ignores GENERATED ALWAYS, as PostgreSQL does).
+        /// value (COPY ignores GENERATED ALWAYS, as PostgreSQL does). COPY
+        /// FROM binds any relation kind here: CopyFrom refuses the ones it
+        /// cannot fill once the copy stream is open (Database.copyStart).
         pub fn bindCopy(context: *const Context, copy: *const Ast.Copy, with_defaults: bool) Error!Copy {
-            const index = try writableTable(context, try resolveQualified(context, copy.table.schema, copy.table.name), false);
+            const index = try resolveQualified(context, copy.table.schema, copy.table.name);
             const entry = &context.tables[index];
+            if (copy.direction == .to) try copyToRelation(context, entry);
             if (entry.primary_column) |key| if (copy.direction == .from and entry.columns[key].default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
             var out: Copy = .{ .table = index };
             if (copy.explicit_columns) {
                 var mapped: [config.columns]bool = @splat(false);
                 for (context.pool.namesOf(copy.columns)) |ident| {
-                    const column = try columnIndex(context, entry, ident);
-                    if (mapped[column]) return error.DuplicateColumn;
-                    if (entry.columns[column].default_kind == .generated) return error.InvalidColumnReference;
+                    const wanted = toName(context, ident);
+                    const column = try copyColumn(context, entry, wanted.slice());
+                    if (mapped[column]) return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{wanted.slice()}).raise();
                     mapped[column] = true;
                     out.mapping[out.count] = @intCast(column);
                     out.count += 1;
@@ -22289,23 +22384,38 @@ pub fn Binder(comptime config: types.Config) type {
                     out.count += 1;
                 }
             }
-            if (copy.force_quote_columns.len != 0) {
-                var requested: [config.columns]bool = @splat(false);
-                for (context.pool.quoteNamesOf(copy.force_quote_columns)) |*name| {
-                    const column = try namedColumn(entry, name.slice());
-                    if (entry.columns[column].default_kind == .generated) return error.InvalidColumnReference;
-                    if (requested[column]) return error.DuplicateColumn;
-                    requested[column] = true;
-                }
-                for (out.mapping[0..out.count], 0..) |column, field| {
-                    out.force_quote[field] = requested[column];
-                    requested[column] = false;
-                }
-                for (requested) |missing| if (missing) return error.InvalidColumnReference;
+            if (copy.direction == .to) {
+                if (copy.force_quote_columns.len != 0) try copyForceList(context, entry, &out, copy.force_quote_columns, false, "FORCE_QUOTE", &out.force_quote);
+            } else {
+                if (copy.options.force_not_null_all or copy.force_not_null_columns.len != 0)
+                    try copyForceList(context, entry, &out, copy.force_not_null_columns, copy.options.force_not_null_all, "FORCE_NOT_NULL", &out.force_not_null);
+                if (copy.options.force_null_all or copy.force_null_columns.len != 0)
+                    try copyForceList(context, entry, &out, copy.force_null_columns, copy.options.force_null_all, "FORCE_NULL", &out.force_null);
+            }
+            if (copy.where != none and copy.direction == .from) {
+                try copyWhereForbidden(context, copy.where, false);
+                var sub = context.*;
+                sub.column_reads = null;
+                var scope = tableScope(&sub, index);
+                // Bound first, then refused where PostgreSQL's
+                // EXPR_KIND_COPY_WHERE refuses them.
+                var set_calls: u8 = 0;
+                scope.aggregates = true;
+                scope.set_calls = &set_calls;
+                try typeExpr(&sub, &scope, copy.where);
+                try copyWhereForbidden(context, copy.where, true);
+                booleanArgument(&sub, copy.where) catch |err| {
+                    if (err == error.TypeMismatch) return fail(context, err).message("argument of WHERE must be type boolean, not type {s}", .{messages.inputTypeName(context.node(copy.where).ty)}).raise();
+                    return err;
+                };
+                out.where = copy.where;
             }
             if (with_defaults) {
+                // The DEFAULT marker may name any column: every default is bound.
                 var needed: [config.columns]bool = @splat(true);
-                for (out.mapping[0..out.count]) |column| needed[column] = false;
+                if (!copy.options.default_string.set) {
+                    for (out.mapping[0..out.count]) |column| needed[column] = false;
+                }
                 try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                 try bindChecks(context, index, entry, &out.checks);
             }

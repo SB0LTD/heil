@@ -35,7 +35,8 @@ pub fn main(init:std.process.Init) !void {
     // pg_prepared_statements (viewsdml lane) keeps each prepared
     // statement's result types, PREPARE time and statement start in the
     // embedded session state (64 entries), and MERGE ... RETURNING its row
-    // count: about 0.8 KiB, hence 1106 KiB.
+    // count: about 0.8 KiB, hence 1106 KiB. The psqlcopy lane's from_sql
+    // flag (named protocol statements) sits in Prepared's padding.
     try check(@sizeOf(DB)<1106*1024);
     try check(try DB.queryWorkspaceBytes(1000000)==1000000*2*cfg.columns*@sizeOf(DB.Cell));
     if(DB.queryWorkspaceBytes(0)) |_| return error.ZeroAccepted else |err| try check(err==error.InvalidParameterValue);
