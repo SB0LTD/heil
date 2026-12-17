@@ -6791,7 +6791,6 @@ pub fn Database(comptime config: Config) type {
         /// target, inserts (routed) the source rows no member matched.
         /// Privileges, rules and statement triggers are the root's.
         noinline fn familyMerge(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
-            _ = result;
             var members: [config.tables]usize = undefined;
             const count = self.familyMembers(root, snap, &members);
             self.family_root = root;
@@ -6800,8 +6799,21 @@ pub fn Database(comptime config: Config) type {
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
             _ = try self.bindFamily(original, mode, root, snap, &bound);
-            // RETURNING through a family is outside the subset (0A000).
-            if (bound.merge.returning.count != 0) return error.UnsupportedStatement;
+            // RETURNING through a family: each member's list is bound in
+            // its own numbering, so every leaf must number its columns as
+            // the root does (0A000 otherwise).
+            const returns = bound.merge.returning.count != 0;
+            // The result's columns as the root binding names them.
+            var out: Returned = .{};
+            if (returns) {
+                if (self.returningQueries(&bound.merge.returning)) return error.UnsupportedStatement;
+                for (members[0..count]) |member| if (!sameLayout(&self.tables[member], &self.tables[root])) return error.UnsupportedStatement;
+                const list = &bound.merge.returning;
+                out.count = list.count;
+                @memcpy(out.names[0..out.count], list.names[0..out.count]);
+                @memcpy(out.types[0..out.count], list.types[0..out.count]);
+                @memcpy(out.typmods[0..out.count], list.typmods[0..out.count]);
+            }
             if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
             try self.checkPrivileges(&bound, snap);
             self.workspace.security_check = ast.none;
@@ -6824,6 +6836,14 @@ pub fn Database(comptime config: Config) type {
             for (0..event_count) |at| after_events[at] = before_events[event_count - 1 - at];
             try self.statementTriggers(root, routine_catalog.tg_before, before_events[0..event_count], snap);
             self.merge_rows = 0;
+            var returned: MergeReturned = .{};
+            if (returns) {
+                const work = &self.workspace.query;
+                work.pinned_cells = 0;
+                returned = .{ .on = true, .top = work.cell_high, .keyed = true };
+            }
+            self.merge_returned = &returned;
+            defer self.merge_returned = null;
             var position: usize = 0;
             if (kinds[1] or kinds[2]) for (members[0..count]) |member| {
                 if (self.tables[member].relkind == 'p') continue;
@@ -6844,6 +6864,11 @@ pub fn Database(comptime config: Config) type {
             try self.statementTriggers(root, 0, after_events[0..event_count], snap);
             try self.cascadedStatements(snap, null);
             self.outcome = .{ .affected = self.txs[slot].progress_affected, .command = .merge };
+            if (!returns) return;
+            try self.mergeReturnedRows(&bound.merge, &returned, result.cells.len);
+            out.rows = self.merge_rows;
+            out.base = self.merge_base;
+            self.outcome.returning = out;
         }
 
         /// UPDATE / DELETE through an inheritance parent or a partitioned
@@ -6927,21 +6952,36 @@ pub fn Database(comptime config: Config) type {
                 if (member_layout) root_cells = cells.*;
                 remapRow(&self.tables[root], &self.tables[destination], &root_cells, cells);
             }
-            if (self.rowHooks(update.table, routine_catalog.tg_delete, '4', snap) or self.insertHooks(destination, snap)) return error.UnsupportedStatement;
-            // The destination's NOT NULL and CHECK constraints.
-            const target_table = &self.tables[destination];
-            for (target_table.columns[0..target_table.column_count], 0..) |*column, index| {
-                if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
+            // Conditional rules of a moved row are outside the subset.
+            if (self.ruleKind(update.table, '4', snap) == .conditional or self.ruleKind(destination, '3', snap) == .conditional) return error.UnsupportedStatement;
+            // ExecCrossPartitionUpdate: the source's BEFORE DELETE ROW
+            // triggers (NULL keeps the row), then the destination's BEFORE
+            // INSERT ROW triggers (NULL: the row is deleted, not inserted).
+            if (self.beforeRowTriggers(update.table, routine_catalog.tg_delete, snap)) {
+                if (!try self.beforeRow(update.table, routine_catalog.tg_delete, null, old_cells, null, snap)) return false;
             }
-            var flags: [config.table_constraints]bool = @splat(true);
-            var checks: [config.table_constraints]u16 = @splat(ast.none);
-            const context = self.bindContext(ctx.source, .standard, snap);
-            try B.bindFlaggedChecks(&context, destination, &flags, &checks);
-            try D.checkRow(ctx, target_table, &checks, cells);
+            var inserted = true;
+            if (self.beforeRowTriggers(destination, routine_catalog.tg_insert, snap)) {
+                inserted = try self.beforeRow(destination, routine_catalog.tg_insert, cells, null, null, snap);
+                if (inserted) try self.checkPartitionBound(destination, cells, snap);
+            }
+            const target_table = &self.tables[destination];
+            if (inserted) {
+                // The destination's NOT NULL and CHECK constraints.
+                for (target_table.columns[0..target_table.column_count], 0..) |*column, index| {
+                    if (cells[index] == .null_value and column.not_null) return error.NotNullViolation;
+                }
+                var flags: [config.table_constraints]bool = @splat(true);
+                var checks: [config.table_constraints]u16 = @splat(ast.none);
+                const context = self.bindContext(ctx.source, .standard, snap);
+                try B.bindFlaggedChecks(&context, destination, &flags, &checks);
+                try D.checkRow(ctx, target_table, &checks, cells);
+            }
             // The old row leaves its partition (referencing rows see a delete).
             try self.referencedChange(slot, update.table, old_cells, null, snap);
             if (self.tables[update.table].versions[old].hasDeletion()) return true;
             try self.placeDelete(slot, update.table, old, snap);
+            if (!inserted) return false;
             if (target_table.primary_column) |column| switch (S.primaryKeyCheck(target_table, &cells[column], 0xffffffff, snap)) {
                 .free => {},
                 .taken => return error.PrimaryKeyViolation,
@@ -28708,9 +28748,17 @@ pub fn Database(comptime config: Config) type {
             // A partitioned table routes the row to its partition.
             const table_index = try self.routeRow(slot, insert.table, &cells, snap);
             if (hooked) {
-                if (!try self.beforeRow(table_index, routine_catalog.tg_insert, &cells, null, null, snap)) return 0;
+                if (table_index != insert.table and !sameLayout(&self.tables[insert.table], &self.tables[table_index])) {
+                    // The partition's triggers see the row in its numbering.
+                    var leaf_row: E.Row = undefined;
+                    remapRow(&self.tables[insert.table], &self.tables[table_index], &cells, &leaf_row);
+                    if (!try self.beforeRow(table_index, routine_catalog.tg_insert, &leaf_row, null, null, snap)) return 0;
+                    remapRow(&self.tables[table_index], &self.tables[insert.table], &leaf_row, &cells);
+                } else if (!try self.beforeRow(table_index, routine_catalog.tg_insert, &cells, null, null, snap)) return 0;
                 if (!secured_row) try D.finishRow(ctx, &self.tables[insert.table], derived, &cells);
-                if (table_index != insert.table) {
+                // A partition (routed to, or named) still admits the row the
+                // triggers produced (ExecPartitionCheck).
+                if (table_index != insert.table or self.tables[table_index].partition.bound != .none) {
                     // The bound reads the partition's own numbering.
                     if (sameLayout(&self.tables[insert.table], &self.tables[table_index])) {
                         try self.checkPartitionBound(table_index, &cells, snap);
@@ -31350,6 +31398,7 @@ pub fn Database(comptime config: Config) type {
                 try self.session.checkpoint();
                 const row = X.rowAt(work, joined.list, index);
                 for (1..config.relations) |relation| ctx.tuple[relation] = row + joined.offsets[relation];
+                if (self.merge_returned) |state| state.key = @intCast(index);
                 if (pass == .inserts) {
                     if (!try self.familyMatched(&ctx, merge, snap)) try self.mergeInsert(slot, &ctx, merge, snap);
                     tx.progress = position.* + 1;
@@ -31374,6 +31423,8 @@ pub fn Database(comptime config: Config) type {
             if (by_source) for (0..table.row_high) |target_row| {
                 defer position.* += 1;
                 if (position.* < done) continue;
+                // Target rows no source row matched follow the joined rows.
+                if (self.merge_returned) |state| state.key = @as(i64, 1 << 40) + @as(i64, @intCast(position.*));
                 try self.session.checkpoint();
                 if (table.rows[target_row].newest == 0) continue;
                 const version = S.visibleAt(table, target_row, snap) orelse continue;
@@ -31488,7 +31539,10 @@ pub fn Database(comptime config: Config) type {
         /// MERGE ... RETURNING rows, evaluated as each action runs (the
         /// source row is bound then) into the top of the query workspace,
         /// pinned row by row: the newest row lowest.
-        const MergeReturned = struct { on: bool = false, top: usize = 0, rows: usize = 0 };
+        /// `keyed` (familyMerge): each row carries one more cell, the
+        /// source row's position, and the rows come out in that order (as
+        /// PostgreSQL's single join over the family emits them).
+        const MergeReturned = struct { on: bool = false, top: usize = 0, rows: usize = 0, keyed: bool = false, key: i64 = 0 };
 
         /// One RETURNING row of a MERGE action: relation 0 the target's new
         /// image (old for DELETE), the sources as bound, OLD / NEW and the
@@ -31504,7 +31558,10 @@ pub fn Database(comptime config: Config) type {
             var new_row: ?[*]const Cell = null;
             if (old == null or !std.mem.eql(u8, action, "DELETE")) {
                 for (tx.writes[written..tx.write_len]) |entry| {
-                    if ((entry.kind != .insert and entry.kind != .update) or (entry.table != merge.table and !self.descends(entry.table, merge.table))) continue;
+                    if (entry.kind != .insert and entry.kind != .update) continue;
+                    // A family member's moved row lands in another member.
+                    const family = if (self.family_root) |root| self.descends(entry.table, root) else false;
+                    if (entry.table != merge.table and !self.descends(entry.table, merge.table) and !family) continue;
                     const member = &self.tables[entry.table];
                     const stored = S.borrowVersionRow(member, entry.new, &scratch[1]);
                     // A partition numbering its columns otherwise: RETURNING
@@ -31532,9 +31589,11 @@ pub fn Database(comptime config: Config) type {
             ctx.tuple[images + 2] = &action_row;
             const work = &self.workspace.query;
             const width = merge.returning.count;
-            if (work.cell_high - work.cell_low < width) return work.short(.work_cells);
-            const at = work.cell_high - width;
+            const stride = width + @intFromBool(state.keyed);
+            if (work.cell_high - work.cell_low < stride) return work.short(.work_cells);
+            const at = work.cell_high - stride;
             for (merge.returning.targets[0..width], 0..) |id, column| work.cells[at + column] = try E.eval(ctx, id);
+            if (state.keyed) work.cells[at + width] = .{ .integer = state.key };
             work.cell_high = at;
             work.pinned_cells = work.cells.len - work.top_cells - work.cell_high;
             state.rows += 1;
@@ -31545,12 +31604,28 @@ pub fn Database(comptime config: Config) type {
         fn mergeReturnedRows(self: *Self, merge: *const B.Merge, state: *const MergeReturned, result_cells: usize) Error!void {
             const work = &self.workspace.query;
             const width = merge.returning.count;
+            const stride = width + @intFromBool(state.keyed);
             const rows = state.rows;
             if (rows > result_cells / @max(width, 1)) return self.resultFull();
             const low = work.cell_low;
-            if (low + rows * width > state.top - rows * width) return work.short(.work_cells);
+            if (low + rows * width > state.top - rows * stride) return work.short(.work_cells);
             for (0..rows) |row| {
-                const from = state.top - (row + 1) * width;
+                var chosen = row;
+                if (state.keyed) {
+                    // The unused row with the lowest source position, the
+                    // earliest written first among equals.
+                    var best: ?i64 = null;
+                    for (0..rows) |candidate| {
+                        const key_cell = work.cells[state.top - (candidate + 1) * stride + width];
+                        if (key_cell != .integer) continue;
+                        if (best == null or key_cell.integer < best.?) {
+                            best = key_cell.integer;
+                            chosen = candidate;
+                        }
+                    }
+                    work.cells[state.top - (chosen + 1) * stride + width] = .null_value;
+                }
+                const from = state.top - (chosen + 1) * stride;
                 std.mem.copyForwards(Cell, work.cells[low + row * width ..][0..width], work.cells[from..][0..width]);
             }
             work.cell_low = low + rows * width;

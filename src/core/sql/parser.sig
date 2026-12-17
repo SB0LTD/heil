@@ -2384,10 +2384,11 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (try self.takeWord("FROM")) {
                 out.direction = .from;
-                if (!try self.takeRaw("stdin")) try self.copyFile(&out);
+                // copy_file_name: STDIN and STDOUT both name the client.
+                if (!try self.takeRaw("stdin") and !try self.takeRaw("stdout")) try self.copyFile(&out);
             } else if (try self.takeRaw("to")) {
                 out.direction = .to;
-                if (!try self.takeRaw("stdout")) try self.copyFile(&out);
+                if (!try self.takeRaw("stdout") and !try self.takeRaw("stdin")) try self.copyFile(&out);
             } else return error.Syntax;
             if (binary_at) |at| {
                 var arg: CopyArg = .{ .kind = .string };

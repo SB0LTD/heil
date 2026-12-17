@@ -3145,6 +3145,14 @@ pub fn Routines(comptime config: types.Config) type {
                     inline for (.{ "select", "insert", "update", "delete", "with", "values", "merge", "create", "drop", "alter", "truncate", "table", "call", "do", "lock", "set", "reset", "show" }) |word| {
                         if (c.is(word)) return true;
                     }
+                    // Utility statements PL/pgSQL passes to the SQL engine,
+                    // unless the word starts an assignment to a variable.
+                    inline for (.{ "analyze", "vacuum", "notify", "listen", "unlisten", "grant", "revoke", "comment", "reindex", "cluster", "discard", "refresh" }) |word| {
+                        if (c.is(word)) {
+                            const next = c.peek() catch return false;
+                            return next.kind != .symbol or next.symbol == .semicolon;
+                        }
+                    }
                     return false;
                 }
 

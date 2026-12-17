@@ -20291,9 +20291,8 @@ pub fn Binder(comptime config: types.Config) type {
             // owner record is never durable.
             // INHERITS / PARTITION OF need the parents' ownership, which
             // the executor checks (checkPrivileges); AS reads its query's
-            // relations under the creator's privileges (expandRelations,
-            // column reads), LIKE stays superuser-only here.
-            if (create.like != null) return false;
+            // relations, LIKE its source table's columns, under the
+            // creator's privileges (expandRelations, column reads).
             // Column defaults, CHECK and FOREIGN KEY need no ownership
             // model beyond the table's (privileges lane: REFERENCES is
             // checked after binding); owned sequences (SERIAL, identity)
@@ -21646,7 +21645,20 @@ pub fn Binder(comptime config: types.Config) type {
             // A partitioned table takes ALTER COLUMN TYPE (it recurses into
             // its partitions); other changes keep their relkind check.
             var type_only = alter.actions.len != 0;
-            for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and (action.* == .alter_type or action.* == .add_column or action.* == .rename_column or action.* == .drop_column);
+            for (context.pool.actionsOf(alter.actions)) |*action| type_only = type_only and switch (action.*) {
+                .alter_type, .add_column, .rename_column, .drop_column => true,
+                // CHECK constraints recurse into the partitions.
+                .add_constraint => |constraint_index| alter.constraints[constraint_index].kind == .check,
+                .drop_constraint => |*drop| blk: {
+                    const keyed = &context.tables[index];
+                    const name = toName(context, drop.name);
+                    for (keyed.constraints[0..keyed.constraint_count]) |*constraint| {
+                        if (constraint.kind == .check and types.same(constraint.name.slice(), name.slice())) break :blk true;
+                    }
+                    break :blk false;
+                },
+                else => false,
+            };
             var only_legacy_options = true;
             var sets_defaults = alter.actions.len != 0;
             var has_legacy_options = false;
@@ -24269,6 +24281,8 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindLike(context: *const Context, like: *const Ast.Like, out: *Create) Error!void {
             const source_index = try resolveQualified(context, like.table.schema, like.table.name);
             const source = &context.tables[source_index];
+            // transformTableLikeClause: SELECT on the source.
+            if (context.column_reads) |reads| reads.noteAll(source_index, source.column_count);
             if (out.count + source.column_count > config.columns) return over(context, .columns, error.ColumnCapacity);
             const at = like.position;
             const shift = source.column_count;
@@ -24528,10 +24542,12 @@ pub fn Binder(comptime config: types.Config) type {
                     continue;
                 }
                 if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                // FigureColname sees merge_action() before it becomes the
+                // action row's column.
+                result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 mergeActionCalls(context, target.expr, @intCast(images + 2));
                 try valueExpr(context, &scope, target.expr);
                 result.targets[result.count] = target.expr;
-                result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
                 result.types[result.count] = types.dataTypeOf(context.node(target.expr).ty);
                 result.typmods[result.count] = outputTypmod(context, target.expr);
                 result.count += 1;
