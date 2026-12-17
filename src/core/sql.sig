@@ -17679,14 +17679,24 @@ pub fn Database(comptime config: Config) type {
             for (spec.roles[0..spec.count]) |name| {
                 const role = try self.objectRole(source, name, latest);
                 if (role == CO.public_role) return error.UndefinedObject;
-                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) return error.InsufficientPrivilege;
+                if (!self.privilegedRole(latest) and !self.catalog_objects.memberOf(self.session.role, role, true, latest)) {
+                    // DropOwnedObjects / ReassignOwnedObjects (42501).
+                    const verb = if (drop) "drop" else "reassign";
+                    return self.raiseWith(error.InsufficientPrivilege).message("permission denied to {s} objects", .{verb})
+                        .detail("Only roles with privileges of role \"{s}\" may {s} objects owned by it.", .{ self.catalog_objects.roleName(role, latest) orelse "", verb }).raise();
+                }
                 try self.checkLargeAclRole(slot, role, snap);
                 if (std.mem.indexOfScalar(u32, out[0..count], role) != null) continue;
                 out[count] = role;
                 count += 1;
             }
-            _ = drop;
-            for (out[0..count]) |role| if (role == CO.bootstrap_role or CO.predefinedRole(role)) return error.DependentObjects;
+            for (out[0..count]) |role| {
+                if (role != CO.bootstrap_role and !CO.predefinedRole(role)) continue;
+                // shdepDropOwned / shdepReassignOwned (2BP01).
+                const role_name = self.catalog_objects.roleName(role, latest) orelse "";
+                if (drop) return self.raiseWith(error.DependentObjects).message("cannot drop objects owned by {s} because they are required by the database system", .{role_name}).raise();
+                return self.raiseWith(error.DependentObjects).message("cannot reassign ownership of objects owned by {s} because they are required by the database system", .{role_name}).raise();
+            }
             return out[0..count];
         }
 
