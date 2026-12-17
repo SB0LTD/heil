@@ -206,7 +206,9 @@ pub fn Dml(comptime config: types.Config) type {
                 sub.source = column.expression.slice();
                 sub.row = cells;
                 const evaluated = try E.eval(&sub, id);
-                cells[index] = try store(column, evaluated, ctx.session);
+                // A NULL is left to the row's NOT NULL pass, which names
+                // the column and the row (ExecConstraints).
+                cells[index] = try storeNullable(column, evaluated, ctx.session);
             }
         }
 
@@ -357,6 +359,10 @@ pub fn Dml(comptime config: types.Config) type {
                 if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells);
             }
             try computeGenerated(ctx, table, derived, cells);
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (column.default_kind != .generated) continue;
+                if (cells[index] == .null_value and column.not_null) return notNullViolation(ctx.session, table, index, cells);
+            }
             try checkConstraints(ctx, table, derived, cells);
         }
     };
