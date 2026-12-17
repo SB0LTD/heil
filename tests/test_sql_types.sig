@@ -629,7 +629,53 @@ fn typesLaneFollowUp() !void {
     try says("SELECT '-infinity'::interval::time", "cannot convert infinite interval to time", null, null);
     try says("SELECT CAST(interval '02:03' AS time with time zone)", "cannot cast type interval to time with time zone", null, null);
     try says("SELECT 1::int4::point", "cannot cast type integer to point", null, null);
+    try typesLaneRound3();
 }
+
+/// Round 3 (types lane): pg_convert, int2vector / oidvector, row pattern
+/// operators, date - time, interval epoch, standard_conforming_strings.
+fn typesLaneRound3() !void {
+    // convert_to / convert_from / convert (mbutils.c).
+    try row("SELECT convert_to('a\u{e9}', 'LATIN1'), convert_from('\\x61e9', 'LATIN1'), convert_from('\\xc2b0', 'UTF8'), length(convert_to('a\u{e9}', 'UTF8'))", "\\x61e9|a\u{e9}|\u{b0}|3");
+    try row("SELECT convert('ABC'::bytea, 'EUC_JP', 'UTF8'), convert('ABC'::bytea, 'WIN1251', 'KOI8R'), octet_length('\\x0102'::bytea), bit_length('\\x0102'::bytea)", "\\x414243|\\x414243|2|16");
+    try says("SELECT convert_to('\u{20ac}', 'LATIN1')", "character with byte sequence 0xe2 0x82 0xac in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"", null, null);
+    try says("SELECT convert_from('\\xc328', 'UTF8')", "invalid byte sequence for encoding \"UTF8\": 0xc3 0x28", null, null);
+    try says("SELECT convert_from('\\x00', 'LATIN1')", "invalid byte sequence for encoding \"LATIN1\": 0x00", null, null);
+    try says("SELECT convert('ABC'::bytea, 'LATIN1', 'LATIN2')", "default conversion function for encoding \"LATIN1\" to \"LATIN2\" does not exist", null, null);
+    try says("SELECT convert_to('a', 'nonsense')", "invalid destination encoding name \"nonsense\"", null, null);
+    try says("SELECT convert_from('a', 'nonsense')", "invalid source encoding name \"nonsense\"", null, null);
+    // int2vector / oidvector (int.c, oid.c).
+    try row("SELECT ' 1 2  3'::int2vector, '1 2 4'::oidvector, pg_typeof('1'::oidvector), ('1 2 3'::int2vector)[0], array[5,6]::int2vector", "1 2 3|1 2 4|oidvector|1|5 6");
+    try row("SELECT pg_input_is_valid(' 1 3  5 ', 'int2vector'), pg_input_is_valid('01 01XYZ', 'oidvector'), pg_input_is_valid('01 9999999999', 'oidvector')", "t|f|f");
+    try says("SELECT '1 asdf'::int2vector", "invalid input syntax for type smallint: \"asdf\"", null, null);
+    try says("SELECT '50000'::int2vector", "value \"50000\" is out of range for type smallint", null, null);
+    try says("SELECT array[]::oidvector", "array is not a valid oidvector", null, null);
+    // pattern and LIKE operators, row comparisons (rowtypes.c).
+    try row("SELECT 'a' ~<~ 'b', 'B' ~<~ 'a', 'ab  '::char(4) ~<=~ 'ab'::char(2), 'abc' ~~ 'a%', 'abc' !~~* 'A%'", "t|t|t|t|f");
+    try row("SELECT ROW('ABC','DEF') ~<=~ ROW('DEF','ABC'), ROW('ABC','DEF') ~>=~ ROW('DEF','ABC')", "t|f");
+    try says("SELECT ROW('ABC','DEF') ~~ ROW('DEF','ABC')", "could not determine interpretation of row comparison operator ~~", null, "Row comparison operators must be associated with btree operator families.");
+    try exec("CREATE TYPE r3_point AS (a int, b point)");
+    try says("SELECT row(1, '(1,2)')::r3_point < row(1, '(1,3)')::r3_point", "could not identify a comparison function for type point", null, null);
+    try says("SELECT row(1, '(1,2)')::r3_point <> row(1, '(1,3)')::r3_point", "could not identify an equality operator for type point", null, null);
+    try row("SELECT row(2, '(1,2)')::r3_point <> row(1, '(1,3)')::r3_point", "t");
+    // The contract database holds three tables: the earlier sections' go.
+    try exec("DROP TABLE IF EXISTS amounts, small, events");
+    try exec("CREATE TABLE r3_name (first text, last text)");
+
+    try exec("CREATE TABLE r3_people (fn r3_name, bd date)");
+    try says("ALTER TABLE r3_name ADD COLUMN suffix text DEFAULT ''", "cannot alter table \"r3_name\" because column \"r3_people.fn\" uses its row type", null, null);
+    // date - time, interval units (timestamp.c).
+    try row("SELECT date '1991-02-03' - time '04:05:06', pg_typeof(date '1991-02-03' - time '04:05:06')", "1991-02-02 19:54:54|timestamp without time zone");
+    try says("SELECT date_trunc('week', interval '1 month')", "unit \"week\" not supported for type interval", "Months usually have fractional weeks.", null);
+    try row("SELECT extract(epoch from interval '1000000000 days'), extract(epoch from interval '1 day 2 us')", "86400000000000.000000|86400.000002");
+    // standard_conforming_strings = off (scan.l).
+    db.session.nonstandard_strings = true;
+    defer db.session.nonstandard_strings = false;
+    try row("SELECT 'a\\\\b', 'c\\'d', 'x\\ty', E'\\\\'", "a\\b|c'd|x\ty|\\");
+    try says("SELECT U&'d\\0061t'", "unsafe use of string constant with Unicode escapes", "String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.", null);
+    try row("SELECT 'tricky' AS U&\"\\\" UESCAPE '!'", "tricky");
+}
+
 
 
 pub fn main(init: std.process.Init) !void {
