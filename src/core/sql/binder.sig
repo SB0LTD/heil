@@ -1341,7 +1341,20 @@ pub fn Binder(comptime config: types.Config) type {
         };
 
         /// USING column merged from the relations joined before `right`.
-        const Using = struct { name: V.Name, left: u8, left_column: u16, right: u8, right_column: u16, join: ast.JoinKind, item: u8 = 0 };
+        const Using = struct {
+            name: V.Name,
+            left: u8,
+            left_column: u16,
+            right: u8,
+            right_column: u16,
+            join: ast.JoinKind,
+            item: u8 = 0,
+            /// An operand that is itself an earlier merged column (`a FULL
+            /// JOIN b USING (x) FULL JOIN c USING (x)`): its entry's index.
+            left_using: u16 = no_using,
+            right_using: u16 = no_using,
+        };
+        const no_using: u16 = 0xffff;
 
         /// CTE names visible to a query block (innermost WITH first).
         const CteEnv = struct {
@@ -14839,7 +14852,42 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A merged USING column: the left column (INNER/LEFT), the right
         /// one (RIGHT) or COALESCE(left, right) (FULL).
+        /// One operand of a merged USING column: a FROM item's column or,
+        /// when that operand merged it already, the earlier merged column.
+        fn usingSide(context: *const Context, scope: *const Scope, owner: *const Scope, level: u8, entry: *const Using, right: bool) Error!u16 {
+            const id = try context.pool.add(.{ .kind = .column });
+            const nested = if (right) entry.right_using else entry.left_using;
+            if (nested != no_using) {
+                try bindUsing(context, scope, context.node(id), owner, level, &owner.using[nested]);
+            } else {
+                bindColumn(context, scope, context.node(id), owner, level, if (right) entry.right else entry.left, if (right) entry.right_column else entry.left_column);
+            }
+            return id;
+        }
+
         fn bindUsing(context: *const Context, scope: *const Scope, n: *ast.Node, owner: *const Scope, level: u8, entry: *const Using) Error!void {
+            if (entry.left_using != no_using or entry.right_using != no_using) {
+                const next = n.next;
+                const name = n.name;
+                if (entry.join == .full) {
+                    const left = try usingSide(context, scope, owner, level, entry, false);
+                    const right = try usingSide(context, scope, owner, level, entry, true);
+                    const target = value.common(context.node(left).ty, context.node(right).ty) orelse return error.TypeMismatch;
+                    context.node(left).next = right;
+                    const head = try convertList(context, left, target);
+                    n.* = .{ .kind = .coalesce, .b = head, .ty = target, .next = next, .name = name, .depth = 3 };
+                    return;
+                }
+                const right = entry.join == .right;
+                const side = try usingSide(context, scope, owner, level, entry, right);
+                const other = try usingSide(context, scope, owner, level, entry, !right);
+                const target = value.common(context.node(side).ty, context.node(other).ty) orelse context.node(side).ty;
+                const converted = if (target == context.node(side).ty) side else try convert(context, side, target, -1, .implicit);
+                n.* = context.node(converted).*;
+                n.next = next;
+                if (n.kind == .column) n.name = name;
+                return;
+            }
             switch (entry.join) {
                 .right => bindColumn(context, scope, n, owner, level, entry.right, entry.right_column),
                 .full => {
@@ -16467,12 +16515,19 @@ pub fn Binder(comptime config: types.Config) type {
                 return;
             }
             const body = &context.pool.queries[cte.query];
-            if (q.recursive and body.set_op == .@"union" and body.cte_count == 0) {
+            if (q.recursive and body.set_op == .@"union") {
                 try recursiveClauses(context, body);
+                // The body's own WITH list (`WITH s AS (...) a UNION ALL b`)
+                // binds first; both terms see it.
+                var body_env: CteEnv = .{ .parent = local, .outer_scope = parent };
+                const base: *const CteEnv = if (body.cte_count != 0) blk: {
+                    for (body.ctes[0..body.cte_count]) |*inner| try bindCte(context, body, inner, parent, &body_env);
+                    break :blk &body_env;
+                } else local;
                 const plan_id = try newPlan(context);
                 // The non-recursive term sees the query only to reject a
                 // reference to it (42P19).
-                var self_env = local.*;
+                var self_env = base.*;
                 self_env.ids[self_env.count] = id;
                 self_env.count += 1;
                 plans.ctes[id].binding = .non_recursive;
@@ -16496,7 +16551,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try applyAliases(context, plan_id, cte);
                 plans.ctes[id].plan = plan_id;
                 plans.ctes[id].recursive = true;
-                var with_self = local.*;
+                var with_self = base.*;
                 with_self.ids[with_self.count] = id;
                 with_self.count += 1;
                 // The SEARCH / CYCLE names exist while the recursive term
@@ -18053,8 +18108,12 @@ pub fn Binder(comptime config: types.Config) type {
                 else => return error.AmbiguousColumn,
             }
             var right: ?[2]usize = null;
-            for (scope.using[0..scope.using_count]) |*entry| {
-                if (entry.left >= index and entry.right <= last and types.same(entry.name.slice(), wanted.slice())) right = .{ entry.left, entry.left_column };
+            var right_using: u16 = no_using;
+            for (scope.using[0..scope.using_count], 0..) |*entry, position| {
+                if (entry.left >= index and entry.right <= last and types.same(entry.name.slice(), wanted.slice())) {
+                    right = .{ entry.left, entry.left_column };
+                    right_using = @intCast(position);
+                }
             }
             if (right == null) for (scope.rels[index .. last + 1], index..) |*rel, rel_index| {
                 for (0..relationWidth(context, rel)) |column| {
@@ -18064,6 +18123,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             const right_hit = right orelse return error.ColumnNotFound;
             var left: ?[2]usize = null;
+            var left_using: u16 = no_using;
             var position = scope.using_count;
             while (position != 0) {
                 position -= 1;
@@ -18071,6 +18131,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (entry.right < scope.rel_first or entry.right >= index) continue;
                 if (types.same(entry.name.slice(), wanted.slice())) {
                     left = .{ entry.left, entry.left_column };
+                    left_using = @intCast(position);
                     break;
                 }
             }
@@ -18081,10 +18142,11 @@ pub fn Binder(comptime config: types.Config) type {
             };
             const hit = left orelse return error.ColumnNotFound;
             if (scope.using_count == config.columns) return over(context, .columns, error.ColumnCapacity);
-            scope.using[scope.using_count] = .{ .name = wanted, .left = @intCast(hit[0]), .left_column = @intCast(hit[1]), .right = @intCast(right_hit[0]), .right_column = @intCast(right_hit[1]), .join = join, .item = @intCast(index) };
+            scope.using[scope.using_count] = .{ .name = wanted, .left = @intCast(hit[0]), .left_column = @intCast(hit[1]), .right = @intCast(right_hit[0]), .right_column = @intCast(right_hit[1]), .join = join, .item = @intCast(index), .left_using = left_using, .right_using = right_using };
             scope.using_count += 1;
-            const a = try columnNode(context, scope, hit[0], hit[1]);
-            const b = try columnNode(context, scope, right_hit[0], right_hit[1]);
+            const entry = &scope.using[scope.using_count - 1];
+            const a = try usingSide(context, scope, scope, 0, entry, false);
+            const b = try usingSide(context, scope, scope, 0, entry, true);
             const eq = try context.pool.add(.{ .kind = .binary, .op = .eq, .a = a, .b = b, .ty = .boolean });
             const node = context.node(eq);
             try comparable(context, &node.a, &node.b);
@@ -19933,8 +19995,11 @@ pub fn Binder(comptime config: types.Config) type {
                     source.view = .pg_settings;
                 } else if (item.function != none) {
                     // A function in FROM is implicitly LATERAL (B11).
+                    // transformFromClauseItem: the left side of every
+                    // enclosing join is visible to LATERAL, not only the
+                    // items of its own parenthesized operand.
                     const saved = scope.rel_first;
-                    scope.rel_first = enclosingGroup(q, index);
+                    scope.rel_first = 0;
                     const child = bindTableFunction(context, &scope, item, env);
                     scope.rel_first = saved;
                     rel.plan = try child;
@@ -19955,7 +20020,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // operand) are the derived table's parent scope; outer
                     // references mark this plan through markCorrelated.
                     const saved = scope.rel_first;
-                    scope.rel_first = enclosingGroup(q, index);
+                    scope.rel_first = 0;
                     plans.sublink = .lateral;
                     scope.from_clause = true;
                     const child = bindPlan(context, item.query, &scope, env, false);
