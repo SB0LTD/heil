@@ -22992,6 +22992,17 @@ pub fn Binder(comptime config: types.Config) type {
         /// every parent CHECK constraint by name and text (42804). The bound
         /// must not overlap a sibling's (42P17). Rows are checked when the
         /// statement runs (23514).
+        /// The name of a ROW trigger of table `oid` with transition tables
+        /// (find_first_trigger_with_transition_tables... ATExecAttachPartition).
+        fn transitionRowTrigger(context: *const Context, oid: u32) ?[]const u8 {
+            const set = context.routines orelse return null;
+            for (&set.triggers) |*trigger| {
+                if (!trigger.live or trigger.table_oid != oid or !trigger.stamp.visible(context.snapshot)) continue;
+                if (trigger.tgtype & routine_catalog.tg_row != 0 and (trigger.old_table.len != 0 or trigger.new_table.len != 0)) return trigger.name.slice();
+            }
+            return null;
+        }
+
         fn bindAttach(context: *const Context, parent_index: usize, reference: Ast.TableRef, spec: *const Ast.PartitionBound, result: *Bound) Error!void {
             const parent = &context.tables[parent_index];
             if (parent.relkind != 'p') return fail(context, error.WrongObjectType).message("ALTER action ATTACH PARTITION cannot be performed on relation \"{s}\"", .{parent.name.slice()})
@@ -23022,6 +23033,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (findColumnIndex(parent, column.name.slice()) == null) return fail(context, error.TypeMismatch).message("table \"{s}\" contains column \"{s}\" not found in parent \"{s}\"", .{ entry.name.slice(), column.name.slice(), parent.name.slice() })
                     .detail("The new partition may contain only the columns present in parent.", .{}).raise();
             }
+            if (transitionRowTrigger(context, entry.oid)) |trigger| return fail(context, error.UnsupportedStatement).message("trigger \"{s}\" prevents table \"{s}\" from becoming a partition", .{ trigger, entry.name.slice() })
+                .detail("ROW triggers with transition tables are not supported on partitions.", .{}).raise();
             for (parent.columns[0..parent.column_count]) |*column| {
                 const at = findColumnIndex(entry, column.name.slice()) orelse return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                 const own = &entry.columns[at];
@@ -23175,6 +23188,8 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.TableExists).message("circular inheritance not allowed", .{})
                         .detail("\"{s}\" is already a child of \"{s}\".", .{ parent.name.slice(), entry.name.slice() }).raise();
                 if (current.len == list.len) return error.ProgramLimitExceeded;
+                if (transitionRowTrigger(context, entry.oid)) |trigger| return fail(context, error.UnsupportedStatement).message("trigger \"{s}\" prevents table \"{s}\" from becoming an inheritance child", .{ trigger, entry.name.slice() })
+                    .detail("ROW triggers with transition tables are not supported in inheritance hierarchies.", .{}).raise();
                 for (parent.columns[0..parent.column_count]) |*column| {
                     const at = definitionColumn(out.columns[0..out.count], column.name.slice()) orelse
                         return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
@@ -24391,7 +24406,11 @@ pub fn Binder(comptime config: types.Config) type {
             // Through a family (Database.familyMerge) each member, and the
             // root for the inserts, is bound as the target in turn.
             const family = context.family_target != null;
-            const index = try modifyingTable(context, context.family_target orelse try resolveQualified(context, merge.table.schema, merge.table.name), family);
+            const named = context.family_target orelse try resolveQualified(context, merge.table.schema, merge.table.name);
+            // CheckValidResultRel (42809).
+            if (context.tables[named].relkind == 'm') return fail(context, error.WrongObjectType).message("cannot execute MERGE on relation \"{s}\"", .{context.tables[named].name.slice()})
+                .detail("This operation is not supported for materialized views.", .{}).raise();
+            const index = try modifyingTable(context, named, family);
             const entry = &context.tables[index];
             if (entry.primary_column) |key| if (entry.columns[key].default_kind == .mysql_auto_increment)
                 return error.UnsupportedStatement;
@@ -24407,6 +24426,10 @@ pub fn Binder(comptime config: types.Config) type {
                 out.target_where = try bindWhere(context, &target_scope, merge.target_where);
             }
             try bindSources(context, merge.source, &scope, &out.source, &out.offsets);
+            // checkNameSpaceConflicts: the target's name is not a source's.
+            for (scope.rels[1..scope.rel_count]) |*rel| if (types.same(rel.name.slice(), scope.rels[0].name.slice()))
+                return fail(context, error.DuplicateAlias).message("name \"{s}\" specified more than once", .{rel.name.slice()})
+                    .detail("The name is used both as MERGE target table and data source.", .{}).raise();
             out.on = try bindWhere(context, &scope, merge.on);
             try bindChecks(context, index, entry, &out.checks);
             // transformMergeStmt: after an unconditional WHEN of one kind

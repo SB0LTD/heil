@@ -6893,6 +6893,8 @@ pub fn Database(comptime config: Config) type {
             _ = try self.bindFamily(original, mode, root, snap, &bound);
             const is_update = bound == .update;
             const returning = if (is_update) bound.update.returning.count else bound.delete.returning.count;
+            // UPDATE OF triggers read the SET list as the root numbers it.
+            const root_assigned: [config.columns]u16 = if (is_update) bound.update.values else @splat(ast.none);
             if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
             try self.checkPrivileges(&bound, snap);
             self.workspace.security_check = ast.none;
@@ -6918,7 +6920,7 @@ pub fn Database(comptime config: Config) type {
                     else => return error.UnsupportedStatement,
                 };
             }
-            try self.afterTriggers(slot, self.statement_start, if (bound == .update) &bound.update.values else null, snap);
+            try self.afterTriggersIn(slot, self.statement_start, if (is_update) &root_assigned else null, snap, .{ .assigned_table = root });
             try self.statementTriggers(root, 0, &.{event}, snap);
             try self.cascadedStatements(snap, null);
             self.outcome = .{ .affected = affected, .command = command };
@@ -31144,6 +31146,33 @@ pub fn Database(comptime config: Config) type {
                 out.cells = cells;
                 return;
             }
+            // A partitioned target: the routed partition's BEFORE ROW
+            // triggers (CopyFrom fires them after ExecFindPartition, on the
+            // row in the partition's numbering), after COPY ... WHERE.
+            if (table.relkind == 'p') {
+                var cells: E.Row = undefined;
+                try D.copiedRowDeferred(&ctx, table, &provided, derived, &cells);
+                try self.copyWhere(source, &bound, &cells);
+                if (self.copy_skip) return;
+                const leaf = try self.routeRow(slot, table_index, &cells, snap);
+                if (self.beforeRowTriggers(leaf, routine_catalog.tg_insert, snap)) {
+                    self.routine_result = self.copy_result;
+                    self.statement_start = tx.subs[tx.sub_len - 1].write_start;
+                    const same = sameLayout(table, &self.tables[leaf]);
+                    var leaf_cells: E.Row = cells;
+                    if (!same) remapRow(table, &self.tables[leaf], &cells, &leaf_cells);
+                    if (!(self.beforeRow(leaf, routine_catalog.tg_insert, &leaf_cells, null, null, snap) catch |err| return if (err == error.WouldBlock) error.LockNotAvailable else err)) {
+                        self.copy_skip = true;
+                        out.cells = cells;
+                        return;
+                    }
+                    if (same) cells = leaf_cells else remapRow(&self.tables[leaf], table, &leaf_cells, &cells);
+                }
+                var check_ctx = self.evalContext(source);
+                try D.finishRow(&check_ctx, table, derived, &cells);
+                out.cells = cells;
+                return;
+            }
             // BEFORE ROW triggers between the defaults and NOT NULL,
             // generated columns and CHECK (B11 wave 5; COPY applies no rules).
             if (self.beforeRowTriggers(table_index, routine_catalog.tg_insert, snap)) {
@@ -39170,9 +39199,15 @@ pub fn Database(comptime config: Config) type {
 
         /// UPDATE OF columns: one of them is a SET target (or, without the
         /// statement's SET list, changed its value).
-        fn updateOfFires(trigger: *const RC.Trigger, event: u8, assigned: ?*const [config.columns]u16, new: ?*const E.Row, old: ?*const E.Row) bool {
+        /// The trigger's columns are numbered as its own table; `assigned`
+        /// as table `assigned_table`, the rows as table `row_table` (a
+        /// partition may order its columns otherwise: by name).
+        fn updateOfFires(self: *const Self, trigger: *const RC.Trigger, event: u8, assigned: ?*const [config.columns]u16, assigned_table: usize, new: ?*const E.Row, old: ?*const E.Row, row_table: usize, snap: Snapshot) bool {
             if (event != tg.tg_update or trigger.column_count == 0) return true;
-            for (trigger.columns[0..trigger.column_count]) |column| {
+            const owner: ?*const S.Table = if (self.visibleTableSlot(trigger.table_oid, snap)) |at| &self.tables[at] else null;
+            const numbered = if (assigned != null) &self.tables[assigned_table] else &self.tables[row_table];
+            for (trigger.columns[0..trigger.column_count]) |listed| {
+                const column = if (owner) |table| (if (table == numbered or sameLayout(table, numbered)) listed else columnIn(table, listed, numbered) orelse continue) else listed;
                 if (assigned) |set| {
                     if (set[column] != ast.none) return true;
                 } else if (new != null and old != null and !sameCell(&new.?[column], &old.?[column])) return true;
@@ -39326,7 +39361,7 @@ pub fn Database(comptime config: Config) type {
             for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
                 if (!self.triggerMatches(trigger, tg.tg_before, true, event)) continue;
-                if (!updateOfFires(trigger, event, assigned, new, old)) continue;
+                if (!self.updateOfFires(trigger, event, assigned, table_index, new, old, table_index, snap)) continue;
                 var old_copy: E.Row = undefined;
                 if (old) |row| old_copy = row.*;
                 const old_row: ?*E.Row = if (old != null) &old_copy else null;
@@ -39382,7 +39417,9 @@ pub fn Database(comptime config: Config) type {
         /// Which writes an AFTER ROW pass fires for: every one, the target
         /// table's (and its partitions'), or the rows referential actions
         /// wrote elsewhere (their AFTER STATEMENT triggers interleaved).
-        const AfterScope = struct { target: ?usize = null, cascaded: bool = false };
+        /// `assigned_table`: the table the SET list is numbered as (a
+        /// family UPDATE passes its root's; null: each row's table).
+        const AfterScope = struct { target: ?usize = null, cascaded: bool = false, assigned_table: ?usize = null };
 
         /// A referential action's statement triggers (see ri_pairs).
         pub const RiPair = struct { table: usize = 0, event: u8 = 0, end: usize = 0, done: bool = false };
@@ -39500,7 +39537,7 @@ pub fn Database(comptime config: Config) type {
                     // A deferred constraint trigger fires at COMMIT or SET
                     // CONSTRAINTS ... IMMEDIATE (B11 wave 5).
                     if (self.triggerDeferred(slot, trigger)) continue;
-                    if (!updateOfFires(trigger, event, assigned, new, old)) continue;
+                    if (!self.updateOfFires(trigger, event, assigned, scope.assigned_table orelse entry.table, new, old, entry.table, snap)) continue;
                     if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
                     _ = try self.callTrigger(trigger, entry.table, 0, true, event, new, old, snap);
                 }
@@ -39626,7 +39663,7 @@ pub fn Database(comptime config: Config) type {
                         }
                         const new: ?*E.Row = if (entry.kind != .delete) &new_row else null;
                         const old: ?*E.Row = if (entry.kind != .insert) &old_row else null;
-                        if (!updateOfFires(trigger, event, null, new, old)) continue;
+                        if (!self.updateOfFires(trigger, event, null, entry.table, new, old, entry.table, snap)) continue;
                         if (!try self.triggerWhen(trigger, entry.table, new, old)) continue;
                         _ = try self.callTrigger(trigger, entry.table, 0, true, event, new, old, snap);
                     }
@@ -39694,9 +39731,9 @@ pub fn Database(comptime config: Config) type {
                 return self.raiseWith(error.UnsupportedStatement).message("ROW variable naming in the REFERENCING clause is not supported", .{}).hint("Use OLD TABLE or NEW TABLE for naming transition tables.", .{}).raise();
             if (transitions) {
                 if (row and table.parent != 0 and table.partition.bound != .none)
-                    return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is a partition", .{relname}).detail("ROW triggers with transition tables are not supported on partitions.", .{}).raise();
+                    return self.raiseWith(error.UnsupportedStatement).message("ROW triggers with transition tables are not supported on partitions", .{}).raise();
                 if (row and table.parent != 0)
-                    return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is an inheritance child", .{relname}).detail("ROW triggers with transition tables are not supported on inheritance children.", .{}).raise();
+                    return self.raiseWith(error.UnsupportedStatement).message("ROW triggers with transition tables are not supported on inheritance children", .{}).raise();
                 if (kind & (tg.tg_before | tg.tg_instead) != 0)
                     return self.raiseWith(error.InvalidObjectDefinition).message("transition table name can only be specified for an AFTER trigger", .{}).raise();
                 if (kind & tg.tg_truncate != 0)
