@@ -2099,16 +2099,17 @@ fn roundExact(digits: []u8, keep: i64) bool {
     return carry;
 }
 
-/// printf("%.*f", places, value).
+/// printf("%.*f", places, value) with PostgreSQL's own snprintf, which
+/// writes NaN and [-]Infinity.
 fn fixedText(value: f64, places: usize, out: []u8) Error![]const u8 {
     var o: Out = .{ .buf = out };
     if (value != value) {
-        try o.text("nan");
+        try o.text("NaN");
         return out[0..o.len];
     }
     if (std.math.signbit(value)) try o.byte('-');
     if (@abs(value) == std.math.inf(f64)) {
-        try o.text("inf");
+        try o.text("Infinity");
         return out[0..o.len];
     }
     var exact: Exact = .{};
