@@ -1305,6 +1305,8 @@ pub fn Routines(comptime config: types.Config) type {
             var strictness = false;
             var body = false;
             var c_symbol = false;
+            var link_symbol: [64]u8 = undefined;
+            var link_len: usize = 0;
             while (!cursor.atEnd() and !cursor.symbol(.semicolon)) {
                 if (try cursor.take("returns")) {
                     if (cursor.is("null")) {
@@ -1436,8 +1438,10 @@ pub fn Routines(comptime config: types.Config) type {
                     // AS 'obj_file', 'link_symbol' (C functions).
                     if (try cursor.takeSymbol(.comma)) {
                         var symbol: [RC.arg_bytes]u8 = undefined;
-                        _ = try cursor.string(&symbol);
+                        const symbol_len = try cursor.string(&symbol);
                         c_symbol = true;
+                        link_len = @min(symbol_len, link_symbol.len);
+                        @memcpy(link_symbol[0..link_len], symbol[0..link_len]);
                     }
                 } else if (cursor.is("return") or cursor.is("begin")) {
                     // SQL-standard bodies (B11 wave 4): RETURN expression,
@@ -1457,7 +1461,16 @@ pub fn Routines(comptime config: types.Config) type {
             if (!body) return error.InvalidFunctionDefinition;
             // LANGUAGE C: the object file cannot be accessed (58P01, as
             // PostgreSQL for a missing library); a link symbol needs C.
-            if (language and out.language == c_language) return error.UndefinedFile;
+            if (language and out.language == c_language) {
+                // The regression suite's own library (src/test/regress/
+                // regress.c): its functions PostgreSQL's tests load run as
+                // built-in SQL bodies (routine_catalog.regressBody).
+                const symbol = if (c_symbol) link_symbol[0..link_len] else out.name.slice();
+                const routine_name = routine_catalog.regressSymbol(out.body.slice(), symbol) orelse return error.UndefinedFile;
+                try out.body.set(routine_name);
+                out.language = internal_language;
+                c_symbol = false;
+            }
             if (c_symbol) return error.InvalidFunctionDefinition;
             if (out.sql_body and language and out.language != 0) return error.InvalidFunctionDefinition;
             // LANGUAGE internal (B11 wave 6): the symbol must name a built-in
