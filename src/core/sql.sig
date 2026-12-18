@@ -27924,8 +27924,11 @@ pub fn Database(comptime config: Config) type {
             var pf: V.Text = .{};
             var pp: V.Text = .{};
             var ff: V.Text = .{};
-            const local = kind != .check or constraint == null or !constraint.?.inherited;
-            const inherited_count: u16 = if (kind == .check) self.inheritedConstraintCount(table, name, snapshot) else 0;
+            const local = (kind != .check and kind != .foreign) or constraint == null or !constraint.?.inherited;
+            // A partition's clone of its parent's foreign key: conparentid
+            // the parent's, one inheritance (CloneFkReferencing).
+            const parent_constraint: u32 = if (foreign) |item| self.parentForeignKey(table, item, snapshot) else 0;
+            const inherited_count: u16 = if (kind == .check) self.inheritedConstraintCount(table, name, snapshot) else if (parent_constraint != 0) 1 else 0;
             // Index constraints and foreign keys never reach inheritance
             // children (index_constraint_create, addFkConstraint); a
             // partition's come from its parent's.
@@ -27937,7 +27940,7 @@ pub fn Database(comptime config: Config) type {
             try sink.add(&.{
                 intCell(oid), nameCell(name), intCell(table.namespace), .{ .pg_internal_char = label },
                 boolCell(deferrable), boolCell(deferred), boolCell(enforced), boolCell(validated),
-                intCell(table.oid), intCell(0), intCell(index), intCell(0),
+                intCell(table.oid), intCell(0), intCell(index), intCell(parent_constraint),
                 intCell(if (foreign) |item| item.ref_oid else 0),
                 .{ .pg_internal_char = if (foreign) |item| foreignActionCode(item.on_update)[0] else ' ' },
                 .{ .pg_internal_char = if (foreign) |item| foreignActionCode(item.on_delete)[0] else ' ' },
@@ -27950,6 +27953,18 @@ pub fn Database(comptime config: Config) type {
                 if (foreign) |item| try setColumnsArray(item) else .null_value, .null_value,
                 if (kind == .check) try E.textCell(nodeTreeReference(&reference, "CHECK :conoid", oid)) else .null_value,
             });
+        }
+
+        /// The OID of the parent's foreign key that partition `table`'s
+        /// inherited `item` clones (0: none).
+        fn parentForeignKey(self: *const Self, table: *const S.Table, item: *const S.Constraint, snapshot: Snapshot) u32 {
+            if (!item.inherited or table.parent == 0 or table.partition.bound == .none) return 0;
+            const slot = self.visibleTableSlot(table.parent, snapshot) orelse return 0;
+            const parent = &self.tables[slot];
+            for (parent.constraints[0..parent.constraint_count]) |*candidate| {
+                if (S.sameForeignKey(parent.columns[0..parent.column_count], candidate, table.columns[0..table.column_count], item)) return candidate.oid;
+            }
+            return 0;
         }
 
         /// confdelsetcols: the ON DELETE SET ... (columns) attnums.
@@ -31722,8 +31737,22 @@ pub fn Database(comptime config: Config) type {
         /// table "p" violates [RESTRICT setting of ]foreign key constraint
         /// "f" on table "c"`, `Key (id)=(1) is [still ]referenced from table
         /// "c".` (the referencing table's schema, table and constraint).
-        noinline fn referencedViolation(self: *Self, parent: *const S.Table, child: *const S.Table, constraint: *const S.Constraint, old: *const E.Row, restrict: bool) Error {
+        noinline fn referencedViolation(self: *Self, parent: *const S.Table, leaf: *const S.Table, leaf_constraint: *const S.Constraint, old: *const E.Row, restrict: bool, snap: Snapshot) Error {
             const err: Error = if (restrict) error.RestrictViolation else error.ForeignKeyViolation;
+            // A partition's clone reports as its topmost ancestor's
+            // constraint (the referenced side's action trigger is the
+            // root's, CloneFkReferenced).
+            var child = leaf;
+            var constraint = leaf_constraint;
+            while (constraint.inherited and child.parent != 0 and child.partition.bound != .none) {
+                const slot = self.visibleTableSlot(child.parent, snap) orelse break;
+                const above = &self.tables[slot];
+                const owner = for (above.constraints[0..above.constraint_count]) |*candidate| {
+                    if (S.sameForeignKey(above.columns[0..above.column_count], candidate, child.columns[0..child.column_count], constraint)) break candidate;
+                } else break;
+                child = above;
+                constraint = owner;
+            }
             _ = self.raiseWith(err).message("update or delete on table \"{s}\" violates {s}foreign key constraint \"{s}\" on table \"{s}\"", .{
                 parent.name.slice(), if (restrict) "RESTRICT setting of " else "", constraint.name.slice(), child.name.slice() });
             self.messages.put(.detail, "Key ");
@@ -32475,7 +32504,7 @@ pub fn Database(comptime config: Config) type {
                         // referenced (round 6 ddl: PostgreSQL's report).
                         if (still) {
                             const referenced = self.visibleTableSlot(constraint.ref_oid, snap) orelse return error.ForeignKeyViolation;
-                            return self.referencedViolation(&self.tables[referenced], child, constraint, old, false);
+                            return self.referencedViolation(&self.tables[referenced], child, constraint, old, false, snap);
                         }
                         var prior_row: E.Row = undefined;
                         S.copyVersionRow(child, goal, &prior_row);
@@ -32713,11 +32742,11 @@ pub fn Database(comptime config: Config) type {
                 if (liveKey(table, constraint.refColumns(), old, constraint.refColumns(), snap) != .missing) return;
             } else if (self.referencedKey(self.tableSlotOf(referenced), constraint.refColumns(), old, constraint.refColumns(), snap).lookup != .missing) return;
             if (constraint.period == 'f') {
-                if (try self.temporalOrphan(child, self.tableSlotOf(referenced), constraint, old, action == .restrict, snap)) return self.referencedViolation(referenced, child, constraint, old, action == .restrict);
+                if (try self.temporalOrphan(child, self.tableSlotOf(referenced), constraint, old, action == .restrict, snap)) return self.referencedViolation(referenced, child, constraint, old, action == .restrict, snap);
                 return;
             }
             if (liveKey(child, constraint.keyColumns(), old, constraint.refColumns(), snap) != .missing)
-                return self.referencedViolation(referenced, child, constraint, old, action == .restrict);
+                return self.referencedViolation(referenced, child, constraint, old, action == .restrict, snap);
         }
 
         /// Whether constraint `position` of `table` is deferred now in the

@@ -23157,6 +23157,96 @@ pub fn Binder(comptime config: types.Config) type {
             out.check_constraint[out.constraint_count] = true;
         }
 
+        /// In a family member's binding, the name of its clone of the
+        /// root's foreign key `name` (an inherited constraint of the same
+        /// definition: attached ones keep their own names); else `name`.
+        fn familyForeignName(context: *const Context, root_slot: usize, name: V.Name, out: *const AlterTable) V.Name {
+            if (context.family_target == null) return name;
+            const root = &context.tables[root_slot];
+            const parent = for (root.constraints[0..root.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign and types.same(constraint.name.slice(), name.slice())) break constraint;
+            } else return name;
+            for (out.constraints[0..out.constraint_count]) |*constraint| {
+                if (constraint.inherited and S.sameForeignKey(root.columns[0..root.column_count], parent, out.columns[0..out.count], constraint)) return constraint.name;
+            }
+            return name;
+        }
+
+        fn memberHasForeign(out: *const AlterTable, name: []const u8) bool {
+            for (out.constraints[0..out.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign and types.same(constraint.name.slice(), name)) return true;
+            }
+            return false;
+        }
+
+        /// A partition's part of a foreign key added to its partitioned
+        /// root (addFkRecurseReferencing): an equal constraint of its own
+        /// is attached (tryAttachPartitionForeignKey; it keeps its name and
+        /// is validated when the root's is), else it gets a clone under the
+        /// root's name, or `<name>_1`, ... when it has that name already.
+        fn addMemberForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, root: *const S.Table, entry: *const S.Table, out: *AlterTable) Error!void {
+            const root_name = if (definition.name) |ident| toName(context, ident) else blk: {
+                var scratch_constraints: [config.table_constraints]S.Constraint = undefined;
+                var scratch_count: usize = root.constraint_count;
+                @memcpy(scratch_constraints[0..scratch_count], root.constraints[0..scratch_count]);
+                const root_draft: TableDraft = .{ .name = root.name, .namespace = root.namespace, .columns = out.columns[0..out.count], .constraints = &scratch_constraints, .constraint_count = &scratch_count };
+                try bindTableConstraints(context, definition[0..1], &root_draft, true);
+                if (scratch_count != @as(usize, root.constraint_count) + 1) return error.UnsupportedStatement;
+                break :blk scratch_constraints[root.constraint_count].name;
+            };
+            const added = out.constraint_count;
+            const draft: TableDraft = .{ .name = out.name, .namespace = entry.namespace, .columns = out.columns[0..out.count], .constraints = &out.constraints, .constraint_count = &out.constraint_count };
+            try bindTableConstraints(context, definition[0..1], &draft, true);
+            if (out.constraint_count != added + 1) return error.UnsupportedStatement;
+            const clone = &out.constraints[added];
+            if (definition.not_valid) clone.not_valid = true;
+            for (out.constraints[0..added], 0..) |*existing, at| {
+                if (existing.inherited or !S.sameForeignKey(out.columns[0..out.count], existing, out.columns[0..out.count], clone)) continue;
+                if (existing.not_enforced != clone.not_enforced)
+                    return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" enforceability conflicts with constraint \"{s}\" on relation \"{s}\"", .{ root_name.slice(), existing.name.slice(), out.name.slice() }).raise();
+                existing.inherited = true;
+                if (!clone.not_valid and !clone.not_enforced and existing.not_valid) {
+                    existing.not_valid = false;
+                    out.check_constraint[at] = true;
+                }
+                out.constraint_count = added;
+                out.check_constraint[added] = false;
+                return;
+            }
+            clone.name = root_name;
+            if (memberConstraintNamed(out.constraints[0..added], root_name.slice())) {
+                var pass: usize = 1;
+                while (pass < 10000) : (pass += 1) {
+                    var digits: [20]u8 = undefined;
+                    const label = std.fmt.bufPrint(&digits, "{d}", .{pass}) catch unreachable;
+                    const candidate = objectName(root_name.slice(), "", label);
+                    if (memberConstraintNamed(out.constraints[0..added], candidate.slice()) or namespaceConstraintNamed(context, entry.namespace, candidate.slice())) continue;
+                    clone.name = candidate;
+                    break;
+                }
+            }
+            clone.inherited = true;
+            out.check_constraint[added] = !clone.not_valid and !clone.not_enforced;
+        }
+
+        fn memberConstraintNamed(constraints: []const S.Constraint, name: []const u8) bool {
+            for (constraints) |*constraint| if (types.same(constraint.name.slice(), name)) return true;
+            return false;
+        }
+
+        /// Whether a visible table of the schema has a constraint `name`
+        /// (ChooseConstraintName looks at the whole namespace).
+        fn namespaceConstraintNamed(context: *const Context, namespace: u32, name: []const u8) bool {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = context.catalog.visibleRelations(context.snapshot, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind != 'r' and found.kind != 'p') continue;
+                const table = &context.tables[found.slot];
+                if (table.namespace == namespace and memberConstraintNamed(table.constraints[0..table.constraint_count], name)) return true;
+            }
+            return false;
+        }
+
         fn inPrimaryKey(out: *const AlterTable, column: usize) bool {
             if (out.columns[column].primary_key) return true;
             for (out.constraints[0..out.constraint_count]) |*constraint| {
@@ -23718,17 +23808,20 @@ pub fn Binder(comptime config: types.Config) type {
                     const keyed = &context.tables[index];
                     const name = toName(context, ident);
                     for (keyed.constraints[0..keyed.constraint_count]) |*constraint| {
-                        if (constraint.kind == .check and types.same(constraint.name.slice(), name.slice())) break :blk true;
+                        if ((constraint.kind == .check or constraint.kind == .foreign) and types.same(constraint.name.slice(), name.slice())) break :blk true;
                     }
                     break :blk false;
                 },
-                // CHECK constraints recurse into the partitions.
-                .add_constraint => |constraint_index| alter.constraints[constraint_index].kind == .check,
+                // CHECK constraints and foreign keys recurse into the
+                // partitions (addFkRecurseReferencing).
+                .add_constraint => |constraint_index| alter.constraints[constraint_index].kind == .check or alter.constraints[constraint_index].kind == .foreign,
+                // Foreign keys only (42809 for other kinds when bound).
+                .alter_enforced, .alter_deferrable => true,
                 .drop_constraint => |*drop| blk: {
                     const keyed = &context.tables[index];
                     const name = toName(context, drop.name);
                     for (keyed.constraints[0..keyed.constraint_count]) |*constraint| {
-                        if (constraint.kind == .check and types.same(constraint.name.slice(), name.slice())) break :blk true;
+                        if ((constraint.kind == .check or constraint.kind == .foreign) and types.same(constraint.name.slice(), name.slice())) break :blk true;
                     }
                     break :blk notNullColumn(keyed.name, keyed.columns[0..keyed.column_count], name.slice()) != null;
                 },
@@ -23827,6 +23920,22 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_constraint => |constraint_index| {
                     const definition = &alter.constraints[constraint_index];
                     if (definition.kind == .check and !definition.no_inherit and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
+                    // A partitioned table's foreign key goes to every
+                    // partition (ONLY is refused when bound).
+                    if (definition.kind == .foreign and entry.relkind == 'p' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
+                },
+                // VALIDATE / ALTER CONSTRAINT of a partitioned table's
+                // foreign key reach its partitions' clones.
+                .validate_constraint, .alter_enforced, .alter_deferrable => if (entry.relkind == 'p' and hasChildren(context, entry.oid)) {
+                    const name = switch (action.*) {
+                        .validate_constraint => |ident| toName(context, ident),
+                        .alter_enforced => |*change| toName(context, change.name),
+                        .alter_deferrable => |*change| toName(context, change.name),
+                        else => unreachable,
+                    };
+                    for (out.constraints[0..out.constraint_count]) |*constraint| {
+                        if (constraint.kind == .foreign and types.same(constraint.name.slice(), name.slice())) out.family_type = true;
+                    }
                 },
                 // SET NOT NULL recurses into the children, so do an
                 // inheritable ADD NOT NULL, DROP NOT NULL of an inheritable
@@ -23851,6 +23960,12 @@ pub fn Binder(comptime config: types.Config) type {
                         if (column.not_null and !column.not_null_no_inherit and types.same(notNullName(out.name, column).slice(), name.slice())) out.family_type = true;
                     };
                     for (out.constraints[0..out.constraint_count]) |*constraint| {
+                        // A partition's clone of its parent's foreign key
+                        // goes with the parent's (dropconstraint_internal).
+                        if (constraint.kind == .foreign and types.same(constraint.name.slice(), name.slice())) {
+                            if (constraint.inherited) return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
+                            if (entry.relkind == 'p' and hasChildren(context, entry.oid)) out.family_type = true;
+                        }
                         if (constraint.kind != .check or !types.same(constraint.name.slice(), name.slice())) continue;
                         var parent_oids: [1 + S.more_parent_capacity]u32 = undefined;
                         if (constraint.inherited or parentsHaveCheck(context, S.parentsOf(entry, &parent_oids), name.slice())) return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
@@ -24176,6 +24291,10 @@ pub fn Binder(comptime config: types.Config) type {
                     // A family member gets an inheritable CHECK added to the
                     // root under the root's name, merged with its own.
                     if (context.family_target != null) {
+                        if (definition.kind == .foreign) {
+                            try addMemberForeignKey(context, definition, &context.tables[found.slot], entry, out);
+                            continue;
+                        }
                         if (definition.kind != .check or definition.no_inherit) continue;
                         const text = definition.expression.slice(context.source);
                         const root = &context.tables[found.slot];
@@ -24217,6 +24336,12 @@ pub fn Binder(comptime config: types.Config) type {
                         if (definition.not_valid) out.constraints[added].not_valid = true;
                         out.check_constraint[added] = !definition.not_valid and !definition.not_enforced;
                         continue;
+                    }
+                    // ATAddForeignKeyConstraint: never ONLY on a partitioned
+                    // table (42809).
+                    if (definition.kind == .foreign and entry.relkind == 'p' and alter.only) {
+                        const referenced = toName(context, definition.ref_table.name);
+                        return fail(context, error.WrongObjectType).message("cannot use ONLY for foreign key on partitioned table \"{s}\" referencing relation \"{s}\"", .{ out.name.slice(), referenced.slice() }).raise();
                     }
                     // ATAddCheckNNConstraint: an inheritable CHECK added with
                     // ONLY needs a table without children (42P16).
@@ -24307,6 +24432,16 @@ pub fn Binder(comptime config: types.Config) type {
                     // A family member drops its copy only when no other
                     // parent gives it and it is not its own (DROP recursion).
                     if (context.family_target != null) {
+                        // The member's clone of the root's foreign key.
+                        const clone = familyForeignName(context, found.slot, name, out);
+                        if (!types.same(clone.slice(), name.slice()) or memberHasForeign(out, name.slice())) {
+                            for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
+                                if (constraint.kind != .foreign or !constraint.inherited or !types.same(constraint.name.slice(), clone.slice())) continue;
+                                removeConstraint(out, at);
+                                break;
+                            }
+                            continue;
+                        }
                         for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                             if (constraint.kind != .check or !types.same(constraint.name.slice(), name.slice())) continue;
                             if (constraint.inherited and !outsideParentHasCheck(context, entry, context.tables[found.slot].oid, name.slice())) removeConstraint(out, at);
@@ -24488,7 +24623,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // other than CHECK / FOREIGN KEY; a validated constraint
                     // is left alone. A parent's CHECK validates through its
                     // children in PostgreSQL (outside the subset, 0A000).
-                    const name = toName(context, ident);
+                    const name = familyForeignName(context, found.slot, toName(context, ident), out);
                     var named = false;
                     for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
@@ -24522,7 +24657,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .alter_deferrable => |*timing| {
                     // PostgreSQL 18 changes the timing of foreign keys only
                     // (42809); 42704 when the table has no such constraint.
-                    const name = toName(context, timing.name);
+                    const name = familyForeignName(context, found.slot, toName(context, timing.name), out);
                     var named = false;
                     for (out.constraints[0..out.constraint_count]) |*constraint| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
@@ -24545,7 +24680,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .alter_enforced => |*alter_enforced| {
                     // PostgreSQL 18 alters the enforceability of foreign
                     // keys only (42809); ENFORCED checks the rows (ddl-dml).
-                    const name = toName(context, alter_enforced.name);
+                    const name = familyForeignName(context, found.slot, toName(context, alter_enforced.name), out);
                     var named = false;
                     for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
@@ -25348,6 +25483,7 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 if (added_primary and added != 1) return error.UnsupportedStatement;
             }
+            try attachForeignKeys(context, parent, entry, out);
             out.extras.parent = parent.oid;
             out.extras.partition.setBound(&bound);
             for (out.columns[0..out.count]) |*column| column.inherited = true;
@@ -25684,8 +25820,57 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.parent = 0;
             out.extras.partition.clearBound();
             for (out.columns[0..out.count]) |*column| column.inherited = false;
+            // DetachPartitionFinalize: the clones of the parent's foreign
+            // keys stay, as the table's own.
+            for (out.constraints[0..out.constraint_count]) |*constraint| {
+                if (constraint.kind == .foreign) constraint.inherited = false;
+            }
             out.partition_parent = parent_index;
             return;
+        }
+
+        /// CloneFkReferencing: each foreign key of the parent is attached
+        /// to an equal one of the new partition (tryAttachPartitionForeignKey:
+        /// it keeps its name, validated when the parent's is) or cloned under
+        /// the parent's name (`<name>_1`, ... when taken) and checked over
+        /// the partition's rows.
+        fn attachForeignKeys(context: *const Context, parent: *const S.Table, entry: *const S.Table, out: *AlterTable) Error!void {
+            for (parent.constraints[0..parent.constraint_count]) |*constraint| {
+                if (constraint.kind != .foreign) continue;
+                const attached = for (out.constraints[0..out.constraint_count], 0..) |*own, at| {
+                    if (own.inherited or !S.sameForeignKey(parent.columns[0..parent.column_count], constraint, out.columns[0..out.count], own)) continue;
+                    if (own.not_enforced != constraint.not_enforced)
+                        return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" enforceability conflicts with constraint \"{s}\" on relation \"{s}\"", .{ constraint.name.slice(), own.name.slice(), out.name.slice() }).raise();
+                    own.inherited = true;
+                    if (!constraint.not_valid and !constraint.not_enforced and own.not_valid) {
+                        own.not_valid = false;
+                        out.check_constraint[at] = true;
+                    }
+                    break true;
+                } else false;
+                if (attached) continue;
+                if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
+                var copy = constraint.*;
+                copy.oid = 0;
+                copy.inherited = true;
+                for (copy.columns[0..copy.column_count]) |*column| {
+                    column.* = definitionColumn(out.columns[0..out.count], parent.columns[column.*].name.slice()) orelse return error.ColumnNotFound;
+                }
+                if (memberConstraintNamed(out.constraints[0..out.constraint_count], constraint.name.slice())) {
+                    var pass: usize = 1;
+                    while (pass < 10000) : (pass += 1) {
+                        var digits: [20]u8 = undefined;
+                        const label = std.fmt.bufPrint(&digits, "{d}", .{pass}) catch unreachable;
+                        const candidate = objectName(constraint.name.slice(), "", label);
+                        if (memberConstraintNamed(out.constraints[0..out.constraint_count], candidate.slice()) or namespaceConstraintNamed(context, entry.namespace, candidate.slice())) continue;
+                        copy.name = candidate;
+                        break;
+                    }
+                }
+                out.constraints[out.constraint_count] = copy;
+                out.check_constraint[out.constraint_count] = !copy.not_valid and !copy.not_enforced;
+                out.constraint_count += 1;
+            }
         }
 
         fn std_eql(comptime T: type, a: []const T, b: []const T) bool {
