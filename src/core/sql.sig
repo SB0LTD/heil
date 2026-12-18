@@ -22255,7 +22255,7 @@ pub fn Database(comptime config: Config) type {
             return mode.privileges & privileges != 0 or mode.options & options != 0;
         }
 
-        const InquiryRelation = union(enum) { table: usize, sequence: usize, catalog };
+        const InquiryRelation = union(enum) { table: usize, sequence: usize, catalog: catalog_module.View };
 
         fn inquiryRelation(self: *const Self, subject: value_module.PrivilegeSubject) Error!?InquiryRelation {
             const oid: u32 = switch (subject) {
@@ -22265,7 +22265,7 @@ pub fn Database(comptime config: Config) type {
             };
             if (self.visibleTableSlot(oid, self.seq_snap)) |slot| return .{ .table = slot };
             for (&self.seqs, 0..) |*seq, slot| if (seq.live and seq.oid == oid and seq.dead_csn == 0) return .{ .sequence = slot };
-            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return .catalog;
+            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return .{ .catalog = relation.view };
             return null;
         }
 
@@ -22319,7 +22319,22 @@ pub fn Database(comptime config: Config) type {
                     const mode = try self.privilegeTextReported(request.privileges, &column_privilege_names, &column_privilege_bits, false);
                     const slot = switch (relation) {
                         .table => |slot| slot,
-                        else => return privilegeGranted(mode, if (superuser) CO.column_privileges else CO.priv_select, if (superuser) CO.column_privileges else 0),
+                        else => {
+                            // A catalog's column is looked up as a table's
+                            // (column_privilege_check: 42703 for a name,
+                            // NULL for an attribute number it lacks).
+                            if (relation == .catalog) {
+                                const columns = catalog_module.viewColumns(relation.catalog);
+                                switch (request.column) {
+                                    .none => return null,
+                                    .oid => |value| if (value < 1 or value > columns.len) return null,
+                                    .name => |name| for (columns) |column| {
+                                        if (types.same(column.name, name)) break;
+                                    } else return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name, @tagName(relation.catalog) }).raise(),
+                                }
+                            }
+                            return privilegeGranted(mode, if (superuser) CO.column_privileges else CO.priv_select, if (superuser) CO.column_privileges else 0);
+                        },
                     };
                     const table = &self.tables[slot];
                     const table_mask = self.catalog_objects.tablePrivilegeMask(role, table.oid, snap);
@@ -22336,7 +22351,7 @@ pub fn Database(comptime config: Config) type {
                         .oid => |value| if (value < 1 or value > table.column_count) return null else @intCast(value - 1),
                         .name => |name| for (table.columns[0..table.column_count], 0..) |*definition, index| {
                             if (types.same(definition.name.slice(), name)) break index;
-                        } else return error.ColumnNotFound,
+                        } else return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name, table.name.slice() }).raise(),
                     };
                     return privilegeGranted(mode, table_mask | self.catalog_objects.columnGrantMask(role, table.oid, column, snap),
                         table_options | self.columnOptions(table.oid, column, role, snap));
