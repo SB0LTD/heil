@@ -8874,6 +8874,19 @@ pub fn Database(comptime config: Config) type {
         /// DROP SCHEMA: RESTRICT refuses a schema that holds tables (2BP01);
         /// CASCADE drops them first. A table another transaction is creating
         /// in it, or its pending DROP, is waited for.
+        /// Another live table of `namespace` has a foreign key to `oid`.
+        fn referencedInNamespace(self: *const Self, oid: u32, namespace: u32, relations: []const K.Found) bool {
+            for (relations) |found| {
+                if (found.kind == 'S') continue;
+                const other = &self.tables[found.slot];
+                if (other.oid == oid or other.namespace != namespace or other.pending_drop) continue;
+                for (other.constraints[0..other.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign and constraint.ref_oid == oid) return true;
+                }
+            }
+            return false;
+        }
+
         fn dropSchema(self: *Self, slot: u16, drop: *const B.DropSchema, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const schema = &self.schemas[drop.slot];
@@ -8912,6 +8925,36 @@ pub fn Database(comptime config: Config) type {
             const noted_used = self.cascade_used;
             if (drop.cascade) self.noteSchemaMembers(drop.oid, relations[0..count], current);
             const members_used = self.cascade_used;
+            // Referencing tables of the schema go before the tables they
+            // reference: a referenced table dropped first would rewrite the
+            // referencing one without its foreign key (a copy this loop
+            // would not see), only for it to be dropped right after.
+            if (drop.cascade) {
+                // The members' policies go with their tables (not listed),
+                // also where they read another member dropped first.
+                for (&self.catalog_objects.items, 0..) |*o, position| {
+                    if (!o.used or o.kind != .policy or !O.visible(o, current) or o.xmax.epoch != 0) continue;
+                    const owner = self.visibleTableSlot(o.target, current) orelse continue;
+                    if (self.tables[owner].namespace != drop.oid) continue;
+                    const policy_oid = o.oid;
+                    try self.reserveWrites(slot, 2);
+                    self.objectDelete(slot, position, current);
+                    const comment: O.Object = .{ .kind = .comment, .grantee = CO.class_policy, .target = policy_oid };
+                    if (self.catalog_objects.findKey(&comment, current)) |at| self.objectDelete(slot, at, current);
+                }
+                var progress = true;
+                while (progress) {
+                    progress = false;
+                    for (relations[0..count]) |found| {
+                        if (found.kind == 'S') continue;
+                        const member = &self.tables[found.slot];
+                        if (member.namespace != drop.oid or member.pending_drop) continue;
+                        if (self.referencedInNamespace(member.oid, drop.oid, relations[0..count])) continue;
+                        _ = try self.dropTable(slot, found.slot, true, current);
+                        progress = true;
+                    }
+                }
+            }
             for (relations[0..count]) |found| {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
@@ -30237,6 +30280,9 @@ pub fn Database(comptime config: Config) type {
                     try self.alterTable(slot, &alter, snap);
                 }
             }
+            // Other tables' policies whose expressions read it
+            // (recordDependencyOnExpr): 2BP01, or dropped under CASCADE.
+            try self.dropReadingPolicies(slot, index, cascade, snap);
             // Its row type outlives no column, routine or cast (B11 wave 6,
             // records lane); CASCADE over them is not provided (0A000).
             if (row_types.hasRowType(table.relkind)) {
@@ -31807,6 +31853,53 @@ pub fn Database(comptime config: Config) type {
             const lines = self.cascade_bytes[0..self.cascade_used];
             if (self.cascade_count == 1) return self.notice(.notice).message("{s}", .{lines}).send();
             self.notice(.notice).message("drop cascades to {d} other objects", .{self.cascade_count}).detail("{s}", .{lines}).send();
+        }
+
+        /// CREATE POLICY records a dependency on every relation its USING
+        /// and WITH CHECK expressions read: dropping one of them without
+        /// CASCADE is 2BP01 naming the policy; CASCADE drops the policy.
+        noinline fn dropReadingPolicies(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!void {
+            const table = &self.tables[index];
+            for (&self.catalog_objects.items, 0..) |*o, position| {
+                if (!o.used or o.kind != .policy or o.target == table.oid or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                if (!self.policyReads(o, table.oid, snap)) continue;
+                const owner_slot = self.visibleTableSlot(o.target, snap) orelse continue;
+                if (O.pendingOf(o, snap)) |other| return self.objectPark(slot, other);
+                const owner = &self.tables[owner_slot];
+                if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop {f} because other objects depend on it", .{self.relationLabel(table)})
+                    .detail("policy {s} on {f} depends on {f}", .{ o.name.slice(), self.relationLabel(owner), self.relationLabel(table) })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.noteCascade("policy {s} on {f}", .{ o.name.slice(), self.relationLabel(owner) });
+                const oid = o.oid;
+                try self.reserveWrites(slot, 2);
+                self.objectDelete(slot, position, snap);
+                const comment: O.Object = .{ .kind = .comment, .grantee = CO.class_policy, .target = oid };
+                if (self.catalog_objects.findKey(&comment, snap)) |at| self.objectDelete(slot, at, snap);
+            }
+        }
+
+        /// Whether a stored policy's expressions name relation `oid` in a
+        /// FROM clause (their stored text qualifies relations outside
+        /// public; unqualified ones are public's).
+        fn policyReads(self: *Self, policy: *const O.Object, oid: u32, snap: Snapshot) bool {
+            const pool = self.workspace.pool();
+            for ([_][]const u8{ policy.usingText(), policy.checkText() }) |text| {
+                if (text.len == 0 or std.mem.indexOf(u8, text, "SELECT") == null) continue;
+                const mark = markPool(pool);
+                defer resetPool(pool, mark);
+                _ = P.parseExpression(text, pool) catch continue;
+                for (pool.queries[mark.query_len..pool.query_len]) |*query| {
+                    for (query.items[0..query.item_count]) |*item| {
+                        if (item.query != ast.none or item.name.len == 0) continue;
+                        const schema_name: ?Name = if (item.schema) |schema| identName(text, schema) else null;
+                        const namespace = namespaceFor(&self.catalog, if (schema_name) |*name| name.slice() else null, snap) orelse continue;
+                        const name = identName(text, item.name);
+                        const found = self.catalog.findIn(namespace, name.slice(), snap) orelse continue;
+                        if (found.kind != 'S' and self.tables[found.slot].oid == oid) return true;
+                    }
+                }
+            }
+            return false;
         }
 
         /// reportDependentObjects' 2BP01 for DROP TABLE / VIEW without
