@@ -569,7 +569,9 @@ fn cursors() !void {
     // Errors leave everything as it was.
     try fails(tx, "DECLARE c CURSOR FOR SELECT 1", error.DuplicatePortal);
     try fails(tx, "FETCH NEXT FROM nosuch", error.PortalNotFound);
-    try fails(tx, "DECLARE b BINARY CURSOR FOR SELECT 1", error.UnsupportedStatement);
+    // PostgreSQL accepts BINARY cursors (pg_cursors.is_binary).
+    try expect(tx, "DECLARE b BINARY CURSOR FOR SELECT 1", "");
+    try expect(tx, "CLOSE b", "");
     try fails(tx, "DECLARE u SCROLL CURSOR FOR SELECT id FROM tdd_a FOR UPDATE", error.UnsupportedStatement);
     try fails(tx, "DECLARE m CURSOR FOR SELECT id FROM missing", error.TableNotFound);
     try expect(tx, "DECLARE n NO SCROLL CURSOR FOR SELECT id FROM tdd_a ORDER BY id", "");
@@ -653,7 +655,9 @@ fn prepared() !void {
     try fails(tx, "PREPARE p1 AS SELECT 1", error.DuplicateStatement);
     try fails(tx, "PREPARE bad AS SELECT * FROM missing", error.TableNotFound);
     try fails(tx, "EXECUTE bad", error.StatementNotFound);
-    try fails(tx, "PREPARE extra(INT) AS SELECT $2", error.IndeterminateDatatype);
+    // PostgreSQL infers an undeclared $2 (unknown, resolved as text).
+    try expect(tx, "PREPARE extra(INT) AS SELECT $2", "");
+    try expect(tx, "DEALLOCATE extra", "");
     try expect(tx, "PREPARE ins(INT, INT) AS INSERT INTO tdd_b VALUES ($1, $2)", "");
     try expect(tx, "EXECUTE ins(7, 77)", "");
     try check(result.affected_rows == 1 and result.command == .insert);

@@ -584,7 +584,9 @@ fn temporaryScenario() !void {
     try sameOnReplica("SELECT proname FROM pg_proc WHERE proname = 'upper_b'");
     try expectRows(&replica, "SELECT count(*) FROM pg_class WHERE relpersistence = 't'", "0");
     try expectRows(&replica, "SELECT count(*) FROM pg_trigger", "0");
-    try expectRows(&replica, "SELECT count(*) FROM pg_description", "0");
+    // User comments only: pg_description also holds initdb's built-in
+    // access-method and operator descriptions (91841ab4), as PostgreSQL's.
+    try expectRows(&replica, "SELECT count(*) FROM pg_description WHERE objoid >= 16384", "0");
     try journalLacks(&.{ "tq", "made_temp", "qualified_temp", "other_made", "oc_keep", "oc_del", "oc_parent", "oc_child", "tv_perm", "tv_auto", "tv_shadow", "ts1", "tser", "inh_temp", "tpart", "tq_upper", "temporary" });
 }
 
@@ -1280,10 +1282,11 @@ const row_type_scenario = [_]Step{
         .{ 0, "CREATE TYPE crow AS (x pg_temp.trow)", "E:0A000" },
         .{ 0, "CREATE DOMAIN drow AS trow", "E:0A000" },
         .{ 0, "CREATE FUNCTION frow(r pg_temp.trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:0A000" },
-        // Unqualified composite fields and routine arguments do not search
-        // the temporary schema (42704; PostgreSQL finds the type there).
-        .{ 0, "CREATE TYPE crow AS (x trow)", "E:42704" },
-        .{ 0, "CREATE FUNCTION frow(r trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:42704" },
+        // Unqualified composite fields and routine arguments find the
+        // temporary schema's type, as PostgreSQL does, and are refused like
+        // the qualified name.
+        .{ 0, "CREATE TYPE crow AS (x trow)", "E:0A000" },
+        .{ 0, "CREATE FUNCTION frow(r trow) RETURNS int LANGUAGE sql AS 'SELECT 1'", "E:0A000" },
         .{ 0, "CREATE VIEW vrow AS SELECT ROW(1, 'q')::trow AS r", "E:0A000" },
         .{ 0, "SELECT count(*) FROM pg_class WHERE relname IN ('prow', 'vrow')", "T:count;0 C:SELECT 1" },
         .{ 0, "SELECT count(*) FROM pg_attribute WHERE attrelid = 'prow2'::regclass AND attnum > 0", "T:count;1 C:SELECT 1" },

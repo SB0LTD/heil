@@ -38661,6 +38661,8 @@ pub fn Database(comptime config: Config) type {
 
         fn backwardScannable(pool: *const A.Pool, query: u16) bool {
             const q = &pool.queries[query];
+            // A bare VALUES list is a ValuesScan, which runs backward.
+            if (q.values != ast.none) return q.set_op == .none and q.from == null and q.item_count == 0 and q.cte_count == 0;
             // A table, or a function in FROM (a FunctionScan reads its
             // tuplestore either way).
             const scan = q.from != null or (q.item_count == 1 and q.items[0].function != ast.none and !q.items[0].lateral);
