@@ -7708,6 +7708,9 @@ pub fn Parser(comptime config: types.Config) type {
         fn functionCall(self: *Self, name: ast.Ident) Error!u16 {
             const from_call = self.from_call;
             self.from_call = false;
+            // JSON_TABLE (a col_name_keyword) is no function name: only a
+            // FROM item (syntax error at its `(`).
+            if (!from_call and self.tokens.dialect == .postgres and !name.quoted and types.keyword(name.span.slice(self.source), "json_table")) return error.Syntax;
             try self.expectSymbol(.lparen);
             // Volatile sequence functions run on the general engine, which
             // evaluates every projection exactly once per row.
