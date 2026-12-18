@@ -6550,11 +6550,24 @@ pub fn Parser(comptime config: types.Config) type {
                 return self.pool.pushAssignment(items, .{ .column = column, .value = value, .indirection = indirection });
             }
             try self.advance();
-            // The target columns, kept in the statement's name list.
+            // The target columns, kept in the statement's name list; a
+            // subscripted one (`f2[1]`) assigns through array_set.
             var names: ast.Run = .{};
+            var targets: MultiTargets = .{};
             while (true) {
                 if (names.len == config.columns) return error.DuplicateColumn;
-                try self.pool.pushName(&names, try self.identifier(), 0);
+                const ident = try self.identifier();
+                if (self.mode == .standard and self.isSymbol(.lbracket)) {
+                    if (targets.count == targets.trees.len) return error.UnsupportedStatement;
+                    const base = try self.pool.add(.{ .kind = .column, .name = ident });
+                    const tree = try self.subscriptTail(base);
+                    if (self.pool.nodes[tree].kind != .function or self.pool.nodes[tree].b != base) return error.UnsupportedStatement;
+                    targets.positions[targets.count] = @intCast(names.len);
+                    targets.trees[targets.count] = tree;
+                    targets.bases[targets.count] = base;
+                    targets.count += 1;
+                }
+                try self.pool.pushName(&names, ident, 0);
                 if (!try self.takeSymbol(.comma)) break;
             }
             const width: usize = names.len;
@@ -6585,7 +6598,7 @@ pub fn Parser(comptime config: types.Config) type {
                     self.pool.complex = true;
                     if (items.len == config.columns) return error.DuplicateColumn;
                     const node = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index, .boolean = true, .column = @intCast(index), .relation = @intCast(width) });
-                    try self.pool.pushAssignment(items, .{ .column = column, .value = node });
+                    try self.pool.pushAssignment(items, .{ .column = column, .value = try self.subscriptedTarget(&targets, index, node) });
                 }
                 return;
             }
@@ -6597,10 +6610,38 @@ pub fn Parser(comptime config: types.Config) type {
                 if (index != 0) try self.expectSymbol(.comma);
                 if (items.len == config.columns) return error.DuplicateColumn;
                 const value = try self.valueItem();
-                if (index == 0 and width > 1 and self.isSymbol(.rparen)) return self.singleSourceSet(items, names, row, value);
-                try self.pool.pushAssignment(items, .{ .column = column, .value = value });
+                if (index == 0 and width > 1 and self.isSymbol(.rparen)) {
+                    if (targets.count != 0) return error.UnsupportedStatement;
+                    return self.singleSourceSet(items, names, row, value);
+                }
+                try self.pool.pushAssignment(items, .{ .column = column, .value = try self.subscriptedTarget(&targets, index, value) });
             }
             try self.expectSymbol(.rparen);
+        }
+
+        /// The subscripted targets of a multiple-column SET list.
+        const MultiTargets = struct {
+            positions: [8]u16 = undefined,
+            trees: [8]u16 = undefined,
+            bases: [8]u16 = undefined,
+            count: usize = 0,
+        };
+
+        /// Target `index`'s value: as written, or array_set over the
+        /// column when the target is subscripted (as subscriptedSetItem).
+        fn subscriptedTarget(self: *Self, targets: *const MultiTargets, index: usize, value: u16) Error!u16 {
+            for (0..targets.count) |at| {
+                if (targets.positions[at] != index) continue;
+                if (self.pool.nodes[value].kind == .default_value) return error.UnsupportedStatement;
+                const tree = targets.trees[at];
+                const base = targets.bases[at];
+                self.pool.nodes[tree].func = .array_set;
+                self.pool.nodes[value].next = self.pool.nodes[base].next;
+                self.pool.nodes[base].next = value;
+                try self.pool.raise(tree, value);
+                return tree;
+            }
+            return value;
         }
 
         /// `(a, b) = ROW(v.*)`: the star's fields by position, one per
@@ -7000,7 +7041,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const op_at = self.current.start + 1;
                 try self.advance();
                 if (self.hasQuantifier()) {
-                    left = try self.quantified(left, op);
+                    left = try self.quantified(left, op, op_at);
                     left = try self.otherTail(left);
                     left = try self.patternTail(left);
                     continue;
@@ -7017,7 +7058,9 @@ pub fn Parser(comptime config: types.Config) type {
             return self.mode == .standard and (self.isWord("ANY") or self.isWord("SOME") or self.isWord("ALL"));
         }
 
-        fn quantified(self: *Self, left: u16, op: ast.Op) Error!u16 {
+        /// `op_at`: the operator's offset + 1 (0 none), the sublink's
+        /// location (gram.y's @2) for make_scalar_array_op's errors.
+        fn quantified(self: *Self, left: u16, op: ast.Op, op_at: usize) Error!u16 {
             const all = self.isWord("ALL");
             try self.advance();
             try self.expectSymbol(.lparen);
@@ -7030,7 +7073,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const inner = try self.query();
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
-                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .a = left, .integer = inner });
+                const at: usize = if (op_at != 0) op_at - 1 else 0;
+                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .a = left, .integer = inner, .text = .{ .start = at, .end = at, .len = 0 } });
             } else {
                 const array = try self.expression();
                 try self.expectSymbol(.rparen);
@@ -7304,7 +7348,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (comparison_op == null and symbol == .at_at and self.hasQuantifier()) {
                     const after = try self.peek();
                     if (after.kind == .symbol and after.symbol == .lparen) {
-                        left = try self.quantified(left, op);
+                        left = try self.quantified(left, op, op_at);
                         runs.mixed = true;
                         continue;
                     }
@@ -7321,7 +7365,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 if (comparison_op) |comparison_operator| {
                     if (self.hasQuantifier()) {
-                        left = try self.quantified(left, comparison_operator);
+                        left = try self.quantified(left, comparison_operator, op_at);
                         runs.mixed = true;
                         continue;
                     }

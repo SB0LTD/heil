@@ -2380,16 +2380,24 @@ pub fn Eval(comptime config: types.Config) type {
                 .pg_get_function_identity_arguments => .function_identity_arguments,
                 .pg_get_function_result => .function_result,
                 .pg_get_functiondef => .function_definition,
+                .pg_get_function_arg_default => .function_arg_default,
                 else => .function_sqlbody,
             };
+            // pg_get_function_arg_default's argument number.
+            var sub: i32 = 0;
+            if (n.func == .pg_get_function_arg_default) {
+                const second = try eval(ctx, node(ctx, n.b).next);
+                if (second == .null_value) return .null_value;
+                sub = @import("std").math.cast(i32, second.integer) orelse return .null_value;
+            }
             const oid = @import("std").math.cast(u32, first.integer) orelse return error.NumericValueOutOfRange;
             var buffer: [config.text_bytes]u8 = undefined;
-            const used = (get_text(hook.ptr, kind, oid, 0, 0, &buffer) catch |err| {
+            const used = (get_text(hook.ptr, kind, oid, 0, sub, &buffer) catch |err| {
                 // A definition wider than a cell goes to the value region.
                 if (err != error.TextCapacity) return err;
                 const region = ctx.session.value_bytes orelse return err;
                 const available = region.available();
-                const wide = (get_text(hook.ptr, kind, oid, 0, 0, available) catch |wide_err|
+                const wide = (get_text(hook.ptr, kind, oid, 0, sub, available) catch |wide_err|
                     return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
                 region.used += wide;
                 return .{ .text = V.Text.fromValueBytes(available[0..wide]) };
@@ -2598,7 +2606,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .to_regoper, .to_regoperator, .to_regcollation, .to_regtypemod, .regx_in, .regx_out,
                 .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => return catalogValue(ctx, n),
                 .satisfies_hash_partition => return satisfiesHashPartition(ctx, n),
-                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
@@ -2994,7 +3002,7 @@ pub fn Eval(comptime config: types.Config) type {
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
                 .mysql_date_add => &mysqlDateAdd,
                 .nextval, .currval, .setval, .lastval, .identity_next => &sequenceValue,
-                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => &functionCatalogValue,
+                .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default => &functionCatalogValue,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => &objectText,
                 .has_table_privilege, .has_column_privilege, .has_any_column_privilege, .has_schema_privilege,
                 .has_sequence_privilege, .has_type_privilege, .pg_has_role, .has_database_privilege, .has_function_privilege,

@@ -288,6 +288,8 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // pg_type_is_visible(oid) and pg_get_functiondef(oid) (B11 wave 6,
     // catalog lane).
     pg_type_is_visible, pg_get_functiondef,
+    // pg_get_function_arg_default(oid, int4) (views lane round 7).
+    pg_get_function_arg_default,
     // json[b]_build_object / json[b]_build_array(VARIADIC "any") (B11
     // wave 6, catalog lane: SQLAlchemy's column reflection builds one).
     json_build_object, jsonb_build_object, json_build_array, jsonb_build_array,
@@ -486,7 +488,7 @@ pub fn strictFunction(func: Func) bool {
         .now, .transaction_timestamp, .statement_timestamp, .clock_timestamp,
         .current_timestamp, .current_date, .localtime, .localtimestamp, .current_time, .current_database, .current_schema, .current_schemas, .pg_encoding_to_char, .version,
         .to_regtype, .to_regclass, .to_regproc, .pg_get_expr, .acldefault, .pg_get_userbyid, .pg_tablespace_location,
-        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef,
+        .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef, .pg_get_function_arg_default,
         .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared,
         .regclass_in, .regtype_in, .regclass_out, .regtype_out, .to_regnamespace, .regnamespace_in, .regnamespace_out => true,
         .to_regprocedure, .regprocedure_in, .regprocedure_out => true,

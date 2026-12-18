@@ -850,7 +850,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     // Before the block's analysis expands its stars its
                     // width is not known yet (the first scope pass).
                     const block = self.outputBlock(rte.query);
-                    for (block.targets[0..block.count]) |*target| if (target.star) break :blk 0;
+                    // A VALUES block has no targets: its count is its width.
+                    if (isValuesBlock(block)) break :blk block.count;
+                    for (block.targets[0..@min(block.count, block.targets.len)]) |*target| if (target.star) break :blk 0;
                     break :blk block.count;
                 },
                 .values => blk: {
@@ -861,6 +863,25 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     break :blk width;
                 },
             };
+        }
+
+        /// A bare VALUES block (no targets; `count` is its width).
+        fn isValuesBlock(block: *const Ast.Select) bool {
+            return block.values != none and block.set_op == .none;
+        }
+
+        /// The expression of output column `column` of a leftmost block:
+        /// a VALUES block's first row item, else its target (none when
+        /// out of range).
+        fn outputColumnExpr(self: *const Self, block: *const Ast.Select, column: usize) u16 {
+            if (isValuesBlock(block)) {
+                var item = self.node(block.values).b;
+                var position: usize = 0;
+                while (item != none and position < column) : (position += 1) item = self.node(item).next;
+                return item;
+            }
+            if (column >= block.targets.len) return none;
+            return block.targets[column].expr;
         }
 
         /// The leftmost SELECT of a (set-operation) block.
@@ -911,6 +932,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
                             const text = std.fmt.bufPrint(&label, "column{d}", .{index + 1}) catch unreachable;
                             name.* = .{ .len = text.len };
                             @memcpy(name.bytes[0..text.len], text);
+                        } else if (isValuesBlock(self.outputBlock(rte.query))) {
+                            var label: [24]u8 = undefined;
+                            const text = std.fmt.bufPrint(&label, "column{d}", .{index + 1}) catch unreachable;
+                            name.* = .{ .len = text.len };
+                            @memcpy(name.bytes[0..text.len], text);
                         } else name.* = self.targetName(self.outputBlock(rte.query), index);
                     }
                     out.name = name.slice();
@@ -921,9 +947,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         out.typmod = typmodOf(self.node(item));
                     } else {
                         const block = self.outputBlock(rte.query);
-                        const target = self.node(block.targets[index].expr);
-                        out.oid = typeOf(target);
-                        out.typmod = typmodOf(target);
+                        const expr_id = self.outputColumnExpr(block, index);
+                        if (expr_id != none) {
+                            const target = self.node(expr_id);
+                            out.oid = typeOf(target);
+                            out.typmod = typmodOf(target);
+                        }
                     }
                     return out;
                 },
@@ -1206,7 +1235,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     if (n.func == .array_subquery) return error.UnsupportedStatement;
                     try self.query(@intCast(n.integer), scope, false);
                     const block = self.outputBlock(@intCast(n.integer));
-                    if (block.count != 1 or block.targets[0].star) return error.UnsupportedStatement;
+                    if (block.count != 1 or isValuesBlock(block) or block.targets.len == 0 or block.targets[0].star) return error.UnsupportedStatement;
                     const result = self.node(block.targets[0].expr);
                     try setType(n, typeOf(result), typmodOf(result));
                 },
@@ -1218,7 +1247,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     try self.expr(scope, n.a);
                     try self.query(@intCast(n.integer), scope, false);
                     const block = self.outputBlock(@intCast(n.integer));
-                    if (block.count != 1 or block.targets[0].star) return error.UnsupportedStatement;
+                    if (block.count != 1 or isValuesBlock(block) or block.targets.len == 0 or block.targets[0].star) return error.UnsupportedStatement;
                     const name = try opName(&.{ .op = quantifiedOp(n) });
                     const signature = R.operator(name, typeOf(self.node(n.a)), typeOf(self.node(block.targets[0].expr))) orelse return error.UnsupportedStatement;
                     if (signature.args[1] != typeOf(self.node(block.targets[0].expr))) return error.UnsupportedStatement;
@@ -1482,14 +1511,33 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn query(self: *Self, index: u16, parent: ?*const Scope, sealed: bool) Error!void {
             const block = &self.pool.queries[index];
             if (block.lock.strength != .none or block.grouping_sets != none or block.window_defs != none or block.distinct_on_count != 0 or
-                block.with_ties or block.rollup or block.limit_expr != none or block.offset_expr != none or block.recursive)
+                block.with_ties or block.rollup or block.limit_expr != none or block.offset_expr != none)
                 return error.UnsupportedStatement;
             var scope: Scope = .{};
             try self.blockScope(block, parent, sealed, &scope);
+            var marked = false;
             for (block.ctes[0..block.cte_count]) |*cte| {
-                if (cte.dml != .none or cte.search.present or cte.cycle.present or cte.materialized != 0) return error.UnsupportedStatement;
+                if (cte.dml != .none) return error.UnsupportedStatement;
                 try self.query(cte.query, &scope, true);
+                if (cte.search.present or cte.cycle.present) {
+                    // The added SEARCH / CYCLE columns are not among the
+                    // body's targets: a star over the CTE stays outside.
+                    marked = true;
+                    if (cte.cycle.present and (cte.cycle.mark_value != none) != (cte.cycle.mark_default != none)) return error.UnsupportedStatement;
+                    if (cte.cycle.mark_value != none) {
+                        // transformCycleClause: both values to their common type.
+                        const value: *u16 = @constCast(&cte.cycle.mark_value);
+                        const default: *u16 = @constCast(&cte.cycle.mark_default);
+                        try self.expr(&scope, value.*);
+                        try self.expr(&scope, default.*);
+                        var inputs = [_]u32{ typeOf(self.node(value.*)), typeOf(self.node(default.*)) };
+                        const common = R.commonType(&inputs) orelse return error.UnsupportedStatement;
+                        try self.coerce(value, common, -1);
+                        try self.coerce(default, common, -1);
+                    }
+                }
             }
+            if (marked) for (block.targets[0..@min(block.count, block.targets.len)]) |*target| if (target.star) return error.UnsupportedStatement;
             if (block.set_op != .none) return self.setOperation(index, &scope);
             if (block.values != none and block.set_op == .none) return self.valuesBlock(index, &scope);
             for (block.items[0..block.item_count]) |*item| {
@@ -1646,10 +1694,14 @@ pub fn Ruleutils(comptime config: types.Config) type {
             const right = self.outputBlock(block.right);
             if (left.count != right.count) return error.UnsupportedStatement;
             for (0..left.count) |column| {
-                const types_in = [_]u32{ typeOf(self.node(left.targets[column].expr)), typeOf(self.node(right.targets[column].expr)) };
+                const left_expr = self.outputColumnExpr(left, column);
+                const right_expr = self.outputColumnExpr(right, column);
+                if (left_expr == none or right_expr == none) return error.UnsupportedStatement;
+                const types_in = [_]u32{ typeOf(self.node(left_expr)), typeOf(self.node(right_expr)) };
                 const common = R.commonType(&types_in) orelse return error.UnsupportedStatement;
                 if (common != types_in[0] or common != types_in[1]) return error.UnsupportedStatement;
             }
+            if (block.order_count != 0 and isValuesBlock(left)) return error.UnsupportedStatement;
             for (block.order[0..block.order_count]) |*key| {
                 if (try self.targetReference(left, key.expr) == null) {
                     const n = self.node(key.expr);
@@ -2279,6 +2331,47 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (paren) try printer.out.byte(')');
         }
 
+        /// get_with_clause's SEARCH and CYCLE clauses of `cte`.
+        fn searchCycle(self: *const Self, printer: *Printer, cte: *const Ast.Cte) Error!void {
+            if (cte.search.present) {
+                try printer.add(if (cte.search.breadth) " SEARCH BREADTH FIRST BY " else " SEARCH DEPTH FIRST BY ");
+                try self.nameList(printer, cte.search.columns);
+                try printer.add(" SET ");
+                try printer.quote(self.ident(cte.search.set).slice());
+            }
+            if (cte.cycle.present) {
+                try printer.add(" CYCLE ");
+                try self.nameList(printer, cte.cycle.columns);
+                try printer.add(" SET ");
+                try printer.quote(self.ident(cte.cycle.mark).slice());
+                // TO / DEFAULT unless they are boolean true / false.
+                if (cte.cycle.mark_value != none) {
+                    const value = self.node(cte.cycle.mark_value);
+                    const default = self.node(cte.cycle.mark_default);
+                    const plain = value.kind == .bool_literal and value.boolean and default.kind == .bool_literal and !default.boolean;
+                    if (!plain) {
+                        try printer.add(" TO ");
+                        try printer.expr(cte.cycle.mark_value, false);
+                        try printer.add(" DEFAULT ");
+                        try printer.expr(cte.cycle.mark_default, false);
+                    }
+                }
+                try printer.add(" USING ");
+                try printer.quote(self.ident(cte.cycle.path).slice());
+            }
+        }
+
+        /// Column name nodes linked by `next`, quoted, comma separated.
+        fn nameList(self: *const Self, printer: *Printer, head: u16) Error!void {
+            var item = head;
+            var first = true;
+            while (item != none) : (item = self.node(item).next) {
+                if (!first) try printer.add(", ");
+                first = false;
+                try printer.quote(self.ident(self.node(item).name).slice());
+            }
+        }
+
         fn withClause(self: *const Self, printer: *Printer, block: *const Ast.Select, scope: *const Scope) Error!void {
             if (block.cte_count == 0) return;
             if (printer.flags.indent) {
@@ -2286,7 +2379,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.out.byte(' ');
             }
             for (block.ctes[0..block.cte_count], 0..) |*cte, index| {
-                try printer.add(if (index == 0) "WITH " else ", ");
+                try printer.add(if (index != 0) ", " else if (block.recursive) "WITH RECURSIVE " else "WITH ");
                 try printer.quote(self.ident(cte.name).slice());
                 if (cte.columns.len != 0) {
                     try printer.out.byte('(');
@@ -2296,11 +2389,17 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     }
                     try printer.out.byte(')');
                 }
-                try printer.add(" AS (");
+                // get_with_clause: CTEMaterializeAlways / Never as written.
+                try printer.add(switch (cte.materialized) {
+                    1 => " AS MATERIALIZED (",
+                    2 => " AS NOT MATERIALIZED (",
+                    else => " AS (",
+                });
                 if (printer.flags.indent) try printer.keyword("", 0, 0, 0);
                 try self.printQuery(printer, cte.query, scope, true, null, true, printer.indent);
                 if (printer.flags.indent) try printer.keyword("", 0, 0, 0);
                 try printer.out.byte(')');
+                try self.searchCycle(printer, cte);
             }
             if (printer.flags.indent) {
                 printer.indent -= indent_std;
