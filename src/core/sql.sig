@@ -2777,6 +2777,10 @@ pub fn Database(comptime config: Config) type {
                         return error.UnsupportedStatement;
                     // CoerceToDomain checks through the database's domain hook.
                     if (node.domain_cast) return error.UnsupportedStatement;
+                    // So do JSON_VALUE / JSON_QUERY / JSON_TABLE results of a
+                    // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it).
+                    if (node.kind == .function and node.nominal != 0 and
+                        (node.func == .json_query_function or node.func == .json_table_column)) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
