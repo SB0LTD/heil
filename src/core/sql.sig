@@ -29598,7 +29598,7 @@ pub fn Database(comptime config: Config) type {
             // other tables referencing a dropped column (ddl-alter, wave 5).
             try self.alterTriggerColumns(slot, alter, snap);
             if (alter.view_check) try self.alterViewCheck(slot, alter, snap);
-            if (alter.view_rewrite) try self.rewriteDependentViews(slot, alter, snap);
+            if (renamesRelation(source, alter)) try self.rewriteDependentViews(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
             try self.reserveWrites(slot, 3 + 2 * config.columns);
@@ -30064,6 +30064,19 @@ pub fn Database(comptime config: Config) type {
                 self.noteCascade("{f}", .{self.relationLabel(view)});
                 _ = try self.dropTable(slot, found.slot, true, snap);
             }
+        }
+
+        /// RENAME, RENAME COLUMN or SET SCHEMA: the relation's name,
+        /// schema or a kept column's name changes (views reading it are
+        /// written again). Read from the ALTER itself: no state is kept.
+        fn renamesRelation(source: *const S.Table, alter: *const B.AlterTable) bool {
+            if (!types.same(alter.name.slice(), source.name.slice())) return true;
+            if (alter.namespace) |namespace| if (namespace != source.namespace) return true;
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin == S.added_column or origin >= source.column_count) continue;
+                if (!types.same(alter.columns[column].name.slice(), source.columns[origin].name.slice())) return true;
+            }
+            return false;
         }
 
         /// restrict_nonsystem_relation_kind on a DML target view (55000,
