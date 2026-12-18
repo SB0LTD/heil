@@ -26358,10 +26358,15 @@ pub fn Database(comptime config: Config) type {
                 break :blk routine.name.slice();
             };
             var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
-            const visible = self.routineByName(null, name) catch null;
-            // A built-in function is qualified only when a routine of its
-            // name hides it.
-            if (if (builtin != null) visible != null and visible.? != oid else visible == null or visible.? != oid) {
+            var ambiguous = false;
+            const visible = self.routineByName(null, name) catch |err| blk: {
+                ambiguous = err == error.AmbiguousFunction;
+                break :blk null;
+            };
+            // regprocout qualifies a name regprocin would not find alone: a
+            // built-in function only when a routine of its name hides it or
+            // overloads it (the lookup does not list every built-in).
+            if (ambiguous or (if (builtin != null) visible != null and visible.? != oid else visible == null or visible.? != oid)) {
                 writer.ident(self.namespaceName(namespace));
                 writer.add(".");
             }
