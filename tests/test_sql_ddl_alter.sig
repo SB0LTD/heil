@@ -627,6 +627,27 @@ fn partitionedIndexes() !void {
     try sameState(&.{ index_tree, "SELECT relname FROM pg_class WHERE relname LIKE 'ip%' ORDER BY relname COLLATE \"C\"" });
 }
 
+// ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
+
+fn multiActionKeys() !void {
+    reset();
+    try run("CREATE TABLE ma(f1 int)");
+    try run("ALTER TABLE ma ADD COLUMN f2 int NOT NULL, ALTER COLUMN f2 ADD GENERATED ALWAYS AS IDENTITY");
+    try run("ALTER TABLE ma ADD COLUMN f4 int");
+    try run("ALTER TABLE ma ALTER COLUMN f4 SET NOT NULL, ALTER COLUMN f4 ADD GENERATED ALWAYS AS IDENTITY, ALTER COLUMN f4 SET DATA TYPE bigint");
+    try run("INSERT INTO ma(f1) VALUES (0), (1)");
+    try expect("SELECT f1, f2, f4 FROM ma ORDER BY f1", "0|1|1;1|2|2");
+    try expect("SELECT format_type(s.seqtypid, NULL) FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid WHERE c.relname = 'ma_f4_seq'", "bigint");
+    // A parent's key: its children's key columns become NOT NULL.
+    try run("CREATE TABLE pk_parent(a int, b int)");
+    try run("CREATE TABLE pk_child() INHERITS (pk_parent)");
+    try run("INSERT INTO pk_parent VALUES (1, 1)");
+    try run("ALTER TABLE pk_parent ADD PRIMARY KEY (b)");
+    try expect("SELECT c.relname, a.attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE a.attname = 'b' AND c.relname LIKE 'pk%' ORDER BY 1", "pk_child|t;pk_parent|t");
+    try rejects("INSERT INTO pk_parent VALUES (2, 1)", error.PrimaryKeyViolation, "SELECT count(*) FROM pk_parent", "1");
+    try sameState(&.{ "SELECT f1, f2, f4 FROM ma ORDER BY f1", "SELECT * FROM pk_parent ORDER BY b" });
+}
+
 // ---- column options and constraint timing ------------------------------------
 
 fn columnOptionsAndTiming() !void {
@@ -1273,6 +1294,7 @@ pub fn main() !void {
     try craftedRewrites();
     try dropColumnCascade();
     try partitionedIndexes();
+    try multiActionKeys();
     try columnOptionsAndTiming();
     try schemaElements();
     try constraintsAndCollations();

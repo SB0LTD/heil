@@ -24004,6 +24004,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_constraint => |constraint_index| {
                     const definition = &alter.constraints[constraint_index];
                     if (definition.kind == .check and !definition.no_inherit and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
+                    // A PRIMARY KEY's NOT NULL reaches the children.
+                    if (definition.kind == .primary and entry.relkind == 'r' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
                     // A partitioned table's foreign key goes to every
                     // partition (ONLY is refused when bound).
                     if (definition.kind == .foreign and entry.relkind == 'p' and !alter.only and hasChildren(context, entry.oid)) out.family_type = true;
@@ -24267,7 +24269,9 @@ pub fn Binder(comptime config: types.Config) type {
                     // an inheritance parent or child stays local.
                     if (entry.partition.bound != .none and context.family_target == null)
                         return fail(context, error.InvalidTableDefinition).message("cannot add identity to a column of a partition", .{}).raise();
-                    if (context.dialect != .postgres or alter.actions.len != 1 or entry.relkind != 'r' or context.family_target != null) return error.UnsupportedStatement;
+                    // One identity (its sequence) per statement, among any
+                    // other actions (round 7, ddl lane).
+                    if (context.dialect != .postgres or out.identity != null or entry.relkind != 'r' or context.family_target != null) return error.UnsupportedStatement;
                     const position = try alterColumnNamed(context, out, definition.column);
                     const column = &out.columns[position];
                     if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
@@ -24433,9 +24437,21 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.InvalidTableDefinition).message("cannot add NO INHERIT constraint to partitioned table \"{s}\"", .{out.name.slice()}).raise();
                     if (definition.kind == .check and !definition.no_inherit and alter.only and hasChildren(context, entry.oid))
                         return fail(context, error.InvalidTableDefinition).message("constraint must be added to child tables too", .{}).raise();
+                    // A parent's PRIMARY KEY gives each inheritance child
+                    // NOT NULL key columns (PostgreSQL 18; round 7 ddl).
+                    if (definition.kind == .primary and context.family_target != null) {
+                        for (context.pool.namesOf(definition.columns)) |ident| {
+                            const position = alterColumn(out, toName(context, ident).slice()) orelse continue;
+                            try setNotNull(context, false, &context.tables[found.slot], out, position, null, false, .set);
+                        }
+                        continue;
+                    }
                     if (definition.kind == .primary) {
+                        // An inheritance parent or child, or a partition,
+                        // takes a key of its own; a partitioned table with
+                        // partitions would need one in each.
                         if (context.dialect != .postgres or alter.actions.len != 1 or
-                            entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                            (entry.relkind == 'p' and hasChildren(context, entry.oid))) return error.UnsupportedStatement;
                         if (definition.usingIndex(context.pool) == null) if (definition.name) |ident| if (indexNameTaken(context, entry.namespace, toName(context, ident).slice())) return error.TableExists;
                         // index_check_primary_key (42P16).
                         for (out.columns[0..out.count]) |*column| if (column.primary_key) return fail(context, error.InvalidTableDefinition).message("multiple primary keys for table \"{s}\" are not allowed", .{out.name.slice()}).raise();
@@ -24736,7 +24752,21 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 // ddl-alter (wave 5): ALTER COLUMN TYPE, column storage
                 // options and ALTER CONSTRAINT [NOT] DEFERRABLE.
-                .alter_type => |*change| try bindAlterType(context, entry, index, out, change, alter),
+                .alter_type => |*change| {
+                    try bindAlterType(context, entry, index, out, change, alter);
+                    // The identity this statement adds: its sequence takes
+                    // the column's new type (created after the rewrite).
+                    if (out.identity) |*identity| if (alterColumn(out, toName(context, change.column).slice())) |at| if (at == identity.column) {
+                        for (context.pool.actionsOf(alter.actions)) |*other| switch (other.*) {
+                            .add_identity => |*added| if (alterColumn(out, toName(context, added.column).slice())) |named| if (named == at) {
+                                var options = added.options;
+                                if (options.type_oid == 0) options.type_oid = types.typeOid(out.columns[at].data_type);
+                                identity.spec = try sequence.resolveDescribed(options, context.report, true);
+                            },
+                            else => {},
+                        };
+                    };
+                },
                 .column_option => |*option| try checkColumnOption(context, out.name.slice(), out.columns[0..out.count], option),
                 .alter_deferrable => |*timing| {
                     // PostgreSQL 18 changes the timing of foreign keys only
