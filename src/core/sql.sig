@@ -39184,7 +39184,8 @@ pub fn Database(comptime config: Config) type {
         fn columnOfOid(self: *const Self, oid: u32, typmod: i32) V.Column {
             const typed = self.signatureType(oid, typmod) orelse return .{ .data_type = types.typeFromOid(oid) orelse .text, .typmod = typmod };
             if (typed.ty == .record) return .{ .data_type = .record, .typmod = typed.typmod, .domain = typed.domain };
-            const data = if (typed.kind == .builtin) types.typeFromOid(oid) orelse .text else types.dataTypeOf(typed.ty);
+            // A user range type resolves as a built-in kind (its value type).
+            const data = if (typed.kind == .builtin) types.typeFromOid(oid) orelse types.dataTypeOf(typed.ty) else types.dataTypeOf(typed.ty);
             return .{ .data_type = data, .typmod = typed.typmod, .domain = typed.domain };
         }
 
