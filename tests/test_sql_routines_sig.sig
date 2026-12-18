@@ -13,7 +13,7 @@
 const std = @import("std");
 const sql = @import("sql");
 
-const DB = sql.Database(.{ .tables = 6, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 2, .expr_nodes = 1024, .routines = 96, .triggers = 2, .rules = 1, .routine_args = 6, .routine_bytes = 768, .schemas = 4, .work_rows = 512 });
+const DB = sql.Database(.{ .tables = 8, .columns = 8, .rows_per_table = 32, .name_bytes = 32, .text_bytes = 128, .nulls_first_ascending = false, .integer_bits = 32, .transactions = 4, .sequences = 2, .expr_nodes = 1024, .routines = 96, .triggers = 2, .rules = 1, .routine_args = 6, .routine_bytes = 768, .schemas = 4, .work_rows = 512 });
 
 var assertions: usize = 0;
 var db: DB = .{};
@@ -725,6 +725,26 @@ fn aggregates() !void {
     try expect("SELECT newavg(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "2.0000000000000000");
     try run("CREATE AGGREGATE newcnt (\"any\") (sfunc = int8inc_any, stype = int8, initcond = '0')");
     try expect("SELECT newcnt(b), newcnt(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "3|3");
+    // Old-style basetype 'ANY' is a zero-argument aggregate (create_aggregate's
+    // oldcnt); the other user aggregates still run beside it (aggregates.sql).
+    try run("CREATE AGGREGATE oldcnt (sfunc = int8inc, basetype = 'ANY', stype = int8, initcond = '0')");
+    try expect("SELECT oldcnt(*) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "4");
+    try expect("SELECT newavg(a), newsum(a), newcnt(a), newcnt(*) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f)", "2.0000000000000000|6|3|4");
+    try run("CREATE TABLE aggonek (unique1 int PRIMARY KEY, four int)");
+    try run("INSERT INTO aggonek SELECT g, g % 4 FROM generate_series(1, 20) g");
+    try run("CREATE INDEX aggonek_four ON aggonek (four)");
+    try run("ANALYZE aggonek");
+    try expect("SELECT newavg(four) AS avg_1 FROM aggonek", "1.5000000000000000");
+    try expect("SELECT newsum(four) AS sum_1500 FROM aggonek", "30");
+    try expect("SELECT newcnt(four) AS cnt_1000 FROM aggonek", "20");
+    try expect("SELECT newcnt(*) AS cnt_1000 FROM aggonek", "20");
+    try expect("SELECT oldcnt(*) AS cnt_1000 FROM aggonek", "20");
+    try run("DROP TABLE aggonek");
+    try expect("SELECT newavg(four) AS avg_1 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "1.5000000000000000");
+    try expect("SELECT newsum(four) AS sum_1500 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "30");
+    try expect("SELECT newcnt(four) AS cnt_1000 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "20");
+    try expect("SELECT newcnt(*) AS cnt_1000 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "20");
+    try expect("SELECT oldcnt(*) AS cnt_1000 FROM (SELECT g % 4 AS four FROM generate_series(1, 20) g) onek", "20");
     try expect("SELECT newsum(a) FROM (VALUES (1, 10::int8, 1.5::float8), (2, 20, 2.5), (3, NULL, NULL), (NULL, 40, 4.0)) aggt(a, b, f) GROUP BY b IS NULL ORDER BY 1", "3;3");
     // Strict transition without INITCOND starts from the first input.
     try run("CREATE AGGREGATE mymax (int) (sfunc = int4larger, stype = int)");

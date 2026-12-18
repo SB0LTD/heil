@@ -3122,6 +3122,10 @@ pub fn Database(comptime config: Config) type {
                         .acl_explode, .routine, .transition, .xml_table => return error.UnsupportedStatement,
                         else => {},
                     }
+                    // A user aggregate (CREATE AGGREGATE), plain or as a
+                    // window, steps through the serialized routine hook.
+                    for (block.aggs[0..block.agg_count]) |agg| if (agg.kind == .user) return error.UnsupportedStatement;
+                    for (block.windows[0..block.window_count]) |win| if (win.aggregate.kind == .user) return error.UnsupportedStatement;
                 };
                 // Metadata-only Describe does not call evaluation hooks.
                 // Everything a detached run cannot evaluate is refused here,
