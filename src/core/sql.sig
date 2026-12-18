@@ -6590,7 +6590,7 @@ pub fn Database(comptime config: Config) type {
                         rule_returned = update_returns;
                         break :blk instead_affected;
                     }
-                    try self.statementTriggers(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, snap);
+                    try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, snap);
                     const affected = try self.updateRows(slot, source, update, snap);
                     try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, snap);
                     break :blk affected;
@@ -7081,7 +7081,7 @@ pub fn Database(comptime config: Config) type {
                 self.outcome = .{ .affected = 0, .command = command };
                 return;
             }
-            try self.statementTriggers(root, routine_catalog.tg_before, &.{event}, snap);
+            try self.statementTriggersOf(root, routine_catalog.tg_before, &.{event}, if (is_update) &root_assigned else null, snap);
             var affected: usize = 0;
             for (members[0..count]) |member| {
                 if (self.tables[member].relkind == 'p') continue;
@@ -7097,7 +7097,7 @@ pub fn Database(comptime config: Config) type {
                 };
             }
             try self.afterTriggersIn(slot, self.statement_start, if (is_update) &root_assigned else null, snap, .{ .assigned_table = root });
-            try self.statementTriggers(root, 0, &.{event}, snap);
+            try self.statementTriggersOf(root, 0, &.{event}, if (is_update) &root_assigned else null, snap);
             try self.cascadedStatements(snap, null);
             self.outcome = .{ .affected = affected, .command = command };
             if (returning == 0) return;
@@ -34301,12 +34301,21 @@ pub fn Database(comptime config: Config) type {
                     const update: B.Update = .{ .table = merge.table, .values = when.values, .where = ast.none, .key = ast.none, .defaults = when.defaults, .generated = when.generated, .checks = merge.checks };
                     self.conflict_updating = true;
                     defer self.conflict_updating = false;
-                    if (!try self.updateOne(slot, ctx, &update, row, goal, cells, snap)) return;
+                    // ExecMergeMatched's TM_SelfModified names both verbs.
+                    const changed = self.updateOne(slot, ctx, &update, row, goal, cells, snap) catch |err| {
+                        if (err == error.TriggeredDataChangeViolation) return self.triggeredChange("updated or deleted");
+                        return err;
+                    };
+                    if (!changed) return;
                     try self.mergeReturn(slot, ctx, merge, "UPDATE", goal, written);
                 },
                 .delete => {
                     try self.securityCheckKind(ctx, merge.table, cells, .merge_delete);
-                    if (self.rowHooks(merge.table, routine_catalog.tg_delete, '4', snap) and !try self.beforeRow(merge.table, routine_catalog.tg_delete, null, cells, null, snap)) return;
+                    if (self.rowHooks(merge.table, routine_catalog.tg_delete, '4', snap)) {
+                        const settled = table.versions[goal].hasDeletion();
+                        if (!try self.beforeRow(merge.table, routine_catalog.tg_delete, null, cells, null, snap)) return;
+                        if (!settled and table.versions[goal].hasDeletion()) return self.triggeredChange("updated or deleted");
+                    }
                     try self.referencedChange(slot, merge.table, cells, null, snap);
                     if (!table.versions[goal].hasDeletion()) {
                         try self.reserveWrites(slot, 1);
@@ -42570,6 +42579,13 @@ pub fn Database(comptime config: Config) type {
 
         /// Statement-level triggers of the named table for each event.
         fn statementTriggers(self: *Self, table_index: usize, timing: u8, events: []const u8, snap: Snapshot) Error!void {
+            return self.statementTriggersOf(table_index, timing, events, null, snap);
+        }
+
+        /// ExecBSUpdateTriggers / ExecASUpdateTriggers: a statement-level
+        /// UPDATE OF trigger fires only when the SET list (`assigned`,
+        /// numbered as `table_index`) names one of its columns.
+        fn statementTriggersOf(self: *Self, table_index: usize, timing: u8, events: []const u8, assigned: ?*const [config.columns]u16, snap: Snapshot) Error!void {
             var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(self.tables[table_index].oid, snap, &list);
             if (count == 0) return;
@@ -42577,6 +42593,7 @@ pub fn Database(comptime config: Config) type {
             for (events) |event| for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
                 if (!self.triggerMatches(trigger, timing, false, event)) continue;
+                if (assigned != null and !self.updateOfFires(trigger, event, assigned, table_index, null, null, table_index, snap)) continue;
                 if (!try self.triggerWhen(trigger, table_index, null, null)) continue;
                 _ = try self.callTrigger(trigger, table_index, timing, false, event, null, null, snap);
             };
@@ -42608,10 +42625,10 @@ pub fn Database(comptime config: Config) type {
         fn afterEvents(self: *Self, slot: u16, statement_table: usize, assigned: ?*const [config.columns]u16, events: []const u8, snap: Snapshot) Error!void {
             if (self.ri_len == self.ri_base and !self.cascadedWrites(slot, statement_table, snap)) {
                 try self.afterTriggers(slot, self.statement_start, assigned, snap);
-                return self.statementTriggers(statement_table, 0, events, snap);
+                return self.statementTriggersOf(statement_table, 0, events, assigned, snap);
             }
             try self.afterTriggersIn(slot, self.statement_start, assigned, snap, .{ .target = statement_table });
-            try self.statementTriggers(statement_table, 0, events, snap);
+            try self.statementTriggersOf(statement_table, 0, events, assigned, snap);
             try self.afterTriggersIn(slot, self.statement_start, null, snap, .{ .target = statement_table, .cascaded = true });
             try self.cascadedStatements(snap, null);
         }
@@ -42890,7 +42907,8 @@ pub fn Database(comptime config: Config) type {
                     else => "indexes",
                 }}).raise(),
                 else => if (kind & tg.tg_instead != 0)
-                    return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a {s}", .{ relname, if (table.relkind == 'p') "partitioned table" else "table" }).detail("Tables cannot have INSTEAD OF triggers.", .{}).raise(),
+                    // A partitioned table is "a table" here too (trigger.c).
+                    return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a table", .{relname}).detail("Tables cannot have INSTEAD OF triggers.", .{}).raise(),
             }
             if (transitions and row and table.relkind == 'p')
                 return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is a partitioned table", .{relname}).detail("ROW triggers with transition tables are not supported on partitioned tables.", .{}).raise();
