@@ -153,9 +153,130 @@ fn partitions() !void {
     try exec("ANALYZE prt2");
     try plan("SELECT t1.a, t1.c, t2.b, t2.c FROM prt1 t1, prt2 t2 WHERE t1.a = t2.b AND t1.b = 0 ORDER BY t1.a, t2.b", "Sort\n  Sort Key: t1.a, t2.b\n  ->  Hash Join\n        Hash Cond: (t1.a = t2.b)\n        ->  Subquery Scan on t1\n              Filter: (t1.b = 0)\n              ->  Append\n                    ->  Seq Scan on prt1_p1\n                    ->  Seq Scan on prt1_p3\n                    ->  Seq Scan on prt1_p2\n        ->  Hash\n              ->  Subquery Scan on t2\n                    ->  Append\n                          ->  Seq Scan on prt2_p1\n                          ->  Seq Scan on prt2_p2\n                          ->  Seq Scan on prt2_p3");
     try plan("SELECT * FROM prt1 WHERE b = 0", "Subquery Scan on prt1\n  Filter: (prt1.b = 0)\n  ->  Append\n        ->  Seq Scan on prt1_p1\n        ->  Seq Scan on prt1_p3\n        ->  Seq Scan on prt1_p2");
-    // The family's UNION ALL is read whole and WHERE filters its rows.
-    try plan("SELECT * FROM prt1 WHERE a = 300 AND b = 0", "Subquery Scan on prt1\n  Filter: ((prt1.a = 300) AND (prt1.b = 0))\n  ->  Append\n        ->  Seq Scan on prt1_p1\n        ->  Seq Scan on prt1_p3\n        ->  Seq Scan on prt1_p2");
-    try plan("SELECT * FROM prt1 WHERE a > 600", "Subquery Scan on prt1\n  Filter: (prt1.a > 600)\n  ->  Append\n        ->  Seq Scan on prt1_p1\n        ->  Seq Scan on prt1_p3\n        ->  Seq Scan on prt1_p2");
+    // Partitions the WHERE's key terms rule out are not scanned
+    // (Database.pruneFamily); WHERE still filters the rows read.
+    try plan("SELECT * FROM prt1 WHERE a = 300 AND b = 0", "Subquery Scan on prt1\n  Filter: ((prt1.a = 300) AND (prt1.b = 0))\n  ->  Seq Scan on prt1_p2");
+    try plan("SELECT * FROM prt1 WHERE a > 600", "Subquery Scan on prt1\n  Filter: (prt1.a > 600)\n  ->  Seq Scan on prt1 prt1_1");
+    try plan("SELECT * FROM prt1 WHERE a >= 240 AND a < 260", "Subquery Scan on prt1\n  Filter: ((prt1.a >= 240) AND (prt1.a < 260))\n  ->  Append\n        ->  Seq Scan on prt1_p1\n        ->  Seq Scan on prt1_p2");
+    try pruning();
+}
+
+/// `query`'s count(*) must be `wanted`.
+fn count(query: []const u8, wanted: i64) !void {
+    var buffer: [32]u8 = undefined;
+    try rows(query, try std.fmt.bufPrint(&buffer, "{d}", .{wanted}));
+}
+
+/// Partition pruning returns exactly the rows a full scan does: every
+/// count is checked against the same table read through a key
+/// expression no pruning looks at (`a + 0`).
+fn pruning() !void {
+    const ranges = [_][]const u8{ "a = 300", "a > 600", "a >= 248 AND a < 252", "a BETWEEN 490 AND 510", "250 <= a AND a <= 250", "a = -1", "a < 0", "a <= 0", "a > 598", "a >= 598", "a = 250 AND a = 252", "a > 100 AND a < 120 AND b = 4", "600 > a AND a > 499" };
+    for (ranges) |where| {
+        var pruned: [256]u8 = undefined;
+        var full: [256]u8 = undefined;
+        const fast = try std.fmt.bufPrint(&pruned, "SELECT count(*) FROM prt1 WHERE {s}", .{where});
+        var replaced: [256]u8 = undefined;
+        const n = std.mem.replace(u8, where, "a ", "a + 0 ", &replaced);
+        _ = n;
+        const slow_where = replaced[0 .. where.len + 4 * std.mem.count(u8, where, "a ")];
+        const slow = try std.fmt.bufPrint(&full, "SELECT count(*)::text FROM (SELECT * FROM prt1 WHERE {s}) s", .{slow_where});
+        try exec(slow);
+        const want = try render(&result);
+        var copy: [64]u8 = undefined;
+        @memcpy(copy[0..want.len], want);
+        try rows(fast, copy[0..want.len]);
+    }
+    try count("SELECT count(*) FROM prt1 WHERE a = 300", 1);
+    try count("SELECT count(*) FROM prt1 x WHERE x.a = 300", 1);
+    try count("SELECT count(*) FROM prt1 WHERE a > 600", 0);
+    try count("SELECT count(*) FROM prt1 WHERE a BETWEEN 490 AND 510", 11);
+    try count("SELECT count(*) FROM prt1 t1 JOIN prt2 t2 ON t1.a = t2.b WHERE t1.a = 300", 1);
+    try count("SELECT count(*) FROM prt2 t2 LEFT JOIN prt1 t1 ON t1.a = t2.b WHERE t1.a = 300", 1);
+    try count("SELECT count(*) FROM prt2 WHERE b IN (SELECT a FROM prt1 WHERE a = 300)", 1);
+    // A text LIST family with a DEFAULT partition.
+    try exec("CREATE TABLE lp (k text, v int) PARTITION BY LIST (k)");
+    try exec("CREATE TABLE lp_ab PARTITION OF lp FOR VALUES IN ('a', 'b')");
+    try exec("CREATE TABLE lp_c PARTITION OF lp FOR VALUES IN ('c', NULL)");
+    try exec("CREATE TABLE lp_d PARTITION OF lp DEFAULT");
+    try exec("INSERT INTO lp VALUES ('a', 1), ('b', 2), ('c', 3), ('d', 4), ('e', 5), (NULL, 6)");
+    try count("SELECT count(*) FROM lp WHERE k = 'a'", 1);
+    try count("SELECT count(*) FROM lp WHERE k = 'c'", 1);
+    try count("SELECT count(*) FROM lp WHERE k = 'd'", 1);
+    try count("SELECT count(*) FROM lp WHERE k = 'z'", 0);
+    try count("SELECT count(*) FROM lp WHERE k > 'a'", 4);
+    try count("SELECT count(*) FROM lp WHERE k IS NULL", 1);
+    try plan("SELECT * FROM lp WHERE k = 'd'", "Subquery Scan on lp\n  Filter: (lp.k = 'd'::text)\n  ->  Seq Scan on lp_d");
+    try exec("DROP TABLE lp");
+    // An integer LIST family read by a range.
+    try exec("CREATE TABLE li (k int) PARTITION BY LIST (k)");
+    try exec("CREATE TABLE li_1 PARTITION OF li FOR VALUES IN (1, 2, 3)");
+    try exec("CREATE TABLE li_2 PARTITION OF li FOR VALUES IN (10, 20)");
+    try exec("INSERT INTO li VALUES (1), (2), (3), (10), (20)");
+    try count("SELECT count(*) FROM li WHERE k > 3", 2);
+    try count("SELECT count(*) FROM li WHERE k >= 3 AND k <= 10", 2);
+    try count("SELECT count(*) FROM li WHERE k BETWEEN 4 AND 9", 0);
+    try exec("DROP TABLE li");
+    // HASH: every key value finds its one row.
+    try exec("CREATE TABLE hp (id int, v int) PARTITION BY HASH (id)");
+    try exec("CREATE TABLE hp_0 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 0)");
+    try exec("CREATE TABLE hp_1 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 1)");
+    try exec("CREATE TABLE hp_2 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 2)");
+    try exec("CREATE TABLE hp_3 PARTITION OF hp FOR VALUES WITH (MODULUS 4, REMAINDER 3)");
+    try exec("INSERT INTO hp SELECT i, i FROM generate_series(-20, 80) i");
+    var id: i64 = -20;
+    while (id <= 80) : (id += 1) {
+        var statement: [96]u8 = undefined;
+        try count(try std.fmt.bufPrint(&statement, "SELECT count(*) FROM hp WHERE id = {d}", .{id}), 1);
+    }
+    try count("SELECT count(*) FROM hp WHERE id > 70", 10);
+    try exec("DROP TABLE hp");
+    // DATE and TIMESTAMP ranges by ISO literals.
+    try exec("CREATE TABLE dp (d date, t timestamp) PARTITION BY RANGE (d)");
+    try exec("CREATE TABLE dp_jan PARTITION OF dp FOR VALUES FROM ('2024-01-01') TO ('2024-02-01')");
+    try exec("CREATE TABLE dp_feb PARTITION OF dp FOR VALUES FROM ('2024-02-01') TO ('2024-03-01')");
+    try exec("CREATE TABLE dp_rest PARTITION OF dp DEFAULT");
+    try exec("INSERT INTO dp SELECT d, d FROM generate_series('2023-12-25'::date, '2024-03-05'::date, '1 day') d");
+    try count("SELECT count(*) FROM dp WHERE d = '2024-02-15'", 1);
+    try count("SELECT count(*) FROM dp WHERE d >= '2024-02-01' AND d < '2024-03-01'", 29);
+    try count("SELECT count(*) FROM dp WHERE d = '2023-12-31'", 1);
+    try count("SELECT count(*) FROM dp WHERE d > '2024-02-28'", 6);
+    try count("SELECT count(*) FROM dp WHERE d = '01/15/2024'", 1);
+    try plan("SELECT * FROM dp WHERE d = '2024-02-15'", "Subquery Scan on dp\n  Filter: (dp.d = '2024-02-15'::date)\n  ->  Seq Scan on dp_feb");
+    try exec("DROP TABLE dp");
+    try exec("CREATE TABLE tp (t timestamp) PARTITION BY RANGE (t)");
+    try exec("CREATE TABLE tp_1 PARTITION OF tp FOR VALUES FROM ('2024-01-01 00:00') TO ('2024-01-01 12:00')");
+    try exec("CREATE TABLE tp_2 PARTITION OF tp FOR VALUES FROM ('2024-01-01 12:00') TO ('2024-01-02')");
+    try exec("INSERT INTO tp SELECT t FROM generate_series('2024-01-01'::timestamp, '2024-01-01 23:00'::timestamp, '1 hour') t");
+    try count("SELECT count(*) FROM tp WHERE t = '2024-01-01 12:00:00'", 1);
+    try count("SELECT count(*) FROM tp WHERE t < '2024-01-01 12:00'", 12);
+    try count("SELECT count(*) FROM tp WHERE t >= '2024-01-01T11:00:00' AND t <= '2024-01-01 13:00'", 3);
+    try exec("DROP TABLE tp");
+    // Two key columns, and a second partitioning level.
+    try exec("CREATE TABLE mk (a int, b int) PARTITION BY RANGE (a, b)");
+    try exec("CREATE TABLE mk_1 PARTITION OF mk FOR VALUES FROM (0, 0) TO (10, 0)");
+    try exec("CREATE TABLE mk_2 PARTITION OF mk FOR VALUES FROM (10, 0) TO (20, 0)");
+    try exec("INSERT INTO mk SELECT 10, i FROM generate_series(-5, 5) i");
+    try count("SELECT count(*) FROM mk WHERE a = 10", 11);
+    try count("SELECT count(*) FROM mk WHERE a = 10 AND b = -3", 1);
+    try count("SELECT count(*) FROM mk WHERE a >= 10", 11);
+    try count("SELECT count(*) FROM mk WHERE a > 9 AND a < 11", 11);
+    try exec("DROP TABLE mk");
+    try exec("CREATE TABLE ml (a int, b text) PARTITION BY RANGE (a)");
+    try exec("CREATE TABLE ml_1 PARTITION OF ml FOR VALUES FROM (0) TO (100) PARTITION BY LIST (b)");
+    try exec("CREATE TABLE ml_1x PARTITION OF ml_1 FOR VALUES IN ('x')");
+    try exec("CREATE TABLE ml_1y PARTITION OF ml_1 FOR VALUES IN ('y')");
+    try exec("CREATE TABLE ml_2 PARTITION OF ml FOR VALUES FROM (100) TO (200)");
+    try exec("INSERT INTO ml VALUES (1, 'x'), (2, 'y'), (150, 'x')");
+    try count("SELECT count(*) FROM ml WHERE a < 100 AND b = 'y'", 1);
+    try count("SELECT count(*) FROM ml WHERE b = 'x'", 2);
+    try count("SELECT count(*) FROM ml WHERE a = 150", 1);
+    try plan("SELECT * FROM ml WHERE a < 100 AND b = 'y'", "Subquery Scan on ml\n  Filter: ((ml.a < 100) AND (ml.b = 'y'::text))\n  ->  Seq Scan on ml_1y");
+    // Values whose type a literal does not fix are not pruned by: a
+    // parameter, an OR, a cast.
+    try count("SELECT count(*) FROM prt1 WHERE a = 300 OR a = 2", 2);
+    try count("SELECT count(*) FROM prt1 WHERE a = 300::bigint", 1);
+    try exec("DROP TABLE ml");
 }
 
 /// `query`'s first column, one row per line, must be `wanted`.

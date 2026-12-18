@@ -1762,7 +1762,315 @@ pub fn Database(comptime config: Config) type {
         /// Inheritance parents and partitioned tables read as the UNION ALL
         /// of `ONLY` each member (the parent and every descendant; a
         /// partitioned table's leaf partitions), over the parent's columns.
-        fn appendFamily(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, root: usize, snap: Snapshot) Error!u16 {
+        /// The query block a partitioned table's FROM item sits in, read
+        /// for partition pruning: the block's WHERE, its top-level AND
+        /// terms `key op constant`. Partitions whose bounds admit no row
+        /// those terms let through are left out of the expansion, so the
+        /// executor never scans them and EXPLAIN shows what remains.
+        const PruneScope = struct {
+            text: []const u8,
+            nodes: []const ast.Node,
+            where: u16,
+            item: *const A.FromItem,
+            /// The item is the block's only FROM item (unqualified columns
+            /// are its own).
+            single: bool,
+        };
+
+        /// The values a column may take under the block's WHERE: a lower
+        /// and an upper limit (equality sets both).
+        const KeyLimit = struct {
+            lo: ?Cell = null,
+            lo_inclusive: bool = true,
+            hi: ?Cell = null,
+            hi_inclusive: bool = true,
+            /// A term was found but its limit could not be kept (a text
+            /// range): the column is not pinned.
+            fn exact(self: *const KeyLimit) ?Cell {
+                const lo = self.lo orelse return null;
+                const hi = self.hi orelse return null;
+                if (!self.lo_inclusive or !self.hi_inclusive or V.compare(&lo, &hi) != 0) return null;
+                return lo;
+            }
+            fn raise(self: *KeyLimit, cell: Cell, inclusive: bool) void {
+                if (self.lo) |*lo| {
+                    const order = V.compare(&cell, lo);
+                    if (order < 0 or (order == 0 and (inclusive or !self.lo_inclusive))) return;
+                }
+                self.lo = cell;
+                self.lo_inclusive = inclusive;
+            }
+            fn lower(self: *KeyLimit, cell: Cell, inclusive: bool) void {
+                if (self.hi) |*hi| {
+                    const order = V.compare(&cell, hi);
+                    if (order > 0 or (order == 0 and (inclusive or !self.hi_inclusive))) return;
+                }
+                self.hi = cell;
+                self.hi_inclusive = inclusive;
+            }
+            fn admits(self: *const KeyLimit, cell: *const Cell) bool {
+                if (self.lo) |*lo| {
+                    const order = V.compare(cell, lo);
+                    if (order < 0 or (order == 0 and !self.lo_inclusive)) return false;
+                }
+                if (self.hi) |*hi| {
+                    const order = V.compare(cell, hi);
+                    if (order > 0 or (order == 0 and !self.hi_inclusive)) return false;
+                }
+                return true;
+            }
+        };
+
+        /// Key types whose SQL comparison is the order and equality the
+        /// partition bounds are compared with (V.compare). Text keeps only
+        /// equality: its `<` follows the collation, its bounds bytes.
+        fn pruneOrdered(data_type: types.DataType) bool {
+            return switch (data_type) {
+                .integer, .integer32, .smallint, .date, .timestamp => true,
+                else => false,
+            };
+        }
+
+        /// A literal as a value of the key's type, when its meaning does
+        /// not depend on session settings (null otherwise: no pruning).
+        fn pruneConstant(scope: *const PruneScope, root: u16, data_type: types.DataType) ?Cell {
+            if (root == ast.none) return null;
+            const node = &scope.nodes[root];
+            if (node.collate_clause) return null;
+            switch (data_type) {
+                .integer, .integer32, .smallint => {
+                    const value: i64 = switch (node.kind) {
+                        .int_literal => node.integer,
+                        .unary => blk: {
+                            if (node.op != .neg or node.a == ast.none) return null;
+                            const operand = &scope.nodes[node.a];
+                            if (operand.kind != .int_literal or operand.integer == std.math.minInt(i64)) return null;
+                            break :blk -operand.integer;
+                        },
+                        else => return null,
+                    };
+                    const fits = switch (data_type) {
+                        .smallint => value >= std.math.minInt(i16) and value <= std.math.maxInt(i16),
+                        .integer32 => value >= std.math.minInt(i32) and value <= std.math.maxInt(i32),
+                        else => true,
+                    };
+                    return if (fits) .{ .integer = value } else null;
+                },
+                .text, .varchar, .date, .timestamp => {
+                    if (node.kind != .text_literal) return null;
+                    if (node.text.form != .standard and node.text.form != .dollar) return null;
+                    if (node.text.len > config.text_bytes) return null;
+                    var bytes: [config.text_bytes]u8 = undefined;
+                    lexer.decodeQuoted(scope.text, node.text, bytes[0..node.text.len]);
+                    const literal = bytes[0..node.text.len];
+                    return switch (data_type) {
+                        .date => .{ .date = @intCast(isoDate(literal) orelse return null) },
+                        .timestamp => .{ .timestamp = isoTimestamp(literal) orelse return null },
+                        else => E.textCell(literal) catch null,
+                    };
+                },
+                else => return null,
+            }
+        }
+
+        fn isoNumber(bytes: []const u8) ?i64 {
+            var value: i64 = 0;
+            for (bytes) |byte| {
+                if (byte < '0' or byte > '9') return null;
+                value = value * 10 + (byte - '0');
+            }
+            return value;
+        }
+
+        /// `YYYY-MM-DD` (read the same under every DateStyle): days since
+        /// 2000-01-01.
+        fn isoDate(bytes: []const u8) ?i64 {
+            if (bytes.len != 10 or bytes[4] != '-' or bytes[7] != '-') return null;
+            const year = isoNumber(bytes[0..4]) orelse return null;
+            const month = isoNumber(bytes[5..7]) orelse return null;
+            const day = isoNumber(bytes[8..10]) orelse return null;
+            if (year < 1 or month < 1 or month > 12 or day < 1 or day > 31) return null;
+            const days = temporal_module.dateOf(year, month, day);
+            const civil = temporal_module.civilOf(days);
+            if (civil.year != year or civil.month != month or civil.day != day) return null;
+            return days;
+        }
+
+        /// `YYYY-MM-DD[ HH:MM[:SS]]` as TIMESTAMP microseconds.
+        fn isoTimestamp(bytes: []const u8) ?i64 {
+            if (bytes.len < 10) return null;
+            const days = isoDate(bytes[0..10]) orelse return null;
+            var seconds: i64 = 0;
+            if (bytes.len != 10) {
+                if (bytes.len != 16 and bytes.len != 19) return null;
+                if ((bytes[10] != ' ' and bytes[10] != 'T') or bytes[13] != ':') return null;
+                const hour = isoNumber(bytes[11..13]) orelse return null;
+                const minute = isoNumber(bytes[14..16]) orelse return null;
+                var second: i64 = 0;
+                if (bytes.len == 19) {
+                    if (bytes[16] != ':') return null;
+                    second = isoNumber(bytes[17..19]) orelse return null;
+                }
+                if (hour > 23 or minute > 59 or second > 59) return null;
+                seconds = (hour * 60 + minute) * 60 + second;
+            }
+            return days * temporal_module.usecs_per_day + seconds * temporal_module.usecs_per_second;
+        }
+
+        /// Whether `root` is a column of the scope's item named `name`.
+        fn pruneColumn(scope: *const PruneScope, root: u16, name: []const u8) bool {
+            if (root == ast.none) return false;
+            const node = &scope.nodes[root];
+            if (node.kind != .column or node.star or node.collate_clause) return false;
+            if (!types.same(identName(scope.text, node.name).slice(), name)) return false;
+            if (node.qualifier.len == 0) return scope.single;
+            const range = scope.item.alias orelse scope.item.name;
+            return types.same(identName(scope.text, node.qualifier).slice(), identName(scope.text, range).slice());
+        }
+
+        /// The limit the WHERE's top-level AND terms put on column `name`.
+        noinline fn pruneLimit(scope: *const PruneScope, name: []const u8, data_type: types.DataType) KeyLimit {
+            var limit: KeyLimit = .{};
+            const ordered = pruneOrdered(data_type);
+            var pending: [64]u16 = undefined;
+            var depth: usize = 1;
+            pending[0] = scope.where;
+            while (depth != 0) {
+                depth -= 1;
+                const root = pending[depth];
+                if (root == ast.none) continue;
+                const node = &scope.nodes[root];
+                switch (node.kind) {
+                    .and_op => {
+                        if (depth + 2 > pending.len) continue;
+                        pending[depth] = node.a;
+                        pending[depth + 1] = node.b;
+                        depth += 2;
+                    },
+                    .between => {
+                        if (node.negated or node.symmetric or !ordered or !pruneColumn(scope, node.a, name)) continue;
+                        if (pruneConstant(scope, node.b, data_type)) |low| limit.raise(low, true);
+                        if (pruneConstant(scope, node.c, data_type)) |high| limit.lower(high, true);
+                    },
+                    .binary => {
+                        var op = node.op;
+                        var value = node.b;
+                        if (!pruneColumn(scope, node.a, name)) {
+                            if (!pruneColumn(scope, node.b, name)) continue;
+                            value = node.a;
+                            op = switch (op) {
+                                .lt => .gt,
+                                .le => .ge,
+                                .gt => .lt,
+                                .ge => .le,
+                                else => op,
+                            };
+                        }
+                        if (op != .eq and !ordered) continue;
+                        const cell = pruneConstant(scope, value, data_type) orelse continue;
+                        switch (op) {
+                            .eq => {
+                                limit.raise(cell, true);
+                                limit.lower(cell, true);
+                            },
+                            .lt => limit.lower(cell, false),
+                            .le => limit.lower(cell, true),
+                            .gt => limit.raise(cell, false),
+                            .ge => limit.raise(cell, true),
+                            else => {},
+                        }
+                    },
+                    else => {},
+                }
+            }
+            return limit;
+        }
+
+        /// Whether partition `child` of `parent` may hold a row the
+        /// scope's WHERE lets through (true when that cannot be shown).
+        noinline fn pruneAdmits(db: *const Self, scope: *const PruneScope, members: []const usize, parent: *const S.Table, child: *const S.Table) bool {
+            const partition = &parent.partition;
+            if (partition.strategy == .none or child.partition.bound == .none) return true;
+            const n = partition.key_count;
+            if (n == 0 or n > S.partition_keys) return true;
+            var limits: [S.partition_keys]KeyLimit = undefined;
+            var key: [S.partition_keys]Cell = undefined;
+            var exact = true;
+            for (partition.keyColumns(), 0..) |column, position| {
+                if (column == S.expression_key or column >= parent.column_count) return true;
+                const data_type = partition.key_types[position];
+                if (data_type == .text or data_type == .varchar) {
+                    if (partition.collations[position] != 0 or parent.columns[column].collation != 0) return true;
+                }
+                limits[position] = pruneLimit(scope, parent.columns[column].name.slice(), data_type);
+                if (limits[position].exact()) |cell| key[position] = cell else exact = false;
+            }
+            if (exact) {
+                const hash: ?u64 = if (partition.strategy == .hash) (S.partitionRowHash(partition, key[0..n]) orelse return true) else null;
+                if (child.partition.bound != .default) return S.partitionContains(&child.partition, key[0..n], hash);
+                // DEFAULT holds the key only when no sibling's bound does.
+                for (members) |slot| {
+                    const sibling = &db.tables[slot];
+                    if (sibling.parent != parent.oid or sibling == child) continue;
+                    if (S.partitionContains(&sibling.partition, key[0..n], hash)) return false;
+                }
+                return true;
+            }
+            // Not every key element is pinned: the first element's range.
+            const first = &limits[0];
+            if (first.lo == null and first.hi == null) return true;
+            switch (child.partition.bound) {
+                .range => {
+                    if (!pruneOrdered(partition.key_types[0])) return true;
+                    const count = child.partition.count;
+                    if (count != 2 * n) return true;
+                    var datums: [2 * S.partition_keys]Cell = undefined;
+                    _ = child.partition.values(datums[0..count]);
+                    const lower_kind = child.partition.kinds[0];
+                    const upper_kind = child.partition.kinds[n];
+                    const value_kind: u8 = 0; // partition_key.RangeKind.value
+                    // Rows have first element >= the lower datum, and below
+                    // the upper one (at most it, with more key elements).
+                    if (first.hi) |*hi| if (lower_kind == value_kind) {
+                        const order = V.compare(hi, &datums[0]);
+                        if (order < 0 or (order == 0 and !first.hi_inclusive)) return false;
+                    };
+                    if (first.lo) |*lo| if (upper_kind == value_kind) {
+                        const order = V.compare(lo, &datums[n]);
+                        if (order > 0 or (order == 0 and (n == 1 or !first.lo_inclusive))) return false;
+                    };
+                    return true;
+                },
+                .list => {
+                    if (!pruneOrdered(partition.key_types[0])) return true;
+                    var at: usize = 0;
+                    for (0..child.partition.count) |_| {
+                        const listed = S.PartitionBounds.decode(&child.partition.data, &at);
+                        if (listed != .null_value and first.admits(&listed)) return true;
+                    }
+                    return false;
+                },
+                else => return true,
+            }
+        }
+
+        /// Which members of a family (familyMembers order: parents before
+        /// their children) the scope's WHERE leaves to scan.
+        noinline fn pruneFamily(db: *const Self, scope: *const PruneScope, members: []const usize, keep: []bool) void {
+            for (members, 0..) |slot, index| {
+                keep[index] = true;
+                if (index == 0) continue;
+                const child = &db.tables[slot];
+                for (members[0..index], 0..) |parent_slot, parent_index| {
+                    const parent = &db.tables[parent_slot];
+                    if (parent.oid != child.parent) continue;
+                    keep[index] = keep[parent_index] and pruneAdmits(db, scope, members, parent, child);
+                    break;
+                }
+            }
+        }
+
+        fn appendFamily(db: *const Self, workspace: *Workspace, length: *usize, source: []const u8, root: usize, snap: Snapshot, scope: ?*const PruneScope) Error!u16 {
             if (length.* == 0) {
                 if (source.len > workspace.expansion.len) return error.TextCapacity;
                 @memcpy(workspace.expansion[0..source.len], source);
@@ -1774,10 +2082,21 @@ pub fn Database(comptime config: Config) type {
             try text.add(" ");
             const start = text.len;
             const parent = &db.tables[root];
+            // Partitions the WHERE rules out are not scanned. With none
+            // left the root alone is read (a partitioned table holds no
+            // rows itself), keeping the item's columns.
+            var keep: [config.tables]bool = @splat(true);
+            if (scope) |where| db.pruneFamily(where, members[0..count], keep[0..count]);
+            var scanned: usize = 0;
+            for (members[0..count], keep[0..count]) |slot, kept| {
+                if (kept and (db.tables[slot].relkind != 'p' or count == 1)) scanned += 1;
+            }
             var first = true;
-            for (members[0..count]) |slot| {
+            for (members[0..count], keep[0..count], 0..) |slot, kept, index| {
                 const member = &db.tables[slot];
-                if (member.relkind == 'p' and count > 1) continue;
+                if (scanned == 0) {
+                    if (index != 0) continue;
+                } else if (!kept or (member.relkind == 'p' and count > 1)) continue;
                 if (!first) try text.add(" UNION ALL ");
                 first = false;
                 try text.add("SELECT ");
@@ -2052,7 +2371,11 @@ pub fn Database(comptime config: Config) type {
                         if (item.only or found.kind == 'S') continue;
                         const table = &tables[found.slot];
                         if (table.relkind != 'p' and !db.hasChildren(table.oid, snap)) continue;
-                        item.query = try appendFamily(db, workspace, &length, source, found.slot, snap);
+                        // Partition pruning by the block's WHERE, for
+                        // statements that run the query.
+                        const scope: PruneScope = .{ .text = text, .nodes = pool.nodes[0..pool.len], .where = q.where, .item = item, .single = q.item_count == 1 };
+                        const prunes = executes_query and table.relkind == 'p' and q.where != ast.none and item.column_aliases == ast.none;
+                        item.query = try appendFamily(db, workspace, &length, source, found.slot, snap, if (prunes) &scope else null);
                         item.view = true;
                         item.family = true;
                         if (item.alias == null) item.alias = item.name;
