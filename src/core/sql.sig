@@ -2821,7 +2821,7 @@ pub fn Database(comptime config: Config) type {
                         .lo_open,.lo_close,.loread,.lowrite,.lo_lseek,.lo_lseek64,.lo_tell,.lo_tell64,.lo_put=>return error.UnsupportedStatement,
                         // These catalog lookups use the serialized database hook.
                         .to_regclass,.regclass_in,.regclass_out,.pg_get_serial_sequence,.pg_table_is_visible,.pg_function_is_visible,.pg_type_is_visible,.pg_get_indexdef,.pg_get_constraintdef,.pg_get_triggerdef,.pg_get_viewdef,.pg_partition_ancestors,
-                        .pg_get_function_arguments,.pg_get_function_identity_arguments,.pg_get_function_result,.pg_get_function_sqlbody,.pg_get_functiondef,
+                        .pg_get_function_arguments,.pg_get_function_identity_arguments,.pg_get_function_result,.pg_get_function_sqlbody,.pg_get_functiondef,.pg_get_function_arg_default,
                         .to_regnamespace,.regnamespace_in,.regnamespace_out,.to_regproc=>return error.UnsupportedStatement,
                         .to_regprocedure,.regprocedure_in,.regprocedure_out=>return error.UnsupportedStatement,
                         .to_regrole,.regrole_in,.regrole_out,.srf_aclexplode=>return error.UnsupportedStatement,
@@ -22488,6 +22488,7 @@ pub fn Database(comptime config: Config) type {
             const snap = self.seq_snap;
             const text: []const u8 = switch (kind) {
                 .function_arguments, .function_identity_arguments, .function_result, .function_sqlbody, .function_definition => return self.functionCatalogText(kind, object, snap, out),
+                .function_arg_default => return self.functionArgDefault(object, sub, snap, out),
                 .role_name => self.catalog_objects.roleName(object, snap) orelse return null,
                 .description => self.catalog_objects.description(object, classoid, sub, snap) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
@@ -23459,6 +23460,37 @@ pub fn Database(comptime config: Config) type {
                 const len = (try postgresTypeName(@ptrCast(@constCast(self)), oid, out)) orelse return err;
                 return out[0..len];
             }
+        }
+
+        /// pg_get_function_arg_default: argument `argno` (1-based over
+        /// every parameter) of a user routine, an input one with a
+        /// DEFAULT, deparsed; null otherwise (built-ins have none).
+        fn functionArgDefault(self: *const Self, oid: u32, argno: i32, snap: Snapshot, out: []u8) Error!?usize {
+            for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                if (!routine.live or routine.oid != oid or !routine.stamp.visible(snap)) continue;
+                if (routine.kind == 'a') return null;
+                const declared = if (routine.param_count != 0) routine.param_count else routine.arg_count;
+                if (argno < 1 or argno > declared) return null;
+                const position: usize = @intCast(argno - 1);
+                const isInput = struct {
+                    fn of(r: *const RC.Routine, at: usize) bool {
+                        const mode: u8 = if (r.param_count != 0) r.param_modes[at] else 'i';
+                        return mode == 'i' or mode == 'b' or mode == 'v';
+                    }
+                };
+                if (!isInput.of(routine, position)) return null;
+                var input: usize = 0;
+                for (0..position) |at| {
+                    if (isInput.of(routine, at)) input += 1;
+                }
+                if (input < routine.arg_count - routine.default_count) return null;
+                const source = routine.defaultText(input);
+                if (try self.deparseExpressionAlone(source, routine.arg_oids[input], routine.arg_typmods[input], out)) |length| return length;
+                if (source.len > out.len) return error.TextCapacity;
+                @memcpy(out[0..source.len], source);
+                return source.len;
+            }
+            return null;
         }
 
         fn functionCatalogText(self: *const Self, kind: value_module.CatalogText, oid: u32, snap: Snapshot, out: []u8) Error!?usize {

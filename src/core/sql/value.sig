@@ -503,6 +503,8 @@ pub const RoutineHook = struct {
 pub const CatalogText = enum { description, shared_description, role_name, function_arguments, function_identity_arguments, function_result, function_sqlbody,
     // pg_get_functiondef (B11 wave 6, catalog lane).
     function_definition,
+    // pg_get_function_arg_default (the argument number as `sub`).
+    function_arg_default,
     // pg_describe_object (getObjectDescription).
     object_description,
     // pg_basetype(regtype) (types lane round 5): the type under a domain

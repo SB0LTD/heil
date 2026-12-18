@@ -318,6 +318,7 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "pg_get_userbyid", .func = .pg_get_userbyid },
         .{ .name = "pg_get_function_arguments", .func = .pg_get_function_arguments },
         .{ .name = "pg_get_functiondef", .func = .pg_get_functiondef },
+        .{ .name = "pg_get_function_arg_default", .func = .pg_get_function_arg_default },
         .{ .name = "pg_get_function_identity_arguments", .func = .pg_get_function_identity_arguments },
         .{ .name = "pg_get_function_result", .func = .pg_get_function_result },
         .{ .name = "pg_get_function_sqlbody", .func = .pg_get_function_sqlbody },
@@ -6622,6 +6623,11 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{.oid}, .text, true);
+                    n.constant = false;
+                },
+                .pg_get_function_arg_default => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    try bindSignature(context, n, &.{ .oid, .int4 }, .text, true);
                     n.constant = false;
                 },
                 .current_user, .session_user => {
