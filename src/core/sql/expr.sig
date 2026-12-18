@@ -1127,8 +1127,17 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 // void results (B11 wave 4): the empty text of void_out.
                 .pg_notify => {
-                    if (args[0] == .null_value) return error.InvalidParameterValue;
+                    // Async_Notify's checks (a NULL channel is the empty name).
+                    const channel = if (args[0] == .null_value) "" else args[0].text.slice();
+                    if (channel.len == 0 or channel.len >= 64) {
+                        if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("{s}", .{if (channel.len == 0) "channel name cannot be empty" else "channel name too long"});
+                        return error.InvalidParameterValue;
+                    }
                     const payload = if (args[1] == .null_value) "" else args[1].text.slice();
+                    if (payload.len >= 8000) {
+                        if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("payload string too long", .{});
+                        return error.InvalidParameterValue;
+                    }
                     _ = try hook.call(hook.ptr, .notify, args[0].text.slice(), payload, 0, 0, 0, &out.bytes);
                     return .{ .text = .{} };
                 },

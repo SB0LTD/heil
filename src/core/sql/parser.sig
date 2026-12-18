@@ -21,6 +21,7 @@
 //!
 //! `legacy_alpha` first runs the frozen alpha recognizer (alpha.sig) so kind
 //! 1/2 replay accepts exactly the alpha grammar; it must never grow.
+const std = @import("std");
 const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const ast = @import("ast.sig");
@@ -1964,18 +1965,19 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// COPY [BINARY] t [(columns)] FROM {STDIN | 'file'} | COPY {t
         /// [(columns)] | (query)} TO {STDOUT | 'file'}, then [WITH] (option
-        /// [arg], ...) or the pre-9.0 option list (BINARY, DELIMITER [AS]
-        /// 'c', NULL [AS] 's', CSV, HEADER, QUOTE [AS] 'q', ESCAPE [AS]
-        /// 'e'). PROGRAM parses (refused when bound); WHERE and FORCE_NULL /
-        /// FORCE_NOT_NULL options are outside the subset (0A000).
+        /// [arg], ...) or the pre-9.0 option list, then (COPY FROM) WHERE
+        /// condition. Options become PostgreSQL's DefElems: the parser
+        /// records their values and the first error ProcessCopyOptions'
+        /// loop would raise (CopyOptions.bad); Database.copyInfo raises it
+        /// and checks the combination. PROGRAM parses (refused when bound).
         fn copyStatement(self: *Self) Error!Ast.Copy {
             var out: Ast.Copy = .{};
+            var binary_at: ?usize = null;
             if (self.rawWord("binary")) {
                 const next = try self.peek();
                 if (next.kind == .word or next.kind == .quoted_word) {
+                    binary_at = self.tokenStart();
                     try self.advance();
-                    out.options.format = .binary;
-                    out.options.format_set = true;
                 }
             }
             if (try self.takeSymbol(.lparen)) {
@@ -1993,6 +1995,8 @@ pub fn Parser(comptime config: types.Config) type {
                 out.query = self.spanTo(start);
                 try self.advance();
                 if (out.query.?.len == 0) return error.Syntax;
+                // COPY select_with_parens TO only (gram.y).
+                if (!self.rawWord("to")) return error.Syntax;
             } else {
                 const first = try self.identifier();
                 if (try self.takeSymbol(.dot)) {
@@ -2009,13 +2013,17 @@ pub fn Parser(comptime config: types.Config) type {
                 }
             }
             if (try self.takeWord("FROM")) {
-                if (out.query != null) return error.Syntax;
                 out.direction = .from;
                 if (!try self.takeRaw("stdin")) try self.copyFile(&out);
             } else if (try self.takeRaw("to")) {
                 out.direction = .to;
                 if (!try self.takeRaw("stdout")) try self.copyFile(&out);
             } else return error.Syntax;
+            if (binary_at) |at| {
+                var arg: CopyArg = .{ .kind = .string };
+                setCopyText(&arg.text, "binary");
+                try self.copyApply(&out, "format", at, &arg);
+            }
             _ = try self.takeWord("WITH");
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
@@ -2024,7 +2032,11 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             } else try self.copyLegacyOptions(&out);
-            if (self.isWord("WHERE")) return error.UnsupportedStatement;
+            if (self.isWord("WHERE")) {
+                out.where_at = @intCast(self.tokenStart() + 1);
+                try self.advance();
+                out.where = try self.expression();
+            }
             try self.finish();
             return out;
         }
@@ -2038,8 +2050,25 @@ pub fn Parser(comptime config: types.Config) type {
             try self.advance();
         }
 
-        fn copyString(self: *Self, out: *ast.CopyText) Error!void {
-            if (out.set) return error.Syntax;
+        /// One copy_generic_opt_arg: none, a string (opt_boolean_or_string,
+        /// DEFAULT), a number (NumericOnly), `*` or a parenthesized list
+        /// (pushed as names into `list` when given).
+        const CopyArg = struct {
+            kind: enum { none, string, number, star, list } = .none,
+            text: ast.CopyText = .{},
+            integer: ?i64 = null,
+        };
+
+        fn setCopyText(out: *ast.CopyText, bytes: []const u8) void {
+            out.set = true;
+            out.len = bytes.len;
+            const keep = @min(bytes.len, out.bytes.len);
+            @memcpy(out.bytes[0..keep], bytes[0..keep]);
+        }
+
+        /// The current token's text into `out`: strings decoded, quoted
+        /// identifiers as written, other words lowercased.
+        fn copyTokenText(self: *Self, out: *ast.CopyText) void {
             const token = self.current;
             out.set = true;
             switch (token.kind) {
@@ -2047,146 +2076,295 @@ pub fn Parser(comptime config: types.Config) type {
                     out.len = token.len;
                     if (token.len <= out.bytes.len) lexer.decodeQuoted(self.source, token.quoted(), out.bytes[0..token.len]);
                 },
-                .word, .integer, .decimal => {
+                .quoted_word => {
+                    out.len = token.len;
+                    if (token.len <= out.bytes.len) lexer.decodeQuotedIdentifier(self.source, token.quoted(), out.bytes[0..token.len]);
+                },
+                else => {
                     const raw = token.raw(self.source);
                     out.len = raw.len;
                     if (raw.len <= out.bytes.len) {
                         for (raw, 0..) |byte, index| out.bytes[index] = if (token.kind == .word) types.lower(byte) else byte;
                     }
                 },
+            }
+        }
+
+        fn copyArgument(self: *Self, arg: *CopyArg, list: ?*ast.Run) Error!void {
+            if (self.isSymbol(.comma) or self.isSymbol(.rparen)) return;
+            if (try self.takeSymbol(.star)) {
+                arg.kind = .star;
+                setCopyText(&arg.text, "*");
+                return;
+            }
+            if (try self.takeSymbol(.lparen)) {
+                arg.kind = .list;
+                var scratch: ast.Run = .{};
+                const run = list orelse &scratch;
+                while (true) {
+                    try self.copyListName(run, false);
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
+                return;
+            }
+            var negative = false;
+            if (self.isSymbol(.minus) or self.isSymbol(.plus)) {
+                const next = try self.peek();
+                if (next.kind == .integer or next.kind == .decimal) {
+                    negative = self.isSymbol(.minus);
+                    try self.advance();
+                } else return error.Syntax;
+            }
+            switch (self.current.kind) {
+                .integer, .decimal => {
+                    arg.kind = .number;
+                    var text: ast.CopyText = .{};
+                    self.copyTokenText(&text);
+                    if (negative) {
+                        arg.text.set = true;
+                        arg.text.bytes[0] = '-';
+                        const keep = @min(text.len, arg.text.bytes.len - 1);
+                        @memcpy(arg.text.bytes[1..][0..keep], text.bytes[0..keep]);
+                        arg.text.len = text.len + 1;
+                    } else arg.text = text;
+                    if (self.current.kind == .integer and self.current.integer <= std.math.maxInt(i64)) {
+                        const magnitude: i64 = @intCast(self.current.integer);
+                        arg.integer = if (negative) -magnitude else magnitude;
+                    }
+                },
+                .string, .word, .quoted_word => {
+                    arg.kind = .string;
+                    self.copyTokenText(&arg.text);
+                },
                 else => return error.Syntax,
             }
             try self.advance();
         }
 
-        /// One `name [argument]` item of the parenthesized option list.
-        fn copyGenericOption(self: *Self, copy: *Ast.Copy) Error!void {
-            const options = &copy.options;
-            if (self.current.kind != .word) return error.Syntax;
-            const name = self.current.raw(self.source);
-            try self.advance();
-            const has_argument = !(self.isSymbol(.comma) or self.isSymbol(.rparen));
-            if (types.keyword(name, "format")) {
-                if (options.format_set or !has_argument) return error.Syntax;
-                var text: ast.CopyText = .{};
-                try self.copyString(&text);
-                const value = text.slice();
-                options.format_set = true;
-                options.format = if (types.keyword(value, "text")) .text else if (types.keyword(value, "csv")) .csv else if (types.keyword(value, "binary")) .binary else return error.InvalidParameterValue;
-            } else if (types.keyword(name, "delimiter")) {
-                if (!has_argument) return error.Syntax;
-                try self.copyString(&options.delimiter);
-            } else if (types.keyword(name, "null")) {
-                if (!has_argument) return error.Syntax;
-                try self.copyString(&options.null_string);
-            } else if (types.keyword(name, "quote")) {
-                if (!has_argument) return error.Syntax;
-                try self.copyString(&options.quote);
-            } else if (types.keyword(name, "escape")) {
-                if (!has_argument) return error.Syntax;
-                try self.copyString(&options.escape);
-            } else if (types.keyword(name, "header")) {
-                if (options.header_set) return error.Syntax;
-                options.header_set = true;
-                options.header = .on;
-                if (!has_argument) return;
-                var text: ast.CopyText = .{};
-                try self.copyString(&text);
-                const value = text.slice();
-                if (types.keyword(value, "match")) {
-                    options.header = .match;
-                } else options.header = if (copyBoolean(value)) |on| (if (on) .on else .off) else return error.InvalidParameterValue;
-            } else if (types.keyword(name, "freeze")) {
-                if (options.freeze_set) return error.Syntax;
-                options.freeze_set = true;
-                if (has_argument) {
-                    var text: ast.CopyText = .{};
-                    try self.copyString(&text);
-                    if (copyBoolean(text.slice()) == null) return error.InvalidParameterValue;
-                }
-            } else if (types.keyword(name, "encoding")) {
-                if (options.encoding_set or !has_argument) return error.Syntax;
-                options.encoding_set = true;
-                var text: ast.CopyText = .{};
-                try self.copyString(&text);
-                if (!(types.keyword(text.slice(), "utf8") or types.keyword(text.slice(), "utf-8"))) return error.UnsupportedStatement;
-            } else if (types.keyword(name, "force_quote")) {
-                try self.copyForceQuote(copy, false);
-            } else if (types.keyword(name, "force_not_null") or types.keyword(name, "force_null") or
-                types.keyword(name, "default") or types.keyword(name, "on_error") or types.keyword(name, "log_verbosity") or types.keyword(name, "reject_limit"))
-            {
-                return error.UnsupportedStatement;
-            } else return error.Syntax;
-        }
-
-        /// parse_bool's spellings (and 0/1) for HEADER/FREEZE.
-        fn copyBoolean(value: []const u8) ?bool {
-            if (types.keyword(value, "true") or types.keyword(value, "on") or types.keyword(value, "1") or types.keyword(value, "t") or types.keyword(value, "yes")) return true;
-            if (types.keyword(value, "false") or types.keyword(value, "off") or types.keyword(value, "0") or types.keyword(value, "f") or types.keyword(value, "no")) return false;
-            return null;
-        }
-
-        fn copyForceQuote(self: *Self, copy: *Ast.Copy, legacy: bool) Error!void {
-            if (copy.force_quote_all or copy.force_quote_columns.len != 0) return error.Syntax;
-            if (try self.takeSymbol(.star)) {
-                copy.force_quote_all = true;
+        /// A column name of an option's list (strings and words; legacy
+        /// lists take identifiers only).
+        fn copyListName(self: *Self, run: *ast.Run, legacy: bool) Error!void {
+            if (run.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+            const name = try self.pool.pushQuoteName(run);
+            const token = self.current;
+            if (!legacy and token.kind == .string) {
+                if (token.len > name.bytes.len) return error.NameCapacity;
+                name.len = token.len;
+                lexer.decodeQuoted(self.source, token.quoted(), name.bytes[0..name.len]);
+                try self.advance();
                 return;
             }
-            if (!legacy and !try self.takeSymbol(.lparen)) return error.InvalidParameterValue;
-            while (true) {
-                if (copy.force_quote_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
-                const name = try self.pool.pushQuoteName(&copy.force_quote_columns);
-                const token = self.current;
-                if (!legacy and token.kind == .string) {
-                    if (token.len > name.bytes.len) return error.NameCapacity;
-                    name.len = token.len;
-                    lexer.decodeQuoted(self.source, token.quoted(), name.bytes[0..name.len]);
-                    try self.advance();
-                } else {
-                    const boolean_label = !legacy and (self.rawWord("true") or self.rawWord("false") or self.rawWord("on"));
-                    const ident = if (boolean_label) try self.label() else try self.identifier();
-                    name.len = ident.len;
-                    if (ident.quoted) {
-                        lexer.decodeQuotedIdentifier(self.source, .{ .start = ident.span.start, .end = ident.span.start + ident.span.len, .len = ident.len }, &name.bytes);
-                    } else for (ident.span.slice(self.source), 0..) |byte, i| name.bytes[i] = types.lower(byte);
-                }
-                if (!try self.takeSymbol(.comma)) break;
-            }
-            if (!legacy) try self.expectSymbol(.rparen);
+            const boolean_label = !legacy and (self.rawWord("true") or self.rawWord("false") or self.rawWord("on"));
+            const ident = if (boolean_label) try self.label() else try self.identifier();
+            name.len = ident.len;
+            if (ident.quoted) {
+                lexer.decodeQuotedIdentifier(self.source, .{ .start = ident.span.start, .end = ident.span.start + ident.span.len, .len = ident.len }, &name.bytes);
+            } else for (ident.span.slice(self.source), 0..) |byte, i| name.bytes[i] = types.lower(byte);
         }
 
-        fn copyLegacyOptions(self: *Self, copy: *Ast.Copy) Error!void {
+        /// One `name [argument]` item of the parenthesized option list.
+        fn copyGenericOption(self: *Self, copy: *Ast.Copy) Error!void {
+            if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+            const at = self.tokenStart();
+            var name: ast.CopyText = .{};
+            self.copyTokenText(&name);
+            try self.advance();
             const options = &copy.options;
-            while (self.current.kind == .word) {
-                if (try self.takeRaw("binary")) {
-                    if (options.format_set) return error.Syntax;
-                    options.format = .binary;
-                    options.format_set = true;
-                } else if (try self.takeRaw("csv")) {
-                    if (options.format_set) return error.Syntax;
+            const value = name.slice();
+            // A list goes into its option's run unless that option repeats
+            // (the conflict is raised; the list is kept apart).
+            const list: ?*ast.Run = if (types.same(value, "force_quote") and !options.force_quote_set)
+                &copy.force_quote_columns
+            else if (types.same(value, "force_not_null") and !options.force_not_null_set)
+                &copy.force_not_null_columns
+            else if (types.same(value, "force_null") and !options.force_null_set)
+                &copy.force_null_columns
+            else
+                null;
+            var arg: CopyArg = .{};
+            try self.copyArgument(&arg, list);
+            try self.copyApply(copy, value, at, &arg);
+        }
+
+        fn copyBad(options: *ast.CopyOptions, bad: ast.CopyBad, at: usize, value: []const u8) void {
+            if (options.bad != .none) return;
+            options.bad = bad;
+            options.bad_at = @intCast(at + 1);
+            setCopyText(&options.bad_value, value);
+        }
+
+        /// defGetBoolean: none is true; 0/1; true/false/on/off.
+        fn copyArgBoolean(arg: *const CopyArg) ?bool {
+            switch (arg.kind) {
+                .none => return true,
+                .number => if (arg.integer) |value| {
+                    if (value == 0) return false;
+                    if (value == 1) return true;
+                    return null;
+                } else return null,
+                .string => {
+                    const value = arg.text.slice();
+                    if (types.keyword(value, "true") or types.keyword(value, "on")) return true;
+                    if (types.keyword(value, "false") or types.keyword(value, "off")) return false;
+                    return null;
+                },
+                else => return null,
+            }
+        }
+
+        /// ProcessCopyOptions' loop body for option `name` at `at`.
+        fn copyApply(self: *Self, copy: *Ast.Copy, name: []const u8, at: usize, arg: *const CopyArg) Error!void {
+            _ = self;
+            const options = &copy.options;
+            const from = copy.direction == .from;
+            const has_string = arg.kind == .string or arg.kind == .number or arg.kind == .star;
+            if (types.same(name, "format")) {
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                if (options.format_set) return copyBad(options, .conflict, at, name);
+                options.format_set = true;
+                const value = arg.text.slice();
+                if (std.mem.eql(u8, value, "text")) {
+                    options.format = .text;
+                } else if (std.mem.eql(u8, value, "csv")) {
                     options.format = .csv;
-                    options.format_set = true;
+                } else if (std.mem.eql(u8, value, "binary")) {
+                    options.format = .binary;
+                } else copyBad(options, .format, at, value);
+            } else if (types.same(name, "freeze")) {
+                if (options.freeze_set) return copyBad(options, .conflict, at, name);
+                options.freeze_set = true;
+                options.freeze = copyArgBoolean(arg) orelse return copyBad(options, .needs_boolean, at, name);
+            } else if (types.same(name, "delimiter") or types.same(name, "null") or types.same(name, "default") or types.same(name, "quote") or types.same(name, "escape")) {
+                const target = if (types.same(name, "delimiter")) &options.delimiter else if (types.same(name, "null")) &options.null_string else if (types.same(name, "default")) &options.default_string else if (types.same(name, "quote")) &options.quote else &options.escape;
+                if (target.set) return copyBad(options, .conflict, at, name);
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                target.* = arg.text;
+                target.set = true;
+            } else if (types.same(name, "header")) {
+                if (options.header_set) return copyBad(options, .conflict, at, name);
+                options.header_set = true;
+                options.header = .on;
+                switch (arg.kind) {
+                    .none => {},
+                    .number => options.header = if (arg.integer == 0) .off else if (arg.integer == 1) .on else return copyBad(options, .header_value, at, name),
+                    else => {
+                        const value = arg.text.slice();
+                        if (types.keyword(value, "true") or types.keyword(value, "on")) {
+                            options.header = .on;
+                        } else if (types.keyword(value, "false") or types.keyword(value, "off")) {
+                            options.header = .off;
+                        } else if (types.keyword(value, "match")) {
+                            if (!from) return copyBad(options, .header_match_to, at, value);
+                            options.header = .match;
+                        } else return copyBad(options, .header_value, at, name);
+                    },
+                }
+            } else if (types.same(name, "force_quote") or types.same(name, "force_not_null") or types.same(name, "force_null")) {
+                const set = if (types.same(name, "force_quote")) &options.force_quote_set else if (types.same(name, "force_not_null")) &options.force_not_null_set else &options.force_null_set;
+                if (set.*) return copyBad(options, .conflict, at, name);
+                set.* = true;
+                switch (arg.kind) {
+                    .star => if (types.same(name, "force_quote")) {
+                        copy.force_quote_all = true;
+                    } else if (types.same(name, "force_not_null")) {
+                        options.force_not_null_all = true;
+                    } else {
+                        options.force_null_all = true;
+                    },
+                    .list => {},
+                    else => return copyBad(options, .column_list, at, name),
+                }
+            } else if (types.same(name, "convert_selectively")) {
+                if (options.convert_selectively) return copyBad(options, .conflict, at, name);
+                options.convert_selectively = true;
+                if (arg.kind != .none and arg.kind != .list) return copyBad(options, .column_list, at, name);
+            } else if (types.same(name, "encoding")) {
+                if (options.encoding_set) return copyBad(options, .conflict, at, name);
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                options.encoding_set = true;
+                options.encoding = arg.text;
+                if (@import("catalog.sig").encodingId(arg.text.slice()) == null) return copyBad(options, .encoding, at, name);
+            } else if (types.same(name, "on_error")) {
+                if (options.on_error != .unset) return copyBad(options, .conflict, at, name);
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                if (!from) return copyBad(options, .on_error_to, at, name);
+                const value = arg.text.slice();
+                options.on_error = if (types.keyword(value, "stop")) .stop else if (types.keyword(value, "ignore")) .ignore else {
+                    options.on_error = .stop;
+                    return copyBad(options, .on_error_value, at, value);
+                };
+            } else if (types.same(name, "log_verbosity")) {
+                if (options.log_verbosity != .unset) return copyBad(options, .conflict, at, name);
+                if (!has_string) return copyBad(options, .needs_parameter, at, name);
+                const value = arg.text.slice();
+                options.log_verbosity = if (types.keyword(value, "silent")) .silent else if (types.keyword(value, "default")) .default else if (types.keyword(value, "verbose")) .verbose else {
+                    options.log_verbosity = .default;
+                    return copyBad(options, .verbosity_value, at, value);
+                };
+            } else if (types.same(name, "reject_limit")) {
+                if (options.reject_limit_set) return copyBad(options, .conflict, at, name);
+                options.reject_limit_set = true;
+                const limit: i64 = switch (arg.kind) {
+                    .number => arg.integer orelse return copyBad(options, .reject_limit_numeric, at, name),
+                    .string => std.fmt.parseInt(i64, std.mem.trim(u8, arg.text.slice(), " \t\n\r"), 10) catch return copyBad(options, .reject_limit_numeric, at, name),
+                    else => return copyBad(options, .reject_limit_numeric, at, name),
+                };
+                options.reject_limit = limit;
+                if (limit <= 0) return copyBad(options, .reject_limit_value, at, arg.text.slice());
+            } else copyBad(options, .unknown_option, at, name);
+        }
+
+        fn copyLegacyList(self: *Self, copy: *Ast.Copy, name: []const u8, at: usize, run: *ast.Run) Error!void {
+            var arg: CopyArg = .{ .kind = .list };
+            if (try self.takeSymbol(.star)) {
+                arg.kind = .star;
+            } else {
+                var scratch: ast.Run = .{};
+                const set = if (types.same(name, "force_quote")) copy.options.force_quote_set else if (types.same(name, "force_not_null")) copy.options.force_not_null_set else copy.options.force_null_set;
+                const target = if (set) &scratch else run;
+                while (true) {
+                    try self.copyListName(target, true);
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+            }
+            try self.copyApply(copy, name, at, &arg);
+        }
+
+        /// copy_opt_list: the pre-9.0 options, as the DefElems gram.y makes.
+        fn copyLegacyOptions(self: *Self, copy: *Ast.Copy) Error!void {
+            while (self.current.kind == .word) {
+                const at = self.tokenStart();
+                if (try self.takeRaw("binary")) {
+                    var arg: CopyArg = .{ .kind = .string };
+                    setCopyText(&arg.text, "binary");
+                    try self.copyApply(copy, "format", at, &arg);
+                } else if (try self.takeRaw("csv")) {
+                    var arg: CopyArg = .{ .kind = .string };
+                    setCopyText(&arg.text, "csv");
+                    try self.copyApply(copy, "format", at, &arg);
                 } else if (try self.takeRaw("header")) {
-                    if (options.header_set) return error.Syntax;
-                    options.header_set = true;
-                    options.header = .on;
-                } else if (try self.takeRaw("delimiter")) {
-                    _ = try self.takeWord("AS");
-                    try self.copyString(&options.delimiter);
-                } else if (try self.takeWord("NULL")) {
-                    _ = try self.takeWord("AS");
-                    try self.copyString(&options.null_string);
-                } else if (try self.takeRaw("quote")) {
-                    _ = try self.takeWord("AS");
-                    try self.copyString(&options.quote);
-                } else if (try self.takeRaw("escape")) {
-                    _ = try self.takeWord("AS");
-                    try self.copyString(&options.escape);
+                    try self.copyApply(copy, "header", at, &.{});
+                } else if (try self.takeRaw("freeze")) {
+                    try self.copyApply(copy, "freeze", at, &.{});
+                } else if (self.rawWord("delimiter") or self.isWord("NULL") or self.rawWord("quote") or self.rawWord("escape") or self.rawWord("encoding")) {
+                    const name: []const u8 = if (self.rawWord("delimiter")) "delimiter" else if (self.isWord("NULL")) "null" else if (self.rawWord("quote")) "quote" else if (self.rawWord("escape")) "escape" else "encoding";
+                    try self.advance();
+                    if (!std.mem.eql(u8, name, "encoding")) _ = try self.takeWord("AS");
+                    if (self.current.kind != .string) return error.Syntax;
+                    var arg: CopyArg = .{ .kind = .string };
+                    self.copyTokenText(&arg.text);
+                    try self.advance();
+                    try self.copyApply(copy, name, at, &arg);
                 } else if (try self.takeRaw("force")) {
-                    if (!try self.takeRaw("quote")) return error.UnsupportedStatement;
-                    try self.copyForceQuote(copy, true);
-                } else if (self.rawWord("freeze") or self.rawWord("encoding")) {
-                    return error.UnsupportedStatement;
+                    if (try self.takeRaw("quote")) {
+                        try self.copyLegacyList(copy, "force_quote", at, &copy.force_quote_columns);
+                    } else if (try self.takeWord("NOT")) {
+                        if (!try self.takeWord("NULL")) return error.Syntax;
+                        try self.copyLegacyList(copy, "force_not_null", at, &copy.force_not_null_columns);
+                    } else if (try self.takeWord("NULL")) {
+                        try self.copyLegacyList(copy, "force_null", at, &copy.force_null_columns);
+                    } else return error.Syntax;
                 } else return;
             }
         }
@@ -3916,7 +4094,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// CREATE TABLE ... AS query [WITH [NO] DATA].
         fn createAs(self: *Self, initial: Ast.CreateTable) Error!Ast.CreateTable {
             var out = initial;
-            if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
+            if (!self.isWord("SELECT") and !self.isWord("WITH") and !self.isWord("VALUES") and !self.isWord("TABLE") and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
             out.as_query = try self.query();
             out.with_data = try self.withData();
             try self.finish();
@@ -5811,13 +5989,16 @@ pub fn Parser(comptime config: types.Config) type {
                 const high = try self.other();
                 return self.pool.add(.{ .kind = .between, .negated = negated, .symmetric = symmetric, .a = left, .b = low, .c = high });
             }
+            const in_at = self.tokenStart();
             if (try self.takeWord("IN")) {
                 try self.expectSymbol(.lparen);
                 if (self.mode == .standard and self.queryWord()) {
                     const inner = try self.query();
                     try self.expectSymbol(.rparen);
                     self.pool.complex = true;
-                    return self.pool.add(.{ .kind = .in_subquery, .op = .eq, .negated = negated, .a = left, .integer = inner });
+                    // `text` keeps the IN keyword's offset (the sublink's
+                    // location, for COPY FROM WHERE's 0A000).
+                    return self.pool.add(.{ .kind = .in_subquery, .op = .eq, .negated = negated, .a = left, .integer = inner, .text = .{ .start = in_at, .end = in_at, .len = 0 } });
                 }
                 const first = try self.expression();
                 const node = try self.pool.add(.{ .kind = .in_list, .negated = negated, .a = left, .b = first });
@@ -7238,7 +7419,7 @@ pub fn Parser(comptime config: types.Config) type {
                 },
                 .parameter => {
                     try self.advance();
-                    const param = try self.pool.add(.{ .kind = .param, .integer = @intCast(token.integer) });
+                    const param = try self.pool.add(.{ .kind = .param, .integer = @intCast(token.integer), .text = .{ .start = @intCast(token.start), .end = @intCast(token.start), .len = 0 } });
                     // `$1.field` / `$1[i]` (ParamRef indirection; B11 wave 6
                     // records lane).
                     return self.fieldTail(try self.subscriptTail(param));

@@ -469,6 +469,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             binary_header: bool = false,
             ended: bool = false,
             eol: pg_copy.Eol = .unknown,
+            /// COPY FROM's line (or binary tuple) number, for its CONTEXT.
+            line_no: u64 = 0,
             /// COPY FROM 'file': the open file the rows are read from
             /// (no CopyData arrives; the COPY runs until the file ends or
             /// a row parks on a key wait).
@@ -767,6 +769,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         fn dropStatement(self: *Self, s: *Statement) void {
             if (!s.live) return;
             s.live = false;
+            // The engine's pg_prepared_statements entry goes with it.
+            if (comptime @hasDecl(DB, "closeStatement")) {
+                if (s.name.len != 0) if (self.current_database) |db| db.closeStatement(s.name.slice());
+            }
             self.heapFree(s.block);
         }
         fn dropPortal(self: *Self, p: *Portal) void {
@@ -841,6 +847,10 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
         bad_text_len: u8 = 0,
         /// The Bind parameter (1-based) whose binary value was refused.
         bad_parameter: u32 = 0,
+        /// A protocol violation's PostgreSQL text (exec_bind_message's
+        /// parameter count checks); empty: the generic text.
+        violation_text: [192]u8 = undefined,
+        violation_len: u8 = 0,
         /// Bytes of a SCRAM client's startup packet kept in copy.sql until
         /// it authenticates (its settings then apply; RB-30).
         deferred_startup: usize = 0,
@@ -2185,6 +2195,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             if (comptime @hasDecl(DB, "errorReport") and @hasDecl(DB, "ErrorReport") and DB.ErrorReport != void) {
                 if (db.errorReport(err)) |report| return self.reportFailure(w, err, report);
             }
+            if (err == error.ProtocolViolation and self.violation_len != 0) {
+                const length = self.violation_len;
+                self.violation_len = 0;
+                return failure(w, "08P01", self.violation_text[0..length]);
+            }
             // pq_getmsgint / pq_getmsgbyte short of bytes (protocol violation).
             if (err == error.NoDataLeftInMessage) return failure(w, "08P01", "no data left in message");
             if (err == error.InsufficientDataLeftInMessage) return failure(w, "08P01", "insufficient data left in message");
@@ -3035,6 +3050,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             self.releaseCopyLines();
             self.copy.ended = false;
             self.copy.eol = .unknown;
+            self.copy.line_no = 0;
             self.copy.binary_header = begun.options.format == .binary;
             self.copy.header_pending = begun.options.format != .binary and begun.options.header != .off;
             if (file) |token| {
@@ -3363,6 +3379,8 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                 try self.terminateTransaction(db, w);
                 return true;
             }
+            // NOTICEs the rows raised (triggers, ON_ERROR) come first.
+            writeNotice(db, w) catch {};
             db.copyFail();
             try self.writeError(db, w, err);
             try self.copyErrorBoundary(db, w);
@@ -3522,41 +3540,196 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
                     return false;
                 }
                 const count = pg_copy.tupleFields(row, &fields);
+                // CopyFromErrorCallback counts binary tuples as lines.
+                self.copy.line_no += 1;
                 var used: usize = 0;
                 for (fields[0..count], 0..) |*field, index| if (field.*) |bytes| {
                     const out = self.scratchBytes()[used..];
-                    const text = T.receiveText(bytes, info.types[index], out) catch |err| return if (err == error.BufferTooSmall) error.TextCapacity else error.InvalidBinaryRepresentation;
+                    const text = T.receiveText(bytes, info.types[index], out) catch |err| {
+                        if (err == error.BufferTooSmall) return error.TextCapacity;
+                        return self.copyBinaryError(db, index);
+                    };
                     if (text.len != 0 and @intFromPtr(text.ptr) == @intFromPtr(out.ptr)) used += text.len;
                     field.* = text;
                 };
+                if (comptime @hasDecl(DB, "copyRowAt") and DB.CopyAt != void and @hasField(DB.CopyAt, "binary")) {
+                    db.copyRowAt(self.copy.sql[self.copy.sql_start..][0..self.copy.sql_len], fields[0..count], .{ .line = self.copy.line_no, .binary = true }) catch |err| {
+                        if (err == error.WouldBlock) return true;
+                        return err;
+                    };
+                    return false;
+                }
                 return self.copyInsert(db, fields[0..count]);
             }
-            try self.validText(row);
-            const line = try pg_copy.stripLine(row, &self.copy.eol, terminated);
-            if (options.format == .text and equal(line, "\\.")) {
-                self.copy.ended = true;
-                return false;
-            }
+            // The file's ENCODING: LATIN1 is converted, EUC_JP verified
+            // (pg_verify_mbstr), UTF8 and others checked as UTF-8.
+            const encoding: u8 = if (comptime @hasField(@TypeOf(info.options), "encoding")) info.options.encoding else utf8_encoding;
+            if (encoding != latin1_encoding and encoding != euc_jp_encoding) try self.validText(row);
+            self.copy.line_no += 1;
+            if (encoding == euc_jp_encoding) try self.copyVerifyEucJp(db, row);
+            const csv = options.format == .csv;
+            const previous_eol = self.copy.eol;
+            const line = pg_copy.stripLine(row, &self.copy.eol, terminated) catch {
+                // CopyReadLineText: a terminator other than the first line's.
+                if (previous_eol == .nl) return self.copyStreamError(db, if (csv) "unquoted carriage return found in data" else "literal carriage return found in data", if (csv) "Use quoted CSV field to represent carriage return." else "Use \"\\r\" to represent carriage return.", null);
+                return self.copyStreamError(db, if (csv) "unquoted newline found in data" else "literal newline found in data", if (csv) "Use quoted CSV field to represent newline." else "Use \"\\n\" to represent newline.", null);
+            };
+            if (options.format == .text) switch (pg_copy.endMarker(line)) {
+                .end => {
+                    self.copy.ended = true;
+                    return false;
+                },
+                .not_alone => return self.copyStreamError(db, "end-of-copy marker is not alone on its line", null, null),
+                .none => {},
+            };
             // HEADER skips the first line; HEADER MATCH checks its names.
             if (self.copy.header_pending and info.options.header == .on) {
                 self.copy.header_pending = false;
                 return false;
             }
-            const capacity = @max(info.count, 1);
-            const count = if (options.format == .csv)
-                try pg_copy.csvFields(&options, line, self.scratchBytes(), fields[0..capacity])
-            else
-                try pg_copy.textFields(&options, line, self.scratchBytes(), fields[0..capacity]);
-            if (count != info.count) return error.BadCopyFormat;
-            if (self.copy.header_pending) {
+            var split_options = options;
+            if (comptime @hasDecl(@TypeOf(info.options), "defaultString")) split_options.default_string = info.options.defaultString();
+            var marks: [field_capacity]bool = undefined;
+            const header = self.copy.header_pending;
+            const capacity = if (header) field_capacity else @min(@max(info.count, 1), field_capacity);
+            const split = pg_copy.splitFields(&split_options, line, self.scratchBytes(), fields[0..capacity], marks[0..capacity]) catch |err| {
+                if (err == error.BadCopyFormat and csv) return self.copyStreamError(db, "unterminated CSV quoted field", null, line);
+                return err;
+            };
+            const count = split.count;
+            if (encoding == latin1_encoding) try self.copyLatin1Fields(fields[0..count]);
+            if (header) {
                 self.copy.header_pending = false;
+                if (count != info.count) return self.copyHeaderError(db, line, "wrong number of fields in header line: got {d}, expected {d}", .{ count, info.count });
                 for (fields[0..count], 0..) |field, index| {
-                    const value = field orelse return error.BadCopyFormat;
-                    if (!equal(value, info.names[index].slice())) return error.BadCopyFormat;
+                    const expected = info.names[index].slice();
+                    const value = field orelse return self.copyHeaderError(db, line, "column name mismatch in header line field {d}: got null value (\"{s}\"), expected \"{s}\"", .{ index + 1, options.null_string, expected });
+                    if (!equal(value, expected)) return self.copyHeaderError(db, line, "column name mismatch in header line field {d}: got \"{s}\", expected \"{s}\"", .{ index + 1, value, expected });
                 }
                 return false;
             }
+            if (comptime @hasDecl(DB, "copyRowAt") and DB.CopyAt != void) {
+                const at: DB.CopyAt = .{ .line = self.copy.line_no, .text = line, .extra = split.extra, .defaults = if (split_options.default_string != null) marks[0..count] else null };
+                db.copyRowAt(self.copy.sql[self.copy.sql_start..][0..self.copy.sql_len], fields[0..count], at) catch |err| {
+                    if (err == error.WouldBlock) return true;
+                    return err;
+                };
+                return false;
+            }
+            if (split.extra or count != info.count) return error.BadCopyFormat;
             return self.copyInsert(db, fields[0..count]);
+        }
+
+        /// A COPY data error the stream itself has, with PostgreSQL's
+        /// CONTEXT ("COPY t, line N[: \"line\"]").
+        fn copyStreamError(self: *Self, db: *DB, message: []const u8, hint: ?[]const u8, line: ?[]const u8) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                var context: [512]u8 = undefined;
+                const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, line);
+                const builder = db.copyRaise(error.BadCopyFormat).message("{s}", .{message}).field(.context, text);
+                if (hint) |value| _ = builder.hint("{s}", .{value});
+            }
+            return error.BadCopyFormat;
+        }
+
+        const utf8_encoding: u8 = 6;
+        const euc_jp_encoding: u8 = 1;
+        const latin1_encoding: u8 = 8;
+
+        /// A binary field its type's receive function refuses (22P03),
+        /// with CopyFromErrorCallback's binary CONTEXT line.
+        fn copyBinaryError(self: *Self, db: *DB, index: usize) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table") and @hasField(CopyInfo, "names")) {
+                var context: [512]u8 = undefined;
+                const text = std.fmt.bufPrint(&context, "COPY {s}, line {d}, column {s}", .{ self.copy.info.table.slice(), self.copy.line_no, self.copy.info.names[index].slice() }) catch "";
+                _ = db.copyRaise(error.InvalidBinaryRepresentation).message("incorrect binary data format", .{}).field(.context, text);
+            }
+            return error.InvalidBinaryRepresentation;
+        }
+
+        /// pg_verify_mbstr for EUC_JP (pg_eucjp_verifychar); this server
+        /// has no EUC_JP to UTF8 table, so valid non-ASCII text is 0A000.
+        fn copyVerifyEucJp(self: *Self, db: *DB, row: []const u8) !void {
+            var at: usize = 0;
+            var multibyte = false;
+            while (at < row.len) {
+                const lead = row[at];
+                if (lead < 0x80) {
+                    at += 1;
+                    continue;
+                }
+                multibyte = true;
+                const length: usize = if (lead == 0x8f) 3 else 2;
+                const valid = at + length <= row.len and switch (lead) {
+                    0x8e => row[at + 1] >= 0xa1 and row[at + 1] <= 0xdf,
+                    0x8f => row[at + 1] >= 0xa1 and row[at + 1] <= 0xfe and row[at + 2] >= 0xa1 and row[at + 2] <= 0xfe,
+                    else => lead >= 0xa1 and lead <= 0xfe and row[at + 1] >= 0xa1 and row[at + 1] <= 0xfe,
+                };
+                if (!valid) {
+                    // report_invalid_encoding: the character's bytes, cut
+                    // at the end of the data.
+                    if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                        var bytes: [32]u8 = undefined;
+                        var used: usize = 0;
+                        for (row[at..@min(row.len, at + length)], 0..) |byte, index| {
+                            const piece = std.fmt.bufPrint(bytes[used..], "{s}0x{x:0>2}", .{ if (index == 0) "" else " ", byte }) catch break;
+                            used += piece.len;
+                        }
+                        var context: [512]u8 = undefined;
+                        const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, null);
+                        _ = db.copyRaise(error.CharacterNotInRepertoire).message("invalid byte sequence for encoding \"EUC_JP\": {s}", .{bytes[0..used]}).field(.context, text);
+                    }
+                    return error.CharacterNotInRepertoire;
+                }
+                at += length;
+            }
+            if (multibyte) {
+                if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.UnsupportedStatement).message("conversion from EUC_JP to UTF8 is not supported", .{});
+                return error.UnsupportedStatement;
+            }
+        }
+
+        /// LATIN1 fields become UTF-8 (each byte is its code point), in
+        /// the upper half of the scratch (split fields use at most the
+        /// line's length from its start).
+        fn copyLatin1Fields(self: *Self, fields: []?[]const u8) !void {
+            const scratch = self.scratchBytes();
+            const out = scratch[scratch.len / 2 ..];
+            var used: usize = 0;
+            for (fields) |*field| {
+                const bytes = field.* orelse continue;
+                var high = false;
+                for (bytes) |byte| high = high or byte >= 0x80;
+                if (!high) continue;
+                const start = used;
+                for (bytes) |byte| {
+                    if (used + 2 > out.len) return error.CopyLineCapacity;
+                    if (byte < 0x80) {
+                        out[used] = byte;
+                        used += 1;
+                    } else {
+                        out[used] = 0xc0 | (byte >> 6);
+                        out[used + 1] = 0x80 | (byte & 0x3f);
+                        used += 2;
+                    }
+                }
+                field.* = out[start..used];
+            }
+        }
+
+        fn copyHeaderError(self: *Self, db: *DB, line: []const u8, comptime format: []const u8, args: anytype) anyerror {
+            if (comptime @hasDecl(DB, "copyRaise") and @hasField(CopyInfo, "table")) {
+                var context: [512]u8 = undefined;
+                const text = copyContextText(&context, self.copy.info.table.slice(), self.copy.line_no, line);
+                _ = db.copyRaise(error.BadCopyFormat).message(format, args).field(.context, text);
+            }
+            return error.BadCopyFormat;
+        }
+
+        fn copyContextText(buffer: []u8, table: []const u8, line_no: u64, line: ?[]const u8) []const u8 {
+            const text = line orelse return std.fmt.bufPrint(buffer, "COPY {s}, line {d}", .{ table, line_no }) catch "";
+            const cut = sql.messages.utf8Prefix(text, 100);
+            return std.fmt.bufPrint(buffer, "COPY {s}, line {d}: \"{s}{s}\"", .{ table, line_no, text[0..cut], if (cut < text.len) "..." else "" }) catch "";
         }
 
         fn copyInsert(self: *Self, db: *DB, fields: []const ?[]const u8) !bool {
@@ -3581,6 +3754,7 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             }
             if (self.copy.binary_header) return error.BadCopyFormat;
             const copied = try db.copyEnd();
+            try writeNotice(db, w);
             if (comptime has_simple_batch) {
                 if (self.continuingSimpleQuery() and self.simple_batch.remaining == 0) {
                     try db.finishSimpleQueryBatch(true);
@@ -3899,6 +4073,16 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const declared = try r.take(@as(usize, count) * 4);
             try r.done();
             self.messageQuery(source, 0);
+            // exec_parse_message: one raw statement at most (42601).
+            {
+                var statements: sql.PostgresStatements = .{ .source = source };
+                var commands: usize = 0;
+                while (statements.next() catch null) |_| commands += 1;
+                if (commands > 1) {
+                    if (comptime @hasDecl(DB, "copyRaise")) _ = db.copyRaise(error.Syntax).message("cannot insert multiple commands into a prepared statement", .{});
+                    return error.Syntax;
+                }
+            }
             const list = self.statementSlots();
             if (list.len == 0) return self.capacityError(.statements);
             // exec_parse_message drops the old unnamed statement first.
@@ -3932,6 +4116,11 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const oids = oidView(tail[oid_at..][0 .. total * 4]);
             for (oids, 0..) |*oid, index| oid.* = if (index < count) read32(declared[4 * index ..][0..4]) else 0;
             if (unknown) try self.inferParameters(db, tail[0..source.len], oids, tail[need..][0..total]);
+            // StorePreparedStatement: a named statement shares PREPARE's
+            // namespace (42P05) and shows in pg_prepared_statements.
+            if (comptime @hasDecl(DB, "registerStatement")) {
+                if (name.len != 0) try db.registerStatement(name, tail[0..source.len], oids);
+            }
             next.hash = nameHash(name);
             next.block = self.heapCommit(need, .statement, self.statementIndex(slot));
             next.len = @intCast(source.len);
@@ -4016,6 +4205,12 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             return count;
         }
 
+        fn violation(self: *Self, comptime format: []const u8, args: anytype) error{ProtocolViolation} {
+            const text = std.fmt.bufPrint(&self.violation_text, format, args) catch self.violation_text[0..];
+            self.violation_len = @intCast(text.len);
+            return error.ProtocolViolation;
+        }
+
         fn bind(self: *Self, db: *DB, r: *Reader, w: *Writer) !void {
             const name = try r.string();
             const statement_name = try r.string();
@@ -4024,7 +4219,13 @@ pub fn SessionWithAdmission(comptime DB: type, comptime external_admission: bool
             const parameter_formats = try r.take(@as(usize, nf) * 2);
             for (0..nf) |index| if (read16(parameter_formats[2 * index ..][0..2]) > 1) return error.ProtocolViolation;
             const count = try r.u16be();
-            if (count != s.count or (nf > 1 and nf != count)) return error.ProtocolViolation;
+            // exec_bind_message's 08P01 texts.
+            if (nf > 1 and nf != count) {
+                return self.violation("bind message has {d} parameter formats but {d} parameters", .{ nf, count });
+            }
+            if (count != s.count) {
+                return self.violation("bind message supplies {d} parameters, but prepared statement \"{s}\" requires {d}", .{ count, statement_name, s.count });
+            }
             const values_start = r.at;
             for (0..count) |_| {
                 const size = try r.u32be();
