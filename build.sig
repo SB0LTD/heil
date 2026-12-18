@@ -695,6 +695,18 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     // ── Fonts (Layer 0: pure computation) ──
     _ = try ctx.addModule("opentype", "src/font/opentype.sig");
     _ = try addTest(ctx, test_all, "test-font-opentype", "src/font/opentype.sig", &.{});
+    // ── Vector rasteriser + SVG renderer (Layer 0: pure computation) ──
+    _ = try ctx.addModule("vector", "src/image/vector/vector.sig");
+    _ = try addTest(ctx, test_all, "test-vector", "src/image/vector/vector.sig", &.{});
+    const svg = try ctx.addModule("svg", "src/image/svg/svg.sig");
+    try wire(ctx, svg, "vector", "src/image/vector/vector.sig");
+    try wire(ctx, svg, "png_decode", "src/image/png_decode.sig");
+    _ = try addTest(ctx, test_all, "test-svg", "src/image/svg/svg.sig", &.{
+        importEntry("vector", "src/image/vector/vector.sig"),
+        importEntry("png_decode", "src/image/png_decode.sig"),
+        importEntry("inflate", "src/core/inflate.sig"),
+        importEntry("sig_mem", "src/core/sig_mem.sig"),
+    });
     _ = try ctx.addModule("elementor_document", "src/elementor/document.sig");
     _ = try addTest(ctx, test_all, "test-elementor-document", "src/elementor/document.sig", &.{});
 
