@@ -1317,7 +1317,9 @@ pub fn Routines(comptime config: types.Config) type {
             }
             if (outputs == 0) {
                 // RETURNS record needs OUT parameters (or a column list).
-                if (out.record) return error.UnsupportedStatement;
+                // A SQL function's record result takes its shape from
+                // the call's column definition list.
+                if (out.record and out.language != 0) return error.UnsupportedStatement;
                 if (!out.returns) return error.InvalidFunctionDefinition;
                 return;
             }

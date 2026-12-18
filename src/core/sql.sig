@@ -40166,6 +40166,9 @@ pub fn Database(comptime config: Config) type {
             // The final statement returns one column of the result type
             // (an assignment-coercible one).
             const result = final_type orelse return self.returnMismatch(definition, final_statement, .{});
+            // RETURNS record without OUT parameters: any row (the call's
+            // column definition list is checked against it).
+            if (definition.return_oid == tg.record_oid and definition.out_count == 0) return;
             // A composite result: one record column, or one column per
             // field, each assignment-coercible (composite lane).
             if (self.typeOfOid(definition.return_oid) == .record and !(final_count == 1 and result == .record)) {

@@ -1135,6 +1135,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// The FROM item's call node bindTableFunction binds: it may be
             /// a set-returning routine or return a record (B11 wave 4).
             table_function: u16 = none,
+            /// The column definition list (first alias node) of the FROM
+            /// call `table_function` names: a SQL function returning record
+            /// takes its result columns from it.
+            record_columns: u16 = none,
             /// Parsed copies of SQL routine bodies for inlining, one per
             /// call node and candidate routine (Database.expandRelations).
             inline_calls: []const InlineCall = &.{},
@@ -15798,6 +15802,14 @@ pub fn Binder(comptime config: types.Config) type {
             var inner = context.*;
             inner.variables = &variables;
             inner.table_function = none;
+            inner.record_columns = none;
+            // RETURNS record without OUT parameters: only a FROM call with
+            // a column definition list gives it a shape.
+            const anonymous = routine.out_count == 0 and routine.return_oid == routine_catalog.record_oid;
+            if (anonymous and (!from or context.record_columns == none)) {
+                if (!from) return error.UnsupportedStatement;
+                return coldefsRequired(context, context.node(entry.node).name);
+            }
             const scope: Scope = .{};
             const plan_id = try bindPlan(&inner, entry.query, &scope, null, false);
             const plans = plansOf(context);
@@ -15823,6 +15835,25 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column != plan.count) return error.InvalidFunctionDefinition;
                 }
                 if (!from) plan.limit = @min(plan.limit, 1);
+                return context.pool.add(.{ .kind = .scalar_subquery, .integer = plan_id, .ty = plan.tys[0], .typmod = plan.typmods[0], .constant = false });
+            }
+            if (anonymous) {
+                // tupledesc_match: the body's row against the list.
+                var expected: usize = 0;
+                var alias = context.record_columns;
+                while (alias != none) : (alias = context.node(alias).next) expected += 1;
+                if (plan.count != expected) return fail(context, error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                    .detail("Returned row contains {d} attribute{s}, but query expects {d}.", .{ plan.count, if (plan.count == 1) "" else "s", expected }).raise();
+                alias = context.record_columns;
+                var column: usize = 0;
+                while (alias != none) : ({
+                    alias = context.node(alias).next;
+                    column += 1;
+                }) {
+                    const definition = context.node(alias);
+                    if (!definition.boolean or definition.star) return error.UnsupportedStatement;
+                    try inlineColumn(context, plan_id, column, definition.cast_type, definition.typmod);
+                }
                 return context.pool.add(.{ .kind = .scalar_subquery, .integer = plan_id, .ty = plan.tys[0], .typmod = plan.typmods[0], .constant = false });
             }
             const wanted: usize = if (routine.out_count != 0) routine.out_count else 1;
@@ -19753,6 +19784,7 @@ pub fn Binder(comptime config: types.Config) type {
             } else {
                 var from_context = context.*;
                 from_context.table_function = item.function;
+                if (item.column_aliases != none and context.node(item.column_aliases).boolean) from_context.record_columns = item.column_aliases;
                 try typeExpr(&from_context, &inner, item.function);
                 // pg_get_sequence_data: its OUT parameters are the columns.
                 if (call.func == .builtin_volatile and FB.of(call) == .pg_get_sequence_data) return bindSequenceDataFrom(context, id, item);
@@ -19976,11 +20008,46 @@ pub fn Binder(comptime config: types.Config) type {
         /// the OUT / TABLE parameters (named after them), else one column
         /// named after the function (or the table alias); ORDINALITY adds
         /// a bigint column.
+        /// addRangeTableEntryForFunction's 42601 for a record result
+        /// without a column definition list.
+        noinline fn coldefsRequired(context: *const Context, name: ast.Ident) Error {
+            return failAt(context, error.Syntax, identStart(name)).message("a column definition list is required for functions returning \"record\"", .{}).raise();
+        }
+
+        /// A SQL function returning record (no OUT parameters) in FROM.
+        fn anonymousRecordCall(context: *const Context, call: u16) bool {
+            if (call == none or context.node(call).func != .routine) return false;
+            const routines = context.routines orelse return false;
+            const routine = &routines.routines[@intCast(context.node(call).integer)];
+            return routine.out_count == 0 and routine.return_oid == routine_catalog.record_oid;
+        }
+
         fn bindRoutineFrom(context: *const Context, id: u16, item: *const Ast.FromItem, routine: *const RC.Routine, name: V.Name) Error!u16 {
             const p = &plansOf(context).items[id];
             p.function = item.function;
             p.series = .routine;
             p.ordinality = item.ordinality;
+            if (routine.out_count == 0 and routine.return_oid == routine_catalog.record_oid) {
+                // The column definition list is the result row (an
+                // inlined body converted to it; bindInlineBody).
+                if (item.column_aliases == none or !context.node(item.column_aliases).boolean) return coldefsRequired(context, context.node(item.function).name);
+                if (context.node(item.function).c == none) return error.UnsupportedStatement;
+                var alias = item.column_aliases;
+                var column: usize = 0;
+                while (alias != none) : ({
+                    alias = context.node(alias).next;
+                    column += 1;
+                }) {
+                    const definition = context.node(alias);
+                    if (!definition.boolean or definition.star) return error.UnsupportedStatement;
+                    try roomColumns(context, p, column + @intFromBool(item.ordinality) + 1);
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = definition.cast_type, .typmod = definition.typmod, .constant = true });
+                    p.tys[column] = definition.cast_type;
+                    p.typmods[column] = definition.typmod;
+                    p.names[column] = toName(context, definition.name);
+                }
+                p.count = column;
+            } else
             // A composite result (no OUT parameters) is one column per field
             // (B11 wave 6, records lane).
             if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
@@ -20119,7 +20186,7 @@ pub fn Binder(comptime config: types.Config) type {
             while (alias != none) : (alias = context.node(alias).next) {
                 // A column definition list belongs to functions returning
                 // record only (B11 wave 7: bindTableFunction consumed it).
-                if (context.node(alias).boolean and p.series != .json_set) return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
+                if (context.node(alias).boolean and p.series != .json_set and !(p.series == .routine and anonymousRecordCall(context, p.function))) return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
                 if (column == p.count) return tooManyColumnAliases(context, item, p.count);
                 p.names[column] = toName(context, context.node(alias).name);
                 column += 1;
