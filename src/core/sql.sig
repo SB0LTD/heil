@@ -19550,7 +19550,8 @@ pub fn Database(comptime config: Config) type {
             try policyShape(policy.command, policy.has_using, policy.has_check);
             var object: O.Object = .{ .kind = .policy, .target = table.oid, .flags = @intFromEnum(policy.command) | (if (policy.permissive) CO.policy_permissive else 0) };
             try object.setName(objectName(source, policy.name).slice());
-            if (self.catalog_objects.byName(.policy, table.oid, object.name.slice(), snap) != null) return error.DuplicateObject;
+            if (self.catalog_objects.byName(.policy, table.oid, object.name.slice(), snap) != null)
+                return self.raiseWith(error.DuplicateObject).message("policy \"{s}\" for table \"{s}\" already exists", .{ object.name.slice(), table.name.slice() }).raise();
             if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
             try self.policyRoles(source, policy, &object, snap);
             try self.policyExpressions(source, table_slot, policy, &object, snap);
@@ -19583,7 +19584,8 @@ pub fn Database(comptime config: Config) type {
             var next = self.catalog_objects.items[found.index];
             if (policy.rename) {
                 const new_name = objectName(source, policy.new_name);
-                if (self.catalog_objects.byName(.policy, next.target, new_name.slice(), snap) != null) return error.DuplicateObject;
+                if (self.catalog_objects.byName(.policy, next.target, new_name.slice(), snap) != null)
+                    return self.raiseWith(error.DuplicateObject).message("policy \"{s}\" for table \"{s}\" already exists", .{ new_name.slice(), self.tables[found.table].name.slice() }).raise();
                 try next.setName(new_name.slice());
                 if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
             } else {
@@ -21522,14 +21524,17 @@ pub fn Database(comptime config: Config) type {
                 return ast.none;
             }
             const table = &db.tables[found.slot];
+            // Row security is resolved as the rewriter applies it, before
+            // the executor's privilege check (check_enable_rls' 42501
+            // under row_security = off comes first).
+            const secured = (table.relkind == 'r' or table.relkind == 'p') and try db.checkRowSecurity(role, table.oid, row_security, snap);
             if (!db.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) {
                 // SELECT on some column admits the item; the columns it
                 // reads are checked after binding (privileges lane).
                 if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) return db.relationDenied(found.slot);
                 if (columns) workspace.column_reads.checked.set(found.slot);
             }
-            if (table.relkind != 'r' and table.relkind != 'p') return ast.none;
-            if (!try db.checkRowSecurity(role, table.oid, row_security, snap)) return ast.none;
+            if (!secured) return ast.none;
             if (length.* == 0) {
                 if (source.len > workspace.expansion.len) return error.TextCapacity;
                 @memcpy(workspace.expansion[0..source.len], source);
