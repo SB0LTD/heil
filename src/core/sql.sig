@@ -37880,6 +37880,9 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(expanded, mode, snap);
             context.stored_source_start = text.len;
             context.describe_only = true;
+            // DML on a view analyses over the view's columns (EXECUTE
+            // rewrites it, or runs its INSTEAD OF triggers / rules).
+            if (copy == .insert or copy == .update or copy == .delete) context.view_target = true;
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
