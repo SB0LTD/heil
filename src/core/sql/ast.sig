@@ -146,6 +146,12 @@ pub const Func = enum { none, grouping, window_call, to_char, now, transaction_t
     // `integer`, set by the binder) and pg_get_serial_sequence.
     pg_typeof, pg_get_serial_sequence, pg_table_is_visible, pg_get_indexdef, pg_get_constraintdef, pg_get_triggerdef, pg_get_ruledef, pg_get_viewdef, pg_partition_ancestors,
     to_regnamespace, regnamespace_in, regnamespace_out, pg_get_statisticsobjdef_columns, pg_relation_is_publishable, pg_get_partkeydef,
+    // Round 2 partitioning lane: pg_partition_root and
+    // pg_get_partition_constraintdef (strict, oid -> regclass / text).
+    pg_partition_root, pg_get_partition_constraintdef,
+    // satisfies_hash_partition(oid, int4, int4, VARIADIC "any") (not
+    // strict: NULL modulus / remainder / array is false).
+    satisfies_hash_partition,
     // Regular expressions (B11 text lane, regex.sig).
     regexp_like, similar_to_escape,
     // Full text search (B11 text lane, text_search.sig): the first argument
@@ -467,7 +473,7 @@ pub fn strictFunction(func: Func) bool {
         .xml_is_well_formed, .xml_is_well_formed_document, .xml_is_well_formed_content => true,
         // jsonb_set_lax reads NULL arguments itself.
         .jsonb_set_lax => false,
-        .pg_get_serial_sequence, .pg_table_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_partition_ancestors, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => true,
+        .pg_get_serial_sequence, .pg_table_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_partition_ancestors, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => true,
         .pg_function_is_visible, .pg_type_is_visible => true,
         .regexp_like, .similar_to_escape => true,
         .regexp_match, .regexp_matches, .regexp_replace, .regexp_split_to_array, .regexp_split_to_table, .regexp_count, .regexp_instr, .regexp_substr, .substring_regex, .substring_similar => true,
@@ -1357,6 +1363,9 @@ pub fn Ast(comptime config: types.Config) type {
             not_null_name: ?Ident = null,
             /// NOT NULL NO INHERIT.
             not_null_no_inherit: bool = false,
+            /// PARTITION OF column options: no type was written (round 2,
+            /// partitioning lane); the column must exist in the parent.
+            options_only: bool = false,
         };
 
         /// A table-level `[CONSTRAINT name] NOT NULL column [NO INHERIT]`
@@ -1430,16 +1439,56 @@ pub fn Ast(comptime config: types.Config) type {
             generated: bool = false,
         };
 
-        pub const PartitionStrategy = enum { none, range, list };
+        pub const PartitionStrategy = enum { none, range, list, hash };
 
-        /// FOR VALUES FROM (...) TO (...) | IN (...) | DEFAULT: expression
-        /// nodes (MINVALUE / MAXVALUE are `minvalue` / `maxvalue` flags).
+        /// Key elements one PARTITION BY may name here (PostgreSQL: 32).
+        pub const partition_elements: usize = 4;
+        /// Values one FOR VALUES clause may hold.
+        pub const partition_bound_values: usize = 64;
+
+        /// One PARTITION BY key element: a column, `(expression)` or a
+        /// function call, with an optional COLLATE and operator class.
+        pub const PartitionElement = struct {
+            column: ?Ident = null,
+            expression: Span = .{},
+            node: u16 = none,
+            /// COLLATE clause (state none: not written).
+            collation: CollateClause = .{},
+            opclass: ?Ident = null,
+            opclass_schema: ?Ident = null,
+            start: u32 = 0,
+        };
+
+        /// FOR VALUES FROM (...) TO (...) | IN (...) | WITH (MODULUS m,
+        /// REMAINDER r) | DEFAULT: expression nodes. RANGE: the lower
+        /// bound's `lower_count` datums, then the upper bound's; a MINVALUE /
+        /// MAXVALUE datum has no node and its `kinds` entry 1 / 2.
         pub const PartitionBound = struct {
-            kind: enum { none, range, list, default } = .none,
-            values: [4]u16 = @splat(none),
+            kind: enum { none, range, list, default, hash } = .none,
+            values: [partition_bound_values]u16 = @splat(none),
+            starts: [partition_bound_values]u32 = @splat(0),
+            kinds: [partition_bound_values]u8 = @splat(0),
             count: usize = 0,
-            minvalue: bool = false,
-            maxvalue: bool = false,
+            lower_count: usize = 0,
+            /// Position of the clause after FOR VALUES (or DEFAULT).
+            start: u32 = 0,
+            /// WITH (MODULUS m, REMAINDER r): null when not written.
+            modulus: ?i64 = null,
+            remainder: ?i64 = null,
+            /// An option name other than MODULUS / REMAINDER (or one twice).
+            bad_option: Span = .{},
+            duplicate_option: Span = .{},
+        };
+
+        /// PARTITION BY strategy (key elements).
+        pub const PartitionSpec = struct {
+            strategy: PartitionStrategy = .none,
+            elements: [partition_elements]PartitionElement = @splat(.{}),
+            count: usize = 0,
+            /// Position of the strategy word (errors point at it).
+            start: u32 = 0,
+            /// The strategy word when it is not RANGE / LIST / HASH.
+            unknown: Span = .{},
         };
 
         pub const CreateTable = struct {
@@ -1463,7 +1512,7 @@ pub fn Ast(comptime config: types.Config) type {
             not_nulls: [not_null_elements]NotNullDef = undefined,
             not_null_count: u8 = 0,
             partition_by: PartitionStrategy = .none,
-            partition_key: Ident = .{},
+            partition: PartitionSpec = .{},
             /// PARTITION OF parent FOR VALUES ...
             partition_of: ?TableRef = null,
             bound: PartitionBound = .{},
@@ -1521,6 +1570,8 @@ pub fn Ast(comptime config: types.Config) type {
             predicate_node: u16 = none,
             /// USING hash (B11 wave 5); btree otherwise.
             hash: bool = false,
+            /// ON ONLY: a partitioned table's index without its partitions'.
+            only: bool = false,
             /// USING gin / gist / brin / spgist (B11 wave 7, functions lane:
             /// an index_catalog.Method; 0 btree or hash).
             method: u8 = 0,
@@ -1964,8 +2015,9 @@ pub fn Ast(comptime config: types.Config) type {
             drop_constraint: struct { name: Ident, if_exists: bool = false },
             rename_table: Ident,
             // ddl-dml (wave 4): ALTER TABLE parent ATTACH / DETACH PARTITION.
-            attach_partition: struct { table: TableRef, bound: PartitionBound },
-            detach_partition: struct { table: TableRef, concurrently: bool = false },
+            /// The bound is AlterTable.attach_bound (ATTACH stands alone).
+            attach_partition: struct { table: TableRef },
+            detach_partition: struct { table: TableRef, concurrently: bool = false, finalize: bool = false },
             rename_constraint: struct { from: Ident, to: Ident },
             validate_constraint: Ident,
             // ALTER [COLUMN] c DROP IDENTITY / DROP EXPRESSION [IF EXISTS],
@@ -2018,6 +2070,8 @@ pub fn Ast(comptime config: types.Config) type {
             constraint_count: usize = 0,
             /// ALTER TABLE ONLY (wave 6 planner: ALTER COLUMN TYPE checks it).
             only: bool = false,
+            /// ATTACH PARTITION's FOR VALUES / DEFAULT.
+            attach_bound: PartitionBound = .{},
         };
 
         pub const Statement = union(enum) {

@@ -57,9 +57,11 @@ const narrow_workload = [_][]const u8{
 };
 
 /// Wyhash of every narrow record (each statement's, then the catalog
-/// counters) as commit 0b1e6150 wrote them.
-const narrow_hash: u64 = 0x6cf76acad67b77ed;
-const narrow_bytes: usize = 2669;
+/// counters) as commit 0b1e6150 wrote them, with the partition layout of
+/// round 2 (multi-column keys, kinds, hash bounds; flagged 0x80 so the
+/// older single-key layout still decodes).
+const narrow_hash: u64 = 0xd9ee8adcab555d70;
+const narrow_bytes: usize = 2884;
 
 var narrow_primary: Narrow = .{};
 var narrow_replica: Narrow = .{};
@@ -353,8 +355,9 @@ fn sameCatalog(a: *Wide, b: *Wide, values: bool) !void {
                 sameColumns(WideColumn, x.includes[0..x.include_count], y.includes[0..y.include_count]) and
                 std.mem.eql(u8, x.expressions.slice(), y.expressions.slice()) and std.mem.eql(u8, x.predicate.slice(), y.predicate.slice()));
         }
-        try check(left.parent == right.parent and left.partition.strategy == right.partition.strategy and left.partition.key == right.partition.key and
-            left.partition.bound == right.partition.bound and left.partition.count == right.partition.count);
+        try check(left.parent == right.parent and left.partition.strategy == right.partition.strategy and sameColumns(WideColumn, left.partition.keyColumns(), right.partition.keyColumns()) and
+            left.partition.bound == right.partition.bound and left.partition.count == right.partition.count and
+            std.mem.eql(u8, left.partition.data[0..left.partition.data_len], right.partition.data[0..right.partition.data_len]));
         try check(sameColumns(u32, left.depends[0..left.depend_count], right.depends[0..right.depend_count]));
     }
     var right_tables: usize = 0;
