@@ -2940,12 +2940,30 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn convertListTyped(context: *const Context, head: u16, target: ast.Type, typmod: i32) Error!u16 {
+            return convertListMode(context, head, target, typmod, .implicit);
+        }
+
+        /// The typmod int2vector / oidvector members share, when every
+        /// member of the list is one of them (one kind): an ARRAY of them
+        /// is an int2vector[] / oidvector[], not a two-dimensional array.
+        fn vectorElements(context: *const Context, head: u16) ?i32 {
+            var common: i32 = 0;
+            var item = head;
+            while (item != none) : (item = context.node(item).next) {
+                const typmod = outputTypmod(context, item);
+                if (!types.isArray(context.node(item).ty) or !vectorTypmod(typmod) or (common != 0 and common != typmod)) return null;
+                common = typmod;
+            }
+            return if (common != 0) common else null;
+        }
+
+        fn convertListMode(context: *const Context, head: u16, target: ast.Type, typmod: i32, mode: value.Context) Error!u16 {
             var first = head;
             var previous: u16 = none;
             var item = head;
             while (item != none) {
                 const next = context.node(item).next;
-                const converted = try convert(context, item, target, typmod, .implicit);
+                const converted = try convert(context, item, target, typmod, mode);
                 if (converted != item) {
                     context.node(converted).next = next;
                     context.node(item).next = none;
@@ -3436,6 +3454,8 @@ pub fn Binder(comptime config: types.Config) type {
             n.typmod = -1;
             // unnest(composite[]): the composite type (records lane).
             if (unnest and n.ty == .record) n.typmod = context.node(n.b).typmod;
+            // unnest(int2vector[] / oidvector[]): the vectors.
+            if (unnest and n.ty == .text and vectorTypmod(context.node(n.b).typmod)) n.typmod = context.node(n.b).typmod;
             n.constant = false;
             seen.* +|= 1;
             return true;
@@ -6648,7 +6668,7 @@ pub fn Binder(comptime config: types.Config) type {
                         else if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
                             // An enum (or its array) type (domains lane).
                             @as(i64, outputTypmod(context, n.b)) + @intFromBool(argument.ty != .enum_value)
-                        else if (argument.typmod == ast.int2vector_typmod and types.isArray(argument.ty)) 22 else if (argument.typmod == ast.oidvector_typmod and types.isArray(argument.ty)) 30 else if (argument.typmod == ast.pg_node_tree_typmod and argument.ty == .text) 194 else types.typeOid(types.dataTypeOf(argument.ty)),
+                        else if (vectorTypmod(argument.typmod) and argument.ty == comptime types.arrayType(.text).?) @as(i64, if (argument.typmod == ast.oidvector_typmod) 1013 else 1006) else if (vectorTypmod(argument.typmod) and argument.ty == .text) @as(i64, if (argument.typmod == ast.oidvector_typmod) 30 else 22) else if (argument.typmod == ast.int2vector_typmod and types.isArray(argument.ty)) 22 else if (argument.typmod == ast.oidvector_typmod and types.isArray(argument.ty)) 30 else if (argument.typmod == ast.pg_node_tree_typmod and argument.ty == .text) 194 else types.typeOid(types.dataTypeOf(argument.ty)),
                     };
                     // A domain value's type is the domain (S071; columns
                     // too, domains lane).
@@ -7462,6 +7482,15 @@ pub fn Binder(comptime config: types.Config) type {
                     // ARRAY[...]: the common type of the elements (untyped
                     // ones are text), or of the sub-arrays (multi-dimensional).
                     if (count == 0) return fail(context, error.IndeterminateDatatype).message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
+                    // int2vector / oidvector elements are scalars: an
+                    // int2vector[] / oidvector[] (their text forms).
+                    if (vectorElements(context, n.b)) |vector| {
+                        n.b = try convertListMode(context, n.b, .text, -1, .explicit);
+                        n.ty = types.arrayType(.text).?;
+                        n.typmod = vector;
+                        n.constant = listConstant(context, n.b);
+                        return;
+                    }
                     var common: ast.Type = .unknown;
                     var nested = false;
                     var item = n.b;
@@ -16629,7 +16658,16 @@ pub fn Binder(comptime config: types.Config) type {
                 .scalar_subquery => {
                     if (n.func == .array_subquery) {
                         if (plan.tys[0] == .unknown) try castColumn(context, plan_id, 0, .text);
-                        n.ty = if (types.isArray(plan.tys[0])) plan.tys[0] else types.arrayType(plan.tys[0]) orelse return if (plan.tys[0] == .record) error.UnsupportedStatement else error.UndefinedObject;
+                        // ARRAY(SELECT int2vector ...): an int2vector[]
+                        // (vectors are scalars here, as in PostgreSQL).
+                        const vector = plan.typmods[0];
+                        if (types.isArray(plan.tys[0]) and vectorTypmod(vector)) {
+                            try castColumnMode(context, plan_id, 0, .text, .explicit);
+                            n.ty = types.arrayType(.text).?;
+                            n.typmod = vector;
+                        } else {
+                            n.ty = if (types.isArray(plan.tys[0])) plan.tys[0] else types.arrayType(plan.tys[0]) orelse return if (plan.tys[0] == .record) error.UnsupportedStatement else error.UndefinedObject;
+                        }
                     } else {
                         const field: usize = if (n.boolean) n.column else 0;
                         if (plan.tys[field] == .unknown and n.boolean) try castColumn(context, plan_id, field, .text);
@@ -16784,18 +16822,22 @@ pub fn Binder(comptime config: types.Config) type {
         /// Casts output column `column` of a plan (both branches of a set
         /// operation) to `target`.
         fn castColumn(context: *const Context, plan_id: u16, column: usize, target: ast.Type) Error!void {
+            return castColumnMode(context, plan_id, column, target, .implicit);
+        }
+
+        fn castColumnMode(context: *const Context, plan_id: u16, column: usize, target: ast.Type, mode: value.Context) Error!void {
             const p = &plansOf(context).items[plan_id];
             if (p.tys[column] == target) return;
             if (p.set_op != .none) {
-                try castColumn(context, p.left, column, target);
-                try castColumn(context, p.right, column, target);
+                try castColumnMode(context, p.left, column, target, mode);
+                try castColumnMode(context, p.right, column, target, mode);
             } else {
                 const id = p.targets[column];
                 const ty = context.node(id).ty;
                 if (ty == .unknown) {
                     try coerce(context, id, target);
                 } else if (!(value.integral(ty) and value.integral(target))) {
-                    p.targets[column] = try convert(context, id, target, -1, .implicit);
+                    p.targets[column] = try convert(context, id, target, -1, mode);
                 }
             }
             p.tys[column] = target;

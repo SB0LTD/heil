@@ -3853,6 +3853,9 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (array) {
                 if (ast.regKind(spec.typmod) != .none) return error.UnsupportedStatement;
+                // int2vector[] / oidvector[]: arrays of the vectors' text
+                // forms, marked by the vector's typmod.
+                if (spec.typmod == ast.int2vector_typmod or spec.typmod == ast.oidvector_typmod) spec.ty = types.arrayType(.text).?;
                 if (!types.isArray(spec.ty)) spec.ty = types.arrayType(spec.ty) orelse return if (spec.ty == .void) error.UndefinedObject else error.Syntax;
             }
             return spec;

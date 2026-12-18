@@ -2014,8 +2014,11 @@ pub fn Io(comptime config: types.Config) type {
                 },
                 .ub_int4, .ub_int8, .ub_text, .ub_bool => unreachable,
                 // int2vectorin / oidvectorin: elements separated by spaces.
-                _ => if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod)
+                _ => if ((typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod) and ty != comptime types.arrayType(.text).?)
                     return vectorIn(typmod == ast.oidvector_typmod, input, session)
+                else if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod)
+                    // int2vector[] / oidvector[]: the vectors' text forms.
+                    return ArrayText.parse(.text, -1, input, session)
                 else
                     // array_in applies the typmod to every element itself.
                     return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),

@@ -3284,7 +3284,8 @@ pub fn Eval(comptime config: types.Config) type {
                     var converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
                     // int2vector / oidvector to an array (B11 wave 6).
                     const source_typmod = node(ctx, n.a).typmod;
-                    const to_vector = n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod;
+                    // (int2vector[] / oidvector[] are text arrays marked so.)
+                    const to_vector = (n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) and n.cast_type != comptime types.arrayType(.text).?;
                     if (to_vector and converted == .array) {
                         // An array becoming an int2vector / oidvector.
                         if (source_typmod != n.typmod) converted = try Io.toVector(&converted, n.typmod == ast.oidvector_typmod, ctx.session);
