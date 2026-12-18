@@ -1620,6 +1620,16 @@ pub fn Catalog(comptime config: types.Config) type {
             return visibleRow(self.relationConst(.relations), sequenceRow(slot), snap) != null;
         }
 
+        /// The schema of sequence slot `slot` as `snap` sees it (null: not
+        /// visible).
+        pub fn sequenceNamespace(self: *const Self, slot: usize, snap: storage.Snapshot) ?u32 {
+            const relations = self.relationConst(.relations);
+            const version = visibleRow(relations, sequenceRow(slot), snap) orelse return null;
+            var row_scratch: SC.VersionRowScratch = undefined;
+            const cells = SC.borrowVersionRow(relations, version, &row_scratch);
+            return @intCast(cells[3].integer);
+        }
+
         /// Every relation (table or sequence) visible to `snap`, in
         /// catalog row order. Schemas are listed by visibleSchemas.
         pub fn visibleRelations(self: *const Self, snap: storage.Snapshot, out: *[relation_rows]Found) usize {

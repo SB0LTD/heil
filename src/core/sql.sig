@@ -36691,7 +36691,7 @@ pub fn Database(comptime config: Config) type {
             if (self.temporaryNamespace(definition.namespace)) return;
             var reads = false;
             for (definition.extras.depends[0..definition.extras.depend_count]) |oid| reads = reads or self.temporaryOid(oid);
-            if (!reads) return;
+            if (!reads and !definition.reads_temporary) return;
             if (definition.extras.relkind == 'm') return error.UnsupportedStatement;
             self.notice(.notice).message("view \"{s}\" will be a temporary view", .{definition.name.slice()}).send();
             if (definition.qualified) return self.raiseWith(error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
