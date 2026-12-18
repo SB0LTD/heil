@@ -4232,6 +4232,10 @@ pub fn Binder(comptime config: types.Config) type {
                     try builtinSignature(context, n, args[0..count], &[_]T{ .text, types.arrayType(.text).?, types.arrayType(.text).? }, .record);
                     n.typmod = -1;
                 },
+                .pg_split_walfile_name, .pg_walfile_name_offset => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{if (f == .pg_split_walfile_name) .text else .pg_lsn}, .record);
+                    n.typmod = -1;
+                },
                 .json_strip_nulls => {
                     if (count == 1) return builtinSignature(context, n, args[0..1], &[_]T{.json}, .json);
                     return builtinSignature(context, n, args[0..count], &[_]T{ .json, .boolean }, .json);

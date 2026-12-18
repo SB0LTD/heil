@@ -118,6 +118,8 @@ pub const Fn = enum(u8) {
     pg_identify_object, pg_identify_object_as_address, pg_get_object_address,
     // table_rewrite event trigger state (event_trigger.c).
     pg_event_trigger_table_rewrite_oid, pg_event_trigger_table_rewrite_reason,
+    // WAL file names (xlogfuncs.c): records.
+    pg_split_walfile_name, pg_walfile_name_offset,
     // Types lane (functions_types.sig): bit strings, bytea bits and bytes,
     // float specials, bool and money support, parse_ident and the hash
     // functions (type_hash: the family in `integer` bits 16-24). Keep
@@ -210,6 +212,8 @@ const entries = [_]Entry{
     .{ .name = "pg_get_object_address", .f = .pg_get_object_address },
     .{ .name = "pg_event_trigger_table_rewrite_oid", .f = .pg_event_trigger_table_rewrite_oid },
     .{ .name = "pg_event_trigger_table_rewrite_reason", .f = .pg_event_trigger_table_rewrite_reason },
+    .{ .name = "pg_split_walfile_name", .f = .pg_split_walfile_name },
+    .{ .name = "pg_walfile_name_offset", .f = .pg_walfile_name_offset },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -229,6 +233,8 @@ pub fn recordFields(f: Fn) ?[]const RecordField {
         .pg_identify_object => &.{ .{ .name = "type", .ty = .text }, .{ .name = "schema", .ty = .text }, .{ .name = "name", .ty = .text }, .{ .name = "identity", .ty = .text } },
         .pg_identify_object_as_address => &.{ .{ .name = "type", .ty = .text }, .{ .name = "object_names", .ty = text_array }, .{ .name = "object_args", .ty = text_array } },
         .pg_get_object_address => &.{ .{ .name = "classid", .ty = .oid }, .{ .name = "objid", .ty = .oid }, .{ .name = "objsubid", .ty = .int4 } },
+        .pg_split_walfile_name => &.{ .{ .name = "segment_number", .ty = .numeric }, .{ .name = "timeline_id", .ty = .int8 } },
+        .pg_walfile_name_offset => &.{ .{ .name = "file_name", .ty = .text }, .{ .name = "file_offset", .ty = .int4 } },
         else => null,
     };
 }
@@ -255,6 +261,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_statistics_obj_is_visible, .pg_collation_is_visible, .pg_char_to_encoding, .pg_basetype => 's',
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
+        .pg_walfile_name_offset => 'v',
         .pg_settings_get_flags, .pg_describe_object, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
@@ -928,6 +935,57 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .bytea = text };
         }
 
+        /// wal_segment_size (a server constant; guc_catalog's 16MB) and
+        /// XLogSegmentsPerXLogId for it.
+        const wal_segment_size: u64 = 16 * 1024 * 1024;
+        const wal_segments_per_id: u64 = 0x100000000 / wal_segment_size;
+
+        /// pg_split_walfile_name(text): a WAL file name's segment number
+        /// and timeline (XLogFromFileName); 22023 unless the name is 24
+        /// hexadecimal digits (IsXLogFileName, either case).
+        fn splitWalfileName(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1) return .null_value;
+            const name = (try E.toText(&cells[0], false, ctx.session)).text;
+            const text = name.slice();
+            var valid = text.len == 24;
+            if (valid) for (text) |byte| {
+                if (!std.ascii.isHex(byte)) valid = false;
+            };
+            if (!valid) return describe(ctx, error.InvalidParameterValue, "invalid WAL file name \"{s}\"", .{text});
+            const timeline = std.fmt.parseInt(u64, text[0..8], 16) catch unreachable;
+            const log = std.fmt.parseInt(u64, text[8..16], 16) catch unreachable;
+            const seg = std.fmt.parseInt(u64, text[16..24], 16) catch unreachable;
+            const segno: i64 = @bitCast(log *% wal_segments_per_id +% seg);
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            const number: V.Cell = .{ .numeric = NOps.fromInt(segno) };
+            const tli: V.Cell = .{ .integer = @intCast(timeline) };
+            try builder.append(types.dataTypeOf(.numeric), -1, &number);
+            try builder.append(types.dataTypeOf(.int8), -1, &tli);
+            return .{ .record = out };
+        }
+
+        /// pg_walfile_name_offset(pg_lsn): the WAL file name holding the
+        /// location on timeline 1 (XLogFileName) and the byte offset in it.
+        fn walfileNameOffset(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [1]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 1 or cells[0] != .pg_lsn) return .null_value;
+            const location: u64 = cells[0].pg_lsn;
+            const segno = location / wal_segment_size;
+            var name: [24]u8 = undefined;
+            _ = std.fmt.bufPrint(&name, "{X:0>8}{X:0>8}{X:0>8}", .{ @as(u64, 1), segno / wal_segments_per_id, segno % wal_segments_per_id }) catch unreachable;
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, types.record_oid);
+            const file: V.Cell = try E.textCell(&name);
+            const offset: V.Cell = .{ .integer = @intCast(location % wal_segment_size) };
+            try builder.append(types.dataTypeOf(.text), -1, &file);
+            try builder.append(types.dataTypeOf(.int4), -1, &offset);
+            return .{ .record = out };
+        }
+
         /// void_out's empty text.
         fn voidCell() V.Cell {
             return .{ .text = .{} };
@@ -1212,6 +1270,8 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_identify_object => return identifyObject(ctx, n, false),
                 .pg_identify_object_as_address => return identifyObject(ctx, n, true),
                 .pg_get_object_address => return objectAddress(ctx, n),
+                .pg_split_walfile_name => return splitWalfileName(ctx, n),
+                .pg_walfile_name_offset => return walfileNameOffset(ctx, n),
                 .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
                     const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
