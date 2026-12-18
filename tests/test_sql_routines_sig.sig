@@ -292,7 +292,10 @@ fn diagnostics() !void {
     try run("CREATE FUNCTION nullmsg() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION USING MESSAGE = NULL; END$$");
     try fails("SELECT nullmsg()", error.NullValueNotAllowed);
     // Definition errors (PostgreSQL compiles the body at CREATE).
-    try fails("CREATE FUNCTION usemsg() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'x' USING MESSAGE = 'y'; END$$", error.Syntax);
+    // MESSAGE beside a format string is 42601 when the RAISE runs
+    // (exec_stmt_raise's SET_RAISE_OPTION_TEXT; r7 types lane).
+    try run("CREATE FUNCTION usemsg() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'x' USING MESSAGE = 'y'; END$$");
+    try failsWith("SELECT usemsg()", error.Syntax, "RAISE option already specified: MESSAGE");
     // ERRCODE is evaluated when the RAISE runs (B11 wave 6, native 18.7).
     try run("CREATE FUNCTION unk() RETURNS TEXT LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION USING ERRCODE = 'no_such_condition'; END$$");
     try fails("SELECT unk()", error.UndefinedObject);
