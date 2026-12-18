@@ -5126,9 +5126,10 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.mode != .standard or !try self.takeSymbol(.comma)) break;
                 }
             }
+            const on_at = self.tokenStart();
             if (self.mode == .standard and try self.takeWord("ON")) {
                 try self.expectWord("CONFLICT");
-                var conflict: Ast.OnConflict = .{};
+                var conflict: Ast.OnConflict = .{ .at = @intCast(on_at) };
                 if (try self.takeSymbol(.lparen)) {
                     while (true) {
                         if (conflict.columns.len + conflict.expressions.len == config.columns) return self.over(.columns, error.ColumnCapacity);
@@ -5140,7 +5141,18 @@ pub fn Parser(comptime config: types.Config) type {
                             try self.pool.pushNodeList(&conflict.expressions, try self.expression());
                         } else {
                             try self.pool.pushName(&conflict.columns, try self.identifier(), 0);
+                            // `column COLLATE name`: the element's collation.
+                            if (self.rawWord("collate")) {
+                                try self.advance();
+                                _ = try self.collationName();
+                            }
                         }
+                        // An operator class (`fruit text_pattern_ops`).
+                        // PostgreSQL's inference only narrows the matching
+                        // unique indexes by collation and operator class;
+                        // both are read and every index keyed on the
+                        // elements stays a candidate.
+                        if (self.current.kind == .word and !self.isSymbol(.comma) and !self.isSymbol(.rparen)) _ = try self.qualifiedName();
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
@@ -5277,6 +5289,35 @@ pub fn Parser(comptime config: types.Config) type {
                 return;
             }
             dest.* = .{ .query = top };
+        }
+
+        /// `(name type, ...)` after a ROWS FROM function's AS: column
+        /// alias nodes marked `boolean`, the type in cast_type / typmod (a
+        /// composite type named in `qualifier`, marked `star`), as the
+        /// FROM item's own column definition list.
+        fn columnDefinitionList(self: *Self) Error!u16 {
+            try self.expectSymbol(.lparen);
+            var head: u16 = none;
+            var last: u16 = none;
+            while (true) {
+                const node = try self.pool.add(.{ .kind = .column, .name = try self.columnAlias(), .boolean = true });
+                if (typeWord(self.current) or try self.catalogTypeAhead()) {
+                    const spec = try self.typeName();
+                    self.pool.nodes[node].cast_type = spec.ty;
+                    self.pool.nodes[node].typmod = spec.typmod;
+                } else {
+                    const named = try self.qualifiedName();
+                    if (named.schema != null or self.isSymbol(.lbracket)) return error.UnsupportedStatement;
+                    self.pool.nodes[node].qualifier = named.name;
+                    self.pool.nodes[node].star = true;
+                    self.pool.nodes[node].cast_type = .unknown;
+                }
+                if (last == none) head = node else self.pool.nodes[last].next = node;
+                last = node;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+            return head;
         }
 
         /// The data-modifying statement after a top-level WITH list (B12
@@ -6342,10 +6383,17 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 if (!self.isSymbol(.lparen)) return error.Syntax;
                 item.function = try self.functionCall(item.name);
+                // `f() AS (name type, ...)`: the function's column
+                // definition list; one function takes it as the item's.
+                if (self.isWord("AS")) {
+                    try self.advance();
+                    item.column_aliases = try self.columnDefinitionList();
+                }
                 // Several functions: the calls chain through `next`
                 // (binder bindRowsFrom zips their rows).
                 var last = item.function;
                 while (try self.takeSymbol(.comma)) {
+                    if (item.column_aliases != none) return error.UnsupportedStatement;
                     var name = try self.identifier();
                     var qualifier: ?ast.Ident = null;
                     if (try self.takeSymbol(.dot)) {
@@ -6357,6 +6405,7 @@ pub fn Parser(comptime config: types.Config) type {
                     if (qualifier) |schema| self.pool.nodes[call].qualifier = schema;
                     self.pool.nodes[last].next = call;
                     last = call;
+                    if (self.isWord("AS")) return error.UnsupportedStatement;
                 }
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
@@ -6407,6 +6456,8 @@ pub fn Parser(comptime config: types.Config) type {
             item.alias = if (coldefs_only or (self.mode == .standard and self.rawWord("tablesample"))) null else try self.bareAlias();
             // `alias (column, ...)`: column aliases (B11).
             if (self.mode == .standard and (item.alias != null or coldefs_only) and self.isSymbol(.lparen)) {
+                // ROWS FROM's own definition list and outer aliases.
+                if (item.column_aliases != none) return error.UnsupportedStatement;
                 try self.advance();
                 var last: u16 = none;
                 while (true) {
@@ -8911,7 +8962,9 @@ pub fn Parser(comptime config: types.Config) type {
                         const query_index = try self.query();
                         try self.expectSymbol(.rparen);
                         self.pool.complex = true;
-                        const sublink = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index });
+                        // Located at its "(" (the SubLink's location), one past
+                        // the offset as an operator's.
+                        const sublink = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index, .text = .{ .start = @intCast(token.start + 1), .end = 0, .len = 0 } });
                         // `(SELECT ...)[i]` / `(SELECT ...).f` (select_with_parens
                         // indirection).
                         if (self.isSymbol(.lbracket) or self.isSymbol(.dot)) return self.fieldTail(try self.subscriptTail(sublink));

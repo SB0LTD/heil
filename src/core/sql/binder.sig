@@ -561,14 +561,136 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindDmlWith(context: *const Context, with: u16, env: *CteEnv) Error!?*const CteEnv {
-            if (with == none) return null;
+            // A data-modifying WITH entry's statement sees the enclosing
+            // statement's WITH queries bound before it.
+            if (with == none) return context.dml_ctes;
             if (context.plans == null) return error.UnsupportedStatement;
             const q = &context.pool.queries[with];
-            for (q.ctes[0..q.cte_count]) |*cte| {
-                if (cte.dml != .none) return if (cte.dml_nested) topLevelDml(context, cte) else error.UnsupportedStatement;
-                try bindCte(context, q, cte, null, env);
-            }
+            env.parent = context.dml_ctes;
+            // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE / DELETE:
+            // the entries run first (Database.modifyingCtes); WITH ...
+            // INSERT ... VALUES refuses them in the parser.
+            try bindWithList(context, q, null, env, false);
             return env;
+        }
+
+        /// transformWithClause: a plain WITH list binds in the order
+        /// written, the entries not yet bound noted for the 42P01 detail
+        /// (p_future_ctes); a WITH RECURSIVE list binds in dependency
+        /// order (makeDependencyGraph / TopologicalSort), so an entry may
+        /// read a later one.
+        fn bindWithList(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, local: *CteEnv, dml_refused: bool) Error!void {
+            var order: [config.ctes]u8 = undefined;
+            for (0..q.cte_count) |position| order[position] = @intCast(position);
+            if (q.recursive and q.cte_count > 1) try recursiveOrder(context, q, &order);
+            for (order[0..q.cte_count], 0..) |at, position| {
+                const cte = &q.ctes[at];
+                // WITH ... INSERT / UPDATE / DELETE: no data-modifying entry.
+                if (dml_refused and cte.dml != .none) return if (cte.dml_nested) topLevelDml(context, cte) else error.UnsupportedStatement;
+                if (!q.recursive) local.pending = q.ctes[position..q.cte_count];
+                try bindCte(context, q, cte, parent, local);
+            }
+            local.pending = &.{};
+        }
+
+        /// The source span of a WITH entry's parenthesized body: from the
+        /// `(` after its AS to the matching `)` (the whole rest of the
+        /// statement when that cannot be read).
+        fn cteBodySpan(context: *const Context, cte: *const Ast.Cte) [2]usize {
+            const source = context.source;
+            const from = identEnd(cte.name);
+            var span = [2]usize{ from, source.len };
+            if (from == 0 or from >= source.len) return span;
+            var tokens: lexer.Tokenizer = .{ .source = source, .position = from, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            var after_as = false;
+            var open = false;
+            while (true) {
+                const token = tokens.next() catch return span;
+                if (token.kind == .end) return span;
+                if (token.kind == .word and depth == 0 and token.isWord("as")) after_as = true;
+                if (token.kind != .symbol) continue;
+                if (token.symbol == .lparen) {
+                    if (depth == 0 and after_as and !open) {
+                        open = true;
+                        span[0] = token.start;
+                    }
+                    depth += 1;
+                } else if (token.symbol == .rparen) {
+                    if (depth == 0) return span;
+                    depth -= 1;
+                    if (depth == 0 and open) {
+                        span[1] = token.end;
+                        return span;
+                    }
+                }
+            }
+        }
+
+        /// makeDependencyGraph and TopologicalSort over a WITH RECURSIVE
+        /// list: entry i depends on entry j when an unqualified FROM name
+        /// inside i's body names j; entries bind with no forward
+        /// dependency left (a cycle between different entries is 0A000,
+        /// at the entry where the sort stops). Duplicate names keep the
+        /// written order (bindCte reports them).
+        noinline fn recursiveOrder(context: *const Context, q: *const Ast.Select, order: *[config.ctes]u8) Error!void {
+            const count = q.cte_count;
+            var names: [config.ctes]V.Name = undefined;
+            for (q.ctes[0..count], 0..) |*cte, index| {
+                names[index] = toName(context, cte.name);
+                for (names[0..index]) |*earlier| if (types.same(earlier.slice(), names[index].slice())) return;
+            }
+            var spans: [config.ctes][2]usize = undefined;
+            for (q.ctes[0..count], 0..) |*cte, index| spans[index] = cteBodySpan(context, cte);
+            var depends: [config.ctes][config.ctes]bool = @splat(@splat(false));
+            for (context.pool.queries[0..context.pool.query_len]) |*block| {
+                for (block.items[0..block.item_count]) |*item| {
+                    if (item.schema != null or item.query != none or item.function != none or item.name.len == 0) continue;
+                    const start = item.name.span.start;
+                    const owner = for (spans[0..count], 0..) |span, index| {
+                        if (start >= span[0] and start < span[1]) break index;
+                    } else continue;
+                    const wanted = toName(context, item.name);
+                    for (names[0..count], 0..) |*name, index| {
+                        if (index != owner and types.same(name.slice(), wanted.slice())) depends[owner][index] = true;
+                    }
+                }
+            }
+            // A data-modifying entry's statement is parsed when it binds:
+            // its FROM / JOIN / USING names are read from its source text.
+            for (q.ctes[0..count], 0..) |*cte, owner| if (cte.dml != .none) {
+                var tokens: lexer.Tokenizer = .{ .source = context.source, .position = spans[owner][0], .text_limit = std.math.maxInt(usize) };
+                var after_from = false;
+                while (true) {
+                    const token = tokens.next() catch break;
+                    if (token.kind == .end or token.start >= spans[owner][1]) break;
+                    if (token.kind != .word) {
+                        after_from = false;
+                        continue;
+                    }
+                    if (after_from) for (names[0..count], 0..) |*name, index| {
+                        if (index != owner and std.ascii.eqlIgnoreCase(context.source[token.start..token.end], name.slice())) depends[owner][index] = true;
+                    };
+                    after_from = token.isWord("from") or token.isWord("join") or token.isWord("using");
+                }
+            };
+            // TopologicalSort: items[i] swaps with the first later item
+            // that has no dependency left.
+            var items: [config.ctes]u8 = undefined;
+            for (0..count) |index| items[index] = @intCast(index);
+            for (0..count) |i| {
+                const free = for (i..count) |j| {
+                    const item = items[j];
+                    var blocked = false;
+                    for (0..count) |other| blocked = blocked or depends[item][other];
+                    if (!blocked) break j;
+                } else return failAt(context, error.UnsupportedStatement, identStart(q.ctes[items[i]].name)).message("mutual recursion between WITH items is not implemented", .{}).raise();
+                const chosen = items[free];
+                items[free] = items[i];
+                items[i] = chosen;
+                for (items[i + 1 .. count]) |later| depends[later][chosen] = false;
+            }
+            order.* = items;
         }
 
         /// ON CONFLICT on the primary key (the only unique index). DO UPDATE
@@ -973,6 +1095,13 @@ pub fn Binder(comptime config: types.Config) type {
             /// Binding a data-modifying WITH entry (B11): plans of the
             /// enclosing statement stay in place.
             nested_dml: bool = false,
+            /// `WITH ... INSERT ... VALUES`: the WITH queries visible to the
+            /// statement's ON CONFLICT and RETURNING expressions (every
+            /// tableScope sees them).
+            dml_ctes: ?*const CteEnv = null,
+            /// INSERT ... ON CONFLICT DO UPDATE: RETURNING cannot see the
+            /// EXCLUDED entry (errorMissingRTE's "invalid reference").
+            excluded_hidden: bool = false,
             /// An INSERT / UPDATE / DELETE target may be a view (B11 wave 4:
             /// its INSTEAD OF triggers run the statement over its columns).
             view_target: bool = false,
@@ -1016,6 +1145,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// The FROM item's call node bindTableFunction binds: it may be
             /// a set-returning routine or return a record (B11 wave 4).
             table_function: u16 = none,
+            /// The column definition list (first alias node) of the FROM
+            /// call `table_function` names: a SQL function returning record
+            /// takes its result columns from it.
+            record_columns: u16 = none,
             /// Parsed copies of SQL routine bodies for inlining, one per
             /// call node and candidate routine (Database.expandRelations).
             inline_calls: []const InlineCall = &.{},
@@ -1376,6 +1509,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// The scope enclosing the block holding this WITH list: the
             /// queries' outer references count their levels from it.
             outer_scope: ?*const Scope = null,
+            /// A plain WITH list's entries not yet visible, the one binding
+            /// first (p_future_ctes).
+            pending: []const Ast.Cte = &.{},
         };
 
         const Scope = struct {
@@ -1866,7 +2002,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const lock_carry_capacity = 2 * config.relations;
         /// `subquery`: the body's own WITH list is binding (a reference
         /// there is inside a subquery).
-        pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed, subquery };
+        pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed, subquery, intersect, except };
 
         pub const CteDef = struct {
             name: V.Name = .{},
@@ -2545,6 +2681,25 @@ pub fn Binder(comptime config: types.Config) type {
                 return builder.message("relation \"{s}.{s}\" does not exist", .{ schema_name.slice(), relation.slice() }).raise();
             }
             return builder.message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
+        }
+
+        /// isFutureCTE: a plain WITH list entry of this or an enclosing
+        /// level that is not visible yet names `name`.
+        fn futureCte(context: *const Context, env: ?*const CteEnv, name: ast.Ident) bool {
+            const wanted = toName(context, name);
+            var current = env;
+            while (current) |e| : (current = e.parent) {
+                for (e.pending) |*cte| if (types.same(toName(context, cte.name).slice(), wanted.slice())) return true;
+            }
+            return false;
+        }
+
+        /// parserOpenTable's 42P01 for a forward reference to a WITH entry.
+        noinline fn futureCteMissing(context: *const Context, name: ast.Ident) Error {
+            const relation = toName(context, name);
+            return failAt(context, error.TableNotFound, identStart(name)).message("relation \"{s}\" does not exist", .{relation.slice()})
+                .detail("There is a WITH item named \"{s}\", but it cannot be referenced from this part of the query.", .{relation.slice()})
+                .hint("Use WITH RECURSIVE, or re-order the WITH items to remove forward references.", .{}).raise();
         }
 
         /// errorMissingColumn (parse_relation.c): the message, and a HINT
@@ -5547,6 +5702,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .unary=>if(frameStart(context,n.a)) |start| start-|1 else null,
                 // An operator expression is located at its operator.
                 .binary=>if(n.text.start!=0 and n.text.end==0) n.text.start-1 else null,
+                // A sub-select is located at its "(".
+                .scalar_subquery=>if(n.text.start!=0 and n.text.end==0) n.text.start-1 else null,
                 else=>null,
             };
         }
@@ -5719,7 +5876,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if(rangeOffsetType(range_key)==null) {
                     const at=frameStart(context,if(spec.start.offset!=none) spec.start.offset else spec.end.offset);
                     const builder=if(at) |start| failAt(context,error.UndefinedFunction,start) else fail(context,error.UndefinedFunction);
-                    return builder.message("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {s}",.{typeDisplayName(range_key)}).raise();
+                    // The sort opclass's input type (rangeopcintype): varchar sorts as text.
+                    const opcintype:ast.Type=if(range_key==.varchar) .text else range_key;
+                    return builder.message("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {s}",.{typeDisplayName(opcintype)}).raise();
                 }
             }
             if(!spec.bounds_typed) {try typeFrameOffset(context,scope,spec,&spec.start,range_key);try typeFrameOffset(context,scope,spec,&spec.end,range_key);}
@@ -9186,7 +9345,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// The conflict arbiter must be the primary key (42P10 otherwise; a
 
         /// missing named constraint is 42704; DO UPDATE needs a target).
-        fn bindConflict(context: *const Context, index: usize, entry: *const S.Table, table_alias: ?ast.Ident, conflict: *const Ast.OnConflict, out: *Conflict) Error!void {
+        /// `unmatched`: no unique index matches the inference specification;
+        /// the planner reports it (infer_arbiter_indexes), after the SET,
+        /// WHERE and RETURNING clauses are analyzed.
+        fn bindConflict(context: *const Context, index: usize, entry: *const S.Table, table_alias: ?ast.Ident, conflict: *const Ast.OnConflict, out: *Conflict, unmatched: *bool) Error!void {
             if (conflict.constraint) |ident| {
                 const wanted = toName(context, ident);
                 out.arbiter = blk: {
@@ -9221,7 +9383,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const scope = tableScope(context, index);
                     for (context.pool.nodeListOf(conflict.expressions)) |id| try typeExpr(context, &scope, id);
                     out.arbiter = inferExpressionArbiter(context, index, entry, &used, context.pool.nodeListOf(conflict.expressions)) catch |err|
-                        return if (err == error.InvalidColumnReference) noArbiter(context) else err;
+                        blk: {
+                            if (err != error.InvalidColumnReference) return err;
+                            unmatched.* = true;
+                            break :blk .any;
+                        };
                 } else {
                     // The inference WHERE (B11 wave 7): bound over the table.
                     if (conflict.index_where != none) {
@@ -9230,10 +9396,14 @@ pub fn Binder(comptime config: types.Config) type {
                         try booleanArgument(context, conflict.index_where);
                     }
                     out.arbiter = inferArbiter(context, index, entry, &used, conflict.index_where) catch |err|
-                        return if (err == error.InvalidColumnReference) noArbiter(context) else err;
+                        blk: {
+                            if (err != error.InvalidColumnReference) return err;
+                            unmatched.* = true;
+                            break :blk .any;
+                        };
                 }
             } else if (conflict.action == .update) {
-                return fail(context, error.Syntax).message("ON CONFLICT DO UPDATE requires inference specification or constraint name", .{}).hint("For example, ON CONFLICT (column_name).", .{}).raise();
+                return (if (conflict.at != 0) failAt(context, error.Syntax, conflict.at) else fail(context, error.Syntax)).message("ON CONFLICT DO UPDATE requires inference specification or constraint name", .{}).hint("For example, ON CONFLICT (column_name).", .{}).raise();
             } else {
                 out.arbiter = .any;
             }
@@ -13180,7 +13350,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn tableScope(context: *const Context, index: usize) Scope {
-            var out: Scope = .{ .rel_count = 1 };
+            var out: Scope = .{ .rel_count = 1, .ctes = context.dml_ctes };
             // tableoid: the table's own OID.
             out.rels[0] = .{ .table = index, .name = context.tables[index].name, .namespace = context.tables[index].namespace, .catalog_oid = context.tables[index].oid };
             return out;
@@ -13277,6 +13447,10 @@ pub fn Binder(comptime config: types.Config) type {
                 for (statement.rels[1..statement.rel_count], returning_sources..) |rel, at| scope.rels[at] = rel;
                 scope.rel_count = returning_sources + items;
             };
+            if (mutation == .insert and context.excluded_hidden and scope.rel_count < config.relations) {
+                scope.rels[scope.rel_count] = .{ .table = index, .name = literalName("excluded"), .privilege_exempt = true };
+                scope.hidden_end = scope.rel_count + 1;
+            }
             scope.clause = .returning;
             for (context.pool.returningOf(list.targets)) |*target| {
                 var deleted = false;
@@ -13658,7 +13832,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindValues(context: *const Context, entry: *const S.Table, out: *Insert, overriding: ast.Overriding, columns: []const ast.Ident, targets: *const Targets) Error!void {
-            const empty: Scope = .{};
+            const empty: Scope = .{ .ctes = context.dml_ctes };
             var row = out.rows;
             const first_len: usize = if (row != none) @intCast(context.node(row).integer) else 0;
             while (row != none) : (row = context.node(row).next) {
@@ -13749,8 +13923,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// type (PostgreSQL does not resolve unknowns in an INSERT's SELECT).
         fn bindInsertQuery(context: *const Context, entry: *const S.Table, query_index: u16, out: *Insert, overriding: ast.Overriding, explicit_columns: bool, columns: []const ast.Ident, targets: *const Targets) Error!void {
             const plans = context.plans orelse return error.UnsupportedStatement;
-            if (!context.nested_dml) plans.reset();
-            const root = try bindPlan(context, query_index, null, null, true);
+            if (!context.nested_dml and context.dml_ctes == null) plans.reset();
+            const root = try bindPlan(context, query_index, null, context.dml_ctes, true);
             const p = &plans.items[root];
             // Without a column list a narrower SELECT fills the first N
             // columns (the mapping is the identity); the rest take defaults.
@@ -15759,6 +15933,14 @@ pub fn Binder(comptime config: types.Config) type {
             var inner = context.*;
             inner.variables = &variables;
             inner.table_function = none;
+            inner.record_columns = none;
+            // RETURNS record without OUT parameters: only a FROM call with
+            // a column definition list gives it a shape.
+            const anonymous = routine.out_count == 0 and routine.return_oid == routine_catalog.record_oid;
+            if (anonymous and (!from or context.record_columns == none)) {
+                if (!from) return error.UnsupportedStatement;
+                return coldefsRequired(context, context.node(entry.node).name);
+            }
             const scope: Scope = .{};
             const plan_id = try bindPlan(&inner, entry.query, &scope, null, false);
             const plans = plansOf(context);
@@ -15784,6 +15966,25 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column != plan.count) return error.InvalidFunctionDefinition;
                 }
                 if (!from) plan.limit = @min(plan.limit, 1);
+                return context.pool.add(.{ .kind = .scalar_subquery, .integer = plan_id, .ty = plan.tys[0], .typmod = plan.typmods[0], .constant = false });
+            }
+            if (anonymous) {
+                // tupledesc_match: the body's row against the list.
+                var expected: usize = 0;
+                var alias = context.record_columns;
+                while (alias != none) : (alias = context.node(alias).next) expected += 1;
+                if (plan.count != expected) return fail(context, error.TypeMismatch).message("function return row and query-specified return row do not match", .{})
+                    .detail("Returned row contains {d} attribute{s}, but query expects {d}.", .{ plan.count, if (plan.count == 1) "" else "s", expected }).raise();
+                alias = context.record_columns;
+                var column: usize = 0;
+                while (alias != none) : ({
+                    alias = context.node(alias).next;
+                    column += 1;
+                }) {
+                    const definition = context.node(alias);
+                    if (!definition.boolean or definition.star) return error.UnsupportedStatement;
+                    try inlineColumn(context, plan_id, column, definition.cast_type, definition.typmod);
+                }
                 return context.pool.add(.{ .kind = .scalar_subquery, .integer = plan_id, .ty = plan.tys[0], .typmod = plan.typmods[0], .constant = false });
             }
             const wanted: usize = if (routine.out_count != 0) routine.out_count else 1;
@@ -16791,6 +16992,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .non_recursive => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
                 .malformed => return fail(context, error.InvalidRecursion).message("recursive query \"{s}\" does not have the form non-recursive-term UNION [ALL] recursive-term", .{name}).raise(),
                 .subquery => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise(),
+                .intersect => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within INTERSECT", .{name}).raise(),
+                .except => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within EXCEPT", .{name}).raise(),
                 .recursive => {},
             }
             if (plans.sublink_depth > def.sublink_base) return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
@@ -16876,7 +17079,7 @@ pub fn Binder(comptime config: types.Config) type {
             var local: CteEnv = .{ .parent = env, .outer_scope = parent };
             var visible = env;
             if (q.cte_count != 0) {
-                for (q.ctes[0..q.cte_count]) |*cte| try bindCte(context, q, cte, parent, &local);
+                try bindWithList(context, q, parent, &local, false);
                 visible = &local;
             }
             const id = blk: {
@@ -17081,7 +17284,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // own name (cterecursive) cannot be recursive.
                 if (q.recursive and try dmlReadsItself(context, cte, name.slice()))
                     return failAt(context, error.InvalidRecursion, identStart(cte.name)).message("recursive query \"{s}\" must not contain data-modifying statements", .{name.slice()}).raise();
-                try bindModifyingCte(context, cte, id);
+                try bindModifyingCte(context, cte, id, local);
                 local.ids[local.count] = id;
                 local.count += 1;
                 return;
@@ -17157,8 +17360,17 @@ pub fn Binder(comptime config: types.Config) type {
                 plans.ctes[id].nested_first = @intCast(nested_first);
                 plans.ctes[id].nested_end = @intCast(plans.cte_len);
                 // parseCheckAggregates: no aggregate in the recursive term.
-                if (plans.ctes[id].term_references != 0 and plans.items[right].agg_count != 0)
-                    return fail(context, error.InvalidRecursion).message("aggregate functions are not allowed in a recursive query's recursive term", .{}).raise();
+                if (plans.ctes[id].term_references != 0 and plans.items[right].agg_count != 0) {
+                    // At the first aggregate call of the term's target list.
+                    const grouped = &plans.items[right];
+                    var at: ?usize = null;
+                    for (grouped.targets[0..grouped.width]) |target| {
+                        at = groupedAggregateStart(context, grouped, target);
+                        if (at != null) break;
+                    }
+                    const builder = if (at) |start| failAt(context, error.InvalidRecursion, start) else fail(context, error.InvalidRecursion);
+                    return builder.message("aggregate functions are not allowed in a recursive query's recursive term", .{}).raise();
+                }
                 plans.ctes[id].extras_pending = false;
                 const r = &plans.items[right];
                 if (r.count != p.count) return error.Syntax;
@@ -17226,12 +17438,16 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
-        fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8) Error!void {
+        /// parse_cte.c analyzeCTE of an INSERT / UPDATE / DELETE: it reads
+        /// the WITH queries bound before it (`local`), as PostgreSQL's
+        /// p_ctenamespace.
+        fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8, local: *const CteEnv) Error!void {
             const plans = plansOf(context);
             if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
             const statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
             var nested = context.*;
             nested.nested_dml = true;
+            nested.dml_ctes = local;
             var bound: Bound = undefined;
             try bindStatement(&nested, &statement, &bound);
             const k = plans.dml_len;
@@ -17264,6 +17480,24 @@ pub fn Binder(comptime config: types.Config) type {
             plans.ctes[id].plan = plan_id;
             plans.ctes[id].dml = @intCast(k);
             plans.ctes[id].returning = returning.count != 0;
+        }
+
+        /// Where the first aggregate call of a grouped plan's expression
+        /// `id` starts (groupify turned it into a grouped column that keeps
+        /// the call's name), or null.
+        fn groupedAggregateStart(context: *const Context, p: *const Plan, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            if (n.kind == .column and n.relation == group_relation and n.column >= p.key_count and n.name.len != 0) return identStart(n.name);
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery) return null;
+            if (groupedAggregateStart(context, p, n.a)) |found| return found;
+            if (groupedAggregateStart(context, p, n.c)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (groupedAggregateStart(context, p, item)) |found| return found;
+                return null;
+            }
+            return groupedAggregateStart(context, p, n.b);
         }
 
         /// checkWellFormedRecursion's clause checks on a recursive UNION
@@ -17367,6 +17601,12 @@ pub fn Binder(comptime config: types.Config) type {
                         };
                     }
                     if (common == .unknown) common = .text;
+                    // get_sort_group_operators: the mark type needs an
+                    // equality operator too (42883).
+                    switch (common) {
+                        .json, .point, .box, .xml => return fail(context, error.UndefinedFunction).message("could not identify an equality operator for type {s}", .{typeDisplayName(common)}).raise(),
+                        else => {},
+                    }
                     for (marks) |mark| if (context.node(mark).ty == .unknown) try coerce(context, mark, common);
                     for (marks, 0..) |mark, index| {
                         const typed = if (context.node(mark).ty != common and !(value.integral(context.node(mark).ty) and value.integral(common))) try convert(context, mark, common, -1, .implicit) else mark;
@@ -17718,11 +17958,42 @@ pub fn Binder(comptime config: types.Config) type {
             if (types.unorderable(ty)) return error.UndefinedFunction;
         }
 
+        /// Marks every WITH RECURSIVE query whose recursive term is binding
+        /// (or already marked) with `part` while a set operation's branch
+        /// binds; returns how many entries `saved` holds.
+        fn markRecursion(plans: anytype, part: ?RecursionPart, saved: *[config.ctes]RecursionPart) usize {
+            const wanted = part orelse return 0;
+            const count = plans.cte_len;
+            for (plans.ctes[0..count], 0..) |*def, index| {
+                saved[index] = def.binding;
+                if (def.binding == .recursive or def.binding == .intersect or def.binding == .except) def.binding = wanted;
+            }
+            return count;
+        }
+
+        fn restoreRecursion(plans: anytype, saved: *const [config.ctes]RecursionPart, count: usize) void {
+            for (plans.ctes[0..count], saved[0..count]) |*def, part| def.binding = part;
+        }
+
         fn bindSetOp(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
             const id = try newPlan(context);
-            const left = try bindPlan(context, q.left, parent, env, true);
-            const right = try bindPlan(context, q.right, parent, env, true);
+            // checkWellFormedSelectStmt: a recursive reference below
+            // INTERSECT ALL, EXCEPT ALL or EXCEPT's right side is 42P19.
+            const left_part: ?RecursionPart = if (q.set_all and q.set_op == .intersect) .intersect else if (q.set_all and q.set_op == .except) .except else null;
+            const right_part: ?RecursionPart = if (q.set_op == .except) .except else left_part;
+            const left = left: {
+                var saved: [config.ctes]RecursionPart = undefined;
+                const marked = markRecursion(plans, left_part, &saved);
+                defer restoreRecursion(plans, &saved, marked);
+                break :left try bindPlan(context, q.left, parent, env, true);
+            };
+            const right = right: {
+                var saved: [config.ctes]RecursionPart = undefined;
+                const marked = markRecursion(plans, right_part, &saved);
+                defer restoreRecursion(plans, &saved, marked);
+                break :right try bindPlan(context, q.right, parent, env, true);
+            };
             const l = &plans.items[left];
             const r = &plans.items[right];
             if (l.count != r.count) return error.Syntax;
@@ -19644,6 +19915,7 @@ pub fn Binder(comptime config: types.Config) type {
             } else {
                 var from_context = context.*;
                 from_context.table_function = item.function;
+                if (item.column_aliases != none and context.node(item.column_aliases).boolean) from_context.record_columns = item.column_aliases;
                 try typeExpr(&from_context, &inner, item.function);
                 // pg_get_sequence_data: its OUT parameters are the columns.
                 if (call.func == .builtin_volatile and FB.of(call) == .pg_get_sequence_data) return bindSequenceDataFrom(context, id, item);
@@ -19867,11 +20139,46 @@ pub fn Binder(comptime config: types.Config) type {
         /// the OUT / TABLE parameters (named after them), else one column
         /// named after the function (or the table alias); ORDINALITY adds
         /// a bigint column.
+        /// addRangeTableEntryForFunction's 42601 for a record result
+        /// without a column definition list.
+        noinline fn coldefsRequired(context: *const Context, name: ast.Ident) Error {
+            return failAt(context, error.Syntax, identStart(name)).message("a column definition list is required for functions returning \"record\"", .{}).raise();
+        }
+
+        /// A SQL function returning record (no OUT parameters) in FROM.
+        fn anonymousRecordCall(context: *const Context, call: u16) bool {
+            if (call == none or context.node(call).func != .routine) return false;
+            const routines = context.routines orelse return false;
+            const routine = &routines.routines[@intCast(context.node(call).integer)];
+            return routine.out_count == 0 and routine.return_oid == routine_catalog.record_oid;
+        }
+
         fn bindRoutineFrom(context: *const Context, id: u16, item: *const Ast.FromItem, routine: *const RC.Routine, name: V.Name) Error!u16 {
             const p = &plansOf(context).items[id];
             p.function = item.function;
             p.series = .routine;
             p.ordinality = item.ordinality;
+            if (routine.out_count == 0 and routine.return_oid == routine_catalog.record_oid) {
+                // The column definition list is the result row (an
+                // inlined body converted to it; bindInlineBody).
+                if (item.column_aliases == none or !context.node(item.column_aliases).boolean) return coldefsRequired(context, context.node(item.function).name);
+                if (context.node(item.function).c == none) return error.UnsupportedStatement;
+                var alias = item.column_aliases;
+                var column: usize = 0;
+                while (alias != none) : ({
+                    alias = context.node(alias).next;
+                    column += 1;
+                }) {
+                    const definition = context.node(alias);
+                    if (!definition.boolean or definition.star) return error.UnsupportedStatement;
+                    try roomColumns(context, p, column + @intFromBool(item.ordinality) + 1);
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = definition.cast_type, .typmod = definition.typmod, .constant = true });
+                    p.tys[column] = definition.cast_type;
+                    p.typmods[column] = definition.typmod;
+                    p.names[column] = toName(context, definition.name);
+                }
+                p.count = column;
+            } else
             // A composite result (no OUT parameters) is one column per field
             // (B11 wave 6, records lane).
             if (routine.out_count == 0 and compositeOid(context, routine.return_oid)) {
@@ -20010,7 +20317,7 @@ pub fn Binder(comptime config: types.Config) type {
             while (alias != none) : (alias = context.node(alias).next) {
                 // A column definition list belongs to functions returning
                 // record only (B11 wave 7: bindTableFunction consumed it).
-                if (context.node(alias).boolean and p.series != .json_set) return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
+                if (context.node(alias).boolean and p.series != .json_set and !(p.series == .routine and anonymousRecordCall(context, p.function))) return fail(context, error.Syntax).message("a column definition list is only allowed for functions returning \"record\"", .{}).raise();
                 if (column == p.count) return tooManyColumnAliases(context, item, p.count);
                 p.names[column] = toName(context, context.node(alias).name);
                 column += 1;
@@ -20030,6 +20337,8 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidColumnReference).message("{s} function has {d} columns available but {d} columns specified", .{ if (call.func == .json_table) "JSON_TABLE" else "XMLTABLE", available, given }).raise();
             }
             const name = toName(context, item.alias orelse item.name);
+            // An aliased join (transformFromClauseItem's JoinExpr check).
+            if (item.join_alias) return fail(context, error.InvalidColumnReference).message("join expression \"{s}\" has {d} columns available but {d} columns specified", .{ name.slice(), available, given }).raise();
             return fail(context, error.InvalidColumnReference).message("table \"{s}\" has {d} columns available but {d} columns specified", .{ name.slice(), available, given }).raise();
         }
 
@@ -20739,7 +21048,11 @@ pub fn Binder(comptime config: types.Config) type {
                     rel.name = literalName(@tagName(view));
                     source.view = view;
                 } else {
-                    const found = try resolveRelation(context, item.schema, item.name);
+                    const found = lookupRelation(context, item.schema, item.name) catch |err| {
+                        if (err != error.TableNotFound) return err;
+                        if (item.schema == null and futureCte(context, env, item.name)) return futureCteMissing(context, item.name);
+                        return relationMissing(context, item.schema, item.name);
+                    };
                     if (found.kind == 'S') {
                         if (context.dialect != .postgres) return error.TableNotFound;
                         rel.view = .sequence_state;
@@ -21098,6 +21411,11 @@ pub fn Binder(comptime config: types.Config) type {
                 const wanted = toName(context, lock.names[entry]);
                 const strength = lock.name_strength[entry];
                 const found = for (scope.rels[0..scope.rel_count], 0..) |*rel, index| {
+                    // A join's USING alias or a join alias names a join
+                    // (transformLockingClause's RTE_JOIN case, 0A000).
+                    const join_named = (rel.using_alias.len != 0 and types.same(toName(context, rel.using_alias).slice(), wanted.slice())) or
+                        (rel.join_query != none and types.same(rel.name.slice(), wanted.slice()));
+                    if (join_named) return failAt(context, error.UnsupportedStatement, identStart(lock.names[entry])).message("{s} cannot be applied to a join", .{ast.lockWords(strength)}).raise();
                     if (types.same(rel.name.slice(), wanted.slice())) break index;
                 } else null;
                 const index = found orelse return failAt(context, error.TableNotFound, identStart(lock.names[entry])).message("relation \"{s}\" in {s} clause not found in FROM clause", .{ wanted.slice(), ast.lockWords(strength) }).raise();
@@ -22565,6 +22883,12 @@ pub fn Binder(comptime config: types.Config) type {
                     bound.* = .{ .insert = .{ .table = index, .count = count, .rows = insert.rows, .row_count = insert.row_count, .replace = insert.replace } };
                     const out = &bound.insert;
                     for (0..count) |position| out.mapping[position] = @intCast(mapping[position]);
+                    // `WITH ... INSERT ... VALUES`: the WITH queries are
+                    // visible to the rows, ON CONFLICT and RETURNING (an
+                    // INSERT ... SELECT's query carries them itself).
+                    var with_env: CteEnv = .{};
+                    var with_context = context.*;
+                    if (insert.with != none and context.plans != null) with_context.dml_ctes = try bindDmlWith(context, insert.with, &with_env);
                     switch (insert.source) {
                         .values => if (try singleRowSets(context, insert)) |block| {
                             // transformInsertStmt: a single VALUES row is a
@@ -22572,21 +22896,24 @@ pub fn Binder(comptime config: types.Config) type {
                             // (EXPR_KIND_VALUES_SINGLE).
                             out.rows = none;
                             out.row_count = 0;
-                            try bindInsertQuery(context, entry, block, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets);
-                        } else try bindValues(context, entry, out, insert.overriding, context.pool.namesOf(insert.columns), &targets),
+                            try bindInsertQuery(&with_context, entry, block, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets);
+                        } else try bindValues(&with_context, entry, out, insert.overriding, context.pool.namesOf(insert.columns), &targets),
                         .query => try bindInsertQuery(context, entry, insert.query, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets),
                         .default_values => if (insert.explicit_columns) return error.Syntax,
                     }
                     const needed = insertedDefaults(context, out);
                     try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                     try bindChecks(context, index, entry, &out.checks);
+                    var unmatched = false;
                     if (insert.conflict) |*conflict| {
                         // A partitioned table's arbiter maps to the routed
                         // partition's key (Database.partitionArbiter).
-                        try bindConflict(context, index, entry, insert.alias, conflict, &out.conflict);
+                        try bindConflict(&with_context, index, entry, insert.alias, conflict, &out.conflict, &unmatched);
                     }
                     if (insert.returning.output and insert.conflict != null) return error.UnsupportedStatement;
-                    out.returning = try bindReturning(context, index, &insert.returning, insert.alias, .insert, null);
+                    if (insert.conflict) |*conflict| with_context.excluded_hidden = conflict.action == .update;
+                    out.returning = try bindReturning(&with_context, index, &insert.returning, insert.alias, .insert, null);
+                    if (unmatched) return noArbiter(context);
                     return;
                 },
                 .select => {

@@ -1876,6 +1876,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// `ON CONFLICT (target) WHERE index_predicate` (B11 wave 7,
             /// functions lane): infers a partial unique index it implies.
             index_where: u16 = none,
+            /// Offset of ON CONFLICT's ON (error positions).
+            at: u32 = 0,
         };
 
         pub const Insert = struct {

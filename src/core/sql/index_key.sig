@@ -101,6 +101,9 @@ pub fn Keys(comptime config: types.Config) type {
             substring,
             /// btrim (`arg` 0), ltrim (1), rtrim (2) of the characters on top.
             trim_set,
+            /// [NOT] [I]LIKE of the top two values in a predicate: `arg`
+            /// bit 0 NOT, bit 1 ILIKE (no ESCAPE).
+            like,
         };
 
         pub const Op = struct {
@@ -251,6 +254,25 @@ pub fn Keys(comptime config: types.Config) type {
                         } else if (left == .null_value or right == .null_value) {
                             stack[top - 1] = .null_value;
                         } else stack[top - 1] = .{ .boolean = !decisive };
+                    },
+                    .like => {
+                        top -= 1;
+                        const left = &stack[top - 1];
+                        const right = &stack[top];
+                        if (left.* == .null_value or right.* == .null_value) {
+                            left.* = .null_value;
+                        } else {
+                            const input = switch (left.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => left.text.slice(),
+                            };
+                            const pattern = switch (right.*) {
+                                .bpchar => |*text| text.slice(),
+                                else => right.text.slice(),
+                            };
+                            const matched = try expr.like(input, pattern, op.arg & 2 != 0);
+                            left.* = .{ .boolean = matched != (op.arg & 1 != 0) };
+                        }
                     },
                     .compare => {
                         top -= 1;
@@ -498,6 +520,17 @@ pub fn Keys(comptime config: types.Config) type {
                         if (pool.nodes[n.a].kind == .row_constructor or pool.nodes[n.a].ty == .record) return false;
                         if (!self.emit(pool, source, n.a, depth, nesting + 1)) return false;
                         return self.push(.{ .tag = .is_null, .arg = @intFromBool(n.test_kind == .is_not_null) });
+                    },
+                    // `text [NOT] [I]LIKE pattern` in a predicate (no ESCAPE).
+                    .like => {
+                        if (!self.predicate or n.op == .regex_match or n.c != none) return false;
+                        for ([_]u16{ n.a, n.b }) |side| {
+                            const ty = pool.nodes[side].ty;
+                            if (ty != .text and ty != .varchar and !(side == n.b and ty == .unknown)) return false;
+                        }
+                        if (!self.emit(pool, source, n.a, depth, nesting + 1) or !self.emit(pool, source, n.b, depth, nesting + 1)) return false;
+                        depth.* -= 1;
+                        return self.push(.{ .tag = .like, .arg = @as(u16, @intFromBool(n.negated)) | @as(u16, @intFromBool(n.insensitive)) << 1, .ty = .boolean });
                     },
                     .not_op => {
                         if (!self.predicate or pool.nodes[n.a].ty != .boolean) return false;

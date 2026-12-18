@@ -1317,7 +1317,9 @@ pub fn Routines(comptime config: types.Config) type {
             }
             if (outputs == 0) {
                 // RETURNS record needs OUT parameters (or a column list).
-                if (out.record) return error.UnsupportedStatement;
+                // A SQL function's record result takes its shape from
+                // the call's column definition list.
+                if (out.record and out.language != 0) return error.UnsupportedStatement;
                 if (!out.returns) return error.InvalidFunctionDefinition;
                 return;
             }
@@ -1980,7 +1982,7 @@ pub fn Routines(comptime config: types.Config) type {
                         if (cursor.current.kind == .string) {
                             var buffer: [64]u8 = undefined;
                             const len = try cursor.string(&buffer);
-                            if (types.same(buffer[0..len], "any")) {
+                            if (types.keyword(buffer[0..len], "any")) {
                                 out.basetype = .{ .oid = any_oid };
                             } else return error.UnsupportedStatement;
                         } else out.basetype = try aggregateType(cursor, pool);

@@ -6599,6 +6599,9 @@ pub fn Database(comptime config: Config) type {
                     if (update.returning.output) try self.validateTsqlOutput(update.table, .update, snap);
                     try self.ssiRead(slot, update.table);
                     try self.lockSources(slot);
+                    // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE:
+                    // the WITH entries run first, as for INSERT.
+                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
                     // Rule actions run before the original (B11 wave 4).
                     const actions = try self.ruleEnter(update.table, '2', snap);
                     defer if (actions) self.ruleLeave();
@@ -6619,6 +6622,7 @@ pub fn Database(comptime config: Config) type {
                     if (delete.returning.output) try self.validateTsqlOutput(delete.table, .delete, snap);
                     try self.ssiRead(slot, delete.table);
                     try self.lockSources(slot);
+                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
                     const actions = try self.ruleEnter(delete.table, '4', snap);
                     defer if (actions) self.ruleLeave();
                     const delete_returns = delete.returning.count != 0 and self.ruleKind(delete.table, '4', snap) == .everything and self.ruleReturns(delete.table, '4', snap);
@@ -40666,6 +40670,9 @@ pub fn Database(comptime config: Config) type {
             // The final statement returns one column of the result type
             // (an assignment-coercible one).
             const result = final_type orelse return self.returnMismatch(definition, final_statement, .{});
+            // RETURNS record without OUT parameters: any row (the call's
+            // column definition list is checked against it).
+            if (definition.return_oid == tg.record_oid and definition.out_count == 0) return;
             // A composite result: one record column, or one column per
             // field, each assignment-coercible (composite lane).
             if (self.typeOfOid(definition.return_oid) == .record and !(final_count == 1 and result == .record)) {
