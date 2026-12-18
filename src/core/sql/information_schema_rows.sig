@@ -1221,11 +1221,8 @@ pub fn Rows(comptime config: types.Config) type {
                             if (c.kind != .domain_constraint or c.target != o.oid or !O.visible(c, self.snap)) continue;
                             if (c.flags & CO.domain_constraint_not_null != 0) continue;
                             var clause: [O.text_capacity + 2]u8 = undefined;
-                            const expression = c.textSlice();
-                            clause[0] = '(';
-                            @memcpy(clause[1..][0..expression.len], expression);
-                            clause[expression.len + 1] = ')';
-                            try self.checkRow(self.namespaceName(o.target), c.name.slice(), clause[0 .. expression.len + 2]);
+                            const length = try @typeInfo(Db).pointer.child.domainCheckClause(c.textSlice(), &clause);
+                            try self.checkRow(self.namespaceName(o.target), c.name.slice(), clause[0..length]);
                         }
                     }
                     for (self.relations) |found| {

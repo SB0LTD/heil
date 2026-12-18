@@ -6574,8 +6574,10 @@ pub fn Database(comptime config: Config) type {
                     try self.createSequence(slot, create.namespace, create.name, create.spec, create.ownership.table, @intCast(create.ownership.column), false, snap);
                     break :blk 0;
                 },
-                .drop_sequence => |index| blk: {
+                .drop_sequence => |drop| blk: {
+                    const index = drop.slot;
                     if (self.seqs[index].owner != 0) return self.ownedSequenceDrop(index, snap);
+                    if (!drop.cascade) try self.sequenceDefaultDependents(index, snap);
                     try self.dropSequence(slot, index, snap);
                     break :blk 0;
                 },
@@ -14887,8 +14889,15 @@ pub fn Database(comptime config: Config) type {
 
         /// Binds a domain DEFAULT expression, assigned to its value type.
         noinline fn domainDefaultNode(self: *Self, text: []const u8, domain: *const CO.Domain, snap: Snapshot) Error!u16 {
+            return self.domainDefaultNodeAt(text, 0, text.len, domain, snap);
+        }
+
+        /// domainDefaultNode of the DEFAULT at source[start..end] (CREATE
+        /// DOMAIN's statement: error positions point into it).
+        noinline fn domainDefaultNodeAt(self: *Self, source: []const u8, start: usize, end: usize, domain: *const CO.Domain, snap: Snapshot) Error!u16 {
             const pool = self.workspace.pool();
-            const id = try P.parseExpression(text, pool);
+            const id = try P.parseExpressionAt(source, start, end, pool);
+            const text = source[0..end];
             var context = self.bindContext(text, .standard, snap);
             context.variables = null;
             const column: V.Column = .{ .data_type = types.dataTypeOf(domain.base), .typmod = domain.typmod };
@@ -15183,7 +15192,8 @@ pub fn Database(comptime config: Config) type {
             if (definition.default != null) {
                 const low = poolMark(pool);
                 defer poolRestore(pool, low);
-                _ = try self.domainDefaultNode(default_text, &object.domain, snap);
+                const span = definition.default.?;
+                _ = try self.domainDefaultNodeAt(source, span.start, span.start + span.len, &object.domain, snap);
             }
             // Constraint names in declaration order: a given name taken by
             // an earlier one is 42710; generated ones avoid every
@@ -15230,6 +15240,41 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// Whether row type `from` has a field of domain `oid` (or of a
+        /// domain over it), directly or in a nested row type.
+        fn rowTypeHoldsDomain(self: *const Self, from: u32, oid: u32, snap: Snapshot) Error!bool {
+            var queue: [32]u32 = undefined;
+            var count: usize = 1;
+            var next: usize = 0;
+            queue[0] = from;
+            while (next < count) : (next += 1) {
+                var fields: row_types.Fields(V.Column) = undefined;
+                if (self.rowTypeTable(queue[next], snap)) |table_slot| {
+                    const table = &self.tables[table_slot];
+                    fields = .ofColumns(table.columns[0..table.column_count]);
+                } else if (self.catalog_objects.byOid(.composite_type, queue[next], snap)) |index| {
+                    fields = .ofBytes(self.catalog_objects.items[index].compositeFields().bytes);
+                } else continue;
+                while (fields.next()) |field| {
+                    var array = false;
+                    if (field.domain != 0 and try self.domainColumnOf(field.domain, oid, snap, &array)) return true;
+                    if (try self.domainColumnOf(field.oid, oid, snap, &array)) return true;
+                    var nested: u32 = if (field.oid == types.record_array_oid and field.typmod > 0) @intCast(field.typmod) else field.oid;
+                    // A domain over a row type leads to the row type.
+                    if (field.domain != 0) if (self.catalog_objects.byOid(.domain, field.domain, snap)) |index| {
+                        const base = &self.catalog_objects.items[index].domain;
+                        if (base.base == .record and base.typmod > 0) nested = @intCast(base.typmod);
+                    };
+                    if (types.typeFromOid(nested) != null) continue;
+                    if (std.mem.indexOfScalar(u32, queue[0..count], nested) != null) continue;
+                    if (count == queue.len) return error.StatementTooComplex;
+                    queue[count] = nested;
+                    count += 1;
+                }
+            }
+            return false;
+        }
+
         /// ALTER DOMAIN ADD / SET NOT NULL / VALIDATE: every stored value of
         /// domain `oid` (in a column of it, of a domain over it, or of an
         /// array of one) must satisfy the new constraint: CHECK `text`
@@ -15246,7 +15291,12 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S' or found.slot != index) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     var array = false;
-                    if (try self.domainColumnOf(column.domain, oid, latest, &array) and array) return error.UnsupportedStatement;
+                    const nested = (column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod > 0 and
+                        try self.rowTypeHoldsDomain(@intCast(column.typmod), oid, latest);
+                    if (nested or (try self.domainColumnOf(column.domain, oid, latest, &array) and array)) {
+                        const domain_name = if (self.catalog_objects.byOid(.domain, oid, latest)) |at| self.catalog_objects.items[at].name.slice() else "";
+                        return self.raiseWith(error.UnsupportedStatement).message("cannot alter type \"{s}\" because column \"{s}.{s}\" uses it", .{ domain_name, table.name.slice(), column.name.slice() }).raise();
+                    }
                 }
             }
             for (self.tables[0..], 0..) |*table, index| {
@@ -21677,7 +21727,8 @@ pub fn Database(comptime config: Config) type {
                 // was checked at bind time; DROP needs the sequence's or
                 // the schema's owner, ALTER the sequence's.
                 .create_sequence => if (self.dialect != .postgres) return error.InsufficientPrivilege,
-                .drop_sequence => |seq_slot| {
+                .drop_sequence => |drop| {
+                    const seq_slot = drop.slot;
                     if (!self.ownsSequence(seq_slot, snap) and !self.ownsNamespace(self.seqs[seq_slot].namespace, snap)) return self.denied("must be owner of sequence {s}", .{self.seqs[seq_slot].name.slice()});
                 },
                 .alter_sequence => |*alter| if (!self.ownsSequence(alter.slot, snap)) return self.denied("must be owner of sequence {s}", .{self.seqs[alter.slot].name.slice()}),
@@ -22951,7 +23002,8 @@ pub fn Database(comptime config: Config) type {
                 .function_arguments, .function_identity_arguments, .function_result, .function_sqlbody, .function_definition => return self.functionCatalogText(kind, object, snap, out),
                 .function_arg_default => return self.functionArgDefault(object, sub, snap, out),
                 .role_name => self.catalog_objects.roleName(object, snap) orelse return null,
-                .description => self.catalog_objects.description(object, classoid, sub, snap) orelse return null,
+                .description => self.catalog_objects.description(object, classoid, sub, snap) orelse
+                    (if (sub == 0) catalog_module.builtinDescription(object, classoid) else null) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
                 .domain_base_type => return self.domainBaseType(object, snap, out),
@@ -23959,24 +24011,47 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// The operator whose implementation function is `oid` (the
+        /// pg_proc rows procOperatorRows lists).
+        fn operatorFunction(oid: u32) ?*const operator_catalog.Operator {
+            for (&operator_catalog.functions) |*op| if (op.function_oid == oid) return op;
+            return null;
+        }
+
         fn functionCatalogText(self: *const Self, kind: value_module.CatalogText, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
-            // All supported SQL-language bodies use quoted source text;
-            // none has a SQL-standard BEGIN ATOMIC expression tree.
-            if (kind == .function_sqlbody) return null;
+            // pg_get_function_sqlbody: a RETURN / BEGIN ATOMIC body.
+            if (kind == .function_sqlbody) {
+                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                    if (!routine.live or routine.oid != oid or !routine.stamp.visible(snap)) continue;
+                    if (routine.sql_form == 0) return null;
+                    return self.routineSqlBody(routine, out);
+                }
+                return null;
+            }
             var args: []const u32 = &.{};
             var names: []const Name = &.{};
             var result: u32 = 0;
             // A built-in's OUT parameters and parameter names (pg_proc).
             var outs: []const u32 = &.{};
             var parameter_names: []const []const u8 = &.{};
+            var operator_args: [2]u32 = undefined;
+            var retset = false;
             for (catalog_module.builtin_callbacks) |callback| {
                 if (callback.oid != oid) continue;
                 if (kind == .function_definition) return null;
                 args = callback.args;
                 result = callback.result;
+                retset = callback.retset;
                 outs = callback.outs;
                 parameter_names = callback.names;
                 break;
+            } else if (operatorFunction(oid)) |op| {
+                // An operator's implementation function (int4pl ...): its
+                // pg_proc row lists the operator's operand types.
+                if (kind == .function_definition) return null;
+                operator_args = .{ op.left, op.right };
+                args = if (op.left == 0) operator_args[1..2] else operator_args[0..2];
+                result = op.result;
             } else for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                 if (!routine.live or routine.oid != oid or !routine.stamp.visible(snap)) continue;
                 if (kind == .function_result and routine.kind == 'p') return null;
@@ -23984,6 +24059,7 @@ pub fn Database(comptime config: Config) type {
             } else return null;
             var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             if (kind == .function_result) {
+                if (retset) writer.add("SETOF ");
                 writer.add(try functionTypeName(result));
             } else {
                 for (args, 0..) |argument, index| {
@@ -24060,6 +24136,15 @@ pub fn Database(comptime config: Config) type {
                         writer.literal(entry[eq + 1 ..]);
                         writer.add("\n");
                     }
+                    // print_function_sqlbody for a RETURN / BEGIN ATOMIC body.
+                    if (routine.sql_form != 0 and !writer.shortened) {
+                        if (try self.routineSqlBody(routine, out[writer.len..])) |length| {
+                            writer.len += length;
+                            writer.add("\n");
+                            if (writer.shortened) return error.TextCapacity;
+                            return writer.len;
+                        }
+                    }
                     writer.add("AS ");
                     const source_text = routine.body.slice();
                     const tag = if (procedure) "$procedure" else "$function";
@@ -24080,6 +24165,70 @@ pub fn Database(comptime config: Config) type {
             }
             if (writer.shortened) return error.TextCapacity;
             return writer.len;
+        }
+
+        /// print_function_sqlbody: a RETURN body as `RETURN expr`, a BEGIN
+        /// ATOMIC body with each statement on its own line (PRETTYFLAG_INDENT,
+        /// start indent 1) and `;` after it. Parameters print by name. Null
+        /// when a statement is outside the deparser's subset (the caller
+        /// keeps the source text).
+        fn routineSqlBody(self: *const Self, routine: *const RC.Routine, out: []u8) Error!?usize {
+            const scope = self.writerScope();
+            const pool = scope.pool;
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const env = deparseEnv(&scope);
+            var names: [config.routine_args][]const u8 = undefined;
+            for (0..routine.arg_count) |index| names[index] = routine.arg_names[index].slice();
+            const body_fn: RU.Function = .{ .name = routine.name.slice(), .arg_names = names[0..routine.arg_count], .arg_types = routine.arg_oids[0..routine.arg_count] };
+            const source = routine.body.slice();
+            var text: ruleutils_module.Out = .{ .buf = out };
+            if (routine.sql_form == 1) {
+                const root = P.parseQueryAt(source, 0, source.len, pool) catch return null;
+                RU.functionStatement(&env, pool, source, root, &body_fn, true, false, &text) catch |err| {
+                    if (err == error.TextCapacity) return err;
+                    return null;
+                };
+                return text.len;
+            }
+            try text.add("BEGIN ATOMIC\n");
+            // The statements end at each `;` outside parentheses.
+            var ends: [64]usize = undefined;
+            var count: usize = 0;
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            var pending = false;
+            while (true) {
+                const token = tokens.next() catch return null;
+                if (token.kind == .end) break;
+                if (token.kind == .symbol and token.symbol == .lparen) depth += 1;
+                if (token.kind == .symbol and token.symbol == .rparen and depth > 0) depth -= 1;
+                if (token.kind == .symbol and token.symbol == .semicolon and depth == 0) {
+                    if (!pending) continue;
+                    if (count == ends.len) return null;
+                    ends[count] = token.start;
+                    count += 1;
+                    pending = false;
+                } else pending = true;
+            }
+            if (pending) {
+                if (count == ends.len) return null;
+                ends[count] = source.len;
+                count += 1;
+            }
+            var start: usize = 0;
+            for (ends[0..count], 0..) |end, index| {
+                const root = P.parseQueryAt(source, start, end, pool) catch return null;
+                const is_return = routine.sql_form == 3 and index + 1 == count;
+                RU.functionStatement(&env, pool, source, root, &body_fn, is_return, true, &text) catch |err| {
+                    if (err == error.TextCapacity) return err;
+                    return null;
+                };
+                try text.add(";\n");
+                start = end + 1;
+            }
+            try text.add("END");
+            return text.len;
         }
 
         /// print_function_arguments of an aggregate (round 2): `*` is not
@@ -24267,6 +24416,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_statistic_ext => try self.objectRowsPgStatisticExt(snapshot, view, sink),
                 .pg_extension => try self.objectRowsPgExtension(snapshot, view, sink),
                 .pg_tables => try self.objectRowsPgTables(snapshot, view, sink),
+                .pg_sequences => try self.objectRowsPgSequences(snapshot, sink),
                 else => {},
             }
         }
@@ -24467,6 +24617,11 @@ pub fn Database(comptime config: Config) type {
                 const text = try sinkTextCell(sink, o.textSlice());
                 if (shared) try sink.add(&.{ intCell(o.target), intCell(o.grantee), text }) else try sink.add(&.{ intCell(o.target), intCell(o.grantee), intCell(o.sub), text });
             };
+            // initdb's descriptions of built-in objects a comment has not replaced.
+            if (view == .pg_description) for (catalog_module.builtin_descriptions) |row| {
+                if (self.catalog_objects.description(row.objoid, row.classoid, 0, snapshot) != null) continue;
+                try sink.add(&.{ intCell(row.objoid), intCell(row.classoid), intCell(0), try sinkTextCell(sink, row.text) });
+            };
         }
 
         /// .pg_foreign_data_wrapper rows (split out of catalogObjectRows: in Debug every
@@ -24619,6 +24774,24 @@ pub fn Database(comptime config: Config) type {
         }
 
 
+        /// pg_sequences (system_views.sql): every sequence but other
+        /// sessions' temporary ones; last_value is pg_sequence_last_value
+        /// (NULL before the first nextval or without SELECT / USAGE).
+        noinline fn objectRowsPgSequences(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snapshot, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind != 'S') continue;
+                const seq = &self.seqs[found.slot];
+                if (self.otherTempNamespace(seq.namespace)) continue;
+                const owner_name = self.catalog_objects.roleName(self.sequenceOwner(found.slot, snapshot), snapshot) orelse "";
+                const readable = self.sequencePrivileges(found.slot, self.session.role, snapshot) & (CO.priv_select | CO.priv_usage) != 0;
+                const last: Cell = if (readable and seq.is_called) intCell(seq.last_value) else .null_value;
+                try sink.add(&.{ nameCell(self.namespaceName(seq.namespace)), nameCell(seq.name.slice()), nameCell(owner_name), .{ .regtype = seq.spec.type_oid },
+                    intCell(seq.spec.start), intCell(seq.spec.min), intCell(seq.spec.max), intCell(seq.spec.increment), boolCell(seq.spec.cycle), intCell(seq.spec.cache), last });
+            }
+        }
+
         /// Object text as a cell (54000 TextCapacity past Config.text_bytes).
         fn objectTextCell(bytes: []const u8) Error!Cell {
             if (bytes.len > config.text_bytes) return error.TextCapacity;
@@ -24733,6 +24906,28 @@ pub fn Database(comptime config: Config) type {
                     .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise(),
                 else => error.DependentObjects,
             };
+        }
+
+        /// DROP SEQUENCE without CASCADE of a sequence a column default's
+        /// literal nextval depends on (reportDependentObjects, 2BP01).
+        noinline fn sequenceDefaultDependents(self: *Self, index: usize, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return;
+            const seq = &self.seqs[index];
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            const pool: *A.Pool = @constCast(self.workspace.pool());
+            for (visible[0..count]) |relation| {
+                if (relation.kind == 'S') continue;
+                const table = &self.tables[relation.slot];
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default) continue;
+                    const named = self.defaultSequence(pool, column, snap) orelse continue;
+                    if (named != seq) continue;
+                    return self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because other objects depend on it", .{seq.name.slice()})
+                        .detail("default value for column {s} of table {s} depends on sequence {s}", .{ column.name.slice(), table.name.slice(), seq.name.slice() })
+                        .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
+            }
         }
 
         fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: S.ColumnNumber, serial: bool, snap: Snapshot) Error!void {
@@ -26592,6 +26787,10 @@ pub fn Database(comptime config: Config) type {
                 null;
             const offset = if (separator) |dot| dot + 1 else 0;
             const name = namespaceIdentifier(std.mem.trim(u8, raw[offset..], whitespace)) catch return null;
+            // An unqualified name finds the session's temporary schema first.
+            if (schema == null) if (self.ownTempNamespace() != 0) if (self.catalog.findIn(self.ownTempNamespace(), name.slice(), snapshot)) |found| {
+                return if (found.kind == 'S') &self.seqs[found.slot] else null;
+            };
             const namespace = namespaceFor(&self.catalog, if (schema) |qualifier| qualifier.slice() else null, snapshot) orelse return null;
             const found = self.catalog.findIn(namespace, name.slice(), snapshot) orelse return null;
             return if (found.kind == 'S') &self.seqs[found.slot] else null;
@@ -27059,7 +27258,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
                 .pg_db_role_setting, .pg_description, .pg_shdescription,
                 .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel,
-                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping,
+                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping, .pg_sequences,
                 => self.catalogObjectRows(session_values, snapshot, view, sink),
                 .pg_available_extensions => self.objectRowsAvailableExtensions(snapshot, sink),
                 else => self.fillSchemaViewRows(session_values, snapshot, pool, view, sink),
@@ -28718,8 +28917,49 @@ pub fn Database(comptime config: Config) type {
             return not_null_oid_base | (relative << 8) | @as(u32, @intCast(attnum));
         }
 
+        /// A domain CHECK's expression as ruleutils prints it: in
+        /// parentheses, the VALUE placeholder (CoerceToDomainValue) spelled
+        /// in capitals. The stored text is the constraint's own.
+        pub fn domainCheckClause(expression: []const u8, out: []u8) Error!usize {
+            if (expression.len + 2 > out.len) return error.TextCapacity;
+            out[0] = '(';
+            @memcpy(out[1..][0..expression.len], expression);
+            out[expression.len + 1] = ')';
+            var tokens: lexer.Tokenizer = .{ .source = expression, .text_limit = std.math.maxInt(usize) };
+            while (true) {
+                const token = tokens.next() catch break;
+                if (token.kind == .end) break;
+                if (token.kind != .word or !types.same(token.raw(expression), "value")) continue;
+                // `x.value` names a field or column, not the placeholder.
+                if (token.start > 0 and expression[token.start - 1] == '.') continue;
+                @memcpy(out[1 + token.start ..][0..5], "VALUE");
+            }
+            return expression.len + 2;
+        }
+
+        /// pg_get_constraintdef of a domain constraint: NOT NULL, or its
+        /// CHECK (with NOT VALID until validated).
+        fn domainConstraintDefinition(self: *const Self, oid: u32, out: []u8) Error!?usize {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .domain_constraint or o.oid != oid or !O.visible(o, self.seq_snap)) continue;
+                var text: CatalogTextWriter = .{ .out = out };
+                if (o.flags & CO.domain_constraint_not_null != 0) {
+                    text.add("NOT NULL");
+                } else {
+                    text.add("CHECK ");
+                    if (text.shortened) return error.TextCapacity;
+                    text.len += try domainCheckClause(o.textSlice(), out[text.len..]);
+                }
+                if (o.flags & CO.domain_constraint_not_valid != 0) text.add(" NOT VALID");
+                if (text.shortened) return error.TextCapacity;
+                return text.len;
+            }
+            return null;
+        }
+
         fn postgresConstraintDefinition(ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            if (try self.domainConstraintDefinition(oid, out)) |length| return length;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
@@ -36258,6 +36498,11 @@ pub fn Database(comptime config: Config) type {
                 if (flag) return self.raiseWith(error.UnsupportedStatement).message("tables declared WITH OIDS are not supported", .{}).raise();
                 return;
             }
+            // find_option's placeholder: a dotted name that is no valid
+            // custom variable name (42602).
+            if (settingKind(name) == null and !callerSetting(name) and std.mem.indexOfScalar(u8, name, '.') != null and !validCustomName(name))
+                return self.raiseWith(error.InvalidName).message("invalid configuration parameter name \"{s}\"", .{name})
+                    .detail("Custom parameter names must be two or more simple identifiers separated by dots.", .{}).raise();
             self.setSettingRaw(slot, local, name, kind, value) catch |err| return self.settingFailure(err, name, value);
         }
 
@@ -39501,8 +39746,20 @@ pub fn Database(comptime config: Config) type {
                 return 0;
             }
             var parsed = try P.parse(text, self.workspace.pool(), .standard);
-            // Transaction control inside a routine statement (0A000).
-            if (parsed == .control) return error.UnsupportedStatement;
+            // SET [LOCAL] runs in a volatile routine (the routine's own SET
+            // clauses restore at exit); other transaction control is 0A000.
+            if (parsed == .control) switch (parsed.control) {
+                .set => |set| {
+                    if (read_only) return error.UnsupportedStatement;
+                    var name: ControlText = .{};
+                    try settingName(text, set.name, &name);
+                    var value: ControlText = .{};
+                    const value_kind = try settingValue(text, set.value, &value);
+                    try self.setSetting(slot, set.local, name.slice(), value_kind, value.slice());
+                    return 0;
+                },
+                else => return error.UnsupportedStatement,
+            };
             if (read_only) switch (parsed) {
                 .select, .query => {},
                 else => return error.UnsupportedStatement,
@@ -40375,7 +40632,7 @@ pub fn Database(comptime config: Config) type {
             // neither arguments nor results are rounded or truncated. A
             // RETURNS SETOF table keeps its columns' (the row type's).
             const keep = definition.rowtype;
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;
@@ -47762,20 +48019,20 @@ pub fn Database(comptime config: Config) type {
                 else .null_value;
                 const base = [13]Cell{
                     intCell(callback.oid), nameCell(callback.name), intCell(catalog_module.catalog_namespace),
-                    .{ .pg_internal_char = 'f' }, intCell(callback.language), .{ .pg_internal_char = callback.volatility },
+                    .{ .pg_internal_char = callback.kind }, intCell(callback.language), .{ .pg_internal_char = callback.volatility },
                     boolCell(callback.strict), intCell(@intCast(callback.args.len)), intCell(callback.result), nameCell(argtypes.slice()),
                     nameCell(callback.source orelse callback.name), intCell(CO.bootstrap_role), acl,
                 };
                 if (callback.outs.len != 0 or callback.names.len != 0) {
-                    try procCallbackParameterRow(sink, &base, callback.args, callback.outs, callback.names);
-                } else try procRow(sink, &base);
+                    try procCallbackParameterRow(sink, &base, callback.args, callback.outs, callback.names, callback.retset);
+                } else try procRowWith(sink, &base, callback.retset, false, .null_value, null);
             }
         }
 
         /// A built-in's row with OUT parameters or parameter names
         /// (pg_get_sequence_data): proallargtypes and proargmodes list the
         /// IN then the OUT parameters, proargnames their names.
-        noinline fn procCallbackParameterRow(sink: *X.RowSink, base: *const [13]Cell, ins: []const u32, outs: []const u32, names: []const []const u8) Error!void {
+        noinline fn procCallbackParameterRow(sink: *X.RowSink, base: *const [13]Cell, ins: []const u32, outs: []const u32, names: []const []const u8, retset: bool) Error!void {
             // Built-in signatures are short (comptime rows, not client data).
             const total = ins.len + outs.len;
             if (total > 8 or names.len > total) return error.ColumnCapacity;
@@ -47797,7 +48054,7 @@ pub fn Database(comptime config: Config) type {
                 parameters.modes = try arrayCell(.pg_internal_char, mode_cells[0..total], &modes);
             }
             if (names.len != 0) parameters.names = try arrayCell(.text, name_cells[0..total], &names_text);
-            return procRowParameters(sink, base, false, false, .null_value, &parameters, 0, false);
+            return procRowParameters(sink, base, retset, false, .null_value, &parameters, 0, false);
         }
 
         /// pg_proc rows of installed extensions' functions (B11 wave 7,
@@ -48243,7 +48500,12 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             var top: P.Parsed = undefined;
-            try P.parseTopInto(source, self.workspace.pool(), .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top);
+            P.parseTopInto(source, self.workspace.pool(), .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top) catch |err| {
+                // A Parse message's syntax error is worded as a simple
+                // query's (raw_parser: "at end of input", its position).
+                if (err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode)) self.syntaxFailure(source);
+                return err;
+            };
             const parsed = &top.command;
             var snap: Snapshot = .{ .csn = self.csn };
             if (slot) |owner| if (self.active(owner)) {

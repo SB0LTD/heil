@@ -205,6 +205,20 @@ pub fn Dml(comptime config: types.Config) type {
             return id == none or ctx.pool.nodes[id].kind == .default_value;
         }
 
+        /// A literal, or a cast or sign of one: a constant the planner folds.
+        fn literalValue(ctx: *const E.Context, id: u16) bool {
+            var at = id;
+            while (at != none) {
+                const n = &ctx.pool.nodes[at];
+                switch (n.kind) {
+                    .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
+                    .cast, .unary => at = n.a,
+                    else => return false,
+                }
+            }
+            return false;
+        }
+
         /// Stored generated columns, computed from the new row after every
         /// other column (PostgreSQL ExecComputeStoredGenerated).
         fn computeGenerated(ctx: *const E.Context, table: *const S.Table, derived: Derived, cells: *E.Row) Error!void {
@@ -232,8 +246,19 @@ pub fn Dml(comptime config: types.Config) type {
         pub fn insertedRowWithValue(ctx: *E.Context, table: *const S.Table, values: *const [config.columns]u16, derived: Derived, replacement: anytype, cells: *E.Row) Error!void {
             cells.* = @splat(.null_value);
             ctx.row = null;
+            // Literal values first: PostgreSQL coerces them while planning
+            // (eval_const_expressions), so an out-of-range one fails before
+            // any column default (nextval) runs.
+            var literal: [config.columns]bool = @splat(false);
             for (table.columns[0..table.column_count], 0..) |*column, index| {
-                if (column.default_kind == .generated) continue;
+                // CoerceToDomain is not folded: a domain column's check runs in order.
+                if (column.default_kind == .generated or column.domain != 0 or isDefault(ctx, values[index]) or !literalValue(ctx, values[index])) continue;
+                if (comptime @TypeOf(replacement) == InsertValue) if (index == replacement.column) continue;
+                cells[index] = try storeNullable(column, try E.eval(ctx, values[index]), ctx.session);
+                literal[index] = true;
+            }
+            for (table.columns[0..table.column_count], 0..) |*column, index| {
+                if (column.default_kind == .generated or literal[index]) continue;
                 if (comptime @TypeOf(replacement) == InsertValue) {
                     if (index == replacement.column) {
                         cells[index] = try store(column, .{ .integer = replacement.value }, ctx.session);

@@ -256,6 +256,14 @@ const internal_routines = [_]Internal{
     .{ .symbol = "numeric_ceil", .body = "SELECT ceil($1)" },   .{ .symbol = "dceil", .body = "SELECT ceil($1)" },
     .{ .symbol = "numeric_floor", .body = "SELECT floor($1)" }, .{ .symbol = "dfloor", .body = "SELECT floor($1)" },
     .{ .symbol = "drandom", .body = "SELECT random()" },
+    // float.c / numeric.c transcendental functions (round 7, psqlmisc lane:
+    // psql's \df+ test declares LANGUAGE internal AS 'dsin').
+    .{ .symbol = "dsin", .body = "SELECT sin($1)" },          .{ .symbol = "dcos", .body = "SELECT cos($1)" },
+    .{ .symbol = "dtan", .body = "SELECT tan($1)" },          .{ .symbol = "dasin", .body = "SELECT asin($1)" },
+    .{ .symbol = "dacos", .body = "SELECT acos($1)" },        .{ .symbol = "datan", .body = "SELECT atan($1)" },
+    .{ .symbol = "dexp", .body = "SELECT exp($1)" },          .{ .symbol = "numeric_exp", .body = "SELECT exp($1)" },
+    .{ .symbol = "dlog1", .body = "SELECT ln($1)" },          .{ .symbol = "numeric_ln", .body = "SELECT ln($1)" },
+    .{ .symbol = "dlog10", .body = "SELECT log($1)" },        .{ .symbol = "dcbrt", .body = "SELECT cbrt($1)" },
     .{ .symbol = "i4tod", .body = "SELECT $1::float8" },        .{ .symbol = "int4_numeric", .body = "SELECT $1::numeric" },
     .{ .symbol = "int4_bool", .body = "SELECT $1::boolean" },   .{ .symbol = "bool_int4", .body = "SELECT $1::int4" },
     .{ .symbol = "text_name", .body = "SELECT $1::name" },      .{ .symbol = "name_text", .body = "SELECT $1::text" },
@@ -448,6 +456,10 @@ pub fn Catalog(comptime config: types.Config) type {
             /// pg_proc.proleakproof (round 4, ddl lane; bit 1 of the logged
             /// strictness byte).
             leakproof: bool = false,
+            /// A SQL-standard body's form (prosqlbody; bits 2-3 of the
+            /// logged strictness byte): 0 none (prosrc), 1 RETURN, 2 BEGIN
+            /// ATOMIC, 3 BEGIN ATOMIC ending with a RETURN statement.
+            sql_form: u8 = 0,
             arg_count: usize = 0,
             arg_names: [config.routine_args]Name = @splat(.{}),
             arg_oids: [config.routine_args]u32 = @splat(0),
@@ -1169,7 +1181,7 @@ pub fn Catalog(comptime config: types.Config) type {
             try out.int(u8, item.kind);
             try out.int(u8, item.language);
             try out.int(u8, item.volatility);
-            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1));
+            try out.int(u8, @as(u8, @intFromBool(item.strict)) | (@as(u8, @intFromBool(item.leakproof)) << 1) | (item.sql_form << 2));
             try out.int(u8, @intCast(item.arg_count));
             for (0..item.arg_count) |index| {
                 try out.name(item.arg_names[index].slice());
@@ -1403,12 +1415,13 @@ pub fn Catalog(comptime config: types.Config) type {
             out.volatility = try reader.int(u8);
             const strict = try reader.int(u8);
             const count = try reader.int(u8);
-            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language) or strict > 3 or count > config.routine_args) return error.InvalidChangeRecord;
+            if ((out.kind != 'f' and out.kind != 'p' and out.kind != 'a') or (out.language > 1 and out.language != internal_language and out.language != aggregate_language) or strict > 15 or count > config.routine_args) return error.InvalidChangeRecord;
             // A user aggregate (round 2): kind 'a' with the aggregate body.
             if ((out.kind == 'a') != (out.language == aggregate_language)) return error.InvalidChangeRecord;
             if (out.volatility != 'i' and out.volatility != 's' and out.volatility != 'v') return error.InvalidChangeRecord;
             out.strict = strict & 1 != 0;
             out.leakproof = strict & 2 != 0;
+            out.sql_form = strict >> 2;
             out.arg_count = count;
             for (0..count) |index| {
                 // Unnamed arguments (`f(INT)`) have an empty name.

@@ -1122,10 +1122,14 @@ pub fn Parser(comptime config: types.Config) type {
                     continue;
                 }
                 var constraint: DomainConstraintAt = .{ .name = name };
+                // DefineDomain: a [NOT] ENFORCED attribute (42601, at it).
+                if (name == null and (self.rawWord("enforced") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced"))))
+                    return self.syntaxMessage(constraint_at, "specifying constraint enforceability not supported for domains", .{});
                 if (try self.takeWord("NOT")) {
                     try self.expectWord("NULL");
                     constraint.kind = .not_null;
                     if (null_defined and !not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
+                    if (null_defined and not_null) return self.syntaxMessage(constraint_at, "redundant NOT NULL constraint definition", .{});
                     if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
                         return self.syntaxMessage(constraint_at, "not-null constraints for domains cannot be marked NO INHERIT", .{});
                     null_defined = true;
@@ -8998,6 +9002,13 @@ pub fn Parser(comptime config: types.Config) type {
                 return self.pool.add(.{ .kind = .cast, .cast_type = .pg_internal_char, .a = inner, .typmod = -1 });
             }
             if (token.kind == .word) {
+                // VALUES is a col_name_keyword: a column reference (a domain
+                // CHECK's `values > 1`), never a function name.
+                if (token.keyword == .values and self.mode == .standard and !lparenNext(try self.peek())) {
+                    if (token.len > config.name_bytes) return error.NameCapacity;
+                    try self.advance();
+                    return self.pool.add(.{ .kind = .column, .name = .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len } });
+                }
                 if (try self.takeWord("NULL")) return self.pool.add(.{ .kind = .null_literal });
                 if (try self.takeWord("TRUE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = true });
                 if (try self.takeWord("FALSE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = false });

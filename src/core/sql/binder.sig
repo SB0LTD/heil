@@ -846,6 +846,9 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
+        /// DROP SEQUENCE's sequence slot and CASCADE.
+        pub const DropSequence = struct { slot: usize, cascade: bool = false };
+
         pub const Bound = union(enum) {
             noop: types.CommandTag,
             /// The DDL payloads are the size of a table definition (777 KB
@@ -855,8 +858,8 @@ pub fn Binder(comptime config: types.Config) type {
             create_table: *Create,
             drop_table: usize,
             create_sequence: CreateSequence,
-            /// Sequence slot.
-            drop_sequence: usize,
+            /// Sequence slot; CASCADE.
+            drop_sequence: DropSequence,
             insert: Insert,
             select: Select,
             /// Root plan of a general query (Context.plans).
@@ -4394,6 +4397,10 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_event_trigger_table_rewrite_reason => return builtinSignature(context, n, args[0..count], &[_]T{}, .int4),
                 .pg_get_object_address => {
                     try builtinSignature(context, n, args[0..count], &[_]T{ .text, types.arrayType(.text).?, types.arrayType(.text).? }, .record);
+                    n.typmod = -1;
+                },
+                .pg_split_walfile_name, .pg_walfile_name_offset => {
+                    try builtinSignature(context, n, args[0..count], &[_]T{if (f == .pg_split_walfile_name) .text else .pg_lsn}, .record);
                     n.typmod = -1;
                 },
                 .json_strip_nulls => {
@@ -11300,6 +11307,15 @@ pub fn Binder(comptime config: types.Config) type {
                     if (types.enumType(result)) n.typmod = listTypmod(context, n.b, result);
                     n.ty = result;
                     n.constant = listConstant(context, n.b);
+                    // select_common_type: inputs all of one domain keep it.
+                    if (!mysql) {
+                        var nominal: u32 = context.node(n.b).nominal;
+                        item = n.b;
+                        while (item != none) : (item = context.node(item).next) {
+                            if (context.node(item).nominal != nominal) nominal = 0;
+                        }
+                        n.nominal = nominal;
+                    }
                 },
                 .nullif => {
                     try typeExpr(context, scope, n.a);
@@ -22870,7 +22886,7 @@ pub fn Binder(comptime config: types.Config) type {
                         return err;
                     };
                     if (found.kind != 'S') return wrongRelationKind(context, drop.name, "a sequence", found.kind);
-                    return setBound(bound, .drop_sequence, found.slot);
+                    return setBound(bound, .drop_sequence, .{ .slot = found.slot, .cascade = drop.cascade });
                 },
                 .insert => {
                     const insert = &statement.insert;
@@ -23245,6 +23261,19 @@ pub fn Binder(comptime config: types.Config) type {
                     const index_name = toName(context, owned_by.table.name);
                     const home = if (owned_by.table.schema != null) (specifiedNamespace(context, owned_by.table.schema) catch return err) else (namespace orelse catalog.public_namespace);
                     if (indexNameTaken(context, home, index_name.slice())) return fail(context, error.WrongObjectType).message("sequence cannot be owned by relation \"{s}\"", .{index_name.slice()}).detail("This operation is not supported for indexes.", .{}).raise();
+                    // A system catalog (pg_catalog is searched first) is a
+                    // table in another schema; its OID index
+                    // (<catalog>_oid_index) an index.
+                    if (viewOf(context, owned_by.table.schema, owned_by.table.name)) |view| {
+                        if (std.mem.startsWith(u8, @tagName(view), "pg_"))
+                            return fail(context, error.InvalidParameterValue).message("sequence must be in same schema as table it is linked to", .{}).raise();
+                    }
+                    const suffix = "_oid_index";
+                    if (owned_by.table.schema == null and std.mem.endsWith(u8, index_name.slice(), suffix)) {
+                        const catalog_name = index_name.slice()[0 .. index_name.len - suffix.len];
+                        for (catalog.bootstrap_relations) |relation| if (types.same(@tagName(relation.view), catalog_name))
+                            return fail(context, error.WrongObjectType).message("sequence cannot be owned by relation \"{s}\"", .{index_name.slice()}).detail("This operation is not supported for indexes.", .{}).raise();
+                    }
                 }
                 return err;
             };
@@ -28761,7 +28790,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// FROM binds any relation kind here: CopyFrom refuses the ones it
         /// cannot fill once the copy stream is open (Database.copyStart).
         pub fn bindCopy(context: *const Context, copy: *const Ast.Copy, with_defaults: bool) Error!Copy {
-            const index = try resolveQualified(context, copy.table.schema, copy.table.name);
+            const index = resolveQualified(context, copy.table.schema, copy.table.name) catch |err| {
+                // DoCopy opens its relation with table_openrv, outside
+                // parse analysis: the 42P01 carries no cursor position.
+                if (err == error.TableNotFound) if (context.report) |report| {
+                    if (report.active and report.err == err) report.position = 0;
+                };
+                return err;
+            };
             const entry = &context.tables[index];
             if (copy.direction == .to) try copyToRelation(context, entry);
             if (entry.primary_column) |key| if (copy.direction == .from and entry.columns[key].default_kind == .mysql_auto_increment)
