@@ -1170,9 +1170,13 @@ pub const UserMapping = struct {
     options: GenericOptions = .{},
 };
 
+/// Column names of all publication column lists of one statement.
+pub const publication_column_capacity: usize = 16;
 pub const Publication = struct {
     pub const Member = union(enum) {
-        table: struct { name: Qualified, only: bool },
+        /// `columns`: the table's column list (`name (a, b)`) as
+        /// Publication.columns[first..][0..count]; listed false: none.
+        table: struct { name: Qualified, only: bool, listed: bool = false, first: u8 = 0, count: u8 = 0 },
         schema: Ident,
     };
 
@@ -1180,6 +1184,8 @@ pub const Publication = struct {
     flags: u32 = pub_default,
     members: [list_capacity]Member = undefined,
     count: usize = 0,
+    columns: [publication_column_capacity]Ident = undefined,
+    column_count: u8 = 0,
 };
 pub const statistics_kinds = [_][]const u8{ "d", "f", "m" };
 const all_statistics_kinds: u32 = (1 << statistics_kinds.len) - 1;
@@ -3586,6 +3592,15 @@ const Parser = struct {
                         } else if (self.current.kind == .word and (self.current.isWord("FALSE") or types.keyword(self.current.raw(self.source), "off"))) {
                             on = false;
                             try self.advance();
+                        } else if (self.current.kind == .string) {
+                            // defGetBoolean over a string: 'true' / 'on' /
+                            // 'false' / 'off'.
+                            const quoted = try self.string();
+                            if (quoted.form != .standard) return error.InvalidParameterValue;
+                            const text = self.source[quoted.start..quoted.end];
+                            if (types.keyword(text, "true") or types.keyword(text, "on")) {} else if (types.keyword(text, "false") or types.keyword(text, "off")) {
+                                on = false;
+                            } else return error.InvalidParameterValue;
                         } else return error.InvalidParameterValue;
                     }
                     if (on) out.flags |= pub_via_root else out.flags &= ~pub_via_root;
@@ -3620,8 +3635,21 @@ const Parser = struct {
                 const table = try self.qualified();
                 const include_descendants = try self.takeSymbol(.star);
                 if (only and include_descendants) return error.Syntax;
-                if (self.symbol(.lparen) or self.word("where")) return error.UnsupportedStatement;
-                break :blk .{ .table = .{ .name = table, .only = only } };
+                var listed = false;
+                const first = publication_spec.column_count;
+                // A column list (pub_obj_list's opt_column_list).
+                if (try self.takeSymbol(.lparen)) {
+                    listed = true;
+                    while (true) {
+                        if (publication_spec.column_count == publication_column_capacity) return error.ProgramLimitExceeded;
+                        publication_spec.columns[publication_spec.column_count] = try self.ident();
+                        publication_spec.column_count += 1;
+                        if (!try self.takeSymbol(.comma)) break;
+                    }
+                    try self.expectSymbol(.rparen);
+                }
+                if (self.word("where")) return error.UnsupportedStatement;
+                break :blk .{ .table = .{ .name = table, .only = only, .listed = listed, .first = first, .count = publication_spec.column_count - first } };
             };
             publication_spec.members[publication_spec.count] = member;
             publication_spec.count += 1;
@@ -4690,7 +4718,10 @@ pub fn Objects(comptime config: types.Config) type {
                 .publication => has_name and o.flags & ~@as(u32, 63) == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0 and o.owner != 0,
                 .statistics => has_name and o.flags != 0 and o.flags & ~all_statistics_kinds == 0 and o.grant_flags == 0 and o.role_count == 0 and
                     o.owner != 0 and o.split == o.text_len and o.text_len >= 2 and o.text_len <= statistics_columns,
-                .publication_table, .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
+                // A table's column list (prattrs): two-byte attnums.
+                .publication_table => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and
+                    o.split == o.text_len and o.text_len % 2 == 0 and o.text_len <= 2 * publication_column_capacity,
+                .publication_schema => !has_name and o.owner == 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len == 0,
                 // Version 1 keeps only the array name (split 0); version 2
                 // splits it from the DEFAULT text (checked with the version).
                 .domain => has_name and o.owner != 0 and o.flags == 0 and o.grant_flags == 0 and o.role_count == 0 and o.text_len != 0 and

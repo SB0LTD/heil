@@ -20743,7 +20743,7 @@ pub fn Database(comptime config: Config) type {
             if (self.catalog_objects.byName(.publication, 0, object.name.slice(), latest) != null) return error.DuplicateObject;
             if (self.catalog_objects.pendingReference(object.owner, snap)) |other| return self.objectPark(slot, other);
             var members: PublicationMembers = .{};
-            for (publication.members[0..publication.count]) |member| {
+            for (publication.members[0..publication.count], 0..) |member, at| {
                 switch (member) {
                     .schema => |ident| {
                         const name = objectName(source, ident);
@@ -20763,35 +20763,108 @@ pub fn Database(comptime config: Config) type {
                         const relation = &self.tables[index];
                         if (!CO.publicationRelationKind(relation.relkind)) return error.InvalidParameterValue;
                         if (self.visibleTableSlot(relation.oid, latest) != index) return error.SerializationFailure;
-                        members.add(.publication_table, relation.oid);
-                        if (!table.only and relation.relkind != 'p') try self.addPublicationDescendants(slot, relation.oid, snap, &members);
+                        // OpenTableList: a table listed twice may not carry
+                        // a column list (42710).
+                        const list: u8 = if (table.listed) @intCast(at) else PublicationMembers.no_list;
+                        if (members.listOf(relation.oid)) |existing| if (table.listed or existing != PublicationMembers.no_list)
+                            return self.raiseWith(error.DuplicateObject).message("conflicting or redundant column lists for table \"{s}\"", .{relation.name.slice()}).raise();
+                        members.addListed(.publication_table, relation.oid, list);
+                        if (!table.only and relation.relkind != 'p') try self.addPublicationDescendants(slot, relation.oid, snap, &members, list);
                     },
                 }
+            }
+            // CheckPubRelationColumnList, then publication_add_relation's
+            // pub_collist_validate for each listed relation.
+            var has_schema = false;
+            for (members.items[0..members.count]) |member| has_schema = has_schema or member.kind == .publication_schema;
+            var list_slots: [config.tables + config.schemas + 1]u16 = undefined;
+            for (members.items[0..members.count], 0..) |member, at| {
+                list_slots[at] = 0;
+                if (member.list == PublicationMembers.no_list) continue;
+                const table_slot = self.visibleTableSlot(member.oid, snap) orelse return error.SerializationFailure;
+                const relation = &self.tables[table_slot];
+                if (has_schema or (relation.relkind == 'p' and publication.flags & CO.pub_via_root == 0)) {
+                    const builder = self.raiseWith(error.InvalidParameterValue).message("cannot use column list for relation \"{s}.{s}\" in publication \"{s}\"", .{ self.namespaceName(relation.namespace), relation.name.slice(), object.name.slice() });
+                    if (has_schema) return builder.detail("Column lists cannot be specified in publications containing FOR TABLES IN SCHEMA elements.", .{}).raise();
+                    return builder.detail("Column lists cannot be specified for partitioned tables when publish_via_partition_root is false.", .{}).raise();
+                }
+                const spec = publication.members[member.list].table;
+                var chosen: [config.columns]bool = @splat(false);
+                for (publication.columns[spec.first..][0..spec.count]) |ident| {
+                    const name = objectName(source, ident);
+                    for ([_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" }) |system| if (types.same(name.slice(), system))
+                        return self.raiseWith(error.InvalidColumnReference).message("cannot use system column \"{s}\" in publication column list", .{name.slice()}).raise();
+                    for (relation.columns[0..relation.column_count], 0..) |*definition, position| {
+                        if (!types.same(definition.name.slice(), name.slice())) continue;
+                        if (definition.virtual)
+                            return self.raiseWith(error.InvalidColumnReference).message("cannot use virtual generated column \"{s}\" in publication column list", .{name.slice()}).raise();
+                        if (chosen[position])
+                            return self.raiseWith(error.DuplicateObject).message("duplicate column \"{s}\" in publication column list", .{name.slice()}).raise();
+                        chosen[position] = true;
+                        break;
+                    } else return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), relation.name.slice() }).raise();
+                }
+                list_slots[at] = @intCast(table_slot);
             }
             try self.reserveWrites(slot, 1 + members.count);
             const index = try self.objectInsert(slot, &object, true, snap);
             const oid = self.catalog_objects.items[index].oid;
-            for (members.items[0..members.count]) |member| {
+            for (members.items[0..members.count], 0..) |member, at| {
                 var entry: O.Object = .{ .kind = member.kind, .target = oid, .grantee = member.oid };
+                // prattrs: the listed attnums in ascending order, two
+                // bytes each (little-endian).
+                if (member.list != PublicationMembers.no_list) {
+                    const relation = &self.tables[list_slots[at]];
+                    const spec = publication.members[member.list].table;
+                    var chosen: [config.columns]bool = @splat(false);
+                    for (publication.columns[spec.first..][0..spec.count]) |ident| {
+                        const name = objectName(source, ident);
+                        for (relation.columns[0..relation.column_count], 0..) |*definition, position| {
+                            if (types.same(definition.name.slice(), name.slice())) chosen[position] = true;
+                        }
+                    }
+                    var bytes: [2 * CO.publication_column_capacity]u8 = undefined;
+                    var used: usize = 0;
+                    for (chosen, 0..) |include, position| {
+                        if (!include) continue;
+                        std.mem.writeInt(u16, bytes[used..][0..2], @intCast(position + 1), .little);
+                        used += 2;
+                    }
+                    try entry.setText(bytes[0..used], "");
+                }
                 _ = try self.objectInsert(slot, &entry, true, snap);
             }
         }
 
         const PublicationMembers = struct {
-            const Member = struct { kind: CO.Kind, oid: u32 };
+            const no_list: u8 = 0xff;
+            /// `list`: the CREATE PUBLICATION member whose column list the
+            /// relation takes (no_list: none).
+            const Member = struct { kind: CO.Kind, oid: u32, list: u8 = no_list };
             items: [config.tables + config.schemas + 1]Member = undefined,
             count: usize = 0,
 
             fn add(self: *PublicationMembers, kind: CO.Kind, oid: u32) void {
+                self.addListed(kind, oid, no_list);
+            }
+
+            fn addListed(self: *PublicationMembers, kind: CO.Kind, oid: u32, list: u8) void {
                 for (self.items[0..self.count]) |member| {
                     if (member.kind == kind and member.oid == oid) return;
                 }
-                self.items[self.count] = .{ .kind = kind, .oid = oid };
+                self.items[self.count] = .{ .kind = kind, .oid = oid, .list = list };
                 self.count += 1;
+            }
+
+            fn listOf(self: *const PublicationMembers, oid: u32) ?u8 {
+                for (self.items[0..self.count]) |member| {
+                    if (member.kind == .publication_table and member.oid == oid) return member.list;
+                }
+                return null;
             }
         };
 
-        fn addPublicationDescendants(self: *Self, slot: u16, root: u32, snap: Snapshot, members: *PublicationMembers) Error!void {
+        fn addPublicationDescendants(self: *Self, slot: u16, root: u32, snap: Snapshot, members: *PublicationMembers, list: u8) Error!void {
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snap, &relations);
             for (relations[0..count]) |found| {
@@ -20805,7 +20878,7 @@ pub fn Database(comptime config: Config) type {
                         var latest = snap;
                         latest.csn = self.csn;
                         if (self.visibleTableSlot(table.oid, latest) != found.slot) return error.SerializationFailure;
-                        members.add(.publication_table, table.oid);
+                        members.addListed(.publication_table, table.oid, list);
                         break;
                     }
                     const index = self.visibleTableSlot(parent, snap) orelse return error.SerializationFailure;
@@ -23963,7 +24036,11 @@ pub fn Database(comptime config: Config) type {
         noinline fn objectRowsPgPublicationRel(self: *const Self, snapshot: Snapshot, view: catalog_module.View, sink: *X.RowSink) Error!void {
             _ = view;
             for (&self.catalog_objects.items) |*o| if (o.kind == .publication_table and O.visible(o, snapshot)) {
-                try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), .null_value, .null_value });
+                const text = o.textSlice();
+                var columns: [CO.publication_column_capacity]S.ColumnNumber = undefined;
+                for (0..text.len / 2) |at| columns[at] = @intCast(std.mem.readInt(u16, text[2 * at ..][0..2], .little) - 1);
+                const attrs: V.Cell = if (text.len == 0) .null_value else try attnumArray(columns[0 .. text.len / 2]);
+                try sink.add(&.{ intCell(o.oid), intCell(o.target), intCell(o.grantee), .null_value, attrs });
             };
         }
 
