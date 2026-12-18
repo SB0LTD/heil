@@ -3077,7 +3077,7 @@ const Parser = struct {
         out.revoke = try self.take("revoke");
         if (!out.revoke) try self.expect("grant");
         out.grant = try self.grant(out.revoke, true, true);
-        if (out.schema_count != 0 and !out.grant.routine_defaults and out.grant.default_objtype == 0) return error.InvalidGrantOperation;
+        // IN SCHEMA with LARGE OBJECTS is refused as it runs (0LP01 text).
         return out;
     }
 

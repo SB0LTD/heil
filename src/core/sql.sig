@@ -1992,6 +1992,19 @@ pub fn Database(comptime config: Config) type {
                     }
                     // A view definition is checked when it is used.
                     if (!item_privileged and executes_query) {
+                        // A table reached again through its own policies is
+                        // 42P17 as the rewriter finds it, before any
+                        // privilege check (fireRIRrules, then the executor).
+                        if (found.kind != 'S' and policy_parents[block] != ast.none) {
+                            const oid = tables[found.slot].oid;
+                            var ancestor: u16 = @intCast(block);
+                            while (ancestor != ast.none) : (ancestor = policy_parents[ancestor]) {
+                                if (policy_origins[ancestor] != oid) continue;
+                                if (!db.catalog_objects.rowSecurity(item_role, oid, snap)) break;
+                                if (session.report) |report| _ = report.begin(error.InvalidObjectDefinition).message("infinite recursion detected in policy for relation \"{s}\"", .{tables[found.slot].name.slice()});
+                                return error.InvalidObjectDefinition;
+                            }
+                        }
                         const first_secured = pool.query_len;
                         const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, snap);
                         if (secured != ast.none) {
@@ -2014,6 +2027,17 @@ pub fn Database(comptime config: Config) type {
                                 policy_origins[introduced] = if (introduced == secured) 0 else oid;
                                 policy_parents[introduced] = @intCast(block);
                                 block_roles[introduced] = if (introduced == secured) 0 else item_role;
+                            }
+                            // TABLESAMPLE samples the table under the
+                            // policy quals (the expansion's own FROM item).
+                            if (item.sample_method != 0) {
+                                const inner = &pool.queries[secured].items[0];
+                                inner.sample_method = item.sample_method;
+                                inner.sample_percent = item.sample_percent;
+                                inner.sample_seed = item.sample_seed;
+                                item.sample_method = 0;
+                                item.sample_percent = ast.none;
+                                item.sample_seed = ast.none;
                             }
                             item.query = secured;
                             item.view = true;
@@ -6264,7 +6288,8 @@ pub fn Database(comptime config: Config) type {
             return .{ .relation_path = self.relation_path_items[0..self.relation_path_len], .temp_namespace = self.ownTempNamespace(),
                 .temp_creation = self.tempLeadsPath(snap), .temp_schema = .{ .ptr = self, .resolve = &bindTempQualifier },
                 .temp_view_text = self.workspace.temp_view_text[0..self.workspace.temp_view_count],
-                .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = self.tables[0..], .catalog = &self.catalog, .snapshot = snap, .pool = self.workspace.pool(), .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
+                .inline_calls = if (inlined) self.workspace.inline_calls[0..self.workspace.inline_count] else &.{},
+                .inline_text = if (inlined) self.workspace.inline_text[0..self.workspace.inline_count] else &.{}, .routine_path = self.routine_path_items[0..self.routine_path_len], .routine_path_known = true, .catalog_rank = catalog_rank, .source = source, .tables = self.tables[0..], .catalog = &self.catalog, .snapshot = snap, .pool = self.workspace.pool(), .legacy = mode == .legacy_alpha, .dialect = self.dialect, .session = &self.session, .plans = &self.workspace.plans, .params = self.active_params,
                 .routines = &self.objects, .variables = if (self.routine_frame) |frame| &frame.variables else null, .ddl = &self.ddl,
                 .composite_types = if (self.dialect == .postgres) &self.catalog_objects else null,
                 .rel_options = &self.rel_options,
@@ -6612,7 +6637,7 @@ pub fn Database(comptime config: Config) type {
                         rule_returned = update_returns;
                         break :blk instead_affected;
                     }
-                    try self.statementTriggers(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, snap);
+                    try self.statementTriggersOf(update.table, routine_catalog.tg_before, &.{routine_catalog.tg_update}, &update.values, snap);
                     const affected = try self.updateRows(slot, source, update, snap);
                     try self.afterEvents(slot, update.table, &update.values, &.{routine_catalog.tg_update}, snap);
                     break :blk affected;
@@ -7144,7 +7169,7 @@ pub fn Database(comptime config: Config) type {
                 self.outcome = .{ .affected = 0, .command = command };
                 return;
             }
-            try self.statementTriggers(root, routine_catalog.tg_before, &.{event}, snap);
+            try self.statementTriggersOf(root, routine_catalog.tg_before, &.{event}, if (is_update) &root_assigned else null, snap);
             var affected: usize = 0;
             for (members[0..count]) |member| {
                 if (self.tables[member].relkind == 'p') continue;
@@ -7160,7 +7185,7 @@ pub fn Database(comptime config: Config) type {
                 };
             }
             try self.afterTriggersIn(slot, self.statement_start, if (is_update) &root_assigned else null, snap, .{ .assigned_table = root });
-            try self.statementTriggers(root, 0, &.{event}, snap);
+            try self.statementTriggersOf(root, 0, &.{event}, if (is_update) &root_assigned else null, snap);
             try self.cascadedStatements(snap, null);
             self.outcome = .{ .affected = affected, .command = command };
             if (returning == 0) return;
@@ -8937,6 +8962,19 @@ pub fn Database(comptime config: Config) type {
         /// DROP SCHEMA: RESTRICT refuses a schema that holds tables (2BP01);
         /// CASCADE drops them first. A table another transaction is creating
         /// in it, or its pending DROP, is waited for.
+        /// Another live table of `namespace` has a foreign key to `oid`.
+        fn referencedInNamespace(self: *const Self, oid: u32, namespace: u32, relations: []const K.Found) bool {
+            for (relations) |found| {
+                if (found.kind == 'S') continue;
+                const other = &self.tables[found.slot];
+                if (other.oid == oid or other.namespace != namespace or other.pending_drop) continue;
+                for (other.constraints[0..other.constraint_count]) |*constraint| {
+                    if (constraint.kind == .foreign and constraint.ref_oid == oid) return true;
+                }
+            }
+            return false;
+        }
+
         fn dropSchema(self: *Self, slot: u16, drop: *const B.DropSchema, snap: Snapshot) Error!void {
             const tx = &self.txs[slot];
             const schema = &self.schemas[drop.slot];
@@ -8975,6 +9013,36 @@ pub fn Database(comptime config: Config) type {
             const noted_used = self.cascade_used;
             if (drop.cascade) self.noteSchemaMembers(drop.oid, relations[0..count], current);
             const members_used = self.cascade_used;
+            // Referencing tables of the schema go before the tables they
+            // reference: a referenced table dropped first would rewrite the
+            // referencing one without its foreign key (a copy this loop
+            // would not see), only for it to be dropped right after.
+            if (drop.cascade) {
+                // The members' policies go with their tables (not listed),
+                // also where they read another member dropped first.
+                for (&self.catalog_objects.items, 0..) |*o, position| {
+                    if (!o.used or o.kind != .policy or !O.visible(o, current) or o.xmax.epoch != 0) continue;
+                    const owner = self.visibleTableSlot(o.target, current) orelse continue;
+                    if (self.tables[owner].namespace != drop.oid) continue;
+                    const policy_oid = o.oid;
+                    try self.reserveWrites(slot, 2);
+                    self.objectDelete(slot, position, current);
+                    const comment: O.Object = .{ .kind = .comment, .grantee = CO.class_policy, .target = policy_oid };
+                    if (self.catalog_objects.findKey(&comment, current)) |at| self.objectDelete(slot, at, current);
+                }
+                var progress = true;
+                while (progress) {
+                    progress = false;
+                    for (relations[0..count]) |found| {
+                        if (found.kind == 'S') continue;
+                        const member = &self.tables[found.slot];
+                        if (member.namespace != drop.oid or member.pending_drop) continue;
+                        if (self.referencedInNamespace(member.oid, drop.oid, relations[0..count])) continue;
+                        _ = try self.dropTable(slot, found.slot, true, current);
+                        progress = true;
+                    }
+                }
+            }
             for (relations[0..count]) |found| {
                 if (found.kind == 'S') {
                     const seq = &self.seqs[found.slot];
@@ -10380,6 +10448,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn alterLargeObjectDefaults(self: *Self, slot: u16, source: []const u8, change: *const CO.LargeObjectDefaults, snap: Snapshot) Error!void {
+            // SetDefaultACL: large objects live in no schema (0LP01).
+            if (change.schema_count != 0 and !change.grant.routine_defaults) return self.raiseWith(error.InvalidGrantOperation).message("cannot use IN SCHEMA clause when using {s}", .{"GRANT/REVOKE ON LARGE OBJECTS"}).raise();
             // Resolve every scope before changing any template. Namespace
             // deletion and default-ACL publication must serialize together.
             var namespaces: [CO.list_capacity]u32 = undefined;
@@ -10568,7 +10638,7 @@ pub fn Database(comptime config: Config) type {
                 grantees[count] = role;
                 count += 1;
             }
-            if (objtype == 'n' and change.schema_count != 0) return error.InvalidGrantOperation;
+            if (objtype == 'n' and change.schema_count != 0) return self.raiseWith(error.InvalidGrantOperation).message("cannot use IN SCHEMA clause when using {s}", .{"GRANT/REVOKE ON SCHEMAS"}).raise();
             const all = CO.objtypePrivileges(objtype);
             if (grant.privileges & ~all != 0) return error.InvalidGrantOperation;
             const privileges = if (grant.all_privileges) all else grant.privileges;
@@ -17244,8 +17314,8 @@ pub fn Database(comptime config: Config) type {
                         var signature: [2 * type_text_bytes]u8 = undefined;
                         var writer: ContextWriter = .{ .out = &signature };
                         self.writeRoutineSignature(&writer, index);
-                        const noun: []const u8 = if (self.objects.routines[index].kind == 'p') "procedure" else "function";
-                        self.noteCascade("{s} {s}", .{ noun, signature[0..writer.len] });
+                        // getObjectDescription: "function" for a procedure too.
+                        self.noteCascade("function {s}", .{signature[0..writer.len]});
                     },
                     .object => |index| {
                         const o = &self.catalog_objects.items[index];
@@ -18767,13 +18837,13 @@ pub fn Database(comptime config: Config) type {
                         .detail("Only roles with the ADMIN option on role \"{s}\" may {s} this role.", .{ group_name, if (revoke) "revoke" else "grant" }).raise();
                 };
                 // pg_database_owner's only member is the database owner (0A000).
-                if (!revoke and group == CO.role_pg_database_owner) return error.UnsupportedStatement;
+                if (!revoke and group == CO.role_pg_database_owner) return self.raiseWith(error.UnsupportedStatement).message("role \"{s}\" cannot have explicit members", .{"pg_database_owner"}).raise();
             }
             var member_count: usize = 0;
             for (grant.grantees[0..grant.grantee_count]) |grantee| {
                 if (grantee.kind == .public) return error.UndefinedObject;
                 const member = try self.objectRole(source, grantee, latest);
-                if (!revoke and member == CO.role_pg_database_owner) return error.UnsupportedStatement;
+                if (!revoke and member == CO.role_pg_database_owner) return self.raiseWith(error.UnsupportedStatement).message("role \"{s}\" cannot be a member of any role", .{"pg_database_owner"}).raise();
                 if (std.mem.indexOfScalar(u32, members[0..member_count], member) != null) continue;
                 members[member_count] = member;
                 member_count += 1;
@@ -19417,8 +19487,12 @@ pub fn Database(comptime config: Config) type {
             self.grantWarning(restricted.warning, name, column);
             var scratch: AclRules.Scratch = .{ .copy = .{ .items = &self.privilege_scratch.copy }, .pending = &self.privilege_scratch.pending };
             for (grantees) |grantee| {
-                try AclRules.mergeGrant(acl, self.privilegeOracle(latest), !revoke, grant.option, if (grant.cascade) .cascade else .restrict,
-                    grantee, restricted.privileges, grantor.role, owner, &scratch);
+                AclRules.mergeGrant(acl, self.privilegeOracle(latest), !revoke, grant.option, if (grant.cascade) .cascade else .restrict,
+                    grantee, restricted.privileges, grantor.role, owner, &scratch) catch |err| {
+                    // recursive_revoke's 2BP01 under RESTRICT.
+                    if (err == error.DependentObjects) return self.raiseWith(err).message("dependent privileges exist", .{}).hint("Use CASCADE to revoke them too.", .{}).raise();
+                    return err;
+                };
             }
         }
 
@@ -19455,7 +19529,16 @@ pub fn Database(comptime config: Config) type {
                 for (table.columns[0..table.column_count], 0..) |*definition, index| {
                     if (types.same(definition.name.slice(), name.slice())) found = index;
                 }
-                wanted[found orelse return error.ColumnNotFound] |= column.privileges;
+                // A system column (tableoid, ctid, ...) is named as
+                // PostgreSQL's attribute lookup finds it; RamSQL keeps no
+                // grant for it, as its reads need none.
+                if (found == null) {
+                    const system_column = for ([_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" }) |known| {
+                        if (types.same(known, name.slice())) break true;
+                    } else false;
+                    if (system_column) continue;
+                }
+                wanted[found orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), table.name.slice() }).raise()] |= column.privileges;
             }
             try self.loadColumnRows(oid, latest);
             for (0..table.column_count) |column| {
@@ -19758,21 +19841,22 @@ pub fn Database(comptime config: Config) type {
 
         /// Canonical text of a policy expression over table `table_slot`
         /// (bound like a CHECK constraint: boolean, no subqueries).
-        fn policyText(self: *Self, table_slot: usize, text: []const u8, snap: Snapshot, out: *Text) Error!void {
+        fn policyText(self: *Self, table_slot: usize, text: []const u8, snap: Snapshot, out: *[O.text_capacity]u8) Error!usize {
             const context = self.bindContext(text, .standard, snap);
             const id = try B.bindPolicyText(&context, text, table_slot);
             if (!B.hasSubquery(&context, id)) {
-                if (G.column(self.workspace.pool(), text, id, .boolean, out)) |_| return else |err| if (err == error.TextCapacity) return err;
+                var plain: Text = .{};
+                // Past a cell's text_bytes the ruleutils form below takes
+                // it: a policy's text is a catalog object's (O.text_capacity).
+                if (G.column(self.workspace.pool(), text, id, .boolean, &plain)) |_| {
+                    @memcpy(out[0..plain.len], plain.slice());
+                    return plain.len;
+                } else |_| {}
             }
             // Subqueries (and forms outside the plain deparser): ruleutils'
             // pg_get_expr text, as PostgreSQL stores the policy's tree.
             const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true };
-            var buffer: [O.text_capacity]u8 = undefined;
-            const length = (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, &buffer)) orelse return error.UnsupportedStatement;
-            out.* = .{};
-            if (length > out.bytes.len) return error.TextCapacity;
-            @memcpy(out.bytes[0..length], buffer[0..length]);
-            out.len = @intCast(length);
+            return (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, out)) orelse return error.UnsupportedStatement;
         }
 
         /// pg_get_expr of a stored policy expression: a text with queries
@@ -19805,16 +19889,16 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn policyExpressions(self: *Self, source: []const u8, table_slot: usize, policy: *const CO.Policy, out: *O.Object, snap: Snapshot) Error!void {
-            var using: Text = .{};
-            var check: Text = .{};
-            if (policy.has_using) try self.policyText(table_slot, source[policy.using.start..][0..policy.using.len], snap, &using);
-            if (policy.has_check) try self.policyText(table_slot, source[policy.check.start..][0..policy.check.len], snap, &check);
+            var using: [O.text_capacity]u8 = undefined;
+            var check: [O.text_capacity]u8 = undefined;
+            const using_len = if (policy.has_using) try self.policyText(table_slot, source[policy.using.start..][0..policy.using.len], snap, &using) else 0;
+            const check_len = if (policy.has_check) try self.policyText(table_slot, source[policy.check.start..][0..policy.check.len], snap, &check) else 0;
             // Unchanged expressions keep their stored text (ALTER POLICY).
             var buffer: [O.text_capacity]u8 = undefined;
-            const using_bytes = if (policy.has_using) using.slice() else out.usingText();
+            const using_bytes = if (policy.has_using) using[0..using_len] else out.usingText();
             if (using_bytes.len > buffer.len) return error.TextCapacity;
             @memcpy(buffer[0..using_bytes.len], using_bytes);
-            const check_bytes = if (policy.has_check) check.slice() else out.checkText();
+            const check_bytes = if (policy.has_check) check[0..check_len] else out.checkText();
             if (check_bytes.len > buffer.len - using_bytes.len) return error.TextCapacity;
             @memcpy(buffer[using_bytes.len..][0..check_bytes.len], check_bytes);
             if (policy.has_using) out.flags |= CO.policy_using;
@@ -19843,7 +19927,8 @@ pub fn Database(comptime config: Config) type {
             try policyShape(policy.command, policy.has_using, policy.has_check);
             var object: O.Object = .{ .kind = .policy, .target = table.oid, .flags = @intFromEnum(policy.command) | (if (policy.permissive) CO.policy_permissive else 0) };
             try object.setName(objectName(source, policy.name).slice());
-            if (self.catalog_objects.byName(.policy, table.oid, object.name.slice(), snap) != null) return error.DuplicateObject;
+            if (self.catalog_objects.byName(.policy, table.oid, object.name.slice(), snap) != null)
+                return self.raiseWith(error.DuplicateObject).message("policy \"{s}\" for table \"{s}\" already exists", .{ object.name.slice(), table.name.slice() }).raise();
             if (self.catalog_objects.pendingConflict(&object, snap)) |other| return self.objectPark(slot, other);
             try self.policyRoles(source, policy, &object, snap);
             try self.policyExpressions(source, table_slot, policy, &object, snap);
@@ -19876,7 +19961,8 @@ pub fn Database(comptime config: Config) type {
             var next = self.catalog_objects.items[found.index];
             if (policy.rename) {
                 const new_name = objectName(source, policy.new_name);
-                if (self.catalog_objects.byName(.policy, next.target, new_name.slice(), snap) != null) return error.DuplicateObject;
+                if (self.catalog_objects.byName(.policy, next.target, new_name.slice(), snap) != null)
+                    return self.raiseWith(error.DuplicateObject).message("policy \"{s}\" for table \"{s}\" already exists", .{ new_name.slice(), self.tables[found.table].name.slice() }).raise();
                 try next.setName(new_name.slice());
                 if (self.catalog_objects.pendingConflict(&next, snap)) |other| return self.objectPark(slot, other);
             } else {
@@ -21899,14 +21985,17 @@ pub fn Database(comptime config: Config) type {
                 return ast.none;
             }
             const table = &db.tables[found.slot];
+            // Row security is resolved as the rewriter applies it, before
+            // the executor's privilege check (check_enable_rls' 42501
+            // under row_security = off comes first).
+            const secured = (table.relkind == 'r' or table.relkind == 'p') and try db.checkRowSecurity(role, table.oid, row_security, snap);
             if (!db.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) {
                 // SELECT on some column admits the item; the columns it
                 // reads are checked after binding (privileges lane).
                 if (!db.catalog_objects.anyColumnGrant(role, table.oid, table.column_count, CO.priv_select, snap)) return db.relationDenied(found.slot);
                 if (columns) workspace.column_reads.checked.set(found.slot);
             }
-            if (table.relkind != 'r' and table.relkind != 'p') return ast.none;
-            if (!try db.checkRowSecurity(role, table.oid, row_security, snap)) return ast.none;
+            if (!secured) return ast.none;
             if (length.* == 0) {
                 if (source.len > workspace.expansion.len) return error.TextCapacity;
                 @memcpy(workspace.expansion[0..source.len], source);
@@ -21918,7 +22007,9 @@ pub fn Database(comptime config: Config) type {
             // A family read through the named table: its policies filter
             // every member's rows (the expansion reads the members).
             const family = !only and (table.relkind == 'p' or db.hasChildren(table.oid, snap));
-            try text.add(if (family) "SELECT * FROM " else "SELECT * FROM ONLY ");
+            // A family's rows carry their member's tableoid as a hidden
+            // last column (FromItem.family's form).
+            try text.add(if (family) "SELECT *, tableoid FROM " else "SELECT * FROM ONLY ");
             try text.quoted(db.namespaceName(table.namespace));
             try text.add(".");
             try text.quoted(table.name.slice());
@@ -22106,6 +22197,31 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             return letters[0..used];
+        }
+
+        /// pg_get_acl (PostgreSQL 18): the aclitem[] value bytes of a
+        /// relation's relacl (a column's attacl for objsubid > 0) into
+        /// `out`; null when the ACL is NULL or there is no such object.
+        noinline fn objectAclBytes(self: *const Self, classid: u32, object: u32, sub: i32, snap: Snapshot, out: []u8) Error!?usize {
+            if (classid != CO.class_relation or sub < 0) return null;
+            var region: types.ValueBytes = .{ .bytes = out };
+            const cell: Cell = if (self.visibleTableSlot(object, snap)) |slot| blk: {
+                if (sub == 0) break :blk try self.relationAcl(object, snap, &region);
+                if (sub > self.tables[slot].column_count) return null;
+                break :blk try self.columnAcl(object, @intCast(sub - 1), snap, &region);
+            } else blk: {
+                for (&self.seqs, 0..) |*seq, slot| {
+                    if (!seq.live or seq.oid != object or seq.dead_csn != 0) continue;
+                    if (sub != 0) return null;
+                    break :blk try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(slot, snap), snap, &region);
+                }
+                return null;
+            };
+            if (cell != .array) return null;
+            const bytes = cell.array.slice();
+            if (bytes.len > out.len) return error.TextCapacity;
+            if (bytes.ptr != out.ptr) std.mem.copyForwards(u8, out[0..bytes.len], bytes);
+            return bytes.len;
         }
 
         fn namespaceAcl(self: *const Self, oid: u32, owner: u32, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
@@ -22616,7 +22732,7 @@ pub fn Database(comptime config: Config) type {
             return mode.privileges & privileges != 0 or mode.options & options != 0;
         }
 
-        const InquiryRelation = union(enum) { table: usize, sequence: usize, catalog };
+        const InquiryRelation = union(enum) { table: usize, sequence: usize, catalog: catalog_module.View };
 
         fn inquiryRelation(self: *const Self, subject: value_module.PrivilegeSubject) Error!?InquiryRelation {
             const oid: u32 = switch (subject) {
@@ -22626,7 +22742,7 @@ pub fn Database(comptime config: Config) type {
             };
             if (self.visibleTableSlot(oid, self.seq_snap)) |slot| return .{ .table = slot };
             for (&self.seqs, 0..) |*seq, slot| if (seq.live and seq.oid == oid and seq.dead_csn == 0) return .{ .sequence = slot };
-            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return .catalog;
+            for (catalog_module.bootstrap_relations) |relation| if (relation.oid == oid) return .{ .catalog = relation.view };
             return null;
         }
 
@@ -22680,7 +22796,22 @@ pub fn Database(comptime config: Config) type {
                     const mode = try self.privilegeTextReported(request.privileges, &column_privilege_names, &column_privilege_bits, false);
                     const slot = switch (relation) {
                         .table => |slot| slot,
-                        else => return privilegeGranted(mode, if (superuser) CO.column_privileges else CO.priv_select, if (superuser) CO.column_privileges else 0),
+                        else => {
+                            // A catalog's column is looked up as a table's
+                            // (column_privilege_check: 42703 for a name,
+                            // NULL for an attribute number it lacks).
+                            if (relation == .catalog) {
+                                const columns = catalog_module.viewColumns(relation.catalog);
+                                switch (request.column) {
+                                    .none => return null,
+                                    .oid => |value| if (value < 1 or value > columns.len) return null,
+                                    .name => |name| for (columns) |column| {
+                                        if (types.same(column.name, name)) break;
+                                    } else return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name, @tagName(relation.catalog) }).raise(),
+                                }
+                            }
+                            return privilegeGranted(mode, if (superuser) CO.column_privileges else CO.priv_select, if (superuser) CO.column_privileges else 0);
+                        },
                     };
                     const table = &self.tables[slot];
                     const table_mask = self.catalog_objects.tablePrivilegeMask(role, table.oid, snap);
@@ -22697,7 +22828,7 @@ pub fn Database(comptime config: Config) type {
                         .oid => |value| if (value < 1 or value > table.column_count) return null else @intCast(value - 1),
                         .name => |name| for (table.columns[0..table.column_count], 0..) |*definition, index| {
                             if (types.same(definition.name.slice(), name)) break index;
-                        } else return error.ColumnNotFound,
+                        } else return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name, table.name.slice() }).raise(),
                     };
                     return privilegeGranted(mode, table_mask | self.catalog_objects.columnGrantMask(role, table.oid, column, snap),
                         table_options | self.columnOptions(table.oid, column, role, snap));
@@ -22835,6 +22966,7 @@ pub fn Database(comptime config: Config) type {
                 .object_address => return self.objectAddress(object, snap, out),
                 .event_object => return self.eventObject(classoid, object, out),
                 .event_rewrite => return self.eventRewrite(classoid, out),
+                .object_acl => return self.objectAclBytes(classoid, object, sub, snap, out),
             };
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
@@ -22917,6 +23049,9 @@ pub fn Database(comptime config: Config) type {
                     writer.add(self.catalog_objects.roleName(oid, snap) orelse return null);
                 },
                 CO.class_large_object => {
+                    // getObjectDescription(missing_ok): NULL for none.
+                    const key: O.Object = .{ .kind = .large_object, .target = oid };
+                    if (self.catalog_objects.findKey(&key, snap) == null) return null;
                     var digits: [20]u8 = undefined;
                     writer.add("large object ");
                     writer.add(formatUnsigned(oid, &digits));
@@ -23155,6 +23290,7 @@ pub fn Database(comptime config: Config) type {
                     identityEnd(&w);
                 },
                 1247 => {
+                    if (oid == 0) return null;
                     var schema: []const u8 = "pg_catalog";
                     var typname: []const u8 = undefined;
                     const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };
@@ -24912,8 +25048,10 @@ pub fn Database(comptime config: Config) type {
                 return result;
             }
             if (raw.len > result.bytes.len) return error.NameCapacity;
+            // SplitIdentifierString: an unquoted name runs to a separator or
+            // a blank; a quote inside it is a character of the name.
             for (raw, 0..) |byte, index| {
-                switch (byte) { '.', '"', ' ', '\t', '\r', '\n', 0 => return error.InvalidName, else => {} }
+                switch (byte) { '.', ' ', '\t', '\r', '\n', 0 => return error.InvalidName, else => {} }
                 result.bytes[index] = types.lower(byte);
             }
             result.len = raw.len;
@@ -30626,6 +30764,9 @@ pub fn Database(comptime config: Config) type {
                     try self.alterTable(slot, &alter, snap);
                 }
             }
+            // Other tables' policies whose expressions read it
+            // (recordDependencyOnExpr): 2BP01, or dropped under CASCADE.
+            try self.dropReadingPolicies(slot, index, cascade, snap);
             // Its row type outlives no column, routine or cast (B11 wave 6,
             // records lane); CASCADE over them is not provided (0A000).
             if (row_types.hasRowType(table.relkind)) {
@@ -32210,6 +32351,53 @@ pub fn Database(comptime config: Config) type {
             const lines = self.cascade_bytes[0..self.cascade_used];
             if (self.cascade_count == 1) return self.notice(.notice).message("{s}", .{lines}).send();
             self.notice(.notice).message("drop cascades to {d} other objects", .{self.cascade_count}).detail("{s}", .{lines}).send();
+        }
+
+        /// CREATE POLICY records a dependency on every relation its USING
+        /// and WITH CHECK expressions read: dropping one of them without
+        /// CASCADE is 2BP01 naming the policy; CASCADE drops the policy.
+        noinline fn dropReadingPolicies(self: *Self, slot: u16, index: usize, cascade: bool, snap: Snapshot) Error!void {
+            const table = &self.tables[index];
+            for (&self.catalog_objects.items, 0..) |*o, position| {
+                if (!o.used or o.kind != .policy or o.target == table.oid or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                if (!self.policyReads(o, table.oid, snap)) continue;
+                const owner_slot = self.visibleTableSlot(o.target, snap) orelse continue;
+                if (O.pendingOf(o, snap)) |other| return self.objectPark(slot, other);
+                const owner = &self.tables[owner_slot];
+                if (!cascade) return self.raiseWith(error.DependentObjects).message("cannot drop {f} because other objects depend on it", .{self.relationLabel(table)})
+                    .detail("policy {s} on {f} depends on {f}", .{ o.name.slice(), self.relationLabel(owner), self.relationLabel(table) })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                self.noteCascade("policy {s} on {f}", .{ o.name.slice(), self.relationLabel(owner) });
+                const oid = o.oid;
+                try self.reserveWrites(slot, 2);
+                self.objectDelete(slot, position, snap);
+                const comment: O.Object = .{ .kind = .comment, .grantee = CO.class_policy, .target = oid };
+                if (self.catalog_objects.findKey(&comment, snap)) |at| self.objectDelete(slot, at, snap);
+            }
+        }
+
+        /// Whether a stored policy's expressions name relation `oid` in a
+        /// FROM clause (their stored text qualifies relations outside
+        /// public; unqualified ones are public's).
+        fn policyReads(self: *Self, policy: *const O.Object, oid: u32, snap: Snapshot) bool {
+            const pool = self.workspace.pool();
+            for ([_][]const u8{ policy.usingText(), policy.checkText() }) |text| {
+                if (text.len == 0 or std.mem.indexOf(u8, text, "SELECT") == null) continue;
+                const mark = markPool(pool);
+                defer resetPool(pool, mark);
+                _ = P.parseExpression(text, pool) catch continue;
+                for (pool.queries[mark.query_len..pool.query_len]) |*query| {
+                    for (query.items[0..query.item_count]) |*item| {
+                        if (item.query != ast.none or item.name.len == 0) continue;
+                        const schema_name: ?Name = if (item.schema) |schema| identName(text, schema) else null;
+                        const namespace = namespaceFor(&self.catalog, if (schema_name) |*name| name.slice() else null, snap) orelse continue;
+                        const name = identName(text, item.name);
+                        const found = self.catalog.findIn(namespace, name.slice(), snap) orelse continue;
+                        if (found.kind != 'S' and self.tables[found.slot].oid == oid) return true;
+                    }
+                }
+            }
+            return false;
         }
 
         /// reportDependentObjects' 2BP01 for DROP TABLE / VIEW without
@@ -34708,12 +34896,21 @@ pub fn Database(comptime config: Config) type {
                     const update: B.Update = .{ .table = merge.table, .values = when.values, .where = ast.none, .key = ast.none, .defaults = when.defaults, .generated = when.generated, .checks = merge.checks };
                     self.conflict_updating = true;
                     defer self.conflict_updating = false;
-                    if (!try self.updateOne(slot, ctx, &update, row, goal, cells, snap)) return;
+                    // ExecMergeMatched's TM_SelfModified names both verbs.
+                    const changed = self.updateOne(slot, ctx, &update, row, goal, cells, snap) catch |err| {
+                        if (err == error.TriggeredDataChangeViolation) return self.triggeredChange("updated or deleted");
+                        return err;
+                    };
+                    if (!changed) return;
                     try self.mergeReturn(slot, ctx, merge, "UPDATE", goal, written);
                 },
                 .delete => {
                     try self.securityCheckKind(ctx, merge.table, cells, .merge_delete);
-                    if (self.rowHooks(merge.table, routine_catalog.tg_delete, '4', snap) and !try self.beforeRow(merge.table, routine_catalog.tg_delete, null, cells, null, snap)) return;
+                    if (self.rowHooks(merge.table, routine_catalog.tg_delete, '4', snap)) {
+                        const settled = table.versions[goal].hasDeletion();
+                        if (!try self.beforeRow(merge.table, routine_catalog.tg_delete, null, cells, null, snap)) return;
+                        if (!settled and table.versions[goal].hasDeletion()) return self.triggeredChange("updated or deleted");
+                    }
                     try self.referencedChange(slot, merge.table, cells, null, snap);
                     if (!table.versions[goal].hasDeletion()) {
                         try self.reserveWrites(slot, 1);
@@ -42993,6 +43190,13 @@ pub fn Database(comptime config: Config) type {
 
         /// Statement-level triggers of the named table for each event.
         fn statementTriggers(self: *Self, table_index: usize, timing: u8, events: []const u8, snap: Snapshot) Error!void {
+            return self.statementTriggersOf(table_index, timing, events, null, snap);
+        }
+
+        /// ExecBSUpdateTriggers / ExecASUpdateTriggers: a statement-level
+        /// UPDATE OF trigger fires only when the SET list (`assigned`,
+        /// numbered as `table_index`) names one of its columns.
+        fn statementTriggersOf(self: *Self, table_index: usize, timing: u8, events: []const u8, assigned: ?*const [config.columns]u16, snap: Snapshot) Error!void {
             var list: [config.triggers]RC.TriggerIndex = undefined;
             const count = self.objects.tableTriggers(self.tables[table_index].oid, snap, &list);
             if (count == 0) return;
@@ -43000,6 +43204,7 @@ pub fn Database(comptime config: Config) type {
             for (events) |event| for (list[0..count]) |position| {
                 const trigger = &self.objects.triggers[position];
                 if (!self.triggerMatches(trigger, timing, false, event)) continue;
+                if (assigned != null and !self.updateOfFires(trigger, event, assigned, table_index, null, null, table_index, snap)) continue;
                 if (!try self.triggerWhen(trigger, table_index, null, null)) continue;
                 _ = try self.callTrigger(trigger, table_index, timing, false, event, null, null, snap);
             };
@@ -43031,10 +43236,10 @@ pub fn Database(comptime config: Config) type {
         fn afterEvents(self: *Self, slot: u16, statement_table: usize, assigned: ?*const [config.columns]u16, events: []const u8, snap: Snapshot) Error!void {
             if (self.ri_len == self.ri_base and !self.cascadedWrites(slot, statement_table, snap)) {
                 try self.afterTriggers(slot, self.statement_start, assigned, snap);
-                return self.statementTriggers(statement_table, 0, events, snap);
+                return self.statementTriggersOf(statement_table, 0, events, assigned, snap);
             }
             try self.afterTriggersIn(slot, self.statement_start, assigned, snap, .{ .target = statement_table });
-            try self.statementTriggers(statement_table, 0, events, snap);
+            try self.statementTriggersOf(statement_table, 0, events, assigned, snap);
             try self.afterTriggersIn(slot, self.statement_start, null, snap, .{ .target = statement_table, .cascaded = true });
             try self.cascadedStatements(snap, null);
         }
@@ -43313,7 +43518,8 @@ pub fn Database(comptime config: Config) type {
                     else => "indexes",
                 }}).raise(),
                 else => if (kind & tg.tg_instead != 0)
-                    return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a {s}", .{ relname, if (table.relkind == 'p') "partitioned table" else "table" }).detail("Tables cannot have INSTEAD OF triggers.", .{}).raise(),
+                    // A partitioned table is "a table" here too (trigger.c).
+                    return self.raiseWith(error.WrongObjectType).message("\"{s}\" is a table", .{relname}).detail("Tables cannot have INSTEAD OF triggers.", .{}).raise(),
             }
             if (transitions and row and table.relkind == 'p')
                 return self.raiseWith(error.UnsupportedStatement).message("\"{s}\" is a partitioned table", .{relname}).detail("ROW triggers with transition tables are not supported on partitioned tables.", .{}).raise();
@@ -45066,8 +45272,8 @@ pub fn Database(comptime config: Config) type {
                     var signature: [2 * type_text_bytes]u8 = undefined;
                     var writer: ContextWriter = .{ .out = &signature };
                     self.writeRoutineSignature(&writer, dependent.index);
-                    const routine = &self.objects.routines[dependent.index];
-                    self.dependentLine(lines, "owner of {s} {s}", .{ if (routine.kind == 'p') "procedure" else "function", signature[0..writer.len] });
+                    // getObjectDescription: "function" for a procedure too.
+                    self.dependentLine(lines, "owner of function {s}", .{signature[0..writer.len]});
                 },
                 .object => {
                     const o = &self.catalog_objects.items[dependent.index];

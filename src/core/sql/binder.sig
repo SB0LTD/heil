@@ -1142,6 +1142,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Expansion text [start, end) of temporary views: unqualified
             /// names there resolve in temp_namespace before public.
             temp_view_text: []const [2]usize = &.{},
+            /// Inlined SQL routine bodies in the source (their [start, end)
+            /// offsets): their names resolve on the search path, as the
+            /// routine's own statements would, not as stored view text.
+            inline_text: []const [2]usize = &.{},
             /// The FROM item's call node bindTableFunction binds: it may be
             /// a set-returning routine or return a record (B11 wave 4).
             table_function: u16 = none,
@@ -4381,6 +4385,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .booland_statefunc, .boolor_statefunc => return builtinSignature(context, n, args[0..count], &[_]T{ .boolean, .boolean }, .boolean),
                 .pg_settings_get_flags => return builtinSignature(context, n, args[0..count], &[_]T{.text}, types.arrayType(.text).?),
                 .pg_describe_object => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .text),
+                .pg_get_acl => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, types.arrayType(.aclitem).?),
                 .pg_identify_object, .pg_identify_object_as_address => {
                     try builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .record);
                     n.typmod = -1;
@@ -12274,6 +12279,19 @@ pub fn Binder(comptime config: types.Config) type {
                 return id;
             }
             if (target == .boolean and value.integral(ty) and context.booleanIntegers()) return id;
+            // A reg type assigned to text (`relid := TG_RELID::regclass`)
+            // is its output function's text, the object's name.
+            const reg = context.node(id).reg;
+            if (target == .text and ty == .oid and reg != .none) {
+                // In place, so a list holding `id` keeps it.
+                const inner = try context.pool.add(context.node(id).*);
+                context.node(inner).next = none;
+                const n = context.node(id);
+                const next = n.next;
+                n.* = .{ .kind = .function, .func = ast.regOutFunc(reg), .integer = @intFromEnum(reg), .b = inner, .ty = .text, .typmod = -1, .next = next };
+                try context.pool.raise(id, inner);
+                return id;
+            }
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
             return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
@@ -12543,13 +12561,18 @@ pub fn Binder(comptime config: types.Config) type {
             // PostgreSQL reports a relation in a missing schema as 42P01.
             const namespace = if (schema != null) qualifierNamespace(context, schema) catch |err| {
                 return if (err == error.UndefinedSchema) error.TableNotFound else err;
-            } else if (context.stored_source_start != 0 and name.span.start >= context.stored_source_start)
+            } else if (context.stored_source_start != 0 and name.span.start >= context.stored_source_start and !inlinedText(context, name.span.start))
                 storedNamespace(context, name)
             else if (context.routine_path_known)
                 try relationPathNamespace(context, null, name)
             else if (publicLookup(context, name)) catalog.public_namespace else return error.TableNotFound;
             const wanted = toName(context, name);
             return context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse return error.TableNotFound;
+        }
+
+        fn inlinedText(context: *const Context, at: usize) bool {
+            for (context.inline_text) |range| if (at >= range[0] and at < range[1]) return true;
+            return false;
         }
 
         /// An unqualified relation name in a stored view text: public,
@@ -12579,6 +12602,20 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.temp_namespace == 0) return error.UnsupportedStatement;
             if (schema != null and namespace != context.temp_namespace) return fail(context, error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
             return context.temp_namespace;
+        }
+
+        /// A DML target: a user table; a system catalog is the table its
+        /// view stands for, whose rows nobody here may change (42501, as
+        /// pg_class_aclcheck refuses them to a non-superuser).
+        fn resolveTarget(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error!usize {
+            const found = lookupRelation(context, schema, name) catch |err| {
+                if (err != error.TableNotFound) return err;
+                if (viewOf(context, schema, name)) |view| if (catalog.bootstrapRelationOid(view) != null)
+                    return fail(context, error.InsufficientPrivilege).message("permission denied for table {s}", .{@tagName(view)}).raise();
+                return relationMissing(context, schema, name);
+            };
+            if (found.kind == 'S') return error.TableNotFound;
+            return found.slot;
         }
 
         /// A user table, optionally schema-qualified.
@@ -15523,7 +15560,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // A domain column's values are named by the domain.
                 n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
-                if (!rel.privilege_exempt) noteRead(context, rel.table orelse rel.read_table, column);
+                // A secured family's hidden tableoid is no column of the table.
+                const hidden = rel.family_tableoid and column + 1 == plansOf(context).items[rel.plan].count;
+                if (!rel.privilege_exempt and !hidden) noteRead(context, rel.table orelse rel.read_table, column);
                 // A column's collation is implicit (a COLLATE clause on the
                 // reference keeps its own).
                 if (!n.collate_clause) {
@@ -21005,6 +21044,14 @@ pub fn Binder(comptime config: types.Config) type {
                     source.expansion = item.view and item.view_table == none;
                     rel.family_tableoid = item.family;
                     source.family = item.family;
+                    if (item.secured_table != none) {
+                        // tableoid through a row-security expansion: a
+                        // family's hidden last column (secureItem), else
+                        // the table's own OID.
+                        const secured = &context.tables[item.secured_table];
+                        const child_plan = &plans.items[child];
+                        if (child_plan.count == secured.column_count + 1 and types.same(child_plan.names[child_plan.count - 1].slice(), "tableoid")) rel.family_tableoid = true else rel.catalog_oid = secured.oid;
+                    }
                     if (item.view_table != none) {
                         const view = &context.tables[item.view_table];
                         if (row_types.hasRowType(view.relkind)) rel.row_type = row_types.rowTypeOf(view.oid);
@@ -22828,7 +22875,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .insert => {
                     const insert = &statement.insert;
                     try notTransition(context, insert.schema, insert.table);
-                    const index = try modifyingTable(context, try resolveQualified(context, insert.schema, insert.table), true);
+                    const index = try modifyingTable(context, try resolveTarget(context, insert.schema, insert.table), true);
                     const entry = &context.tables[index];
                     var mapping: [config.columns]usize = @splat(0);
                     var mapped: [config.columns]bool = @splat(false);
@@ -22974,7 +23021,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const update = &statement.update;
                     try notTransition(context, update.schema, update.table);
                     const family = context.family_target != null;
-                    const index = try modifyingTable(context, context.family_target orelse try resolveQualified(context, update.schema, update.table), family);
+                    const index = try modifyingTable(context, context.family_target orelse try resolveTarget(context, update.schema, update.table), family);
                     const entry = &context.tables[index];
                     var scope = tableScope(context, index);
                     // A family member keeps the name the statement used.
@@ -23029,7 +23076,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const delete = &statement.delete;
                     try notTransition(context, delete.schema, delete.table);
                     const family = context.family_target != null;
-                    const index = try modifyingTable(context, context.family_target orelse try resolveQualified(context, delete.schema, delete.table), family);
+                    const index = try modifyingTable(context, context.family_target orelse try resolveTarget(context, delete.schema, delete.table), family);
                     var scope = tableScope(context, index);
                     if (family) scope.rels[0].name = toName(context, delete.table);
                     if (delete.alias) |alias| {
@@ -27559,7 +27606,7 @@ pub fn Binder(comptime config: types.Config) type {
             // Through a family (Database.familyMerge) each member, and the
             // root for the inserts, is bound as the target in turn.
             const family = context.family_target != null;
-            const named = context.family_target orelse try resolveQualified(context, merge.table.schema, merge.table.name);
+            const named = context.family_target orelse try resolveTarget(context, merge.table.schema, merge.table.name);
             // CheckValidResultRel (42809).
             if (context.tables[named].relkind == 'm') return fail(context, error.WrongObjectType).message("cannot execute MERGE on relation \"{s}\"", .{context.tables[named].name.slice()})
                 .detail("This operation is not supported for materialized views.", .{}).raise();
