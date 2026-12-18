@@ -19440,21 +19440,22 @@ pub fn Database(comptime config: Config) type {
 
         /// Canonical text of a policy expression over table `table_slot`
         /// (bound like a CHECK constraint: boolean, no subqueries).
-        fn policyText(self: *Self, table_slot: usize, text: []const u8, snap: Snapshot, out: *Text) Error!void {
+        fn policyText(self: *Self, table_slot: usize, text: []const u8, snap: Snapshot, out: *[O.text_capacity]u8) Error!usize {
             const context = self.bindContext(text, .standard, snap);
             const id = try B.bindPolicyText(&context, text, table_slot);
             if (!B.hasSubquery(&context, id)) {
-                if (G.column(self.workspace.pool(), text, id, .boolean, out)) |_| return else |err| if (err == error.TextCapacity) return err;
+                var plain: Text = .{};
+                // Past a cell's text_bytes the ruleutils form below takes
+                // it: a policy's text is a catalog object's (O.text_capacity).
+                if (G.column(self.workspace.pool(), text, id, .boolean, &plain)) |_| {
+                    @memcpy(out[0..plain.len], plain.slice());
+                    return plain.len;
+                } else |_| {}
             }
             // Subqueries (and forms outside the plain deparser): ruleutils'
             // pg_get_expr text, as PostgreSQL stores the policy's tree.
             const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true };
-            var buffer: [O.text_capacity]u8 = undefined;
-            const length = (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, &buffer)) orelse return error.UnsupportedStatement;
-            out.* = .{};
-            if (length > out.bytes.len) return error.TextCapacity;
-            @memcpy(out.bytes[0..length], buffer[0..length]);
-            out.len = @intCast(length);
+            return (try self.deparseExpression(&scope, &self.tables[table_slot], text, ruleutils_types.BOOL, -1, false, false, out)) orelse return error.UnsupportedStatement;
         }
 
         /// pg_get_expr of a stored policy expression: a text with queries
@@ -19487,16 +19488,16 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn policyExpressions(self: *Self, source: []const u8, table_slot: usize, policy: *const CO.Policy, out: *O.Object, snap: Snapshot) Error!void {
-            var using: Text = .{};
-            var check: Text = .{};
-            if (policy.has_using) try self.policyText(table_slot, source[policy.using.start..][0..policy.using.len], snap, &using);
-            if (policy.has_check) try self.policyText(table_slot, source[policy.check.start..][0..policy.check.len], snap, &check);
+            var using: [O.text_capacity]u8 = undefined;
+            var check: [O.text_capacity]u8 = undefined;
+            const using_len = if (policy.has_using) try self.policyText(table_slot, source[policy.using.start..][0..policy.using.len], snap, &using) else 0;
+            const check_len = if (policy.has_check) try self.policyText(table_slot, source[policy.check.start..][0..policy.check.len], snap, &check) else 0;
             // Unchanged expressions keep their stored text (ALTER POLICY).
             var buffer: [O.text_capacity]u8 = undefined;
-            const using_bytes = if (policy.has_using) using.slice() else out.usingText();
+            const using_bytes = if (policy.has_using) using[0..using_len] else out.usingText();
             if (using_bytes.len > buffer.len) return error.TextCapacity;
             @memcpy(buffer[0..using_bytes.len], using_bytes);
-            const check_bytes = if (policy.has_check) check.slice() else out.checkText();
+            const check_bytes = if (policy.has_check) check[0..check_len] else out.checkText();
             if (check_bytes.len > buffer.len - using_bytes.len) return error.TextCapacity;
             @memcpy(buffer[using_bytes.len..][0..check_bytes.len], check_bytes);
             if (policy.has_using) out.flags |= CO.policy_using;
