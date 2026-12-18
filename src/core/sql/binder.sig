@@ -25812,20 +25812,20 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// Whether the tree names the table itself as a value (a
         /// whole-row Var: an unqualified name that is no column).
-        fn wholeRowReference(context: *const Context, id: u16, table: []const u8, columns: []const V.Column) bool {
+        fn partitionWholeRow(context: *const Context, id: u16, table: []const u8, columns: []const V.Column) bool {
             if (id == none) return false;
             const n = context.node(id);
             if (n.kind == .column and !n.star and n.qualifier.len == 0) {
                 const name = toName(context, n.name);
                 if (types.same(name.slice(), table) and definitionColumn(columns, name.slice()) == null) return true;
             }
-            if (wholeRowReference(context, n.a, table, columns) or wholeRowReference(context, n.c, table, columns)) return true;
+            if (partitionWholeRow(context, n.a, table, columns) or partitionWholeRow(context, n.c, table, columns)) return true;
             if (listOwner(n.kind)) {
                 var item = n.b;
-                while (item != none) : (item = context.node(item).next) if (wholeRowReference(context, item, table, columns)) return true;
+                while (item != none) : (item = context.node(item).next) if (partitionWholeRow(context, item, table, columns)) return true;
                 return false;
             }
-            return wholeRowReference(context, n.b, table, columns);
+            return partitionWholeRow(context, n.b, table, columns);
         }
 
         fn referencedColumns(context: *const Context, id: u16, columns: []const V.Column, seen: *[config.columns]bool) void {
@@ -27233,7 +27233,7 @@ pub fn Binder(comptime config: types.Config) type {
                     var seen: [config.columns]bool = @splat(false);
                     referencedColumns(context, element.node, columns, &seen);
                     // A whole-row reference reads every column.
-                    if (wholeRowReference(context, element.node, toName(context, create.name).slice(), columns)) @memset(seen[0..columns.len], true);
+                    if (partitionWholeRow(context, element.node, toName(context, create.name).slice(), columns)) @memset(seen[0..columns.len], true);
                     for (seen, 0..) |hit, at| if (hit and at < columns.len and columns[at].default_kind == .generated)
                         return failAt(context, error.InvalidObjectDefinition, element.start).message("cannot use generated column in partition key", .{}).detail("Column \"{s}\" is a generated column.", .{columns[at].name.slice()}).raise();
                     try partitionExpressionShape(context, element.node, element.start);
@@ -27313,8 +27313,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return false;
             const n = context.node(id);
             switch (n.kind) {
-                .aggregate => return fail(context, error.GroupingError.message("aggregate functions are not allowed in partition key expressions", .{}).raise(),
-                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement.message("cannot use subquery in partition key expression", .{}).raise(),
+                .aggregate => return fail(context, error.GroupingError).message("aggregate functions are not allowed in partition key expressions", .{}).raise(),
+                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement).message("cannot use subquery in partition key expression", .{}).raise(),
                 .column => {
                     if (n.qualifier.len == 0 and systemColumn(toName(context, n.name).slice()))
                         return fail(context, error.InvalidObjectDefinition).message("partition key expressions cannot contain system column references", .{}).raise();
@@ -27322,12 +27322,12 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            if (n.window != none) return fail(context, error.WindowingError.message("window functions are not allowed in partition key expressions", .{}).raise();
+            if (n.window != none) return fail(context, error.WindowingError).message("window functions are not allowed in partition key expressions", .{}).raise();
             // A built-in aggregate parses as a call (bound later).
             if (n.kind == .function and n.name.len != 0 and P.builtinAggregateName(toName(context, n.name).slice()))
-                return fail(context, error.GroupingError.message("aggregate functions are not allowed in partition key expressions", .{}).raise();
+                return fail(context, error.GroupingError).message("aggregate functions are not allowed in partition key expressions", .{}).raise();
             if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
-                return fail(context, error.UnsupportedStatement.message("set-returning functions are not allowed in partition key expressions", .{}).raise();
+                return fail(context, error.UnsupportedStatement).message("set-returning functions are not allowed in partition key expressions", .{}).raise();
             var reads = try partitionExpressionWalk(context, n.a, start);
             reads = (try partitionExpressionWalk(context, n.c, start)) or reads;
             if (listOwner(n.kind)) {
