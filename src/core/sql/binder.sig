@@ -15236,7 +15236,9 @@ pub fn Binder(comptime config: types.Config) type {
                 // A domain column's values are named by the domain.
                 n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
-                if (!rel.privilege_exempt) noteRead(context, rel.table orelse rel.read_table, column);
+                // A secured family's hidden tableoid is no column of the table.
+                const hidden = rel.family_tableoid and column + 1 == plansOf(context).items[rel.plan].count;
+                if (!rel.privilege_exempt and !hidden) noteRead(context, rel.table orelse rel.read_table, column);
                 // A column's collation is implicit (a COLLATE clause on the
                 // reference keeps its own).
                 if (!n.collate_clause) {
@@ -20583,6 +20585,14 @@ pub fn Binder(comptime config: types.Config) type {
                     source.expansion = item.view and item.view_table == none;
                     rel.family_tableoid = item.family;
                     source.family = item.family;
+                    if (item.secured_table != none) {
+                        // tableoid through a row-security expansion: a
+                        // family's hidden last column (secureItem), else
+                        // the table's own OID.
+                        const secured = &context.tables[item.secured_table];
+                        const child_plan = &plans.items[child];
+                        if (child_plan.count == secured.column_count + 1 and types.same(child_plan.names[child_plan.count - 1].slice(), "tableoid")) rel.family_tableoid = true else rel.catalog_oid = secured.oid;
+                    }
                     if (item.view_table != none) {
                         const view = &context.tables[item.view_table];
                         if (row_types.hasRowType(view.relkind)) rel.row_type = row_types.rowTypeOf(view.oid);

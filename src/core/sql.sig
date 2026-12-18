@@ -21517,7 +21517,9 @@ pub fn Database(comptime config: Config) type {
             // A family read through the named table: its policies filter
             // every member's rows (the expansion reads the members).
             const family = !only and (table.relkind == 'p' or db.hasChildren(table.oid, snap));
-            try text.add(if (family) "SELECT * FROM " else "SELECT * FROM ONLY ");
+            // A family's rows carry their member's tableoid as a hidden
+            // last column (FromItem.family's form).
+            try text.add(if (family) "SELECT *, tableoid FROM " else "SELECT * FROM ONLY ");
             try text.quoted(db.namespaceName(table.namespace));
             try text.add(".");
             try text.quoted(table.name.slice());
