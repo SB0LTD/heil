@@ -23,6 +23,7 @@ const jsonb = @import("jsonb.sig");
 const json_build = @import("json_build.sig");
 const jsonpath = @import("jsonpath.sig");
 const formats = @import("functions_format.sig");
+const json_sets = @import("json_sets.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -33,6 +34,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
     const J = Io.Documents;
     const JB = json_build.JsonBuild(config);
     const JP = jsonpath.Engine(config);
+    const Sets = json_sets.Rows(config, E);
     return struct {
         fn node(ctx: *const E.Context, id: u16) *const ast.Node {
             return &ctx.pool.nodes[id];
@@ -1197,10 +1199,24 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 .unspecified, .null_value, .unknown => .null_value,
                 .error_value => error.NoSqlJsonItem,
                 .default_value => E.eval(state.ctx, default_id),
-                .empty_array => convertText("[]", ty, typmod, state.ctx.session),
-                .empty_object => convertText("{}", ty, typmod, state.ctx.session),
+                .empty_array => populated(state.ctx, "[]", ty, typmod),
+                .empty_object => populated(state.ctx, "{}", ty, typmod),
                 .true_value, .false_value => booleanValue(kind == .true_value, ty, typmod, state.ctx.session),
             };
+        }
+
+        /// The json_populate_type rules (arrays and composite types).
+        fn populates(ty: types.Type, typmod: i32) bool {
+            return types.isArray(ty) or (ty == .record and typmod > 0);
+        }
+
+        /// An EMPTY ARRAY / EMPTY OBJECT value of the RETURNING type: its
+        /// JSON through json_populate_type (an array needs a JSON array),
+        /// else through the type's input.
+        fn populated(ctx: *const E.Context, text: []const u8, ty: types.Type, typmod: i32) Error!V.Cell {
+            if (!populates(ty, typmod)) return convertText(text, ty, typmod, ctx.session);
+            const document = try Io.parse(.jsonb, -1, text, ctx.session);
+            return Sets.populateType(ctx, document.jsonb.slice(), 0, ty, typmod);
         }
 
         fn booleanValue(truth: bool, ty: types.Type, typmod: i32, session: *const value.Session) Error!V.Cell {
@@ -1278,7 +1294,8 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const count = state_items.count;
             if (count == 0) return null;
             try J.endContainer(&collected, header, count);
-            const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or ty == .json or ty == .jsonb;
+            // A composite type reads as JSON_QUERY does (transformJsonTableColumn).
+            const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or ty == .json or ty == .jsonb or (ty == .record and typmod > 0);
             // The first item (after a narrow or a wide container header).
             var items = jsonb.Members.init(collected.written(), 0);
             const first = items.next().?.value;
@@ -1325,6 +1342,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             // OMIT QUOTES: a string's text goes through the type's input.
             if (spec.quotes == .omit and result[0] == @intFromEnum(jsonb.Tag.string)) return try convertText(jsonb.stringAt(result, 0), ty, typmod, session);
             if (ty == .jsonb) return try jsonbResult(result, session);
+            if (populates(ty, typmod)) return try Sets.populateType(state.ctx, result, 0, ty, typmod);
             var text: V.Text = .{};
             return try convertText(try renderOf(result, 0, text_memory, &text), ty, typmod, session);
         }

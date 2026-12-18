@@ -18943,7 +18943,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const spec = ast.JsonTableColumn.decode(n.integer);
                 const B = ast.JsonTableColumn.Behavior;
                 // A domain-typed column (its value type, the domain checked).
-                if (n.star and spec.kind != .ordinality) try bindJsonReturningUserType(context, n);
+                if (n.star and spec.kind != .ordinality) try bindJsonReturningUserType(context, n, true);
                 switch (spec.kind) {
                     .ordinality => {
                         if (ordinality_found) return fail(context, error.Syntax).message("only one FOR ORDINALITY column is allowed", .{}).position(identStart(n.name)).raise();
@@ -19312,7 +19312,7 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return quotesWithWrapper(context, n.name);
             }
-            if (column.star) try bindJsonReturningUserType(context, column);
+            if (column.star) try bindJsonReturningUserType(context, column, n.integer == 2);
             const ty = column.cast_type;
             const typmod = column.typmod;
             for ([_]*u16{ &column.b, &column.c }) |slot| if (slot.* != none) {
@@ -19329,19 +19329,27 @@ pub fn Binder(comptime config: types.Config) type {
         /// (transformJsonOutput): a domain is its value type with the
         /// domain as `nominal` (results and ON EMPTY / ON ERROR values are
         /// coerced to it); pseudo-types are 0A000.
-        fn bindJsonReturningUserType(context: *const Context, column: *ast.Node) Error!void {
+        /// `populated`: JSON_QUERY and JSON_TABLE columns, which read a
+        /// composite type through json_populate_type.
+        fn bindJsonReturningUserType(context: *const Context, column: *ast.Node, populated: bool) Error!void {
             const name = toName(context, column.qualifier);
             for ([_][]const u8{ "record", "anyarray", "anyelement", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange", "void", "trigger", "event_trigger", "internal", "cstring", "language_handler", "fdw_handler", "table_am_handler", "index_am_handler", "tsm_handler", "unknown" }) |pseudo| {
                 if (types.same(name.slice(), pseudo)) return fail(context, error.UnsupportedStatement).message("returning pseudo-types is not supported in SQL/JSON functions", .{}).raise();
             }
             const index = (try userTypeLookup(context, column.qualifier, .{}, .domain, true)) orelse {
+                if (populated) if (try userTypeLookup(context, column.qualifier, .{}, .composite_type, true)) |composite| {
+                    // A composite type: record with the type's OID.
+                    column.cast_type = .record;
+                    column.typmod = @intCast(compositeCatalog(context).?.items[composite].oid);
+                    return;
+                };
                 if (try userTypeLookup(context, column.qualifier, .{}, .enum_type, false) != null or
                     try userTypeLookup(context, column.qualifier, .{}, .composite_type, false) != null) return error.UnsupportedStatement;
                 return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).raise();
             };
             const object = &compositeCatalog(context).?.items[index];
             const info = object.domain;
-            if (info.version == 1 or info.base == .record or info.base == .unknown) return error.UnsupportedStatement;
+            if (info.version == 1 or info.base == .unknown or (info.base == .record and (!populated or info.typmod <= 0))) return error.UnsupportedStatement;
             column.cast_type = info.base;
             column.typmod = info.typmod;
             column.nominal = object.oid;
