@@ -4367,7 +4367,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const next = try c.peek();
                     const follows = (next.kind == .symbol and next.symbol == .lparen) or (next.kind == .word and types.keyword(next.raw(self.source), "loop"));
                     if (!follows) return null;
-                    if (self.frame.cursor_decl[index] == 0) return error.Syntax;
+                    if (self.frame.cursor_decl[index] == 0) return self.syntaxFailureAt("cursor FOR loop must use a bound cursor variable", c.current.start);
                     return index;
                 }
 
@@ -4486,7 +4486,7 @@ pub fn Routines(comptime config: types.Config) type {
                     try c.expect("loop");
                     const body = c.*;
                     const spec = try self.cursorSpec(self.frame.cursor_decl[variable] - 1);
-                    try checkActuals(&spec, &actuals);
+                    try self.checkActuals(&spec, &actuals, variable);
                     const saved = self.frame.variables.count;
                     defer self.frame.variables.count = saved;
                     var signal: Signal = .normal;
@@ -4652,16 +4652,24 @@ pub fn Routines(comptime config: types.Config) type {
                     present: bool = false,
                     spans: [config.routine_args]Span = undefined,
                     names: [config.routine_args]Name = undefined,
+                    /// Where each argument starts (its name when named), and
+                    /// the `,` or `)` after it.
+                    starts: [config.routine_args]usize = undefined,
+                    ends: [config.routine_args]usize = undefined,
+                    /// The `(`.
+                    open_at: usize = 0,
                     count: usize = 0,
                 };
 
                 fn cursorActuals(self: *Self, out: *CursorActuals) Error!void {
                     const c = &self.cursor;
+                    out.open_at = c.current.start;
                     if (!try c.takeSymbol(.lparen)) return;
                     out.present = true;
                     while (true) {
                         if (out.count == out.spans.len) return error.ColumnCapacity;
                         out.names[out.count] = .{};
+                        out.starts[out.count] = c.current.start;
                         if (try namedAhead(c)) {
                             out.names[out.count] = try c.identifier();
                             // `:=` or `=>` (two adjacent symbols).
@@ -4670,6 +4678,7 @@ pub fn Routines(comptime config: types.Config) type {
                         }
                         const span = try self.expression(.{ .comma = true, .semicolon = false, .rparen = true });
                         out.spans[out.count] = span;
+                        out.ends[out.count] = c.current.start;
                         out.count += 1;
                         if (!try c.takeSymbol(.comma)) break;
                     }
@@ -4678,18 +4687,28 @@ pub fn Routines(comptime config: types.Config) type {
 
                 /// 42601 as PostgreSQL's read_cursor_args: arguments for a
                 /// cursor without them, none (or too few / many) for one
-                /// with them, a name given twice or not an argument.
-                fn checkActuals(spec: *const CursorSpec, actuals: *const CursorActuals) Error!void {
+                /// with them, a name given twice or not an argument, each
+                /// with its message and position.
+                fn checkActuals(self: *Self, spec: *const CursorSpec, actuals: *const CursorActuals, variable: usize) Error!void {
+                    const cursor_name = self.frame.variables.items[variable].name.slice();
+                    var text: [256]u8 = undefined;
                     if (spec.arg_count == 0) {
-                        if (actuals.present) return error.Syntax;
+                        if (actuals.present) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "cursor \"{s}\" has no arguments", .{cursor_name}) catch "syntax error", actuals.open_at);
                         return;
                     }
-                    if (!actuals.present or actuals.count != spec.arg_count) return error.Syntax;
+                    if (!actuals.present) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "cursor \"{s}\" has arguments", .{cursor_name}) catch "syntax error", actuals.open_at);
                     var seen: u64 = 0;
                     for (0..actuals.count) |index| {
-                        const position = try actualPosition(spec, actuals, index);
-                        if (seen & (@as(u64, 1) << @intCast(position)) != 0) return error.Syntax;
+                        const position = actualPosition(spec, actuals, index) catch
+                            return self.syntaxFailureAt(std.fmt.bufPrint(&text, "cursor \"{s}\" has no argument named \"{s}\"", .{ cursor_name, actuals.names[index].slice() }) catch "syntax error", actuals.starts[index]);
+                        if (position >= spec.arg_count or seen & (@as(u64, 1) << @intCast(position)) != 0) {
+                            if (position >= spec.arg_count) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "too many arguments for cursor \"{s}\"", .{cursor_name}) catch "syntax error", actuals.ends[index - 1]);
+                            return self.syntaxFailureAt(std.fmt.bufPrint(&text, "value for parameter \"{s}\" of cursor \"{s}\" specified more than once", .{ spec.args[position].name.slice(), cursor_name }) catch "syntax error", actuals.starts[index]);
+                        }
                         seen |= @as(u64, 1) << @intCast(position);
+                        const last = index + 1 == actuals.count;
+                        if (last and index + 1 != spec.arg_count) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "not enough arguments for cursor \"{s}\"", .{cursor_name}) catch "syntax error", actuals.ends[index]);
+                        if (!last and index + 1 == spec.arg_count) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "too many arguments for cursor \"{s}\"", .{cursor_name}) catch "syntax error", actuals.ends[index]);
                     }
                 }
 
@@ -4763,7 +4782,7 @@ pub fn Routines(comptime config: types.Config) type {
                         try self.cursorActuals(&actuals);
                         try c.expectSymbol(.semicolon);
                         const spec = try self.cursorSpec(decl - 1);
-                        try checkActuals(&spec, &actuals);
+                        try self.checkActuals(&spec, &actuals, variable);
                         if (mode == .check) for (actuals.spans[0..actuals.count]) |span| {
                             _ = try self.evaluate(span, .check, null);
                         };
@@ -5171,6 +5190,15 @@ pub fn Routines(comptime config: types.Config) type {
                     setText(&diag.message, message);
                     self.host.routineRaise(&diag);
                     self.compile_line = 1 + std.mem.count(u8, self.source[0..@min(at, self.source.len)], "\n");
+                    return error.Syntax;
+                }
+
+                /// A compile error (42601) at body offset `at` (pl_gram.y's
+                /// parser_errposition).
+                noinline fn syntaxFailureAt(self: *Self, message: []const u8, at: usize) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = error.Syntax, .state = "42601".* };
+                    setText(&diag.message, message);
+                    self.host.routineRaiseAt(&diag, if (self.body_at != 0) self.body_at - 1 + at else null);
                     return error.Syntax;
                 }
 
