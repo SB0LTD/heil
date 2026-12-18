@@ -1343,7 +1343,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                         return try convertText(try Io.format(&cell, false, session, &shown), ty, typmod, session);
                     } else return try convertText(jsonb.stringAt(bytes, first), ty, typmod, session),
                     // A boolean converts through its output text (boolout).
-                    .true_value, .false_value => return try convertText(if (bytes[first] == @intFromEnum(jsonb.Tag.true_value)) "t" else "f", ty, typmod, session),
+                    // A domain reads it through json_populate_type (its
+                    // JSON text: true / false).
+                    .true_value, .false_value => {
+                        const truth = bytes[first] == @intFromEnum(jsonb.Tag.true_value);
+                        if (n.nominal != 0) return try convertText(if (truth) "true" else "false", ty, typmod, session);
+                        return try convertText(if (truth) "t" else "f", ty, typmod, session);
+                    },
                     else => {
                         var text: V.Text = .{};
                         return try convertText(try renderOf(bytes, first, text_memory, &text), ty, typmod, session);
