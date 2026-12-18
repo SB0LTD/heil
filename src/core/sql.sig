@@ -41633,11 +41633,11 @@ pub fn Database(comptime config: Config) type {
             const at = report.nested_base + report.nested_position - 1;
             const item = &self.context_items[self.context_len - 1];
             var query: []const u8 = undefined;
-            var statement = false;
+            var from_statement = false;
             switch (item.kind) {
                 .statement => {
                     query = item.source;
-                    statement = true;
+                    from_statement = true;
                 },
                 .plpgsql => {
                     const current = item.current orelse return false;
@@ -41653,7 +41653,7 @@ pub fn Database(comptime config: Config) type {
             for (query[0 .. at - base]) |byte| characters += @intFromBool(byte & 0xc0 != 0x80);
             report.put(.internal_query, query);
             report.internal_position = @intCast(@min(characters, std.math.maxInt(u32)));
-            return statement;
+            return from_statement;
         }
 
         /// The context lines of the innermost `len` items.
