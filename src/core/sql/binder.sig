@@ -38,6 +38,7 @@ const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
+const jsonpath = @import("jsonpath.sig");
 const polymorphic = @import("polymorphic.sig");
 const aggregate_def = @import("aggregate_def.sig");
 const FB = @import("functions_builtin.sig");
@@ -8751,7 +8752,13 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return true;
             const n = context.node(id);
             switch (n.kind) {
-                .function => if (!ast.immutableFunction(n.func)) return false,
+                .function => switch (n.func) {
+                    // contain_mutable_functions: a JsonExpr is as mutable as
+                    // its path (jspIsMutable) and its operands.
+                    .json_query_function => if (jsonPathMutable(context, n)) return false,
+                    .json_table_passing, .json_table_column => {},
+                    else => if (!ast.immutableFunction(n.func)) return false,
+                },
                 .text_literal => if (n.ty == .regproc) return false,
                 .cast => {
                     const from = context.node(n.a).ty; const to = n.cast_type;
@@ -8784,6 +8791,34 @@ pub fn Binder(comptime config: types.Config) type {
             var item = n.b;
             while (item != none) : (item = context.node(item).next) if (!immutableExpression(context, item, allow_aggregates)) return false;
             return true;
+        }
+
+        /// A JSON_EXISTS / JSON_VALUE / JSON_QUERY path that is no
+        /// constant, or whose datetime handling depends on the time zone
+        /// (jspIsMutable over the PASSING variables' types).
+        noinline fn jsonPathMutable(context: *const Context, n: *const ast.Node) bool {
+            if (n.c == none) return true;
+            var path_node = context.node(context.node(n.c).a);
+            if (path_node.kind == .cast) path_node = context.node(path_node.a);
+            if (path_node.kind != .text_literal) return true;
+            const text = E.literalText(context.source, path_node.text);
+            var vars: [config.routine_args]jsonpath.MutableVar = undefined;
+            var names: [config.routine_args]V.Name = undefined;
+            var count: usize = 0;
+            var entry = n.b;
+            while (entry != none and count < vars.len) : (entry = context.node(entry).next) {
+                const passing = context.node(entry);
+                names[count] = toName(context, passing.name);
+                vars[count] = .{ .name = names[count].slice(), .status = switch (passing.ty) {
+                    .date, .time, .timestamp => .non_zoned,
+                    .timetz, .timestamptz => .zoned,
+                    else => .non_datetime,
+                } };
+                count += 1;
+            }
+            var path: jsonpath.Path(config.jsonpath_nodes, @max(config.text_bytes, 4096)) = .{};
+            path.parse(text.slice(), null) catch return true;
+            return path.isMutable(vars[0..count]);
         }
 
         fn generatedConstant(context: *const Context, id: u16) bool {

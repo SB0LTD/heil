@@ -696,6 +696,24 @@ fn fromCharStd(input: []const u8, template: []const u8, out: *Fields, flags: *u8
     if (s < input.len) return error.InvalidDatetimeFormat;
 }
 
+/// datetime_format_has_tz: whether a datetime template has a time zone
+/// field (TZH, TZM, TZ or OF); an invalid template has none.
+pub fn templateHasZone(template: []const u8) bool {
+    var t: StdTemplate = .{ .text = template };
+    while (true) {
+        const node = t.next() catch return false;
+        switch (node.kind) {
+            .end => return false,
+            .space, .separator, .char => continue,
+            else => {},
+        }
+        switch (node.std) {
+            .tzh, .tzm, .of, .tz => return true,
+            else => {},
+        }
+    }
+}
+
 /// parse_datetime(text, template, strict): the value in the best fitting
 /// type for the template's fields (dated / timed / zoned).
 pub fn parseDatetime(input: []const u8, template: []const u8, control: Control) Error!Datetime {
