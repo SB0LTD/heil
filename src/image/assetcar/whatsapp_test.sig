@@ -178,6 +178,74 @@ fn dumpPng(io: std.Io, dir: []const u8, ci: usize, b: assetcar.Bitmap, name: []c
     std.Io.Dir.cwd().writeFile(io, .{ .sub_path = p, .data = png_buf[0..len] }) catch {};
 }
 
+/// The images WhatsApp's first screens ask `imageNamed:` for. Each must be
+/// found in the app catalog or SharedModules, at 1x and 2x, and render to a
+/// bitmap that is not blank. Most are crops of a packed atlas (INLK).
+const first_screen = [_][]const u8{
+    "FirstRunWA",           "FirstRunMenu",        "LogoOverQR",          "ReloadIcon",
+    "MenuIconUpdates",      "MenuIconChats",       "MenuIconCommunities", "MenuIconNewGroupCall",
+    "OutOfChatPlayButton",  "MicIcon175",          "MicIconMask175",      "audioBarCloseButton",
+    "PersonalChatRoundSmall",
+};
+
+test "first-screen images render" {
+    const io = std.testing.io;
+    const png_dir: ?[]const u8 = std.testing.environ.getPosix("ASSETCAR_PNG_DIR");
+    var found = [_]bool{false} ** first_screen.len;
+    var seen: u32 = 0;
+    var fails: u32 = 0;
+    for (catalogs[0..2], 0..) |path, ci| {
+        const data = std.Io.Dir.cwd().readFile(io, path, &file_buf) catch continue;
+        seen += 1;
+        const cat = try assetcar.Catalog.open(data);
+        for (first_screen, 0..) |name, ni| {
+            for ([_]u16{ 1, 2 }) |scale| {
+                const r = (try cat.lookup(name, .{ .scale = scale })) orelse continue;
+                found[ni] = true;
+                const link = r.csi.internalLink();
+                const sz = try assetcar.sizes(&cat, r);
+                const content = assetcar.render(&cat, codecs, r, out_buf[0..sz.out], scratch_buf[0..sz.scratch]) catch |e| {
+                    fails += 1;
+                    std.debug.print("  FAIL {s} @{d}x: {s}\n", .{ name, scale, @errorName(e) });
+                    continue;
+                };
+                switch (content) {
+                    .bitmap => |b| {
+                        const step: usize = if (b.format == .bgra8) 4 else 2;
+                        var opaque_px: usize = 0;
+                        var i: usize = step - 1;
+                        while (i < b.pixels.len) : (i += step) {
+                            if (b.pixels[i] != 0) opaque_px += 1;
+                        }
+                        std.debug.print("  c{d} {s} @{d}x -> {s} {d}x{d} {s} idiom {d} {s}, {d} visible px\n", .{
+                            ci,                        name,     scale,    r.csi.name,
+                            b.width,                   b.height, @tagName(b.format),
+                            cat.keyValue(r.key, assetcar.Attr.idiom), if (link != null) "atlas crop" else "direct", opaque_px,
+                        });
+                        if (opaque_px == 0) {
+                            fails += 1;
+                            std.debug.print("  FAIL {s} @{d}x: blank\n", .{ name, scale });
+                        }
+                        if (png_dir) |dir| dumpPng(io, dir, ci, b, name);
+                    },
+                    else => |c| {
+                        fails += 1;
+                        std.debug.print("  FAIL {s} @{d}x: not a bitmap ({s})\n", .{ name, scale, @tagName(c) });
+                    },
+                }
+            }
+        }
+    }
+    if (seen == 0) return error.SkipZigTest;
+    for (first_screen, found) |name, f| {
+        if (!f) {
+            fails += 1;
+            std.debug.print("  FAIL {s}: not found\n", .{name});
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 0), fails);
+}
+
 test "decode every rendition of WhatsApp's asset catalogs" {
     const io = std.testing.io;
     const png_dir: ?[]const u8 = std.testing.environ.getPosix("ASSETCAR_PNG_DIR");
