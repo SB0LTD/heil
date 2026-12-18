@@ -1006,6 +1006,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Expansion text [start, end) of temporary views: unqualified
             /// names there resolve in temp_namespace before public.
             temp_view_text: []const [2]usize = &.{},
+            /// Inlined SQL routine bodies in the source (their [start, end)
+            /// offsets): their names resolve on the search path, as the
+            /// routine's own statements would, not as stored view text.
+            inline_text: []const [2]usize = &.{},
             /// The FROM item's call node bindTableFunction binds: it may be
             /// a set-returning routine or return a record (B11 wave 4).
             table_function: u16 = none,
@@ -12310,13 +12314,18 @@ pub fn Binder(comptime config: types.Config) type {
             // PostgreSQL reports a relation in a missing schema as 42P01.
             const namespace = if (schema != null) qualifierNamespace(context, schema) catch |err| {
                 return if (err == error.UndefinedSchema) error.TableNotFound else err;
-            } else if (context.stored_source_start != 0 and name.span.start >= context.stored_source_start)
+            } else if (context.stored_source_start != 0 and name.span.start >= context.stored_source_start and !inlinedText(context, name.span.start))
                 storedNamespace(context, name)
             else if (context.routine_path_known)
                 try relationPathNamespace(context, null, name)
             else if (publicLookup(context, name)) catalog.public_namespace else return error.TableNotFound;
             const wanted = toName(context, name);
             return context.catalog.findIn(namespace, wanted.slice(), context.snapshot) orelse return error.TableNotFound;
+        }
+
+        fn inlinedText(context: *const Context, at: usize) bool {
+            for (context.inline_text) |range| if (at >= range[0] and at < range[1]) return true;
+            return false;
         }
 
         /// An unqualified relation name in a stored view text: public,
