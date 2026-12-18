@@ -5129,7 +5129,10 @@ pub fn Parser(comptime config: types.Config) type {
                         } else {
                             try self.pool.pushName(&conflict.columns, try self.identifier(), 0);
                             // `column COLLATE name`: the element's collation.
-                            if (try self.takeWord("COLLATE")) _ = try self.qualifiedName();
+                            if (self.rawWord("collate")) {
+                                try self.advance();
+                                _ = try self.collationName();
+                            }
                         }
                         // An operator class (`fruit text_pattern_ops`).
                         // PostgreSQL's inference only narrows the matching
