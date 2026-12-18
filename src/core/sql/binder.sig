@@ -8580,7 +8580,7 @@ pub fn Binder(comptime config: types.Config) type {
             const start = context.pool.len;
             const id = try P.parseExpression(sub.source, context.pool);
             // The expression's place in the CREATE statement (positions).
-            const base: ?usize = if (row_table != null and context.generation_check) std.mem.indexOf(u8, context.source, sub.source) else null;
+            const base: ?usize = if (row_table != null and context.generation_check) parenthesizedPlace(context.source, sub.source) else null;
             if (row_table) |table| {
                 if (context.generation_check) try generatedExpressionWalk(context, &sub, id, base, id, table) else try generatedSubqueries(&sub, id);
             }
@@ -8651,6 +8651,21 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// An error raised while binding an expression text of its own:
         /// its position moves to where the text starts in the statement.
+        /// Where definition text `text` (an `AS (...)` expression) starts in
+        /// the statement: an occurrence written between parentheses.
+        fn parenthesizedPlace(source: []const u8, text: []const u8) ?usize {
+            if (text.len == 0) return null;
+            var from: usize = 0;
+            while (std.mem.indexOfPos(u8, source, from, text)) |at| : (from = at + 1) {
+                var before = at;
+                while (before > 0 and std.ascii.isWhitespace(source[before - 1])) before -= 1;
+                var after = at + text.len;
+                while (after < source.len and std.ascii.isWhitespace(source[after])) after += 1;
+                if (before > 0 and source[before - 1] == '(' and after < source.len and source[after] == ')') return at;
+            }
+            return null;
+        }
+
         fn shiftedPosition(context: *const Context, err: Error, base: ?usize) Error {
             const report = context.report orelse return err;
             if (!report.describes(err) or report.position == 0) return err;

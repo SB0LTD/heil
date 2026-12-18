@@ -29933,7 +29933,9 @@ pub fn Database(comptime config: Config) type {
                         try self.createSequence(slot, table.namespace, seq.name, seq.spec, table.oid, seq.column, serial, snap);
                 }
             }
-            const generated_context = self.bindContext("", .standard, snap);
+            // Generation expressions are positioned in the statement
+            // (AddRelationNewConstraints gets the query string).
+            const generated_context = self.bindContext(source, .standard, snap);
             try B.validateGenerated(&generated_context, index);
             try B.validateConstraints(&generated_context, index);
             // Referenced tables cannot be dropped while this one is created.
