@@ -5298,7 +5298,7 @@ pub fn Routines(comptime config: types.Config) type {
                         try c.advance();
                         if (mode == .run) {
                             // Re-raise: the caught error keeps its description.
-                            const err = self.handling orelse return error.Syntax;
+                            const err = self.handling orelse return self.raiseFailure(stateError("0Z002"), "0Z002", "RAISE without parameters cannot be used outside an exception handler");
                             if (self.diag) |diag| {
                                 self.host.routineRaise(diag);
                                 self.host.routineContextRethrow(err, diag);
@@ -5376,6 +5376,11 @@ pub fn Routines(comptime config: types.Config) type {
                         diag.state = conditions[found].state[0..5].*;
                         has_errcode = true;
                     }
+                    // exec_stmt_raise: each option once, the format string
+                    // counting as MESSAGE and the condition as ERRCODE.
+                    var seen_message = format_given;
+                    var seen_errcode = has_errcode;
+                    var seen_fields: u8 = 0;
                     if (try c.take("using")) while (true) {
                         const option = try c.anyIdentifier();
                         if (!try c.takeSymbol(.eq)) {
@@ -5401,17 +5406,32 @@ pub fn Routines(comptime config: types.Config) type {
                                     diag.state = conditions[found].state[0..5].*;
                                 }
                             } else _ = try self.evaluate(span, mode, null);
+                            if (describe and seen_errcode) return self.raiseFailure(error.Syntax, "42601", "RAISE option already specified: ERRCODE");
+                            seen_errcode = true;
                             has_errcode = true;
                         } else {
                             const field: ?*V.Text = if (types.same(o, "message")) &diag.message else if (types.same(o, "detail")) &diag.detail else if (types.same(o, "hint")) &diag.hint else if (types.same(o, "column")) &diag.column else if (types.same(o, "constraint")) &diag.constraint else if (types.same(o, "datatype")) &diag.datatype else if (types.same(o, "table")) &diag.table else if (types.same(o, "schema")) &diag.schema else null;
                             const out = field orelse return error.UnsupportedStatement;
-                            // MESSAGE beside a format string is 42601.
-                            if (types.same(o, "message") and format_given) return error.Syntax;
                             if (describe) {
                                 const text_column: V.Column = .{ .data_type = .text };
                                 const value = try self.evaluate(span, mode, &text_column);
                                 // A NULL option is 22004 in PostgreSQL.
                                 if (value != .text) return error.NullValueNotAllowed;
+                                // An option given twice (MESSAGE beside a
+                                // format string too) is 42601 when it runs.
+                                const names = [_][]const u8{ "detail", "hint", "column", "constraint", "datatype", "table", "schema" };
+                                const labels = [_][]const u8{ "DETAIL", "HINT", "COLUMN", "CONSTRAINT", "DATATYPE", "TABLE", "SCHEMA" };
+                                if (types.same(o, "message")) {
+                                    if (seen_message) return self.raiseFailure(error.Syntax, "42601", "RAISE option already specified: MESSAGE");
+                                    seen_message = true;
+                                } else for (names, labels, 0..) |name, label, bit| if (types.same(o, name)) {
+                                    if (seen_fields & (@as(u8, 1) << @intCast(bit)) != 0) {
+                                        var text: [64]u8 = undefined;
+                                        const message = std.fmt.bufPrint(&text, "RAISE option already specified: {s}", .{label}) catch unreachable;
+                                        return self.raiseFailure(error.Syntax, "42601", message);
+                                    }
+                                    seen_fields |= @as(u8, 1) << @intCast(bit);
+                                };
                                 out.* = value.text;
                             } else _ = try self.evaluate(span, mode, null);
                             if (types.same(o, "message")) has_message = true;
@@ -5554,6 +5574,14 @@ pub fn Routines(comptime config: types.Config) type {
 
                 /// STRICT INTO with no row (P0002) or several (P0003): the
                 /// statement form adds exec_stmt_execsql's HINT, EXECUTE none.
+                /// A RAISE statement's own run-time error (exec_stmt_raise).
+                noinline fn raiseFailure(self: *Self, err: Error, state: *const [5]u8, message: []const u8) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = err, .state = state.* };
+                    setText(&diag.message, message);
+                    self.host.routineRaise(&diag);
+                    return err;
+                }
+
                 noinline fn strictFailure(self: *Self, err: Error, hint: bool, params: StrictParams) Error {
                     var diag: Diagnostics = .{ .active = true, .err = err, .state = if (err == error.NoDataFound) "P0002".* else "P0003".* };
                     setText(&diag.message, if (err == error.NoDataFound) "query returned no rows" else "query returned more than one row");
