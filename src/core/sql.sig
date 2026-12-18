@@ -22602,6 +22602,9 @@ pub fn Database(comptime config: Config) type {
                     writer.add(self.catalog_objects.roleName(oid, snap) orelse return null);
                 },
                 CO.class_large_object => {
+                    // getObjectDescription(missing_ok): NULL for none.
+                    const key: O.Object = .{ .kind = .large_object, .target = oid };
+                    if (self.catalog_objects.findKey(&key, snap) == null) return null;
                     var digits: [20]u8 = undefined;
                     writer.add("large object ");
                     writer.add(formatUnsigned(oid, &digits));
@@ -22840,6 +22843,7 @@ pub fn Database(comptime config: Config) type {
                     identityEnd(&w);
                 },
                 1247 => {
+                    if (oid == 0) return null;
                     var schema: []const u8 = "pg_catalog";
                     var typname: []const u8 = undefined;
                     const kinds = [_]CO.Kind{ .domain, .enum_type, .composite_type, .range_type, .multirange_type, .base_type };

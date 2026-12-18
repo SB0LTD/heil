@@ -838,24 +838,77 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                     known = true;
                 }
             }
+            // An undefined object keeps its class's type (getObjectTypeDescription
+            // with missing_ok); the other fields are NULL.
+            const missing_type: ?[]const u8 = if (known) null else undefinedObjectType(cells[0].integer, cells[2].integer);
             var out: V.Text = .{};
             var builder = try V.Records.Builder.begin(&out, types.record_oid);
             const fields = recordFields(if (address) .pg_identify_object_as_address else .pg_identify_object).?;
             const text_oid = types.dataTypeOf(.text);
             if (!address) {
                 for (0..4) |index| {
-                    const cell: V.Cell = if (!known or (parts[index].len == 0 and index != 0)) .null_value else try E.textCell(parts[index]);
+                    const cell: V.Cell = if (!known) (if (index == 0 and missing_type != null) try E.textCell(missing_type.?) else .null_value) else if (parts[index].len == 0 and index != 0) .null_value else try E.textCell(parts[index]);
                     try builder.append(text_oid, -1, &cell);
                 }
                 return .{ .record = out };
             }
-            const type_cell: V.Cell = if (known) try E.textCell(parts[0]) else .null_value;
+            const type_cell: V.Cell = if (known) try E.textCell(parts[0]) else if (missing_type) |name| try E.textCell(name) else .null_value;
             try builder.append(text_oid, -1, &type_cell);
             for ([_][]const u8{ parts[4], parts[5] }) |list| {
                 const cell: V.Cell = if (known) try textArray(list) else .null_value;
                 try builder.append(types.dataTypeOf(fields[1].ty), -1, &cell);
             }
             return .{ .record = out };
+        }
+
+        /// getObjectTypeDescription of an object that does not exist, by
+        /// its catalog (objectaddress.c's fallbacks); null for a class
+        /// that is not a catalog.
+        fn undefinedObjectType(classid: i64, sub: i64) ?[]const u8 {
+            return switch (classid) {
+                1259 => if (sub != 0) "table column" else "relation",
+                1255 => "routine",
+                1247 => "type",
+                2605 => "cast",
+                3456 => "collation",
+                2606 => "constraint",
+                2607 => "conversion",
+                2604 => "default value",
+                2612 => "language",
+                2613 => "large object",
+                2617 => "operator",
+                2616 => "operator class",
+                2753 => "operator family",
+                2601 => "access method",
+                2602 => "operator of access method",
+                2603 => "function of access method",
+                2618 => "rule",
+                2620 => "trigger",
+                2615 => "schema",
+                3381 => "statistics object",
+                3601 => "text search parser",
+                3600 => "text search dictionary",
+                3764 => "text search template",
+                3602 => "text search configuration",
+                1260 => "role",
+                1261 => "role membership",
+                1262 => "database",
+                1213 => "tablespace",
+                2328 => "foreign-data wrapper",
+                1417 => "server",
+                1418 => "user mapping",
+                826 => "default acl",
+                3079 => "extension",
+                3466 => "event trigger",
+                6243 => "parameter ACL",
+                3256 => "policy",
+                6104 => "publication",
+                6237 => "publication namespace",
+                6106 => "publication relation",
+                6100 => "subscription",
+                3576 => "transform",
+                else => null,
+            };
         }
 
         /// A text[] of the 0x1f-separated elements (empty: no elements).
