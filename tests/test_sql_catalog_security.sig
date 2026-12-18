@@ -472,7 +472,7 @@ fn namespacesAndExtensions() !void {
     // pg_trgm, uuid-ossp and pgcrypto are installable since the functions lane (B12 wave 7).
     try rejects("CREATE EXTENSION hstore", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_extension", "1");
     try rejects("DROP EXTENSION plpgsql", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_extension", "1");
-    try rejects("COMMENT ON EXTENSION plpgsql IS 'x'", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_description", "0");
+    try rejects("COMMENT ON EXTENSION plpgsql IS 'x'", error.UnsupportedStatement, "SELECT COUNT(*) FROM pg_description WHERE classoid NOT IN (2601, 2617)", "0");
     try sameState();
 }
 
@@ -826,7 +826,9 @@ fn namespaceCreateAuthority() !void {
 
 fn comments() !void {
     try reset();
-    const probe = "SELECT objoid = 'tdd_a'::regclass, classoid, objsubid, description FROM pg_description ORDER BY objoid, objsubid";
+    // initdb's built-in descriptions (access methods, operators; r7
+    // psqlmisc lane) are left out of the comment probes.
+    const probe = "SELECT objoid = 'tdd_a'::regclass, classoid, objsubid, description FROM pg_description WHERE classoid NOT IN (2601, 2617) ORDER BY objoid, objsubid";
     try run("COMMENT ON TABLE tdd_a IS 'tdd'");
     try expect("SELECT obj_description('tdd_a'::regclass)", "tdd");
     try expect("SELECT obj_description('tdd_a'::regclass, 'pg_class')", "tdd");
@@ -870,7 +872,7 @@ fn comments() !void {
     try expect("SELECT d.description FROM pg_description d JOIN pg_policy p ON p.oid = d.objoid WHERE d.classoid = 3256", "a policy");
     try sameState();
     // Errors: 42P01, 42703, 42809, 3F000, 42704, 0A000; nothing changes.
-    const count = "SELECT COUNT(*) FROM pg_description";
+    const count = "SELECT COUNT(*) FROM pg_description WHERE classoid NOT IN (2601, 2617)";
     try rejects("COMMENT ON TABLE missing IS 'x'", error.TableNotFound, count, "8");
     try rejects("COMMENT ON TABLE nosuch.tdd_a IS 'x'", error.UndefinedSchema, count, "8");
     try rejects("COMMENT ON COLUMN tdd_a.missing IS 'x'", error.ColumnNotFound, count, "8");
@@ -909,7 +911,7 @@ fn comments() !void {
     try expect("SELECT COUNT(*) FROM pg_shdescription", "0");
     try expect(count, "4");
     try run("DROP TABLE tdd_a");
-    try expect("SELECT classoid, objsubid, description FROM pg_description ORDER BY description", "2615|0|standard public schema");
+    try expect("SELECT classoid, objsubid, description FROM pg_description WHERE classoid NOT IN (2601, 2617) ORDER BY description", "2615|0|standard public schema");
     try sameState();
 }
 
@@ -1587,7 +1589,7 @@ fn foreignAndPublications() !void {
     try run("DROP SERVER IF EXISTS nosuch, tdd_server");
     try run("DROP FOREIGN DATA WRAPPER tdd_fdw CASCADE");
     try expect(servers, "");
-    try expect("SELECT COUNT(*) FROM pg_description", "0");
+    try expect("SELECT COUNT(*) FROM pg_description WHERE classoid NOT IN (2601, 2617)", "0");
     try sameState();
     // Publications: catalog entries; no logical decoding or subscriptions.
     try expect("SELECT pubname FROM pg_publication ORDER BY pubname", "");
@@ -1605,7 +1607,7 @@ fn foreignAndPublications() !void {
     try run("COMMENT ON PUBLICATION some_pub IS 'some'");
     try run("DROP PUBLICATION IF EXISTS nosuch, some_pub");
     try expect(publications, "all_pub;plain_pub");
-    try expect("SELECT COUNT(*) FROM pg_description", "0");
+    try expect("SELECT COUNT(*) FROM pg_description WHERE classoid NOT IN (2601, 2617)", "0");
     // Transactional: an aborted CREATE leaves nothing and returns its OID.
     const counter = db.oid_counter;
     const tx = try db.begin();

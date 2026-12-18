@@ -855,7 +855,8 @@ fn operators() !void {
     try failsWith("COMMENT ON OPERATOR ###### (int4, NONE) IS 'bad postfix'", error.Syntax, "postfix operators are not supported");
     try failsWith("COMMENT ON OPERATOR ###### (int4, int8) IS 'bad infix'", error.UndefinedFunction, "operator does not exist: integer ###### bigint");
     try run("COMMENT ON OPERATOR @#@ (NONE, int8) IS 'factorial, prefix'");
-    try expect("SELECT d.description FROM pg_description d JOIN pg_operator o ON d.objoid = o.oid WHERE d.classoid = 2617", "factorial, prefix");
+    // User operators only: initdb describes built-in ones too (r7 psqlmisc lane).
+    try expect("SELECT d.description FROM pg_description d JOIN pg_operator o ON d.objoid = o.oid WHERE d.classoid = 2617 AND o.oid >= 16384", "factorial, prefix");
     // DROP OPERATOR clears the links that point at it.
     try failsWith("DROP OPERATOR ###### (NONE, int4)", error.UndefinedFunction, "operator does not exist: ###### integer");
     try failsWith("DROP OPERATOR ###### (int4, NONE)", error.Syntax, "postfix operators are not supported");
@@ -874,7 +875,7 @@ fn operators() !void {
     for ([_][]const u8{ "DROP OPERATOR ===== (boolean, boolean)", "DROP OPERATOR <+> (int, int)", "DROP OPERATOR @#@ (NONE, int8)", "DROP OPERATOR !=- (NONE, int8)",
         "DROP FUNCTION fn_op2(boolean, boolean)", "DROP FUNCTION opadd(int, int)", "DROP SCHEMA opschema" }) |text| try run(text);
     try expect("SELECT count(*) FROM pg_operator WHERE oid >= 16384", "0");
-    try expect("SELECT count(*) FROM pg_description WHERE classoid = 2617", "0");
+    try expect("SELECT count(*) FROM pg_description WHERE classoid = 2617 AND objoid >= 16384", "0");
 }
 
 /// ALTER OPERATOR FAMILY ... ADD / DROP (round 2, routines lane):
