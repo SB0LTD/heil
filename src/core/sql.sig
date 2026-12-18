@@ -20247,6 +20247,8 @@ pub fn Database(comptime config: Config) type {
                 // Past a cell's text_bytes the ruleutils form below takes
                 // it: a policy's text is a catalog object's (O.text_capacity).
                 if (G.column(self.workspace.pool(), text, id, .boolean, &plain)) |_| {
+                    // A cell's text may pass the catalog object's capacity.
+                    if (plain.len > out.len) return error.TextCapacity;
                     @memcpy(out[0..plain.len], plain.slice());
                     return plain.len;
                 } else |_| {}
