@@ -9404,6 +9404,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// bound in the target relation alone, before the value).
         fn bindTargetBase(context: *const Context, scope: *const Scope, item: *const Ast.Assignment) Error!void {
             var base = if (item.indirection != none) item.indirection else item.value;
+            var steps: usize = 0;
             while (true) {
                 const n = context.node(base);
                 if (n.kind == .function and n.func == .array_set) {
@@ -9411,7 +9412,12 @@ pub fn Binder(comptime config: types.Config) type {
                 } else if (item.indirection != none and isIndirectStep(n)) {
                     base = indirectInner(context, base);
                 } else break;
+                steps += 1;
             }
+            // A plain `SET c = expr` has no container: its value is an
+            // ordinary expression, where a column in both the target and
+            // EXCLUDED is ambiguous (42702).
+            if (steps == 0 and item.indirection == none) return;
             const leaf = context.node(base);
             if (leaf.kind != .column or leaf.name.len == 0 or leaf.qualifier.len != 0) return;
             var target = scope.*;
@@ -27461,9 +27467,11 @@ pub fn Binder(comptime config: types.Config) type {
                 if (context.dialect == .postgres) if (context.namespace_create) |privilege|
                     try privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, true);
                 if (existing_view == null or existing_view.?.kind != 'v') return error.WrongObjectType;
-            } else if (context.dialect == .postgres and !create.temporary) if (context.namespace_create) |privilege| {
-                // DefineView: CREATE on the namespace; the view's reads are
-                // checked as its owner when it is used.
+            } else if (context.dialect == .postgres) if (context.namespace_create) |privilege| {
+                // DefineView: CREATE on the namespace (the session's own
+                // temporary schema: TEMPORARY on the database,
+                // pg_namespace_aclmask); the view's reads are checked as its
+                // owner when it is used.
                 privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, true) catch |err| {
                     if (create.name.schema) |qualifier| return amendAt(context, err, identStart(qualifier));
                     return err;
