@@ -1299,6 +1299,16 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             // The first item (after a narrow or a wide container header).
             var items = jsonb.Members.init(collected.written(), 0);
             const first = items.next().?.value;
+            // JSON_VALUE RETURNING json / jsonb: still one scalar item, and
+            // a JSON null is NULL (JsonPathValue).
+            if (formatted and state.table.func == .json_query_function and state.table.integer == 1) {
+                if (count > 1) return singleItemFailure(state, error.MoreThanOneSqlJsonItem, name, true);
+                switch (@as(jsonb.Tag, @enumFromInt(collected.written()[first]))) {
+                    .null_value => return .null_value,
+                    .array, .object => return singleItemFailure(state, error.SqlJsonScalarRequired, name, true),
+                    else => {},
+                }
+            }
             if (!formatted) {
                 // JSON_VALUE: one scalar item.
                 if (count > 1) return singleItemFailure(state, error.MoreThanOneSqlJsonItem, name, true);
