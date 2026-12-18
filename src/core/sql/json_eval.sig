@@ -1010,7 +1010,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     const dt: JP.Datetime = switch (cell) {
                         .date => |days| .{ .kind = kind, .value = days },
                         .time => |us| .{ .kind = kind, .value = us },
-                        .timetz => |value| .{ .kind = kind, .value = value.us, .tz = value.zone },
+                        .timetz => |zoned| .{ .kind = kind, .value = zoned.us, .tz = zoned.zone },
                         .timestamp, .timestamptz => |us| .{ .kind = kind, .value = us },
                         else => continue,
                     };

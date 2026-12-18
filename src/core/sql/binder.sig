@@ -19392,14 +19392,14 @@ pub fn Binder(comptime config: types.Config) type {
                 return (if (placed) builder.position(start) else builder).raise();
             }
             const from = context.node(id).ty;
-            const assignment = value.characterType(ty) or value.bitType(ty);
+            const by_assignment = value.characterType(ty) or value.bitType(ty);
             // A jsonb value coerces at run time (json_populate_type).
             if (from == .jsonb and ty != .jsonb and ty != .json) return;
             if (from == .unknown or from == .jsonb or from == ty) {
                 slot.* = try convert(context, id, ty, typmod, .assignment);
                 return;
             }
-            if (!value.castable(from, ty, if (assignment) .assignment else .explicit)) {
+            if (!value.castable(from, ty, if (by_assignment) .assignment else .explicit)) {
                 var from_buffer: [64]u8 = undefined;
                 var to_buffer: [64]u8 = undefined;
                 const to_name = typeNameText(ty, &to_buffer);
@@ -19407,7 +19407,7 @@ pub fn Binder(comptime config: types.Config) type {
                     .hint("You will need to explicitly cast the expression to type {s}.", .{to_name});
                 return (if (placed) builder.position(start) else builder).raise();
             }
-            slot.* = try convert(context, id, ty, typmod, if (assignment) .assignment else .explicit);
+            slot.* = try convert(context, id, ty, typmod, if (by_assignment) .assignment else .explicit);
         }
 
         /// ValidJsonBehaviorDefaultExpr: a constant, function call or

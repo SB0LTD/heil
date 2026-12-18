@@ -6067,8 +6067,8 @@ pub fn Database(comptime config: Config) type {
         /// own stack, not in the Database: nested statements, routines
         /// and their handlers all run inside it.
         noinline fn statementWithContext(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
-            var storage: [context_text_bytes]u8 = undefined;
-            self.context_bytes = &storage;
+            var context_storage: [context_text_bytes]u8 = undefined;
+            self.context_bytes = &context_storage;
             self.context_bytes_len = 0;
             defer {
                 self.context_bytes = &.{};
@@ -38929,7 +38929,7 @@ pub fn Database(comptime config: Config) type {
                     // query does not return tuples" (a SELECT without a
                     // result is SELECT INTO).
                     if (returned.count == 0) {
-                        const word = std.mem.trimLeft(u8, text, " \t\r\n(");
+                        const word = std.mem.trimStart(u8, text, " \t\r\n(");
                         var length: usize = 0;
                         while (length < word.len and std.ascii.isAlphabetic(word[length])) length += 1;
                         var upper: [16]u8 = undefined;

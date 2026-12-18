@@ -5459,10 +5459,10 @@ pub fn Routines(comptime config: types.Config) type {
                                 if (types.same(o, "message")) {
                                     if (seen_message) return self.raiseFailure(error.Syntax, "42601", "RAISE option already specified: MESSAGE");
                                     seen_message = true;
-                                } else for (names, labels, 0..) |name, label, bit| if (types.same(o, name)) {
+                                } else for (names, labels, 0..) |name, option_label, bit| if (types.same(o, name)) {
                                     if (seen_fields & (@as(u8, 1) << @intCast(bit)) != 0) {
                                         var text: [64]u8 = undefined;
-                                        const message = std.fmt.bufPrint(&text, "RAISE option already specified: {s}", .{label}) catch unreachable;
+                                        const message = std.fmt.bufPrint(&text, "RAISE option already specified: {s}", .{option_label}) catch unreachable;
                                         return self.raiseFailure(error.Syntax, "42601", message);
                                     }
                                     seen_fields |= @as(u8, 1) << @intCast(bit);
