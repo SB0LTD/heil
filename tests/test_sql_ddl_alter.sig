@@ -582,6 +582,13 @@ fn dropColumnCascade() !void {
     try run("ALTER TABLE w DROP COLUMN b CASCADE");
     try expect(drop_probes[0], "f;g;p;t;va;w;wv2");
     try sameState(&.{ drop_probes[0], "SELECT * FROM g", "SELECT * FROM f", "SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass ORDER BY 1" });
+    // The last column may go: a zero-column table keeps its rows.
+    try run("CREATE TABLE z(a INT)");
+    try run("INSERT INTO z VALUES (1), (2)");
+    try run("ALTER TABLE z DROP COLUMN a");
+    try expect("SELECT count(*) FROM z", "2");
+    try run("ALTER TABLE z ADD COLUMN b INT");
+    try expect("SELECT count(*) FROM z WHERE b IS NULL", "2");
 }
 
 // ---- column options and constraint timing ------------------------------------
