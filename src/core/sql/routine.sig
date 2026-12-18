@@ -5319,6 +5319,7 @@ pub fn Routines(comptime config: types.Config) type {
                     var has_message = false;
                     var format_given = false;
                     var condition_text: ?[]const u8 = null;
+                    var notice_text: [notice_bytes]u8 = undefined;
                     if (c.current.kind == .string) {
                         var buffer: [config.text_bytes]u8 = undefined;
                         const len = try c.string(&buffer);
@@ -5345,7 +5346,13 @@ pub fn Routines(comptime config: types.Config) type {
                         has_message = true;
                         format_given = true;
                         if (describe) {
-                            try self.format(buffer[0..len], spans[0..given], &diag.message, level != null);
+                            // A notice's text may pass a value's inline
+                            // bytes (PG_CONTEXT of nested calls): it is
+                            // formatted here and sent before this returns.
+                            if (level != null) {
+                                const length = try self.format(buffer[0..len], spans[0..given], &notice_text, true);
+                                diag.message = V.Text.fromValueBytes(notice_text[0..length]);
+                            } else diag.message.len = try self.format(buffer[0..len], spans[0..given], &diag.message.bytes, false);
                         } else for (spans[0..given]) |span| {
                             _ = try self.evaluate(span, mode, null);
                         }
@@ -5433,8 +5440,7 @@ pub fn Routines(comptime config: types.Config) type {
                 /// (`<NULL>` for NULL), `%%` is a literal `%`.
                 /// A notice's text is cut where it does not fit (`cut`): a
                 /// diagnostic never fails the statement.
-                fn format(self: *Self, pattern: []const u8, spans: []const Span, out: *V.Text, cut: bool) Error!void {
-                    out.* = .{};
+                fn format(self: *Self, pattern: []const u8, spans: []const Span, out: []u8, cut: bool) Error!usize {
                     var used: usize = 0;
                     var next: usize = 0;
                     var at: usize = 0;
@@ -5464,15 +5470,18 @@ pub fn Routines(comptime config: types.Config) type {
                                 }
                             }
                         }
-                        if (piece.len > out.bytes.len - used) {
+                        if (piece.len > out.len - used) {
                             if (!cut) return error.TextCapacity;
-                            piece = piece[0..messages.utf8Prefix(piece, out.bytes.len - used)];
+                            piece = piece[0..messages.utf8Prefix(piece, out.len - used)];
                         }
-                        @memcpy(out.bytes[used..][0..piece.len], piece);
+                        @memcpy(out[used..][0..piece.len], piece);
                         used += piece.len;
                     }
-                    out.len = used;
+                    return used;
                 }
+
+                /// The longest RAISE notice text kept (longer is cut).
+                const notice_bytes = 1024;
 
                 fn conditionIndex(name: []const u8) ?usize {
                     for (conditions, 0..) |entry, index| if (types.same(entry.name, name)) return index;
