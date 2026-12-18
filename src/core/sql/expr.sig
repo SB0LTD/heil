@@ -1759,6 +1759,7 @@ pub fn Eval(comptime config: types.Config) type {
                         value.len = out.len;
                         return .{ .jsonb = value };
                     }
+                    if (n.ty == .varbit) return .{ .bits = try left.bits.concatenated(&right.bits) };
                     if (n.ty == .bytea) {
                         if (left.bytea.len + right.bytea.len > config.text_bytes) return concatOutOfLine(ctx, &left, &right, true);
                         var bytes: V.Text = .{};

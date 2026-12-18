@@ -70,6 +70,9 @@ pub fn Parser(comptime config: types.Config) type {
         /// `WITH ... INSERT / UPDATE / DELETE` (B12 wave 7): the block
         /// holding the WITH list the top-level query parsed, for topQuery.
         with_dml: u16 = none,
+        /// The next functionCall is a FROM-clause function (func_table):
+        /// OVER after it is a table alias there, never a window.
+        from_call: bool = false,
         /// Inside a data-modifying WITH entry: the statement ends at `)`.
         nested: usize = 0,
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
@@ -1148,8 +1151,9 @@ pub fn Parser(comptime config: types.Config) type {
                 // Routine CREATE OR REPLACE is handled by catalog_objects.
                 // Do not accept OR REPLACE for unrelated schema objects.
                 const temporary = try self.temporaryPrefix();
-                if (!try self.takeRaw("view")) return if (temporary != .none) error.Syntax else error.UnsupportedStatement;
-                var view = try self.createView(false);
+                const recursive = try self.takeWord("RECURSIVE");
+                if (!try self.takeRaw("view")) return if (temporary != .none or recursive) error.Syntax else error.UnsupportedStatement;
+                var view = if (recursive) try self.recursiveView() else try self.createView(false);
                 view.replace = true;
                 view.temporary = temporary != .none;
                 return .{ .create_view = view };
@@ -1168,6 +1172,13 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (try self.takeRaw("view")) {
                 var view = try self.createView(false);
+                view.temporary = temporary;
+                return .{ .create_view = view };
+            }
+            if (self.isWord("RECURSIVE") and wordIs(self.source, try self.peek(), "view")) {
+                try self.advance();
+                try self.advance();
+                var view = try self.recursiveView();
                 view.temporary = temporary;
                 return .{ .create_view = view };
             }
@@ -1332,7 +1343,8 @@ pub fn Parser(comptime config: types.Config) type {
                 if (out.view_options.set & 1 != 0) out.check_option = out.view_options.check_option;
             }
             try self.expectWord("AS");
-            if (!self.isWord("SELECT") and !self.isWord("WITH")) return error.UnsupportedStatement;
+            // Any SelectStmt: SELECT, WITH, VALUES, TABLE or a parenthesized query.
+            if (!self.queryWord() and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
             const start = self.tokenStart();
             out.query = try self.query();
             out.text = try self.storedSpan(start);
@@ -1344,6 +1356,54 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeRaw("check") or !try self.takeRaw("option")) return error.Syntax;
             }
             try self.finish();
+            return out;
+        }
+
+        /// CREATE [TEMP] RECURSIVE VIEW name (columns) AS query: gram.y's
+        /// makeRecursiveViewSelect, WITH RECURSIVE name (columns) AS
+        /// (query) SELECT columns FROM name. A column list is required.
+        fn recursiveView(self: *Self) Error!Ast.CreateView {
+            var out: Ast.CreateView = .{ .recursive = true };
+            out.name = try self.qualifiedName();
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+            if (try self.takeWord("WITH")) {
+                out.view_options = try self.viewOptions(false);
+                if (out.view_options.set & 1 != 0) out.check_option = out.view_options.check_option;
+            }
+            try self.expectWord("AS");
+            if (!self.queryWord() and !self.isSymbol(.lparen)) return error.UnsupportedStatement;
+            const start = self.tokenStart();
+            const body = try self.query();
+            out.text = try self.storedSpan(start);
+            if (try self.takeWord("WITH")) {
+                out.check_option = 2;
+                if (try self.takeRaw("local")) out.check_option = 1 else _ = try self.takeRaw("cascaded");
+                if (!try self.takeRaw("check") or !try self.takeRaw("option")) return error.Syntax;
+            }
+            try self.finish();
+            self.pool.complex = true;
+            const cte: Ast.Cte = .{ .name = out.name.name, .columns = out.columns, .query = body };
+            const slot = try self.pool.newCte(&cte);
+            const outer = try self.pool.newQuery();
+            const block = &self.pool.queries[outer];
+            block.ctes = try self.pool.cteRun(&.{slot});
+            block.cte_count = 1;
+            block.recursive = true;
+            for (self.pool.namesOf(out.columns)) |column| {
+                const node = try self.pool.add(.{ .kind = .column, .name = column });
+                try self.pool.pushTarget(block, .{ .expr = node });
+            }
+            block.count = block.targets.len;
+            block.items[0] = .{ .name = out.name.name };
+            block.item_count = 1;
+            block.from = .{ .name = out.name.name };
+            out.query = outer;
             return out;
         }
 
@@ -4191,7 +4251,9 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeWord("INSERT")) {
                 var out = try self.insert();
                 const block = &self.pool.queries[with];
-                for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
+                // Data-modifying entries run before an INSERT ... SELECT
+                // reads them (its query carries the WITH list).
+                if (out.query == none) for (block.ctes[0..block.cte_count]) |*cte| if (cte.dml != .none) return error.UnsupportedStatement;
                 if (out.query != none) {
                     const target = &self.pool.queries[out.query];
                     if (target.cte_count + block.cte_count > config.ctes) {
@@ -4269,7 +4331,7 @@ pub fn Parser(comptime config: types.Config) type {
                         // Data-modifying WITH entry (B11): checked here, bound
                         // again from its offset. PostgreSQL: only at the top
                         // level of the statement (0A000).
-                        if (self.recursion != 1) return error.UnsupportedStatement;
+                        cte.dml_nested = self.recursion != 1;
                         cte.dml_start = self.tokenStart();
                         cte.dml = if (self.isWord("INSERT")) .insert else if (self.isWord("UPDATE")) .update else .delete;
                         try self.advance();
@@ -4316,7 +4378,9 @@ pub fn Parser(comptime config: types.Config) type {
                 while (true) {
                     if (block.order_count == config.list_keys) return self.over(.list_keys, error.ColumnCapacity);
                     var key: Ast.OrderKey = .{ .expr = try self.expression() };
-                    if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    if (!try self.orderUsing(&key)) {
+                        if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    }
                     if (try self.takeWord("NULLS")) {
                         if (try self.takeWord("FIRST")) key.nulls_first = true else if (try self.takeWord("LAST")) key.nulls_first = false else return error.Syntax;
                     } else if (has_core_limit) {
@@ -4342,7 +4406,8 @@ pub fn Parser(comptime config: types.Config) type {
                 // FOR strength [OF name, ...] [NOWAIT | SKIP LOCKED] ...;
                 // LIMIT / OFFSET / FETCH may follow them (PostgreSQL's
                 // for_locking_clause opt_select_limit).
-                if (block.set_op != .none) return error.Syntax;
+                // On a set operation the binder reports PostgreSQL's 0A000
+                // (or, in a recursive query, checkWellFormedRecursion's).
                 while (try self.takeWord("FOR")) try self.lockingClause(block);
                 if (!limited and !offset_seen) try self.limitClauses(block, &limited, &offset_seen, has_core_limit);
                 if (block.with_ties and block.order_count == 0) return error.Syntax;
@@ -4465,6 +4530,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// after a WITH entry (B11). Columns are name-only nodes.
         fn searchCycle(self: *Self, cte: *Ast.Cte) Error!void {
             if (self.rawWord("search")) {
+                cte.search.location = @intCast(self.current.start);
                 try self.advance();
                 if (self.rawWord("breadth")) {
                     cte.search.breadth = true;
@@ -4478,6 +4544,7 @@ pub fn Parser(comptime config: types.Config) type {
                 cte.search.present = true;
             }
             if (self.isWord("CYCLE")) {
+                cte.cycle.location = @intCast(self.current.start);
                 try self.advance();
                 cte.cycle.columns = try self.nameList();
                 try self.expectWord("SET");
@@ -5149,7 +5216,10 @@ pub fn Parser(comptime config: types.Config) type {
                 // A function call in FROM (B11), implicitly LATERAL, with
                 // optional WITH ORDINALITY.
                 if (self.mode == .standard and !item.only and self.isSymbol(.lparen)) {
-                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else try self.functionCall(item.name);
+                    item.function = if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "json_table")) try self.jsonTable(item.name) else if (item.schema == null and !item.name.quoted and types.keyword(item.name.span.slice(self.source), "xmltable")) try self.xmlTable(item.name) else blk: {
+                        self.from_call = true;
+                        break :blk try self.functionCall(item.name);
+                    };
                     self.pool.complex = true;
                     if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "ordinality")) {
                         try self.advance();
@@ -5756,6 +5826,7 @@ pub fn Parser(comptime config: types.Config) type {
             value = try self.castTail(value);
             value = try self.collateTail(value);
             value = try self.atZoneTail(value);
+            value = try self.exponentTail(value);
             value = try self.multiplicativeTail(value);
             return self.additiveTail(value);
         }
@@ -5811,6 +5882,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const high = try self.other();
                 return self.pool.add(.{ .kind = .between, .negated = negated, .symmetric = symmetric, .a = left, .b = low, .c = high });
             }
+            const in_at = self.current.start + 1;
             if (try self.takeWord("IN")) {
                 try self.expectSymbol(.lparen);
                 if (self.mode == .standard and self.queryWord()) {
@@ -5820,7 +5892,7 @@ pub fn Parser(comptime config: types.Config) type {
                     return self.pool.add(.{ .kind = .in_subquery, .op = .eq, .negated = negated, .a = left, .integer = inner });
                 }
                 const first = try self.expression();
-                const node = try self.pool.add(.{ .kind = .in_list, .negated = negated, .a = left, .b = first });
+                const node = try self.pool.add(.{ .kind = .in_list, .negated = negated, .a = left, .b = first, .text = .{ .start = in_at, .end = 0, .len = 0 } });
                 var last = first;
                 while (try self.takeSymbol(.comma)) {
                     const item = try self.expression();
@@ -5941,15 +6013,36 @@ pub fn Parser(comptime config: types.Config) type {
             var runs: Runs = .{};
             while (self.isSymbol(.plus) or self.isSymbol(.minus)) {
                 const op: ast.Op = if (self.isSymbol(.plus)) .add else .sub;
+                // The operator's offset (+1) for op_error's position.
+                const op_at = self.current.start + 1;
                 try self.advance();
                 const right = try self.multiplicative();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = op_at, .end = 0, .len = 0 } });
             }
             return runs.finish(self, left);
         }
 
         fn multiplicative(self: *Self) Error!u16 {
-            return self.multiplicativeTail(try self.atZone());
+            return self.multiplicativeTail(try self.exponent());
+        }
+
+        /// `a ^ b` (gram.y: left-associative, tighter than `*`, looser
+        /// than AT TIME ZONE): a call of power(a, b).
+        fn exponent(self: *Self) Error!u16 {
+            return self.exponentTail(try self.atZone());
+        }
+
+        fn exponentTail(self: *Self, initial: u16) Error!u16 {
+            var left = initial;
+            while (self.mode == .standard and self.isSymbol(.caret)) {
+                try self.advance();
+                const right = try self.atZone();
+                self.pool.nodes[left].next = right;
+                left = try self.pool.add(.{ .kind = .function, .func = .power, .b = left });
+                try self.pool.raise(left, self.pool.nodes[left].b);
+                try self.pool.raise(left, right);
+            }
+            return left;
         }
 
         fn multiplicativeTail(self: *Self, initial: u16) Error!u16 {
@@ -5957,9 +6050,10 @@ pub fn Parser(comptime config: types.Config) type {
             var runs: Runs = .{};
             while (self.isSymbol(.star) or self.isSymbol(.slash) or self.isSymbol(.percent)) {
                 const op: ast.Op = if (self.isSymbol(.star)) .mul else if (self.isSymbol(.slash)) .div else .mod;
+                const op_at = self.current.start + 1;
                 try self.advance();
-                const right = try self.atZone();
-                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right });
+                const right = try self.exponent();
+                left = try runs.link(self, .{ .kind = .binary, .op = op, .a = left, .b = right, .text = .{ .start = op_at, .end = 0, .len = 0 } });
             }
             return runs.finish(self, left);
         }
@@ -5967,6 +6061,50 @@ pub fn Parser(comptime config: types.Config) type {
         /// `x AT TIME ZONE z` binds tighter than `*` and looser than COLLATE.
         fn atZone(self: *Self) Error!u16 {
             return self.atZoneTail(try self.collated());
+        }
+
+        /// `ORDER BY expr USING op` (transformSortClause's SORTBY_USING):
+        /// `<` sorts ascending and `>` descending (NULLS default as for
+        /// ASC/DESC); text_pattern_ops' `~<~` / `~>~` compare bytewise,
+        /// which is the "C" collation's order; record_image's `*<` / `*>`
+        /// order as `<` / `>`. Returns true when USING was written.
+        fn orderUsing(self: *Self, key: *Ast.OrderKey) Error!bool {
+            if (!try self.takeWord("USING")) return false;
+            const start = self.current.start;
+            var end = start;
+            while (self.current.kind == .symbol and (end == start or self.current.start == end)) {
+                const text = self.current.raw(self.source);
+                var operator = text.len != 0;
+                for (text) |byte| {
+                    var known = false;
+                    for ("~!@#^&|`?+-*/%<>=") |allowed| known = known or byte == allowed;
+                    if (!known) operator = false;
+                }
+                if (!operator) break;
+                end = self.current.end;
+                try self.advance();
+            }
+            const op = self.source[start..end];
+            for (Ast.using_operators, 0..) |known, index| {
+                if (types.same(known, op)) key.using = @intCast(index + 1);
+            }
+            if (key.using == 0) return error.Syntax;
+            if (types.same(op, "<") or types.same(op, "*<")) {
+                key.descending = false;
+            } else if (types.same(op, ">") or types.same(op, "*>")) {
+                key.descending = true;
+            } else if (types.same(op, "~<~") or types.same(op, "~>~")) {
+                key.descending = op[1] == '>';
+                const target = &self.pool.nodes[key.expr];
+                if (!target.collate_clause) {
+                    target.collation = collation_module.c_oid;
+                    target.collation_state = .explicit;
+                    target.collate_clause = true;
+                }
+            }
+            // Any other operator is refused by the binder once the key's
+            // type is known (addTargetToSortList).
+            return true;
         }
 
         /// `x COLLATE name` binds tighter than AT TIME ZONE and looser than
@@ -6197,6 +6335,8 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// name(args) with `*`, DISTINCT/ALL and FILTER (WHERE ...) for aggregates.
         fn functionCall(self: *Self, name: ast.Ident) Error!u16 {
+            const from_call = self.from_call;
+            self.from_call = false;
             try self.expectSymbol(.lparen);
             // Volatile sequence functions run on the general engine, which
             // evaluates every projection exactly once per row.
@@ -6277,7 +6417,7 @@ pub fn Parser(comptime config: types.Config) type {
                 self.pool.nodes[node].c = filter;
                 try self.pool.raise(node, filter);
             }
-            if(self.mode==.standard and try self.takeWord("OVER")) {
+            if(self.mode==.standard and !from_call and try self.takeWord("OVER")) {
                 self.pool.complex=true;
                 self.pool.nodes[node].window=try self.windowSpec(node,true);
             }
@@ -6892,7 +7032,9 @@ pub fn Parser(comptime config: types.Config) type {
                 const item = try self.expression();
                 try self.pool.raise(owner, item);
                 var key: Ast.OrderKey = .{ .expr = item };
-                if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                if (!try self.orderUsing(&key)) {
+                        if (try self.takeWord("DESC")) key.descending = true else _ = try self.takeWord("ASC");
+                    }
                 if (try self.takeWord("NULLS")) {
                     if (try self.takeWord("FIRST")) key.nulls_first = true else {
                         try self.expectWord("LAST");
@@ -6916,6 +7058,7 @@ pub fn Parser(comptime config: types.Config) type {
             if(allow_bare and !self.isSymbol(.lparen)) {
                 spec.base=try self.identifier();spec.direct=true;return @intCast(index);
             }
+            spec.location=@intCast(self.current.start);
             try self.expectSymbol(.lparen);
             if((self.current.kind==.word or self.current.kind==.quoted_word) and !self.isWord("PARTITION") and !self.isWord("ORDER") and !self.isWord("ROWS") and !self.isWord("RANGE") and !self.isWord("GROUPS")) spec.base=try self.identifier();
                 // Keys collect here and enter the pool together (a key may
@@ -6937,7 +7080,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (order_count==config.window_keys) return self.over(.window_keys, error.StatementTooComplex);
                         const item=try self.expression();try self.pool.raise(owner,item);
                         var key:Ast.OrderKey=.{.expr=item};
-                        if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");
+                        if(!try self.orderUsing(&key)) {if(try self.takeWord("DESC")) key.descending=true else _=try self.takeWord("ASC");}
                         if(try self.takeWord("NULLS")) {
                             if(try self.takeWord("FIRST")) key.nulls_first=true else {try self.expectWord("LAST");key.nulls_first=false;}
                         }
@@ -6962,8 +7105,17 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.rparen);return @intCast(index);
         }
 
+        /// UNBOUNDED is a frame keyword only before PRECEDING or FOLLOWING;
+        /// otherwise it starts an offset expression (a column, parameter
+        /// or function named unbounded).
+        fn unboundedKeyword(next: lexer.Token) bool {
+            if (next.kind != .word) return false;
+            return next.keyword == .preceding or next.keyword == .following;
+        }
+
         fn frameBound(self:*Self,owner:u16) Error!Ast.FrameBound {
-            if(try self.takeWord("UNBOUNDED")) {
+            if(self.isWord("UNBOUNDED") and unboundedKeyword(try self.peek())) {
+                try self.advance();
                 if(try self.takeWord("PRECEDING")) return .{.kind=.unbounded_preceding};
                 try self.expectWord("FOLLOWING");return .{.kind=.unbounded_following};
             }
@@ -7457,7 +7609,9 @@ pub fn Parser(comptime config: types.Config) type {
                     if (!wordIs(self.source, token, "current_date") and self.isSymbol(.lparen)) {
                         try self.advance();
                         if (self.current.kind != .integer or self.current.integer > 2147483647) return error.Syntax;
-                        precision_typmod = @intCast(@min(self.current.integer, 6));
+                        // Above 6 is reduced to 6 by the binder, with
+                        // PostgreSQL's WARNING.
+                        precision_typmod = @intCast(@min(self.current.integer, 1000));
                         try self.advance();
                         try self.expectSymbol(.rparen);
                     }
