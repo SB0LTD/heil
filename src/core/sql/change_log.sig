@@ -142,7 +142,7 @@
 //!   INCLUDE columns, the dependency count and the partition key column are
 //!   u16. After a version-10 definition, op 12 / op 105 sources are u16 too
 //!   (0xffff: added, then its fill value; 0xfffe: rewritten, then the old
-//!   column u16). Written only when a number does not fit a byte: more than
+//!   column u16, or 0xffff for an added column the rewrite computes). Written only when a number does not fit a byte: more than
 //!   255 columns, constraints, indexes or dependencies, a referenced column
 //!   past 255, or an ALTER source at or past the byte sentinels (255 for op
 //!   12, 254 for op 105); every other definition keeps versions 1-9 byte for
@@ -932,10 +932,18 @@ pub fn ChangeLog(comptime config: types.Config) type {
                     .foreign => {
                         try writer.int(u32, constraint.ref_oid);
                         for (constraint.refColumns()) |column| try writer.number(wide, column);
-                        try writer.int(u8, @intFromEnum(constraint.on_delete));
+                        // Bit 7: a temporal (PERIOD) key (tableddl lane).
+                        // Bit 6: ON DELETE SET ... (columns), a u8 per key
+                        // column after on_update (1: set).
+                        const listed = constraint.hasSetColumns();
+                        try writer.int(u8, @intFromEnum(constraint.on_delete) | @as(u8, if (constraint.period == 'f') 0x80 else 0) | @as(u8, if (listed) 0x40 else 0));
                         try writer.int(u8, @intFromEnum(constraint.on_update));
+                        if (listed) for (constraint.operators[0..constraint.column_count]) |operator| try writer.int(u8, @intFromBool(operator == .overlap));
                     },
-                    .exclusion => for (constraint.operators[0..constraint.column_count]) |operator| try writer.int(u8, @intFromEnum(operator)),
+                    .exclusion => for (constraint.operators[0..constraint.column_count], 0..) |operator, position| {
+                        const period: u8 = if (position != 0) 0 else switch (constraint.period) { 'p' => 0x10, 'u' => 0x20, else => 0 };
+                        try writer.int(u8, @intFromEnum(operator) | period);
+                    },
                     else => {},
                 }
             }
@@ -971,13 +979,7 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try writer.number(wide, table.depend_count);
             for (table.depends[0..table.depend_count]) |oid| try writer.int(u32, oid);
             try writer.int(u32, table.parent);
-            const partition = &table.partition;
-            try writer.int(u8, @intFromEnum(partition.strategy));
-            try writer.number(wide, partition.key);
-            try writer.int(u8, @intFromEnum(partition.bound));
-            try writer.int(u8, partition.count);
-            try writer.int(u8, partition.unbounded);
-            for (partition.values[0..partition.count]) |*cell| try encodeValue(writer, cell);
+            try encodePartition(writer, wide, &table.partition);
             if (v4) {
                 try writer.int(u32, table.primary_constraint_oid);
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
@@ -1153,8 +1155,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
             try encodeDefinitionWith(writer, table, wide, {});
             for (sources, 0..) |origin, column| {
                 if (rewritten[column]) {
+                    // An added column the rewrite computes (ADD COLUMN ...
+                    // AS IDENTITY / GENERATED): 0xfe then 0xff, no fill.
                     try writer.number(wide, if (wide) 0xfffe else 0xfe);
-                    try writer.number(wide, origin);
+                    try writer.number(wide, sourceCode(wide, origin));
                     continue;
                 }
                 try writer.number(wide, sourceCode(wide, origin));
@@ -2542,16 +2546,38 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             if (column >= config.columns) return error.InvalidChangeRecord;
                             referenced.* = @intCast(column);
                         }
-                        const on_delete = try reader.int(u8);
+                        var on_delete = try reader.int(u8);
                         const on_update = try reader.int(u8);
+                        if (on_delete & 0x80 != 0) {
+                            if (constraint.column_count < 2) return error.InvalidChangeRecord;
+                            constraint.period = 'f';
+                            on_delete &= 0x7f;
+                        }
+                        if (on_delete & 0x40 != 0) {
+                            on_delete &= 0x3f;
+                            var any = false;
+                            for (constraint.operators[0..constraint.column_count]) |*operator| {
+                                const flag = try reader.int(u8);
+                                if (flag > 1) return error.InvalidChangeRecord;
+                                operator.* = if (flag == 1) .overlap else .equal;
+                                any = any or flag == 1;
+                            }
+                            if (!any or (on_delete != 3 and on_delete != 4)) return error.InvalidChangeRecord;
+                        }
                         if (on_delete > 4 or on_update > 4) return error.InvalidChangeRecord;
                         constraint.on_delete = @enumFromInt(on_delete);
                         constraint.on_update = @enumFromInt(on_update);
                     },
                     .exclusion => {
                         if (constraint.column_count == 0 or text_len != 0 or constraint.nulls_not_distinct) return error.InvalidChangeRecord;
-                        for (constraint.operators[0..constraint.column_count]) |*operator| {
-                            const code = try reader.int(u8);
+                        for (constraint.operators[0..constraint.column_count], 0..) |*operator, position| {
+                            var code = try reader.int(u8);
+                            // WITHOUT OVERLAPS keys (tableddl lane).
+                            if (position == 0 and code & 0x30 != 0) {
+                                if (code & 0x30 == 0x30 or constraint.column_count < 2) return error.InvalidChangeRecord;
+                                constraint.period = if (code & 0x10 != 0) 'p' else 'u';
+                                code &= 0x0f;
+                            }
                             if (code < 1 or code > 2) return error.InvalidChangeRecord;
                             operator.* = @enumFromInt(code);
                         }
@@ -2680,19 +2706,99 @@ pub fn ChangeLog(comptime config: types.Config) type {
             if (extras.depend_count > S.depend_capacity) return error.ChangeRecordConflict;
             for (extras.depends[0..extras.depend_count]) |*oid| oid.* = try reader.int(u32);
             extras.parent = try reader.int(u32);
+            try decodePartition(reader, wide, extras, out.count);
+        }
+
+        /// The partitioning part of a definition. Round 2 (partitioning
+        /// lane) writes strategy | 0x80, then the key (element count u8;
+        /// per element its column number or the expression sentinel, data
+        /// type u8, collation u32, operator class u32), the expression
+        /// texts (u16 + bytes), bound kind u8, value count u8, eight range
+        /// datum kinds, modulus u32, remainder u32 and the values. Earlier
+        /// definitions (strategy without 0x80: one key column, unbounded
+        /// flags) still decode.
+        fn encodePartition(writer: anytype, wide: bool, partition: *const S.Partition) Error!void {
+            try writer.int(u8, @intFromEnum(partition.strategy) | 0x80);
+            try writer.int(u8, partition.key_count);
+            for (partition.keyColumns(), 0..) |column, position| {
+                try writer.number(wide, if (column != S.expression_key) @as(usize, column) else if (wide) 0xffff else 0xff);
+                try writer.int(u8, @intFromEnum(partition.key_types[position]));
+                try writer.int(u32, partition.collations[position]);
+                try writer.int(u32, partition.opclasses[position]);
+            }
+            const text = partition.expressions.slice();
+            try writer.int(u16, try shortLength(text.len));
+            try writer.bytes(text);
+            try writer.int(u8, @intFromEnum(partition.bound));
+            try writer.int(u8, partition.count);
+            try writer.bytes(&partition.kinds);
+            try writer.int(u32, partition.modulus);
+            try writer.int(u32, partition.remainder);
+            for (0..partition.count) |position| {
+                const cell = partition.value(position);
+                try encodeValue(writer, &cell);
+            }
+        }
+
+        fn decodePartition(reader: *Reader, wide: bool, extras: *S.Extras, column_count: usize) Error!void {
             const partition = &extras.partition;
-            const strategy = try reader.int(u8);
-            partition.key = std.math.cast(Column, try reader.number(wide)) orelse return error.InvalidChangeRecord;
-            const bound = try reader.int(u8);
-            partition.count = try reader.int(u8);
-            partition.unbounded = try reader.int(u8);
-            if (strategy > 2 or bound > 3 or partition.count > S.partition_values or partition.unbounded > 3) return error.InvalidChangeRecord;
-            partition.strategy = @enumFromInt(strategy);
-            partition.bound = @enumFromInt(bound);
+            partition.* = .{};
+            const first = try reader.int(u8);
+            if (first & 0x80 == 0) {
+                const key = std.math.cast(Column, try reader.number(wide)) orelse return error.InvalidChangeRecord;
+                const bound = try reader.int(u8);
+                const count = try reader.int(u8);
+                const unbounded = try reader.int(u8);
+                if (first > 2 or bound > 3 or count > 4 or unbounded > 3) return error.InvalidChangeRecord;
+                partition.strategy = @enumFromInt(first);
+                partition.bound = @enumFromInt(bound);
+                if (partition.strategy != .none) {
+                    if (key >= column_count) return error.InvalidChangeRecord;
+                    partition.key_count = 1;
+                    partition.keys[0] = key;
+                }
+                for (0..count) |position| {
+                    const cell = (try decodeValue(reader)).cell;
+                    if (partition.bound == .range and (unbounded >> @intCast(position)) & 1 != 0) {
+                        partition.kinds[position] = if (position == 0) 1 else 2;
+                    }
+                    partition.push(&cell) catch return error.InvalidChangeRecord;
+                }
+            } else {
+                const strategy = first & 0x7f;
+                const key_count = try reader.int(u8);
+                if (strategy > 3 or key_count > S.partition_keys or (strategy == 0) != (key_count == 0)) return error.InvalidChangeRecord;
+                partition.strategy = @enumFromInt(strategy);
+                partition.key_count = key_count;
+                for (0..key_count) |position| {
+                    const raw = try reader.number(wide);
+                    const sentinel: usize = if (wide) 0xffff else 0xff;
+                    if (raw == sentinel) partition.keys[position] = S.expression_key else {
+                        if (raw >= column_count) return error.InvalidChangeRecord;
+                        partition.keys[position] = std.math.cast(Column, raw) orelse return error.InvalidChangeRecord;
+                    }
+                    partition.key_types[position] = @enumFromInt(try reader.int(u8));
+                    partition.collations[position] = try reader.int(u32);
+                    partition.opclasses[position] = try reader.int(u32);
+                }
+                try decodeText(reader, &partition.expressions);
+                const bound = try reader.int(u8);
+                if (bound > 4) return error.InvalidChangeRecord;
+                partition.bound = @enumFromInt(bound);
+                const count = try reader.int(u8);
+                for (&partition.kinds) |*kind| {
+                    kind.* = try reader.int(u8);
+                    if (kind.* > 2) return error.InvalidChangeRecord;
+                }
+                partition.modulus = try reader.int(u32);
+                partition.remainder = try reader.int(u32);
+                for (0..count) |_| {
+                    const cell = (try decodeValue(reader)).cell;
+                    partition.push(&cell) catch return error.InvalidChangeRecord;
+                }
+            }
             if ((partition.strategy == .none) != (extras.relkind != 'p')) return error.InvalidChangeRecord;
-            if (partition.strategy != .none and partition.key >= out.count) return error.InvalidChangeRecord;
             if (partition.bound != .none and extras.parent == 0) return error.InvalidChangeRecord;
-            for (partition.values[0..partition.count]) |*cell| cell.* = (try decodeValue(reader)).cell;
         }
 
         fn decodeDefinition(reader: *Reader, out: *Definition) Error!void {
@@ -3293,6 +3399,11 @@ pub fn ChangeLog(comptime config: types.Config) type {
                             var origin = try reader.number(wide);
                             if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
                                 origin = try reader.number(wide);
+                                if (origin == @as(u16, if (wide) 0xffff else 0xff)) {
+                                    sources[position] = S.added_column;
+                                    rewritten[position] = true;
+                                    continue;
+                                }
                                 if (origin >= vt.column_count or used[origin]) return error.ChangeRecordConflict;
                                 used[origin] = true;
                                 sources[position] = @intCast(origin);
@@ -3846,6 +3957,10 @@ pub fn ChangeLog(comptime config: types.Config) type {
 
         noinline fn replayAlterTable(db: anytype, reader: *Reader, tag: u8, csn: u64, row: *V.Row, region: *types.ValueBytes) Error!void {
             const table = try tableByOid(db, try reader.int(u32));
+            // The record's op 157 (if any) carries the table's whole
+            // settings list after the ALTER (tableddl lane: RESET can
+            // empty it).
+            try db.rel_options.set(table.oid, &.{}, db.liveTables());
             var definition: Definition = .{ .oid = table.oid, .name = .{}, .columns = @splat(.{}), .count = 0 };
             try decodeDefinition(reader, &definition);
             const prior = ConstraintIdentities.from(table.primary_constraint_oid, table.constraints[0..table.constraint_count]);
@@ -3859,7 +3974,8 @@ pub fn ChangeLog(comptime config: types.Config) type {
             for (0..definition.count) |position| {
                 const origin = try reader.number(wide);
                 if (rewrite and origin == @as(u16, if (wide) 0xfffe else 0xfe)) {
-                    sources[position] = @intCast(try reader.number(wide));
+                    const old = try reader.number(wide);
+                    sources[position] = if (old == @as(u16, if (wide) 0xffff else 0xff)) S.added_column else @intCast(old);
                     layout[position] = S.added_column;
                     continue;
                 }

@@ -43,6 +43,7 @@ const JS = @import("json_sets.sig");
 const IC = @import("index_catalog.sig");
 const EX = @import("extensions.sig");
 const join_hash = @import("join_hash.sig");
+const RS = @import("rel_settings.sig");
 const Error = types.Error;
 const none = ast.none;
 
@@ -105,7 +106,13 @@ pub fn builtinFunction(name: []const u8) ast.Func {
         .{ .name = "pg_get_viewdef", .func = .pg_get_viewdef },
         .{ .name = "pg_get_statisticsobjdef_columns", .func = .pg_get_statisticsobjdef_columns },
         .{ .name = "pg_relation_is_publishable", .func = .pg_relation_is_publishable },
+        .{ .name = "enum_first", .func = .enum_first },
+        .{ .name = "enum_last", .func = .enum_last },
+        .{ .name = "enum_range", .func = .enum_range },
         .{ .name = "pg_get_partkeydef", .func = .pg_get_partkeydef },
+        .{ .name = "pg_partition_root", .func = .pg_partition_root },
+        .{ .name = "pg_get_partition_constraintdef", .func = .pg_get_partition_constraintdef },
+        .{ .name = "satisfies_hash_partition", .func = .satisfies_hash_partition },
         // String functions (B11).
         .{ .name = "lower", .func = .lower },               .{ .name = "casefold", .func = .casefold },               .{ .name = "upper", .func = .upper },
         .{ .name = "initcap", .func = .initcap },           .{ .name = "length", .func = .char_length },
@@ -352,6 +359,12 @@ pub fn Binder(comptime config: types.Config) type {
         pub const OwnedSequence = struct { column: S.ColumnNumber, name: V.Name, spec: sequence.Spec };
 
         pub const Create = struct {
+            /// LIKE ... INCLUDING COMMENTS (tableddl lane): the source
+            /// table, and where its copied indexes start in extras.indexes.
+            like_comments_from: u32 = 0,
+            like_index_first: u8 = 0,
+            like_index_count: u8 = 0,
+            like_indexes: bool = false,
             name: V.Name,
             columns: [config.columns]V.Column,
             count: usize,
@@ -391,7 +404,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// sequence's current state when it runs).
         pub const AlterSequence = struct { slot: usize, options: sequence.Options, ownership: ?sequence.Ownership = null };
 
-        pub const CreateSequence = struct { name: V.Name, namespace: u32, spec: sequence.Spec };
+        pub const CreateSequence = struct { name: V.Name, namespace: u32, spec: sequence.Spec, ownership: sequence.Ownership = .{} };
 
         /// RETURNING output columns, evaluated over one table row (relation 0).
         pub const Returning = struct {
@@ -750,6 +763,9 @@ pub fn Binder(comptime config: types.Config) type {
             sources: [config.columns]S.ColumnNumber,
             fills: [config.columns]u16 = @splat(none),
             identity: ?OwnedSequence = null,
+            /// ADD COLUMN ... GENERATED AS IDENTITY: the new column takes
+            /// the sequence's values row by row (tableddl lane).
+            identity_fill: ?u16 = null,
             check_not_null: [config.columns]bool = @splat(false),
             check_constraint: [config.table_constraints]bool = @splat(false),
             /// Kind, secondary indexes, view and partition definition after
@@ -772,6 +788,10 @@ pub fn Binder(comptime config: types.Config) type {
             drop_identity: ?u8 = null,
             restart_identity: ?u8 = null,
             restart_value: ?i64 = null,
+            /// SET sequence options of the identity column `restart_identity`
+            /// (tableddl lane; RESTART rides restart_value).
+            identity_options: sequence.Options = .{},
+            identity_altered: bool = false,
             /// ALTER COLUMN TYPE (ddl-alter, wave 5): per new column, the
             /// bound expression over the old row that rewrites it (none:
             /// kept). `rewrite_source` is the text they were bound against.
@@ -789,6 +809,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// table (wave 6 planner): the engine binds the statement again
             /// for every descendant and alters it the same way.
             family_type: bool = false,
+            /// extras.reloptions holds the table's settings list after the
+            /// statement (rel_settings.sig): the engine records it.
+            settings: bool = false,
         };
 
         /// Storage of one Bound.create_table or Bound.alter_table.
@@ -915,6 +938,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// types never search the temporary schema.
             temp_namespace: u32 = 0,
             temp_creation: bool = false,
+            /// Tables' storage parameters and settings (rel_settings.sig;
+            /// tableddl lane): ALTER TABLE SET / RESET and the persistence
+            /// and replica identity read them (null: none recorded).
+            rel_options: ?*const S.RelOptionPool = null,
             relation_path: ?[]const u32 = null,
             /// pg_temp / pg_temp_N qualifiers (null: none resolve).
             temp_schema: ?TempSchema = null,
@@ -1330,6 +1357,8 @@ pub fn Binder(comptime config: types.Config) type {
         pub const Series = enum { none, integer, numeric, timestamp,
             // JSON_TABLE (B11 json-agg lane): `function` is the table node.
             json_table, partition_ancestors, options_to_table, unnest,
+            // pg_partition_tree (round 2 partitioning lane).
+            partition_tree,
             // ts_token_type / ts_parse / ts_debug: `function` is the call,
             // its `integer` the text_search.SetFunction.
             text_search,
@@ -5228,7 +5257,15 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindSignature(context, n, signature, .text, true);
                     n.constant = false;
                 },
-                .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => {
+                .pg_partition_root => {
+                    if (context.dialect != .postgres) return error.UndefinedFunction;
+                    try regclassArgument(context, n);
+                    try bindSignature(context, n, &.{.oid}, .oid, true);
+                    n.reg = .regclass;
+                    n.constant = false;
+                },
+                .satisfies_hash_partition => try typeSatisfiesHashPartition(context, n, count),
+                .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_get_partition_constraintdef => {
                     if (context.dialect != .postgres) return error.UndefinedFunction;
                     try bindSignature(context, n, &.{.oid}, if (n.func == .pg_relation_is_publishable) .boolean else .text, true);
                     n.constant = false;
@@ -5439,6 +5476,29 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = false;
                 },
                 .pg_get_serial_sequence => try bindSignature(context, n, &[_]ast.Type{ .text, .text }, .text, true),
+                // enum_first(anyenum) / enum_last(anyenum) /
+                // enum_range(anyenum [, anyenum]): the enum type comes from
+                // a typed argument (its typmod); the values are read when
+                // the call runs. NULLs only give the type.
+                .enum_first, .enum_last, .enum_range => {
+                    if (count == 0 or count > 2 or (count == 2 and n.func != .enum_range)) return error.UndefinedFunction;
+                    var type_oid: i32 = 0;
+                    var enum_arg = n.b;
+                    while (enum_arg != none) : (enum_arg = context.node(enum_arg).next) {
+                        const argument = context.node(enum_arg);
+                        if (argument.ty == .unknown) continue;
+                        if (argument.ty != .enum_value) return error.UndefinedFunction;
+                        const typmod = outputTypmod(context, enum_arg);
+                        if (typmod <= 0) return error.UndefinedFunction;
+                        if (type_oid != 0 and type_oid != typmod) return error.UndefinedFunction;
+                        type_oid = typmod;
+                    }
+                    if (type_oid == 0) return fail(context, error.TypeMismatch).message("could not determine polymorphic type because input has type unknown", .{}).raise();
+                    n.integer = type_oid;
+                    n.ty = if (n.func == .enum_range) types.arrayType(.enum_value).? else .enum_value;
+                    n.typmod = type_oid;
+                    n.constant = false;
+                },
                 // pg_collation_for("any") (B11 wave 6): the call's input
                 // collation (its argument's; none for a conflict).
                 .pg_collation_for => {
@@ -6256,6 +6316,9 @@ pub fn Binder(comptime config: types.Config) type {
                         try coerce(context, right, types.arrayType(if (left_ty == .unknown) .text else left_ty) orelse return error.UndefinedFunction);
                     }
                     const element = types.elementType(context.node(right).ty) orelse return error.WrongObjectType;
+                    // An enum array's literal reads as a label of its
+                    // element type (the array's typmod names it).
+                    if (context.node(left).ty == .unknown and types.enumType(element)) context.node(left).typmod = outputTypmod(context, right);
                     if (context.node(left).ty == .unknown) try coerce(context, left, element);
                     const left_ty = context.node(left).ty;
                     if (left_ty == .json or element == .json) return error.UndefinedFunction;
@@ -7237,17 +7300,27 @@ pub fn Binder(comptime config: types.Config) type {
         /// and ALWAYS identities reject it (428C9) unless OVERRIDING SYSTEM
         /// VALUE; OVERRIDING USER VALUE replaces identity values with the
         /// default. Returns whether the value is used.
-        fn explicitValue(column: *const V.Column, overriding: ast.Overriding) Error!bool {
+        fn explicitValue(context: *const Context, column: *const V.Column, overriding: ast.Overriding) Error!bool {
             switch (column.default_kind) {
-                .generated => return error.GeneratedAlways,
+                .generated => return fail(context, error.GeneratedAlways).message("cannot insert a non-DEFAULT value into column \"{s}\"", .{column.name.slice()}).detail("Column \"{s}\" is a generated column.", .{column.name.slice()}).raise(),
                 .identity_always => {
                     if (overriding == .user) return false;
-                    if (overriding != .system) return error.GeneratedAlways;
+                    if (overriding != .system) return fail(context, error.GeneratedAlways).message("cannot insert a non-DEFAULT value into column \"{s}\"", .{column.name.slice()}).detail("Column \"{s}\" is an identity column defined as GENERATED ALWAYS.", .{column.name.slice()}).hint("Use OVERRIDING SYSTEM VALUE to override.", .{}).raise();
                 },
                 .identity_by_default => if (overriding == .user) return false,
                 else => {},
             }
             return true;
+        }
+
+        /// UPDATE of a GENERATED column or an ALWAYS identity to a value
+        /// other than DEFAULT (428C9, PostgreSQL's rewriteTargetListIU).
+        fn updateGeneratedCheck(context: *const Context, column: *const V.Column) Error!void {
+            switch (column.default_kind) {
+                .generated => return fail(context, error.GeneratedAlways).message("column \"{s}\" can only be updated to DEFAULT", .{column.name.slice()}).detail("Column \"{s}\" is a generated column.", .{column.name.slice()}).raise(),
+                .identity_always => return fail(context, error.GeneratedAlways).message("column \"{s}\" can only be updated to DEFAULT", .{column.name.slice()}).detail("Column \"{s}\" is an identity column defined as GENERATED ALWAYS.", .{column.name.slice()}).raise(),
+                else => {},
+            }
         }
 
         /// PostgreSQL's primary-key constraint name `<table>_pkey`, or the
@@ -7272,10 +7345,7 @@ pub fn Binder(comptime config: types.Config) type {
                     values[column] = assigned;
                     continue;
                 }
-                switch (entry.columns[column].default_kind) {
-                    .generated, .identity_always => return error.GeneratedAlways,
-                    else => {},
-                }
+                try updateGeneratedCheck(context, &entry.columns[column]);
                 try typeExpr(context, scope, assigned);
                 values[column] = try assignment(context, assigned, &entry.columns[column]);
             }
@@ -7430,6 +7500,24 @@ pub fn Binder(comptime config: types.Config) type {
                 out.len += part.len;
             }
             return out;
+        }
+
+        /// PostgreSQL's ChooseRelationName for an identity sequence:
+        /// `<table>_<column>_seq`, then with 1, 2, ... appended until free.
+        fn chooseIdentityName(context: *const Context, namespace: u32, table: V.Name, column: V.Name) Error!V.Name {
+            const base = try identityName(table, column);
+            var candidate = base;
+            var suffix: usize = 0;
+            while (context.catalog.findIn(namespace, candidate.slice(), context.snapshot) != null or indexNameTaken(context, namespace, candidate.slice())) {
+                suffix += 1;
+                var digits: [20]u8 = undefined;
+                const text = std.fmt.bufPrint(&digits, "{d}", .{suffix}) catch unreachable;
+                candidate = base;
+                if (text.len > config.name_bytes - candidate.len) return error.NameCapacity;
+                @memcpy(candidate.bytes[candidate.len..][0..text.len], text);
+                candidate.len += @intCast(text.len);
+            }
+            return candidate;
         }
 
         fn bindRowFields(context: *const Context, scope: *const Scope, id: u16) Error!void {
@@ -9812,6 +9900,31 @@ pub fn Binder(comptime config: types.Config) type {
             return count;
         }
 
+        /// The expression elements of a partition key bound against table
+        /// slot `table` (ComputePartitionAttrs): each must be immutable;
+        /// `types_out` receives each element's type in key order.
+        pub fn bindPartitionKeyExpressions(context: *const Context, table: usize, partition: *const S.Partition, sources: *[S.partition_keys][]const u8, roots: *[S.partition_keys]u16, types_out: *[S.partition_keys]ast.Type) Error!usize {
+            var parts = std_split(partition.expressions.slice());
+            var count: usize = 0;
+            for (partition.keyColumns()) |column| {
+                if (column != S.expression_key) continue;
+                const part = parts.next() orelse return error.InvalidObjectDefinition;
+                var sub = context.*;
+                sub.source = part;
+                const id = try P.parseExpression(part, context.pool);
+                try generatedSubqueries(&sub, id);
+                const scope = tableScope(&sub, table);
+                try typeExpr(&sub, &scope, id);
+                if (!immutableExpression(&sub, id, false)) return fail(context, error.InvalidObjectDefinition)
+                    .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
+                sources[count] = part;
+                roots[count] = id;
+                types_out[count] = context.node(id).ty;
+                count += 1;
+            }
+            return count;
+        }
+
         /// PostgreSQL FigureIndexColname of an expression element's text: a
         /// call's function name, a cast's operand name, coalesce, nullif or
         /// case; otherwise `expr`.
@@ -9947,12 +10060,20 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindCreateIndex(context: *const Context, create: *const Ast.CreateIndex, bound: *Bound) Error!void {
-            const index = try resolveQualified(context, create.table.schema, create.table.name);
+            const named = try resolveQualified(context, create.table.schema, create.table.name);
+            // A partitioned table's index recurses into every partition
+            // (DefineIndex), each binding the statement again as its target.
+            const family_member = context.family_target != null;
+            const index = context.family_target orelse named;
             const entry = &context.tables[index];
             switch (entry.relkind) {
-                'r', 'm' => {},
-                'p' => return error.UnsupportedStatement,
+                'r', 'm', 'p' => {},
                 else => return error.WrongObjectType,
+            }
+            if (entry.relkind == 'p' and !family_member) {
+                if (create.concurrently) return fail(context, error.UnsupportedStatement).message("cannot create index on partitioned table \"{s}\" concurrently", .{entry.name.slice()}).raise();
+                if (create.method != 0 and create.method != @intFromEnum(IC.Method.btree)) return fail(context, error.WrongObjectType)
+                    .message("cannot create index on partitioned table \"{s}\"", .{entry.name.slice()}).raise();
             }
             var definition: S.Index = .{ .unique = create.unique, .nulls_not_distinct = create.nulls_not_distinct, .hash = create.hash, .method = create.method };
             // gin, gist, brin and spgist (B11 wave 7, functions lane):
@@ -10021,7 +10142,25 @@ pub fn Binder(comptime config: types.Config) type {
             // A unique index checks its expressions' key-program values
             // (wave 6) and its predicate's (B11 wave 7, functions lane) at
             // every write: 0A000 by the engine when they compile to none.
-            if (create.name) |ident| {
+            // A unique index of a partitioned table covers the partition
+            // key (DefineIndex).
+            if (create.unique and entry.relkind == 'p') try partitionedIndexCovers(context, entry, &definition);
+            if (family_member) {
+                // A partition already holding an equivalent index attaches
+                // it (DefineIndex: CompareIndexInfo); otherwise it gets its
+                // own, named after the partition.
+                for (entry.indexes[0..entry.index_count]) |*existing| {
+                    if (existing.unique == definition.unique and existing.hash == definition.hash and existing.method == definition.method and
+                        std.mem.eql(S.ColumnNumber, existing.keyColumns(), definition.keyColumns()) and
+                        std.mem.eql(u8, existing.expressions.slice(), definition.expressions.slice()) and
+                        std.mem.eql(u8, existing.predicate.slice(), definition.predicate.slice()))
+                    {
+                        bound.* = .{ .noop = .create_index };
+                        return;
+                    }
+                }
+                definition.name = chooseIndexName(context, entry.name.slice(), entry.namespace, entry.columns[0..entry.column_count], definition.keyColumns(), definition.expressions.slice(), entry.indexes[0..entry.index_count]);
+            } else if (create.name) |ident| {
                 definition.name = toName(context, ident);
                 if (relationNameTaken(context, entry.namespace, definition.name.slice())) {
                     const described = relationExists(context, definition.name.slice(), create.if_not_exists);
@@ -10036,7 +10175,21 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.indexes[out.extras.index_count] = definition;
             if (create.unique) out.check_index = out.extras.index_count;
             out.extras.index_count += 1;
+            if (entry.relkind == 'p' and !family_member and !create.only and hasChildren(context, entry.oid)) out.family_type = true;
             return;
+        }
+
+        /// A unique index of a partitioned table must include every column
+        /// of the partition key, and the key no expressions (0A000).
+        fn partitionedIndexCovers(context: *const Context, entry: *const S.Table, definition: *const S.Index) Error!void {
+            for (entry.partition.keyColumns()) |key| {
+                if (key == S.expression_key) return fail(context, error.UnsupportedStatement).message("unsupported UNIQUE constraint with partition key definition", .{})
+                    .detail("UNIQUE constraints cannot be used when partition keys include expressions.", .{}).raise();
+                var found = false;
+                for (definition.keyColumns()) |column| found = found or column == key;
+                if (!found) return fail(context, error.UnsupportedStatement).message("unique constraint on partitioned table must include all partitioning columns", .{})
+                    .detail("UNIQUE constraint on table \"{s}\" lacks column \"{s}\" which is part of the partition key.", .{ entry.name.slice(), entry.columns[key].name.slice() }).raise();
+            }
         }
 
         /// The operator class of an index element (B11 wave 7, functions
@@ -10696,7 +10849,7 @@ pub fn Binder(comptime config: types.Config) type {
                 while (item != none) : (position += 1) {
                     const next = context.node(item).next;
                     var converted = item;
-                    if (context.node(item).kind != .default_value and !try explicitValue(&entry.columns[out.mapping[position]], overriding)) {
+                    if (context.node(item).kind != .default_value and !try explicitValue(context, &entry.columns[out.mapping[position]], overriding)) {
                         context.node(item).kind = .default_value;
                     }
                     if (context.node(item).kind != .default_value) {
@@ -10727,7 +10880,19 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = if (targets.indirect) targets.count else out.count;
             if (p.count != wanted) return insertCountError(context, columns, wanted, p.count, none);
             for (0..p.count) |position| if (p.tys[position] == .unknown) {
-                try castColumn(context, root, position, types.typeOfData(entry.columns[out.mapping[position]].data_type));
+                // An indirect target list counts targets, not columns: a
+                // plain target takes its column's type; a subscripted or
+                // field target's literal stays for its assignment.
+                const column = if (targets.indirect) targets.columns[position] else out.mapping[position];
+                if (column >= entry.column_count) return error.ColumnNotFound;
+                const column_type = types.typeOfData(entry.columns[column].data_type);
+                // A subscripted target takes the array's element type
+                // (transformAssignmentIndirection); a field target keeps
+                // its literal for the assignment.
+                const target_type = if (targets.indirect and targets.templates[position] != none)
+                    (if (types.isArray(column_type)) types.elementType(column_type) orelse continue else continue)
+                else column_type;
+                try castColumn(context, root, position, target_type);
             };
             try resolveUnknown(context, root);
             if (targets.indirect) {
@@ -10737,7 +10902,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try insertIndirection(context, entry, targets, values[0..p.count], out.mapping[0..out.count], none, folded[0..out.count]);
                 for (folded[0..out.count], 0..) |id, slot| {
                     const column = out.mapping[slot];
-                    if (!try explicitValue(&entry.columns[column], overriding)) continue;
+                    if (!try explicitValue(context, &entry.columns[column], overriding)) continue;
                     context.node(id).next = none;
                     const empty: Scope = .{};
                     try typeExpr(context, &empty, id);
@@ -10748,7 +10913,7 @@ pub fn Binder(comptime config: types.Config) type {
             }
             for (0..p.count) |position| {
                 const column = out.mapping[position];
-                if (!try explicitValue(&entry.columns[column], overriding)) continue;
+                if (!try explicitValue(context, &entry.columns[column], overriding)) continue;
                 const id = try context.pool.add(.{ .kind = .column, .relation = 1, .column = @intCast(position), .ty = p.tys[position], .typmod = p.typmods[position] });
                 out.values[column] = try assignment(context, id, &entry.columns[column]);
             }
@@ -12127,6 +12292,9 @@ pub fn Binder(comptime config: types.Config) type {
                 n.kind = .column;
                 n.ty = relationColumnType(context, rel, column);
                 n.typmod = relationColumnTypmod(context, rel, column);
+                // A regclass (regtype, ...) output column of a FROM item
+                // keeps printing names.
+                if (n.ty == .oid and rel.table == null and rel.view == null) n.reg = ast.regKind(n.typmod);
                 // A domain column's values are named by the domain.
                 n.nominal = if (rel.view == null) if (rel.table) |index| context.tables[index].columns[column].domain else functionColumnDomain(context, rel, column) else 0;
                 n.nominal_array = n.nominal != 0 and domainArrayType(context, n.nominal);
@@ -12556,6 +12724,26 @@ pub fn Binder(comptime config: types.Config) type {
                     if (wrapper.next != none or wrapper.kind != .named_argument or wrapper.name.len != 0) return;
                     n.b = wrapper.a;
                     n.integer = FB.variadic_flag;
+                    return;
+                },
+                // satisfies_hash_partition(oid, int4, int4, VARIADIC "any"):
+                // a VARIADIC fourth and last argument is the key array.
+                .satisfies_hash_partition => {
+                    var previous: u16 = none;
+                    var item = n.b;
+                    var position: usize = 0;
+                    while (item != none) : (item = context.node(item).next) {
+                        const wrapper = context.node(item);
+                        if (wrapper.kind == .named_argument) {
+                            if (wrapper.name.len != 0 or position != 3 or wrapper.next != none or previous == none) return;
+                            context.node(previous).next = wrapper.a;
+                            context.node(wrapper.a).next = none;
+                            n.integer = FB.variadic_flag;
+                            return;
+                        }
+                        previous = item;
+                        position += 1;
+                    }
                     return;
                 },
                 else => {},
@@ -14939,6 +15127,41 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// A regclass argument of the table mapping functions: an untyped
         /// literal is looked up (42P01 when missing); an OID stays.
+        /// satisfies_hash_partition(oid, int4, int4, VARIADIC "any"): the
+        /// key values keep their own types (the executor checks them
+        /// against the partition key); a VARIADIC array must be the fourth
+        /// and last argument (FB.variadic_flag in `integer`).
+        fn typeSatisfiesHashPartition(context: *const Context, n: *ast.Node, count: usize) Error!void {
+            if (context.dialect != .postgres or count < 3) return error.UndefinedFunction;
+            try regclassArgument(context, n);
+            var args: [3 + 64]u16 = undefined;
+            var total: usize = 0;
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) {
+                if (total == args.len) return error.UndefinedFunction;
+                args[total] = item;
+                total += 1;
+            }
+            const fixed = [_]ast.Type{ .oid, .int4, .int4 };
+            for (fixed, args[0..3]) |target, *arg| {
+                const ty = context.node(arg.*).ty;
+                if (context.node(arg.*).kind == .named_argument) return error.UndefinedFunction;
+                if (ty != .unknown and !value.castable(ty, target, .implicit)) return error.UndefinedFunction;
+                arg.* = try convert(context, arg.*, target, -1, .implicit);
+            }
+            for (args[3..total]) |arg| if (context.node(arg).kind == .named_argument) return error.UndefinedFunction;
+            if (n.integer & FB.variadic_flag != 0) {
+                n.integer = FB.variadic_flag;
+                if (total != 4) return error.UndefinedFunction;
+                const ty = context.node(args[3]).ty;
+                if (ty == .unknown or !types.isArray(ty)) return variadicNotArray(context);
+            } else n.integer = 0;
+            for (args[0..total], 0..) |arg, index| context.node(arg).next = if (index + 1 < total) args[index + 1] else none;
+            n.b = args[0];
+            n.ty = .boolean;
+            n.constant = false;
+        }
+
         fn regclassArgument(context: *const Context, n: *ast.Node) Error!void {
             const first = n.b;
             if (context.node(first).ty != .unknown) return;
@@ -15086,6 +15309,11 @@ pub fn Binder(comptime config: types.Config) type {
             return if (schema) |namespace| types.same(toName(context, namespace).slice(), "pg_catalog") else true;
         }
 
+        fn partitionTreeName(context: *const Context, name: ast.Ident, schema: ?ast.Ident) bool {
+            if (context.dialect != .postgres or !types.same(toName(context, name).slice(), "pg_partition_tree")) return false;
+            return if (schema) |namespace| types.same(toName(context, namespace).slice(), "pg_catalog") else true;
+        }
+
         fn partitionAncestorsTarget(context: *const Context, select: *const Ast.Select) ?u16 {
             if (select.item_count != 0 or select.count != 1 or select.targets[0].star) return null;
             var expression = select.targets[0].expr;
@@ -15223,14 +15451,15 @@ pub fn Binder(comptime config: types.Config) type {
                 const kind = try bindSeriesArguments(context, &inner, call);
                 series = kind.series;
                 ty = kind.ty;
-            } else if (partitionAncestorsName(context, item.name, item.schema)) {
+            } else if (partitionAncestorsName(context, item.name, item.schema) or partitionTreeName(context, item.name, item.schema)) {
                 if (call.star or call.distinct or call.c != none or call.order != none or call.b == none or context.node(call.b).next != none) return error.UndefinedFunction;
+                const tree = partitionTreeName(context, item.name, item.schema);
                 const converted = try context.pool.add(.{ .kind = .cast, .cast_type = .oid, .typmod = ast.regclass_typmod, .a = call.b });
                 try typeExpr(context, &inner, converted);
                 call.b = converted;
                 call.func = .pg_partition_ancestors;
                 call.ty = .oid;
-                series = .partition_ancestors;
+                series = if (tree) .partition_tree else .partition_ancestors;
                 ty = .oid;
             } else if (context.dialect == .postgres and types.same(name.slice(), "aclexplode") and
                 (if (item.schema) |schema| types.same(toName(context, schema).slice(), "pg_catalog") else true))
@@ -15377,6 +15606,25 @@ pub fn Binder(comptime config: types.Config) type {
                     p.typmods[column] = -1;
                 }
                 p.count = names.len;
+            }
+            // pg_partition_ancestors(regclass, OUT relid regclass);
+            // pg_partition_tree(... OUT relid, parentrelid regclass, isleaf
+            // bool, level int).
+            if (series == .partition_ancestors or series == .partition_tree) {
+                p.typmods[0] = ast.regclass_typmod;
+                if (item.alias == null) p.names[0] = literalName("relid");
+            }
+            if (series == .partition_tree) {
+                try roomColumns(context, p, 4);
+                const names = [_][]const u8{ "relid", "parentrelid", "isleaf", "level" };
+                const column_types = [_]ast.Type{ .oid, .oid, .boolean, .int4 };
+                for (1..4) |column| {
+                    p.targets[column] = try context.pool.add(.{ .kind = .null_literal, .ty = column_types[column], .typmod = if (column == 1) ast.regclass_typmod else -1, .constant = true });
+                    p.names[column] = literalName(names[column]);
+                    p.tys[column] = column_types[column];
+                    p.typmods[column] = if (column == 1) ast.regclass_typmod else -1;
+                }
+                p.count = 4;
             }
             if (series == .options_to_table) {
                 try roomColumns(context, p, 2);
@@ -16084,7 +16332,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (q.where != none or q.having != none or q.group_count != 0 or q.grouping_sets != none) return error.UnsupportedStatement;
                 const call = context.node(function);
                 var lifted = q.*;
-                lifted.items[0] = .{ .function = function, .name = call.name, .schema = functionSchema(call) };
+                lifted.items[0] = .{ .function = function, .name = call.name, .schema = functionSchema(call), .alias = call.name };
                 lifted.item_count = 1;
                 try context.pool.ownTargets(&lifted);
                 const column = try context.pool.add(.{ .kind = .column, .name = call.name, .reg = .regclass });
@@ -17385,7 +17633,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // System namespaces are not writable here.
                     if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
                     // ON COMMIT belongs to temporary tables (42P16, F531).
-                    if (create.on_commit != null and (context.temp_namespace == 0 or namespace != context.temp_namespace)) return error.InvalidTableDefinition;
+                    if (create.on_commit != null and (context.temp_namespace == 0 or namespace != context.temp_namespace)) return fail(context, error.InvalidTableDefinition).message("ON COMMIT can only be used on temporary tables", .{}).raise();
                     const plain = plainTableDefinition(context.pool, create);
                     if (postgres_acl) {
                         const privilege = context.namespace_create.?;
@@ -17414,6 +17662,30 @@ pub fn Binder(comptime config: types.Config) type {
                     const on_commit: u8 = if (create.on_commit) |action| @intFromEnum(action) else 0;
                     var reloptions: S.RelOptions = .{};
                     try bindRelOptions(context, create.options[0..create.option_count], &reloptions);
+                    if (create.of_type_oid != 0) {
+                        // A typed table's composite type (reloftype).
+                        var digits: [16]u8 = undefined;
+                        const oid_text = std.fmt.bufPrint(&digits, "{d}", .{create.of_type_oid}) catch unreachable;
+                        const parts = [_][]const u8{ RS.of_type_key, "=", oid_text };
+                        var need: usize = 1;
+                        for (parts) |part| need += part.len;
+                        if (reloptions.len + need > reloptions.bytes.len) return error.ProgramLimitExceeded;
+                        for (parts) |part| {
+                            @memcpy(reloptions.bytes[reloptions.len..][0..part.len], part);
+                            reloptions.len += @intCast(part.len);
+                        }
+                        reloptions.bytes[reloptions.len] = 0;
+                        reloptions.len += 1;
+                    }
+                    if (create.unlogged) {
+                        if (create.partition_by != .none) return fail(context, error.UnsupportedStatement).message("partitioned tables cannot be unlogged", .{}).raise();
+                        if (namespace == context.temp_namespace and context.temp_namespace != 0) return fail(context, error.InvalidTableDefinition).message("only temporary relations may be created in temporary schemas", .{}).raise();
+                        const item = RS.persistence_key ++ "=u";
+                        if (reloptions.len + item.len + 1 > reloptions.bytes.len) return error.ProgramLimitExceeded;
+                        @memcpy(reloptions.bytes[reloptions.len..][0..item.len], item);
+                        reloptions.bytes[reloptions.len + item.len] = 0;
+                        reloptions.len += item.len + 1;
+                    }
                     if (create.as_query != none or create.partition_of != null) {
                         if (create.partition_of) |parent| try bindPartitionOf(context, create, table_name, namespace, parent, bound) else try bindCreateAs(context, create, table_name, namespace, bound);
                         if (bound.* == .create_table) {
@@ -17422,7 +17694,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         return;
                     }
-                    if (create.inherits != null and create.partition_by != .none) return error.UnsupportedStatement;
+                    if (create.inherits != null and create.partition_by != .none) return fail(context, error.WrongObjectType).message("cannot create partitioned table as inheritance child", .{}).raise();
                     const out = (try ddlSlot(context)).create();
                     out.* = .{ .name = table_name, .columns = @splat(.{}), .count = create.columns.len, .namespace = namespace, .plain_definition = plain };
                     bound.* = .{ .create_table = out };
@@ -17431,6 +17703,7 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     for (context.pool.columnDefsOf(create.columns), 0..) |*definition, index| {
                         var column: V.Column = .{ .name = toName(context, definition.name), .not_null = definition.not_null, .primary_key = definition.primary_key, .typmod = definition.typmod, .default_kind = definition.default_kind, .virtual = definition.virtual, .not_null_no_inherit = definition.not_null_no_inherit };
+                        if (context.dialect == .postgres) try systemColumnConflict(context, column.name.slice());
                         // PRIMARY KEY with NOT NULL NO INHERIT (heap.c, 42601).
                         if (definition.primary_key and definition.not_null_no_inherit)
                             return fail(context, error.Syntax).message("conflicting NO INHERIT declaration for not-null constraint on column \"{s}\"", .{column.name.slice()}).raise();
@@ -17475,7 +17748,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         switch (definition.default_kind) {
                             .identity_always, .identity_by_default, .mysql_auto_increment => {
-                                if (!integerColumn(column.data_type)) return error.TypeMismatch;
+                                if (!integerColumn(column.data_type)) return if (definition.default_kind == .mysql_auto_increment) error.TypeMismatch else fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
                                 if (definition.default_kind == .mysql_auto_increment and
                                     (create.inherits != null or create.like != null or create.partition_by != .none or
                                     (column.data_type != .integer32 and column.data_type != .integer))) return error.UnsupportedStatement;
@@ -17487,7 +17760,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 for (out.sequences[0..out.sequence_count]) |other| {
                                     if (types.same(other.name.slice(), seq_name.slice())) return error.TableExists;
                                 }
-                                out.sequences[out.sequence_count] = .{ .column = @intCast(index), .name = seq_name, .spec = try sequence.resolve(options) };
+                                out.sequences[out.sequence_count] = .{ .column = @intCast(index), .name = seq_name, .spec = try sequence.resolveDescribed(options, context.report, true) };
                                 out.sequence_count += 1;
                             },
                             // Type-checked now; evaluated per row.
@@ -17506,28 +17779,9 @@ pub fn Binder(comptime config: types.Config) type {
                             return error.InvalidTableDefinition;
                     }
                     if (create.partition_by != .none) {
-                        const wanted = toName(context, create.partition_key);
-                        const key = definitionColumn(out.columns[0..out.count], wanted.slice()) orelse return error.ColumnNotFound;
-                        // Rows live in the partitions. A PRIMARY KEY or UNIQUE
-                        // constraint must include the partition key (0A000),
-                        // so each partition's own key enforces it (ddl-dml,
-                        // wave 4); references and exclusions stay outside.
-                        for (out.columns[0..out.count], 0..) |*column, position| if (column.primary_key and position != key) return error.UnsupportedStatement;
-                        for (out.constraints[0..out.constraint_count]) |*constraint| switch (constraint.kind) {
-                            .check => {},
-                            .primary, .unique => {
-                                var covers = false;
-                                for (constraint.keyColumns()) |column| covers = covers or column == key;
-                                if (!covers) return error.UnsupportedStatement;
-                            },
-                            .foreign, .exclusion => return error.UnsupportedStatement,
-                        };
-                        switch (out.columns[key].data_type) {
-                            .json, .jsonb => return error.UndefinedFunction,
-                            else => {},
-                        }
+                        try bindPartitionBy(context, create, out.columns[0..out.count], &out.extras.partition);
+                        try partitionedConstraints(context, out.name.slice(), out.columns[0..out.count], out.constraints[0..out.constraint_count], &out.extras.partition);
                         out.extras.relkind = 'p';
-                        out.extras.partition = .{ .strategy = if (create.partition_by == .range) .range else .list, .key = key };
                     }
                     out.extras.on_commit = on_commit;
                     out.extras.reloptions = reloptions;
@@ -17569,7 +17823,9 @@ pub fn Binder(comptime config: types.Config) type {
                         if (create.if_not_exists) return setBound(bound, .noop, .create_sequence);
                         return described;
                     }
-                    return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = try sequence.resolve(create.options) });
+                    const spec = try sequence.resolveDescribed(create.options, context.report, false);
+                    const ownership: sequence.Ownership = if (create.owned_by) |*owned_by| try sequenceOwnership(context, owned_by, namespace) else .{};
+                    return setBound(bound, .create_sequence, .{ .name = name, .namespace = namespace, .spec = spec, .ownership = ownership });
                 },
                 .drop_sequence => {
                     const drop = statement.drop_sequence;
@@ -17598,6 +17854,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (insert.source == .values) try variableValueStars(context, insert.rows);
                     if (insert.explicit_columns) {
                         var templates: [config.columns]u16 = @splat(none);
+                        // More targets than the build's columns (repeated
+                        // subscripted targets): refused, not overrun.
+                        if (context.pool.namesOf(insert.columns).len > config.columns) return over(context, .columns, error.ColumnCapacity);
                         var carrier = insert.indirection;
                         while (carrier != none) : (carrier = context.node(carrier).next) templates[@intCast(context.node(carrier).integer)] = context.node(carrier).a;
                         for (context.pool.namesOf(insert.columns), 0..) |ident, position| {
@@ -17731,10 +17990,7 @@ pub fn Binder(comptime config: types.Config) type {
                             out.values[column] = assigned;
                             continue;
                         }
-                        switch (entry.columns[column].default_kind) {
-                            .generated, .identity_always => return error.GeneratedAlways,
-                            else => {},
-                        }
+                        try updateGeneratedCheck(context, &entry.columns[column]);
                         try typeExpr(context, &scope, assigned);
                         out.values[column] = try assignment(context, assigned, &entry.columns[column]);
                     }
@@ -17795,7 +18051,24 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .create_schema => {
                     const create = &statement.create_schema;
-                    const name = toName(context, create.name);
+                    // gram.y: "CREATE SCHEMA IF NOT EXISTS cannot include
+                    // schema elements" (0A000) at the first element.
+                    if (create.if_not_exists and create.elements.len != 0)
+                        return fail(context, error.UnsupportedStatement).message("CREATE SCHEMA IF NOT EXISTS cannot include schema elements", .{}).position(create.elements.start).raise();
+                    // AUTHORIZATION CURRENT_ROLE / SESSION_USER without a
+                    // name: the schema is named after that role.
+                    const name = if (create.named or create.owner != null) toName(context, create.name) else blk: {
+                        const role = if (create.owner_special == 2) context.session.session_role else context.session.role;
+                        const hook = context.session.sequences orelse return error.UnsupportedStatement;
+                        const get_name = hook.catalog_text orelse return error.UnsupportedStatement;
+                        var buffer: [64]u8 = undefined;
+                        const used = (try get_name(hook.ptr, .role_name, role, 0, 0, &buffer)) orelse return error.UndefinedObject;
+                        var out: V.Name = .{};
+                        const length = @min(used, config.name_bytes);
+                        @memcpy(out.bytes[0..length], buffer[0..length]);
+                        out.len = length;
+                        break :blk out;
+                    };
                     // "unacceptable schema name": pg_ is reserved for system
                     // schemas, temporary ones included (42939, before IF NOT
                     // EXISTS, as PostgreSQL's IsReservedName check).
@@ -17863,19 +18136,46 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     if (found.kind != 'S') return error.WrongObjectType;
                     var sequence_binding: AlterSequence = .{ .slot = found.slot, .options = alter.options };
-                    if (alter.owned_by) |owned_by| {
-                        sequence_binding.ownership = .{};
-                        if (owned_by.column) |column| {
-                            const target = try resolveRelation(context, owned_by.table.schema, owned_by.table.name);
-                            if (target.kind != 'r' and target.kind != 'p') return error.WrongObjectType;
-                            const table = &context.tables[target.slot];
-                            const index = definitionColumn(table.columns[0..table.column_count], toName(context, column).slice()) orelse return error.ColumnNotFound;
-                            sequence_binding.ownership = .{ .table = table.oid, .column = index };
-                        }
-                    }
+                    if (alter.owned_by) |*owned_by| sequence_binding.ownership = try sequenceOwnership(context, owned_by, null);
                     return setBound(bound, .alter_sequence, sequence_binding);
                 },
             }
+        }
+
+        /// OWNED BY table.column | NONE, as PostgreSQL's process_owned_by:
+        /// the option's form (42601), the relation and its kind (42809),
+        /// the sequence's schema (22023) and the column (42703).
+        fn sequenceOwnership(context: *const Context, owned_by: *const Ast.SequenceOwner, namespace: ?u32) Error!sequence.Ownership {
+            if (owned_by.invalid) return fail(context, error.Syntax).message("invalid OWNED BY option", .{}).hint("Specify OWNED BY table.column or OWNED BY NONE.", .{}).raise();
+            const column = owned_by.column orelse return .{};
+            const target = resolveRelation(context, owned_by.table.schema, owned_by.table.name) catch |err| {
+                // An index is a relation of the wrong kind (42809).
+                if (err == error.TableNotFound) {
+                    const index_name = toName(context, owned_by.table.name);
+                    const home = if (owned_by.table.schema != null) (specifiedNamespace(context, owned_by.table.schema) catch return err) else (namespace orelse catalog.public_namespace);
+                    if (indexNameTaken(context, home, index_name.slice())) return fail(context, error.WrongObjectType).message("sequence cannot be owned by relation \"{s}\"", .{index_name.slice()}).detail("This operation is not supported for indexes.", .{}).raise();
+                }
+                return err;
+            };
+            const table = &context.tables[target.slot];
+            switch (target.kind) {
+                'r', 'p', 'v', 'f' => {},
+                else => {
+                    const noun = switch (target.kind) {
+                        'i', 'I' => "indexes",
+                        'S' => "sequences",
+                        'm' => "materialized views",
+                        'c' => "composite types",
+                        else => "this kind of relation",
+                    };
+                    return fail(context, error.WrongObjectType).message("sequence cannot be owned by relation \"{s}\"", .{table.name.slice()}).detail("This operation is not supported for {s}.", .{noun}).raise();
+                },
+            }
+            if (namespace != null and table.namespace != namespace.?) return fail(context, error.InvalidParameterValue).message("sequence must be in same schema as table it is linked to", .{}).raise();
+            const name = toName(context, column);
+            const index = definitionColumn(table.columns[0..table.column_count], name.slice()) orelse
+                return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), table.name.slice() }).raise();
+            return .{ .table = table.oid, .column = index };
         }
 
         /// A SERIAL column's sequence `<table>_<column>_seq` (ChooseRelationName
@@ -18079,6 +18379,34 @@ pub fn Binder(comptime config: types.Config) type {
             return null;
         }
 
+        /// The ALTER COLUMN target, or PostgreSQL's 42703 naming it.
+        fn alterColumnNamed(context: *const Context, out: *const AlterTable, ident: ast.Ident) Error!usize {
+            const name = toName(context, ident);
+            return alterColumn(out, name.slice()) orelse fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
+        }
+
+        /// PostgreSQL's "column ... is not an identity column" (55000).
+        fn notIdentity(context: *const Context, out: *const AlterTable, column: *const V.Column) Error {
+            return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not an identity column", .{ column.name.slice(), out.name.slice() }).raise();
+        }
+
+        /// SET / DROP DEFAULT of an identity or generated column (42601,
+        /// ATExecColumnDefault's messages).
+        fn defaultChangeCheck(context: *const Context, out: *const AlterTable, column: *const V.Column, dropping: bool) Error!void {
+            switch (column.default_kind) {
+                .none, .default => {},
+                .identity_always, .identity_by_default => {
+                    const builder = fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is an identity column", .{ column.name.slice(), out.name.slice() });
+                    return (if (dropping) builder.hint("Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.", .{}) else builder).raise();
+                },
+                .generated => {
+                    const builder = fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is a generated column", .{ column.name.slice(), out.name.slice() });
+                    return (if (dropping) builder.hint("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.", .{}) else builder).raise();
+                },
+                else => return error.Syntax,
+            }
+        }
+
         fn removeConstraint(out: *AlterTable, index: usize) void {
             var at = index;
             while (at + 1 < out.constraint_count) : (at += 1) {
@@ -18098,10 +18426,40 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
+        /// A user column named like a system column (CheckAttributeNamesTypes,
+        /// check_for_column_name_collision): 42701.
+        fn systemColumnName(name: []const u8) bool {
+            for ([_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" }) |system| {
+                if (types.same(name, system)) return true;
+            }
+            return false;
+        }
+
+        fn systemColumnConflict(context: *const Context, name: []const u8) Error!void {
+            for ([_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" }) |system| {
+                if (types.same(name, system)) return fail(context, error.DuplicateColumn).message("column name \"{s}\" conflicts with a system column name", .{name}).raise();
+            }
+        }
+
+        /// A column SET / RESET naming only the reserved row-format version
+        /// key (older dumps' attoptions): PostgreSQL ignores it on restore,
+        /// so it stores and logs nothing.
+        fn attverOnly(alter: *const Ast.AlterTable, context: *const Context, settings: anytype) bool {
+            if (settings.count == 0) return false;
+            for (alter.options[settings.first..][0..settings.count]) |*option| {
+                if (option.space != null) return false;
+                if (!types.same(toName(context, option.name).slice(), "pg_attver")) return false;
+            }
+            return true;
+        }
+
         fn checkLegacyAttributeColumns(context: *const Context, alter: *const Ast.AlterTable, columns: []const V.Column) Error!void {
             actions: for (context.pool.actionsOf(alter.actions)) |*action| {
-                if (action.* != .legacy_attribute_options) continue;
-                const name = toName(context, action.legacy_attribute_options);
+                const name = switch (action.*) {
+                    .legacy_attribute_options => |ident| toName(context, ident),
+                    .column_settings => |*settings| toName(context, settings.column),
+                    else => continue,
+                };
                 for (columns) |*column| if (types.same(column.name.slice(), name.slice())) continue :actions;
                 for ([_][]const u8{ "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid" }) |system| {
                     if (types.same(name.slice(), system)) return error.UnsupportedStatement;
@@ -18138,7 +18496,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (outsideParentHasColumn(context, entry, context.tables[root].oid, column_name))
                     return fail(context, error.InvalidTableDefinition).message("cannot alter inherited column \"{s}\" of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
             }
-            if (entry.relkind == 'p' and entry.partition.strategy != .none and entry.partition.key == origin) return error.InvalidTableDefinition;
+            if (entry.relkind == 'p' and partitionKeyUses(context, entry, origin))
+                return fail(context, error.InvalidTableDefinition).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // "cannot specify USING when altering type of generated column" (42611).
@@ -18446,9 +18805,24 @@ pub fn Binder(comptime config: types.Config) type {
             // A descendant of an ALTER COLUMN TYPE recursion (wave 6).
             const index = context.family_target orelse found.slot;
             const kind = if (context.family_target) |target| context.tables[target].relkind else found.kind;
+            // Typed tables keep their type's columns (ATSimplePermissions /
+            // ATPrepAddColumn ...: 42809).
+            if (kind == 'r') if (context.rel_options) |pool| if (RS.find(pool.find(context.tables[index].oid), RS.of_type_key) != null) {
+                for (context.pool.actionsOf(alter.actions)) |*action| {
+                    const refused: ?[]const u8 = switch (action.*) {
+                        .add_column => "cannot add column to typed table",
+                        .drop_column => "cannot drop column from typed table",
+                        .rename_column => "cannot rename column of typed table",
+                        .alter_type => "cannot alter column type of typed table",
+                        .inherit, .no_inherit => "cannot change inheritance of typed table",
+                        else => null,
+                    };
+                    if (refused) |text| return fail(context, error.WrongObjectType).message("{s}", .{text}).raise();
+                }
+            };
             if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
-                .attach_partition => |*attach| return bindAttach(context, index, attach.table, &attach.bound, bound),
-                .detach_partition => |*detach| return bindDetach(context, index, detach.table, bound),
+                .attach_partition => |*attach| return bindAttach(context, index, attach.table, &alter.attach_bound, bound),
+                .detach_partition => |*detach| return bindDetach(context, index, detach, bound),
                 .inherit => |ref| return bindInheritance(context, index, &.{ref}, &.{true}, bound),
                 .no_inherit => |ref| return bindInheritance(context, index, &.{ref}, &.{false}, bound),
                 else => {},
@@ -18480,7 +18854,8 @@ pub fn Binder(comptime config: types.Config) type {
             var has_legacy_options = false;
             for (context.pool.actionsOf(alter.actions)) |*action| {
                 // SET STATISTICS / STORAGE / COMPRESSION store nothing either.
-                const legacy = action.* == .legacy_attribute_options or action.* == .column_option;
+                const legacy = action.* == .legacy_attribute_options or action.* == .column_option or
+                    (action.* == .column_settings and attverOnly(alter, context, &action.column_settings));
                 has_legacy_options = has_legacy_options or legacy;
                 only_legacy_options = only_legacy_options and legacy;
                 sets_defaults = sets_defaults and (legacy or action.* == .set_default);
@@ -18509,6 +18884,16 @@ pub fn Binder(comptime config: types.Config) type {
                 .view_options => return error.WrongObjectType,
                 else => {},
             };
+            if (context.family_target == null) try settingsRelkind(context, alter, index);
+            // A partition key column cannot be dropped (42P16), whatever
+            // else the partitioned table supports.
+            if (kind == 'p') for (context.pool.actionsOf(alter.actions)) |*action| if (action.* == .drop_column) {
+                const keyed = &context.tables[index];
+                const name = toName(context, action.drop_column.name);
+                const column = definitionColumn(keyed.columns[0..keyed.column_count], name.slice()) orelse continue;
+                if (partitionKeyUses(context, keyed, column))
+                    return fail(context, error.InvalidTableDefinition).message("cannot drop column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ name.slice(), keyed.name.slice() }).raise();
+            };
             if (kind != 'r' and !(kind == 'p' and type_only)) return error.WrongObjectType;
             const entry = &context.tables[index];
             if (entry.relkind != 'r' and !(entry.relkind == 'p' and type_only)) return error.WrongObjectType;
@@ -18526,9 +18911,10 @@ pub fn Binder(comptime config: types.Config) type {
                 // DROP COLUMN recurses into the children (ATExecDropColumn):
                 // a child drops a column only its parents gave it.
                 .drop_column => |*drop| {
-                    if (entry.partition.bound != .none or entry.relkind == 'p') return error.UnsupportedStatement;
                     const name = toName(context, drop.name);
                     const position = alterColumn(out, name.slice()) orelse continue;
+                    if (entry.relkind == 'p' and partitionKeyUses(context, entry, out.sources[position]))
+                        return fail(context, error.InvalidTableDefinition).message("cannot drop column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ name.slice(), entry.name.slice() }).raise();
                     if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop inherited column \"{s}\"", .{name.slice()}).raise();
                     if (!hasChildren(context, entry.oid)) continue;
                     if (alter.only) return error.UnsupportedStatement;
@@ -18621,6 +19007,7 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         continue;
                     };
+                    if (context.dialect == .postgres) try systemColumnConflict(context, name.slice());
                     if (alterColumn(out, name.slice()) != null) {
                         if (add.if_not_exists) {
                             skipNotice(context, "42701", "column \"{s}\" of relation \"{s}\" already exists, skipping", .{ name.slice(), out.name.slice() });
@@ -18635,9 +19022,11 @@ pub fn Binder(comptime config: types.Config) type {
                     try columnAttributes(context, out.name, definition, &column);
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
                     switch (definition.default_kind) {
-                        // Identity and stored generation need per-row values
-                        // (a table rewrite); a new primary key needs an index.
-                        .identity_always, .identity_by_default, .generated, .mysql_auto_increment => return error.UnsupportedStatement,
+                        // Identity and generation take per-row values (a
+                        // table rewrite) on a table outside a family.
+                        .identity_always, .identity_by_default, .generated => if (context.dialect != .postgres or
+                            entry.parent != 0 or hasChildren(context, entry.oid) or context.family_target != null) return error.UnsupportedStatement,
+                        .mysql_auto_increment => return error.UnsupportedStatement,
                         else => {},
                     }
                     if (definition.primary_key) return error.UnsupportedStatement;
@@ -18645,6 +19034,40 @@ pub fn Binder(comptime config: types.Config) type {
                     if (text.len > config.text_bytes) return error.TextCapacity;
                     column.expression.len = text.len;
                     @memcpy(column.expression.bytes[0..text.len], text);
+                    switch (column.default_kind) {
+                        .identity_always, .identity_by_default => {
+                            // One identity column per statement (its sequence).
+                            if (out.identity != null) return error.UnsupportedStatement;
+                            if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
+                            const sequence_name = try chooseIdentityName(context, entry.namespace, entry.name, column.name);
+                            var options = definition.sequence;
+                            if (options.type_oid == 0) options.type_oid = types.typeOid(column.data_type);
+                            out.identity = .{ .column = @intCast(out.count), .name = sequence_name, .spec = try sequence.resolveDescribed(options, context.report, true) };
+                            column.not_null = true;
+                            out.identity_fill = @intCast(out.count);
+                        },
+                        .generated => {
+                            // The expression over the old row computes the
+                            // new column for every row (virtual ones keep
+                            // their values in the row too).
+                            _ = bindExpressionText(context, &column, index, -1) catch |err| {
+                                // A column this statement adds is not in the
+                                // old row (outside the subset).
+                                if (err == error.ColumnNotFound) for (out.sources[0..out.count]) |origin| {
+                                    if (origin == S.added_column) return error.UnsupportedStatement;
+                                };
+                                return err;
+                            };
+                            var sub = context.*;
+                            sub.source = text;
+                            const parsed = try P.parseExpression(sub.source, context.pool);
+                            const scope = tableScope(&sub, index);
+                            try typeExpr(&sub, &scope, parsed);
+                            out.rewrites[out.count] = try assignment(&sub, parsed, &column);
+                            out.rewrite_spans[out.count] = definition.expression;
+                        },
+                        else => {},
+                    }
                     if (column.default_kind == .default) {
                         const id = try bindExpressionText(context, &column, null, -1);
                         if (volatileDefault(context, id)) return error.UnsupportedStatement;
@@ -18692,7 +19115,8 @@ pub fn Binder(comptime config: types.Config) type {
                     const from = toName(context, rename.from);
                     const to = toName(context, rename.to);
                     const position = alterColumn(out, from.slice()) orelse return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{from.slice()}).raise();
-                    if (alterColumn(out, to.slice()) != null) return error.DuplicateColumn;
+                    if (context.dialect == .postgres) try systemColumnConflict(context, to.slice());
+                    if (alterColumn(out, to.slice()) != null) return fail(context, error.DuplicateColumn).message("column \"{s}\" of relation \"{s}\" already exists", .{ to.slice(), out.name.slice() }).raise();
                     // A member inheriting the column also from outside the
                     // renamed family keeps it (renameatt_internal, 42P16).
                     if (context.family_target != null) {
@@ -18713,10 +19137,10 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 },
                 .set_default => |*set| {
-                    const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, set.column);
                     const column = &out.columns[position];
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
-                    if (column.default_kind != .none and column.default_kind != .default) return error.Syntax;
+                    try defaultChangeCheck(context, out, column, false);
                     const text = set.expression.slice(context.source);
                     if (text.len > config.text_bytes) return error.TextCapacity;
                     var candidate = column.*;
@@ -18729,31 +19153,36 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_identity => |*definition| {
                     if (context.dialect != .postgres or alter.actions.len != 1 or
                         entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
-                    const position = alterColumn(out, toName(context, definition.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, definition.column);
                     const column = &out.columns[position];
-                    if (!column.not_null or column.default_kind != .none) return error.ObjectNotInPrerequisiteState;
-                    if (!integerColumn(column.data_type)) return error.TypeMismatch;
+                    if (!integerColumn(column.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise();
+                    if (!column.not_null) return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" must be declared NOT NULL before identity can be added", .{ column.name.slice(), out.name.slice() }).raise();
+                    switch (column.default_kind) {
+                        .identity_always, .identity_by_default => return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is already an identity column", .{ column.name.slice(), out.name.slice() }).raise(),
+                        .none => {},
+                        else => return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" already has a default value", .{ column.name.slice(), out.name.slice() }).raise(),
+                    }
                     const name = if (definition.name) |reference| blk: {
                         if (reference.schema) |schema| {
                             if (try qualifierNamespace(context, schema) != entry.namespace) return error.InvalidTableDefinition;
                         }
                         break :blk toName(context, reference.name);
-                    } else try identityName(entry.name, column.name);
+                    } else try chooseIdentityName(context, entry.namespace, entry.name, column.name);
                     if (indexNameTaken(context, entry.namespace, name.slice())) return error.TableExists;
                     var options = definition.options;
                     if (options.type_oid == 0) options.type_oid = types.typeOid(column.data_type);
-                    out.identity = .{ .column = @intCast(position), .name = name, .spec = try sequence.resolve(options) };
+                    out.identity = .{ .column = @intCast(position), .name = name, .spec = try sequence.resolveDescribed(options, context.report, true) };
                     column.default_kind = if (definition.always) .identity_always else .identity_by_default;
                 },
                 .drop_default => |ident| {
-                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, ident);
                     const column = &out.columns[position];
-                    if (column.default_kind != .none and column.default_kind != .default) return error.Syntax;
+                    try defaultChangeCheck(context, out, column, true);
                     column.default_kind = .none;
                     column.expression = .{};
                 },
                 .set_not_null => |ident| {
-                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, ident);
                     try setNotNull(context, alter.only, &context.tables[found.slot], out, position, null, false, .set);
                 },
                 .add_not_null => |*element| {
@@ -18793,7 +19222,7 @@ pub fn Binder(comptime config: types.Config) type {
                     column.not_null_no_inherit = !change.inherit;
                 },
                 .drop_not_null => |ident| {
-                    const position = alterColumn(out, toName(context, ident).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, ident);
                     // A member loses what only the root's constraint gave it.
                     if (context.family_target != null) {
                         dropMemberNotNull(context, entry, context.tables[found.slot].oid, out, position);
@@ -18804,14 +19233,16 @@ pub fn Binder(comptime config: types.Config) type {
                         if (parentsGiveNotNull(context, S.parentsOf(entry, &parent_oids), out.columns[position].name.slice()))
                             return fail(context, error.InvalidTableDefinition).message("cannot drop inherited constraint \"{s}\" of relation \"{s}\"", .{ notNullName(out.name, &out.columns[position]).slice(), out.name.slice() }).raise();
                     }
-                    if (inPrimaryKey(out, position)) return error.InvalidTableDefinition;
                     switch (out.columns[position].default_kind) {
-                        .identity_always, .identity_by_default => return error.Syntax,
+                        .identity_always, .identity_by_default => return fail(context, error.Syntax).message("column \"{s}\" of relation \"{s}\" is an identity column", .{ out.columns[position].name.slice(), out.name.slice() }).raise(),
                         else => {},
                     }
+                    if (inPrimaryKey(out, position)) return fail(context, error.InvalidTableDefinition).message("column \"{s}\" is in a primary key", .{out.columns[position].name.slice()}).raise();
                     clearNotNull(out, position);
                 },
                 .legacy_attribute_options => {},
+                // Relation settings: bindSettings after the column changes.
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .without_oids, .column_settings, .of_type, .not_of => {},
                 .add_constraint => |constraint_index| {
                     const definition = &alter.constraints[constraint_index];
                     // A family member gets an inheritable CHECK added to the
@@ -18992,45 +19423,98 @@ pub fn Binder(comptime config: types.Config) type {
                 // ddl-dml (wave 4): identity and generated columns. A column
                 // of another kind is 55000 (IF EXISTS: nothing to do).
                 .set_generated => |*set| {
-                    const position = alterColumn(out, toName(context, set.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, set.column);
                     const column = &out.columns[position];
                     switch (column.default_kind) {
                         .identity_always, .identity_by_default => column.default_kind = if (set.always) .identity_always else .identity_by_default,
-                        else => return error.ObjectNotInPrerequisiteState,
+                        else => return notIdentity(context, out, column),
                     }
                 },
                 .drop_identity => |*drop| {
-                    const position = alterColumn(out, toName(context, drop.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, drop.column);
                     const column = &out.columns[position];
                     switch (column.default_kind) {
                         .identity_always, .identity_by_default => {},
-                        else => if (drop.if_exists) continue else return error.ObjectNotInPrerequisiteState,
+                        else => if (drop.if_exists) {
+                            skipNotice(context, "00000", "column \"{s}\" of relation \"{s}\" is not an identity column, skipping", .{ column.name.slice(), out.name.slice() });
+                            continue;
+                        } else return notIdentity(context, out, column),
                     }
                     if (out.drop_identity != null or entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
                     column.default_kind = .none;
                     out.drop_identity = @intCast(position);
                 },
                 .drop_expression => |*drop| {
-                    const position = alterColumn(out, toName(context, drop.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, drop.column);
                     const column = &out.columns[position];
                     if (column.default_kind != .generated) {
-                        if (drop.if_exists) continue;
-                        return error.ObjectNotInPrerequisiteState;
+                        if (drop.if_exists) {
+                            skipNotice(context, "00000", "column \"{s}\" of relation \"{s}\" is not a generated column, skipping", .{ column.name.slice(), out.name.slice() });
+                            continue;
+                        }
+                        return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not a generated column", .{ column.name.slice(), out.name.slice() }).raise();
                     }
+                    // PostgreSQL's ATPrepDropExpression, then the virtual
+                    // check of ATExecDropExpression.
+                    if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / DROP EXPRESSION must be applied to child tables too", .{}).raise();
+                    if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop generation expression from inherited column", .{}).raise();
                     // A virtual column has no stored values to keep.
-                    if (column.virtual or entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    if (column.virtual) return fail(context, error.UnsupportedStatement).message("ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns", .{}).detail("Column \"{s}\" of relation \"{s}\" is a virtual generated column.", .{ column.name.slice(), out.name.slice() }).raise();
+                    if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
                     column.default_kind = .none;
                     column.expression = .{};
                 },
                 .restart_identity => |*restart| {
-                    const position = alterColumn(out, toName(context, restart.column).slice()) orelse return error.ColumnNotFound;
+                    const position = try alterColumnNamed(context, out, restart.column);
                     switch (out.columns[position].default_kind) {
                         .identity_always, .identity_by_default => {},
-                        else => return error.ObjectNotInPrerequisiteState,
+                        else => return notIdentity(context, out, &out.columns[position]),
                     }
-                    if (out.restart_identity != null) return error.UnsupportedStatement;
+                    if (out.restart_identity != null and out.restart_identity.? != position) return error.UnsupportedStatement;
                     out.restart_identity = @intCast(position);
                     out.restart_value = restart.value;
+                    out.identity_options.restart = true;
+                    out.identity_options.restart_value = restart.value;
+                },
+                .set_expression => |*set| {
+                    const position = try alterColumnNamed(context, out, set.column);
+                    const column = &out.columns[position];
+                    if (column.default_kind != .generated) return fail(context, error.ObjectNotInPrerequisiteState).message("column \"{s}\" of relation \"{s}\" is not a generated column", .{ column.name.slice(), out.name.slice() }).raise();
+                    if (alter.only and hasChildren(context, entry.oid)) return fail(context, error.InvalidTableDefinition).message("ALTER TABLE / SET EXPRESSION must be applied to child tables too", .{}).raise();
+                    if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot alter generation expression of inherited column", .{}).raise();
+                    if (entry.parent != 0 or hasChildren(context, entry.oid)) return error.UnsupportedStatement;
+                    const text = set.expression.slice(context.source);
+                    if (text.len > config.text_bytes) return error.TextCapacity;
+                    var target = column.*;
+                    target.expression.len = text.len;
+                    @memcpy(target.expression.bytes[0..text.len], text);
+                    _ = try bindExpressionText(context, &target, index, -1);
+                    // The column is computed again for every row (virtual
+                    // columns keep their values in the row too).
+                    if (out.rewrites[position] != none and out.sources[position] != S.added_column) return error.UnsupportedStatement;
+                    var sub = context.*;
+                    sub.source = text;
+                    const parsed = try P.parseExpression(sub.source, context.pool);
+                    const scope = tableScope(&sub, index);
+                    try typeExpr(&sub, &scope, parsed);
+                    out.rewrites[position] = try assignment(&sub, parsed, &target);
+                    out.rewrite_spans[position] = set.expression;
+                    column.* = target;
+                },
+                .identity_options => |*set| {
+                    const position = try alterColumnNamed(context, out, set.column);
+                    switch (out.columns[position].default_kind) {
+                        .identity_always, .identity_by_default => {},
+                        else => return notIdentity(context, out, &out.columns[position]),
+                    }
+                    if (out.restart_identity != null and out.restart_identity.? != position) return error.UnsupportedStatement;
+                    out.restart_identity = @intCast(position);
+                    const restart = out.identity_options.restart;
+                    const restart_value = out.identity_options.restart_value;
+                    out.identity_options = set.options;
+                    out.identity_options.restart = restart;
+                    out.identity_options.restart_value = restart_value;
+                    out.identity_altered = true;
                 },
                 .validate_constraint => |ident| {
                     // ddl-dml (wave 4): 42704 when missing, 42809 for a kind
@@ -19092,7 +19576,7 @@ pub fn Binder(comptime config: types.Config) type {
                     for (out.constraints[0..out.constraint_count], 0..) |*constraint, at| {
                         if (!types.same(constraint.name.slice(), name.slice())) continue;
                         named = true;
-                        if (constraint.kind != .foreign) return error.WrongObjectType;
+                        if (constraint.kind != .foreign) return fail(context, error.WrongObjectType).message("cannot alter enforceability of constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
                         if (constraint.not_enforced == !alter_enforced.enforced) break;
                         constraint.not_enforced = !alter_enforced.enforced;
                         if (alter_enforced.enforced) {
@@ -19101,7 +19585,11 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         break;
                     }
-                    if (!named) return error.UndefinedObject;
+                    if (!named) {
+                        const pkey = objectName(out.name.slice(), "", "pkey");
+                        if (entry.primary_column != null and types.same(pkey.slice(), name.slice())) return fail(context, error.WrongObjectType).message("cannot alter enforceability of constraint \"{s}\" of relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
+                        return fail(context, error.UndefinedObject).message("constraint \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
+                    }
                 },
                 // Views only (bindAlterView); rejected above for tables.
                 .set_schema, .view_options => return error.UnsupportedStatement,
@@ -19155,7 +19643,236 @@ pub fn Binder(comptime config: types.Config) type {
                 },
             };
             if (has_legacy_options) try checkLegacyAttributeColumns(context, alter, out.columns[0..out.count]);
+            if (context.family_target == null) try bindSettings(context, alter, entry, out);
             return;
+        }
+
+        /// ALTER TABLE ... OF type (ATExecAddOf): the composite type, and
+        /// the table's columns must be its attributes in order with the
+        /// same types; a table with parents cannot be typed.
+        fn typedTableCheck(context: *const Context, entry: *const S.Table, out: *const AlterTable, reference: Ast.TableRef) Error!u32 {
+            const name = toName(context, reference.name);
+            const oid = (try compositeNamed(context, reference.name, reference.schema orelse .{})) orelse
+                return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).raise();
+            if (row_types.relationOfRowType(oid) != null)
+                return fail(context, error.WrongObjectType).message("type {s} is the row type of another table", .{name.slice()})
+                    .detail("A typed table must use a stand-alone composite type created with CREATE TYPE.", .{}).raise();
+            if (entry.parent != 0) return fail(context, error.WrongObjectType).message("typed tables cannot inherit", .{}).raise();
+            var fields: catalog_objects.CompositeFields = .{ .bytes = compositeLayout(context, oid) orelse return error.UndefinedObject };
+            var position: usize = 0;
+            while (fields.next()) |field| : (position += 1) {
+                if (position >= out.count) return fail(context, error.TypeMismatch).message("table is missing column \"{s}\"", .{field.name}).raise();
+                const column = &out.columns[position];
+                if (!types.same(column.name.slice(), field.name))
+                    return fail(context, error.TypeMismatch).message("table has column \"{s}\" where type requires \"{s}\"", .{ column.name.slice(), field.name }).raise();
+                const user = column.data_type == .enum_value or column.data_type == .record or column.domain != 0;
+                const column_oid: u32 = if (column.domain != 0) column.domain else if (user) @intCast(@max(column.typmod, 0)) else types.typeOid(column.data_type);
+                const same_typmod = user or column.typmod == field.typmod or (column.typmod < 0 and field.typmod < 0);
+                if (column_oid != field.oid or !same_typmod)
+                    return fail(context, error.TypeMismatch).message("table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+            }
+            if (position < out.count) return fail(context, error.TypeMismatch).message("table has extra column \"{s}\"", .{out.columns[position].name.slice()}).raise();
+            return oid;
+        }
+
+        /// The relkind checks of the settings actions (tableddl lane):
+        /// partitioned tables have no storage of their own.
+        fn settingsRelkind(context: *const Context, alter: *const Ast.AlterTable, index: usize) Error!void {
+            const entry = &context.tables[index];
+            if (entry.relkind != 'p') return;
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                .set_persistence => |unlogged| return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ if (unlogged) "SET UNLOGGED" else "SET LOGGED", entry.name.slice() })
+                    .detail("This operation is not supported for partitioned tables.", .{}).raise(),
+                .table_options => |options| if (!options.reset) return fail(context, error.WrongObjectType).message("cannot specify storage parameters for a partitioned table", .{})
+                    .hint("Specify storage parameters for its leaf partitions instead.", .{}).raise(),
+                .cluster_on => return fail(context, error.WrongObjectType).message("cannot mark index clustered in partitioned table", .{}).raise(),
+                .without_cluster => return fail(context, error.WrongObjectType).message("ALTER action SET WITHOUT CLUSTER cannot be performed on relation \"{s}\"", .{entry.name.slice()})
+                    .detail("This operation is not supported for partitioned tables.", .{}).raise(),
+                else => {},
+            };
+        }
+
+        /// The persistence of a table: 't' temporary, 'u' unlogged, 'p'.
+        fn tablePersistence(context: *const Context, table: *const S.Table) u8 {
+            if (context.temp_namespace != 0 and table.namespace == context.temp_namespace) return 't';
+            const pool = context.rel_options orelse return 'p';
+            const setting = RS.find(pool.find(table.oid), RS.persistence_key) orelse return 'p';
+            return if (setting.len == 1) setting[0] else 'p';
+        }
+
+        /// An index of the table by name: its own indexes and the indexes
+        /// of its PRIMARY KEY / UNIQUE constraints. Null when absent; true
+        /// when it is unique.
+        fn tableIndexNamed(context: *const Context, entry: *const S.Table, out: *const AlterTable, name: []const u8) ?bool {
+            _ = context;
+            for (entry.indexes[0..entry.index_count]) |*index| if (types.same(index.name.slice(), name)) return index.unique;
+            for (out.constraints[0..out.constraint_count]) |*constraint| {
+                if ((constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion) and types.same(constraint.name.slice(), name)) return constraint.kind != .exclusion;
+            }
+            if (entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(objectName(entry.name.slice(), "", "pkey").slice(), name)) return true;
+            return null;
+        }
+
+        /// The settings actions of ALTER TABLE (rel_settings.sig; tableddl
+        /// lane): SET LOGGED / UNLOGGED, SET / RESET (storage parameters),
+        /// CLUSTER ON / SET WITHOUT CLUSTER, REPLICA IDENTITY, SET WITHOUT
+        /// OIDS and a column's SET / RESET (attribute options). The table's
+        /// list is carried over the statement's column changes first.
+        fn bindSettings(context: *const Context, alter: *const Ast.AlterTable, entry: *const S.Table, out: *AlterTable) Error!void {
+            const current: []const u8 = if (context.rel_options) |pool| pool.find(entry.oid) else &.{};
+            var any = current.len != 0;
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                .set_persistence, .table_options, .cluster_on, .without_cluster, .replica_identity, .column_settings, .of_type, .not_of => any = true,
+                else => {},
+            };
+            if (!any) return;
+            var lists: [2][2 * S.reloptions_capacity]u8 = undefined;
+            var which: usize = 0;
+            var list: RS.Builder = .{ .out = &lists[0] };
+            try RS.remapColumns(current, out.sources[0..out.count], entry.column_count, &list);
+            const Step = struct {
+                fn swap(both: *[2][2 * S.reloptions_capacity]u8, at: *usize, from: *RS.Builder) RS.Builder {
+                    at.* ^= 1;
+                    _ = from;
+                    return .{ .out = &both[at.*] };
+                }
+            };
+            for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
+                .set_persistence => |unlogged| {
+                    const own = tablePersistence(context, entry);
+                    if (own == 't') return fail(context, error.InvalidTableDefinition).message("cannot change logged status of table \"{s}\" because it is temporary", .{entry.name.slice()}).raise();
+                    if ((own == 'u') == unlogged) continue;
+                    try persistenceReferences(context, entry, out, unlogged);
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.persistence_key, if (unlogged) "u" else null, &next);
+                    list = next;
+                },
+                .table_options => |options| {
+                    const given = alter.options[options.first..][0..options.count];
+                    if (!options.reset) {
+                        var validated: S.RelOptions = .{};
+                        try bindRelOptions(context, given, &validated);
+                        var items: RS.Items = .{ .bytes = validated.slice() };
+                        while (items.next()) |item| {
+                            const equals = std.mem.indexOfScalar(u8, item, '=') orelse continue;
+                            var next = Step.swap(&lists, &which, &list);
+                            try RS.put(list.slice(), item[0..equals], item[equals + 1 ..], &next);
+                            list = next;
+                        }
+                        continue;
+                    }
+                    for (given) |*option| {
+                        if (option.space) |space| {
+                            const ns = toName(context, space);
+                            if (!types.same(ns.slice(), "toast")) return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{ns.slice()}).raise();
+                            continue;
+                        }
+                        var next = Step.swap(&lists, &which, &list);
+                        try RS.put(list.slice(), toName(context, option.name).slice(), null, &next);
+                        list = next;
+                    }
+                },
+                .cluster_on => |ident| {
+                    const name = toName(context, ident);
+                    _ = tableIndexNamed(context, entry, out, name.slice()) orelse return fail(context, error.UndefinedObject).message("index \"{s}\" for table \"{s}\" does not exist", .{ name.slice(), entry.name.slice() }).raise();
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.cluster_key, name.slice(), &next);
+                    list = next;
+                },
+                .without_cluster => {
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.cluster_key, null, &next);
+                    list = next;
+                },
+                .replica_identity => |*replica| {
+                    var index_name: ?[]const u8 = null;
+                    var name: V.Name = .{};
+                    if (replica.kind == 'i') {
+                        name = toName(context, replica.index);
+                        const unique = tableIndexNamed(context, entry, out, name.slice()) orelse return fail(context, error.UndefinedObject).message("index \"{s}\" for table \"{s}\" does not exist", .{ name.slice(), entry.name.slice() }).raise();
+                        if (!unique) return fail(context, error.WrongObjectType).message("cannot use non-unique index \"{s}\" as replica identity", .{name.slice()}).raise();
+                        index_name = name.slice();
+                    }
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.replica_key, if (replica.kind == 'd') null else &[_]u8{replica.kind}, &next);
+                    list = next;
+                    next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.replica_index_key, index_name, &next);
+                    list = next;
+                },
+                .not_of => {
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.of_type_key, null, &next);
+                    list = next;
+                },
+                .of_type => |reference| {
+                    var digits: [16]u8 = undefined;
+                    const oid = try typedTableCheck(context, entry, out, reference);
+                    var next = Step.swap(&lists, &which, &list);
+                    try RS.put(list.slice(), RS.of_type_key, std.fmt.bufPrint(&digits, "{d}", .{oid}) catch unreachable, &next);
+                    list = next;
+                },
+                .column_settings => |*settings| {
+                    const column_name = toName(context, settings.column);
+                    const position = alterColumn(out, column_name.slice()) orelse
+                        return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ column_name.slice(), out.name.slice() }).raise();
+                    for (alter.options[settings.first..][0..settings.count]) |*option| {
+                        if (option.space) |space| return fail(context, error.InvalidParameterValue).message("unrecognized parameter namespace \"{s}\"", .{toName(context, space).slice()}).raise();
+                        const name = toName(context, option.name);
+                        // The reserved version key is kept by the engine.
+                        if (types.same(name.slice(), "pg_attver")) continue;
+                        const known = types.same(name.slice(), "n_distinct") or types.same(name.slice(), "n_distinct_inherited");
+                        if (!known) return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{name.slice()}).raise();
+                        var value_buffer: [64]u8 = undefined;
+                        var setting: ?[]const u8 = null;
+                        if (!settings.reset) {
+                            const raw = if (option.has_value) option.value.slice(context.source) else "true";
+                            const sign: []const u8 = if (option.negative) "-" else "";
+                            const text = std.fmt.bufPrint(&value_buffer, "{s}{s}", .{ sign, raw }) catch return error.ProgramLimitExceeded;
+                            const number = relOptionNumber(text) orelse return fail(context, error.InvalidParameterValue).message("invalid value for floating point option \"{s}\": {s}", .{ name.slice(), text }).raise();
+                            if (number < -1.0) return fail(context, error.InvalidParameterValue).message("value {s} out of bounds for option \"{s}\"", .{ text, name.slice() })
+                                .detail("Valid values are between \"-1.000000\" and \"179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368.000000\".", .{}).raise();
+                            setting = text;
+                        }
+                        var next = Step.swap(&lists, &which, &list);
+                        try RS.putColumnOption(list.slice(), position + 1, name.slice(), setting, &next);
+                        list = next;
+                    }
+                },
+                else => {},
+            };
+            const final = list.slice();
+            if (final.len > S.reloptions_capacity) return fail(context, error.ProgramLimitExceeded).message("the storage parameters of one table take more than {d} bytes (a limit of the engine with no option of its own)", .{S.reloptions_capacity}).raise();
+            @memcpy(out.extras.reloptions.bytes[0..final.len], final);
+            out.extras.reloptions.len = @intCast(final.len);
+            out.settings = true;
+        }
+
+        /// SET LOGGED needs every table its foreign keys reference to be
+        /// permanent; SET UNLOGGED needs no permanent table to reference it
+        /// (PostgreSQL's ATPrepChangePersistence; self-references aside).
+        fn persistenceReferences(context: *const Context, entry: *const S.Table, out: *const AlterTable, unlogged: bool) Error!void {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            if (!unlogged) {
+                for (out.constraints[0..out.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.ref_oid == entry.oid or constraint.ref_oid == 0) continue;
+                    for (slots[0..count]) |slot| {
+                        const other = &context.tables[slot];
+                        if (other.oid != constraint.ref_oid) continue;
+                        if (tablePersistence(context, other) != 'p') return fail(context, error.InvalidTableDefinition).message("could not change table \"{s}\" to logged because it references unlogged table \"{s}\"", .{ entry.name.slice(), other.name.slice() }).raise();
+                    }
+                }
+                return;
+            }
+            for (slots[0..count]) |slot| {
+                const other = &context.tables[slot];
+                if (other.oid == entry.oid) continue;
+                for (other.constraints[0..other.constraint_count]) |*constraint| {
+                    if (constraint.kind != .foreign or constraint.ref_oid != entry.oid) continue;
+                    if (tablePersistence(context, other) == 'p') return fail(context, error.InvalidTableDefinition).message("could not change table \"{s}\" to unlogged because it references logged table \"{s}\"", .{ entry.name.slice(), other.name.slice() }).raise();
+                }
+            }
         }
 
         /// What a local column named like an inherited column keeps when
@@ -19457,30 +20174,42 @@ pub fn Binder(comptime config: types.Config) type {
         /// statement runs (23514).
         fn bindAttach(context: *const Context, parent_index: usize, reference: Ast.TableRef, spec: *const Ast.PartitionBound, result: *Bound) Error!void {
             const parent = &context.tables[parent_index];
-            if (parent.relkind != 'p') return error.WrongObjectType;
+            if (parent.relkind != 'p') return fail(context, error.WrongObjectType).message("ALTER action ATTACH PARTITION cannot be performed on relation \"{s}\"", .{parent.name.slice()})
+                .detail("This operation is not supported for tables.", .{}).raise();
             const index = try resolveQualified(context, reference.schema, reference.name);
             const entry = &context.tables[index];
             if (entry.relkind != 'r' and entry.relkind != 'p') return error.WrongObjectType;
             // Already a partition, an inheritance child or parent (42809).
-            if (entry.parent != 0 or (entry.relkind == 'r' and hasChildren(context, entry.oid))) return error.WrongObjectType;
+            if (entry.parent != 0) {
+                if (entry.partition.bound != .none) return fail(context, error.WrongObjectType).message("\"{s}\" is already a partition", .{entry.name.slice()}).raise();
+                return fail(context, error.WrongObjectType).message("cannot attach inheritance child as partition", .{}).raise();
+            }
+            if (entry.relkind == 'r' and hasChildren(context, entry.oid)) return fail(context, error.WrongObjectType).message("cannot attach inheritance parent as partition", .{}).raise();
             // A table cannot be its own (or its ancestor's) partition.
             var ancestor: u32 = parent.oid;
             for (0..config.tables) |_| {
                 if (ancestor == 0) break;
-                if (ancestor == entry.oid) return error.InvalidObjectDefinition;
+                if (ancestor == entry.oid) return fail(context, error.TableExists).message("circular inheritance not allowed", .{})
+                    .detail("\"{s}\" is already a child of \"{s}\".", .{ parent.name.slice(), entry.name.slice() }).raise();
                 const above = findTableOid(context, ancestor) orelse break;
                 ancestor = context.tables[above].parent;
             }
+            const parent_temp = context.temp_namespace != 0 and parent.namespace == context.temp_namespace;
+            const entry_temp = context.temp_namespace != 0 and entry.namespace == context.temp_namespace;
+            if (parent_temp and !entry_temp) return fail(context, error.WrongObjectType).message("cannot attach a permanent relation as partition of temporary relation \"{s}\"", .{parent.name.slice()}).raise();
+            if (!parent_temp and entry_temp) return fail(context, error.WrongObjectType).message("cannot attach a temporary relation as partition of permanent relation \"{s}\"", .{parent.name.slice()}).raise();
             for (entry.columns[0..entry.column_count]) |*column| {
-                if (findColumnIndex(parent, column.name.slice()) == null) return error.TypeMismatch;
+                if (findColumnIndex(parent, column.name.slice()) == null) return fail(context, error.TypeMismatch).message("table \"{s}\" contains column \"{s}\" not found in parent \"{s}\"", .{ entry.name.slice(), column.name.slice(), parent.name.slice() })
+                    .detail("The new partition may contain only the columns present in parent.", .{}).raise();
             }
-            for (parent.columns[0..parent.column_count], 0..) |*column, position| {
-                const at = findColumnIndex(entry, column.name.slice()) orelse return error.TypeMismatch;
+            for (parent.columns[0..parent.column_count]) |*column| {
+                const at = findColumnIndex(entry, column.name.slice()) orelse return fail(context, error.TypeMismatch).message("child table is missing column \"{s}\"", .{column.name.slice()}).raise();
                 const own = &entry.columns[at];
-                if (own.data_type != column.data_type or own.typmod != column.typmod) return error.TypeMismatch;
-                if (column.not_null and !own.not_null) return error.TypeMismatch;
+                if (own.data_type != column.data_type or own.typmod != column.typmod) return fail(context, error.TypeMismatch).message("child table \"{s}\" has different type for column \"{s}\"", .{ entry.name.slice(), column.name.slice() }).raise();
+                if (column.not_null and !own.not_null) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table \"{s}\" must be marked NOT NULL", .{ column.name.slice(), entry.name.slice() }).raise();
                 if ((column.default_kind == .generated) != (own.default_kind == .generated) or column.virtual != own.virtual) return error.TypeMismatch;
-                if (at != position) return error.UnsupportedStatement;
+                // Columns may be ordered otherwise: rows are routed and
+                // checked by column name (Database.remapRow).
             }
             for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                 if (constraint.kind != .check) continue;
@@ -19489,16 +20218,16 @@ pub fn Binder(comptime config: types.Config) type {
                     if (own.kind == .check and types.same(own.name.slice(), constraint.name.slice()) and
                         std_eql(u8, own.expression.slice(), constraint.expression.slice())) matched = true;
                 }
-                if (!matched) return error.TypeMismatch;
+                if (!matched) return fail(context, error.TypeMismatch).message("child table is missing constraint \"{s}\"", .{constraint.name.slice()}).raise();
             }
-            const bound = try partitionSpec(context, parent, spec);
+            const bound = try partitionBoundOf(context, parent, spec, entry.name.slice());
+            try checkPartitionOverlap(context, parent, &bound, spec, entry.name.slice(), entry.oid);
             var default_sibling: ?usize = null;
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
             for (slots[0..count]) |slot| {
                 const sibling = &context.tables[slot];
-                if (sibling.parent != parent.oid) continue;
-                if (S.partitionsOverlap(&sibling.partition, &bound)) return error.InvalidObjectDefinition;
+                if (sibling.parent != parent.oid or sibling.oid == entry.oid) continue;
                 if (sibling.partition.bound == .default) default_sibling = slot;
             }
             const out = (try ddlSlot(context)).alter();
@@ -19519,6 +20248,12 @@ pub fn Binder(comptime config: types.Config) type {
                 keys[key_count].columns[0] = @intCast(column);
                 key_count += 1;
             };
+            // In the partition's own column numbering (matched by name).
+            for (keys[0..key_count]) |*constraint| {
+                for (constraint.columns[0..constraint.column_count]) |*column| {
+                    column.* = @intCast(definitionColumn(out.columns[0..out.count], parent.columns[column.*].name.slice()) orelse column.*);
+                }
+            }
             for (keys[0..key_count]) |*constraint| {
                 var present = constraint.column_count == 1 and out.columns[constraint.columns[0]].primary_key;
                 for (out.constraints[0..out.constraint_count]) |*own| {
@@ -19567,10 +20302,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (added_primary and added != 1) return error.UnsupportedStatement;
             }
             out.extras.parent = parent.oid;
-            out.extras.partition.bound = bound.bound;
-            out.extras.partition.count = bound.count;
-            out.extras.partition.unbounded = bound.unbounded;
-            out.extras.partition.values = bound.values;
+            out.extras.partition.setBound(&bound);
+            for (out.columns[0..out.count]) |*column| column.inherited = true;
             out.partition_parent = parent_index;
             out.attach = true;
             out.partition_default = default_sibling;
@@ -19850,20 +20583,34 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
-        fn bindDetach(context: *const Context, parent_index: usize, reference: Ast.TableRef, bound: *Bound) Error!void {
+        fn bindDetach(context: *const Context, parent_index: usize, detach: anytype, bound: *Bound) Error!void {
+            const reference = detach.table;
             const parent = &context.tables[parent_index];
-            if (parent.relkind != 'p') return error.WrongObjectType;
+            if (parent.relkind != 'p') {
+                const action: []const u8 = if (detach.finalize) "DETACH PARTITION ... FINALIZE" else "DETACH PARTITION";
+                return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ action, parent.name.slice() })
+                    .detail("This operation is not supported for tables.", .{}).raise();
+            }
             const index = try resolveQualified(context, reference.schema, reference.name);
             const entry = &context.tables[index];
-            if (entry.parent != parent.oid or entry.partition.bound == .none) return error.TableNotFound;
+            if (entry.parent != parent.oid or entry.partition.bound == .none) return fail(context, error.TableNotFound).message("relation \"{s}\" is not a partition of relation \"{s}\"", .{ entry.name.slice(), parent.name.slice() }).raise();
+            if (detach.finalize) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot complete detaching partition \"{s}\"", .{entry.name.slice()})
+                .detail("There's no pending concurrent detach.", .{}).raise();
+            if (detach.concurrently) {
+                var slots: [K.relation_rows]usize = undefined;
+                const count = visibleTables(context, &slots);
+                for (slots[0..count]) |slot| {
+                    const sibling = &context.tables[slot];
+                    if (sibling.parent == parent.oid and sibling.partition.bound == .default)
+                        return fail(context, error.ObjectNotInPrerequisiteState).message("cannot detach partitions concurrently when a default partition exists", .{}).raise();
+                }
+            }
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, .alter_table, out);
             out.extras.parent = 0;
-            out.extras.partition.bound = .none;
-            out.extras.partition.count = 0;
-            out.extras.partition.unbounded = 0;
-            out.extras.partition.values = @splat(.null_value);
+            out.extras.partition.clearBound();
+            for (out.columns[0..out.count]) |*column| column.inherited = false;
             out.partition_parent = parent_index;
             return;
         }
@@ -20028,7 +20775,14 @@ pub fn Binder(comptime config: types.Config) type {
                 } };
                 for (context.pool.namesOf(definition.columns)) |ident| {
                     const wanted = toName(context, ident);
-                    const column = definitionColumn(columns, wanted.slice()) orelse return error.ColumnNotFound;
+                    const column = definitionColumn(columns, wanted.slice()) orelse switch (definition.kind) {
+                        .foreign => if (context.dialect == .postgres and systemColumnName(wanted.slice()))
+                            return fail(context, error.InvalidForeignKey).message("system columns cannot be used in foreign keys", .{}).raise()
+                        else
+                            return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise(),
+                        .unique, .primary => return fail(context, error.ColumnNotFound).message("column \"{s}\" named in key does not exist", .{wanted.slice()}).raise(),
+                        else => return error.ColumnNotFound,
+                    };
                     for (entry.keyColumns()) |previous| if (previous == column) return error.DuplicateColumn;
                     if (out.columns[column].data_type == .json) return error.UndefinedFunction;
                     if (entry.column_count == S.key_capacity) return error.ColumnCapacity;
@@ -20037,6 +20791,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 var name2: [256]u8 = undefined;
                 var name2_len: usize = 0;
+                if (definition.without_overlaps) try bindWithoutOverlaps(context, definition, out, &entry);
                 switch (definition.kind) {
                     .check => {
                         const text = definition.expression.slice(context.source);
@@ -20072,7 +20827,9 @@ pub fn Binder(comptime config: types.Config) type {
                     .primary => {
                         if (definition.deferrable) return error.UnsupportedStatement;
                         for (entry.keyColumns()) |column| out.columns[column].not_null = true;
-                        if (entry.column_count == 1) {
+                        if (entry.period != 0) {
+                            for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                        } else if (entry.column_count == 1) {
                             for (columns, 0..) |*column, index| if (column.primary_key and index != entry.columns[0]) return error.InvalidTableDefinition;
                             out.columns[entry.columns[0]].primary_key = true;
                             if (definition.name == null and !retain_single_primary) continue;
@@ -20119,6 +20876,46 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// PRIMARY KEY / UNIQUE (..., period WITHOUT OVERLAPS) (PostgreSQL
+        /// 18; tableddl lane): an exclusion constraint with `=` on the
+        /// leading columns and `&&` on the period, kept as the key kind.
+        fn bindWithoutOverlaps(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint) Error!void {
+            if (entry.column_count < 2) return fail(context, error.Syntax).message("constraint using WITHOUT OVERLAPS needs at least two columns", .{}).raise();
+            for (entry.keyColumns(), 0..) |column, position| {
+                const ty = types.typeOfData(out.columns[column].data_type);
+                const last = position + 1 == entry.column_count;
+                const gist_class = IC.defaultClass(.gist, false, ty);
+                if (last) {
+                    if (!types.isRange(ty) and gist_class != 10082) return fail(context, error.TypeMismatch).message("column \"{s}\" in WITHOUT OVERLAPS is not a range or multirange type", .{out.columns[column].name.slice()}).raise();
+                    entry.operators[position] = .overlap;
+                } else {
+                    if (gist_class == 0) {
+                        var type_name_buffer: [64]u8 = undefined;
+                        return fail(context, error.UndefinedObject).message("data type {s} has no default operator class for access method \"gist\"", .{typeNameText(ty, &type_name_buffer)})
+                            .hint("You must specify an operator class for the index or define a default operator class for the data type.", .{}).raise();
+                    }
+                    entry.operators[position] = .equal;
+                }
+            }
+            if (definition.nulls_not_distinct) return error.UnsupportedStatement;
+            entry.period = if (definition.kind == .primary) 'p' else 'u';
+            entry.kind = .exclusion;
+        }
+
+        /// Implicit casts whose two sides the engine's key lookups compare
+        /// exactly (integers to numeric or float, float4 to float8, cidr to
+        /// inet).
+        fn foreignWidening(child: types.Type, parent: types.Type) bool {
+            const integer = child == .int2 or child == .int4 or child == .int8;
+            return switch (parent) {
+                .numeric => integer,
+                .float8 => integer or child == .float4,
+                .float4 => integer,
+                .inet => child == .cidr,
+                else => false,
+            };
+        }
+
         fn inheritedCheck(out: *const TableDraft, name: []const u8) ?*S.Constraint {
             for (out.constraints[0..out.constraint_count.*]) |*existing| {
                 if (existing.kind == .check and existing.inherited and types.same(existing.name.slice(), name)) return existing;
@@ -20133,6 +20930,23 @@ pub fn Binder(comptime config: types.Config) type {
         /// being created keeps ref_oid 0 until CREATE assigns its OID.
         fn bindForeignKey(context: *const Context, definition: *const Ast.ConstraintDef, out: *const TableDraft, entry: *S.Constraint, name2: *[256]u8, name2_len: *usize) Error!void {
             const columns = out.columns;
+            // Temporal foreign keys (PostgreSQL 18; tableddl lane): the last
+            // column pair is the period, covered by the referenced rows.
+            if (definition.period or definition.ref_period) {
+                if (definition.ref_columns.len != 0 and definition.period != definition.ref_period) {
+                    if (definition.period) return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referencing table but not the referenced table", .{}).raise();
+                    return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referenced table but not the referencing table", .{}).raise();
+                }
+                if (!definition.period) return fail(context, error.InvalidForeignKey).message("foreign key uses PERIOD on the referenced table but not the referencing table", .{}).raise();
+                for ([_]struct { action: Ast.ForeignAction, label: []const u8 }{ .{ .action = definition.on_delete, .label = "DELETE" }, .{ .action = definition.on_update, .label = "UPDATE" } }) |item| switch (item.action) {
+                    .no_action, .restrict => {},
+                    else => return fail(context, error.UnsupportedStatement).message("unsupported {s} action for foreign key constraint using PERIOD", .{item.label}).raise(),
+                };
+                const period_column = entry.columns[entry.column_count - 1];
+                const ty = types.typeOfData(columns[period_column].data_type);
+                if (!types.isRange(ty) and IC.defaultClass(.gist, false, ty) != 10082) return fail(context, error.TypeMismatch).message("column \"{s}\" in PERIOD is not a range or multirange type", .{columns[period_column].name.slice()}).raise();
+                entry.period = 'f';
+            }
             for (entry.keyColumns(), 0..) |column, position| {
                 if (position != 0) {
                     name2[name2_len.*] = '_';
@@ -20145,6 +20959,24 @@ pub fn Binder(comptime config: types.Config) type {
             }
             entry.on_delete = @enumFromInt(@intFromEnum(definition.on_delete));
             entry.on_update = @enumFromInt(@intFromEnum(definition.on_update));
+            // ON DELETE SET NULL / SET DEFAULT (columns) (validateFkOnDeleteSetColumns).
+            if (definition.update_set_columns_at) |at| {
+                const label: []const u8 = if (definition.on_update == .set_null) "SET NULL" else "SET DEFAULT";
+                return fail(context, error.UnsupportedStatement).message("a column list with {s} is only supported for ON DELETE actions", .{label}).position(at).raise();
+            }
+            if (definition.set_columns.len != 0) {
+                if (definition.on_delete != .set_null and definition.on_delete != .set_default) return error.Syntax;
+                for (context.pool.namesOf(definition.set_columns)) |ident| {
+                    const set_name = toName(context, ident);
+                    const column = for (columns, 0..) |*candidate, at| {
+                        if (types.same(candidate.name.slice(), set_name.slice())) break at;
+                    } else return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{set_name.slice()}).raise();
+                    const position = for (entry.keyColumns(), 0..) |key, at| {
+                        if (key == column) break at;
+                    } else return fail(context, error.InvalidForeignKey).message("column \"{s}\" referenced in ON DELETE SET action must be part of foreign key", .{set_name.slice()}).raise();
+                    entry.operators[position] = .overlap;
+                }
+            }
             entry.match_full = definition.match_full;
             const referenced_name = toName(context, definition.ref_table.name);
             const namespace = if (definition.ref_table.schema == null and types.same(referenced_name.slice(), out.name.slice()) and
@@ -20155,7 +20987,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (!self_reference) {
                 const slot = try resolveQualified(context, definition.ref_table.schema, definition.ref_table.name);
                 const table = &context.tables[slot];
-                if (table.relkind != 'r') return error.WrongObjectType;
+                // A partitioned table is referenced through its partitions.
+                if (table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
                 parent = table;
                 parent_columns = table.columns[0..table.column_count];
                 entry.ref_oid = table.oid;
@@ -20171,19 +21004,35 @@ pub fn Binder(comptime config: types.Config) type {
                     if (entry.column_count != 1) return error.InvalidForeignKey;
                 };
                 if (!found) {
-                    const keys: []const S.ColumnNumber = if (parent) |table| (if (S.primaryConstraint(table)) |index| table.constraints[index].keyColumns() else &.{}) else &.{};
-                    if (keys.len == 0 or keys.len != entry.column_count) return error.InvalidForeignKey;
+                    var keys: []const S.ColumnNumber = if (parent) |table| (if (S.primaryConstraint(table)) |index| table.constraints[index].keyColumns() else &.{}) else &.{};
+                    // A WITHOUT OVERLAPS primary key (tableddl lane).
+                    const candidates: []const S.Constraint = if (parent) |table| table.constraints[0..table.constraint_count] else out.constraints[0..out.constraint_count.*];
+                    if (keys.len == 0) for (candidates) |*constraint| if (constraint.kind == .exclusion and constraint.period == 'p') {
+                        keys = constraint.keyColumns();
+                    };
+                    // A self reference: the table's own PRIMARY KEY (columns).
+                    if (keys.len == 0 and parent == null) for (candidates) |*constraint| if (constraint.kind == .primary) {
+                        keys = constraint.keyColumns();
+                    };
+                    if (keys.len == 0) return fail(context, error.InvalidForeignKey).message("there is no primary key for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
+                    if (keys.len != entry.column_count) return fail(context, error.InvalidForeignKey).message("number of referencing and referenced columns for foreign key disagree", .{}).raise();
                     for (keys, 0..) |key, position| {
                         entry.ref_columns[position] = key;
                         used[key] = true;
                     }
                 }
             } else {
-                if (definition.ref_columns.len != entry.column_count) return error.InvalidForeignKey;
+                for (context.pool.namesOf(definition.ref_columns)) |ident| {
+                    const wanted = toName(context, ident);
+                    if (definitionColumn(parent_columns, wanted.slice()) == null and context.dialect == .postgres and systemColumnName(wanted.slice()))
+                        return fail(context, error.InvalidForeignKey).message("system columns cannot be used in foreign keys", .{}).raise();
+                    if (definitionColumn(parent_columns, wanted.slice()) == null) return fail(context, error.ColumnNotFound).message("column \"{s}\" referenced in foreign key constraint does not exist", .{wanted.slice()}).raise();
+                }
+                if (definition.ref_columns.len != entry.column_count) return fail(context, error.InvalidForeignKey).message("number of referencing and referenced columns for foreign key disagree", .{}).raise();
                 for (context.pool.namesOf(definition.ref_columns), 0..) |ident, position| {
                     const wanted = toName(context, ident);
                     const column = definitionColumn(parent_columns, wanted.slice()) orelse return error.ColumnNotFound;
-                    if (used[column]) return error.InvalidForeignKey;
+                    if (used[column]) return fail(context, error.InvalidForeignKey).message("foreign key referenced-columns list must not contain duplicates", .{}).raise();
                     used[column] = true;
                     entry.ref_columns[position] = column;
                 }
@@ -20198,6 +21047,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 for (table.constraints[0..table.constraint_count]) |*constraint| {
                     if (S.scannedUnique(table, constraint) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
+                    // A temporal key matches a PERIOD reference (tableddl lane).
+                    if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
                 for (table.indexes[0..table.index_count]) |*index| {
                     if (index.unique and sameColumnSet(index.keyColumns(), &used)) unique = true;
@@ -20212,6 +21063,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 for (out.constraints[0..out.constraint_count.*]) |*constraint| {
                     if ((constraint.kind == .unique or constraint.kind == .primary) and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
+                    if (constraint.kind == .exclusion and constraint.period != 0 and entry.period != 0 and !constraint.deferrable and sameColumnSet(constraint.keyColumns(), &used)) unique = true;
                 }
             }
             if (!unique) return fail(context, error.InvalidForeignKey).message("there is no unique constraint matching given keys for referenced table \"{s}\"", .{referenced_name.slice()}).raise();
@@ -20221,7 +21073,16 @@ pub fn Binder(comptime config: types.Config) type {
                 const integral = (a == .int2 or a == .int4 or a == .int8) and (b == .int2 or b == .int4 or b == .int8);
                 // text and varchar share text equality (T201, ddl-dml).
                 const textual = (a == .text or a == .varchar) and (b == .text or b == .varchar);
-                if (a != b and !integral and !textual) return error.TypeMismatch;
+                // The referencing type coerces implicitly to the referenced
+                // key's (ATAddForeignKeyConstraint's can_coerce_type): the
+                // engine compares these pairs by value.
+                if (a != b and !integral and !textual and !foreignWidening(a, b)) {
+                    var a_buffer: [64]u8 = undefined;
+                    var b_buffer: [64]u8 = undefined;
+                    const constraint_name = if (definition.name) |ident| toName(context, ident) else objectName(out.name.slice(), name2[0..name2_len.*], "fkey");
+                    return fail(context, error.TypeMismatch).message("foreign key constraint \"{s}\" cannot be implemented", .{constraint_name.slice()})
+                        .detail("Key columns \"{s}\" of the referencing table and \"{s}\" of the referenced table are of incompatible types: {s} and {s}.", .{ columns[child].name.slice(), parent_columns[key].name.slice(), typeNameText(a, &a_buffer), typeNameText(b, &b_buffer) }).raise();
+                }
             }
         }
 
@@ -20614,11 +21475,18 @@ pub fn Binder(comptime config: types.Config) type {
                         @memcpy(name2[name2_len..][0..take], part[0..take]);
                         name2_len += take;
                     }
-                    copy.name = if (constraint.kind == .primary) objectName(out.name.slice(), "", "pkey") else chooseName(context, out.namespace, out.name.slice(), name2[0..name2_len], if (constraint.kind == .unique) "key" else "excl", out.constraints[0..out.constraint_count], true);
+                    // A WITHOUT OVERLAPS key is named as the key it is.
+                    const primary = constraint.kind == .primary or (constraint.kind == .exclusion and constraint.period == 'p');
+                    const unique = constraint.kind == .unique or (constraint.kind == .exclusion and constraint.period == 'u');
+                    copy.name = if (primary) objectName(out.name.slice(), "", "pkey") else chooseName(context, out.namespace, out.name.slice(), name2[0..name2_len], if (unique) "key" else "excl", out.constraints[0..out.constraint_count], true);
                 }
                 out.constraints[out.constraint_count] = copy;
                 out.constraint_count += 1;
             }
+            if (like.comments) out.like_comments_from = source.oid;
+            out.like_index_first = @intCast(out.extras.index_count);
+            out.like_index_count = if (like.indexes) @intCast(source.index_count) else 0;
+            out.like_indexes = like.indexes;
             if (like.indexes) for (source.indexes[0..source.index_count]) |*index| {
                 if (out.extras.index_count == S.index_capacity) return overList(context, "indexes on one table", S.index_capacity, error.IndexCapacity);
                 var copy = index.*;
@@ -20699,7 +21567,7 @@ pub fn Binder(comptime config: types.Config) type {
                                 if (context.node(item).kind == .default_value) {
                                     bound.values[column] = item;
                                 } else {
-                                    if (!try explicitValue(&entry.columns[column], .none)) {
+                                    if (!try explicitValue(context, &entry.columns[column], .none)) {
                                         bound.values[column] = none;
                                     } else {
                                         try typeExpr(context, &scope, item);
@@ -20763,7 +21631,10 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindPartitionOf(context: *const Context, create: *const Ast.CreateTable, name: V.Name, namespace: u32, parent: Ast.TableRef, result: *Bound) Error!void {
             const parent_index = try resolveQualified(context, parent.schema, parent.name);
             const entry = &context.tables[parent_index];
-            if (entry.relkind != 'p') return error.WrongObjectType;
+            if (entry.relkind != 'p') {
+                if (entry.relkind == 'r') return fail(context, error.WrongObjectType).message("\"{s}\" is not partitioned", .{entry.name.slice()}).raise();
+                return error.WrongObjectType;
+            }
             const out = (try ddlSlot(context)).create();
             out.* = .{ .name = name, .columns = @splat(.{}), .count = 0, .namespace = namespace };
             result.* = .{ .create_table = out };
@@ -20771,61 +21642,583 @@ pub fn Binder(comptime config: types.Config) type {
             // the partitioned table's (ddl-dml, wave 4).
             const like: Ast.Like = .{ .table = parent, .position = 0, .defaults = true, .constraints = true, .generated = true, .indexes = true };
             try bindLike(context, &like, out);
-            out.extras.parent = entry.oid;
-            const bound = try partitionSpec(context, entry, &create.bound);
-            var slots: [K.relation_rows]usize = undefined;
-            const count = visibleTables(context, &slots);
-            for (slots[0..count]) |slot| {
-                const sibling = &context.tables[slot];
-                if (sibling.parent != entry.oid) continue;
-                if (S.partitionsOverlap(&sibling.partition, &bound)) return error.InvalidObjectDefinition;
+            // Partition columns and CHECK constraints are inherited
+            // (attislocal / conislocal false).
+            for (out.columns[0..out.count]) |*column| column.inherited = true;
+            for (out.constraints[0..out.constraint_count]) |*constraint| {
+                if (constraint.kind == .check) constraint.inherited = true;
             }
-            out.extras.partition = bound;
+            try clonePartitionForeignKeys(context, entry, out);
+            try partitionColumnOptions(context, create, out);
+            try bindNotNullElements(context, create, out);
+            try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
+            out.extras.parent = entry.oid;
+            out.extras.partition = try partitionBoundOf(context, entry, &create.bound, name.slice());
+            try checkPartitionOverlap(context, entry, &out.extras.partition, &create.bound, name.slice(), null);
+            if (create.partition_by != .none) {
+                const bound_part = out.extras.partition;
+                try bindPartitionBy(context, create, out.columns[0..out.count], &out.extras.partition);
+                out.extras.partition.setBound(&bound_part);
+                out.extras.relkind = 'p';
+            }
             return;
         }
 
+        /// A partition gets a clone of each of its parent's FOREIGN KEY
+        /// constraints (CloneForeignKeyConstraints).
+        fn clonePartitionForeignKeys(context: *const Context, parent: *const S.Table, out: *Create) Error!void {
+            for (parent.constraints[0..parent.constraint_count]) |*constraint| {
+                if (constraint.kind != .foreign) continue;
+                if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
+                var copy = constraint.*;
+                copy.oid = 0;
+                copy.inherited = true;
+                for (copy.columns[0..copy.column_count]) |*column| {
+                    column.* = definitionColumn(out.columns[0..out.count], parent.columns[column.*].name.slice()) orelse return error.ColumnNotFound;
+                }
+                out.constraints[out.constraint_count] = copy;
+                out.constraint_count += 1;
+            }
+        }
+
+        /// PARTITION OF's column options (`b WITH OPTIONS NOT NULL DEFAULT
+        /// 0`): each names a column of the parent; NOT NULL and DEFAULT
+        /// apply to the partition's copy.
+        fn partitionColumnOptions(context: *const Context, create: *const Ast.CreateTable, out: *Create) Error!void {
+            const definitions = context.pool.columnDefsOf(create.columns);
+            for (definitions, 0..) |*definition, position| {
+                const wanted = toName(context, definition.name);
+                for (definitions[0..position]) |*earlier| {
+                    if (types.same(toName(context, earlier.name).slice(), wanted.slice()))
+                        return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{wanted.slice()}).raise();
+                }
+                const at = definitionColumn(out.columns[0..out.count], wanted.slice()) orelse
+                    return fail(context, error.ColumnNotFound).message("column \"{s}\" does not exist", .{wanted.slice()}).raise();
+                const column = &out.columns[at];
+                if (definition.not_null) {
+                    column.not_null = true;
+                    column.not_null_inherited_only = false;
+                }
+                if (definition.default_kind == .default) {
+                    column.default_kind = .default;
+                    const text = definition.expression.slice(context.source);
+                    if (text.len > config.text_bytes) return error.TextCapacity;
+                    column.expression = .{ .len = text.len };
+                    @memcpy(column.expression.bytes[0..text.len], text);
+                    column.default_oid = 0;
+                }
+            }
+        }
+
+        const system_columns = [_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" };
+
+        fn systemColumn(name: []const u8) bool {
+            for (system_columns) |known| if (types.same(name, known)) return true;
+            return false;
+        }
+
+        fn lowerWord(raw: []const u8, out: *[64]u8) []const u8 {
+            const n = @min(raw.len, out.len);
+            for (raw[0..n], out[0..n]) |c, *d| d.* = if (c >= 'A' and c <= 'Z') c + 32 else c;
+            return out[0..n];
+        }
+
+        /// PARTITION BY (transformPartitionSpec / ComputePartitionAttrs):
+        /// the key elements over `columns`. Expression elements keep
+        /// their texts; their types are taken when the table is installed
+        /// (Database.compileKeyPrograms).
+        fn bindPartitionBy(context: *const Context, create: *const Ast.CreateTable, columns: []const V.Column, out: *S.Partition) Error!void {
+            const spec = &create.partition;
+            if (spec.unknown.len != 0) {
+                var lowered: [64]u8 = undefined;
+                return failAt(context, error.Syntax, spec.unknown.start).message("unrecognized partitioning strategy \"{s}\"", .{lowerWord(spec.unknown.slice(context.source), &lowered)}).raise();
+            }
+            if (spec.strategy == .list and spec.count > 1)
+                return fail(context, error.InvalidObjectDefinition).message("cannot use \"list\" partition strategy with more than one column", .{}).raise();
+            if (spec.count > S.partition_keys) return error.ProgramLimitExceeded;
+            if (create.option_count != 0)
+                return fail(context, error.Syntax).message("cannot specify storage parameters for a partitioned table", .{}).hint("Specify storage parameters for its leaf partitions instead.", .{}).raise();
+            out.* = .{};
+            out.strategy = switch (spec.strategy) {
+                .range => .range,
+                .list => .list,
+                .hash => .hash,
+                .none => return error.Syntax,
+            };
+            const method: []const u8 = if (out.strategy == .hash) "hash" else "btree";
+            var texts: V.Text = .{};
+            for (spec.elements[0..spec.count], 0..) |*element, position| {
+                var column_index: ?usize = null;
+                if (element.column) |ident| {
+                    const wanted = toName(context, ident);
+                    if (definitionColumn(columns, wanted.slice())) |found| column_index = found;
+                    if (column_index == null) {
+                        if (systemColumn(wanted.slice()))
+                            return failAt(context, error.InvalidObjectDefinition, element.start).message("cannot use system column \"{s}\" in partition key", .{wanted.slice()}).raise();
+                        return failAt(context, error.ColumnNotFound, element.start).message("column \"{s}\" named in partition key does not exist", .{wanted.slice()}).raise();
+                    }
+                } else {
+                    // `((b))`: an expression that is a plain column is the column.
+                    const n = context.node(element.node);
+                    if (n.kind == .column and n.qualifier.len == 0 and !n.star) {
+                        if (definitionColumn(columns, toName(context, n.name).slice())) |found| column_index = found;
+                    }
+                }
+                if (column_index) |found| {
+                    const column = &columns[found];
+                    if (column.default_kind == .generated)
+                        return failAt(context, error.InvalidObjectDefinition, element.start).message("cannot use generated column in partition key", .{}).detail("Column \"{s}\" is a generated column.", .{column.name.slice()}).raise();
+                    out.keys[position] = @intCast(found);
+                    out.key_types[position] = column.data_type;
+                    out.collations[position] = column.collation;
+                    const ty = types.typeOfData(column.data_type);
+                    if (element.opclass == null) {
+                        const class = if (out.strategy == .hash) IC.hashClass(column.data_type) else IC.btreeClass(column.data_type);
+                        if (class == 0) {
+                            var buffer: [64]u8 = undefined;
+                            return fail(context, error.UndefinedObject).message("data type {s} has no default operator class for access method \"{s}\"", .{ typeNameText(ty, &buffer), method })
+                                .hint("You must specify a {s} operator class or define a default {s} operator class for the data type.", .{ method, method }).raise();
+                        }
+                    }
+                } else {
+                    var seen: [config.columns]bool = @splat(false);
+                    referencedColumns(context, element.node, columns, &seen);
+                    for (seen, 0..) |hit, at| if (hit and at < columns.len and columns[at].default_kind == .generated)
+                        return failAt(context, error.InvalidObjectDefinition, element.start).message("cannot use generated column in partition key", .{}).detail("Column \"{s}\" is a generated column.", .{columns[at].name.slice()}).raise();
+                    try partitionExpressionShape(context, element.node, element.start);
+                    const text = element.expression.slice(context.source);
+                    const needed = texts.len + @intFromBool(texts.len != 0) + text.len;
+                    if (needed > texts.bytes.len) return error.TextCapacity;
+                    if (texts.len != 0) {
+                        texts.bytes[texts.len] = 0;
+                        texts.len += 1;
+                    }
+                    @memcpy(texts.bytes[texts.len..][0..text.len], text);
+                    texts.len += text.len;
+                    out.keys[position] = S.expression_key;
+                }
+                if (element.collation.state != .none) {
+                    const oid = try clauseCollation(context, element.collation);
+                    if (column_index) |found| {
+                        const ty = types.typeOfData(columns[found].data_type);
+                        if (!collation.collatable(ty)) {
+                            var buffer: [64]u8 = undefined;
+                            return failAt(context, error.TypeMismatch, element.start).message("collations are not supported by type {s}", .{typeNameText(ty, &buffer)}).raise();
+                        }
+                        out.collations[position] = if (oid == collation.default_oid and columns[found].collation == 0) 0 else oid;
+                    } else out.collations[position] = oid;
+                }
+                if (element.opclass) |ident| {
+                    const class_name = toName(context, ident);
+                    out.opclasses[position] = partitionOpclass(class_name.slice(), out.strategy == .hash, if (column_index) |found| columns[found].data_type else null);
+                }
+            }
+            out.key_count = @intCast(spec.count);
+            out.expressions = texts;
+        }
+
+        /// An explicit operator class: a built-in class's OID, else 0 (a
+        /// user class: the type's default hashing / ordering applies).
+        fn partitionOpclass(name: []const u8, hash: bool, data_type: ?types.DataType) u32 {
+            const ty: ast.Type = if (data_type) |known| types.typeOfData(known) else .int4;
+            switch (IC.namedClass(.btree, hash, name, ty)) {
+                .class => |opclass| return IC.classOid(.btree, hash, opclass, ty, 0),
+                else => {},
+            }
+            if (types.same(name, "oid_ops")) return if (hash) 10031 else 1981;
+            return 0;
+        }
+
+        /// Partition key expressions: no aggregates, window functions,
+        /// subqueries or set-returning functions (parse analysis), no
+        /// system columns; a constant is no key.
+        fn partitionExpressionShape(context: *const Context, id: u16, start: u32) Error!void {
+            if (try partitionExpressionWalk(context, id, start)) return;
+            // ComputePartitionAttrs: mutable functions first, then a key
+            // that folds to a constant.
+            const empty: Scope = .{};
+            typeExpr(context, &empty, id) catch {};
+            if (!immutableExpression(context, id, false)) return fail(context, error.InvalidObjectDefinition)
+                .message("functions in partition key expression must be marked IMMUTABLE", .{}).raise();
+            return fail(context, error.InvalidObjectDefinition).message("cannot use constant expression as partition key", .{}).raise();
+        }
+
+        /// True when the tree reads a column.
+        fn partitionExpressionWalk(context: *const Context, id: u16, start: u32) Error!bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            switch (n.kind) {
+                .aggregate => return failAt(context, error.GroupingError, start).message("aggregate functions are not allowed in partition key expressions", .{}).raise(),
+                .scalar_subquery, .exists_subquery, .in_subquery => return failAt(context, error.UnsupportedStatement, start).message("cannot use subquery in partition key expression", .{}).raise(),
+                .column => {
+                    if (n.qualifier.len == 0 and systemColumn(toName(context, n.name).slice()))
+                        return fail(context, error.InvalidObjectDefinition).message("partition key expressions cannot contain system column references", .{}).raise();
+                    return true;
+                },
+                else => {},
+            }
+            if (n.window != none) return failAt(context, error.WindowingError, start).message("window functions are not allowed in partition key expressions", .{}).raise();
+            if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
+                return failAt(context, error.UnsupportedStatement, start).message("set-returning functions are not allowed in partition key expressions", .{}).raise();
+            var reads = try partitionExpressionWalk(context, n.a, start);
+            reads = (try partitionExpressionWalk(context, n.c, start)) or reads;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) reads = (try partitionExpressionWalk(context, item, start)) or reads;
+            } else reads = (try partitionExpressionWalk(context, n.b, start)) or reads;
+            return reads;
+        }
+
+        fn setReturningName(name: []const u8) bool {
+            for ([_][]const u8{ "generate_series", "unnest", "generate_subscripts", "regexp_matches", "regexp_split_to_table", "json_array_elements", "jsonb_array_elements", "json_each", "jsonb_each", "pg_get_keywords" }) |known| {
+                if (types.same(name, known)) return true;
+            }
+            return false;
+        }
+
+        /// The first error a partition bound expression raises before it
+        /// is evaluated (transformPartitionBoundValue): a column reference
+        /// (at the reference), then an aggregate, subquery or
+        /// set-returning function (at the value).
+        fn partitionBoundShape(context: *const Context, id: u16, start: u32) Error!void {
+            if (boundColumnReference(context, id)) |at| return failAt(context, error.InvalidColumnReference, at).message("cannot use column reference in partition bound expression", .{}).raise();
+            try boundForbidden(context, id, start);
+        }
+
+        fn boundColumnReference(context: *const Context, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            if (n.kind == .column) return if (n.qualifier.len != 0) identStart(n.qualifier) else identStart(n.name);
+            if (boundColumnReference(context, n.a)) |at| return at;
+            if (boundColumnReference(context, n.c)) |at| return at;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (boundColumnReference(context, item)) |at| return at;
+                return null;
+            }
+            return boundColumnReference(context, n.b);
+        }
+
+        fn boundForbidden(context: *const Context, id: u16, start: u32) Error!void {
+            if (id == none) return;
+            const n = context.node(id);
+            switch (n.kind) {
+                .aggregate => return failAt(context, error.GroupingError, start).message("aggregate functions are not allowed in partition bound", .{}).raise(),
+                .scalar_subquery, .exists_subquery, .in_subquery => return failAt(context, error.UnsupportedStatement, start).message("cannot use subquery in partition bound", .{}).raise(),
+                else => {},
+            }
+            if (n.window != none) return failAt(context, error.WindowingError, start).message("window functions are not allowed in partition bound", .{}).raise();
+            if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
+                return failAt(context, error.UnsupportedStatement, start).message("set-returning functions are not allowed in partition bound", .{}).raise();
+            try boundForbidden(context, n.a, start);
+            try boundForbidden(context, n.c, start);
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) try boundForbidden(context, item, start);
+            } else try boundForbidden(context, n.b, start);
+        }
+
+        /// A partition key element as a column for coercion and messages
+        /// (the column, else its type under the expression's text).
+        fn partitionKeyColumn(entry: *const S.Table, position: usize) V.Column {
+            const key = entry.partition.keys[position];
+            if (key != S.expression_key) return entry.columns[key];
+            var column: V.Column = .{ .data_type = entry.partition.key_types[position] };
+            var parts = std_split(entry.partition.expressions.slice());
+            var ordinal: usize = 0;
+            for (entry.partition.keyColumns()[0..position]) |earlier| {
+                if (earlier == S.expression_key) ordinal += 1;
+            }
+            var text: []const u8 = "";
+            for (0..ordinal + 1) |_| text = parts.next() orelse "";
+            column.name.len = @min(text.len, column.name.bytes.len);
+            @memcpy(column.name.bytes[0..column.name.len], text[0..column.name.len]);
+            return column;
+        }
+
         /// FOR VALUES ... / DEFAULT of a partition of `entry` (CREATE TABLE
-        /// ... PARTITION OF and ATTACH PARTITION).
-        fn partitionSpec(context: *const Context, entry: *const S.Table, spec: *const Ast.PartitionBound) Error!S.Partition {
+        /// ... PARTITION OF and ATTACH PARTITION; transformPartitionBound).
+        fn partitionBoundOf(context: *const Context, entry: *const S.Table, spec: *const Ast.PartitionBound, name: []const u8) Error!S.Partition {
             const strategy = entry.partition.strategy;
-            const key_column = &entry.columns[entry.partition.key];
+            const key_count = entry.partition.key_count;
             var bound: S.Partition = .{};
             const empty: Scope = .{};
+            const label: []const u8 = switch (strategy) {
+                .range => "range",
+                .list => "list",
+                .hash => "hash",
+                .none => return error.WrongObjectType,
+            };
             switch (spec.kind) {
                 .none => return error.Syntax,
-                .default => bound.bound = .default,
-                .range => {
-                    if (strategy != .range) return error.InvalidTableDefinition;
-                    bound.bound = .range;
-                    bound.count = 2;
-                    for (spec.values[0..2], 0..) |id, position| {
-                        if (id == none) {
-                            bound.unbounded |= @as(u8, 1) << @intCast(position);
-                            continue;
-                        }
-                        bound.values[position] = try boundValue(context, &empty, id, key_column);
+                .default => {
+                    if (strategy == .hash) return fail(context, error.InvalidTableDefinition).message("a hash-partitioned table may not have a default partition", .{}).raise();
+                    bound.bound = .default;
+                    return bound;
+                },
+                .hash => {
+                    if (strategy != .hash) return failAt(context, error.InvalidTableDefinition, spec.start).message("invalid bound specification for a {s} partition", .{label}).raise();
+                    if (spec.bad_option.len != 0) {
+                        var lowered: [64]u8 = undefined;
+                        return failAt(context, error.Syntax, spec.bad_option.start).message("unrecognized hash partition bound specification \"{s}\"", .{lowerWord(spec.bad_option.slice(context.source), &lowered)}).raise();
                     }
-                    if (bound.unbounded == 0 and V.compare(&bound.values[0], &bound.values[1]) >= 0) return error.InvalidObjectDefinition;
+                    if (spec.duplicate_option.len != 0) {
+                        var lowered: [64]u8 = undefined;
+                        return failAt(context, error.DuplicateObject, spec.duplicate_option.start).message("{s} for hash partition provided more than once", .{lowerWord(spec.duplicate_option.slice(context.source), &lowered)}).raise();
+                    }
+                    const modulus = spec.modulus orelse return failAt(context, error.Syntax, spec.start).message("modulus for hash partition must be specified", .{}).raise();
+                    const remainder = spec.remainder orelse return failAt(context, error.Syntax, spec.start).message("remainder for hash partition must be specified", .{}).raise();
+                    if (modulus <= 0) return fail(context, error.InvalidTableDefinition).message("modulus for hash partition must be an integer value greater than zero", .{}).raise();
+                    if (remainder < 0) return fail(context, error.InvalidTableDefinition).message("remainder for hash partition must be an integer value greater than or equal to zero", .{}).raise();
+                    if (remainder >= modulus) return fail(context, error.InvalidTableDefinition).message("remainder for hash partition must be less than modulus", .{}).raise();
+                    if (modulus > std.math.maxInt(i32)) return error.NumericValueOutOfRange;
+                    bound.bound = .hash;
+                    bound.modulus = @intCast(modulus);
+                    bound.remainder = @intCast(remainder);
                 },
                 .list => {
-                    if (strategy != .list) return error.InvalidTableDefinition;
+                    if (strategy != .list) return failAt(context, error.InvalidTableDefinition, spec.start).message("invalid bound specification for a {s} partition", .{label}).raise();
                     bound.bound = .list;
-                    for (spec.values[0..spec.count]) |id| {
-                        bound.values[bound.count] = try boundValue(context, &empty, id, key_column);
-                        bound.count += 1;
+                    const key = partitionKeyColumn(entry, 0);
+                    for (spec.values[0..spec.count], spec.starts[0..spec.count]) |id, start| {
+                        const cell = try partitionBoundValue(context, &empty, id, start, &key);
+                        // Duplicate values are kept once.
+                        var duplicate = false;
+                        for (0..bound.count) |position| {
+                            const listed = bound.value(position);
+                            if ((listed == .null_value) == (cell == .null_value) and (cell == .null_value or V.compare(&listed, &cell) == 0)) duplicate = true;
+                        }
+                        if (!duplicate) try bound.push(&cell);
+                    }
+                },
+                .range => {
+                    if (strategy != .range) return failAt(context, error.InvalidTableDefinition, spec.start).message("invalid bound specification for a {s} partition", .{label}).raise();
+                    const lower = spec.lower_count;
+                    const upper = spec.count - lower;
+                    if (lower != key_count) return fail(context, error.InvalidTableDefinition).message("FROM must specify exactly one value per partitioning column", .{}).raise();
+                    if (upper != key_count) return fail(context, error.InvalidTableDefinition).message("TO must specify exactly one value per partitioning column", .{}).raise();
+                    bound.bound = .range;
+                    for (0..2) |side| {
+                        var seen_kind: u8 = 0;
+                        for (0..key_count) |position| {
+                            const at = side * key_count + position;
+                            const kind = spec.kinds[at];
+                            // validateInfiniteBounds.
+                            if (seen_kind != 0 and kind != seen_kind) {
+                                const word: []const u8 = if (seen_kind == 2) "MAXVALUE" else "MINVALUE";
+                                return failAt(context, error.InvalidTableDefinition, spec.starts[at]).message("every bound following {s} must also be {s}", .{ word, word }).raise();
+                            }
+                            if (kind != 0) seen_kind = kind;
+                            bound.kinds[at] = kind;
+                            if (kind != 0) {
+                                const absent: V.Cell = .null_value;
+                                try bound.push(&absent);
+                                continue;
+                            }
+                            const key = partitionKeyColumn(entry, position);
+                            const cell = try partitionBoundValue(context, &empty, spec.values[at], spec.starts[at], &key);
+                            if (cell == .null_value) return fail(context, error.InvalidTableDefinition).message("cannot specify NULL in range bound", .{}).raise();
+                            try bound.push(&cell);
+                        }
+                    }
+                    // check_new_partition_bound: the range must not be empty.
+                    var datums: [2 * S.partition_keys]V.Cell = undefined;
+                    _ = bound.values(datums[0 .. 2 * key_count]);
+                    const n = key_count;
+                    if (S.PartitionBounds.rangeBoundCompare(datums[0..n], bound.kinds[0..n], true, datums[n .. 2 * n], bound.kinds[n .. 2 * n], false) >= 0) {
+                        var lower_text: [256]u8 = undefined;
+                        var upper_text: [256]u8 = undefined;
+                        const lower_shown = rangeBoundText(context, datums[0..n], bound.kinds[0..n], &lower_text);
+                        const upper_shown = rangeBoundText(context, datums[n .. 2 * n], bound.kinds[n .. 2 * n], &upper_text);
+                        return failAt(context, error.InvalidObjectDefinition, spec.starts[0]).message("empty range bound specified for partition \"{s}\"", .{name})
+                            .detail("Specified lower bound {s} is greater than or equal to upper bound {s}.", .{ lower_shown, upper_shown }).raise();
                     }
                 },
             }
             return bound;
         }
 
-        fn boundValue(context: *const Context, scope: *const Scope, id: u16, column: *const V.Column) Error!V.Cell {
+        /// `(v1, v2)` of range bound datums (get_range_partbound_string).
+        fn rangeBoundText(context: *const Context, datums: []const V.Cell, kinds: []const u8, out: *[256]u8) []const u8 {
+            var len: usize = 0;
+            appendBounded(out, &len, "(");
+            for (datums, kinds, 0..) |*cell, kind, position| {
+                if (position != 0) appendBounded(out, &len, ", ");
+                if (kind == 1) appendBounded(out, &len, "MINVALUE") else if (kind == 2) appendBounded(out, &len, "MAXVALUE") else {
+                    var buffer: [Io.format_bytes]u8 = undefined;
+                    const text = Io.format(cell, false, context.session, &buffer) catch "?";
+                    appendBounded(out, &len, text);
+                }
+            }
+            appendBounded(out, &len, ")");
+            return out[0..len];
+        }
+
+        fn appendBounded(buffer: *[256]u8, at: *usize, text: []const u8) void {
+            const n = @min(text.len, buffer.len - at.*);
+            @memcpy(buffer[at.*..][0..n], text[0..n]);
+            at.* += n;
+        }
+
+        /// One bound value: forbidden shapes first, then coerced to the key
+        /// element's type ("specified value cannot be cast", 42804) and
+        /// evaluated (a NULL is kept: LIST allows it, RANGE rejects it).
+        fn partitionBoundValue(context: *const Context, scope: *const Scope, id: u16, start: u32, column: *const V.Column) Error!V.Cell {
+            try partitionBoundShape(context, id, start);
             try typeExpr(context, scope, id);
-            const assigned = try assignment(context, id, column);
-            if (!isConstant(context, assigned)) return error.InvalidTableDefinition;
-            const cell = try generatedValue(context, assigned);
-            if (cell == .null_value) return error.InvalidTableDefinition;
-            return cell;
+            const assigned = assignment(context, id, column) catch |err| switch (err) {
+                error.TypeMismatch, error.CannotCoerce, error.UndefinedFunction => {
+                    var buffer: [64]u8 = undefined;
+                    return failAt(context, error.TypeMismatch, start).message("specified value cannot be cast to type {s} for column \"{s}\"", .{ typeNameText(types.typeOfData(column.data_type), &buffer), column.name.slice() }).raise();
+                },
+                else => return err,
+            };
+            return generatedValue(context, assigned);
+        }
+
+        /// check_new_partition_bound's overlap rules against the visible
+        /// partitions of `parent` (`skip`: the table being attached).
+        fn checkPartitionOverlap(context: *const Context, parent: *const S.Table, bound: *const S.Partition, spec: *const Ast.PartitionBound, name: []const u8, skip: ?u32) Error!void {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            const key_count = parent.partition.key_count;
+            switch (bound.bound) {
+                .default => for (slots[0..count]) |slot| {
+                    const sibling = &context.tables[slot];
+                    if (sibling.parent != parent.oid or sibling.partition.bound != .default or skip == sibling.oid) continue;
+                    return failAt(context, error.InvalidObjectDefinition, spec.start).message("partition \"{s}\" conflicts with existing default partition \"{s}\"", .{ name, sibling.name.slice() }).raise();
+                },
+                .list => {
+                    for (0..bound.count) |position| {
+                        const cell = bound.value(position);
+                        for (slots[0..count]) |slot| {
+                            const sibling = &context.tables[slot];
+                            if (sibling.parent != parent.oid or sibling.partition.bound != .list or skip == sibling.oid) continue;
+                            if (S.partitionContains(&sibling.partition, (&cell)[0..1], null)) {
+                                // The written value the bound kept at this position.
+                                const at = if (position < spec.count) spec.starts[position] else spec.start;
+                                return failAt(context, error.InvalidObjectDefinition, at).message("partition \"{s}\" would overlap partition \"{s}\"", .{ name, sibling.name.slice() }).raise();
+                            }
+                        }
+                    }
+                },
+                .range => {
+                    const n = key_count;
+                    var mine: [2 * S.partition_keys]V.Cell = undefined;
+                    _ = bound.values(mine[0 .. 2 * n]);
+                    var upper_hit: ?usize = null;
+                    var upper_lower: [S.partition_keys]V.Cell = undefined;
+                    for (slots[0..count]) |slot| {
+                        const sibling = &context.tables[slot];
+                        if (sibling.parent != parent.oid or sibling.partition.bound != .range or skip == sibling.oid) continue;
+                        var theirs: [2 * S.partition_keys]V.Cell = undefined;
+                        _ = sibling.partition.values(theirs[0 .. 2 * n]);
+                        const sk = &sibling.partition.kinds;
+                        // The new lower bound inside the sibling: overlap at FROM.
+                        const lower_vs_lower = S.PartitionBounds.rangeBoundCompare(theirs[0..n], sk[0..n], true, mine[0..n], bound.kinds[0..n], true);
+                        const lower_vs_upper = S.PartitionBounds.rangeBoundCompare(mine[0..n], bound.kinds[0..n], true, theirs[n .. 2 * n], sk[n .. 2 * n], false);
+                        if (lower_vs_lower <= 0 and lower_vs_upper < 0)
+                            return failAt(context, error.InvalidObjectDefinition, spec.starts[0]).message("partition \"{s}\" would overlap partition \"{s}\"", .{ name, sibling.name.slice() }).raise();
+                        // The sibling starts after the new lower bound but
+                        // before the new upper bound: overlap at TO (the
+                        // nearest such sibling).
+                        if (lower_vs_lower > 0 and S.PartitionBounds.rangeBoundCompare(theirs[0..n], sk[0..n], true, mine[n .. 2 * n], bound.kinds[n .. 2 * n], false) < 0) {
+                            if (upper_hit == null or S.PartitionBounds.rangeBoundCompare(theirs[0..n], sk[0..n], true, upper_lower[0..n], context.tables[upper_hit.?].partition.kinds[0..n], true) < 0) {
+                                upper_hit = slot;
+                                @memcpy(upper_lower[0..n], theirs[0..n]);
+                            }
+                        }
+                    }
+                    if (upper_hit) |slot| return failAt(context, error.InvalidObjectDefinition, spec.starts[n]).message("partition \"{s}\" would overlap partition \"{s}\"", .{ name, context.tables[slot].name.slice() }).raise();
+                },
+                .hash => {
+                    // Moduli must divide one another; remainders must not meet.
+                    var smaller: ?usize = null;
+                    var larger: ?usize = null;
+                    for (slots[0..count]) |slot| {
+                        const sibling = &context.tables[slot];
+                        if (sibling.parent != parent.oid or sibling.partition.bound != .hash or skip == sibling.oid) continue;
+                        const m = sibling.partition.modulus;
+                        if (m <= bound.modulus) {
+                            if (smaller == null or m > context.tables[smaller.?].partition.modulus) smaller = slot;
+                        } else if (larger == null or m < context.tables[larger.?].partition.modulus) larger = slot;
+                    }
+                    if (smaller) |slot| {
+                        const m = context.tables[slot].partition.modulus;
+                        if (bound.modulus % m != 0) return fail(context, error.InvalidObjectDefinition).message("every hash partition modulus must be a factor of the next larger modulus", .{})
+                            .detail("The new modulus {d} is not divisible by {d}, the modulus of existing partition \"{s}\".", .{ bound.modulus, m, context.tables[slot].name.slice() }).raise();
+                    }
+                    if (larger) |slot| {
+                        const m = context.tables[slot].partition.modulus;
+                        if (m % bound.modulus != 0) return fail(context, error.InvalidObjectDefinition).message("every hash partition modulus must be a factor of the next larger modulus", .{})
+                            .detail("The new modulus {d} is not a factor of {d}, the modulus of existing partition \"{s}\".", .{ bound.modulus, m, context.tables[slot].name.slice() }).raise();
+                    }
+                    for (slots[0..count]) |slot| {
+                        const sibling = &context.tables[slot];
+                        if (sibling.parent != parent.oid or sibling.partition.bound != .hash or skip == sibling.oid) continue;
+                        const low = @min(sibling.partition.modulus, bound.modulus);
+                        if (sibling.partition.remainder % low == bound.remainder % low)
+                            return failAt(context, error.InvalidObjectDefinition, spec.start).message("partition \"{s}\" would overlap partition \"{s}\"", .{ name, sibling.name.slice() }).raise();
+                    }
+                },
+                .none => {},
+            }
+        }
+
+        /// Whether column `column` of a partitioned table is in its
+        /// partition key, directly or read by a key expression.
+        fn partitionKeyUses(context: *const Context, entry: *const S.Table, column: usize) bool {
+            if (entry.partition.strategy == .none or column >= entry.column_count) return false;
+            if (entry.partition.keyHasColumn(column)) return true;
+            var parts = std_split(entry.partition.expressions.slice());
+            while (parts.next()) |part| {
+                const seen = textColumns(context, part, entry.columns[0..entry.column_count]) catch continue;
+                if (seen[column]) return true;
+            }
+            return false;
+        }
+
+        /// A partitioned table's PRIMARY KEY / UNIQUE constraints must
+        /// include every partition key column (DefineIndex); the single
+        /// column primary key flag counts as one; an exclusion constraint
+        /// compares them with `=`.
+        fn partitionedConstraints(context: *const Context, table_name: []const u8, columns: []const V.Column, constraints: []const S.Constraint, partition: *const S.Partition) Error!void {
+            for (columns, 0..) |*column, position| if (column.primary_key) {
+                const single = [_]S.ColumnNumber{@intCast(position)};
+                try partitionedKeyCovers(context, table_name, "PRIMARY KEY", columns, &single, partition);
+            };
+            for (constraints) |*constraint| switch (constraint.kind) {
+                .primary => try partitionedKeyCovers(context, table_name, "PRIMARY KEY", columns, constraint.keyColumns(), partition),
+                .unique => try partitionedKeyCovers(context, table_name, "UNIQUE", columns, constraint.keyColumns(), partition),
+                // Each partition key column must be compared with `=`
+                // (DefineIndex), as a WITHOUT OVERLAPS key's leading columns are.
+                .exclusion => {
+                    const kind: []const u8 = switch (constraint.period) {
+                        'p' => "PRIMARY KEY",
+                        'u' => "UNIQUE",
+                        else => "EXCLUDE",
+                    };
+                    for (partition.keyColumns()) |key| if (key != S.expression_key) for (constraint.keyColumns(), 0..) |column, position| {
+                        if (column == key and constraint.operators[position] != .equal)
+                            return fail(context, error.UnsupportedStatement).message("cannot match partition key to index on column \"{s}\" using non-equal operator \"&&\"", .{columns[key].name.slice()}).raise();
+                    };
+                    try partitionedKeyCovers(context, table_name, kind, columns, constraint.keyColumns(), partition);
+                },
+                .check, .foreign => {},
+            };
+        }
+
+        fn partitionedKeyCovers(context: *const Context, table_name: []const u8, kind: []const u8, columns: []const V.Column, keys: []const S.ColumnNumber, partition: *const S.Partition) Error!void {
+            for (partition.keyColumns()) |key| {
+                if (key == S.expression_key) return fail(context, error.UnsupportedStatement).message("unsupported {s} constraint with partition key definition", .{kind})
+                    .detail("{s} constraints cannot be used when partition keys include expressions.", .{kind}).raise();
+            }
+            for (partition.keyColumns()) |key| {
+                var covered = false;
+                for (keys) |column| covered = covered or column == key;
+                if (!covered) return fail(context, error.UnsupportedStatement).message("unique constraint on partitioned table must include all partitioning columns", .{})
+                    .detail("{s} constraint on table \"{s}\" lacks column \"{s}\" which is part of the partition key.", .{ kind, table_name, columns[key].name.slice() }).raise();
+            }
         }
 
         /// The identity ALTER TABLE of a table (facade-built rewrites such as
@@ -20880,7 +22273,9 @@ pub fn Binder(comptime config: types.Config) type {
                 const only_item = item.only;
                 const index: types.TableSlot(config) = @intCast(try resolveRelationTable(context, reference));
                 // A partitioned table holds no rows: ONLY is 42809.
-                if (only_item and context.tables[index].relkind == 'p') return error.WrongObjectType;
+                if (only_item and context.tables[index].relkind == 'p')
+                    return fail(context, error.WrongObjectType).message("cannot truncate only a partitioned table", .{})
+                        .hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly.", .{}).raise();
                 for (out.tables[0..out.count], 0..) |previous, position| {
                     if (previous == index) {
                         only[position] = only[position] and only_item;
@@ -20899,22 +22294,6 @@ pub fn Binder(comptime config: types.Config) type {
                 var next = position + 1;
                 defer position = next;
                 const oid = context.tables[out.tables[position]].oid;
-                // CASCADE: every table with a foreign key to a truncated
-                // table (itself, not its children, as PostgreSQL).
-                if (truncate.cascade) for (slots[0..count]) |slot| {
-                    const other = &context.tables[slot];
-                    var references = false;
-                    for (other.constraints[0..other.constraint_count]) |*constraint| references = references or (constraint.kind == .foreign and constraint.ref_oid == oid);
-                    if (!references) continue;
-                    for (out.tables[0..out.count]) |previous| {
-                        if (previous == slot) break;
-                    } else {
-                        if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
-                        out.tables[out.count] = @intCast(slot);
-                        only[out.count] = true;
-                        out.count += 1;
-                    }
-                };
                 if (only[position]) continue;
                 for (slots[0..count]) |slot| {
                     if (!S.inheritsFrom(&context.tables[slot], oid)) continue;
@@ -20935,7 +22314,85 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
             }
+            // CASCADE (ExecuteTruncate): rounds of the tables with a
+            // foreign key to a listed one, each round in OID order, each
+            // named in a NOTICE; a partitioned one brings its partitions.
+            if (truncate.cascade) while (true) {
+                var round: [config.tables]usize = undefined;
+                var found: usize = 0;
+                for (slots[0..count]) |slot| {
+                    const other = &context.tables[slot];
+                    if (truncateListed(&out, slot)) continue;
+                    var references = false;
+                    for (other.constraints[0..other.constraint_count]) |*constraint| {
+                        if (constraint.kind != .foreign) continue;
+                        for (out.tables[0..out.count]) |listed| references = references or foreignKeyReaches(context, listed, constraint.ref_oid);
+                    }
+                    if (!references) continue;
+                    var at = found;
+                    while (at > 0 and context.tables[round[at - 1]].oid > other.oid) : (at -= 1) round[at] = round[at - 1];
+                    round[at] = slot;
+                    found += 1;
+                }
+                if (found == 0) break;
+                for (round[0..found]) |slot| {
+                    skipNotice(context, "00000", "truncate cascades to table \"{s}\"", .{context.tables[slot].name.slice()});
+                    if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
+                    out.tables[out.count] = @intCast(slot);
+                    out.count += 1;
+                    // A partitioned table's partitions carry its foreign
+                    // key (cloned): the same round finds them; any without
+                    // follow it.
+                    if (context.tables[slot].relkind != 'p') continue;
+                    var members: [config.tables]usize = undefined;
+                    for (try familyOf(context, slot, slots[0..count], &members)) |partition_slot| {
+                        if (truncateListed(&out, partition_slot) or std.mem.indexOfScalar(usize, round[0..found], partition_slot) != null) continue;
+                        if (out.count == out.tables.len) return over(context, .tables, error.TableCapacity);
+                        out.tables[out.count] = @intCast(partition_slot);
+                        out.count += 1;
+                    }
+                }
+            };
             return out;
+        }
+
+        /// A foreign key to `ref_oid` reaches listed table slot `listed`
+        /// when it names it or a partitioned ancestor of it (CloneFkReferenced
+        /// gives every partition the constraint).
+        fn foreignKeyReaches(context: *const Context, listed: usize, ref_oid: u32) bool {
+            var current = listed;
+            for (0..config.tables) |_| {
+                const table = &context.tables[current];
+                if (table.oid == ref_oid) return true;
+                if (table.parent == 0 or table.partition.bound == .none) return false;
+                current = visibleOid(context, table.parent) orelse return false;
+            }
+            return false;
+        }
+
+        fn truncateListed(out: *const Truncate, slot: usize) bool {
+            for (out.tables[0..out.count]) |listed| if (listed == slot) return true;
+            return false;
+        }
+
+        /// The partitions (all levels) of partitioned table `slot`.
+        fn familyOf(context: *const Context, slot: usize, slots: []const usize, out: *[config.tables]usize) Error![]const usize {
+            var count: usize = 0;
+            var at: usize = 0;
+            var current = slot;
+            while (true) {
+                const oid = context.tables[current].oid;
+                for (slots) |candidate| {
+                    if (context.tables[candidate].parent != oid) continue;
+                    if (count == out.len) return error.TableCapacity;
+                    out[count] = candidate;
+                    count += 1;
+                }
+                if (at == count) break;
+                current = out[at];
+                at += 1;
+            }
+            return out[0..count];
         }
 
         /// COPY's target: field p fills column mapping[p]; every other

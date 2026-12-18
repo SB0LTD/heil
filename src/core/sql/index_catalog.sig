@@ -29,7 +29,11 @@ pub fn btreeClass(data_type: types.DataType) u32 {
         .varchar => 3126,
         .name => 10028,
         .integer32 => 1978,
-        else => index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0,
+        // btree range_ops / multirange_ops (anyrange, anymultirange).
+        else => if (types.isRange(types.typeOfData(data_type))) 10076 else switch (types.typeOfData(data_type)) {
+            .int4multirange, .int8multirange, .nummultirange, .datemultirange, .tsmultirange, .tstzmultirange => 10080,
+            else => index_operator_catalog.lookupDefaultBtreeOid(data_type) orelse 0,
+        },
     };
 }
 

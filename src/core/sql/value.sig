@@ -180,6 +180,9 @@ pub const DomainHook = struct {
     /// when it has no such label, 55P04 for a label this transaction added
     /// to an older type).
     enum_key: *const fn (ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64,
+    /// The sort keys of enum type `type_oid`, ascending, into `out`
+    /// (enum_first / enum_last / enum_range); their count.
+    enum_keys: ?*const fn (ptr: *anyopaque, type_oid: u32, out: []u64) Error!usize = null,
 };
 
 /// A value becoming a value of user type `oid` (a domain or a domain's
@@ -246,6 +249,16 @@ pub const SequenceHook = struct {
     trigger_definition: ?*const fn (ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize = null,
     rule_definition: ?*const fn (ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize = null,
     partition_ancestors: ?*const fn (ptr: *anyopaque, oid: u32, out: []u32) Error!usize = null,
+    /// pg_get_partition_constraintdef (round 2 partitioning lane).
+    partition_constraint_definition: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
+    /// satisfies_hash_partition (round 2 partitioning lane): whether key
+    /// values `keys` (a pointer to `key_types.len` cells of the caller's
+    /// Values; argument types `key_types`, all the VARIADIC array's
+    /// element type when `variadic`) hash to `remainder` under `modulus`
+    /// for hash-partitioned table `oid`.
+    hash_partition_satisfies: ?*const fn (ptr: *anyopaque, oid: u32, modulus: i64, remainder: i64, keys: *const anyopaque, key_types: []const ast.Type, variadic: bool) Error!bool = null,
+    /// pg_partition_tree: the relation and its partitions, breadth first.
+    partition_tree: ?*const fn (ptr: *anyopaque, oid: u32, out: []PartitionTreeRow) Error!usize = null,
     namespace_lookup: ?*const fn (ptr: *anyopaque, name: []const u8, strict: bool) Error!?u32 = null,
     namespace_name: ?*const fn (ptr: *anyopaque, oid: u32, out: []u8) Error!?usize = null,
     /// regprocedurein / to_regprocedure and regprocedureout (B11 wave 6).
@@ -2811,3 +2824,7 @@ pub fn Io(comptime config: types.Config) type {
         }
     };
 }
+
+/// One pg_partition_tree row (round 2 partitioning lane): relid,
+/// parentrelid (0: NULL), isleaf, level.
+pub const PartitionTreeRow = struct { relid: u32, parent: u32, leaf: bool, level: u32 };

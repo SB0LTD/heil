@@ -21,6 +21,7 @@
 //!
 //! `legacy_alpha` first runs the frozen alpha recognizer (alpha.sig) so kind
 //! 1/2 replay accepts exactly the alpha grammar; it must never grow.
+const std = @import("std");
 const types = @import("types.sig");
 const lexer = @import("lexer.sig");
 const ast = @import("ast.sig");
@@ -75,6 +76,13 @@ pub fn Parser(comptime config: types.Config) type {
         /// Parsing a b_expr (DEFAULT, a BETWEEN lower bound): COLLATE ends
         /// it instead of applying; every nested expression() is an a_expr.
         b_expr: bool = false,
+        /// The table a CREATE TABLE / ALTER TABLE defines columns of (the
+        /// column-definition messages name it).
+        table_ident: ast.Ident = .{},
+        /// CREATE UNLOGGED: the TABLE that follows is unlogged.
+        unlogged_prefix: bool = false,
+        /// Parsing PARTITION OF column options: no type follows the name.
+        typed_column: bool = false,
 
         /// Parses exactly one statement. The pool is reset first.
         pub fn parse(source: []const u8, pool: *Ast.Pool, mode: Mode) Error!Ast.Statement {
@@ -104,7 +112,7 @@ pub fn Parser(comptime config: types.Config) type {
         /// token being scanned when the tokenizer failed, else the current
         /// token (gram.y reports the lookahead token).
         fn noteSyntax(self: *Self, err: Error) Error {
-            if (err != error.Syntax or self.source.len == 0) return err;
+            if (err != error.Syntax or self.source.len == 0 or self.pool.syntax_kind == .message) return err;
             const pool = self.pool;
             const failure = self.tokens.failure;
             if (failure != .none) {
@@ -461,6 +469,33 @@ pub fn Parser(comptime config: types.Config) type {
 
         /// A capacity refusal, with the limit that was met recorded for
         /// the message that names it and its option (types.Limit).
+        /// A 42601 with PostgreSQL's own text at byte `at` of the statement
+        /// (gram.y and transformColumnDefinition messages).
+        fn syntaxMessage(self: *Self, at: usize, comptime format: []const u8, args: anytype) Error {
+            const pool = self.pool;
+            var writer: std.Io.Writer = .fixed(&pool.parse_message);
+            writer.print(format, args) catch {};
+            pool.parse_message_len = @intCast(writer.end);
+            pool.syntax_kind = .message;
+            pool.syntax_start = at;
+            pool.syntax_end = at;
+            pool.parse_message_positioned = true;
+            return error.Syntax;
+        }
+
+        /// syntaxMessage without a statement position (parse analysis
+        /// raising it where PostgreSQL has no location).
+        fn plainSyntaxMessage(self: *Self, comptime format: []const u8, args: anytype) Error {
+            const err = self.syntaxMessage(0, format, args);
+            self.pool.parse_message_positioned = false;
+            return err;
+        }
+
+        /// Statement offset of the current token (its delimiters included).
+        fn here(self: *const Self) usize {
+            return self.current.start - self.current.prefix;
+        }
+
         fn over(self: *Self, limit: types.Limit, err: Error) Error {
             self.pool.limit = limit;
             self.pool.limit_error = err;
@@ -864,6 +899,9 @@ pub fn Parser(comptime config: types.Config) type {
             default: ?ast.Span = null,
             constraints: [ast.domain_constraints]DomainConstraintAt = undefined,
             count: usize = 0,
+            /// Statement offset of the base type's name (DefineDomain's
+            /// error positions).
+            type_at: usize = 0,
         };
 
         /// CREATE DOMAIN's body spanning source[start..end] (the catalog
@@ -874,6 +912,7 @@ pub fn Parser(comptime config: types.Config) type {
             try self.advance();
             var out: DomainAt = .{};
             _ = try self.takeWord("AS");
+            out.type_at = self.tokenStart();
             if (typeWord(self.current) or try self.catalogTypeAhead()) {
                 out.spec = try self.typeName();
                 // regclass and the other OID aliases stay outside domains.
@@ -885,8 +924,12 @@ pub fn Parser(comptime config: types.Config) type {
                 if (self.isSymbol(.lparen)) return error.Syntax;
                 out.user_array = try self.userArraySuffix();
             }
+            // DefineDomain's NULL / NOT NULL bookkeeping (42601 messages).
+            var null_defined = false;
+            var not_null = false;
             while (self.current.kind != .end) {
                 var name: ?ast.Ident = null;
+                const constraint_at = self.tokenStart();
                 if (try self.takeWord("CONSTRAINT")) name = try self.identifier();
                 if (name == null and try self.takeRaw("collate")) {
                     // PostgreSQL: multiple COLLATE clauses (42601).
@@ -896,9 +939,10 @@ pub fn Parser(comptime config: types.Config) type {
                     out.collation = value;
                     continue;
                 }
-                if (try self.takeWord("DEFAULT")) {
+                if (self.isWord("DEFAULT")) {
                     // PostgreSQL: multiple default expressions (42601).
-                    if (out.default != null) return error.Syntax;
+                    if (out.default != null) return self.syntaxMessage(constraint_at, "multiple default expressions", .{});
+                    try self.advance();
                     const first = self.tokenStart();
                     self.b_expr = true;
                     defer self.b_expr = false;
@@ -910,16 +954,36 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeWord("NOT")) {
                     try self.expectWord("NULL");
                     constraint.kind = .not_null;
+                    if (null_defined and !not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
+                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
+                        return self.syntaxMessage(constraint_at, "not-null constraints for domains cannot be marked NO INHERIT", .{});
+                    null_defined = true;
+                    not_null = true;
                 } else if (try self.takeWord("NULL")) {
                     constraint.kind = .nullable;
+                    if (null_defined and not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
+                    null_defined = true;
                 } else if (try self.takeRaw("check")) {
                     try self.expectSymbol(.lparen);
                     const first = self.tokenStart();
                     _ = try self.expression();
                     constraint.expression = try self.storedSpan(first);
                     try self.expectSymbol(.rparen);
-                    // PostgreSQL: NO INHERIT on a domain CHECK is 42P17.
-                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) return error.InvalidObjectDefinition;
+                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
+                        return self.syntaxMessage(constraint_at, "check constraints for domains cannot be marked NO INHERIT", .{});
+                    // DEFERRABLE / INITIALLY ...: at the attribute.
+                    if (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))
+                        return self.syntaxMessage(self.tokenStart(), "specifying constraint deferrability not supported for domains", .{});
+                } else if (self.rawWord("unique")) {
+                    return self.syntaxMessage(constraint_at, "unique constraints not possible for domains", .{});
+                } else if (self.rawWord("primary")) {
+                    return self.syntaxMessage(constraint_at, "primary key constraints not possible for domains", .{});
+                } else if (self.rawWord("references") or self.rawWord("foreign")) {
+                    return self.syntaxMessage(constraint_at, "foreign key constraints not possible for domains", .{});
+                } else if (self.rawWord("exclude")) {
+                    return self.syntaxMessage(constraint_at, "exclusion constraints not possible for domains", .{});
+                } else if (self.rawWord("generated")) {
+                    return self.syntaxMessage(constraint_at, "specifying GENERATED not supported for domains", .{});
                 } else return error.Syntax;
                 if (out.count == out.constraints.len) return self.overList("constraints in one CREATE DOMAIN", out.constraints.len, error.StatementTooComplex);
                 out.constraints[out.count] = constraint;
@@ -956,15 +1020,17 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (try self.takeRaw("session_user")) {
                             out.owner_special = 2;
                         } else out.owner = try self.identifier();
-                        // Without a name the schema is named after a named role.
-                        if (!out.named) out.name = out.owner orelse return error.UnsupportedStatement;
+                        // Without a name the schema is named after the role
+                        // (CURRENT_ROLE / SESSION_USER: resolved when bound).
+                        if (!out.named) if (out.owner) |owner| {
+                            out.name = owner;
+                        };
                     } else if (!out.named) return error.Syntax;
                     // Schema elements (ddl-alter, wave 5): CREATE TABLE /
                     // VIEW / INDEX / SEQUENCE / TRIGGER and GRANT, split and
                     // run by the engine. IF NOT EXISTS cannot have them (0A000).
                     if (self.current.kind != .end and !self.isSymbol(.semicolon)) {
                         if (!self.isWord("CREATE") and !self.rawWord("grant")) return error.Syntax;
-                        if (out.if_not_exists) return error.UnsupportedStatement;
                         const start = self.tokenStart();
                         var end = start;
                         while (self.current.kind != .end and !self.isSymbol(.semicolon)) {
@@ -1161,7 +1227,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeRaw("index")) return .{ .create_index = try self.createIndex(false) };
             const prefix = try self.temporaryPrefix();
             const temporary = prefix != .none;
-            if (!temporary) _ = try self.takeRaw("unlogged");
+            if (!temporary) self.unlogged_prefix = try self.takeRaw("unlogged");
             if (try self.takeRaw("materialized")) {
                 if (temporary or !try self.takeRaw("view")) return error.Syntax;
                 return .{ .create_view = try self.createView(true) };
@@ -1224,7 +1290,7 @@ pub fn Parser(comptime config: types.Config) type {
             if (!self.isWord("ON")) out.name = try self.identifier();
             if (out.if_not_exists and out.name == null) return error.Syntax;
             try self.expectWord("ON");
-            _ = try self.takeWord("ONLY");
+            out.only = try self.takeWord("ONLY");
             out.table = try self.qualifiedName();
             if (try self.takeWord("USING")) {
                 // btree (the default), hash, and the catalog-only gin,
@@ -1613,14 +1679,14 @@ pub fn Parser(comptime config: types.Config) type {
             var out: Ast.AlterTable = .{ .if_exists = try self.ifExists() };
             out.only = try self.takeWord("ONLY");
             out.table = try self.qualifiedName();
+            self.table_ident = out.table.name;
             _ = try self.takeSymbol(.star);
             // ATTACH / DETACH PARTITION stand alone (gram.y partition_cmd).
             if (self.mode == .standard and try self.takeRaw("attach")) {
                 if (!try self.takeRaw("partition")) return error.Syntax;
                 const table = try self.qualifiedName();
-                var bound: Ast.PartitionBound = .{};
-                try self.partitionBound(&bound);
-                try self.pushAction(&out, .{ .attach_partition = .{ .table = table, .bound = bound } });
+                try self.partitionBound(&out.attach_bound);
+                try self.pushAction(&out, .{ .attach_partition = .{ .table = table } });
                 try self.finish();
                 return out;
             }
@@ -1629,9 +1695,9 @@ pub fn Parser(comptime config: types.Config) type {
                 const table = try self.qualifiedName();
                 const concurrently = try self.takeRaw("concurrently");
                 // FINALIZE completes an interrupted concurrent detach, which
-                // never remains pending here.
-                if (self.rawWord("finalize")) return error.UnsupportedStatement;
-                try self.pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently } });
+                // never remains pending here: it detaches like a plain one.
+                const finalize = !concurrently and try self.takeRaw("finalize");
+                try self.pushAction(&out, .{ .detach_partition = .{ .table = table, .concurrently = concurrently, .finalize = finalize } });
                 try self.finish();
                 return out;
             }
@@ -1680,52 +1746,104 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.advance();
                     try self.advance();
                     const constraint = try self.identifier();
-                    // [NO] INHERIT (a NOT NULL constraint).
-                    if (try self.takeRaw("inherit")) {
-                        try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = true } });
-                        if (!try self.takeSymbol(.comma)) break;
-                        continue;
-                    }
-                    if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
-                        try self.advance();
-                        try self.advance();
-                        try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = false } });
-                        if (!try self.takeSymbol(.comma)) break;
-                        continue;
-                    }
-                    // [[NOT] DEFERRABLE] [INITIALLY {DEFERRED | IMMEDIATE}] (ddl-alter, wave 5).
+                    // gram.y's ConstraintAttributeSpec: [NOT] DEFERRABLE,
+                    // INITIALLY {DEFERRED | IMMEDIATE}, [NOT] ENFORCED and
+                    // [NO] INHERIT in any order (processCASbits' checks).
                     var deferral: Ast.AlterAction = .{ .alter_deferrable = .{ .name = constraint } };
                     const timing = &deferral.alter_deferrable;
-                    if (try self.takeRaw("deferrable")) {
-                        timing.deferrable = 2;
-                    } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")) {
-                        try self.advance();
-                        try self.advance();
-                        timing.deferrable = 1;
-                    }
-                    if (try self.takeRaw("initially")) {
-                        if (try self.takeRaw("deferred")) {
-                            timing.deferred = 2;
-                        } else if (try self.takeRaw("immediate")) {
-                            timing.deferred = 1;
-                        } else return error.Syntax;
-                    }
-                    if (timing.deferrable != 0 or timing.deferred != 0) {
-                        try self.pushAction(&out, deferral);
-                    } else {
-                        const enforced = if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) blk: {
+                    var enforced: ?bool = null;
+                    var inherit: ?bool = null;
+                    while (true) {
+                        const at = self.here();
+                        if (try self.takeRaw("deferrable")) {
+                            if (timing.deferrable == 1) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            timing.deferrable = 2;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")) {
                             try self.advance();
                             try self.advance();
-                            break :blk false;
-                        } else if (try self.takeRaw("enforced")) true else return error.UnsupportedStatement;
-                        try self.pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = enforced } });
+                            if (timing.deferrable == 2) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            if (timing.deferred == 2) return self.syntaxMessage(at, "constraint declared INITIALLY DEFERRED must be DEFERRABLE", .{});
+                            timing.deferrable = 1;
+                        } else if (try self.takeRaw("initially")) {
+                            const deferred: u8 = if (try self.takeRaw("deferred")) 2 else if (try self.takeRaw("immediate")) 1 else return error.Syntax;
+                            if (timing.deferred != 0 and timing.deferred != deferred) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            if (deferred == 2 and timing.deferrable == 1) return self.syntaxMessage(at, "constraint declared INITIALLY DEFERRED must be DEFERRABLE", .{});
+                            timing.deferred = deferred;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+                            try self.advance();
+                            try self.advance();
+                            if (enforced == true) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            enforced = false;
+                        } else if (try self.takeRaw("enforced")) {
+                            if (enforced == false) return self.syntaxMessage(at, "conflicting constraint properties", .{});
+                            enforced = true;
+                        } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "valid")) {
+                            return self.syntaxMessage(at, "constraints cannot be altered to be NOT VALID", .{});
+                        } else if (try self.takeRaw("inherit")) {
+                            inherit = true;
+                        } else if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
+                            try self.advance();
+                            try self.advance();
+                            inherit = false;
+                        } else break;
                     }
+                    if (timing.deferrable == 0 and timing.deferred == 0 and enforced == null and inherit == null) return error.Syntax;
+                    if (enforced) |value| try self.pushAction(&out, .{ .alter_enforced = .{ .name = constraint, .enforced = value } });
+                    if (timing.deferrable != 0 or timing.deferred != 0) try self.pushAction(&out, deferral);
+                    if (inherit) |value| try self.pushAction(&out, .{ .alter_inherit = .{ .name = constraint, .inherit = value } });
                 } else if (self.mode == .standard and try self.takeRaw("inherit")) {
                     try self.pushAction(&out, .{ .inherit = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.tokens.dialect == .postgres and try self.takeRaw("of")) {
+                    try self.pushAction(&out, .{ .of_type = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.tokens.dialect == .postgres and self.isWord("NOT") and wordIs(self.source, try self.peek(), "of")) {
+                    try self.advance();
+                    try self.advance();
+                    try self.pushAction(&out, .{ .not_of = {} });
                 } else if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
                     try self.advance();
                     try self.advance();
                     try self.pushAction(&out, .{ .no_inherit = try self.qualifiedName() });
+                } else if (self.mode == .standard and self.isWord("SET")) {
+                    // SET LOGGED | UNLOGGED | (options) | WITHOUT CLUSTER |
+                    // WITHOUT OIDS (tableddl lane).
+                    try self.advance();
+                    if (try self.takeRaw("logged")) {
+                        try self.pushAction(&out, .{ .set_persistence = false });
+                    } else if (try self.takeRaw("unlogged")) {
+                        try self.pushAction(&out, .{ .set_persistence = true });
+                    } else if (self.isSymbol(.lparen)) {
+                        const first = out.option_count;
+                        try self.relOptionList(&out.options, &out.option_count, true);
+                        try self.pushAction(&out, .{ .table_options = .{ .reset = false, .first = first, .count = out.option_count - first } });
+                    } else if (try self.takeRaw("without")) {
+                        if (try self.takeRaw("cluster")) {
+                            try self.pushAction(&out, .without_cluster);
+                        } else if (try self.takeRaw("oids")) {
+                            try self.pushAction(&out, .without_oids);
+                        } else return error.Syntax;
+                    } else return error.Syntax;
+                } else if (self.mode == .standard and self.rawWord("reset") and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
+                    try self.advance();
+                    const first = out.option_count;
+                    try self.relOptionList(&out.options, &out.option_count, false);
+                    try self.pushAction(&out, .{ .table_options = .{ .reset = true, .first = first, .count = out.option_count - first } });
+                } else if (self.mode == .standard and self.rawWord("cluster") and (try self.peek()).isWord("ON")) {
+                    try self.advance();
+                    try self.advance();
+                    try self.pushAction(&out, .{ .cluster_on = try self.identifier() });
+                } else if (self.mode == .standard and self.rawWord("replica") and wordIs(self.source, try self.peek(), "identity")) {
+                    try self.advance();
+                    try self.advance();
+                    if (try self.takeWord("DEFAULT")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'd' } });
+                    } else if (try self.takeRaw("full")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'f' } });
+                    } else if (try self.takeRaw("nothing")) {
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'n' } });
+                    } else if (try self.takeWord("USING")) {
+                        if (!try self.takeRaw("index")) return error.Syntax;
+                        try self.pushAction(&out, .{ .replica_identity = .{ .kind = 'i', .index = try self.identifier() } });
+                    } else return error.Syntax;
                 } else if (self.mode == .standard and try self.takeRaw("validate")) {
                     try self.expectWord("CONSTRAINT");
                     try self.pushAction(&out, .{ .validate_constraint = try self.identifier() });
@@ -1770,15 +1888,20 @@ pub fn Parser(comptime config: types.Config) type {
                             try self.expectSymbol(.rparen);
                         }
                         try self.pushAction(&out, action);
+                    } else if (self.mode == .standard and self.isWord("SET") and self.identityOptionAhead(try self.peek())) {
+                        try self.identityOptionList(&out, name);
+                    } else if (self.mode == .standard and self.isWord("SET") and wordIs(self.source, try self.peek(), "expression")) {
+                        try self.advance();
+                        try self.advance();
+                        try self.expectWord("AS");
+                        try self.expectSymbol(.lparen);
+                        const start = self.tokenStart();
+                        _ = try self.expression();
+                        const span = try self.storedSpan(start);
+                        try self.expectSymbol(.rparen);
+                        try self.pushAction(&out, .{ .set_expression = .{ .column = name, .expression = span } });
                     } else if (try self.takeWord("SET")) {
-                        if (self.mode == .standard and try self.takeWord("GENERATED")) {
-                            const always = try self.takeWord("ALWAYS");
-                            if (!always) {
-                                try self.expectWord("BY");
-                                try self.expectWord("DEFAULT");
-                            }
-                            try self.pushAction(&out, .{ .set_generated = .{ .column = name, .always = always } });
-                        } else if (try self.takeWord("DEFAULT")) {
+                        if (try self.takeWord("DEFAULT")) {
                             const start = self.tokenStart();
                             _ = try self.expression();
                             try self.pushAction(&out, .{ .set_default = .{ .column = name, .expression = try self.storedSpan(start) } });
@@ -1791,12 +1914,14 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (self.mode == .standard and self.tokens.dialect == .postgres and (self.rawWord("statistics") or self.rawWord("storage") or self.rawWord("compression"))) {
                             try self.pushAction(&out, try self.columnOption(name));
                         } else if (self.isSymbol(.lparen)) {
-                            try self.legacyAttributeOptions(false);
-                            try self.pushAction(&out, .{ .legacy_attribute_options = name });
+                            const first = out.option_count;
+                            try self.relOptionList(&out.options, &out.option_count, true);
+                            try self.pushAction(&out, .{ .column_settings = .{ .column = name, .reset = false, .first = first, .count = out.option_count - first } });
                         } else return error.UnsupportedStatement;
                     } else if (try self.takeRaw("reset")) {
-                        try self.legacyAttributeOptions(true);
-                        try self.pushAction(&out, .{ .legacy_attribute_options = name });
+                        const first = out.option_count;
+                        try self.relOptionList(&out.options, &out.option_count, false);
+                        try self.pushAction(&out, .{ .column_settings = .{ .column = name, .reset = true, .first = first, .count = out.option_count - first } });
                     } else if (try self.takeWord("DROP")) {
                         if (try self.takeWord("DEFAULT")) {
                             try self.pushAction(&out, .{ .drop_default = name });
@@ -1808,18 +1933,66 @@ pub fn Parser(comptime config: types.Config) type {
                         } else if (self.mode == .standard and try self.takeRaw("expression")) {
                             try self.pushAction(&out, .{ .drop_expression = .{ .column = name, .if_exists = try self.ifExists() } });
                         } else return error.UnsupportedStatement;
-                    } else if (self.mode == .standard and try self.takeRaw("restart")) {
-                        var value: ?i64 = null;
-                        if (try self.takeWord("WITH") or self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.plus)) {
-                            value = try self.signedInteger();
-                        }
-                        try self.pushAction(&out, .{ .restart_identity = .{ .column = name, .value = value } });
+                    } else if (self.mode == .standard and self.rawWord("restart")) {
+                        try self.identityOptionList(&out, name);
                     } else return error.UnsupportedStatement;
                 } else return error.Syntax;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.finish();
             return out;
+        }
+
+        /// A token after SET that starts an identity column option.
+        fn identityOptionAhead(self: *Self, next: lexer.Token) bool {
+            _ = self;
+            return next.isWord("GENERATED") or next.isWord("INCREMENT") or next.isWord("MINVALUE") or next.isWord("MAXVALUE") or
+                next.isWord("START") or next.isWord("CACHE") or next.isWord("CYCLE") or next.isWord("NO");
+        }
+
+        /// ALTER COLUMN c {SET GENERATED ... | SET sequence_option |
+        /// RESTART [[WITH] n]} ... (PostgreSQL's alter_identity_column_
+        /// option_list; tableddl lane).
+        fn identityOptionList(self: *Self, out: *Ast.AlterTable, name: ast.Ident) Error!void {
+            var options: sequence.Options = .{};
+            var any_option = false;
+            while (true) {
+                if (self.rawWord("restart")) {
+                    try self.advance();
+                    var value: ?i64 = null;
+                    if (try self.takeWord("WITH") or self.current.kind == .integer or self.isSymbol(.minus) or self.isSymbol(.plus)) {
+                        value = try self.signedInteger();
+                    }
+                    try self.pushAction(out, .{ .restart_identity = .{ .column = name, .value = value } });
+                } else if (self.isWord("SET") and self.identityOptionAhead(try self.peek())) {
+                    try self.advance();
+                    if (try self.takeWord("GENERATED")) {
+                        const always = try self.takeWord("ALWAYS");
+                        if (!always) {
+                            try self.expectWord("BY");
+                            try self.expectWord("DEFAULT");
+                        }
+                        try self.pushAction(out, .{ .set_generated = .{ .column = name, .always = always } });
+                    } else {
+                        var one: sequence.Options = .{};
+                        try self.sequenceOptions(&one, null);
+                        if (one.increment) |v| options.increment = v;
+                        if (one.min) |v| options.min = v;
+                        if (one.max) |v| options.max = v;
+                        if (one.no_min) options.no_min = true;
+                        if (one.no_max) options.no_max = true;
+                        if (one.start) |v| options.start = v;
+                        if (one.cache) |v| options.cache = v;
+                        if (one.cycle_set) {
+                            options.cycle_set = true;
+                            options.cycle = one.cycle;
+                        }
+                        if (one.restart) try self.pushAction(out, .{ .restart_identity = .{ .column = name, .value = one.restart_value } });
+                        any_option = true;
+                    }
+                } else break;
+            }
+            if (any_option) try self.pushAction(out, .{ .identity_options = .{ .column = name, .options = options } });
         }
 
         /// After `ALTER [COLUMN] c [SET DATA] TYPE`: the type, an optional
@@ -3344,6 +3517,9 @@ pub fn Parser(comptime config: types.Config) type {
         fn sequenceOwner(self: *Self) Error!Ast.SequenceOwner {
             if (try self.takeRaw("none")) return .{};
             const first = try self.identifier();
+            // A single name other than NONE: "invalid OWNED BY option"
+            // (process_owned_by), raised when the statement binds.
+            if (!self.isSymbol(.dot)) return .{ .table = .{ .name = first }, .invalid = true };
             try self.expectSymbol(.dot);
             const second = try self.identifier();
             return if (try self.takeSymbol(.dot))
@@ -3361,7 +3537,7 @@ pub fn Parser(comptime config: types.Config) type {
         fn createSequence(self: *Self) Error!Ast.CreateSequence {
             const conditional = try self.ifNotExists();
             var out: Ast.CreateSequence = .{ .name = try self.qualifiedName(), .if_not_exists = conditional };
-            try self.sequenceOptions(&out.options, null);
+            try self.sequenceOptions(&out.options, &out.owned_by);
             try self.finish();
             return out;
         }
@@ -3428,7 +3604,21 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.lparen);
             while (true) {
                 if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                // FOREIGN KEY (..., PERIOD column) (PostgreSQL 18).
+                if (out.kind == .foreign and out.columns.len != 0 and self.rawWord("period")) {
+                    try self.advance();
+                    out.period = true;
+                    try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                    break;
+                }
                 try self.pool.pushName(&out.columns, try self.identifier(), 0);
+                // PRIMARY KEY / UNIQUE (..., column WITHOUT OVERLAPS).
+                if ((out.kind == .primary or out.kind == .unique) and self.rawWord("without") and wordIs(self.source, try self.peek(), "overlaps")) {
+                    try self.advance();
+                    try self.advance();
+                    out.without_overlaps = true;
+                    break;
+                }
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
@@ -3447,30 +3637,47 @@ pub fn Parser(comptime config: types.Config) type {
         /// [NOT] ENFORCED and NOT VALID after a constraint, in any order;
         /// enforceability is for CHECK and FOREIGN KEY only (42601).
         fn constraintAttributes(self: *Self, out: *Ast.ConstraintDef) Error!void {
+            var enforced_seen = false;
             while (true) {
+                const at = self.here();
                 if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "valid")) {
                     try self.advance();
                     try self.advance();
                     out.not_valid = true;
                 } else if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+                    if (out.kind != .check and out.kind != .foreign) return self.syntaxMessage(at, "misplaced NOT ENFORCED clause", .{});
+                    if (enforced_seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                    enforced_seen = true;
                     try self.advance();
                     try self.advance();
-                    if (out.kind != .check and out.kind != .foreign) return error.Syntax;
                     out.not_enforced = true;
-                } else if (try self.takeRaw("enforced")) {
-                    if (out.kind != .check and out.kind != .foreign) return error.Syntax;
+                } else if (self.rawWord("enforced")) {
+                    if (out.kind != .check and out.kind != .foreign) return self.syntaxMessage(at, "misplaced ENFORCED clause", .{});
+                    if (enforced_seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                    enforced_seen = true;
+                    try self.advance();
                     out.not_enforced = false;
+                } else if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit") and out.kind == .check) {
+                    try self.advance();
+                    try self.advance();
+                    out.no_inherit = true;
                 } else return;
             }
         }
 
         /// A column constraint's [NOT] ENFORCED.
         fn enforceability(self: *Self, out: *Ast.ConstraintDef) Error!void {
-            if (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+            var seen = false;
+            while (true) {
+                const at = self.here();
+                const not = self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced");
+                if (!not and !self.rawWord("enforced")) return;
+                if (seen) return self.syntaxMessage(at, "multiple ENFORCED/NOT ENFORCED clauses not allowed", .{});
+                seen = true;
+                if (not) try self.advance();
                 try self.advance();
-                try self.advance();
-                out.not_enforced = true;
-            } else _ = try self.takeRaw("enforced");
+                out.not_enforced = not;
+            }
         }
 
         fn tableConstraintBody(self: *Self) Error!?Ast.ConstraintDef {
@@ -3557,7 +3764,8 @@ pub fn Parser(comptime config: types.Config) type {
             if (out.initially_deferred) out.deferrable = true;
         }
 
-        fn foreignAction(self: *Self) Error!Ast.ForeignAction {
+        fn foreignAction(self: *Self, out: *Ast.ConstraintDef, on_delete: bool) Error!Ast.ForeignAction {
+            const at = self.tokenStart();
             if (try self.takeWord("NO")) {
                 if (!try self.takeRaw("action")) return error.Syntax;
                 return .no_action;
@@ -3569,8 +3777,18 @@ pub fn Parser(comptime config: types.Config) type {
                 try self.expectWord("DEFAULT");
                 break :blk .set_default;
             };
-            // SET NULL / SET DEFAULT (column list) is outside the subset.
-            if (self.isSymbol(.lparen)) return error.UnsupportedStatement;
+            // SET NULL / SET DEFAULT (columns) (PostgreSQL 15).
+            if (self.isSymbol(.lparen)) {
+                try self.advance();
+                if (!on_delete) out.update_set_columns_at = at;
+                while (true) {
+                    if (out.set_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    try self.pool.pushName(&out.set_columns, try self.identifier(), 0);
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
+                if (!on_delete) out.set_columns = .{};
+            }
             return action;
         }
 
@@ -3582,6 +3800,13 @@ pub fn Parser(comptime config: types.Config) type {
             if (try self.takeSymbol(.lparen)) {
                 while (true) {
                     if (out.ref_columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    // REFERENCES t (..., PERIOD column) (PostgreSQL 18).
+                    if (out.ref_columns.len != 0 and self.rawWord("period")) {
+                        try self.advance();
+                        out.ref_period = true;
+                        try self.pool.pushName(&out.ref_columns, try self.identifier(), 0);
+                        break;
+                    }
                     try self.pool.pushName(&out.ref_columns, try self.identifier(), 0);
                     if (!try self.takeSymbol(.comma)) break;
                 }
@@ -3592,9 +3817,9 @@ pub fn Parser(comptime config: types.Config) type {
             }
             while (self.isWord("ON")) {
                 try self.advance();
-                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction() else {
+                if (try self.takeWord("DELETE")) out.on_delete = try self.foreignAction(out, true) else {
                     try self.expectWord("UPDATE");
-                    out.on_update = try self.foreignAction();
+                    out.on_update = try self.foreignAction(out, false);
                 }
             }
             try self.deferrability(out);
@@ -3611,7 +3836,14 @@ pub fn Parser(comptime config: types.Config) type {
                 .{ .word = "bigserial", .ty = .int8, .oid = 20 },   .{ .word = "serial8", .ty = .int8, .oid = 20 },
                 .{ .word = "smallserial", .ty = .int2, .oid = 21 }, .{ .word = "serial2", .ty = .int2, .oid = 21 },
             };
-            for (serials) |serial| {
+            if (self.typed_column) {
+                // PARTITION OF column options: `name [WITH OPTIONS] ...`.
+                if (self.isWord("WITH") and wordIs(self.source, try self.peek(), "options")) {
+                    try self.advance();
+                    try self.advance();
+                }
+                column.options_only = true;
+            } else for (serials) |serial| {
                 if (self.mode == .standard and self.current.kind == .word and types.keyword(self.current.raw(self.source), serial.word)) {
                     try self.advance();
                     column.type_name = serial.ty;
@@ -3644,15 +3876,28 @@ pub fn Parser(comptime config: types.Config) type {
                     column.typmod = spec.typmod;
                 }
             }
-            var has_not_null = false;
+            // transformColumnDefinition's clause checks (42601).
+            var saw_nullable = false;
+            var saw_default = false;
+            var saw_identity = false;
+            var saw_generated = false;
+            var column_text: [64]u8 = undefined;
+            var table_text: [64]u8 = undefined;
+            const column_name = identText(self.source, column.name, &column_text) orelse "";
+            const table_name = identText(self.source, self.table_ident, &table_text) orelse "";
             while (true) {
                 var name: ?ast.Ident = null;
-                if (self.mode == .standard and try self.takeWord("CONSTRAINT")) name = try self.identifier();
+                                if (self.mode == .standard and try self.takeWord("CONSTRAINT")) name = try self.identifier();
+                const at = self.here();
                 if (self.mode == .standard and self.tokens.dialect == .mysql and try self.takeRaw("auto_increment")) {
                     if (name != null or column.default_kind != .none or column.serial != 0) return error.Syntax;
                     column.default_kind = .mysql_auto_increment;
                 } else if (self.mode == .standard and try self.takeWord("DEFAULT")) {
-                    if (column.default_kind != .none) {if(if_not_exists) invalid.*=true else return error.Syntax;}
+                    if (saw_default) {if(if_not_exists) invalid.*=true else return self.syntaxMessage(at, "multiple default values specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });}
+                    if (saw_identity) return self.syntaxMessage(at, "both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    if (saw_generated) return self.syntaxMessage(at, "both default and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    if (column.serial != 0) return self.syntaxMessage(at, "multiple default values specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    saw_default = true;
                     column.default_kind = .default;
                     const start = self.tokenStart();
                     // DEFAULT takes a b_expr: a COLLATE after it is the column's.
@@ -3661,7 +3906,6 @@ pub fn Parser(comptime config: types.Config) type {
                     _ = try self.other();
                     column.expression = try self.storedSpan(start);
                 } else if (self.mode == .standard and try self.takeWord("GENERATED")) {
-                    if (column.default_kind != .none) {if(if_not_exists) invalid.*=true else return error.Syntax;}
                     var always = true;
                     if (try self.takeWord("BY")) {
                         try self.expectWord("DEFAULT");
@@ -3669,13 +3913,25 @@ pub fn Parser(comptime config: types.Config) type {
                     } else try self.expectWord("ALWAYS");
                     try self.expectWord("AS");
                     if (try self.takeWord("IDENTITY")) {
+                        if (saw_identity) return self.syntaxMessage(at, "multiple identity specifications for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (column.serial != 0) return self.plainSyntaxMessage("both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_default) return self.syntaxMessage(at, "both default and identity specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_generated) return self.syntaxMessage(at, "both identity and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_nullable and !column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        saw_identity = true;
+                        saw_nullable = true;
+                        column.not_null = true;
                         column.default_kind = if (always) .identity_always else .identity_by_default;
                         if (try self.takeSymbol(.lparen)) {
                             try self.sequenceOptions(&column.sequence, null);
                             try self.expectSymbol(.rparen);
                         }
                     } else {
-                        if (!always) return error.Syntax;
+                        if (!always) return self.syntaxMessage(at, "for a generated column, GENERATED ALWAYS must be specified", .{});
+                        if (saw_generated) return self.syntaxMessage(at, "multiple generation clauses specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_default) return self.syntaxMessage(at, "both default and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        if (saw_identity) return self.syntaxMessage(at, "both identity and generation expression specified for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                        saw_generated = true;
                         try self.expectSymbol(.lparen);
                         const start = self.tokenStart();
                         _ = try self.expression();
@@ -3696,18 +3952,33 @@ pub fn Parser(comptime config: types.Config) type {
                     if (value.state == .unsupported) return error.UnsupportedStatement;
                     column.collation = value;
                 } else if (self.mode == .standard and self.isWord("NULL")) {
+                    if (saw_nullable and column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    saw_nullable = true;
                     try self.advance();
                 } else if (try self.takeWord("NOT")) {
-                    if (has_not_null) {if(if_not_exists) invalid.*=true else return error.Syntax;}
                     try self.expectWord("NULL");
-                    has_not_null = true;
-                    column.not_null = true;
-                    if (name != null) column.not_null_name = name;
+                    if (saw_nullable and !column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
+                    var no_inherit = false;
                     if (self.mode == .standard and self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit")) {
                         try self.advance();
                         try self.advance();
-                        column.not_null_no_inherit = true;
+                        no_inherit = true;
                     }
+                    // PostgreSQL 18: a repeated NOT NULL must agree with the
+                    // first on its name and NO INHERIT.
+                    if (column.not_null_name != null or (column.not_null and !saw_identity and column.serial == 0 and !column.primary_key)) {
+                        if (name) |given| if (column.not_null_name) |earlier| {
+                            var first_text: [64]u8 = undefined;
+                            var second_text: [64]u8 = undefined;
+                            const first = identText(self.source, earlier, &first_text) orelse "";
+                            const second = identText(self.source, given, &second_text) orelse "";
+                            if (!std.mem.eql(u8, first, second)) return self.plainSyntaxMessage("conflicting not-null constraint names \"{s}\" and \"{s}\"", .{ first, second });
+                        };
+                        if (column.not_null_no_inherit != no_inherit) return self.plainSyntaxMessage("conflicting NO INHERIT declarations for not-null constraints on column \"{s}\"", .{column_name});
+                    } else column.not_null_no_inherit = no_inherit;
+                    saw_nullable = true;
+                    column.not_null = true;
+                    if (name != null and column.not_null_name == null) column.not_null_name = name;
                 } else if (try self.takeWord("PRIMARY")) {
                     // Multiple primary keys: 42P16, as PostgreSQL (ddl-dml).
                     if (has_primary.*) {if(if_not_exists) invalid.*=true else return error.InvalidTableDefinition;}
@@ -3735,6 +4006,9 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.references(&definition);
                     try self.enforceability(&definition);
                     try self.pushConstraint(sink, definition);
+                } else if (self.mode == .standard and (self.rawWord("enforced") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")))) {
+                    // ENFORCED after a constraint that cannot take it.
+                    return self.syntaxMessage(at, "misplaced {s}ENFORCED clause", .{if (self.isWord("NOT")) "NOT " else ""});
                 } else if (self.mode == .standard and (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))) {
                     // After an unnamed column PRIMARY KEY: a deferrable
                     // primary key index is outside the subset.
@@ -3746,6 +4020,10 @@ pub fn Parser(comptime config: types.Config) type {
                     break;
                 }
             }
+            // Implicit inheritable NOT NULLs (SERIAL, identity, PRIMARY KEY)
+            // conflict with a NO INHERIT one.
+            if (column.not_null_no_inherit and (column.serial != 0 or saw_identity or column.primary_key))
+                return self.plainSyntaxMessage("conflicting NO INHERIT declarations for not-null constraints on column \"{s}\"", .{column_name});
             return column;
         }
 
@@ -3753,7 +4031,8 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectWord("TABLE");
             const conditional = try self.ifNotExists();
             const reference = try self.qualifiedName();
-            var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional };
+            var out: Ast.CreateTable = .{ .schema = reference.schema, .name = reference.name, .if_not_exists = conditional, .unlogged = self.unlogged_prefix };
+            self.table_ident = reference.name;
             if (self.mode == .standard) {
                 out.on_commit = try self.onCommit();
                 if (try self.takeWord("AS")) return self.createAs(out);
@@ -3761,9 +4040,41 @@ pub fn Parser(comptime config: types.Config) type {
                 if (try self.takeRaw("partition")) {
                     if (!try self.takeRaw("of")) return error.Syntax;
                     out.partition_of = try self.qualifiedName();
+                    // OptTypedTableElementList: column options and table
+                    // constraints (round 2, partitioning lane).
+                    if (self.isSymbol(.lparen)) try self.typedElements(&out);
                     try self.partitionBound(&out.bound);
-                    if (self.rawWord("partition")) return error.UnsupportedStatement;
+                    if (try self.takeRaw("partition")) try self.partitionSpec(&out);
+                    if (self.tokens.dialect == .postgres) try self.tableOptions(&out);
                     out.on_commit = try self.onCommit();
+                    try self.finish();
+                    return out;
+                }
+                // CREATE TABLE t OF type [(elements)] [clauses] (typed tables).
+                if (self.tokens.dialect == .postgres and self.rawWord("of")) {
+                    out.of_head = self.tokenStart();
+                    try self.advance();
+                    out.of_at = self.tokenStart();
+                    out.of_type = try self.qualifiedName();
+                    if (self.isSymbol(.lparen)) {
+                        try self.advance();
+                        const first = self.tokenStart();
+                        var depth: usize = 0;
+                        while (true) {
+                            if (self.current.kind == .end) return error.Syntax;
+                            if (self.isSymbol(.lparen)) depth += 1;
+                            if (self.isSymbol(.rparen)) {
+                                if (depth == 0) break;
+                                depth -= 1;
+                            }
+                            try self.advance();
+                        }
+                        out.of_elements = self.spanTo(first);
+                        try self.advance();
+                    }
+                    const rest = self.tokenStart();
+                    while (self.current.kind != .end and !self.isSymbol(.semicolon)) try self.advance();
+                    out.of_rest = self.spanTo(rest);
                     try self.finish();
                     return out;
                 }
@@ -3808,19 +4119,22 @@ pub fn Parser(comptime config: types.Config) type {
                         var indexes = all;
                         var identity = all;
                         var generated = all;
+                        var comments = all;
                         if (!all) {
                             if (try self.takeWord("DEFAULT") or try self.takeRaw("defaults")) defaults = true
                             else if (try self.takeWord("CONSTRAINT") or try self.takeRaw("constraints")) constraints = true
                             else if (try self.takeRaw("indexes")) indexes = true
                             else if (try self.takeWord("IDENTITY")) identity = true
                             else if (try self.takeWord("GENERATED")) generated = true
-                            else if (!try self.takeRaw("comments") and !try self.takeRaw("storage") and !try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
+                            else if (try self.takeRaw("comments")) comments = true
+                            else if (!try self.takeRaw("storage") and !try self.takeRaw("statistics") and !try self.takeRaw("compression")) return error.Syntax;
                         }
                         if (defaults) like.defaults = including;
                         if (constraints) like.constraints = including;
                         if (indexes) like.indexes = including;
                         if (identity) like.identity = including;
                         if (generated) like.generated = including;
+                        if (comments) like.comments = including;
                     }
                     out.like = like;
                     if (!try self.takeSymbol(.comma)) break;
@@ -3857,14 +4171,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 try self.expectSymbol(.rparen);
             }
-            if (self.mode == .standard and try self.takeRaw("partition")) {
-                try self.expectWord("BY");
-                if (try self.takeWord("RANGE")) out.partition_by = .range else if (try self.takeRaw("list")) out.partition_by = .list else return error.UnsupportedStatement;
-                try self.expectSymbol(.lparen);
-                out.partition_key = try self.identifier();
-                if (!self.isSymbol(.rparen)) return error.UnsupportedStatement;
-                try self.expectSymbol(.rparen);
-            }
+            if (self.mode == .standard and try self.takeRaw("partition")) try self.partitionSpec(&out);
             if (self.mode == .standard and self.tokens.dialect == .postgres) try self.tableOptions(&out);
             if (self.mode == .standard) out.on_commit = try self.onCommit();
             try self.finish();
@@ -3883,14 +4190,22 @@ pub fn Parser(comptime config: types.Config) type {
             const next = try self.peek();
             if (next.kind != .symbol or next.symbol != .lparen) return;
             try self.advance();
-            try self.advance();
+            try self.relOptionList(&out.options, &out.option_count, true);
+        }
+
+        /// `( name [= value], ... )` after its `(`: storage parameters
+        /// (CREATE TABLE WITH, ALTER TABLE SET / RESET, a column's SET /
+        /// RESET). Without `values` (RESET) names only.
+        fn relOptionList(self: *Self, options: *[Ast.rel_options]Ast.RelOption, count: *u8, values: bool) Error!void {
+            try self.expectSymbol(.lparen);
             while (true) {
-                if (out.option_count == Ast.rel_options) return self.overList("storage parameters in one statement", Ast.rel_options, error.StatementTooComplex);
+                if (count.* == Ast.rel_options) return self.overList("storage parameters in one statement", Ast.rel_options, error.StatementTooComplex);
                 var option: Ast.RelOption = .{ .name = try self.label() };
                 if (try self.takeSymbol(.dot)) {
                     option.space = option.name;
                     option.name = try self.label();
                 }
+                if (!values and self.isSymbol(.eq)) return error.Syntax;
                 if (try self.takeSymbol(.eq)) {
                     option.has_value = true;
                     if (self.isSymbol(.minus)) {
@@ -3906,8 +4221,8 @@ pub fn Parser(comptime config: types.Config) type {
                     option.value = .{ .start = token.start, .len = token.end - token.start };
                     try self.advance();
                 }
-                out.options[out.option_count] = option;
-                out.option_count += 1;
+                options[count.*] = option;
+                count.* += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
@@ -3923,30 +4238,140 @@ pub fn Parser(comptime config: types.Config) type {
             return out;
         }
 
-        /// FOR VALUES FROM (v) TO (v) | FOR VALUES IN (v, ...) | DEFAULT.
+        /// PARTITION OF's `( column [WITH OPTIONS] constraints | table
+        /// constraint, ... )`: column options parse as column definitions
+        /// without a type (ColumnDef.options_only).
+        fn typedElements(self: *Self, out: *Ast.CreateTable) Error!void {
+            try self.expectSymbol(.lparen);
+            var has_primary = false;
+            const sink: ConstraintSink = .{ .items = out.constraints[0..], .count = &out.constraint_count };
+            while (true) {
+                if (try self.tableConstraint()) |constraint| {
+                    if (constraint.not_null_column) |column| {
+                        if (out.not_null_count == ast.not_null_elements) return error.UnsupportedStatement;
+                        out.not_nulls[out.not_null_count] = .{ .name = constraint.name, .column = column, .no_inherit = constraint.no_inherit };
+                        out.not_null_count += 1;
+                    } else {
+                        if (constraint.kind == .primary) has_primary = true;
+                        try self.pushConstraint(sink, constraint);
+                    }
+                } else {
+                    if (out.columns.len == config.columns) return self.over(.columns, error.ColumnCapacity);
+                    self.typed_column = true;
+                    defer self.typed_column = false;
+                    const column = try self.columnDef(false, &out.invalid_definition, &has_primary, sink);
+                    try self.pool.pushColumnDef(&out.columns, &column);
+                }
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
+        /// PARTITION BY {RANGE | LIST | HASH} (element, ...): each element
+        /// a column, `(expression)` or a function call, then an optional
+        /// COLLATE and operator class (gram.y part_params).
+        fn partitionSpec(self: *Self, out: *Ast.CreateTable) Error!void {
+            try self.expectWord("BY");
+            const spec = &out.partition;
+            spec.start = @intCast(self.tokenStart());
+            if (try self.takeWord("RANGE")) spec.strategy = .range else if (try self.takeRaw("list")) spec.strategy = .list else if (try self.takeRaw("hash")) spec.strategy = .hash else {
+                if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                // An unknown strategy word: the binder reports it.
+                spec.unknown = .{ .start = @intCast(self.tokenStart()), .len = @intCast(self.current.end - self.tokenStart()) };
+                spec.strategy = .range;
+                try self.advance();
+            }
+            out.partition_by = spec.strategy;
+            try self.expectSymbol(.lparen);
+            while (true) {
+                if (spec.count == Ast.partition_elements) return error.ProgramLimitExceeded;
+                var element: Ast.PartitionElement = .{ .start = @intCast(self.tokenStart()) };
+                if (try self.takeSymbol(.lparen)) {
+                    const start = self.tokenStart();
+                    element.node = try self.expression();
+                    element.expression = try self.storedSpan(start);
+                    try self.expectSymbol(.rparen);
+                } else if (self.current.kind == .word and (try self.peek()).kind == .symbol and (try self.peek()).symbol == .lparen) {
+                    const start = self.tokenStart();
+                    self.b_expr = true;
+                    defer self.b_expr = false;
+                    element.node = try self.expression();
+                    element.expression = try self.storedSpan(start);
+                } else element.column = try self.identifier();
+                if (self.rawWord("collate")) {
+                    try self.advance();
+                    element.collation = try self.collationName();
+                }
+                if (!self.isSymbol(.comma) and !self.isSymbol(.rparen)) {
+                    var name = try self.identifier();
+                    if (try self.takeSymbol(.dot)) {
+                        element.opclass_schema = name;
+                        name = try self.identifier();
+                    }
+                    element.opclass = name;
+                }
+                spec.elements[spec.count] = element;
+                spec.count += 1;
+                if (!try self.takeSymbol(.comma)) break;
+            }
+            try self.expectSymbol(.rparen);
+        }
+
+        /// FOR VALUES FROM (datum, ...) TO (datum, ...) | IN (v, ...) |
+        /// WITH (MODULUS m, REMAINDER r), or DEFAULT.
         fn partitionBound(self: *Self, out: *Ast.PartitionBound) Error!void {
+            out.start = @intCast(self.tokenStart());
             if (try self.takeWord("DEFAULT")) {
                 out.kind = .default;
                 return;
             }
             try self.expectWord("FOR");
             try self.expectWord("VALUES");
+            out.start = @intCast(self.tokenStart());
             if (try self.takeWord("FROM")) {
                 out.kind = .range;
-                for (0..2) |position| {
-                    if (position == 1) try self.expectWord("TO");
+                for (0..2) |side| {
+                    if (side == 1) try self.expectWord("TO");
                     try self.expectSymbol(.lparen);
-                    if (try self.takeWord("MINVALUE")) {
-                        out.minvalue = true;
-                        out.values[position] = none;
-                    } else if (try self.takeWord("MAXVALUE")) {
-                        out.maxvalue = true;
-                        out.values[position] = none;
-                    } else out.values[position] = try self.expression();
-                    if (self.isSymbol(.comma)) return error.UnsupportedStatement;
+                    while (true) {
+                        if (out.count == out.values.len) return self.overList("values in one partition bound", out.values.len, error.ColumnCapacity);
+                        out.starts[out.count] = @intCast(self.tokenStart());
+                        if (self.rawWord("minvalue") and self.boundWordEnds()) {
+                            try self.advance();
+                            out.kinds[out.count] = 1;
+                        } else if (self.rawWord("maxvalue") and self.boundWordEnds()) {
+                            try self.advance();
+                            out.kinds[out.count] = 2;
+                        } else out.values[out.count] = try self.expression();
+                        out.count += 1;
+                        if (!try self.takeSymbol(.comma)) break;
+                    }
                     try self.expectSymbol(.rparen);
+                    if (side == 0) out.lower_count = out.count;
                 }
-                out.count = 2;
+                return;
+            }
+            if (try self.takeWord("WITH")) {
+                out.kind = .hash;
+                try self.expectSymbol(.lparen);
+                while (true) {
+                    const name_start = self.tokenStart();
+                    if (self.current.kind != .word and self.current.kind != .quoted_word) return error.Syntax;
+                    const span: ast.Span = .{ .start = @intCast(name_start), .len = @intCast(self.current.end - name_start) };
+                    const is_modulus = self.rawWord("modulus");
+                    const is_remainder = self.rawWord("remainder");
+                    try self.advance();
+                    const number = try self.signedInteger();
+                    if (is_modulus) {
+                        if (out.modulus != null and out.duplicate_option.len == 0) out.duplicate_option = span;
+                        out.modulus = number;
+                    } else if (is_remainder) {
+                        if (out.remainder != null and out.duplicate_option.len == 0) out.duplicate_option = span;
+                        out.remainder = number;
+                    } else if (out.bad_option.len == 0) out.bad_option = span;
+                    if (!try self.takeSymbol(.comma)) break;
+                }
+                try self.expectSymbol(.rparen);
                 return;
             }
             try self.expectWord("IN");
@@ -3954,11 +4379,19 @@ pub fn Parser(comptime config: types.Config) type {
             try self.expectSymbol(.lparen);
             while (true) {
                 if (out.count == out.values.len) return self.overList("values in one partition's IN list", out.values.len, error.ColumnCapacity);
+                out.starts[out.count] = @intCast(self.tokenStart());
                 out.values[out.count] = try self.expression();
                 out.count += 1;
                 if (!try self.takeSymbol(.comma)) break;
             }
             try self.expectSymbol(.rparen);
+        }
+
+        /// MINVALUE / MAXVALUE stand alone as a range datum (not a column
+        /// or function named so).
+        fn boundWordEnds(self: *Self) bool {
+            const next = self.peek() catch return false;
+            return next.kind == .symbol and (next.symbol == .comma or next.symbol == .rparen);
         }
 
         fn insert(self: *Self) Error!Ast.Insert {

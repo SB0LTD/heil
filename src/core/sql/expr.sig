@@ -606,6 +606,71 @@ pub fn Eval(comptime config: types.Config) type {
             return Acl.catalogDefaults(name, privileges, public, ctx.session.value_bytes);
         }
 
+        /// enum_first / enum_last / enum_range (enum.c): the type's values
+        /// in sort order; each value returned must be safe to use (a label
+        /// this transaction added to an older type is 55P04).
+        fn enumFunction(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const hook = ctx.session.domains orelse return error.UnsupportedStatement;
+            const list = hook.enum_keys orelse return error.UnsupportedStatement;
+            const type_oid: u32 = @intCast(n.integer);
+            var keys: [2048]u64 = undefined;
+            const count = try list(hook.ptr, type_oid, &keys);
+            // Bounds of enum_range(lower, upper): NULL is open.
+            var lower: ?u64 = null;
+            var upper: ?u64 = null;
+            if (n.func == .enum_range and n.b != none and node(ctx, n.b).next != none) {
+                const bounds = [2]u16{ n.b, node(ctx, n.b).next };
+                for (bounds, 0..) |id, at| {
+                    const value = try eval(ctx, id);
+                    const key: ?u64 = switch (value) {
+                        .null_value => null,
+                        .enum_value => |enum_value| enum_value.key,
+                        .text => |text| try hook.enum_key(hook.ptr, type_oid, text.slice()),
+                        else => return error.TypeMismatch,
+                    };
+                    if (at == 0) lower = key else upper = key;
+                }
+            }
+            var first: usize = 0;
+            var end: usize = count;
+            if (lower) |key| {
+                while (first < count and keys[first] < key) first += 1;
+            }
+            if (upper) |key| {
+                end = first;
+                while (end < count and keys[end] <= key) end += 1;
+            }
+            const Safe = struct {
+                fn check(h: *const value_module.DomainHook, oid: u32, key: u64) Error!void {
+                    var label: [256]u8 = undefined;
+                    const used = try h.enum_label(h.ptr, oid, key, &label);
+                    _ = try h.enum_key(h.ptr, oid, label[0..used]);
+                }
+            };
+            switch (n.func) {
+                .enum_first, .enum_last => {
+                    if (count == 0) return .null_value;
+                    const key = if (n.func == .enum_first) keys[0] else keys[count - 1];
+                    try Safe.check(hook, type_oid, key);
+                    return .{ .enum_value = .{ .type_oid = type_oid, .key = key } };
+                },
+                else => {
+                    const total = if (end > first) end - first else 0;
+                    var result: V.Text = .{};
+                    var writer = try V.Arrays.Writer.begin(&result, &.{
+                        .element = .enum_value, .ndim = if (total == 0) 0 else 1,
+                        .dims = .{ @intCast(total), 0, 0, 0, 0, 0 },
+                    });
+                    for (keys[first..first + total]) |key| {
+                        try Safe.check(hook, type_oid, key);
+                        const cell: V.Cell = .{ .enum_value = .{ .type_oid = type_oid, .key = key } };
+                        try writer.append(&cell);
+                    }
+                    return .{ .array = result };
+                },
+            }
+        }
+
         /// Discovery functions and regclass/regtype conversions (design Ã‚Â§4.10).
         fn currentSchemas(ctx: *const Context, implicit: bool) Error!V.Cell {
             const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
@@ -625,6 +690,63 @@ pub fn Eval(comptime config: types.Config) type {
         }
 
         const encoding_names = catalog.encoding_names;
+
+        /// satisfies_hash_partition(parent, modulus, remainder, VARIADIC
+        /// "any") (partbounds.c): NULL parent, modulus, remainder or
+        /// VARIADIC array is false; the modulus and remainder are checked
+        /// before the parent is opened; the database checks the key.
+        fn satisfiesHashPartition(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            const parent = try eval(ctx, n.b);
+            const modulus_id = node(ctx, n.b).next;
+            const modulus = try eval(ctx, modulus_id);
+            const remainder_id = node(ctx, modulus_id).next;
+            const remainder = try eval(ctx, remainder_id);
+            if (parent == .null_value or modulus == .null_value or remainder == .null_value) return .{ .boolean = false };
+            const problem: ?[]const u8 = if (modulus.integer <= 0)
+                "modulus for hash partition must be an integer value greater than zero"
+            else if (remainder.integer < 0)
+                "remainder for hash partition must be an integer value greater than or equal to zero"
+            else if (remainder.integer >= modulus.integer)
+                "remainder for hash partition must be less than modulus"
+            else
+                null;
+            if (problem) |text| {
+                if (ctx.session.report) |report| _ = report.begin(error.InvalidParameterValue).message("{s}", .{text});
+                return error.InvalidParameterValue;
+            }
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const satisfies = hook.hash_partition_satisfies orelse return error.UnsupportedStatement;
+            const oid: u32 = if (parent.integer < 0 or parent.integer > 0xffffffff) 0 else @intCast(parent.integer);
+            var keys: [64]V.Cell = undefined;
+            var key_types: [64]ast.Type = undefined;
+            var count: usize = 0;
+            const variadic = n.integer & functions_builtin.variadic_flag != 0;
+            var item = node(ctx, remainder_id).next;
+            if (variadic) {
+                const array_cell = try eval(ctx, item);
+                if (array_cell == .null_value) return .{ .boolean = false };
+                const bytes = array_cell.array.slice();
+                const element = types.typeOfData(V.Arrays.shape(bytes).element);
+                var reader = V.Arrays.Reader.init(bytes);
+                var cell: V.Cell = undefined;
+                while (reader.next(&cell)) {
+                    if (count == keys.len) return error.ProgramLimitExceeded;
+                    keys[count] = cell;
+                    key_types[count] = element;
+                    count += 1;
+                }
+                // An empty array still names its element type.
+                if (count == 0) key_types[0] = element;
+            } else {
+                while (item != none) : (item = node(ctx, item).next) {
+                    if (count == keys.len) return error.ProgramLimitExceeded;
+                    keys[count] = try eval(ctx, item);
+                    key_types[count] = node(ctx, item).ty;
+                    count += 1;
+                }
+            }
+            return .{ .boolean = try satisfies(hook.ptr, oid, modulus.integer, remainder.integer, @ptrCast(&keys), key_types[0..count], variadic) };
+        }
 
         fn catalogValue(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
             switch (n.func) {
@@ -838,12 +960,36 @@ pub fn Eval(comptime config: types.Config) type {
                     }
                     return renderCatalogDefinition(hook.ptr, definition, @intCast(first.integer), pretty.boolean, ctx.session.value_bytes);
                 },
-                .pg_get_statisticsobjdef_columns, .pg_get_partkeydef => {
+                .pg_partition_root => {
                     const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
-                    const render = if (n.func == .pg_get_partkeydef) hook.partition_key_definition else hook.statistics_columns;
+                    const lookup = hook.partition_ancestors orelse return error.UnsupportedStatement;
+                    if (first.integer < 0 or first.integer > 0xffffffff) return .null_value;
+                    var ancestors: [config.tables]u32 = undefined;
+                    const count = try lookup(hook.ptr, @intCast(first.integer), &ancestors);
+                    if (count == 0) return .null_value;
+                    return .{ .integer = ancestors[count - 1] };
+                },
+                .pg_get_statisticsobjdef_columns, .pg_get_partkeydef, .pg_get_partition_constraintdef => {
+                    const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+                    const render = switch (n.func) {
+                        .pg_get_partkeydef => hook.partition_key_definition,
+                        .pg_get_partition_constraintdef => hook.partition_constraint_definition,
+                        else => hook.statistics_columns,
+                    };
                     const definition = render orelse return error.UnsupportedStatement;
                     var buffer: [config.text_bytes]u8 = undefined;
-                    const length = try definition(hook.ptr, @intCast(first.integer), &buffer) orelse return .null_value;
+                    const oid: u32 = @intCast(first.integer);
+                    const length = (definition(hook.ptr, oid, &buffer) catch |err| {
+                        // Wider than a text cell: the statement's value
+                        // region, 54000 only beyond it.
+                        if (err != error.TextCapacity) return err;
+                        const region = ctx.session.value_bytes orelse return err;
+                        const available = region.available();
+                        const used = (definition(hook.ptr, oid, available) catch |wide_err|
+                            return if (wide_err == error.TextCapacity) error.WorkspaceCapacity else wide_err) orelse return .null_value;
+                        region.used += used;
+                        return .{ .text = V.Text.fromValueBytes(available[0..used]) };
+                    }) orelse return .null_value;
                     return textCell(buffer[0..length]);
                 },
                 .pg_relation_is_publishable => {
@@ -2210,7 +2356,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .lo_truncate, .lo_truncate64, .lo_from_bytea, .lo_get, .lo_create, .lo_creat, .lo_unlink, .lo_import, .lo_export => unreachable,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
-                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => return catalogValue(ctx, n),
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => return catalogValue(ctx, n),
+                .satisfies_hash_partition => return satisfiesHashPartition(ctx, n),
                 .pg_get_function_arguments, .pg_get_function_identity_arguments, .pg_get_function_result, .pg_get_function_sqlbody, .pg_get_functiondef => return functionCatalogValue(ctx, n),
                 .pg_partition_ancestors, .array_subquery => return error.UnsupportedStatement,
                 .obj_description, .col_description, .shobj_description, .current_user, .session_user => return objectText(ctx, n),
@@ -2260,6 +2407,7 @@ pub fn Eval(comptime config: types.Config) type {
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
                     return textCell(try regex.similarToRegex(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted));
                 },
+                .enum_first, .enum_last, .enum_range => return enumFunction(ctx, n),
                 .pg_typeof => {
                     // The argument is evaluated (its errors surface); its
                     // bound type is the result.
@@ -2550,7 +2698,8 @@ pub fn Eval(comptime config: types.Config) type {
                 .tsvector_length, .ts_strip, .ts_setweight, .tsvector_to_array, .array_to_tsvector, .ts_delete, .ts_filter, .ts_numnode, .ts_querytree => &textSearchUtility,
                 .current_database, .current_schema, .current_schemas, .version, .pg_encoding_to_char, .to_regtype, .to_regclass, .to_regproc, .format_type, .pg_get_expr, .regclass_in, .regtype_in, .regclass_out, .regtype_out,
                 .to_regnamespace, .regnamespace_in, .regnamespace_out, .to_regprocedure, .regprocedure_in, .regprocedure_out, .to_regrole, .regrole_in, .regrole_out,
-                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef => &catalogValue,
+                .acldefault, .pg_get_userbyid, .pg_tablespace_location, .pg_table_is_visible, .pg_function_is_visible, .pg_type_is_visible, .pg_get_indexdef, .pg_get_constraintdef, .pg_get_triggerdef, .pg_get_ruledef, .pg_get_viewdef, .pg_get_statisticsobjdef_columns, .pg_relation_is_publishable, .pg_get_partkeydef, .pg_partition_root, .pg_get_partition_constraintdef => &catalogValue,
+                .satisfies_hash_partition => &satisfiesHashPartition,
                 .current_setting, .set_config, .pg_try_advisory_lock, .pg_try_advisory_lock_shared, .pg_try_advisory_xact_lock, .pg_try_advisory_xact_lock_shared, .pg_advisory_unlock, .pg_advisory_unlock_shared, .pg_backend_pid, .pg_is_in_recovery, .pg_my_temp_schema, .pg_is_other_temp_schema, .pg_cancel_backend, .pg_terminate_backend,
                 .pg_notify, .pg_advisory_lock, .pg_advisory_lock_shared, .pg_advisory_xact_lock, .pg_advisory_xact_lock_shared, .pg_advisory_unlock_all => &sessionFunction,
                 .mysql_date_add => &mysqlDateAdd,
