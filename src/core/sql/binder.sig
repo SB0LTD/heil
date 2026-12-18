@@ -557,9 +557,12 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindDmlWith(context: *const Context, with: u16, env: *CteEnv) Error!?*const CteEnv {
-            if (with == none) return null;
+            // A data-modifying WITH entry's statement sees the enclosing
+            // statement's WITH queries bound before it.
+            if (with == none) return context.dml_ctes;
             if (context.plans == null) return error.UnsupportedStatement;
             const q = &context.pool.queries[with];
+            env.parent = context.dml_ctes;
             try bindWithList(context, q, null, env, true);
             return env;
         }
@@ -646,6 +649,24 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
             }
+            // A data-modifying entry's statement is parsed when it binds:
+            // its FROM / JOIN / USING names are read from its source text.
+            for (q.ctes[0..count], 0..) |*cte, owner| if (cte.dml != .none) {
+                var tokens: lexer.Tokenizer = .{ .source = context.source, .position = spans[owner][0], .text_limit = std.math.maxInt(usize) };
+                var after_from = false;
+                while (true) {
+                    const token = tokens.next() catch break;
+                    if (token.kind == .end or token.start >= spans[owner][1]) break;
+                    if (token.kind != .word) {
+                        after_from = false;
+                        continue;
+                    }
+                    if (after_from) for (names[0..count], 0..) |*name, index| {
+                        if (index != owner and std.ascii.eqlIgnoreCase(context.source[token.start..token.end], name.slice())) depends[owner][index] = true;
+                    };
+                    after_from = token.isWord("from") or token.isWord("join") or token.isWord("using");
+                }
+            };
             // TopologicalSort: items[i] swaps with the first later item
             // that has no dependency left.
             var items: [config.ctes]u8 = undefined;
@@ -13673,7 +13694,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn bindValues(context: *const Context, entry: *const S.Table, out: *Insert, overriding: ast.Overriding, columns: []const ast.Ident, targets: *const Targets) Error!void {
-            const empty: Scope = .{};
+            const empty: Scope = .{ .ctes = context.dml_ctes };
             var row = out.rows;
             const first_len: usize = if (row != none) @intCast(context.node(row).integer) else 0;
             while (row != none) : (row = context.node(row).next) {
@@ -13764,8 +13785,8 @@ pub fn Binder(comptime config: types.Config) type {
         /// type (PostgreSQL does not resolve unknowns in an INSERT's SELECT).
         fn bindInsertQuery(context: *const Context, entry: *const S.Table, query_index: u16, out: *Insert, overriding: ast.Overriding, explicit_columns: bool, columns: []const ast.Ident, targets: *const Targets) Error!void {
             const plans = context.plans orelse return error.UnsupportedStatement;
-            if (!context.nested_dml) plans.reset();
-            const root = try bindPlan(context, query_index, null, null, true);
+            if (!context.nested_dml and context.dml_ctes == null) plans.reset();
+            const root = try bindPlan(context, query_index, null, context.dml_ctes, true);
             const p = &plans.items[root];
             // Without a column list a narrower SELECT fills the first N
             // columns (the mapping is the identity); the rest take defaults.
@@ -17098,7 +17119,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // own name (cterecursive) cannot be recursive.
                 if (q.recursive and try dmlReadsItself(context, cte, name.slice()))
                     return failAt(context, error.InvalidRecursion, identStart(cte.name)).message("recursive query \"{s}\" must not contain data-modifying statements", .{name.slice()}).raise();
-                try bindModifyingCte(context, cte, id);
+                try bindModifyingCte(context, cte, id, local);
                 local.ids[local.count] = id;
                 local.count += 1;
                 return;
@@ -17252,12 +17273,16 @@ pub fn Binder(comptime config: types.Config) type {
             return false;
         }
 
-        fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8) Error!void {
+        /// parse_cte.c analyzeCTE of an INSERT / UPDATE / DELETE: it reads
+        /// the WITH queries bound before it (`local`), as PostgreSQL's
+        /// p_ctenamespace.
+        fn bindModifyingCte(context: *const Context, cte: *const Ast.Cte, id: u8, local: *const CteEnv) Error!void {
             const plans = plansOf(context);
             if (plans.dml_len == config.ctes) return fail(context, error.StatementTooComplex).message("the statement has more than {d} data-modifying WITH queries (the ctes limit)", .{config.ctes}).raise();
             const statement = try P.parseNestedWithDialect(context.source, cte.dml_start, context.pool, context.dialect);
             var nested = context.*;
             nested.nested_dml = true;
+            nested.dml_ctes = local;
             var bound: Bound = undefined;
             try bindStatement(&nested, &statement, &bound);
             const k = plans.dml_len;
@@ -22639,6 +22664,12 @@ pub fn Binder(comptime config: types.Config) type {
                     bound.* = .{ .insert = .{ .table = index, .count = count, .rows = insert.rows, .row_count = insert.row_count, .replace = insert.replace } };
                     const out = &bound.insert;
                     for (0..count) |position| out.mapping[position] = @intCast(mapping[position]);
+                    // `WITH ... INSERT ... VALUES`: the WITH queries are
+                    // visible to the rows, ON CONFLICT and RETURNING (an
+                    // INSERT ... SELECT's query carries them itself).
+                    var with_env: CteEnv = .{};
+                    var with_context = context.*;
+                    if (insert.with != none and context.plans != null) with_context.dml_ctes = try bindDmlWith(context, insert.with, &with_env);
                     switch (insert.source) {
                         .values => if (try singleRowSets(context, insert)) |block| {
                             // transformInsertStmt: a single VALUES row is a
@@ -22646,20 +22677,14 @@ pub fn Binder(comptime config: types.Config) type {
                             // (EXPR_KIND_VALUES_SINGLE).
                             out.rows = none;
                             out.row_count = 0;
-                            try bindInsertQuery(context, entry, block, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets);
-                        } else try bindValues(context, entry, out, insert.overriding, context.pool.namesOf(insert.columns), &targets),
+                            try bindInsertQuery(&with_context, entry, block, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets);
+                        } else try bindValues(&with_context, entry, out, insert.overriding, context.pool.namesOf(insert.columns), &targets),
                         .query => try bindInsertQuery(context, entry, insert.query, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets),
                         .default_values => if (insert.explicit_columns) return error.Syntax,
                     }
                     const needed = insertedDefaults(context, out);
                     try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                     try bindChecks(context, index, entry, &out.checks);
-                    // `WITH ... INSERT ... VALUES`: the WITH queries bind
-                    // after the rows (a VALUES row's plans start the list) and
-                    // are visible to ON CONFLICT and RETURNING.
-                    var with_env: CteEnv = .{};
-                    var with_context = context.*;
-                    if (insert.with != none and context.plans != null) with_context.dml_ctes = try bindDmlWith(context, insert.with, &with_env);
                     if (insert.conflict) |*conflict| {
                         // A partitioned table's arbiter maps to the routed
                         // partition's key (Database.partitionArbiter).
