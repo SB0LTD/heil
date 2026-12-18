@@ -383,25 +383,45 @@ pub fn Sequences(comptime config: types.Config) type {
             }
         };
 
-        /// Bitset over sequence slots.
+        /// Bitset over sequence slots. Past four words it also counts its
+        /// members, so any() (asked for every statement: readOnly,
+        /// detachedTransactionReadable) stays O(1) with thousands of
+        /// sequences; four words or fewer keep the plain scan and size.
         pub const Set = struct {
-            bits: [(capacity + 63) / 64]u64 = @splat(0),
+            const words = (capacity + 63) / 64;
+            const counted = words > 4;
+            bits: [words]u64 = @splat(0),
+            members: if (counted) u32 else void = if (counted) 0 else {},
 
             pub fn add(self: *Set, slot: usize) void {
-                self.bits[slot / 64] |= @as(u64, 1) << @intCast(slot % 64);
+                const mask = @as(u64, 1) << @intCast(slot % 64);
+                if (counted) {
+                    if (self.bits[slot / 64] & mask == 0) self.members += 1;
+                }
+                self.bits[slot / 64] |= mask;
             }
             pub fn remove(self: *Set, slot: usize) void {
-                self.bits[slot / 64] &= ~(@as(u64, 1) << @intCast(slot % 64));
+                const mask = @as(u64, 1) << @intCast(slot % 64);
+                if (counted) {
+                    if (self.bits[slot / 64] & mask != 0) self.members -= 1;
+                }
+                self.bits[slot / 64] &= ~mask;
             }
             pub fn has(self: *const Set, slot: usize) bool {
                 return self.bits[slot / 64] & (@as(u64, 1) << @intCast(slot % 64)) != 0;
             }
             pub fn any(self: *const Set) bool {
+                if (counted) return self.members != 0;
                 for (self.bits) |word| if (word != 0) return true;
                 return false;
             }
             pub fn merge(self: *Set, other: *const Set) void {
                 for (&self.bits, other.bits) |*word, more| word.* |= more;
+                if (counted) {
+                    var total: u32 = 0;
+                    for (self.bits) |word| total += @popCount(word);
+                    self.members = total;
+                }
             }
         };
     };

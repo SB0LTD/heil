@@ -95,8 +95,10 @@ pub fn Mvcc(comptime config: types.Config) type {
         pub const WriteKind = enum(u8) { insert, update, delete, create_table, drop_table, catalog_insert, catalog_delete, create_sequence, drop_sequence, truncate, alter_table, alter_sequence, create_schema, drop_schema, create_object, drop_object, object_insert, object_delete, refresh_rows, large_object_page };
 
         /// `table` is the table slot (catalog relation, sequence slot);
-        /// `old`/`new` are version indices.
-        pub const Write = struct { kind: WriteKind, table: types.TableSlot(config), old: u32 = 0, new: u32 = 0 };
+        /// `old`/`new` are version indices. It is 16 bits once tables or
+        /// sequences outnumber a byte (types.WriteSlot); the entry keeps its
+        /// 12 bytes either way (the u32 fields align it).
+        pub const Write = struct { kind: WriteKind, table: types.WriteSlot(config), old: u32 = 0, new: u32 = 0 };
 
         pub const Sub = struct {
             name: V.Name = .{},

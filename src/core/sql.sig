@@ -337,7 +337,11 @@ pub fn Database(comptime config: Config) type {
     if (config.expr_nodes > ast.none) @compileError("expr_nodes must be at most 65535: expression node ids are 16-bit");
     // Narrow fields that hold Config-bounded indexes (B12 wave 7, RB-10):
     // a larger capacity would truncate them silently in ReleaseFast.
-    if (config.schemas > 256 or config.sequences > 256 or config.casts > 256) @compileError("schemas, sequences and casts must be at most 256: write-set entries name their slot in a byte");
+    // Write-set entries name a sequence slot in 16 bits once sequences
+    // outnumber a byte (types.WriteSlot); change records name sequences by
+    // OID, so their format does not depend on it.
+    if (config.schemas > 256 or config.casts > 256) @compileError("schemas and casts must be at most 256: write-set entries name their slot in a byte");
+    if (config.sequences > 65535) @compileError("sequences must be at most 65535: write-set entries name a sequence slot in 16 bits");
     if (config.table_constraints > 255 or config.table_indexes > 255) @compileError("table_constraints and table_indexes must be at most 255: change records count them in a byte");
     if (config.routine_args > 64) @compileError("routine_args must be at most 64: cursor arguments are a 64-bit set");
     if (config.ctes > 256 or config.relations > 253 or config.routine_records > 255) @compileError("ctes, relations and routine_records exceed their byte-sized ids");
@@ -25306,7 +25310,7 @@ pub fn Database(comptime config: Config) type {
                 if (destination != null or attempt == 1) break;
                 self.reclaimTables(self.horizon());
             }
-            const index = destination orelse return error.TableCapacity;
+            const index = destination orelse return self.sequencesFull();
             if (self.oid_counter >= row_types.table_type_base - change_log.first_oid) return self.oidsSpent();
             const seq = &self.seqs[index];
             Q.init(seq, change_log.first_oid + self.oid_counter, name, spec, owner, owner_column);
@@ -25316,7 +25320,7 @@ pub fn Database(comptime config: Config) type {
             self.oid_counter += 1;
             tx.push(.{ .kind = .create_sequence, .table = @intCast(index), .new = @intFromBool(serial) }) catch unreachable;
             var changes: [K.max_changes]K.Change = undefined;
-            const count = try self.catalog.createSequence(index, seq, tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
+            const count = self.catalog.createSequence(index, seq, tx.ref(slot), snap.cid, 0, self.horizon(), &changes) catch |err| return self.sequenceCatalogFull(err);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
             // A standalone sequence belongs to its creator (an owned one
             // follows its table): the relation entry records it.
@@ -25428,7 +25432,7 @@ pub fn Database(comptime config: Config) type {
                 if (destination != null or attempt == 1) break;
                 self.reclaimTables(self.horizon());
             }
-            const fresh_slot = destination orelse return error.TableCapacity;
+            const fresh_slot = destination orelse return self.sequencesFull();
             const copy = &self.seqs[fresh_slot];
             copy.* = seq.*;
             copy.spec = altered.spec;
@@ -25455,7 +25459,7 @@ pub fn Database(comptime config: Config) type {
             var changes: [K.max_changes]K.Change = undefined;
             var count = self.catalog.dropSequence(index, snap, tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
-            count = try self.catalog.createSequence(fresh_slot, copy, tx.ref(slot), snap.cid, 0, self.horizon(), &changes);
+            count = self.catalog.createSequence(fresh_slot, copy, tx.ref(slot), snap.cid, 0, self.horizon(), &changes) catch |err| return self.sequenceCatalogFull(err);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
             const session = self.sequence_session orelse &self.default_sequences;
             session.forget(copy.oid);
@@ -45549,6 +45553,23 @@ pub fn Database(comptime config: Config) type {
         /// limit its error would otherwise be worded as.
         fn oidsSpent(self: *Self) Error {
             return self.raiseWith(error.TableCapacity).message("the database has no object identifier left for a new object: every object ever created took one (a limit of the engine with no option of its own)", .{}).raise();
+        }
+
+        /// Every sequence slot holds a live or still visible sequence
+        /// (CREATE SEQUENCE, SERIAL, IDENTITY and ALTER SEQUENCE's copy each
+        /// take one): 54000 like the other build limits, named as the
+        /// sequences limit rather than the tables limit.
+        fn sequencesFull(self: *Self) Error {
+            return self.raiseWith(error.TableCapacity).message("the database has no free sequence slot: every one holds a live or still visible sequence, SERIAL and IDENTITY columns included (the sequences limit, a build option: {d})", .{config.sequences}).raise();
+        }
+
+        /// The catalog rows of a new sequence (cat_relations, cat_sequences)
+        /// found no room: dropped and altered sequences keep their rows
+        /// until no snapshot sees them. Worded by the sequences limit that
+        /// sizes them, not the generic catalog_objects text.
+        fn sequenceCatalogFull(self: *Self, err: Error) Error {
+            if (err != error.CatalogCapacity) return err;
+            return self.raiseWith(error.CatalogCapacity).message("out of catalog slots for sequences for this server (capacity \"sequences\": {d}); dropped and altered sequences keep theirs until no transaction can see them", .{config.sequences}).raise();
         }
 
         /// The executor's result does not hold the statement's rows.

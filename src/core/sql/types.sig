@@ -525,6 +525,14 @@ pub fn TableSlot(comptime config: Config) type {
     return if (config.tables <= 256) u8 else u16;
 }
 
+/// The slot a write-set entry names (mvcc.Write.table): a table, sequence,
+/// schema, catalog relation or catalog object slot. A byte while tables and
+/// sequences fit one, 16 bits otherwise (more than 255 sequences, SERIAL and
+/// IDENTITY columns included).
+pub fn WriteSlot(comptime config: Config) type {
+    return if (config.tables <= 256 and config.sequences <= 256) u8 else u16;
+}
+
 pub fn projectionColumns(comptime config: Config) usize {
     if (config.projection_columns == 0) return config.columns;
     if (config.projection_columns < config.columns or config.projection_columns > 1664)
