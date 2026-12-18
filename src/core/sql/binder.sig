@@ -12028,6 +12028,19 @@ pub fn Binder(comptime config: types.Config) type {
                 return id;
             }
             if (target == .boolean and value.integral(ty) and context.booleanIntegers()) return id;
+            // A reg type assigned to text (`relid := TG_RELID::regclass`)
+            // is its output function's text, the object's name.
+            const reg = context.node(id).reg;
+            if (target == .text and ty == .oid and reg != .none) {
+                // In place, so a list holding `id` keeps it.
+                const inner = try context.pool.add(context.node(id).*);
+                context.node(inner).next = none;
+                const n = context.node(id);
+                const next = n.next;
+                n.* = .{ .kind = .function, .func = ast.regOutFunc(reg), .integer = @intFromEnum(reg), .b = inner, .ty = .text, .typmod = -1, .next = next };
+                try context.pool.raise(id, inner);
+                return id;
+            }
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
             return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
