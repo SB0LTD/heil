@@ -1921,6 +1921,46 @@ pub fn Eval(comptime config: types.Config) type {
             return value_module.textSearchCatalog(ctx.session);
         }
 
+        /// to_tsvector / to_tsquery / plainto_tsquery / phraseto_tsquery.
+        noinline fn textSearchFunction(ctx: *const Context, n: *const ast.Node) Error!V.Cell {
+            if (n.func == .to_tsvector and n.integer & 6 != 0) return jsonToVector(ctx, n);
+            const TS = Io.TextSearch;
+            // One argument: default_text_search_config.
+            const default_config = n.integer & 1 != 0;
+            const config_cell = if (default_config) V.Cell{ .text = .{} } else try eval(ctx, n.b);
+            const input = try eval(ctx, if (default_config) n.b else ctx.pool.nodes[n.b].next);
+            if (config_cell == .null_value or input == .null_value) return .null_value;
+            const text = input.text.slice();
+            const ts_config = if (default_config) defaultTextSearch(ctx) else TS.configByName(config_cell.text.slice()) catch |err| {
+                if (err != error.UndefinedObject) return err;
+                // A configuration of the user's own (types lane round 5).
+                var user: text_search_dict.UserConfig = undefined;
+                if (!try userTextSearchConfig(ctx, config_cell.text.slice(), &user)) return err;
+                var out: TS.Out = .{};
+                switch (n.func) {
+                    .to_tsvector => {
+                        try TS.toVectorUser(text, &user, &out, ctx.session.control);
+                        return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
+                    },
+                    .to_tsquery => try TS.toQueryUser(text, .to, &user, &out),
+                    .plainto_tsquery => try TS.toQueryUser(text, .plain, &user, &out),
+                    else => try TS.toQueryUser(text, .phrase, &user, &out),
+                }
+                return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+            };
+            var out: TS.Out = .{};
+            switch (n.func) {
+                .to_tsvector => {
+                    try TS.toVector(text, ts_config, &out, ctx.session.control);
+                    return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
+                },
+                .to_tsquery => try TS.toQuery(text, .to, ts_config, &out),
+                .plainto_tsquery => try TS.toQuery(text, .plain, ts_config, &out),
+                else => try TS.toQuery(text, .phrase, ts_config, &out),
+            }
+            return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+        }
+
         fn defaultTextSearch(ctx: *const Context) Io.TextSearch.Configuration {
             return if (ctx.session.text_search_config == 0) .simple else .english;
         }
@@ -2617,44 +2657,10 @@ pub fn Eval(comptime config: types.Config) type {
                 .has_language_privilege, .has_foreign_data_wrapper_privilege, .has_server_privilege, .has_tablespace_privilege,
                 .has_parameter_privilege, .has_largeobject_privilege, .row_security_active => return privilegeInquiry(ctx, n),
                 .makeaclitem => return makeAclItem(ctx, n),
-                .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => {
-                    if (n.func == .to_tsvector and n.integer & 6 != 0) return jsonToVector(ctx, n);
-                    const TS = Io.TextSearch;
-                    // One argument: default_text_search_config.
-                    const default_config = n.integer & 1 != 0;
-                    const config_cell = if (default_config) V.Cell{ .text = .{} } else try eval(ctx, n.b);
-                    const input = try eval(ctx, if (default_config) n.b else ctx.pool.nodes[n.b].next);
-                    if (config_cell == .null_value or input == .null_value) return .null_value;
-                    const text = input.text.slice();
-                    const ts_config = if (default_config) defaultTextSearch(ctx) else TS.configByName(config_cell.text.slice()) catch |err| {
-                        if (err != error.UndefinedObject) return err;
-                        // A configuration of the user's own (types lane round 5).
-                        var user: text_search_dict.UserConfig = undefined;
-                        if (!try userTextSearchConfig(ctx, config_cell.text.slice(), &user)) return err;
-                        var out: TS.Out = .{};
-                        switch (n.func) {
-                            .to_tsvector => {
-                                try TS.toVectorUser(text, &user, &out, ctx.session.control);
-                                return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
-                            },
-                            .to_tsquery => try TS.toQueryUser(text, .to, &user, &out),
-                            .plainto_tsquery => try TS.toQueryUser(text, .plain, &user, &out),
-                            else => try TS.toQueryUser(text, .phrase, &user, &out),
-                        }
-                        return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
-                    };
-                    var out: TS.Out = .{};
-                    switch (n.func) {
-                        .to_tsvector => {
-                            try TS.toVector(text, ts_config, &out, ctx.session.control);
-                            return .{ .tsvector = try Io.textIn(out.slice(), ctx.session) };
-                        },
-                        .to_tsquery => try TS.toQuery(text, .to, ts_config, &out),
-                        .plainto_tsquery => try TS.toQuery(text, .plain, ts_config, &out),
-                        else => try TS.toQuery(text, .phrase, ts_config, &out),
-                    }
-                    return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
-                },
+                // Its text search configuration and output buffers are large:
+                // kept out of evalFunction's frame, which nested calls
+                // (abs(abs(...))) stack once per level.
+                .to_tsvector, .to_tsquery, .plainto_tsquery, .phraseto_tsquery => return textSearchFunction(ctx, n),
                 .regexp_like => {
                     const subject = try eval(ctx, n.b);
                     const pattern = try eval(ctx, ctx.pool.nodes[n.b].next);

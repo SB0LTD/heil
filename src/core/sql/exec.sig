@@ -5774,7 +5774,9 @@ pub fn Exec(comptime config: types.Config) type {
                 plan: *const grouping_order.Order,
                 pub fn order(self: *const SetSorter, a: u32, b: u32) Error!i8 {
                     try self.query.session.checkpoint();
-                    const held = self.query.work.cells;
+                    // A slice: with an internal workspace `cells` is an
+                    // array, and a copy would put it on the stack.
+                    const held: []const V.Cell = self.query.work.cells[0..];
                     const sa: usize = @intCast(held[a + self.set_cell].integer);
                     const sb: usize = @intCast(held[b + self.set_cell].integer);
                     const ca = self.plan.chain[sa];
