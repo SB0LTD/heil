@@ -2057,9 +2057,10 @@ pub fn Database(comptime config: Config) type {
                         workspace.temp_view_count += 1;
                     }
                     // A view reads its relations with its owner's rights
-                    // (security_invoker: the reader's).
+                    // (security_invoker: the statement's role, whatever view
+                    // it is reached through; checkAsUser stays unset).
                     const view_owner = db.catalog_objects.owner(view.oid, snap);
-                    const view_role: u32 = if (view.view_flags & S.view_invoker_on != 0) (if (item_privileged) 0 else item_role) else if (view_owner == CO.bootstrap_role or db.catalog_objects.superuser(view_owner, snap)) 0 else view_owner;
+                    const view_role: u32 = if (view.view_flags & S.view_invoker_on != 0) (if (privileged) 0 else role) else if (view_owner == CO.bootstrap_role or db.catalog_objects.superuser(view_owner, snap)) 0 else view_owner;
                     for (policy_tracked..pool.query_len) |untracked| {
                         policy_origins[untracked] = 0;
                         policy_parents[untracked] = ast.none;
@@ -45335,8 +45336,8 @@ pub fn Database(comptime config: Config) type {
             self.workspace.view_check_count = 0;
             // The role a level's relation is checked as: the invoker for
             // the named view, then each view's owner for the relation it
-            // reads (the invoker's for a security_invoker view), as
-            // PostgreSQL's checkAsUser of the rewritten range table.
+            // reads (the statement's role under a security_invoker view),
+            // as PostgreSQL's checkAsUser of the rewritten range table.
             var checker: ?u32 = null;
             while (true) : (depth += 1) {
                 if (depth == config.tables) return error.StackDepthExceeded;
@@ -45459,7 +45460,9 @@ pub fn Database(comptime config: Config) type {
                     self.workspace.view_check_alias = shape.item.alias;
                 }
                 const base = try self.viewBase(text.bytes[0..text.len], &shape.item);
-                if (self.tables[view].view_flags & S.view_invoker_on == 0) checker = self.catalog_objects.owner(self.tables[view].oid, snap);
+                // A security_invoker view leaves checkAsUser unset: its
+                // relations are checked as the statement's role.
+                checker = if (self.tables[view].view_flags & S.view_invoker_on != 0) null else self.catalog_objects.owner(self.tables[view].oid, snap);
                 base_role.* = checker;
                 if (self.tables[base].relkind != 'v') break;
                 // A view under an INSTEAD OF trigger view is outside the subset.
