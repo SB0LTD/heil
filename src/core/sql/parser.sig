@@ -1122,10 +1122,14 @@ pub fn Parser(comptime config: types.Config) type {
                     continue;
                 }
                 var constraint: DomainConstraintAt = .{ .name = name };
+                // DefineDomain: a [NOT] ENFORCED attribute (42601, at it).
+                if (name == null and (self.rawWord("enforced") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced"))))
+                    return self.syntaxMessage(constraint_at, "specifying constraint enforceability not supported for domains", .{});
                 if (try self.takeWord("NOT")) {
                     try self.expectWord("NULL");
                     constraint.kind = .not_null;
                     if (null_defined and !not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
+                    if (null_defined and not_null) return self.syntaxMessage(constraint_at, "redundant NOT NULL constraint definition", .{});
                     if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
                         return self.syntaxMessage(constraint_at, "not-null constraints for domains cannot be marked NO INHERIT", .{});
                     null_defined = true;

@@ -28125,8 +28125,49 @@ pub fn Database(comptime config: Config) type {
             return not_null_oid_base | (relative << 8) | @as(u32, @intCast(attnum));
         }
 
+        /// A domain CHECK's expression as ruleutils prints it: in
+        /// parentheses, the VALUE placeholder (CoerceToDomainValue) spelled
+        /// in capitals. The stored text is the constraint's own.
+        pub fn domainCheckClause(expression: []const u8, out: []u8) Error!usize {
+            if (expression.len + 2 > out.len) return error.TextCapacity;
+            out[0] = '(';
+            @memcpy(out[1..][0..expression.len], expression);
+            out[expression.len + 1] = ')';
+            var tokens: lexer.Tokenizer = .{ .source = expression, .text_limit = std.math.maxInt(usize) };
+            while (true) {
+                const token = tokens.next() catch break;
+                if (token.kind == .end) break;
+                if (token.kind != .word or !types.same(token.raw(expression), "value")) continue;
+                // `x.value` names a field or column, not the placeholder.
+                if (token.start > 0 and expression[token.start - 1] == '.') continue;
+                @memcpy(out[1 + token.start ..][0..5], "VALUE");
+            }
+            return expression.len + 2;
+        }
+
+        /// pg_get_constraintdef of a domain constraint: NOT NULL, or its
+        /// CHECK (with NOT VALID until validated).
+        fn domainConstraintDefinition(self: *const Self, oid: u32, out: []u8) Error!?usize {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind != .domain_constraint or o.oid != oid or !O.visible(o, self.seq_snap)) continue;
+                var text: CatalogTextWriter = .{ .out = out };
+                if (o.flags & CO.domain_constraint_not_null != 0) {
+                    text.add("NOT NULL");
+                } else {
+                    text.add("CHECK ");
+                    if (text.shortened) return error.TextCapacity;
+                    text.len += try domainCheckClause(o.textSlice(), out[text.len..]);
+                }
+                if (o.flags & CO.domain_constraint_not_valid != 0) text.add(" NOT VALID");
+                if (text.shortened) return error.TextCapacity;
+                return text.len;
+            }
+            return null;
+        }
+
         fn postgresConstraintDefinition(ptr: *anyopaque, oid: u32, pretty: bool, out: []u8) Error!?usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
+            if (try self.domainConstraintDefinition(oid, out)) |length| return length;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(self.seq_snap, &relations);
             for (relations[0..count]) |found| {
