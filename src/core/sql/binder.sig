@@ -19346,6 +19346,8 @@ pub fn Binder(comptime config: types.Config) type {
             }
             const from = context.node(id).ty;
             const assignment = value.characterType(ty) or value.bitType(ty);
+            // A jsonb value coerces at run time (json_populate_type).
+            if (from == .jsonb and ty != .jsonb and ty != .json) return;
             if (from == .unknown or from == .jsonb or from == ty) {
                 slot.* = try convert(context, id, ty, typmod, .assignment);
                 return;

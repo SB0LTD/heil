@@ -1198,7 +1198,12 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             return switch (kind) {
                 .unspecified, .null_value, .unknown => .null_value,
                 .error_value => error.NoSqlJsonItem,
-                .default_value => E.eval(state.ctx, default_id),
+                // A jsonb DEFAULT coerces at run time (json_populate_type).
+                .default_value => blk: {
+                    const cell = try E.eval(state.ctx, default_id);
+                    if (cell == .jsonb and ty != .jsonb and ty != .json) break :blk Sets.populateType(state.ctx, cell.jsonb.slice(), 0, ty, typmod);
+                    break :blk cell;
+                },
                 .empty_array => populated(state.ctx, "[]", ty, typmod),
                 .empty_object => populated(state.ctx, "{}", ty, typmod),
                 .true_value, .false_value => booleanValue(kind == .true_value, ty, typmod, state.ctx.session),
