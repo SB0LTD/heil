@@ -5442,6 +5442,10 @@ pub fn Routines(comptime config: types.Config) type {
                 /// diagnostic never fails the statement.
                 fn format(self: *Self, pattern: []const u8, spans: []const Span, out: *V.Text, cut: bool) Error!void {
                     out.* = .{};
+                    // A message past a cell's inline bytes is built here and
+                    // kept in the session's value region (exec_stmt_raise's
+                    // message has no length limit).
+                    var wide: [@max(config.text_bytes, 2048)]u8 = undefined;
                     var used: usize = 0;
                     var next: usize = 0;
                     var at: usize = 0;
@@ -5471,13 +5475,24 @@ pub fn Routines(comptime config: types.Config) type {
                                 }
                             }
                         }
-                        if (piece.len > out.bytes.len - used) {
+                        if (piece.len > wide.len - used) {
                             if (!cut) return error.TextCapacity;
-                            piece = piece[0..messages.utf8Prefix(piece, out.bytes.len - used)];
+                            piece = piece[0..messages.utf8Prefix(piece, wide.len - used)];
                         }
-                        @memcpy(out.bytes[used..][0..piece.len], piece);
+                        @memcpy(wide[used..][0..piece.len], piece);
                         used += piece.len;
                     }
+                    if (used > out.bytes.len) {
+                        const Io = value_module.Io(config);
+                        if (Io.textIn(wide[0..used], self.host.routineSession())) |long| {
+                            out.* = long;
+                            return;
+                        } else |err| {
+                            if (!cut) return err;
+                            used = messages.utf8Prefix(wide[0..used], out.bytes.len);
+                        }
+                    }
+                    @memcpy(out.bytes[0..used], wide[0..used]);
                     out.len = used;
                 }
 
