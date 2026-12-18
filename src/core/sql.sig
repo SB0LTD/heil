@@ -6556,6 +6556,9 @@ pub fn Database(comptime config: Config) type {
                     if (update.returning.output) try self.validateTsqlOutput(update.table, .update, snap);
                     try self.ssiRead(slot, update.table);
                     try self.lockSources(slot);
+                    // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE:
+                    // the WITH entries run first, as for INSERT.
+                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
                     // Rule actions run before the original (B11 wave 4).
                     const actions = try self.ruleEnter(update.table, '2', snap);
                     defer if (actions) self.ruleLeave();
@@ -6576,6 +6579,7 @@ pub fn Database(comptime config: Config) type {
                     if (delete.returning.output) try self.validateTsqlOutput(delete.table, .delete, snap);
                     try self.ssiRead(slot, delete.table);
                     try self.lockSources(slot);
+                    if (self.workspace.plans.dml_len != 0) try self.modifyingCtes(slot, source, snap);
                     const actions = try self.ruleEnter(delete.table, '4', snap);
                     defer if (actions) self.ruleLeave();
                     const delete_returns = delete.returning.count != 0 and self.ruleKind(delete.table, '4', snap) == .everything and self.ruleReturns(delete.table, '4', snap);

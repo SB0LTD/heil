@@ -563,7 +563,10 @@ pub fn Binder(comptime config: types.Config) type {
             if (context.plans == null) return error.UnsupportedStatement;
             const q = &context.pool.queries[with];
             env.parent = context.dml_ctes;
-            try bindWithList(context, q, null, env, true);
+            // WITH (INSERT / UPDATE / DELETE ... RETURNING) UPDATE / DELETE:
+            // the entries run first (Database.modifyingCtes); WITH ...
+            // INSERT ... VALUES refuses them in the parser.
+            try bindWithList(context, q, null, env, false);
             return env;
         }
 
