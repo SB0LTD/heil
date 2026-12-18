@@ -9580,6 +9580,10 @@ pub fn Database(comptime config: Config) type {
                     if (args.count) |count| if (count < 0) return error.InvalidParameterValue;
                     const object = try self.largeObjectAt(args.oid, visible);
                     if (self.largeObjectPrivileges(object, self.session.role, visible) & CO.priv_select == 0) return self.denied("permission denied for large object {d}", .{args.oid});
+                    // be_lo_get: more than MaxAllocSize - VARHDRSZ bytes.
+                    const wanted = object.largeObjectLength() -| @as(u64, @intCast(args.offset));
+                    if ((if (args.count) |count| @min(wanted, @as(u64, @intCast(count))) else wanted) > 0x3fff_fffb)
+                        return self.raiseWith(error.ProgramLimitExceeded).message("large object read request is too large", .{}).raise();
                     return .{ .bytes = try self.readLargeObject(args.oid, object.largeObjectLength(), @intCast(args.offset),
                         if (args.count) |count| @intCast(count) else null, output, visible) };
                 },
