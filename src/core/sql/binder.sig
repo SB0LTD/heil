@@ -13702,9 +13702,13 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// format_type's name of a value type: a composite type's own name.
         fn valueTypeName(context: *const Context, ty: ast.Type, typmod: i32) []const u8 {
-            if (ty == .record and typmod > 0) if (compositeCatalog(context)) |user_types| {
-                if (user_types.byOid(.composite_type, @intCast(typmod), context.snapshot)) |index| return user_types.items[index].name.slice();
-            };
+            if (ty == .record and typmod > 0) {
+                // A table's row type is named by the table.
+                if (row_types.relationOfRowType(@intCast(typmod))) |relation| if (findTableOid(context, relation)) |slot| return context.tables[slot].name.slice();
+                if (compositeCatalog(context)) |user_types| {
+                    if (user_types.byOid(.composite_type, @intCast(typmod), context.snapshot)) |index| return user_types.items[index].name.slice();
+                }
+            }
             return typeDisplayName(ty);
         }
 
@@ -14411,14 +14415,27 @@ pub fn Binder(comptime config: types.Config) type {
                         const saved = n.*;
                         context.node(saved.a).next = none;
                         n.* = .{ .kind = .function, .name = saved.name, .b = saved.a, .next = saved.next };
-                        if (typeExpr(context, scope, id)) |_| return else |err| {
+                        // The call alone: its column projection would be
+                        // this field selection again.
+                        if (typeExprKind(context, scope, id)) |_| return deriveCollation(context, id) else |err| {
                             context.node(id).* = saved;
                             if (err != error.UndefinedFunction) return err;
                             if (context.report) |report| if (report.active) report.reset();
                         }
                     }
-                    // unknown_attribute: an anonymous record names no type.
-                    if (base.typmod <= 0 and !(base.kind == .row_constructor and base.star)) return fail(context, error.ColumnNotFound).message("could not identify column \"{s}\" in record data type", .{toName(context, n.name).slice()}).raise();
+                    // unknown_attribute, at the selection's base.
+                    const at = n.text.start;
+                    const placed = at != 0 and (context.stored_source_start == 0 or at < context.stored_source_start);
+                    const name = toName(context, n.name);
+                    // An anonymous record names no type.
+                    if (base.typmod <= 0 and !(base.kind == .row_constructor and base.star)) {
+                        const builder = fail(context, error.ColumnNotFound).message("could not identify column \"{s}\" in record data type", .{name.slice()});
+                        return (if (placed) builder.position(at) else builder).raise();
+                    }
+                    if (base.typmod > 0) {
+                        const builder = fail(context, error.ColumnNotFound).message("column \"{s}\" not found in data type {s}", .{ name.slice(), valueTypeName(context, base.ty, base.typmod) });
+                        return (if (placed) builder.position(at) else builder).raise();
+                    }
                     return error.ColumnNotFound;
                 };
             n.integer = @intCast(field.index);

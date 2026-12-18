@@ -8875,7 +8875,7 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.overlapsTail(row);
                     }
                     try self.expectSymbol(.rparen);
-                    return self.fieldTail(try self.subscriptTail(inner));
+                    return self.fieldTailFrom(try self.subscriptTail(inner), token.start);
                 },
                 .end => return error.Syntax,
                 .word, .quoted_word => {},
@@ -9244,6 +9244,12 @@ pub fn Parser(comptime config: types.Config) type {
         /// `(base).name` and `(base).*` field selection (B11 wave 5,
         /// composite lane), repeated and mixed with subscripts.
         fn fieldTail(self: *Self, base: u16) Error!u16 {
+            return self.fieldTailFrom(base, 0);
+        }
+
+        /// The same; `start`: the offset of the parenthesized base's `(`
+        /// (a missing field's error position; 0: none).
+        fn fieldTailFrom(self: *Self, base: u16, start: usize) Error!u16 {
             var current = base;
             while (self.mode == .standard and self.tokens.dialect == .postgres and self.isSymbol(.dot)) {
                 try self.advance();
@@ -9254,7 +9260,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 // A field name is any label (attr_name: ColLabel).
                 const name = try self.label();
-                const node = try self.pool.add(.{ .kind = .field_select, .a = current, .name = name });
+                const node = try self.pool.add(.{ .kind = .field_select, .a = current, .name = name, .text = .{ .start = @intCast(start), .end = @intCast(start), .len = 0 } });
                 try self.pool.raise(node, current);
                 current = try self.subscriptTail(node);
             }
