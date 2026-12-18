@@ -665,6 +665,14 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addTest(ctx, test_all, "test-png-decode", "src/image/png_decode.sig", &.{
         importEntry("inflate", "src/core/inflate.sig"),
     });
+    // Apple asset catalogs (Assets.car). LZFSE/LZVN arrive through
+    // assetcar.Codecs; src/image/assetcar/whatsapp_test.sig is the
+    // real-catalog check (needs the compress module and local files).
+    const assetcar = try ctx.addModule("assetcar", "src/image/assetcar/assetcar.sig");
+    try wire(ctx, assetcar, "inflate", "src/core/inflate.sig");
+    _ = try addTest(ctx, test_all, "test-assetcar", "src/image/assetcar/assetcar.sig", &.{
+        importEntry("inflate", "src/core/inflate.sig"),
+    });
     _ = try ctx.addModule("image", "src/image/image.sig");
     _ = try addTest(ctx, test_all, "test-image", "src/image/image.sig", &.{});
     const layout = try ctx.addModule("layout", "src/image/layout.sig");
