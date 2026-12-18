@@ -3794,7 +3794,8 @@ pub fn Routines(comptime config: types.Config) type {
                     }
                     try self.cursor.expectSymbol(.semicolon);
                     if (not_null and initial == null) return error.NullValueNotAllowed;
-                    if (constant and initial == null) return error.Syntax;
+                    // A CONSTANT without a default stays NULL (pl_gram.y
+                    // asks a default only of NOT NULL).
                     const index = try self.frame.declare(name.slice(), typed.spec.ty, typed.spec.typmod);
                     self.frame.variables.items[index].domain = typed.domain;
                     self.frame.constant[index] = constant;
@@ -4834,9 +4835,15 @@ pub fn Routines(comptime config: types.Config) type {
                 }
 
                 /// The portal name an OPEN uses: the variable's value, else
-                /// null (a new unnamed portal).
+                /// null (a new unnamed portal), which the variable then
+                /// names (exec_check_assignable: 22005 for a CONSTANT).
                 fn givenPortal(self: *Self, variable: usize, out: *V.Text) Error!?[]const u8 {
                     const value = self.frame.cells[variable];
+                    if (value != .text and self.frame.constant[variable]) {
+                        var text: [128]u8 = undefined;
+                        const message = std.fmt.bufPrint(&text, "variable \"{s}\" is declared CONSTANT", .{self.frame.variables.items[variable].name.slice()}) catch "variable is declared CONSTANT";
+                        return self.raiseFailure(error.ErrorInAssignment, "22005", message);
+                    }
                     if (value != .text) return null;
                     out.* = value.text;
                     return out.slice();
