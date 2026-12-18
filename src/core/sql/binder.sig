@@ -19411,6 +19411,15 @@ pub fn Binder(comptime config: types.Config) type {
                     column.typmod = @intCast(compositeCatalog(context).?.items[composite].oid);
                     return;
                 };
+                // A table's row type.
+                if (populated) {
+                    const found: ?usize = resolveTable(context, column.qualifier) catch null;
+                    if (found) |slot| if (row_types.hasRowType(context.tables[slot].relkind)) {
+                        column.cast_type = .record;
+                        column.typmod = @intCast(row_types.rowTypeOf(context.tables[slot].oid));
+                        return;
+                    };
+                }
                 if (try userTypeLookup(context, column.qualifier, .{}, .enum_type, false) != null or
                     try userTypeLookup(context, column.qualifier, .{}, .composite_type, false) != null) return error.UnsupportedStatement;
                 return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).raise();
