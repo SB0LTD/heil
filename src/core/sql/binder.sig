@@ -12360,6 +12360,15 @@ pub fn Binder(comptime config: types.Config) type {
             return index;
         }
 
+        /// An identity or serial column (a sequence the table owns).
+        fn ownsSequence(entry: *const S.Table) bool {
+            for (entry.columns[0..entry.column_count]) |*column| {
+                if (column.default_kind == .identity_always or column.default_kind == .identity_by_default) return true;
+                if (column.default_kind == .default and std.mem.indexOf(u8, column.expression.slice(), "nextval(") != null) return true;
+            }
+            return false;
+        }
+
         /// A DML target: a table (or a partitioned table for INSERT);
         /// materialized views are 42809, views 0A000.
         fn writableTable(context: *const Context, index: usize, routed: bool) Error!usize {
@@ -23689,7 +23698,9 @@ pub fn Binder(comptime config: types.Config) type {
             if (alter.view and kind != 'v') return error.WrongObjectType;
             if (kind == 'v') return bindAlterView(context, alter, index, bound);
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
-                .set_schema => if (kind == 'r') return error.UnsupportedStatement,
+                // AlterTableNamespace moves the table's owned sequences
+                // too: a table that owns one stays outside the subset.
+                .set_schema => if (kind != 'r' or ownsSequence(&context.tables[index]) or context.tables[index].parent != 0 or hasChildren(context, context.tables[index].oid)) return error.UnsupportedStatement,
                 .view_options => return error.WrongObjectType,
                 else => {},
             };
@@ -24475,8 +24486,20 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.UndefinedObject).message("constraint \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), out.name.slice() }).raise();
                     }
                 },
-                // Views only (bindAlterView); rejected above for tables.
-                .set_schema, .view_options => return error.UnsupportedStatement,
+                // AlterTableNamespace: CheckSetNamespace, then the new
+                // schema (the engine writes dependent views' text again).
+                .set_schema => |ident| {
+                    const schema_name = toName(context, ident);
+                    if (std.mem.startsWith(u8, schema_name.slice(), "pg_temp") or (context.temp_namespace != 0 and entry.namespace == context.temp_namespace))
+                        return fail(context, error.UnsupportedStatement).message("cannot move objects into or out of temporary schemas", .{}).raise();
+                    const target = try qualifierNamespace(context, ident);
+                    if (target == entry.namespace) continue;
+                    if (context.namespace_create) |privilege| try privilege.check(privilege.ptr, context.session.role, target, context.snapshot, true);
+                    if (relationNameTaken(context, target, out.name.slice())) return error.TableExists;
+                    out.namespace = target;
+                },
+                // Views only (bindAlterView).
+                .view_options => return error.UnsupportedStatement,
                 .rename_constraint => |*rename| {
                     // ddl-dml (wave 4): 42704 when missing, 42710 when the
                     // table has the new name, 42P07 when an index-backed
