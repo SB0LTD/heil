@@ -23393,9 +23393,9 @@ pub fn Binder(comptime config: types.Config) type {
                 try dropAlterColumn(context, entry, out, other, cascade);
                 position = alterColumn(out, dropped.slice()) orelse return error.ColumnNotFound;
             }
-            // A table keeps at least one column; identity columns
-            // keep their positions (their sequences record them).
-            if (out.count == 1) return error.UnsupportedStatement;
+            // The last column may go (PostgreSQL keeps a zero-column
+            // table, as CREATE TABLE t () makes); identity columns keep
+            // their positions (their sequences record them).
             for (out.columns[position..out.count]) |*column| switch (column.default_kind) {
                 .identity_always, .identity_by_default => return error.UnsupportedStatement,
                 else => {},
