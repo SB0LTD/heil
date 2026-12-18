@@ -184,6 +184,26 @@ pub const access_methods = [_]struct { oid: u32, name: []const u8, kind: u8, han
     .{ .oid = 3580, .name = "brin", .kind = 'i', .handler = 335, .handler_name = "brinhandler", .result = 325 },
     .{ .oid = 4000, .name = "spgist", .kind = 'i', .handler = 334, .handler_name = "spghandler", .result = 325 },
 };
+/// pg_description rows initdb loads for built-in objects (pg_am.dat and
+/// pg_operator.dat descr fields; round 7, psqlmisc lane): the ones psql's
+/// describe commands show here. A COMMENT ON replaces one.
+pub const builtin_descriptions = [_]struct { objoid: u32, classoid: u32, text: []const u8 }{
+    .{ .objoid = heap_access_method, .classoid = 2601, .text = "heap table access method" },
+    .{ .objoid = btree_access_method, .classoid = 2601, .text = "b-tree index access method" },
+    .{ .objoid = hash_access_method, .classoid = 2601, .text = "hash index access method" },
+    .{ .objoid = 783, .classoid = 2601, .text = "GiST index access method" },
+    .{ .objoid = 2742, .classoid = 2601, .text = "GIN index access method" },
+    .{ .objoid = 4000, .classoid = 2601, .text = "SP-GiST index access method" },
+    .{ .objoid = 3580, .classoid = 2601, .text = "block range index (BRIN) access method" },
+    .{ .objoid = 558, .classoid = 2617, .text = "negate" },
+};
+
+/// The built-in description of (objoid, classoid); classoid 0 matches any.
+pub fn builtinDescription(objoid: u32, classoid: u32) ?[]const u8 {
+    for (builtin_descriptions) |row| if (row.objoid == objoid and (classoid == 0 or row.classoid == classoid)) return row.text;
+    return null;
+}
+
 pub const internal_type_oid: u32 = 2281;
 pub const builtin_pseudo_types = [_]struct { oid: u32, name: []const u8, bytes: i16, input: []const u8, storage: u8 = 'p' }{
     .{ .oid = 269, .name = "table_am_handler", .bytes = 4, .input = "table_am_handler_in" },

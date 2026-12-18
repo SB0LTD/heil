@@ -22417,7 +22417,8 @@ pub fn Database(comptime config: Config) type {
             const text: []const u8 = switch (kind) {
                 .function_arguments, .function_identity_arguments, .function_result, .function_sqlbody, .function_definition => return self.functionCatalogText(kind, object, snap, out),
                 .role_name => self.catalog_objects.roleName(object, snap) orelse return null,
-                .description => self.catalog_objects.description(object, classoid, sub, snap) orelse return null,
+                .description => self.catalog_objects.description(object, classoid, sub, snap) orelse
+                    (if (sub == 0) catalog_module.builtinDescription(object, classoid) else null) orelse return null,
                 .shared_description => if (classoid == CO.class_authid) self.catalog_objects.description(object, classoid, 0, snap) orelse return null else return null,
                 .object_description => return self.describeObject(classoid, object, sub, snap, out),
                 .domain_base_type => return self.domainBaseType(object, snap, out),
@@ -23914,6 +23915,11 @@ pub fn Database(comptime config: Config) type {
                 if (shared != (view == .pg_shdescription)) continue;
                 const text = try sinkTextCell(sink, o.textSlice());
                 if (shared) try sink.add(&.{ intCell(o.target), intCell(o.grantee), text }) else try sink.add(&.{ intCell(o.target), intCell(o.grantee), intCell(o.sub), text });
+            };
+            // initdb's descriptions of built-in objects a comment has not replaced.
+            if (view == .pg_description) for (catalog_module.builtin_descriptions) |row| {
+                if (self.catalog_objects.description(row.objoid, row.classoid, 0, snapshot) != null) continue;
+                try sink.add(&.{ intCell(row.objoid), intCell(row.classoid), intCell(0), try sinkTextCell(sink, row.text) });
             };
         }
 

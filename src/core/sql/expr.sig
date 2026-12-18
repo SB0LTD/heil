@@ -1217,6 +1217,9 @@ pub fn Eval(comptime config: types.Config) type {
             const names = [_][]const u8{ "pg_class", "pg_namespace", "pg_authid", "pg_foreign_data_wrapper", "pg_foreign_server", "pg_publication", "pg_policy", "pg_largeobject", "pg_collation" };
             const oids = [_]u32{ 1259, 2615, 1260, 2328, 1417, 6104, 3256, 2613, 3456 };
             for (names, oids) |known, oid| if (types.same(known, name)) return oid;
+            // obj_description's subquery: any pg_catalog relation by name
+            // (pg_proc, pg_type, pg_am, pg_operator, ...).
+            for (catalog.bootstrap_relations) |relation| if (types.same(@tagName(relation.view), name)) return relation.oid;
             return null;
         }
 
