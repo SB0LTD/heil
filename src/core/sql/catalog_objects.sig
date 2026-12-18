@@ -4559,7 +4559,7 @@ pub fn Objects(comptime config: types.Config) type {
             const known = (raw >= 1 and raw <= @intFromEnum(Kind.routine_default_acl)) or (raw >= first_lane_kind and raw <= last_lane_kind) or
                 raw == @intFromEnum(Kind.collation) or (raw >= first_domain_kind and raw <= last_domain_kind) or
                 raw == @intFromEnum(Kind.extension) or raw == @intFromEnum(Kind.range_type) or raw == @intFromEnum(Kind.multirange_type) or raw == @intFromEnum(Kind.base_type) or
-                raw == @intFromEnum(Kind.user_mapping) or
+                raw == @intFromEnum(Kind.user_mapping) or raw == @intFromEnum(Kind.index_inherits) or
                 (raw >= first_ddl_kind and raw <= last_ddl_kind) or raw == @intFromEnum(Kind.event_trigger) or raw == @intFromEnum(Kind.operator) or raw == @intFromEnum(Kind.amop) or raw == @intFromEnum(Kind.amproc);
             if (!known) return error.InvalidChangeRecord;
             return @enumFromInt(raw);

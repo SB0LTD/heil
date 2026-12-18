@@ -24401,6 +24401,15 @@ pub fn Binder(comptime config: types.Config) type {
                             try addMemberForeignKey(context, definition, &context.tables[found.slot], entry, out);
                             continue;
                         }
+                        // A parent's PRIMARY KEY gives each inheritance child
+                        // NOT NULL key columns (PostgreSQL 18; round 7 ddl).
+                        if (definition.kind == .primary) {
+                            for (context.pool.namesOf(definition.columns)) |ident| {
+                                const position = alterColumn(out, toName(context, ident).slice()) orelse continue;
+                                try setNotNull(context, false, &context.tables[found.slot], out, position, null, false, .set);
+                            }
+                            continue;
+                        }
                         if (definition.kind != .check or definition.no_inherit) continue;
                         const text = definition.expression.slice(context.source);
                         const root = &context.tables[found.slot];
@@ -24455,15 +24464,6 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.InvalidTableDefinition).message("cannot add NO INHERIT constraint to partitioned table \"{s}\"", .{out.name.slice()}).raise();
                     if (definition.kind == .check and !definition.no_inherit and alter.only and hasChildren(context, entry.oid))
                         return fail(context, error.InvalidTableDefinition).message("constraint must be added to child tables too", .{}).raise();
-                    // A parent's PRIMARY KEY gives each inheritance child
-                    // NOT NULL key columns (PostgreSQL 18; round 7 ddl).
-                    if (definition.kind == .primary and context.family_target != null) {
-                        for (context.pool.namesOf(definition.columns)) |ident| {
-                            const position = alterColumn(out, toName(context, ident).slice()) orelse continue;
-                            try setNotNull(context, false, &context.tables[found.slot], out, position, null, false, .set);
-                        }
-                        continue;
-                    }
                     if (definition.kind == .primary) {
                         // An inheritance parent or child, or a partition,
                         // takes a key of its own; a partitioned table with

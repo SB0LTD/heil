@@ -593,7 +593,7 @@ fn dropColumnCascade() !void {
 
 // ---- partitioned index hierarchy (round 7) ----------------------------------
 
-const index_tree = "SELECT c.relname, p.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_class p ON p.oid = i.inhparent WHERE c.relkind IN ('i', 'I') ORDER BY 1";
+const index_tree = "SELECT inhrelid::regclass::text, inhparent::regclass::text FROM pg_inherits WHERE inhparent <> 'ip'::regclass ORDER BY 1";
 
 fn partitionedIndexes() !void {
     reset();
@@ -643,7 +643,8 @@ fn multiActionKeys() !void {
     try run("CREATE TABLE pk_child() INHERITS (pk_parent)");
     try run("INSERT INTO pk_parent VALUES (1, 1)");
     try run("ALTER TABLE pk_parent ADD PRIMARY KEY (b)");
-    try expect("SELECT c.relname, a.attnotnull FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE a.attname = 'b' AND c.relname LIKE 'pk%' ORDER BY 1", "pk_child|t;pk_parent|t");
+    try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'pk_parent'::regclass AND attname = 'b'", "t");
+    try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'pk_child'::regclass AND attname = 'b'", "t");
     try rejects("INSERT INTO pk_parent VALUES (2, 1)", error.PrimaryKeyViolation, "SELECT count(*) FROM pk_parent", "1");
     try sameState(&.{ "SELECT f1, f2, f4 FROM ma ORDER BY f1", "SELECT * FROM pk_parent ORDER BY b" });
 }
