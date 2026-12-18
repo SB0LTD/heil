@@ -1528,11 +1528,16 @@ pub fn Engine(comptime config: types.Config) type {
 
         pub const Tri = enum { false_value, true_value, unknown };
 
+        /// A PASSING variable of a date / time type and its value.
+        pub const TypedVar = struct { name: []const u8, dt: Datetime };
+
         pub const Context = struct {
             path: *const P,
             root: Item,
             current: Item,
             vars: ?[]const u8 = null,
+            /// PASSING date / time values: datetime items, not strings.
+            typed_vars: []const TypedVar = &.{},
             lax: bool = true,
             ignore_structural: bool = true,
             /// executeJsonPath without a result list (lax exists): the
@@ -1757,6 +1762,8 @@ pub fn Engine(comptime config: types.Config) type {
                 },
                 .current => return next(ctx, node, ctx.current, sink),
                 .variable => {
+                    const scratch_at = ctx.scratch.len;
+                    defer ctx.scratch.len = scratch_at;
                     const found = try variable(ctx, node);
                     const saved = .{ ctx.base_bytes, ctx.base_at, ctx.base_id };
                     ctx.base_bytes = ctx.vars.?;
@@ -1816,7 +1823,18 @@ pub fn Engine(comptime config: types.Config) type {
             const name = ctx.path.bytes(node);
             const object = ctx.vars orelse return fail(ctx, error.UndefinedObject, "could not find jsonpath variable \"{s}\"", .{name});
             var members = jsonb.Members.init(object, 0);
-            while (members.next()) |member| if (types.same(member.key, name)) return .{ .bytes = object, .at = member.value };
+            while (members.next()) |member| if (types.same(member.key, name)) {
+                // A date / time value passed in is a datetime item
+                // (JsonItemFromDatum, its zone 0), shown as XSD text.
+                for (ctx.typed_vars) |typed| if (types.same(typed.name, name)) {
+                    var buffer: [64]u8 = undefined;
+                    const shown = temporal.formatXsd(@intFromEnum(typed.dt.kind.?), typed.dt.value, typed.dt.tz, &buffer);
+                    var out = try stringItem(ctx, shown);
+                    out.dt = typed.dt;
+                    return out;
+                };
+                return .{ .bytes = object, .at = member.value };
+            };
             return fail(ctx, error.UndefinedObject, "could not find jsonpath variable \"{s}\"", .{name});
         }
 
