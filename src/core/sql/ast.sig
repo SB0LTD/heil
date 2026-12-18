@@ -490,6 +490,18 @@ pub fn selectSetCall(n: *const Node) bool {
     return setFunction(n.func) or n.func == .srf_series or n.func == .srf_unnest or n.func == .srf_subscripts or n.func == .srf_expandarray or n.func == .srf_aclexplode or (n.func == .routine and n.boolean);
 }
 
+/// A built-in set-returning function by name, for unbound definitions
+/// (a view's stored query before binding names its calls only).
+pub fn setReturningName(name: []const u8) bool {
+    const names = [_][]const u8{
+        "generate_series", "generate_subscripts", "unnest", "regexp_matches", "regexp_split_to_table", "jsonb_path_query",
+        "json_array_elements", "jsonb_array_elements", "json_array_elements_text", "jsonb_array_elements_text",
+        "json_each", "jsonb_each", "json_each_text", "jsonb_each_text", "json_object_keys", "jsonb_object_keys", "aclexplode",
+    };
+    for (names) |known| if (types.same(known, name)) return true;
+    return false;
+}
+
 /// Cast typmods marking `::regclass` / `::regtype` (OID-valued casts).
 pub const regclass_typmod: i32 = -2;
 pub const regtype_typmod: i32 = -3;
@@ -834,7 +846,7 @@ pub const domain_constraints: usize = 16;
 pub fn Ast(comptime config: types.Config) type {
     return struct {
         /// What a syntax error was found at (scan.l / gram.y messages).
-        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, select_into_here, select_into_view, select_into_copy };
 
         /// Operands a chain of AND, of OR, or of binary operators of one
         /// precedence may have and still parse as the left-deep tree it
@@ -1471,6 +1483,12 @@ pub fn Ast(comptime config: types.Config) type {
             as_query: u16 = none,
             as_columns: Run = .{},
             with_data: bool = true,
+            /// CREATE TABLE ... AS EXECUTE name [(args)]: the prepared
+            /// statement, its argument list, and where EXECUTE starts.
+            as_execute: ?Ident = null,
+            as_execute_args: u16 = none,
+            as_execute_count: usize = 0,
+            as_execute_at: usize = 0,
             /// GLOBAL TEMP (PostgreSQL's deprecation WARNING, then LOCAL).
             global_temp: bool = false,
             /// ON COMMIT PRESERVE ROWS / DELETE ROWS / DROP (B11 wave 5).
@@ -1572,6 +1590,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// WHERE of the auto-updatable view a MERGE names (rewritten
             /// onto its base relation), over the target only.
             target_where: u16 = none,
+            /// RETURNING (PostgreSQL 17/18): the target's, the sources',
+            /// OLD / NEW and merge_action().
+            returning: Returning = .{},
         };
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the
@@ -2004,7 +2025,17 @@ pub fn Ast(comptime config: types.Config) type {
 
         /// View options of ALTER VIEW SET / RESET: bits 1 check_option, 2
         /// security_barrier, 4 security_invoker; SET gives their values.
-        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false };
+        pub const ViewOptions = struct { set: u8 = 0, reset: u8 = 0, check_option: u8 = 0, barrier: bool = false, invoker: bool = false,
+            /// security_invoker came before security_barrier in the list.
+            invoker_first: bool = false,
+            /// A refused option (the binder raises PostgreSQL's 22023):
+            /// 1 unrecognized parameter (`bad_name`), 2 a boolean option's
+            /// invalid value, 3 check_option's (`bad_value`; `bad_option`
+            /// the option bit).
+            bad: u8 = 0,
+            bad_option: u8 = 0,
+            bad_name: Span = .{},
+            bad_value: Span = .{} };
 
         /// ALTER TABLE [IF EXISTS] [ONLY] name action [, ...] | RENAME ...
         pub const AlterTable = struct {

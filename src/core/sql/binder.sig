@@ -729,6 +729,12 @@ pub fn Binder(comptime config: types.Config) type {
             /// Target rows outside it are neither matched nor unmatched by
             /// source (a view's WHERE, Ast.Merge.target_where).
             target_where: u16 = none,
+            /// RETURNING: relation 0 the action's image of the target
+            /// (new, or old for DELETE), 1.. the sources, then OLD
+            /// (`images`), NEW (`images + 1`) and merge_action()'s one-cell
+            /// row (`images + 2`).
+            returning: Returning = .{},
+            images: u8 = 0,
         };
 
         /// DROP SCHEMA target: its slot and OID.
@@ -1039,14 +1045,24 @@ pub fn Binder(comptime config: types.Config) type {
             const empty: Scope = .{};
             var item = head;
             var index: usize = 0;
+            var given: usize = 0;
+            var probe = head;
+            while (probe != none) : (probe = context.node(probe).next) given += 1;
+            // "wrong number of parameters for prepared statement" (42601);
+            // the caller names the statement.
+            if (given != params.count) return error.Syntax;
             while (item != none) : (index += 1) {
-                if (index == params.count) return error.Syntax;
                 const next = context.node(item).next;
                 try typeExpr(context, &empty, item);
-                out[index] = try convert(context, item, params.types[index], -1, .assignment);
+                const ty = context.node(item).ty;
+                out[index] = convert(context, item, params.types[index], -1, .assignment) catch |err| switch (err) {
+                    error.TypeMismatch, error.UndefinedFunction => return (if (leftmostStart(context, item)) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch))
+                        .message("parameter ${d} of type {s} cannot be coerced to the expected type {s}", .{ index + 1, typeDisplayName(ty), typeDisplayName(params.types[index]) })
+                        .hint("You will need to rewrite or cast the expression.", .{}).raise(),
+                    else => return err,
+                };
                 item = next;
             }
-            if (index != params.count) return error.Syntax;
         }
 
         pub const no_cte: u8 = 0xff;
@@ -1216,6 +1232,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// First visible FROM item: a parenthesized join operand's ON
             /// and LATERAL items see only the items of their own group.
             rel_first: usize = 0,
+            /// rels[rel_count..hidden_end] exist but this part of the query
+            /// cannot see them (MERGE's NOT MATCHED BY SOURCE and sources).
+            hidden_end: usize = 0,
             /// A plain ORDER BY column may name a SEARCH sequence column.
             search_order: bool = false,
             using: [config.columns]Using = undefined,
@@ -7886,6 +7905,8 @@ pub fn Binder(comptime config: types.Config) type {
             switch (n.kind) {
                 .function => {
                     if (n.name.len == 0) return err;
+                    if (isMergeAction(context, n)) return failAt(context, error.Syntax, identStart(if (n.qualifier.len != 0) n.qualifier else n.name))
+                        .message("MERGE_ACTION() can only be used in the RETURNING list of a MERGE command", .{}).raise();
                     const builder = failAt(context, err, identStart(if (n.qualifier.len != 0) n.qualifier else n.name));
                     if (n.qualifier.len != 0) {
                         _ = builder.message("function {s}.", .{toName(context, n.qualifier).slice()});
@@ -8587,6 +8608,18 @@ pub fn Binder(comptime config: types.Config) type {
                     // A domain named anywhere in an expression (S071, B11
                     // wave 5); composite types too (composite lane); enums
                     // only as a projected root.
+                    // `'literal'::unknown` keeps the literal untyped.
+                    if (n.cast_type == .unknown and !n.star and n.name.len != 0 and types.same(toName(context, n.name).slice(), "unknown") and
+                        (n.qualifier.len == 0 or types.same(toName(context, n.qualifier).slice(), "pg_catalog")))
+                    {
+                        try typeExpr(context, scope, n.a);
+                        const operand = context.node(n.a);
+                        if (operand.ty != .unknown) return error.CannotCoerce;
+                        const next = n.next;
+                        n.* = operand.*;
+                        n.next = next;
+                        return;
+                    }
                     if (n.cast_type == .unknown and !try bindDomainCast(context, n) and !try bindEnumCast(context, n) and !try bindRangeCast(context, n)) {
                         // `x::name[]` (records lane): an array of a composite type.
                         if (n.star) return bindCompositeArrayCast(context, scope, id);
@@ -9450,7 +9483,34 @@ pub fn Binder(comptime config: types.Config) type {
             if (target == .boolean and value.integral(ty) and context.booleanIntegers()) return id;
             if (value.integral(target) and value.integral(ty)) return id;
             if (ty == target) return id;
-            return convert(context, id, target, -1, .assignment);
+            return convert(context, id, target, -1, .assignment) catch |err| assignmentMismatch(context, id, column, ty, target, err);
+        }
+
+        /// transformAssignedExpr's 42804 when no assignment cast exists:
+        /// the column, both types and the expression's position.
+        noinline fn assignmentMismatch(context: *const Context, id: u16, column: *const V.Column, ty: ast.Type, target: ast.Type, err: Error) Error {
+            if (err != error.TypeMismatch and err != error.CannotCoerce) return err;
+            const report = context.report orelse return err;
+            if (report.active and report.err == err) return err;
+            if (ty == .unknown) return err;
+            var column_buffer: [64]u8 = undefined;
+            var value_buffer: [64]u8 = undefined;
+            const builder = if (expressionStart(context, id)) |offset| failAt(context, error.TypeMismatch, offset) else fail(context, error.TypeMismatch);
+            return builder.message("column \"{s}\" is of type {s} but expression is of type {s}", .{ column.name.slice(), typeNameText(target, &column_buffer), typeNameText(ty, &value_buffer) })
+                .hint("You will need to rewrite or cast the expression.", .{}).raise();
+        }
+
+        /// exprLocation for the expressions that record where they start:
+        /// a column (its qualifier first), a named call, a cast's operand.
+        fn expressionStart(context: *const Context, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .column => if (n.qualifier.len != 0) identStart(n.qualifier) else if (n.name.len != 0) identStart(n.name) else null,
+                .function => if (n.qualifier.len != 0) identStart(n.qualifier) else if (n.name.len != 0) identStart(n.name) else null,
+                .cast => expressionStart(context, n.a),
+                else => null,
+            };
         }
 
         const Strength = struct { name: []const u8, strength: u8 };
@@ -9707,7 +9767,7 @@ pub fn Binder(comptime config: types.Config) type {
             };
             if (!temporary) return namespace;
             if (context.temp_namespace == 0) return error.UnsupportedStatement;
-            if (schema != null and namespace != context.temp_namespace) return error.InvalidTableDefinition;
+            if (schema != null and namespace != context.temp_namespace) return fail(context, error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
             return context.temp_namespace;
         }
 
@@ -10541,7 +10601,7 @@ pub fn Binder(comptime config: types.Config) type {
                         acc = assigned;
                         continue;
                     }
-                    if (context.node(assigned).kind == .default_value) return indirectDefault(context, template, valuesItemOffset(context, row, position));
+                    if (context.node(assigned).kind == .default_value) return indirectDefault(context, template, targetStart(context, template) orelse valuesItemOffset(context, row, position));
                     const definition = &entry.columns[column];
                     if (acc == none) acc = try nullOfColumn(context, definition);
                     acc = try indirectAssign(context, template, acc, assigned, definition);
@@ -10562,6 +10622,16 @@ pub fn Binder(comptime config: types.Config) type {
             const text = if (context.node(first).kind == .field_select) "cannot set a subfield to DEFAULT" else "cannot set an array element to DEFAULT";
             const builder = fail(context, error.UnsupportedStatement).message("{s}", .{text});
             return (if (offset != 0) builder.position(offset) else builder).raise();
+        }
+
+        /// The target column's offset in the column list (the ResTarget
+        /// location PostgreSQL's DEFAULT refusals point at).
+        fn targetStart(context: *const Context, tree: u16) ?usize {
+            var step = tree;
+            while (isIndirectStep(context.node(step))) step = indirectInner(context, step);
+            const base = context.node(step);
+            if ((base.kind != .column and base.kind != .null_literal) or base.name.len == 0 or base.name.span.start == 0) return null;
+            return identStart(base.name);
         }
 
         fn isIndirectStep(n: *const ast.Node) bool {
@@ -10727,7 +10797,22 @@ pub fn Binder(comptime config: types.Config) type {
             const wanted = if (targets.indirect) targets.count else out.count;
             if (p.count != wanted) return insertCountError(context, columns, wanted, p.count, none);
             for (0..p.count) |position| if (p.tys[position] == .unknown) {
-                try castColumn(context, root, position, types.typeOfData(entry.columns[out.mapping[position]].data_type));
+                if (!targets.indirect) {
+                    try castColumn(context, root, position, types.typeOfData(entry.columns[out.mapping[position]].data_type));
+                    continue;
+                }
+                // A subscripted or field target: the type it assigns (a
+                // typed read of the target over NULL of its column).
+                const definition = &entry.columns[targets.columns[position]];
+                const template = targets.templates[position];
+                var ty = types.typeOfData(definition.data_type);
+                if (template != none) {
+                    const probe = try cloneWithBase(context, template, try nullOfColumn(context, definition));
+                    const empty: Scope = .{};
+                    try typeExpr(context, &empty, probe);
+                    ty = context.node(probe).ty;
+                }
+                if (ty != .record and ty != .unknown) try castColumn(context, root, position, ty);
             };
             try resolveUnknown(context, root);
             if (targets.indirect) {
@@ -11388,6 +11473,9 @@ pub fn Binder(comptime config: types.Config) type {
         /// 42703 when its row type has no such field.
         fn bindFieldSelect(context: *const Context, scope: *const Scope, id: u16) Error!void {
             const n = context.node(id);
+            // `SET (a, b) = (expr)` (parser singleSourceSet).
+            if (n.boolean) return (if (expressionStart(context, n.a)) |offset| failAt(context, error.Syntax, offset) else fail(context, error.Syntax))
+                .message("source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression", .{}).raise();
             // `(a).*` is a select list's row expansion only (0A000 here).
             if (n.star) return error.UnsupportedStatement;
             try typeExpr(context, scope, n.a);
@@ -12888,6 +12976,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// errorMissingRTE: a qualifier naming no FROM item. When an
         /// aliased item hides a table of that name, PostgreSQL says so.
         fn missingRelationEntry(context: *const Context, scope: *const Scope, name: []const u8, offset: usize) Error {
+            // errorMissingRTE: an entry this part of the query cannot see
+            // (before the first visible item).
+            const hidden = scope.rels[scope.rel_count..@max(scope.rel_count, scope.hidden_end)];
+            for ([_][]const Relation{ scope.rels[0..scope.rel_first], hidden }) |entries| for (entries) |*rel| {
+                if (!types.same(rel.name.slice(), name)) continue;
+                return failAt(context, error.TableNotFound, offset).message("invalid reference to FROM-clause entry for table \"{s}\"", .{name})
+                    .detail("There is an entry for table \"{s}\", but it cannot be referenced from this part of the query.", .{name}).raise();
+            };
             var current: ?*const Scope = scope;
             while (current) |s| : (current = s.parent) {
                 for (s.rels[0..s.rel_count]) |*rel| {
@@ -16151,6 +16247,10 @@ pub fn Binder(comptime config: types.Config) type {
                         const view = &context.tables[item.view_table];
                         if (row_types.hasRowType(view.relkind)) rel.row_type = row_types.rowTypeOf(view.oid);
                         const child_plan = &plans.items[child];
+                        // PostgreSQL expands a stored `*` when the view is
+                        // created: columns added to its relations later are
+                        // not the view's (they follow the original ones).
+                        if (child_plan.count > view.column_count) child_plan.count = view.column_count;
                         if (child_plan.count != view.column_count) return error.InvalidColumnReference;
                         // The stored names belong to the outward relation.
                         // The inner query binds ORDER BY and GROUP BY first.
@@ -17611,7 +17711,8 @@ pub fn Binder(comptime config: types.Config) type {
                                 for (0..position) |earlier| if (targets.columns[earlier] == column and targets.templates[earlier] == none) {
                                     plain = true;
                                 };
-                                if (plain) return if (template != none or insert.indirection != none) multipleAssignments(context, entry, column) else error.DuplicateColumn;
+                                if (plain) return if (template != none or insert.indirection != none) multipleAssignments(context, entry, column) else
+                                    failAt(context, error.DuplicateColumn, ident.span.start).message("column \"{s}\" specified more than once", .{toName(context, ident).slice()}).raise();
                                 continue;
                             }
                             mapping[count] = column;
@@ -17735,8 +17836,16 @@ pub fn Binder(comptime config: types.Config) type {
                             .generated, .identity_always => return error.GeneratedAlways,
                             else => {},
                         }
+                        // Where the value starts, before typing rewrites it
+                        // (a `v.*` becomes its row).
+                        const start = expressionStart(context, assigned);
                         try typeExpr(context, &scope, assigned);
-                        out.values[column] = try assignment(context, assigned, &entry.columns[column]);
+                        out.values[column] = assignment(context, assigned, &entry.columns[column]) catch |err| {
+                            if (start) |offset| if (context.report) |report| {
+                                if (report.describes(err) and report.position == 0 and !(context.stored_source_start != 0 and offset >= context.stored_source_start)) report.at(offset);
+                            };
+                            return err;
+                        };
                     }
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, update.where), update.security);
                     out.current_of = update.current_of;
@@ -18408,6 +18517,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.namespace = target;
                 },
                 .view_options => |options| {
+                    try viewOptionsValid(context, &options);
                     if (options.set & 1 != 0) out.extras.check_option = options.check_option;
                     if (options.reset & 1 != 0) out.extras.check_option = 0;
                     out.extras.view_flags = viewFlags(out.extras.view_flags, &options);
@@ -18421,11 +18531,34 @@ pub fn Binder(comptime config: types.Config) type {
         /// security_invoker (B11 wave 6).
         pub fn viewFlags(current: u8, options: *const Ast.ViewOptions) u8 {
             var flags = current;
+            // reloptions keep their written order: a newly set option goes
+            // after the ones already there.
+            const barrier_new = options.set & 2 != 0 and current & S.view_barrier_set == 0;
+            const invoker_new = options.set & 4 != 0 and current & S.view_invoker_set == 0;
+            if (barrier_new and invoker_new) {
+                flags = if (options.invoker_first) flags | S.view_invoker_first else flags & ~S.view_invoker_first;
+            } else if (barrier_new) {
+                flags |= S.view_invoker_first;
+            } else if (invoker_new) flags &= ~S.view_invoker_first;
             if (options.set & 2 != 0) flags = (flags & ~S.view_barrier_on) | S.view_barrier_set | (if (options.barrier) S.view_barrier_on else 0);
             if (options.set & 4 != 0) flags = (flags & ~S.view_invoker_on) | S.view_invoker_set | (if (options.invoker) S.view_invoker_on else 0);
             if (options.reset & 2 != 0) flags &= ~(S.view_barrier_set | S.view_barrier_on);
             if (options.reset & 4 != 0) flags &= ~(S.view_invoker_set | S.view_invoker_on);
+            // The order bit only matters (and is only kept) with both set.
+            if (flags & S.view_barrier_set == 0 or flags & S.view_invoker_set == 0) flags &= ~S.view_invoker_first;
             return flags;
+        }
+
+        /// A view option the parser refused, with reloptions.c's 22023.
+        fn viewOptionsValid(context: *const Context, options: *const Ast.ViewOptions) Error!void {
+            switch (options.bad) {
+                0 => return,
+                1 => return fail(context, error.InvalidParameterValue).message("unrecognized parameter \"{s}\"", .{options.bad_name.slice(context.source)}).raise(),
+                2 => return fail(context, error.InvalidParameterValue).message("invalid value for boolean option \"{s}\": {s}", .{
+                    if (options.bad_option == 2) "security_barrier" else "security_invoker", options.bad_value.slice(context.source) }).raise(),
+                else => return fail(context, error.InvalidParameterValue).message("invalid value for enum option \"check_option\": {s}", .{options.bad_value.slice(context.source)})
+                    .detail("Valid values are \"local\" and \"cascaded\".", .{}).raise(),
+            }
         }
 
         fn bindAlter(context: *const Context, alter: *const Ast.AlterTable, bound: *Bound) Error!void {
@@ -20305,6 +20438,8 @@ pub fn Binder(comptime config: types.Config) type {
             const old = &context.tables[slot];
             var replacement = alterOf(context, slot, .create_view);
             replacement.extras.check_option = out.extras.check_option;
+            // AT_ReplaceRelOptions: the new definition's options replace all.
+            replacement.extras.view_flags = out.extras.view_flags;
             replacement.extras.query = out.extras.query;
             replacement.extras.depends = out.extras.depends;
             replacement.extras.depend_count = out.extras.depend_count;
@@ -20336,7 +20471,14 @@ pub fn Binder(comptime config: types.Config) type {
                 if (context.dialect == .postgres) if (context.namespace_create) |privilege|
                     try privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, true);
                 if (existing_view == null or existing_view.?.kind != 'v') return error.WrongObjectType;
-            }
+            } else if (context.dialect == .postgres and !create.temporary) if (context.namespace_create) |privilege| {
+                // DefineView: CREATE on the namespace; the view's reads are
+                // checked as its owner when it is used.
+                privilege.check(privilege.ptr, context.session.role, namespace, context.snapshot, true) catch |err| {
+                    if (create.name.schema) |qualifier| return amendAt(context, err, identStart(qualifier));
+                    return err;
+                };
+            };
             const plans = context.plans orelse return error.UnsupportedStatement;
             plans.reset();
             var definition = context.*;
@@ -20345,14 +20487,13 @@ pub fn Binder(comptime config: types.Config) type {
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
             if (create.columns.len > plan.count) return error.Syntax;
-            if (create.columns.len != 0) {
-                const top = &context.pool.queries[create.query];
-                var star = top.set_op != .none;
-                for (top.targets[0..top.count]) |*target| star = star or target.star;
-                if (star) return error.UnsupportedStatement;
-            }
+            // A column list names the first output columns, a star's too
+            // (DefineView); the remaining ones keep their names.
             const out = (try ddlSlot(context)).create();
-            out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null };
+            // A plain view needs no more than CREATE on its namespace (a
+            // populated materialized view runs its query: not plain).
+            out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = tag, .qualified = create.name.schema != null,
+                .plain_definition = !create.materialized };
             bound.* = .{ .create_table = out };
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             for (0..plan.count) |index| {
@@ -20370,6 +20511,7 @@ pub fn Binder(comptime config: types.Config) type {
             const text = create.text.slice(context.source);
             if (create.check_option != 0) try checkOptionUpdatable(context, create.query, plan);
             out.extras.check_option = create.check_option;
+            try viewOptionsValid(context, &create.view_options);
             out.extras.view_flags = viewFlags(0, &create.view_options);
             out.extras.relkind = if (create.materialized) 'm' else 'v';
             if (context.view_qualifiers.len != 0) {
@@ -20396,10 +20538,18 @@ pub fn Binder(comptime config: types.Config) type {
             }
             if (create.replace) if (existing_view) |found| {
                 const old = &context.tables[found.slot];
-                if (out.count < old.column_count) return error.InvalidTableDefinition;
+                // checkViewColumns (42P16).
+                if (out.count < old.column_count) return fail(context, error.InvalidTableDefinition).message("cannot drop columns from view", .{}).raise();
                 for (old.columns[0..old.column_count], out.columns[0..old.column_count]) |*before, *after| {
-                    if (!types.same(before.name.slice(), after.name.slice()) or before.data_type != after.data_type or before.typmod != after.typmod)
-                        return error.InvalidTableDefinition;
+                    if (!types.same(before.name.slice(), after.name.slice()))
+                        return fail(context, error.InvalidTableDefinition).message("cannot change name of view column \"{s}\" to \"{s}\"", .{ before.name.slice(), after.name.slice() })
+                            .hint("Use ALTER VIEW ... RENAME COLUMN ... to change name of view column instead.", .{}).raise();
+                    if (before.data_type != after.data_type or before.typmod != after.typmod) {
+                        var before_buffer: [64]u8 = undefined;
+                        var after_buffer: [64]u8 = undefined;
+                        return fail(context, error.InvalidTableDefinition).message("cannot change data type of view column \"{s}\" from {s} to {s}", .{ before.name.slice(),
+                            typeModText(types.typeOfData(before.data_type), before.typmod, &before_buffer), typeModText(types.typeOfData(after.data_type), after.typmod, &after_buffer) }).raise();
+                    }
                 }
                 // Stored stars are currently expanded at read time. Until
                 // their projections are frozen, an added column must not
@@ -20511,7 +20661,7 @@ pub fn Binder(comptime config: types.Config) type {
             const root = try bindPlan(&definition, create.as_query, null, null, false);
             try resolveUnknown(context, root);
             const plan = &plans.items[root];
-            if (create.as_columns.len > plan.count) return error.Syntax;
+            if (create.as_columns.len > plan.count) return fail(context, error.Syntax).message("too many column names were specified", .{}).raise();
             if (plan.count > config.columns) return over(context, .columns, error.ColumnCapacity);
             const out = (try ddlSlot(context)).create();
             out.* = .{ .name = name, .columns = @splat(.{}), .count = plan.count, .namespace = namespace, .command = .create_table_as };
@@ -20664,12 +20814,20 @@ pub fn Binder(comptime config: types.Config) type {
                 if (unconditional[kind]) return fail(context, error.Syntax).message("unreachable WHEN clause specified after unconditional WHEN clause", .{}).raise();
                 if (when.condition == none) unconditional[kind] = true;
             }
+            // WHEN NOT MATCHED [BY TARGET] sees the sources only.
+            var unmatched_scope = scope;
+            unmatched_scope.rel_first = 1;
+            // WHEN NOT MATCHED BY SOURCE sees the target only.
+            var by_source_scope = scope;
+            by_source_scope.hidden_end = scope.rel_count;
+            by_source_scope.rel_count = 1;
             for (merge.whens[0..merge.when_count]) |*when| {
                 var bound: MergeWhen = .{ .matched = when.matched, .by_source = when.by_source, .action = when.action };
-                if (when.condition != none) bound.condition = try bindWhere(context, &scope, when.condition);
+                const when_scope = if (!when.matched) &unmatched_scope else if (when.by_source) &by_source_scope else &scope;
+                if (when.condition != none) bound.condition = try bindWhere(context, when_scope, when.condition);
                 switch (when.action) {
                     .update => {
-                        try bindAssignments(context, &scope, entry, context.pool.assignmentsOf(when.assignments), &bound.values);
+                        try bindAssignments(context, when_scope, entry, context.pool.assignmentsOf(when.assignments), &bound.values);
                         const needed = assignedDefaults(context, &bound.values);
                         try bindDefaults(context, index, entry, &needed, &bound.defaults, &bound.generated);
                     },
@@ -20702,7 +20860,7 @@ pub fn Binder(comptime config: types.Config) type {
                                     if (!try explicitValue(&entry.columns[column], .none)) {
                                         bound.values[column] = none;
                                     } else {
-                                        try typeExpr(context, &scope, item);
+                                        try typeExpr(context, when_scope, item);
                                         bound.values[column] = try assignment(context, item, &entry.columns[column]);
                                     }
                                 }
@@ -20718,7 +20876,100 @@ pub fn Binder(comptime config: types.Config) type {
                 out.whens[out.when_count] = bound;
                 out.when_count += 1;
             }
+            if (merge.returning.targets.len != 0) try bindMergeReturning(context, index, merge, &scope, out);
             return;
+        }
+
+        /// MERGE ... RETURNING (transformReturningList over the MERGE range
+        /// table): `*` is every relation's columns, OLD / NEW (or their
+        /// WITH aliases) the row before and after the action, and
+        /// merge_action() the action's name.
+        fn bindMergeReturning(context: *const Context, index: usize, merge: *const Ast.Merge, sources: *const Scope, out: *Merge) Error!void {
+            const list = &merge.returning;
+            if (list.output) return error.UnsupportedStatement;
+            var scope = sources.*;
+            const images = scope.rel_count;
+            // OLD, NEW and the action row (tuple slot images + 2).
+            if (images + 2 > config.relations) return over(context, .relations, error.StatementTooComplex);
+            switch (list.repeated) {
+                .none => {},
+                .old => return failAt(context, error.Syntax, list.repeated_at).message("OLD cannot be specified multiple times", .{}).raise(),
+                .new => return failAt(context, error.Syntax, list.repeated_at).message("NEW cannot be specified multiple times", .{}).raise(),
+            }
+            const table = &context.tables[index];
+            const old_name = if (list.old_alias) |alias| toName(context, alias) else literalName("old");
+            const new_name = if (list.new_alias) |alias| toName(context, alias) else literalName("new");
+            for ([_]V.Name{ old_name, new_name }, [_]?ast.Ident{ list.old_alias, list.new_alias }, [_]usize{ list.old_at, list.new_at }, 0..) |name, alias, at, slot| {
+                var clash = false;
+                for (scope.rels[0..images]) |*rel| clash = clash or types.same(rel.name.slice(), name.slice());
+                if (clash and alias != null) return failAt(context, error.DuplicateAlias, at).message("table name \"{s}\" specified more than once", .{name.slice()}).raise();
+                // A relation already named old / new keeps the name.
+                scope.rels[images + slot] = .{ .table = index, .name = if (clash) .{} else name, .namespace = table.namespace, .catalog_oid = table.oid, .qualified_only = true };
+            }
+            if (list.old_alias != null and list.new_alias != null and types.same(old_name.slice(), new_name.slice()))
+                return failAt(context, error.DuplicateAlias, @max(list.old_at, list.new_at)).message("table name \"{s}\" specified more than once", .{new_name.slice()}).raise();
+            scope.rel_count = images + 2;
+            const result = &out.returning;
+            out.images = @intCast(images);
+            for (context.pool.returningOf(list.targets)) |*target| {
+                if (target.star) {
+                    var first: usize = 0;
+                    var last: usize = images;
+                    if (target.expr != none) {
+                        const qualifier_ident = context.node(target.expr).qualifier;
+                        const qualifier = toName(context, qualifier_ident);
+                        first = for (scope.rels[0..scope.rel_count], 0..) |*rel, at| {
+                            if (rel.name.len != 0 and types.same(qualifier.slice(), rel.name.slice())) break at;
+                        } else return missingRelationEntry(context, &scope, qualifier.slice(), identStart(qualifier_ident));
+                        last = first + 1;
+                    }
+                    for (scope.rels[first..last], first..) |*rel, relation| {
+                        for (0..relationWidth(context, rel)) |column| {
+                            if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                            const ty = relationColumnType(context, rel, column);
+                            const typmod = relationColumnTypmod(context, rel, column);
+                            result.targets[result.count] = try context.pool.add(.{ .kind = .column, .relation = @intCast(relation), .column = @intCast(column), .ty = ty, .typmod = typmod });
+                            result.names[result.count] = literalName(relationColumnName(context, rel, column));
+                            result.types[result.count] = types.dataTypeOf(ty);
+                            result.typmods[result.count] = typmod;
+                            result.count += 1;
+                        }
+                    }
+                    continue;
+                }
+                if (result.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                mergeActionCalls(context, target.expr, @intCast(images + 2));
+                try valueExpr(context, &scope, target.expr);
+                result.targets[result.count] = target.expr;
+                result.names[result.count] = if (target.alias) |alias| toName(context, alias) else targetName(context, target.expr);
+                result.types[result.count] = types.dataTypeOf(context.node(target.expr).ty);
+                result.typmods[result.count] = outputTypmod(context, target.expr);
+                result.count += 1;
+            }
+        }
+
+        /// merge_action() (MergeSupportFunc) in a MERGE RETURNING list:
+        /// column 0 of the action row, already bound (typeExprKind keeps a
+        /// nameless typed column). Subqueries keep their own calls (they
+        /// are not the RETURNING list).
+        fn mergeActionCalls(context: *const Context, id: u16, relation: u8) void {
+            if (id == none) return;
+            const n = context.node(id);
+            if (isMergeAction(context, n)) {
+                n.* = .{ .kind = .column, .relation = relation, .column = 0, .ty = .text, .typmod = -1, .text = n.text };
+                return;
+            }
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return;
+            mergeActionCalls(context, n.a, relation);
+            mergeActionCalls(context, n.c, relation);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) mergeActionCalls(context, item, relation);
+        }
+
+        fn isMergeAction(context: *const Context, n: *const ast.Node) bool {
+            if (n.kind != .function or n.b != none or n.name.len == 0 or n.star) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            return types.keyword(toName(context, n.name).slice(), "merge_action");
         }
 
         /// SET CONSTRAINTS names: every visible constraint with the name

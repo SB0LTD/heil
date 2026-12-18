@@ -104,6 +104,9 @@ pub fn Mvcc(comptime config: types.Config) type {
             lock_start: u32 = 0,
             /// The reserved statement subtransaction (not a user savepoint).
             statement: bool = false,
+            /// The parent's READ ONLY (xact.c prevXactReadOnly): ending the
+            /// subtransaction either way restores it.
+            read_only: bool = false,
         };
 
         pub const TableWait = struct { table: types.TableSlot(config), mode: locks.TableMode, seq: u64 };
