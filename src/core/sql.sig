@@ -3849,7 +3849,9 @@ pub fn Database(comptime config: Config) type {
         context_captured: bool = false,
         context_error: Error = error.RaiseException,
         context_overflow: bool = false,
-        context_bytes: [config.text_bytes]u8 = undefined,
+        /// Its text: the outermost statement's stack buffer
+        /// (statementWithContext; empty between statements).
+        context_bytes: []u8 = &.{},
         context_bytes_len: usize = 0,
         /// Windows of the firing triggers with transition tables (B11
         /// wave 5), innermost last.
@@ -5920,6 +5922,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            if (self.context_bytes.len == 0) return self.statementWithContext(slot, source, result, options);
             // A refusal an earlier or nested statement recorded words no
             // later one (limitFailure).
             self.workspace.query.limit = .none;
@@ -6055,6 +6058,23 @@ pub fn Database(comptime config: Config) type {
                 return pre;
             }
             return null;
+        }
+
+        /// The longest error context (CONTEXT, PG_EXCEPTION_CONTEXT) kept.
+        const context_text_bytes = 2048;
+
+        /// The outermost statement keeps the error context text on its
+        /// own stack, not in the Database: nested statements, routines
+        /// and their handlers all run inside it.
+        noinline fn statementWithContext(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            var storage: [context_text_bytes]u8 = undefined;
+            self.context_bytes = &storage;
+            self.context_bytes_len = 0;
+            defer {
+                self.context_bytes = &.{};
+                self.context_bytes_len = 0;
+            }
+            return self.statement(slot, source, result, options);
         }
 
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
@@ -38562,10 +38582,16 @@ pub fn Database(comptime config: Config) type {
             out.context_overflow = false;
             if (self.context_captured and self.context_error == err) {
                 out.context_overflow = self.context_overflow;
-                const length = @min(self.context_bytes_len, config.text_bytes);
-                @memcpy(out.context.bytes[0..length], self.context_bytes[0..length]);
-                out.context.len = length;
-                if (self.context_bytes_len > config.text_bytes) out.context_overflow = true;
+                const length = @min(self.context_bytes_len, self.context_bytes.len);
+                const text = self.context_bytes[0..length];
+                if (length <= config.text_bytes) {
+                    @memcpy(out.context.bytes[0..length], text);
+                    out.context.len = length;
+                } else if (self.longText(text)) |long| {
+                    // Longer than a cell: in the statement's value region
+                    // (GET STACKED DIAGNOSTICS reads it from there).
+                    out.context = long;
+                } else out.context_overflow = true;
             }
             self.context_captured = false;
         }
@@ -41585,7 +41611,7 @@ pub fn Database(comptime config: Config) type {
             self.context_error = err;
             self.context_overflow = false;
             const internal = self.internalQuery(err);
-            self.context_bytes_len = self.renderContextFrom(&self.context_bytes, self.context_len - @intFromBool(internal)) orelse blk: {
+            self.context_bytes_len = self.renderContextFrom(self.context_bytes, self.context_len - @intFromBool(internal)) orelse blk: {
                 self.context_overflow = true;
                 break :blk 0;
             };
@@ -41602,6 +41628,18 @@ pub fn Database(comptime config: Config) type {
             const length = @min(context.len, self.context_bytes.len);
             @memcpy(self.context_bytes[0..length], context[0..length]);
             self.context_bytes_len = length;
+        }
+
+        /// `text` copied into the statement's value region, as a long text
+        /// value; null without bound value memory or room.
+        fn longText(self: *Self, text: []const u8) ?V.Text {
+            if (self.session.max_value_bytes == 0 or text.len > self.session.max_value_bytes) return null;
+            const region = self.session.value_bytes orelse return null;
+            const room = region.available();
+            if (text.len > room.len) return null;
+            @memcpy(room[0..text.len], text);
+            region.used += text.len;
+            return V.Text.fromValueBytes(room[0..text.len]);
         }
 
         /// PG_CONTEXT: the context now.
