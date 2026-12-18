@@ -2004,6 +2004,17 @@ pub fn Database(comptime config: Config) type {
                                 policy_parents[introduced] = @intCast(block);
                                 block_roles[introduced] = if (introduced == secured) 0 else item_role;
                             }
+                            // TABLESAMPLE samples the table under the
+                            // policy quals (the expansion's own FROM item).
+                            if (item.sample_method != 0) {
+                                const inner = &pool.queries[secured].items[0];
+                                inner.sample_method = item.sample_method;
+                                inner.sample_percent = item.sample_percent;
+                                inner.sample_seed = item.sample_seed;
+                                item.sample_method = 0;
+                                item.sample_percent = ast.none;
+                                item.sample_seed = ast.none;
+                            }
                             item.query = secured;
                             item.view = true;
                             item.secured_table = @intCast(found.slot);
