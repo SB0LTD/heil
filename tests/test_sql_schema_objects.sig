@@ -755,7 +755,20 @@ fn views() !void {
     try rejects("DROP VIEW v", error.DependentObjects, names, "labels;totals;v");
     try rejects("DROP TABLE a", error.DependentObjects, names, "labels;totals;v");
     try rejects("ALTER TABLE a DROP COLUMN v", error.DependentObjects, view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
-    try rejects("ALTER TABLE a RENAME COLUMN v TO w", error.UnsupportedStatement, view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
+    // RENAME COLUMN writes the views reading the column again with its
+    // new name (PostgreSQL's views name it by number; r6 views lane).
+    try run("ALTER TABLE a RENAME COLUMN v TO w");
+    try expect(view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
+    try expect(view_probes[2], "1|30|2;2|30|2;3|50|1");
+    try expect(view_probes[3], "labels| SELECT id,\n    ('row '::text || (id)::text) AS label\n   FROM v\n  WHERE (id < 4);;totals| SELECT g,\n    sum(w) AS total,\n    count(*) AS n\n   FROM a\n  GROUP BY g;;v| SELECT id,\n    w AS v\n   FROM a\n  WHERE ((w IS NOT NULL) OR (id = 4));");
+    try run("ALTER TABLE a RENAME COLUMN w TO v");
+    try expect(view_probes[3], "labels| SELECT id,\n    ('row '::text || (id)::text) AS label\n   FROM v\n  WHERE (id < 4);;totals| SELECT g,\n    sum(v) AS total,\n    count(*) AS n\n   FROM a\n  GROUP BY g;;v| SELECT id,\n    v\n   FROM a\n  WHERE ((v IS NOT NULL) OR (id = 4));");
+    // RENAME of the table: an unaliased reference follows its name.
+    try run("ALTER TABLE a RENAME TO a2");
+    try expect(view_probes[2], "1|30|2;2|30|2;3|50|1");
+    try expect("SELECT definition FROM pg_views WHERE viewname = 'v'", " SELECT id,\n    v\n   FROM a2\n  WHERE ((v IS NOT NULL) OR (id = 4));");
+    try run("ALTER TABLE a2 RENAME TO a");
+    try expect(view_probes[3], "labels| SELECT id,\n    ('row '::text || (id)::text) AS label\n   FROM v\n  WHERE (id < 4);;totals| SELECT g,\n    sum(v) AS total,\n    count(*) AS n\n   FROM a\n  GROUP BY g;;v| SELECT id,\n    v\n   FROM a\n  WHERE ((v IS NOT NULL) OR (id = 4));");
     // A grouped view is not automatically updatable (55000, B11 wave 4).
     try rejects("INSERT INTO totals VALUES (9, 9, 9)", error.ObjectNotInPrerequisiteState, view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");
     try rejects("DELETE FROM totals", error.ObjectNotInPrerequisiteState, view_probes[0], "1|10;2|20;3|30;4|NULL;5|50");

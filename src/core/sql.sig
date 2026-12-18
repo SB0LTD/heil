@@ -1970,7 +1970,13 @@ pub fn Database(comptime config: Config) type {
                         else => {},
                     };
                     const found = catalog.findIn(namespace orelse continue, name.slice(), snap) orelse continue;
-                    if (executes_query) try session.restricted_relation_kinds.check(found.kind);
+                    if (executes_query) session.restricted_relation_kinds.check(found.kind) catch |err| {
+                        // rewriteHandler.c names the view (55000).
+                        if (err == error.RestrictedNonSystemView) {
+                            if (session.report) |report| _ = report.begin(err).message("access to non-system view \"{s}\" is restricted", .{tables[found.slot].name.slice()});
+                        }
+                        return err;
+                    };
                     // Items the statement names (not view or expansion texts).
                     const item_privileged = if (own) privileged else item_role == 0 or item_role == CO.bootstrap_role or db.catalog_objects.superuser(item_role, snap);
                     // A view definition is checked when it is used.
@@ -6328,7 +6334,7 @@ pub fn Database(comptime config: Config) type {
                 // restrict_nonsystem_relation_kind applies to writes through a
                 // view as well as reads (55000), before any INSTEAD OF trigger,
                 // rule or automatic rewrite runs.
-                try self.session.restricted_relation_kinds.check(self.tables[view].relkind);
+                try self.restrictedView(view);
                 if (explain != null) return error.UnsupportedStatement;
                 if (parsed.* == .merge) {
                     // matchLocks: non-SELECT rules refuse MERGE.
@@ -8729,6 +8735,8 @@ pub fn Database(comptime config: Config) type {
                         continue;
                     }
                     if (after_or and word and types.keyword(raw, "replace")) continue;
+                    // OptTemp: the element fails when it runs (below).
+                    if (word and (types.keyword(raw, "temp") or types.keyword(raw, "temporary") or types.keyword(raw, "local") or types.keyword(raw, "global"))) continue;
                     const kind: u8 = if (!word) return error.Syntax else if (types.keyword(raw, "sequence")) 0 else if (types.keyword(raw, "table")) 1 else if (types.keyword(raw, "view") or types.keyword(raw, "recursive")) 2 else if (types.keyword(raw, "index") or types.keyword(raw, "unique")) 3 else if (types.keyword(raw, "trigger") or types.keyword(raw, "constraint")) 4 else return error.Syntax;
                     if (after_or and kind != 2) return error.Syntax;
                     kinds[count - 1] = kind;
@@ -8826,6 +8834,16 @@ pub fn Database(comptime config: Config) type {
             if (qualifier) |ident| {
                 if (!types.same(identName(element, ident).slice(), schema.slice())) return error.InvalidSchemaDefinition;
             }
+            // transformCreateSchemaStmtElements names the new schema for the
+            // relation: a temporary one is RangeVarAdjustRelationPersistence's
+            // 42P16.
+            const temporary = switch (parsed) {
+                .create_table => |*create| create.temporary,
+                .create_sequence => |*create| create.temporary,
+                .create_view => |*create| create.temporary,
+                else => false,
+            };
+            if (temporary) return self.raiseWith(error.InvalidTableDefinition).message("cannot create temporary relation in non-temporary schema", .{}).raise();
             try self.body(slot, element, &parsed, snap, result, .{ .mode = .standard });
         }
 
@@ -28200,6 +28218,21 @@ pub fn Database(comptime config: Config) type {
             /// pg_catalog) is written qualified, as stored texts resolve
             /// through public (ddl-alter); display deparses it again.
             stored_form: bool = false,
+            /// A view text rewritten before RENAME / RENAME COLUMN / SET
+            /// SCHEMA of a relation it reads: the relation prints as it
+            /// will be named.
+            rename: ?*const DeparseRename = null,
+        };
+
+        /// The names a relation takes in the statement renaming it (or
+        /// one of its columns, or moving it): its stored references still
+        /// resolve under the old ones.
+        pub const DeparseRename = struct {
+            oid: u32,
+            name: []const u8,
+            namespace: u32,
+            column: ?usize = null,
+            column_name: []const u8 = "",
         };
 
         fn writerScope(self: *const Self) CatalogScope {
@@ -28227,8 +28260,14 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn deparseRelationOf(self: *const Self, scope: *const CatalogScope, table: *const S.Table) RU.Relation {
-            return .{ .handle = @intFromPtr(table), .oid = table.oid, .name = table.name.slice(), .schema = self.namespaceName(table.namespace),
-                .visible = self.inScopePath(scope, table.namespace, table.name.slice()), .width = table.column_count };
+            var name = table.name.slice();
+            var namespace = table.namespace;
+            if (scope.rename) |rename| if (rename.oid == table.oid) {
+                name = rename.name;
+                namespace = rename.namespace;
+            };
+            return .{ .handle = @intFromPtr(table), .oid = table.oid, .name = name, .schema = self.namespaceName(namespace),
+                .visible = self.inScopePath(scope, namespace, name), .width = table.column_count };
         }
 
         fn deparseRelation(ptr: *const anyopaque, schema: ?[]const u8, name: []const u8, out: *RU.Relation) bool {
@@ -28253,11 +28292,16 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
-        fn deparseColumn(_: *const anyopaque, rel: *const RU.Relation, index: usize) RU.Column {
+        fn deparseColumn(ptr: *const anyopaque, rel: *const RU.Relation, index: usize) RU.Column {
+            const scope: *const CatalogScope = @ptrCast(@alignCast(ptr));
             const table: *const S.Table = @ptrFromInt(rel.handle);
             const column = &table.columns[index];
-            if (column.data_type == .record) return .{ .name = column.name.slice() };
-            return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod };
+            var print: []const u8 = "";
+            if (scope.rename) |rename| if (rename.oid == rel.oid and rename.column != null and rename.column.? == index) {
+                print = rename.column_name;
+            };
+            if (column.data_type == .record) return .{ .name = column.name.slice(), .print = print };
+            return .{ .name = column.name.slice(), .oid = types.typeOid(column.data_type), .typmod = column.typmod, .print = print };
         }
 
         const DeparseMark = struct { len: usize, query_len: usize, window_len: usize, complex: bool, lists: A.Pool.ListMark };
@@ -30281,6 +30325,7 @@ pub fn Database(comptime config: Config) type {
             // other tables referencing a dropped column (ddl-alter, wave 5).
             try self.alterTriggerColumns(slot, alter, snap);
             if (alter.view_check) try self.alterViewCheck(slot, alter, snap);
+            if (renamesRelation(source, alter)) try self.rewriteDependentViews(slot, alter, snap);
             if (alter.drop_cascade) try self.dropReferencingKeys(slot, alter, snap);
             const tx = &self.txs[slot];
             try self.reserveWrites(slot, 3 + 2 * config.columns);
@@ -30745,6 +30790,78 @@ pub fn Database(comptime config: Config) type {
                     .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
                 self.noteCascade("{f}", .{self.relationLabel(view)});
                 _ = try self.dropTable(slot, found.slot, true, snap);
+            }
+        }
+
+        /// RENAME, RENAME COLUMN or SET SCHEMA: the relation's name,
+        /// schema or a kept column's name changes (views reading it are
+        /// written again). Read from the ALTER itself: no state is kept.
+        fn renamesRelation(source: *const S.Table, alter: *const B.AlterTable) bool {
+            if (!types.same(alter.name.slice(), source.name.slice())) return true;
+            if (alter.namespace) |namespace| if (namespace != source.namespace) return true;
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin == S.added_column or origin >= source.column_count) continue;
+                if (!types.same(alter.columns[column].name.slice(), source.columns[origin].name.slice())) return true;
+            }
+            return false;
+        }
+
+        /// restrict_nonsystem_relation_kind on a DML target view (55000,
+        /// rewriteHandler.c: the view is named).
+        fn restrictedView(self: *Self, view: usize) Error!void {
+            self.session.restricted_relation_kinds.check(self.tables[view].relkind) catch |err| {
+                if (err == error.RestrictedNonSystemView) return self.raiseWith(err).message("access to non-system view \"{s}\" is restricted", .{self.tables[view].name.slice()}).raise();
+                return err;
+            };
+        }
+
+        /// RENAME, RENAME COLUMN or SET SCHEMA of a relation views read:
+        /// PostgreSQL's views name it by OID, RamSQL's by text, so each
+        /// view reading it stores ruleutils' text of its query written
+        /// with the new names (as pg_get_viewdef shows it afterwards; an
+        /// unaliased reference keeps following the relation's name). A
+        /// view outside the deparser's subset still refuses (0A000).
+        noinline fn rewriteDependentViews(self: *Self, slot: u16, alter: *const B.AlterTable, snap: Snapshot) Error!void {
+            const source = &self.tables[alter.table];
+            var rename: DeparseRename = .{ .oid = source.oid, .name = alter.name.slice(), .namespace = alter.namespace orelse source.namespace };
+            for (alter.sources[0..alter.count], 0..) |origin, column| {
+                if (origin == S.added_column or origin >= source.column_count) continue;
+                if (types.same(alter.columns[column].name.slice(), source.columns[origin].name.slice())) continue;
+                rename.column = origin;
+                rename.column_name = alter.columns[column].name.slice();
+                break;
+            }
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S' or found.slot == alter.table) continue;
+                const view = &self.tables[found.slot];
+                if (view.pending_drop or (view.relkind != 'v' and view.relkind != 'm')) continue;
+                var depends = false;
+                for (view.depends[0..view.depend_count]) |oid| depends = depends or oid == source.oid;
+                if (!depends) continue;
+                // Temporary views resolve their text through pg_temp.
+                if (self.temporaryNamespace(view.namespace)) return error.UnsupportedStatement;
+                if (self.ddl.len == self.ddl.slots.len) return error.StackDepthExceeded;
+                const ddl_mark = self.ddl.len;
+                self.ddl.len += 1;
+                defer self.ddl.len = ddl_mark;
+                const rewrite = self.ddl.slots[ddl_mark].alter();
+                rewrite.* = .{ .table = found.slot, .name = view.name, .columns = undefined, .count = view.column_count, .constraints = undefined, .constraint_count = view.constraint_count, .sources = undefined, .extras = S.extrasOf(view), .command = .create_view };
+                @memcpy(rewrite.columns[0..view.column_count], view.columns[0..view.column_count]);
+                @memset(rewrite.columns[view.column_count..], .{});
+                @memcpy(rewrite.constraints[0..view.constraint_count], view.constraints[0..view.constraint_count]);
+                @memset(rewrite.constraints[view.constraint_count..], .{});
+                for (0..config.columns) |column| rewrite.sources[column] = @intCast(column);
+                const scope: CatalogScope = .{ .db = self, .snap = snap, .pool = @constCast(self.workspace.pool()), .session = &self.session, .temp = self.ownTempNamespace(), .reader = false, .stored_form = true, .rename = &rename };
+                const buffer = &rewrite.extras.query.bytes;
+                const length = (try deparseView(&scope, view, false, buffer)) orelse return error.UnsupportedStatement;
+                // The stored text: the query alone (no `;`, no indent).
+                var text = std.mem.trim(u8, buffer[0..length], " \n");
+                if (text.len != 0 and text[text.len - 1] == ';') text = text[0 .. text.len - 1];
+                std.mem.copyForwards(u8, buffer[0..text.len], text);
+                rewrite.extras.query.len = @intCast(text.len);
+                try self.alterTable(slot, rewrite, snap);
             }
         }
 
@@ -45172,7 +45289,7 @@ pub fn Database(comptime config: Config) type {
             while (true) : (depth += 1) {
                 if (depth == config.tables) return error.StackDepthExceeded;
                 // Every view on the way to the base relation is restricted.
-                try self.session.restricted_relation_kinds.check(self.tables[view].relkind);
+                try self.restrictedView(view);
                 // Privileges on the view itself belong to the user.
                 if (!self.privilegedRole(snap)) {
                     if (rewritten.* == .merge) {

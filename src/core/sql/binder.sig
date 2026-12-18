@@ -12344,7 +12344,7 @@ pub fn Binder(comptime config: types.Config) type {
         /// A FROM table: views, partitioned tables and inheritance parents
         /// were expanded before binding (Database.expandRelations).
         fn readableTable(context: *const Context, index: usize) Error!usize {
-            try context.session.restricted_relation_kinds.check(context.tables[index].relkind);
+            try restrictedRelation(context, index);
             switch (context.tables[index].relkind) {
                 // A partitioned table holds no rows of its own (FROM ONLY).
                 'r', 'm', 'p' => {},
@@ -12371,8 +12371,17 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn modifyingTable(context: *const Context, index: usize, routed: bool) Error!usize {
-            try context.session.restricted_relation_kinds.check(context.tables[index].relkind);
+            try restrictedRelation(context, index);
             return writableTable(context, index, routed);
+        }
+
+        /// restrict_nonsystem_relation_kind (55000): a view is named
+        /// (rewriteHandler.c), a foreign table is not.
+        fn restrictedRelation(context: *const Context, index: usize) Error!void {
+            context.session.restricted_relation_kinds.check(context.tables[index].relkind) catch |err| {
+                if (err == error.RestrictedNonSystemView) return fail(context, err).message("access to non-system view \"{s}\" is restricted", .{context.tables[index].name.slice()}).raise();
+                return err;
+            };
         }
 
         /// Visible table slots (every relation kind but sequences).
@@ -23405,16 +23414,17 @@ pub fn Binder(comptime config: types.Config) type {
             bound.* = .{ .alter_table = out };
             alterOfInto(context, index, if (alter.view) .alter_view else .alter_table, out);
             out.rewrite_source = context.source;
-            const dependents = dependentViews(context, entry.oid);
             for (context.pool.actionsOf(alter.actions)) |*action| switch (action.*) {
                 .rename_table => |ident| {
-                    if (dependents) return error.UnsupportedStatement;
+                    // The engine writes dependent views' text again
+                    // (Database.rewriteDependentViews).
                     const name = toName(context, ident);
                     if (relationNameTaken(context, out.namespace orelse entry.namespace, name.slice())) return error.TableExists;
                     out.name = name;
                 },
                 .rename_column => |*rename| {
-                    if (dependents) return error.UnsupportedStatement;
+                    // The engine writes dependent views' text again
+                    // (Database.rewriteDependentViews).
                     const from = toName(context, rename.from);
                     const to = toName(context, rename.to);
                     const position = alterColumn(out, from.slice()) orelse return error.ColumnNotFound;
@@ -23445,7 +23455,8 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.UnsupportedStatement).message("cannot move objects into or out of temporary schemas", .{}).raise();
                     const target = try qualifierNamespace(context, ident);
                     if (target == entry.namespace) continue;
-                    if (dependents) return error.UnsupportedStatement;
+                    // The engine writes dependent views' text again
+                    // (Database.rewriteDependentViews).
                     if (context.namespace_create) |privilege| try privilege.check(privilege.ptr, context.session.role, target, context.snapshot, true);
                     if (relationNameTaken(context, target, out.name.slice())) return error.TableExists;
                     out.namespace = target;
@@ -23938,8 +23949,9 @@ pub fn Binder(comptime config: types.Config) type {
                     if (context.family_target != null) {
                         if (outsideParentHasColumn(context, entry, context.tables[found.slot].oid, from.slice())) return fail(context, error.InvalidTableDefinition).message("cannot rename inherited column \"{s}\"", .{from.slice()}).raise();
                     }
-                    // Views keep their stored text: their tables keep column names.
-                    if (dependentViews(context, entry.oid)) return error.UnsupportedStatement;
+                    // Views keep their stored text: the engine writes it
+                    // again with the new column name.
+                    // Dependent views: the engine writes their text again.
                     // A NOT NULL constraint keeps the name it was created with.
                     freezeNotNullName(out.name, &out.columns[position]);
                     out.columns[position].name = to;
@@ -24259,7 +24271,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .rename_table => |ident| {
                     const name = toName(context, ident);
                     if (context.catalog.findIn(entry.namespace, name.slice(), context.snapshot) != null) return relationExists(context, name.slice(), false);
-                    if (dependentViews(context, entry.oid)) return error.UnsupportedStatement;
+                    // Dependent views: the engine writes their text again.
                     for (out.columns[0..out.count]) |*column| freezeNotNullName(out.name, column);
                     // PostgreSQL keeps the index name `<old>_pkey`.
                     var primary = false;

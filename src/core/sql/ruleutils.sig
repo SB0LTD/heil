@@ -215,7 +215,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
         pub const Name = V.Name;
 
         /// A column of a relation a deparse reads: name, type OID, typmod.
-        pub const Column = struct { name: []const u8 = "", oid: u32 = 0, typmod: i32 = -1 };
+        /// `print`: the name a reference prints with when it is not the
+        /// name the text resolves (a rewrite before RENAME COLUMN: the
+        /// stored text still says `name`, the catalog will say `print`).
+        pub const Column = struct { name: []const u8 = "", oid: u32 = 0, typmod: i32 = -1, print: []const u8 = "" };
 
         /// A relation a FROM item (or an expression's owner) names.
         pub const Relation = struct {
@@ -546,7 +549,16 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 rte.refname = name;
             }
             if (item.alias) |alias| rte.refname = self.ident(alias);
-            rte.display = uniqueName(scope, rte.refname);
+            // set_rtable_names: an unaliased relation is named by its
+            // current name (get_rel_name), not the name the text was
+            // written with (a rewrite after RENAME prints the new one;
+            // `refname` keeps resolving the text's own qualifiers).
+            var printed = rte.refname;
+            if (item.alias == null and rte.kind == .relation and rte.relation.name.len != 0 and rte.relation.name.len <= printed.bytes.len) {
+                @memcpy(printed.bytes[0..rte.relation.name.len], rte.relation.name);
+                printed.len = rte.relation.name.len;
+            }
+            rte.display = uniqueName(scope, printed);
             rte.width = try self.rteWidth(&rte);
             if ((rte.kind == .query or rte.kind == .cte) and rte.width == 0) scope.partial = true;
             const at: u8 = @intCast(scope.count);
@@ -785,10 +797,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
             }
             if (others) |list| {
                 var scratch: Name = .{};
-                for (0..scope.rtes[list.rte].width) |column| {
-                    if (column == list.column) continue;
+                // make_colname_unique: the names given to the entry's
+                // earlier columns.
+                for (0..@min(list.column, scope.rtes[list.rte].width)) |column| {
                     const info = list.rules.columnOf(scope, list.rte, column, &scratch) catch continue;
-                    if (std.mem.eql(u8, info.name, name)) return false;
+                    const own = if (info.print.len != 0) info.print else info.name;
+                    if (std.mem.eql(u8, own, name)) return false;
                 }
             }
             return true;
@@ -805,9 +819,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
             if (try self.pushedName(scope, at, index, out)) return;
             var scratch: Name = .{};
             const info = try self.columnOf(scope, at, index, &scratch);
+            const own = if (info.print.len != 0) info.print else info.name;
             var name: Name = .{};
-            name.len = @min(info.name.len, name.bytes.len);
-            @memcpy(name.bytes[0..name.len], info.name[0..name.len]);
+            name.len = @min(own.len, name.bytes.len);
+            @memcpy(name.bytes[0..name.len], own[0..name.len]);
             const others: OtherNames = .{ .rules = self, .rte = at, .column = index };
             out.* = uniqueColumnName(scope, at, name, &others);
         }
@@ -821,7 +836,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
             for (0..scope.rtes[at].width) |column| {
                 const info = try self.columnOf(scope, at, column, &scratch);
                 try self.columnName(scope, at, column, &printed);
-                if (!std.mem.eql(u8, info.name, printed.slice())) return true;
+                const own = if (info.print.len != 0) info.print else info.name;
+                if (!std.mem.eql(u8, own, printed.slice())) return true;
             }
             return false;
         }
@@ -857,7 +873,20 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// The name, type and typmod of column `index` of `rte`.
         fn rteColumn(self: *const Self, rte: *const Rte, index: usize, name: *Name) Column {
             switch (rte.kind) {
-                .relation, .old, .new => return self.env.column(self.env.ptr, &rte.relation, index),
+                .relation, .old, .new => {
+                    var out = self.env.column(self.env.ptr, &rte.relation, index);
+                    // `name alias (c1, ...)`: the aliases name the first
+                    // columns (and print as written).
+                    var alias = rte.aliases;
+                    var position: usize = 0;
+                    while (alias != none and position < index) : (position += 1) alias = self.node(alias).next;
+                    if (alias != none) {
+                        name.* = self.ident(self.node(alias).name);
+                        out.name = name.slice();
+                        out.print = "";
+                    }
+                    return out;
+                },
                 // columnOf resolves a JOIN entry's columns.
                 .join => return .{},
                 .query, .cte, .values => {
@@ -2320,7 +2349,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 printer.indent += indent_std;
                 try printer.out.byte(' ');
             }
-            if (block.values != none and block.set_op == .none) return self.valuesText(printer, index);
+            if (block.values != none and block.set_op == .none) {
+                // get_simple_values_rte: a bare VALUES unless the result
+                // names differ from column1...; then the query
+                // transformValuesClause built, over "*VALUES*".
+                if (result_names) |names| if (!self.simpleValues(index, names)) return self.valuesSelect(printer, index, names);
+                return self.valuesText(printer, index);
+            }
             try printer.add("SELECT");
             if (block.distinct) try printer.add(" DISTINCT");
             try self.targetList(printer, block, scope, result_names, col_names_visible);
@@ -2337,6 +2372,51 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.keyword(" HAVING ", -indent_std, indent_std, 0);
                 try printer.expr(block.having, false);
             }
+        }
+
+        fn valuesWidth(self: *const Self, index: u16) usize {
+            var width: usize = 0;
+            var item = self.node(self.pool.queries[index].values).b;
+            while (item != none) : (item = self.node(item).next) width += 1;
+            return width;
+        }
+
+        fn valuesLabel(column: usize, out: *[24]u8) []const u8 {
+            return std.fmt.bufPrint(out, "column{d}", .{column + 1}) catch unreachable;
+        }
+
+        fn simpleValues(self: *const Self, index: u16, names: *const ResultNames) bool {
+            const width = self.valuesWidth(index);
+            var label: [24]u8 = undefined;
+            for (0..@min(width, names.count)) |column| {
+                if (!std.mem.eql(u8, names.name(names.ptr, column), valuesLabel(column, &label))) return false;
+            }
+            return true;
+        }
+
+        /// SELECT column1 [AS name], ... FROM (VALUES ...) "*VALUES*".
+        fn valuesSelect(self: *const Self, printer: *Printer, index: u16, names: *const ResultNames) Error!void {
+            try printer.add("SELECT");
+            var label: [24]u8 = undefined;
+            for (0..self.valuesWidth(index)) |column| {
+                if (column == 0) {
+                    try printer.add(" ");
+                } else {
+                    try printer.add(", ");
+                    if (printer.flags.indent) try printer.keyword("", -indent_std, indent_std, indent_var);
+                }
+                const own = valuesLabel(column, &label);
+                try printer.add(own);
+                const name = if (column < names.count) names.name(names.ptr, column) else "";
+                if (name.len != 0 and !std.mem.eql(u8, name, own)) {
+                    try printer.add(" AS ");
+                    try printer.quote(name);
+                }
+            }
+            try printer.keyword(" FROM ", -indent_std, indent_std, 2);
+            try printer.out.byte('(');
+            try self.valuesText(printer, index);
+            try printer.add(") \"*VALUES*\"");
         }
 
         fn valuesText(self: *const Self, printer: *Printer, index: u16) Error!void {
@@ -2526,7 +2606,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 try printer.out.byte(' ');
                 try printer.quote(displayName(rte));
             }
-            if (item.column_aliases != none or rte.kind == .values or renamed) {
+            // set_relation_column_names' printaliases: written column
+            // aliases, or names that had to change.
+            if (item.column_aliases != none or renamed) {
                 try printer.out.byte('(');
                 var name: Name = .{};
                 for (0..rte.width) |column| {
