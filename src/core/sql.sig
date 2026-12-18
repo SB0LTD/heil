@@ -24610,8 +24610,10 @@ pub fn Database(comptime config: Config) type {
                 return result;
             }
             if (raw.len > result.bytes.len) return error.NameCapacity;
+            // SplitIdentifierString: an unquoted name runs to a separator or
+            // a blank; a quote inside it is a character of the name.
             for (raw, 0..) |byte, index| {
-                switch (byte) { '.', '"', ' ', '\t', '\r', '\n', 0 => return error.InvalidName, else => {} }
+                switch (byte) { '.', ' ', '\t', '\r', '\n', 0 => return error.InvalidName, else => {} }
                 result.bytes[index] = types.lower(byte);
             }
             result.len = raw.len;

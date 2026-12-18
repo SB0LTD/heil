@@ -1693,6 +1693,130 @@ pub fn Io(comptime config: types.Config) type {
             }
         };
 
+        /// aclitemin (acl.c aclparse): `[grantee]=privileges[/grantor]`,
+        /// names as getid reads them; the value is aclitemout's text.
+        /// A missing grantor defaults to the bootstrap superuser.
+        noinline fn aclitemIn(input: []const u8, session: *const Session) Error!V.Cell {
+            const CatalogAcl = @import("catalog_acl.sig");
+            const hook = session.sequences orelse return error.UnsupportedStatement;
+            const role_oid = hook.role_oid orelse return error.UnsupportedStatement;
+            const role_name = hook.catalog_text orelse return error.UnsupportedStatement;
+            var at: usize = 0;
+            var grantee: [64]u8 = undefined;
+            var grantee_len = try aclName(input, &at, &grantee, session);
+            if (at >= input.len or input[at] != '=') {
+                const word = grantee[0..grantee_len];
+                if (!std.mem.eql(u8, word, "group") and !std.mem.eql(u8, word, "user")) {
+                    if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("unrecognized key word: \"{s}\"", .{word}).hint("ACL key word must be \"group\" or \"user\".", .{});
+                    return error.InvalidTextRepresentation;
+                }
+                grantee_len = try aclName(input, &at, &grantee, session);
+                if (grantee_len == 0) {
+                    if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("missing name", .{}).hint("A name must follow the \"group\" or \"user\" key word.", .{});
+                    return error.InvalidTextRepresentation;
+                }
+            }
+            while (at < input.len and std.ascii.isWhitespace(input[at])) at += 1;
+            if (at >= input.len or input[at] != '=') {
+                if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("missing \"=\" sign", .{});
+                return error.InvalidTextRepresentation;
+            }
+            at += 1;
+            var privileges: u32 = 0;
+            var options: u32 = 0;
+            var read: u32 = 0;
+            while (at < input.len and (std.ascii.isAlphabetic(input[at]) or input[at] == '*')) : (at += 1) {
+                const c = input[at];
+                if (c == '*') {
+                    options |= read;
+                    continue;
+                }
+                if (c == 'R') {
+                    // Old RULE privileges are ignored.
+                    read = 0;
+                    continue;
+                }
+                const bit = std.mem.indexOfScalar(u8, CatalogAcl.letters, c) orelse {
+                    if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("invalid mode character: must be one of \"{s}\"", .{CatalogAcl.letters});
+                    return error.InvalidTextRepresentation;
+                };
+                read = @as(u32, 1) << @intCast(bit);
+                privileges |= read;
+            }
+            const grantee_name = grantee[0..grantee_len];
+            if (grantee_len != 0 and role_oid(hook.ptr, grantee_name) == null) return missingRole(grantee_name, session);
+            var grantor: [64]u8 = undefined;
+            var grantor_name: []const u8 = undefined;
+            if (at < input.len and input[at] == '/') {
+                at += 1;
+                const grantor_len = try aclName(input, &at, &grantor, session);
+                if (grantor_len == 0) {
+                    if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("a name must follow the \"/\" sign", .{});
+                    return error.InvalidTextRepresentation;
+                }
+                grantor_name = grantor[0..grantor_len];
+                if (role_oid(hook.ptr, grantor_name) == null) return missingRole(grantor_name, session);
+            } else {
+                const used = (try role_name(hook.ptr, .role_name, 10, 0, 0, &grantor)) orelse return error.UndefinedObject;
+                grantor_name = grantor[0..used];
+            }
+            while (at < input.len and std.ascii.isWhitespace(input[at])) at += 1;
+            if (at != input.len) {
+                if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("extra garbage at the end of the ACL specification", .{});
+                return error.InvalidTextRepresentation;
+            }
+            var letters: [2 * CatalogAcl.letters.len]u8 = undefined;
+            var used: usize = 0;
+            for (CatalogAcl.letters, 0..) |letter, bit| {
+                const flag = @as(u32, 1) << @intCast(bit);
+                if (privileges & flag == 0) continue;
+                letters[used] = letter;
+                used += 1;
+                if (options & flag != 0) {
+                    letters[used] = '*';
+                    used += 1;
+                }
+            }
+            var out: [256]u8 = undefined;
+            return textCell(try CatalogAcl.itemText(&out, grantee_name, letters[0..used], grantor_name));
+        }
+
+        /// acl.c getid: blanks, then a name of letters, digits, `_` and
+        /// double-quoted runs (`""` is a quote), then blanks.
+        fn aclName(input: []const u8, at: *usize, out: *[64]u8, session: *const Session) Error!usize {
+            while (at.* < input.len and std.ascii.isWhitespace(input[at.*])) at.* += 1;
+            var len: usize = 0;
+            var quoted = false;
+            while (at.* < input.len) : (at.* += 1) {
+                const c = input[at.*];
+                if (!(quoted or std.ascii.isAlphanumeric(c) or c == '_' or c == '"')) break;
+                if (c == '"') {
+                    if (!quoted) {
+                        quoted = true;
+                        continue;
+                    }
+                    if (at.* + 1 >= input.len or input[at.* + 1] != '"') {
+                        quoted = false;
+                        continue;
+                    }
+                    at.* += 1;
+                }
+                if (len >= 63) {
+                    if (session.report) |report| _ = report.begin(error.InvalidName).message("identifier too long", .{}).detail("Identifier must be less than 64 characters.", .{}).state("42622");
+                    return error.InvalidName;
+                }
+                out[len] = input[at.*];
+                len += 1;
+            }
+            while (at.* < input.len and std.ascii.isWhitespace(input[at.*])) at.* += 1;
+            return len;
+        }
+
+        noinline fn missingRole(name: []const u8, session: *const Session) Error {
+            if (session.report) |report| _ = report.begin(error.UndefinedObject).message("role \"{s}\" does not exist", .{name});
+            return error.UndefinedObject;
+        }
+
         /// pg_snapshot_in / txid_snapshot_in: the canonical text
         /// (catalog_ids.canonicalSnapshot), longer ones out of line.
         noinline fn snapshotIn(input: []const u8, session: *const Session) Error!V.Text {
@@ -1990,7 +2114,7 @@ pub fn Io(comptime config: types.Config) type {
                     break :blk found orelse return unknownType(input, session);
                 } },
                 .regproc => .{ .regproc = (try routineOid(session, input, true)) orelse return error.UndefinedFunction },
-                .aclitem => return error.UnsupportedStatement,
+                .aclitem => try aclitemIn(input, session),
                 // void_in ignores its input.
                 .void => .{ .text = .{} },
                 // record_in: a named composite type's fields (the typmod
@@ -2534,6 +2658,7 @@ pub fn Io(comptime config: types.Config) type {
                 return if (to == .regtype) .{ .regtype = oid } else .{ .regproc = oid };
             }
             if ((to == .regtype or to == .regproc) and cell == .text) return parse(to, -1, cell.text.slice(), session);
+            if (to == .aclitem and cell == .text) return aclitemIn(cell.text.slice(), session);
             if (cell == .array and types.isArray(to)) {
                 // record[] (records lane): elements convert to the composite
                 // type the typmod names (castRecord).
