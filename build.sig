@@ -659,6 +659,13 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     try wire(ctx, opus, "sig_mem", "src/core/sig_mem.sig");
     try wire(ctx, opus, "sig_testing", "src/core/sig_testing.sig");
 
+    // ── Apple LZFSE / LZVN codecs (Layer 0: pure computation) ──
+    // compress.sig is the root; lzfse.sig imports lzvn.sig by relative path.
+    _ = try ctx.addModule("compress", "src/compress/compress.sig");
+    _ = try ctx.addModule("lzfse", "src/compress/lzfse.sig");
+    _ = try ctx.addModule("lzvn", "src/compress/lzvn.sig");
+    _ = try addTest(ctx, test_all, "test-compress", "src/compress/compress.sig", &.{});
+
     // ── Image analysis + Elementor (Layer 0: pure computation) ──
     const png_decode = try ctx.addModule("png_decode", "src/image/png_decode.sig");
     try wire(ctx, png_decode, "inflate", "src/core/inflate.sig");
