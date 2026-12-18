@@ -1400,6 +1400,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     return setType(n, R.arrayOf(common) orelse return error.UnsupportedStatement, -1);
                 },
                 .array_any => {
+                    if (n.integer & ast.regex_any_flag != 0) return error.UnsupportedStatement;
                     try self.expr(scope, n.b);
                     const array = self.node(n.b).next;
                     if (array == none) return error.UnsupportedStatement;

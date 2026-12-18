@@ -914,6 +914,21 @@ pub fn ArrayEval(comptime config: types.Config, comptime E: type) type {
                     }
                     continue;
                 }
+                if (n.integer & ast.regex_any_flag != 0) {
+                    // textregexeq / textregexne (and ~*): strict per element.
+                    if (left == .null_value or cell == .null_value) {
+                        unknown = true;
+                        continue;
+                    }
+                    const subject = if (left == .bpchar) left.bpchar.slice() else left.text.slice();
+                    const matched = try E.regexMatch(ctx, subject, cell.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast });
+                    // ALL looks for an element the operator rejects.
+                    if ((matched != (n.integer & ast.not_like_any_flag != 0)) != n.negated) {
+                        found = true;
+                        break;
+                    }
+                    continue;
+                }
                 if (n.integer & ast.like_any_flag != 0) {
                     // textlike / textnlike: strict per element.
                     if (left == .null_value or cell == .null_value) {

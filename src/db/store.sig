@@ -789,8 +789,9 @@ pub fn Store(comptime Raw: type) type {
     const has_read_cache = @hasDecl(Raw, "ReadResultCache") and has_engine_session;
     // Client messages (B11 wave 6): the engine's notice and error records.
     const MessageNotice = if (@hasDecl(Raw, "MessageNotice")) Raw.MessageNotice else void;
-    // A session's notices per statement (LIM-20): at least 128 and 16 KiB.
-    const Notices = NoticeQueue(@max(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, 128), @max(if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity, 16384));
+    // A session's notices per statement (LIM-20): at least 256 and 32 KiB
+    // (object_address's pg_get_object_address loop warns 205 times, 19 KB).
+    const Notices = NoticeQueue(@max(if (@hasDecl(Raw, "notice_entries")) Raw.notice_entries else 4, 256), @max(if (@hasDecl(Raw, "notice_bytes")) Raw.notice_bytes else 4 * notice_capacity, 32768));
     const PreparedWal = if (@hasDecl(Raw, "PreparedWal")) Raw.PreparedWal else void;
     return struct {
         const Self = @This();

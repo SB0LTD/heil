@@ -19465,7 +19465,8 @@ pub fn Database(comptime config: Config) type {
             const table_slot = try self.objectTable(slot, source, policy.table, .access_exclusive, snap);
             const table = &self.tables[table_slot];
             if (table.relkind != 'r' and table.relkind != 'p') return error.WrongObjectType;
-            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return error.InsufficientPrivilege;
+            // RangeVarCallbackForPolicy (aclcheck_error ACLCHECK_NOT_OWNER).
+            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return self.denied("must be owner of table {s}", .{table.name.slice()});
             try policyShape(policy.command, policy.has_using, policy.has_check);
             var object: O.Object = .{ .kind = .policy, .target = table.oid, .flags = @intFromEnum(policy.command) | (if (policy.permissive) CO.policy_permissive else 0) };
             try object.setName(objectName(source, policy.name).slice());
@@ -19477,9 +19478,13 @@ pub fn Database(comptime config: Config) type {
             _ = try self.objectInsert(slot, &object, true, snap);
         }
 
-        fn findPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, snap: Snapshot) Error!?struct { table: usize, index: usize } {
+        /// ALTER POLICY checks the table's owner as it opens the table
+        /// (RangeVarCallbackForPolicy: "table"); DROP POLICY once the
+        /// policy is found (check_object_ownership: "relation").
+        fn findPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, drop: bool, snap: Snapshot) Error!?struct { table: usize, index: usize } {
             const table_slot = try self.objectTable(slot, source, policy.table, .access_exclusive, snap);
             const table = &self.tables[table_slot];
+            if (!drop and !self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return self.denied("must be owner of table {s}", .{table.name.slice()});
             const index = self.catalog_objects.byName(.policy, table.oid, objectName(source, policy.name).slice(), snap) orelse {
                 const policy_name = objectName(source, policy.name);
                 if (policy.if_exists) {
@@ -19488,13 +19493,13 @@ pub fn Database(comptime config: Config) type {
                 }
                 return self.raiseWith(error.UndefinedObject).message("policy \"{s}\" for table \"{s}\" does not exist", .{ policy_name.slice(), table.name.slice() }).raise();
             };
-            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return error.InsufficientPrivilege;
+            if (!self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return self.denied("must be owner of relation {s}", .{table.name.slice()});
             if (self.catalog_objects.pendingConflict(&self.catalog_objects.items[index], snap)) |other| return self.objectPark(slot, other);
             return .{ .table = table_slot, .index = index };
         }
 
         fn alterPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, snap: Snapshot) Error!void {
-            const found = (try self.findPolicy(slot, source, policy, snap)).?;
+            const found = (try self.findPolicy(slot, source, policy, false, snap)).?;
             var next = self.catalog_objects.items[found.index];
             if (policy.rename) {
                 const new_name = objectName(source, policy.new_name);
@@ -19513,7 +19518,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn dropPolicy(self: *Self, slot: u16, source: []const u8, policy: *const CO.Policy, snap: Snapshot) Error!void {
-            const found = (try self.findPolicy(slot, source, policy, snap)) orelse return;
+            const found = (try self.findPolicy(slot, source, policy, true, snap)) orelse return;
             const oid = self.catalog_objects.items[found.index].oid;
             if (self.catalog_objects.pendingReference(oid, snap)) |other| return self.objectPark(slot, other);
             try self.reserveWrites(slot, 2);
@@ -38808,6 +38813,10 @@ pub fn Database(comptime config: Config) type {
             try routineFromDefinition(source, definition, &built);
             try self.settingsFromCurrent(slot, &built);
             try self.polymorphicSignature(&built);
+            // interpret_AS_clause: a RETURN / BEGIN ATOMIC body is analyzed
+            // now, so its arguments need real types (42P13).
+            if (definition.sql_body and polymorphic.anyPolymorphic(built.arg_oids[0..built.arg_count]))
+                return self.raiseWith(error.InvalidFunctionDefinition).message("SQL function with unquoted function body cannot have polymorphic arguments", .{}).raise();
             const args = built.args();
             const name = definition.name.slice();
             if (self.objects.routineWriter(namespace, name, args, snap)) |other| return self.waitObject(slot, other);
@@ -38817,7 +38826,7 @@ pub fn Database(comptime config: Config) type {
                 if (!definition.replace) return self.raiseWith(error.DuplicateFunction).message("{s} \"{s}\" already exists with same argument types", .{ if (kind == 'p') "procedure" else "function", name }).raise();
                 const old = &self.objects.routines[index];
                 if (!self.ownsRoutine(old, snap)) return self.routineOwnerDenied(old);
-                if (old.kind != kind) return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
+                if (old.kind != kind or definition.window) return self.raiseWith(error.WrongObjectType).message("cannot change routine kind", .{}).detail("\"{s}\" is a {s}.", .{ name, if (old.kind == 'p') "procedure" else "function" }).raise();
                 // PostgreSQL: the result type (OUT parameters included),
                 // input names and existing defaults stay (42P13).
                 var drop_text: [2 * type_text_bytes]u8 = undefined;
@@ -38837,6 +38846,8 @@ pub fn Database(comptime config: Config) type {
                 }
                 if (built.default_count < old.default_count) return self.raiseWith(error.InvalidFunctionDefinition).message("cannot remove parameter defaults from existing function", .{}).hint("Use DROP {s} {s} first.", .{ drop_kind, self.procedureText(old, &drop_text) }).raise();
             }
+            // A WINDOW function of these languages is not kept (prokind 'w').
+            if (definition.window) return error.UnsupportedStatement;
             const owner = if (existing) |old| self.objects.routines[old].owner else self.session.role;
             try self.checkLargeAclRole(slot, owner, snap);
             var latest = snap;
@@ -38971,6 +38982,7 @@ pub fn Database(comptime config: Config) type {
         noinline fn invalidSignature(self: *Self, definition: *const R.CreateRoutine) Error {
             const args = definition.args[0..definition.arg_count];
             const at = if (definition.invalid_arg < args.len) args[definition.invalid_arg].start else 0;
+            if (definition.invalid == .duplicate_body) return self.raiseWith(error.Syntax).message("duplicate function body specified", .{}).raise();
             const builder = self.raiseWith(error.InvalidFunctionDefinition);
             switch (definition.invalid) {
                 .default_order => return builder.message("input parameters after one with a default value must also have defaults", .{}).position(at).raise(),
@@ -38980,6 +38992,7 @@ pub fn Database(comptime config: Config) type {
                 .variadic_array => return builder.message("VARIADIC parameter must be an array", .{}).position(at).raise(),
                 .procedure_out_default => return builder.message("procedure OUT parameters cannot appear after one with a default value", .{}).position(at).raise(),
                 .procedure_attribute => return builder.message("invalid attribute in procedure definition", .{}).position(definition.invalid_at).raise(),
+                .duplicate_body => unreachable,
                 .result_mismatch => {
                     if (definition.invalid_arg >= args.len) return builder.message("function result type must be record because of OUT parameters", .{}).raise();
                     var type_name: [type_text_bytes]u8 = undefined;
@@ -39257,7 +39270,7 @@ pub fn Database(comptime config: Config) type {
                 interpreter.body_at = body_at;
                 return interpreter.execute(.check);
             }
-            return self.validateSql(definition, &frame, snap);
+            return self.validateSql(definition, &frame, snap, body_at);
         }
 
         /// The statements of a SQL routine body (PostgreSQL's
@@ -39265,7 +39278,7 @@ pub fn Database(comptime config: Config) type {
         /// analyzed, also after a utility statement (which does not run:
         /// a later statement naming a table it creates is 42P01, as in
         /// PostgreSQL 18).
-        fn validateSql(self: *Self, definition: *const RC.Routine, frame: *R.Frame, snap: Snapshot) Error!void {
+        fn validateSql(self: *Self, definition: *const RC.Routine, frame: *R.Frame, snap: Snapshot, body_at: usize) Error!void {
             const text_body = definition.body.slice();
             var statements: R.Statements = .{ .source = text_body };
             // A polymorphic body is parsed only (check_sql_fn_retval waits
@@ -39284,12 +39297,24 @@ pub fn Database(comptime config: Config) type {
                 final_type = null;
                 final_typmod = -1;
                 final_count = 0;
+                // function_parse_error_transpose: a body as written in the
+                // statement keeps its errors' positions there.
+                const shift: ?usize = if (body_at != 0) body_at - 1 + span.start else null;
                 if (R.classify(text) != null) {
                     var routine: R.Statement = undefined;
                     try R.parse(text, self.workspace.pool(), &routine);
                     continue;
                 }
-                var parsed = try P.parse(text, self.workspace.pool(), .standard);
+                var parsed = P.parse(text, self.workspace.pool(), .standard) catch |err| {
+                    if (shift) |offset| {
+                        const pool = self.workspace.pool();
+                        if (pool.syntax_kind != .none) {
+                            pool.syntax_start += offset;
+                            pool.syntax_end += offset;
+                        }
+                    }
+                    return err;
+                };
                 switch (parsed) {
                     .control, .copy => return error.UnsupportedStatement,
                     .select, .query, .insert, .update, .delete, .merge => {},
@@ -39311,7 +39336,12 @@ pub fn Database(comptime config: Config) type {
                 const ddl_mark = self.ddl.len;
                 defer self.ddl.len = ddl_mark;
                 var bound: B.Bound = undefined;
-                try B.bindInto(&context, &parsed, &bound);
+                B.bindInto(&context, &parsed, &bound) catch |err| {
+                    if (shift) |offset| if (self.messages.describes(err) and self.messages.position != 0) {
+                        self.messages.position += @intCast(offset);
+                    };
+                    return err;
+                };
                 self.routine_frame = saved_frame;
                 switch (bound) {
                     .query => |root| {
@@ -39404,7 +39434,10 @@ pub fn Database(comptime config: Config) type {
         noinline fn returnMismatch(self: *Self, definition: *const RC.Routine, comptime detail: []const u8, args: anytype) Error {
             var type_name: [type_text_bytes]u8 = undefined;
             const shown = self.signatureTypeName(definition.return_oid, &type_name) catch "record";
-            return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown}).detail(detail, args).raise();
+            // sql_function_parse_error_callback's CONTEXT line.
+            var context_text: [config.name_bytes + 16]u8 = undefined;
+            const context = std.fmt.bufPrint(&context_text, "SQL function \"{s}\"", .{definition.name.slice()}) catch "";
+            return self.raiseWith(error.InvalidFunctionDefinition).message("return type mismatch in function declared to return {s}", .{shown}).detail(detail, args).field(.context, context).raise();
         }
 
         /// DROP FUNCTION / PROCEDURE: the routine with the given argument
@@ -42081,7 +42114,7 @@ pub fn Database(comptime config: Config) type {
             if (!self.canExecuteRoutine(routine, snap)) return self.routineDenied(routine);
             const when = source[definition.when.start..definition.when.end];
             if (when.len > config.routine_bytes) return error.TextCapacity;
-            if (when.len != 0) try self.validateRecordCondition(table_index, when, kind, row, true);
+            if (when.len != 0) try self.validateRecordCondition(table_index, when, definition.when.start, kind, row, true);
             if (self.objects.triggerWriter(table.oid, definition.name.slice(), snap)) |other| return self.waitObject(slot, other);
             const existing = self.objects.findTrigger(table.oid, definition.name.slice(), snap);
             if (existing != null and !definition.replace)
@@ -42106,26 +42139,44 @@ pub fn Database(comptime config: Config) type {
         /// A trigger WHEN or rule WHERE condition: binds over NEW / OLD;
         /// statement-level conditions cannot read them, INSERT not OLD and
         /// DELETE not NEW (42P17); subqueries are 0A000.
-        fn validateRecordCondition(self: *Self, table_index: usize, text: []const u8, events: u8, row: bool, trigger: bool) Error!void {
+        /// `at`: where the condition text starts in the statement (positions).
+        fn validateRecordCondition(self: *Self, table_index: usize, text: []const u8, at: ?usize, events: u8, row: bool, trigger: bool) Error!void {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
             const id = try P.parseExpressionAt(text, 0, text.len, pool);
+            // The first NEW / OLD reference as written (the Var's location).
+            var first_new: ?usize = null;
+            var first_old: ?usize = null;
+            for (pool.nodes[mark.len..pool.len]) |*n| {
+                if (n.qualifier.len == 0 or (n.kind != .column and n.kind != .row_constructor)) continue;
+                const qualifier = identName(text, n.qualifier);
+                const offset = if (n.qualifier.quoted and n.qualifier.span.start != 0) n.qualifier.span.start - 1 else n.qualifier.span.start;
+                if (types.same(qualifier.slice(), "new")) first_new = @min(first_new orelse offset, offset);
+                if (types.same(qualifier.slice(), "old")) first_old = @min(first_old orelse offset, offset);
+            }
+            const Place = struct {
+                fn of(base: ?usize, offset: ?usize) ?usize {
+                    return if (base != null and offset != null) base.? + offset.? else null;
+                }
+            };
             // A BEFORE row trigger's NEW has no system columns yet (42P17).
             if (trigger and row and events & tg.tg_before != 0) for (pool.nodes[mark.len..pool.len]) |*n| {
                 if (n.kind != .column or n.qualifier.len == 0 or !types.same(identName(text, n.qualifier).slice(), "new")) continue;
                 const column_name = identName(text, n.name);
                 for ([_][]const u8{ "tableoid", "ctid", "xmin", "cmin", "xmax", "cmax" }) |system| {
-                    if (types.same(column_name.slice(), system))
-                        return self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW system columns", .{}).raise();
+                    if (types.same(column_name.slice(), system)) {
+                        const offset = if (n.qualifier.quoted and n.qualifier.span.start != 0) n.qualifier.span.start - 1 else n.qualifier.span.start;
+                        const builder = self.raiseWith(error.InvalidObjectDefinition).message("BEFORE trigger's WHEN condition cannot reference NEW system columns", .{});
+                        return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
+                    }
                 }
             };
             // A statement trigger's WHEN names no NEW / OLD (round 2).
-            if (trigger and !row) for (pool.nodes[mark.len..pool.len]) |*n| {
-                if (n.kind != .column or n.qualifier.len == 0) continue;
-                const qualifier = identName(text, n.qualifier);
-                if (types.same(qualifier.slice(), "new") or types.same(qualifier.slice(), "old"))
-                    return self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{}).raise();
+            if (trigger and !row) if (first_new orelse first_old) |_| {
+                const offset = @min(first_new orelse std.math.maxInt(usize), first_old orelse std.math.maxInt(usize));
+                const builder = self.raiseWith(error.InvalidObjectDefinition).message("statement trigger's WHEN condition cannot reference column values", .{});
+                return (if (Place.of(at, offset)) |place| builder.position(place) else builder).raise();
             };
             var frame: R.Frame = .{};
             frame.variables.record_table = &self.tables[table_index];
@@ -42151,8 +42202,14 @@ pub fn Database(comptime config: Config) type {
                 if (deletes and uses_new) return error.InvalidObjectDefinition;
                 return;
             }
-            if (inserts and uses_old) return self.raiseWith(error.InvalidObjectDefinition).message("INSERT trigger's WHEN condition cannot reference OLD values", .{}).raise();
-            if (deletes and uses_new) return self.raiseWith(error.InvalidObjectDefinition).message("DELETE trigger's WHEN condition cannot reference NEW values", .{}).raise();
+            if (inserts and uses_old) {
+                const builder = self.raiseWith(error.InvalidObjectDefinition).message("INSERT trigger's WHEN condition cannot reference OLD values", .{});
+                return (if (Place.of(at, first_old)) |place| builder.position(place) else builder).raise();
+            }
+            if (deletes and uses_new) {
+                const builder = self.raiseWith(error.InvalidObjectDefinition).message("DELETE trigger's WHEN condition cannot reference NEW values", .{});
+                return (if (Place.of(at, first_new)) |place| builder.position(place) else builder).raise();
+            }
         }
 
         /// A table or view named by a trigger / rule statement.
@@ -42322,7 +42379,7 @@ pub fn Database(comptime config: Config) type {
             var qualified_where: [config.routine_bytes]u8 = undefined;
             const where = try self.qualifyRuleCondition(table_index, source[definition.where.start..definition.where.end], definition.event, &qualified_where);
             if (where.len > config.routine_bytes) return error.TextCapacity;
-            if (where.len != 0) try self.validateRecordCondition(table_index, where, definition.event, true, false);
+            if (where.len != 0) try self.validateRecordCondition(table_index, where, null, definition.event, true, false);
             const action = source[definition.action.start..definition.action.end];
             if (action.len > config.routine_bytes) return error.TextCapacity;
             if (action.len != 0) try self.validateRuleAction(action, definition.event);
@@ -43904,6 +43961,14 @@ pub fn Database(comptime config: Config) type {
             }
             _ = self.raiseWith(error.UndefinedFunction);
             const report = &self.messages;
+            // LookupFuncWithArgs, no argument list (args_unspecified).
+            if (!drop.has_args and !drop.aggregate) {
+                report.print(.message, "could not find a {s} named \"", .{if (drop.procedure) "procedure" else "function"});
+                if (drop.has_schema) report.appendPrint(.message, "{s}.", .{drop.schema.slice()});
+                report.append(.message, drop.name.slice());
+                report.append(.message, "\"");
+                return error.UndefinedFunction;
+            }
             report.print(.message, "{s} ", .{kind});
             if (drop.has_schema) report.appendPrint(.message, "{s}.", .{drop.schema.slice()});
             report.append(.message, drop.name.slice());
