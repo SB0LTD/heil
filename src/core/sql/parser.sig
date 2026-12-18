@@ -1331,6 +1331,15 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.advance();
                     var out: Ast.AlterTable = .{ .if_exists = try self.ifExists(), .index = true };
                     out.table = try self.qualifiedName();
+                    // ALTER INDEX name ATTACH PARTITION index (round 7).
+                    if (try self.takeRaw("attach")) {
+                        if (!try self.takeRaw("partition")) return error.Syntax;
+                        const child = try self.qualifiedName();
+                        try self.pushAction(&out, .{ .attach_partition = .{ .table = child } });
+                        try self.finish();
+                        dest.* = .{ .alter_table = out };
+                        return;
+                    }
                     if (!try self.takeRaw("rename")) return error.UnsupportedStatement;
                     try self.expectWord("TO");
                     try self.pushAction(&out, .{ .rename_table = try self.identifier() });

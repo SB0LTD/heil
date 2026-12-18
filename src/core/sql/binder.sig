@@ -852,6 +852,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// extras.reloptions holds the table's settings list after the
             /// statement (rel_settings.sig): the engine records it.
             settings: bool = false,
+            /// ALTER INDEX parent ATTACH PARTITION child: the child and
+            /// parent index OIDs; the table is left as it is (round 7).
+            attach_index: ?[2]u32 = null,
         };
 
         /// Storage of one Bound.create_table or Bound.alter_table.
@@ -13103,21 +13106,48 @@ pub fn Binder(comptime config: types.Config) type {
                 if (entry.namespace != namespace) continue;
                 for (entry.indexes[0..entry.index_count], 0..) |*index, position| {
                     if (!types.same(index.name.slice(), wanted.slice())) continue;
-                    const out = (try ddlSlot(context)).alter();
-                    bound.* = .{ .alter_table = out };
-                    alterOfInto(context, slot, .drop_index, out);
-                    var at = position;
-                    while (at + 1 < out.extras.index_count) : (at += 1) out.extras.indexes[at] = out.extras.indexes[at + 1];
-                    out.extras.index_count -= 1;
+                    // RemoveRelations: a partitioned index is not dropped
+                    // concurrently (0A000).
+                    if (drop.concurrently and entry.relkind == 'p') return fail(context, error.UnsupportedStatement).message("cannot drop partitioned index \"{s}\" concurrently", .{wanted.slice()}).raise();
+                    bound.* = .{ .alter_table = try dropIndexAt(context, slot, position) };
                     return;
                 }
             }
-            // A constraint's index is dropped with the constraint (2BP01).
+            // A constraint's index is dropped with the constraint (2BP01,
+            // findDependentObjects).
+            for (slots[0..count]) |slot| {
+                const entry = &context.tables[slot];
+                if (entry.namespace != namespace) continue;
+                for (entry.constraints[0..entry.constraint_count]) |*item| {
+                    if (item.kind != .unique and item.kind != .primary and item.kind != .exclusion) continue;
+                    if (!types.same(item.name.slice(), wanted.slice())) continue;
+                    return constraintIndexDrop(context, wanted.slice(), entry.name.slice());
+                }
+                const pkey = objectName(entry.name.slice(), "", "pkey");
+                if (entry.primary_column != null and S.primaryConstraint(entry) == null and types.same(pkey.slice(), wanted.slice()))
+                    return constraintIndexDrop(context, wanted.slice(), entry.name.slice());
+            }
             if (indexNameTaken(context, namespace, wanted.slice())) return error.DependentObjects;
             if (context.catalog.findIn(namespace, wanted.slice(), context.snapshot)) |found| return wrongRelationKind(context, drop.name, "an index", found.kind);
             const described = relationAbsent(context, drop.schema, drop.name, "index", error.UndefinedObject, drop.if_exists);
             if (drop.if_exists) { bound.* = .{ .noop = .drop_index }; return; }
             return described;
+        }
+
+        fn constraintIndexDrop(context: *const Context, name: []const u8, table: []const u8) Error {
+            return fail(context, error.DependentObjects).message("cannot drop index {s} because constraint {s} on table {s} requires it", .{ name, name, table })
+                .hint("You can drop constraint {s} on table {s} instead.", .{ name, table }).raise();
+        }
+
+        /// DROP INDEX of secondary index `position` of table `slot`; the
+        /// engine drops a partitioned index's attached indexes with it.
+        pub fn dropIndexAt(context: *const Context, slot: usize, position: usize) Error!*AlterTable {
+            const out = (try ddlSlot(context)).alter();
+            alterOfInto(context, slot, .drop_index, out);
+            var at = position;
+            while (at + 1 < out.extras.index_count) : (at += 1) out.extras.indexes[at] = out.extras.indexes[at + 1];
+            out.extras.index_count -= 1;
+            return out;
         }
 
         fn scopeFor(context: *const Context, from: ?Ast.TableRef) Error!Scope {
@@ -23689,6 +23719,51 @@ pub fn Binder(comptime config: types.Config) type {
         /// index's name, or its constraint's for a UNIQUE / PRIMARY KEY /
         /// EXCLUDE index (the constraint renames with it). False when no
         /// index of the schema has the name.
+        const IndexAt = struct { slot: usize, position: usize };
+
+        /// A secondary index named `name` in `namespace`.
+        fn secondaryIndexNamed(context: *const Context, namespace: u32, name: []const u8) ?IndexAt {
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const entry = &context.tables[slot];
+                if (entry.namespace != namespace) continue;
+                for (entry.indexes[0..entry.index_count], 0..) |*index, at| if (index.oid != 0 and types.same(index.name.slice(), name)) return .{ .slot = slot, .position = at };
+            }
+            return null;
+        }
+
+        /// ALTER INDEX parent ATTACH PARTITION child (round 7, ddl lane;
+        /// ATExecAttachPartitionIdx): both indexes are resolved here, the
+        /// engine checks and records the attachment. An ALTER TABLE naming
+        /// a partitioned index with a bound is transformPartitionCmd's
+        /// 42P16.
+        fn bindIndexAttach(context: *const Context, alter: *const Ast.AlterTable, namespace: u32, name: []const u8, child_ref: Ast.TableRef, bound: *Bound) Error!bool {
+            const parent = secondaryIndexNamed(context, namespace, name) orelse return false;
+            const parent_table = &context.tables[parent.slot];
+            if (alter.attach_bound.kind != .none) {
+                if (parent_table.relkind == 'p') return fail(context, error.InvalidTableDefinition).message("\"{s}\" is not a partitioned table", .{name}).raise();
+                return fail(context, error.WrongObjectType).message("ALTER action ATTACH PARTITION cannot be performed on relation \"{s}\"", .{name}).detail("This operation is not supported for indexes.", .{}).raise();
+            }
+            if (parent_table.relkind != 'p') return fail(context, error.WrongObjectType).message("ALTER action ATTACH PARTITION cannot be performed on relation \"{s}\"", .{name}).detail("This operation is not supported for indexes.", .{}).raise();
+            const child_name = toName(context, child_ref.name);
+            const child_namespace = indexPathNamespace(context, child_ref.schema, child_ref.name) catch |err| {
+                if (err == error.UndefinedSchema) return relationMissing(context, child_ref.schema, child_ref.name);
+                return err;
+            };
+            const child = secondaryIndexNamed(context, child_namespace, child_name.slice()) orelse {
+                // RangeVarCallbackForAttachIndex: "is not an index" (42809).
+                if (context.catalog.findIn(child_namespace, child_name.slice(), context.snapshot) != null)
+                    return fail(context, error.WrongObjectType).message("\"{s}\" is not an index", .{child_name.slice()}).raise();
+                return relationMissing(context, child_ref.schema, child_ref.name);
+            };
+            const out = (try ddlSlot(context)).alter();
+            bound.* = .{ .alter_table = out };
+            alterOfInto(context, child.slot, .alter_table, out);
+            out.attach_index = .{ context.tables[child.slot].indexes[child.position].oid, parent_table.indexes[parent.position].oid };
+            return true;
+        }
+
         fn bindIndexRename(context: *const Context, namespace: u32, name: []const u8, to: V.Name, bound: *Bound) Error!bool {
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
@@ -23747,6 +23822,11 @@ pub fn Binder(comptime config: types.Config) type {
                 // An index's RENAME TO (ALTER INDEX or ALTER TABLE).
                 if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
                     .rename_table => |ident| if (try bindIndexRename(context, namespace, wanted.slice(), toName(context, ident), bound)) return,
+                    .attach_partition => |attach| if (try bindIndexAttach(context, alter, namespace, wanted.slice(), attach.table, bound)) return,
+                    .detach_partition => if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
+                        return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})
+                            .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();
+                    },
                     else => {},
                 };
                 const described = relationAbsent(context, alter.table.schema, alter.table.name, "relation", error.TableNotFound, alter.if_exists);
@@ -23756,6 +23836,10 @@ pub fn Binder(comptime config: types.Config) type {
             // A descendant of an ALTER COLUMN TYPE recursion (wave 6).
             const index = context.family_target orelse found.slot;
             const kind = if (context.family_target) |target| context.tables[target].relkind else found.kind;
+            // ALTER INDEX naming a table (RangeVarCallbackForAlterRelation).
+            if (alter.index and context.family_target == null) for (context.pool.actionsOf(alter.actions)) |*action| {
+                if (action.* == .attach_partition) return fail(context, error.WrongObjectType).message("\"{s}\" is not an index", .{wanted.slice()}).raise();
+            };
             // Typed tables keep their type's columns (ATSimplePermissions /
             // ATPrepAddColumn ...: 42809).
             if (kind == 'r') if (context.rel_options) |pool| if (RS.find(pool.find(context.tables[index].oid), RS.of_type_key) != null) {
@@ -25484,6 +25568,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (added_primary and added != 1) return error.UnsupportedStatement;
             }
             try attachForeignKeys(context, parent, entry, out);
+            try attachIndexes(context, parent, out);
             out.extras.parent = parent.oid;
             out.extras.partition.setBound(&bound);
             for (out.columns[0..out.count]) |*column| column.inherited = true;
@@ -25491,6 +25576,32 @@ pub fn Binder(comptime config: types.Config) type {
             out.attach = true;
             out.partition_default = default_sibling;
             return;
+        }
+
+        /// ATTACH PARTITION (AttachPartitionEnsureIndexes): every index of
+        /// the partitioned table needs an equal one on the partition; a
+        /// missing one is created, named after the partition (the engine
+        /// attaches them all).
+        fn attachIndexes(context: *const Context, parent: *const S.Table, out: *AlterTable) Error!void {
+            const columns = out.columns[0..out.count];
+            for (parent.indexes[0..parent.index_count]) |*wanted| {
+                var copy = wanted.*;
+                copy.oid = 0;
+                copy.program = .{};
+                for (copy.keys[0..copy.key_count]) |*column| {
+                    if (column.* == S.expression_key) continue;
+                    column.* = definitionColumn(columns, parent.columns[column.*].name.slice()) orelse return error.ColumnNotFound;
+                }
+                for (copy.includes[0..copy.include_count]) |*column| column.* = definitionColumn(columns, parent.columns[column.*].name.slice()) orelse return error.ColumnNotFound;
+                var present = false;
+                for (out.extras.indexes[0..out.extras.index_count]) |*own| present = present or S.sameIndex(columns, own, columns, &copy);
+                if (present) continue;
+                if (out.extras.index_count == S.index_capacity or !S.index_storage) return overList(context, "indexes on one table", if (S.index_storage) S.index_capacity else 0, error.IndexCapacity);
+                copy.name = chooseIndexName(context, out.name.slice(), context.tables[out.table].namespace, columns, copy.keyColumns(), copy.includes[0..copy.include_count], copy.expressions.slice(), out.extras.indexes[0..out.extras.index_count]);
+                if (copy.unique and out.check_index == null) out.check_index = out.extras.index_count;
+                out.extras.indexes[out.extras.index_count] = copy;
+                out.extras.index_count += 1;
+            }
         }
 
         /// ALTER TABLE parent DETACH PARTITION table: the partition becomes

@@ -6489,6 +6489,13 @@ pub fn Database(comptime config: Config) type {
                     try self.temporaryView(definition, snap);
                     const created = try self.createTable(slot, definition, snap, source);
                     if (definition.like_comments_from != 0) try self.copyLikeComments(slot, definition, snap);
+                    // CREATE TABLE ... PARTITION OF: its indexes attach to
+                    // the partitioned table's.
+                    if (definition.extras.parent != 0 and definition.extras.partition.bound != .none) {
+                        if (self.catalog.findIn(definition.namespace, definition.name.slice(), self.ownWritesSnapshot(slot, snap))) |found| {
+                            if (found.kind != 'S') try self.attachPartitionIndexes(slot, self.tables[found.slot].oid, null, snap);
+                        }
+                    }
                     break :blk created;
                 },
                 .drop_table => |index| try self.dropTable(slot, index, false, snap),
@@ -6611,8 +6618,23 @@ pub fn Database(comptime config: Config) type {
                             try self.lockTable(slot, self.visibleTableSlot(dependency, snap) orelse return error.TableNotFound, .access_share);
                         }
                     }
+                    if (definition.attach_index) |pair| {
+                        try self.attachIndex(slot, pair[0], pair[1], snap);
+                        break :blk 0;
+                    }
+                    const altered_oid = self.tables[definition.table].oid;
+                    // DROP INDEX in the partitioned index hierarchy.
+                    var attached_drops: [64]u32 = undefined;
+                    const attached_count = if (definition.command == .drop_index) try self.indexDropFamily(definition, snap, &attached_drops) else 0;
                     try self.alterTable(slot, definition, snap);
+                    for (attached_drops[0..attached_count]) |oid| try self.dropAttachedIndex(slot, oid, snap);
                     if (definition.family_type) try self.familyAlterType(slot, source, definition.table, snap);
+                    // The partitioned index hierarchy (round 7, ddl lane).
+                    if (definition.command == .create_index and definition.family_type and definition.extras.index_count != 0)
+                        try self.attachFamilyIndex(slot, altered_oid, definition.extras.indexes[definition.extras.index_count - 1].name.slice(), snap);
+                    if (definition.partition_parent != null) {
+                        if (definition.attach) try self.attachPartitionIndexes(slot, altered_oid, null, snap) else try self.detachPartitionIndexes(slot, &self.tables[definition.table], snap);
+                    }
                     break :blk 0;
                 },
                 .legacy_attribute_options => |options| blk: {
@@ -9298,6 +9320,7 @@ pub fn Database(comptime config: Config) type {
                 .acl, .schema_acl, .schema_acl_state, .schema_owner, .relation, .policy, .column_acl, .sequence_acl, .type_acl, .domain_constraint => o.target == oid,
                 .statistics => o.target == oid or o.grantee == oid,
                 .publication_table, .publication_schema => o.grantee == oid,
+                .index_inherits => o.target == oid or o.grantee == oid,
                 .routine_default_acl, .default_acl => @as(u32, @bitCast(o.sub)) == oid,
                 .comment => o.grantee != CO.class_large_object and o.target == oid,
                 else => false,
@@ -9333,6 +9356,220 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        // ---- Partitioned index hierarchy (round 7, ddl lane) -----------
+        //
+        // A partition's index attached to its partitioned table's index is
+        // an index_inherits object (IndexSetParentIndex: pg_inherits of
+        // indexes, relispartition). Secondary indexes take part.
+
+        /// The index partition index `oid` is attached to.
+        fn indexParent(self: *const Self, oid: u32, snap: Snapshot) ?u32 {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .index_inherits and o.target == oid and O.visible(o, snap)) return o.grantee;
+            }
+            return null;
+        }
+
+        /// Whether an index is attached to index `oid` (relhassubclass).
+        fn indexHasPartitions(self: *const Self, oid: u32, snap: Snapshot) bool {
+            for (&self.catalog_objects.items) |*o| {
+                if (o.kind == .index_inherits and o.grantee == oid and O.visible(o, snap)) return true;
+            }
+            return false;
+        }
+
+        /// The statement's snapshot that sees its own writes so far.
+        fn ownWritesSnapshot(self: *const Self, slot: u16, snap: Snapshot) Snapshot {
+            const tx = &self.txs[slot];
+            return .{ .csn = snap.csn, .slot = slot, .epoch = tx.epoch, .cid = tx.cid +% 1 };
+        }
+
+        fn linkIndex(self: *Self, slot: u16, child: u32, parent: u32, snap: Snapshot) Error!void {
+            try self.reserveWrites(slot, 1);
+            var link: O.Object = .{ .kind = .index_inherits, .target = child, .grantee = parent };
+            _ = try self.objectInsert(slot, &link, false, snap);
+        }
+
+        /// The table holding secondary index `oid` and the index.
+        fn indexOwner(self: *const Self, oid: u32, snap: Snapshot) ?struct { slot: usize, position: usize } {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const table = &self.tables[found.slot];
+                for (table.indexes[0..table.index_count], 0..) |*index, position| if (index.oid == oid) return .{ .slot = found.slot, .position = position };
+            }
+            return null;
+        }
+
+        /// A partitioned index is valid once every partition has a valid
+        /// index attached to it (validatePartitionedIndex).
+        fn partitionedIndexValid(self: *const Self, table: *const S.Table, oid: u32, snap: Snapshot) bool {
+            if (table.relkind != 'p') return true;
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind == 'S') continue;
+                const child = &self.tables[found.slot];
+                if (child.parent != table.oid or child.partition.bound == .none) continue;
+                var attached = false;
+                for (child.indexes[0..child.index_count]) |*index| {
+                    if (self.indexParent(index.oid, snap) != oid) continue;
+                    // One level down only: deeper levels were checked when
+                    // their own index was attached.
+                    attached = true;
+                    break;
+                }
+                if (!attached) return false;
+            }
+            return true;
+        }
+
+        /// Attaches partition `child_oid`'s indexes to its partitioned
+        /// parent's (AttachPartitionEnsureIndexes, DefineIndex's
+        /// recursion): a parent index (`only`: that one) without an
+        /// attached index of the partition takes the first equal
+        /// unattached one.
+        fn attachPartitionIndexes(self: *Self, slot: u16, child_oid: u32, only: ?u32, snap: Snapshot) Error!void {
+            const after = self.ownWritesSnapshot(slot, snap);
+            const child_slot = self.visibleTableSlot(child_oid, after) orelse return;
+            const child = &self.tables[child_slot];
+            if (child.parent == 0 or child.partition.bound == .none) return;
+            const parent_slot = self.visibleTableSlot(child.parent, after) orelse return;
+            const parent = &self.tables[parent_slot];
+            if (parent.relkind != 'p') return;
+            for (parent.indexes[0..parent.index_count]) |*wanted| {
+                if (only) |oid| if (wanted.oid != oid) continue;
+                var attached = false;
+                for (child.indexes[0..child.index_count]) |*candidate| attached = attached or self.indexParent(candidate.oid, after) == wanted.oid;
+                if (attached) continue;
+                for (child.indexes[0..child.index_count]) |*candidate| {
+                    if (self.indexParent(candidate.oid, after) != null) continue;
+                    if (!S.sameIndex(parent.columns[0..parent.column_count], wanted, child.columns[0..child.column_count], candidate)) continue;
+                    try self.linkIndex(slot, candidate.oid, wanted.oid, snap);
+                    break;
+                }
+            }
+        }
+
+        /// CREATE INDEX on a partitioned table (not ONLY): after every
+        /// partition took its index, each level attaches its index to the
+        /// one above, parents first.
+        fn attachFamilyIndex(self: *Self, slot: u16, root_oid: u32, name: []const u8, snap: Snapshot) Error!void {
+            const after = self.ownWritesSnapshot(slot, snap);
+            const root_slot = self.visibleTableSlot(root_oid, after) orelse return;
+            var root_index: u32 = 0;
+            for (self.tables[root_slot].indexes[0..self.tables[root_slot].index_count]) |*index| {
+                if (types.same(index.name.slice(), name)) root_index = index.oid;
+            }
+            if (root_index == 0) return;
+            var members: [config.tables]usize = undefined;
+            const count = self.familyMembers(root_slot, after, &members);
+            for (members[1..count]) |member| {
+                const table = &self.tables[member];
+                if (table.partition.bound == .none) continue;
+                const parent_slot = self.visibleTableSlot(table.parent, self.ownWritesSnapshot(slot, snap)) orelse continue;
+                const parent = &self.tables[parent_slot];
+                // The parent's index on the chain to the root's new one.
+                for (parent.indexes[0..parent.index_count]) |*index| {
+                    var at = index.oid;
+                    var depth: usize = 0;
+                    while (at != root_index and depth < 32) : (depth += 1) at = self.indexParent(at, self.ownWritesSnapshot(slot, snap)) orelse break;
+                    if (at != root_index) continue;
+                    try self.attachPartitionIndexes(slot, table.oid, index.oid, snap);
+                    break;
+                }
+            }
+        }
+
+        /// ALTER INDEX parent ATTACH PARTITION child (ATExecAttachPartitionIdx,
+        /// its checks in order). Attaching it again is quiet.
+        fn attachIndex(self: *Self, slot: u16, child_oid: u32, parent_oid: u32, snap: Snapshot) Error!void {
+            const child_at = self.indexOwner(child_oid, snap) orelse return error.UndefinedObject;
+            const parent_at = self.indexOwner(parent_oid, snap) orelse return error.UndefinedObject;
+            try self.lockTable(slot, parent_at.slot, .share_update_exclusive);
+            try self.lockTable(slot, child_at.slot, .share_update_exclusive);
+            const child_table = &self.tables[child_at.slot];
+            const parent_table = &self.tables[parent_at.slot];
+            const child = &child_table.indexes[child_at.position];
+            const parent = &parent_table.indexes[parent_at.position];
+            const current = self.indexParent(child_oid, snap);
+            if (current == parent_oid) return;
+            const failure = "cannot attach index \"{s}\" as a partition of index \"{s}\"";
+            const names = .{ child.name.slice(), parent.name.slice() };
+            for (child_table.indexes[0..child_table.index_count]) |*other| if (self.indexParent(other.oid, snap) == parent_oid)
+                return self.raiseWith(error.ObjectNotInPrerequisiteState).message(failure, names).detail("Another index is already attached for partition \"{s}\".", .{child_table.name.slice()}).raise();
+            if (current != null) return self.raiseWith(error.ObjectNotInPrerequisiteState).message(failure, names).detail("Index \"{s}\" is already attached to another index.", .{child.name.slice()}).raise();
+            if (child_table.parent != parent_table.oid or child_table.partition.bound == .none)
+                return self.raiseWith(error.ObjectNotInPrerequisiteState).message(failure, names).detail("Index \"{s}\" is not an index on any partition of table \"{s}\".", .{ child.name.slice(), parent_table.name.slice() }).raise();
+            if (!S.sameIndex(parent_table.columns[0..parent_table.column_count], parent, child_table.columns[0..child_table.column_count], child))
+                return self.raiseWith(error.InvalidObjectDefinition).message(failure, names).detail("The index definitions do not match.", .{}).raise();
+            try self.linkIndex(slot, child_oid, parent_oid, snap);
+        }
+
+        /// DROP INDEX: an attached index goes only with its parent (2BP01,
+        /// findDependentObjects); a partitioned index takes its attached
+        /// indexes with it, returned parents first.
+        fn indexDropFamily(self: *Self, definition: *const B.AlterTable, snap: Snapshot, out: *[64]u32) Error!usize {
+            const table = &self.tables[definition.table];
+            var dropped: u32 = 0;
+            var dropped_name: []const u8 = "";
+            for (table.indexes[0..table.index_count]) |*index| {
+                var kept = false;
+                for (definition.extras.indexes[0..definition.extras.index_count]) |*after| kept = kept or after.oid == index.oid;
+                if (!kept) {
+                    dropped = index.oid;
+                    dropped_name = index.name.slice();
+                }
+            }
+            if (dropped == 0 or !(table.relkind == 'p' or (table.parent != 0 and table.partition.bound != .none))) return 0;
+            if (self.indexParent(dropped, snap)) |parent| {
+                const owner = self.indexOwner(parent, snap) orelse return error.UndefinedObject;
+                const parent_name = self.tables[owner.slot].indexes[owner.position].name.slice();
+                return self.raiseWith(error.DependentObjects).message("cannot drop index {s} because index {s} requires it", .{ dropped_name, parent_name })
+                    .hint("You can drop index {s} instead.", .{parent_name}).raise();
+            }
+            var count: usize = 0;
+            var next: usize = 0;
+            var current = dropped;
+            while (true) {
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .index_inherits or o.grantee != current or !O.visible(o, snap)) continue;
+                    if (count == out.len) return error.TableCapacity;
+                    out[count] = o.target;
+                    count += 1;
+                }
+                if (next == count) break;
+                current = out[next];
+                next += 1;
+            }
+            return count;
+        }
+
+        /// One attached index dropped with its partitioned parent.
+        fn dropAttachedIndex(self: *Self, slot: u16, oid: u32, snap: Snapshot) Error!void {
+            const after = self.ownWritesSnapshot(slot, snap);
+            const owner = self.indexOwner(oid, after) orelse return;
+            var context = self.bindContext("", .standard, snap);
+            const ddl_mark = self.ddl.len;
+            defer self.ddl.len = ddl_mark;
+            const definition = try B.dropIndexAt(&context, owner.slot, owner.position);
+            try self.alterTable(slot, definition, snap);
+        }
+
+        /// DETACH PARTITION: the partition's indexes leave their parents.
+        fn detachPartitionIndexes(self: *Self, slot: u16, table: *const S.Table, snap: Snapshot) Error!void {
+            for (0..self.catalog_objects.items.len) |index| {
+                const o = &self.catalog_objects.items[index];
+                if (o.kind != .index_inherits or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
+                var ours = false;
+                for (table.indexes[0..table.index_count]) |*own| ours = ours or own.oid == o.target;
+                if (!ours) continue;
+                try self.reserveWrites(slot, 1);
+                self.objectDelete(slot, index, snap);
+            }
+        }
+
         /// Whether `oid` is one of the table's indexes or constraints (a
         /// NOT NULL one's derived OID too): COMMENT ON INDEX / CONSTRAINT
         /// targets that live and die with the table's definition.
@@ -9353,6 +9590,19 @@ pub fn Database(comptime config: Config) type {
         fn dropPartComments(self: *Self, slot: u16, source: *const S.Table, kept: ?*const S.Table, snap: Snapshot) Error!void {
             for (0..self.catalog_objects.items.len) |index| {
                 const o = &self.catalog_objects.items[index];
+                // Index links (pg_inherits) of a dropped index go with it.
+                if (o.kind == .index_inherits and O.visible(o, snap) and o.xmax.epoch == 0) {
+                    var gone = false;
+                    for ([_]u32{ o.target, o.grantee }) |end| {
+                        if (!tablePartOid(source, end)) continue;
+                        if (kept) |table| if (tablePartOid(table, end)) continue;
+                        gone = true;
+                    }
+                    if (!gone) continue;
+                    try self.reserveWrites(slot, 1);
+                    self.objectDelete(slot, index, snap);
+                    continue;
+                }
                 if (o.kind != .comment or !O.visible(o, snap) or o.xmax.epoch != 0) continue;
                 if (o.grantee != CO.class_constraint and !(o.grantee == CO.class_relation and o.sub == 0 and o.target != source.oid)) continue;
                 if (!tablePartOid(source, o.target)) continue;
@@ -26125,6 +26375,9 @@ pub fn Database(comptime config: Config) type {
             has_index: bool = false,
             has_rule: bool = false,
             has_trigger: bool = false,
+            /// relhassubclass: a table with children, a partitioned index
+            /// with attached indexes (round 7, ddl lane).
+            has_subclass: bool = false,
             security: u32 = 0,
             partition: bool = false,
             populated: bool = true,
@@ -26157,7 +26410,7 @@ pub fn Database(comptime config: Config) type {
             // storage. The current engine has no typed table definitions.
             try sink.add(&.{
                 intCell(oid), nameCell(name), intCell(namespace), .{ .pg_internal_char = kind }, intCell(@intCast(columns)),
-                intCell(properties.checks), boolCell(properties.has_index), boolCell(properties.has_rule), boolCell(properties.has_trigger),
+                intCell(properties.checks), boolCell(properties.has_index), boolCell(properties.has_rule), boolCell(properties.has_trigger), boolCell(properties.has_subclass),
                 boolCell(properties.security & CO.rls_enabled != 0), boolCell(properties.security & CO.rls_forced != 0), boolCell(properties.partition),
                 intCell(0), intCell(properties.of_type), .{ .pg_internal_char = if (properties.temporary) 't' else if (properties.unlogged) 'u' else 'p' }, .{ .pg_internal_char = identity }, intCell(0), intCell(access), boolCell(properties.populated), properties.partition_bound,
                 // This engine does not use pages, visibility maps or native
@@ -26278,6 +26531,12 @@ pub fn Database(comptime config: Config) type {
                     break;
                 }
             }
+            // relhassubclass: a visible inheritance child or partition.
+            if (table.relkind == 'r' or table.relkind == 'p' or table.relkind == 'f') for (relations) |relation| {
+                if (relation.kind == 'S' or !S.inheritsFrom(&self.tables[relation.slot], table.oid)) continue;
+                properties.has_subclass = true;
+                break;
+            };
             if (!properties.has_trigger) referenced: for (relations) |relation| {
                 if (relation.kind == 'S') continue;
                 const child = &self.tables[relation.slot];
@@ -27132,7 +27391,14 @@ pub fn Database(comptime config: Config) type {
                         try classRow(sink, table.oid, name, table.namespace, table.relkind, table.column_count, try self.tableClass(table, snapshot, relations, session_values, include_class_acl, sink.valueBytes()));
                         var entries = IndexEntries.init(table);
                         while (entries.next()) |entry| {
-                            try classRow(sink, entry.oid, entry.name, table.namespace, if (table.relkind == 'p') 'I' else 'i', entry.width(), .{ .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace), .unlogged = self.unloggedTable(table.oid) });
+                            // Partition indexes (round 7, ddl lane): only a
+                            // partition's or partitioned table's index links.
+                            const linked = table.relkind == 'p' or (table.parent != 0 and table.partition.bound != .none);
+                            try classRow(sink, entry.oid, entry.name, table.namespace, if (table.relkind == 'p') 'I' else 'i', entry.width(), .{
+                                .owner = self.catalog_objects.owner(table.oid, snapshot), .access = entry.accessMethod(), .temporary = self.temporaryNamespace(table.namespace), .unlogged = self.unloggedTable(table.oid),
+                                .has_subclass = linked and self.indexHasPartitions(entry.oid, snapshot),
+                                .partition = linked and self.indexParent(entry.oid, snapshot) != null,
+                            });
                         }
                     },
                     .pg_index => {
@@ -27163,6 +27429,7 @@ pub fn Database(comptime config: Config) type {
                             definition.add("CREATE INDEX ");
                             definition.ident(constraint.name.slice());
                             definition.add(" ON ");
+                            if (table.relkind == 'p') definition.add("ONLY ");
                             definition.ident(schema_name);
                             definition.add(".");
                             definition.ident(name);
@@ -27188,6 +27455,12 @@ pub fn Database(comptime config: Config) type {
                     .pg_inherits => {
                         var parents: [1 + S.more_parent_capacity]u32 = undefined;
                         for (S.parentsOf(table, &parents), 0..) |parent, position| try sink.add(&.{ intCell(oid), intCell(parent), intCell(S.parentSeqno(&table.parent_seqnos, position)), boolCell(false) });
+                        // Partition indexes attached to their parents' (round 7).
+                        if (table.relkind == 'p' or (table.parent != 0 and table.partition.bound != .none)) {
+                            for (table.indexes[0..table.index_count]) |*own| if (self.indexParent(own.oid, snapshot)) |parent| {
+                                try sink.add(&.{ intCell(own.oid), intCell(parent), intCell(1), boolCell(false) });
+                            };
+                        }
                     },
                     .pg_attribute, .pg_attrdef => for (table.columns[0..table.column_count], 0..) |*column, index| {
                         if (index == 0 and view == .pg_attribute) {
@@ -27473,7 +27746,8 @@ pub fn Database(comptime config: Config) type {
             try sink.add(&.{
                 intCell(entry.oid), intCell(table.oid), intCell(@intCast(width)), intCell(@intCast(entry.keys.len)),
                 boolCell(entry.unique), boolCell(entry.nullsNotDistinct()), boolCell(entry.primary), boolCell(entry.exclusion()),
-                boolCell(!entry.deferrable()), boolCell(self.namedSetting(table.oid, rel_settings.cluster_key, entry.name)), boolCell(true), boolCell(false),
+                boolCell(!entry.deferrable()), boolCell(self.namedSetting(table.oid, rel_settings.cluster_key, entry.name)),
+                boolCell(entry.index == null or self.partitionedIndexValid(table, entry.oid, scope.snap)), boolCell(false),
                 boolCell(true), boolCell(true), boolCell(self.namedSetting(table.oid, rel_settings.replica_index_key, entry.name)),
                 try vectorCell(.smallint, keys[0..width], &key_cell), try vectorCell(.oid, collations[0..entry.keys.len], &collation_cell),
                 try vectorCell(.oid, classes[0..entry.keys.len], &class_cell), try vectorCell(.smallint, options[0..entry.keys.len], &option_cell),
@@ -27579,6 +27853,8 @@ pub fn Database(comptime config: Config) type {
             text.add(if (unique) "CREATE UNIQUE INDEX " else "CREATE INDEX ");
             text.ident(index_name);
             text.add(" ON ");
+            // A partitioned index (pg_get_indexdef_worker).
+            if (table.relkind == 'p') text.add("ONLY ");
             if (schema) |name| {
                 text.ident(name);
                 text.add(".");
@@ -36377,8 +36653,18 @@ pub fn Database(comptime config: Config) type {
                 .schema_acl, .schema_acl_state, .schema_owner, .publication_schema => self.temporaryNamespace(object.target) or self.temporaryNamespace(object.grantee),
                 .comment => self.temporaryOid(object.target) or self.temporaryNamespace(object.target) or self.temporaryDependent(object.target) or self.temporaryCollation(object.target) != 0,
                 .collation => self.temporaryNamespace(object.target),
+                .index_inherits => self.temporaryIndex(object.target),
                 else => false,
             };
+        }
+
+        /// A secondary index of a temporary table.
+        fn temporaryIndex(self: *const Self, oid: u32) bool {
+            for (self.tables[0..]) |*table| {
+                if (!table.live or !self.temporaryNamespace(table.namespace)) continue;
+                for (table.indexes[0..table.index_count]) |*index| if (index.oid == oid) return true;
+            }
+            return false;
         }
 
         /// The temporary schema holding collation `oid` (0: none, or a

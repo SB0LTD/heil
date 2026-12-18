@@ -944,7 +944,7 @@ const pg_foreign_table_columns = [_]ViewColumn{
 const pg_class_columns = [_]ViewColumn{
     col("oid", .oid), col("relname", .name), col("relnamespace", .oid), col("relkind", .pg_internal_char), col("relnatts", .int2),
     col("relchecks", .int2), col("relhasindex", .boolean), col("relhasrules", .boolean), col("relhastriggers", .boolean),
-    col("relrowsecurity", .boolean), col("relforcerowsecurity", .boolean), col("relispartition", .boolean),
+    col("relhassubclass", .boolean), col("relrowsecurity", .boolean), col("relforcerowsecurity", .boolean), col("relispartition", .boolean),
     col("reltablespace", .oid), col("reloftype", .oid), col("relpersistence", .pg_internal_char), col("relreplident", .pg_internal_char),
     col("reltoastrelid", .oid), col("relam", .oid), col("relispopulated", .boolean), col("relpartbound", .text),
     col("reltype", .oid), col("relowner", .oid), col("relpages", .int4), col("reltuples", .float4),

@@ -591,6 +591,42 @@ fn dropColumnCascade() !void {
     try expect("SELECT count(*) FROM z WHERE b IS NULL", "2");
 }
 
+// ---- partitioned index hierarchy (round 7) ----------------------------------
+
+const index_tree = "SELECT c.relname, p.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid JOIN pg_class p ON p.oid = i.inhparent WHERE c.relkind IN ('i', 'I') ORDER BY 1";
+
+fn partitionedIndexes() !void {
+    reset();
+    try run("CREATE TABLE ip(a INT, b INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE ip1 PARTITION OF ip FOR VALUES FROM (0) TO (10)");
+    try run("CREATE INDEX ON ip (a)");
+    try expect(index_tree, "ip1_a_idx|ip_a_idx");
+    try expect("SELECT relhassubclass FROM pg_class WHERE relname IN ('ip', 'ip_a_idx', 'ip1_a_idx') ORDER BY relname COLLATE \"C\"", "t;f;t");
+    try expect("SELECT indexdef FROM pg_indexes WHERE indexname = 'ip_a_idx'", "CREATE INDEX ip_a_idx ON ONLY public.ip USING btree (a)");
+    // ON ONLY: invalid until every partition's index is attached.
+    try run("CREATE INDEX ip_b ON ONLY ip (b)");
+    try expect("SELECT indisvalid FROM pg_index WHERE indexrelid = 'ip_b'::regclass", "f");
+    try run("CREATE INDEX ip1_b ON ip1 (b)");
+    try run("CREATE INDEX ip1_c ON ip1 (b) WHERE b > 1");
+    try rejectsSaying("ALTER INDEX ip_b ATTACH PARTITION ip1_c", error.InvalidObjectDefinition, "cannot attach index \"ip1_c\" as a partition of index \"ip_b\"", "The index definitions do not match.", index_tree, "ip1_a_idx|ip_a_idx");
+    try rejectsSaying("ALTER INDEX ip_b ATTACH PARTITION ip", error.WrongObjectType, "\"ip\" is not an index", null, index_tree, "ip1_a_idx|ip_a_idx");
+    try run("ALTER INDEX ip_b ATTACH PARTITION ip1_b");
+    try run("ALTER INDEX ip_b ATTACH PARTITION ip1_b");
+    try expect("SELECT indisvalid FROM pg_index WHERE indexrelid = 'ip_b'::regclass", "t");
+    try rejectsSaying("ALTER INDEX ip_a_idx ATTACH PARTITION ip1_b", error.ObjectNotInPrerequisiteState, "cannot attach index \"ip1_b\" as a partition of index \"ip_a_idx\"", "Another index is already attached for partition \"ip1\".", index_tree, "ip1_a_idx|ip_a_idx;ip1_b|ip_b");
+    try rejectsSaying("DROP INDEX ip1_b", error.DependentObjects, "cannot drop index ip1_b because index ip_b requires it", "You can drop index ip_b instead.", index_tree, "ip1_a_idx|ip_a_idx;ip1_b|ip_b");
+    // An attached table gets the indexes it lacks.
+    try run("CREATE TABLE ip2(a INT, b INT)");
+    try run("ALTER TABLE ip ATTACH PARTITION ip2 FOR VALUES FROM (10) TO (20)");
+    try expect(index_tree, "ip1_a_idx|ip_a_idx;ip1_b|ip_b;ip2_a_idx|ip_a_idx;ip2_b_idx|ip_b");
+    // A partitioned index takes its attached indexes with it.
+    try run("DROP INDEX ip_b");
+    try expect("SELECT relname FROM pg_class WHERE relname LIKE 'ip%' ORDER BY relname COLLATE \"C\"", "ip;ip1;ip1_a_idx;ip1_c;ip2;ip2_a_idx;ip_a_idx");
+    try run("ALTER TABLE ip DETACH PARTITION ip2");
+    try expect(index_tree, "ip1_a_idx|ip_a_idx");
+    try sameState(&.{ index_tree, "SELECT relname FROM pg_class WHERE relname LIKE 'ip%' ORDER BY relname COLLATE \"C\"" });
+}
+
 // ---- column options and constraint timing ------------------------------------
 
 fn columnOptionsAndTiming() !void {
@@ -1236,6 +1272,7 @@ pub fn main() !void {
     try alterTypeTransactions();
     try craftedRewrites();
     try dropColumnCascade();
+    try partitionedIndexes();
     try columnOptionsAndTiming();
     try schemaElements();
     try constraintsAndCollations();

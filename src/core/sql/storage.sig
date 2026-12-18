@@ -1540,6 +1540,25 @@ pub fn Storage(comptime config: types.Config) type {
             return true;
         }
 
+        /// A partition's index matching its partitioned table's index
+        /// (CompareIndexInfo): the same access method, uniqueness, key
+        /// columns by name with their options and classes, INCLUDE
+        /// columns, expressions and predicate.
+        pub fn sameIndex(at: []const V.Column, a: *const Index, bt: []const V.Column, b: *const Index) bool {
+            if (a.unique != b.unique or a.nulls_not_distinct != b.nulls_not_distinct or a.hash != b.hash or a.method != b.method) return false;
+            if (a.key_count != b.key_count or a.include_count != b.include_count) return false;
+            for (a.keyColumns(), b.keyColumns(), a.options[0..a.key_count], b.options[0..b.key_count], a.opclasses[0..a.key_count], b.opclasses[0..b.key_count]) |ak, bk, ao, bo, ac, bc| {
+                if (ao != bo or ac != bc) return false;
+                if ((ak == expression_key) != (bk == expression_key)) return false;
+                if (ak == expression_key) continue;
+                if (ak >= at.len or bk >= bt.len or !types.same(at[ak].name.slice(), bt[bk].name.slice())) return false;
+            }
+            for (a.includes[0..a.include_count], b.includes[0..b.include_count]) |ak, bk| {
+                if (ak >= at.len or bk >= bt.len or !types.same(at[ak].name.slice(), bt[bk].name.slice())) return false;
+            }
+            return mem.eql(u8, a.expressions.slice(), b.expressions.slice()) and mem.eql(u8, a.predicate.slice(), b.predicate.slice());
+        }
+
         /// The parents of `table` in declaration order (empty: none).
         pub fn parentsOf(table: *const Table, out: *[1 + more_parent_capacity]u32) []const u32 {
             if (table.parent == 0) return out[0..0];
