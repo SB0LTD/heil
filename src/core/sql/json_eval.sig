@@ -741,7 +741,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             if (path_cell == .null_value) return false;
             const control = ctx.session.control;
             var path: JP.P = undefined;
-            try path.parse(path_cell.text.slice(), control);
+            path.parse(path_cell.text.slice(), control) catch |err| return pathFailure(ctx.session, err, path_cell.text.slice());
             var evaluation: JP.Context = undefined;
             var counting: TableState = state.*;
             counting.rows = 0;
@@ -798,7 +798,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             const vars_cell = try passingObject(ctx, table.b);
             const vars: ?[]const u8 = if (vars_cell == .jsonb) vars_cell.jsonb.slice() else null;
             var path: JP.P = undefined;
-            try path.parse(path_cell.text.slice(), control);
+            path.parse(path_cell.text.slice(), control) catch |err| return pathFailure(ctx.session, err, path_cell.text.slice());
             var cells: [config.columns]V.Cell = undefined;
             var state: TableState = .{ .ctx = ctx, .table = table, .names = names, .tys = tys, .typmods = typmods, .vars = vars, .sink = sink, .error_on_error = table.integer & 1 != 0, .cells = cells[0..names.len] };
             var typed: TypedVars = .{};
@@ -976,6 +976,13 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 },
             }
             return true;
+        }
+
+        /// A path text that is no jsonpath: jsonpath_in's error.
+        fn pathFailure(session: *const value.Session, err: Error, text: []const u8) Error {
+            if (session.report) |report| if (report.describes(err)) return err;
+            _ = Io.parse(.jsonpath, -1, text, session) catch |reported| return reported;
+            return err;
         }
 
         /// The PASSING values of date / time types (JsonItemFromDatum:
@@ -1273,7 +1280,7 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                 path_text = out.slice();
             }
             var path: JP.P = undefined;
-            try path.parse(path_text, session.control);
+            path.parse(path_text, session.control) catch |err| return pathFailure(session, err, path_text);
             var context: JP.Context = undefined;
             try JP.initItem(&context, &path, item, state.vars, session.control, session);
             context.typed_vars = state.typed_vars;

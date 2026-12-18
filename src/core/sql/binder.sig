@@ -19289,7 +19289,12 @@ pub fn Binder(comptime config: types.Config) type {
             const column = context.node(n.c);
             try typeExpr(context, scope, column.a);
             try coerce(context, column.a, .jsonpath);
-            if (context.node(column.a).ty != .jsonpath and !value.stringType(context.node(column.a).ty)) return error.UndefinedFunction;
+            const path_ty = context.node(column.a).ty;
+            if (path_ty != .jsonpath and !value.stringType(path_ty)) {
+                // transformJsonValueExpr's 42804 at the path.
+                const builder = fail(context, error.TypeMismatch).message("JSON path expression must be of type jsonpath, not of type {s}", .{valueTypeName(context, path_ty, context.node(column.a).typmod)});
+                return (if (expressionStart(context, column.a)) |at| builder.position(at) else builder).raise();
+            }
             const spec = ast.JsonTableColumn.decode(column.integer);
             const B = ast.JsonTableColumn.Behavior;
             const function_name: []const u8 = switch (n.integer) {
