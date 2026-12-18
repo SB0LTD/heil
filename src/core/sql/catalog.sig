@@ -152,6 +152,8 @@ const pg_type_columns = [_]ViewColumn{
 /// The columns every pg_type row producer writes before typeRow adds the
 /// I/O columns (U-06).
 pub const pg_type_base_columns = 20;
+/// pg_type.typacl (round 6 ddl: computed only when read).
+pub const pg_type_acl_column = 16;
 const pg_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("nspname", .name), col("nspowner", .oid), col("nspacl", types.arrayType(.aclitem).?) };
 pub const pg_namespace_acl_column = pg_namespace_columns.len - 1;
 const pg_enum_columns = [_]ViewColumn{ col("oid", .oid), col("enumtypid", .oid), col("enumsortorder", .float4), col("enumlabel", .name) };
