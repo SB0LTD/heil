@@ -6400,8 +6400,20 @@ pub fn Database(comptime config: Config) type {
             }
             // UPDATE / DELETE through an inheritance parent or a partitioned table (ddl-dml, wave 4).
             if (explain == null and view_owner == null) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root| {
-                if (statement_copy == .merge) return self.familyMerge(slot, original, root, snap, result, mode);
-                return self.familyMutation(slot, original, root, snap, result, mode);
+                if (statement_copy == .merge) return self.familyMerge(slot, original, root, snap, result, mode, null);
+                return self.familyMutation(slot, original, root, snap, result, mode, null);
+            };
+            // Through an automatically updatable view onto a family: every
+            // member binds the statement rewritten again (rewriteTargetView
+            // per member), the base checked as the view's owner.
+            if (explain == null and also_after == null) if (view_owner) |owner| if (statement_copy != .insert) {
+                if (try self.familyRoot(&statement_copy, text, mode, snap)) |root| {
+                    const view = self.dmlView(original, parsed, snap).?;
+                    restoreBounds(&self.workspace.query, work_bounds);
+                    const through: FamilyView = .{ .view = view, .slot = slot, .top_cells = work_bounds.top_cells, .owner = owner };
+                    if (statement_copy == .merge) return self.familyMerge(slot, original, root, snap, result, mode, through);
+                    return self.familyMutation(slot, original, root, snap, result, mode, through);
+                }
             };
             const expanded = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
             const source = try self.secureTarget(&statement_copy, expanded, text, snap);
@@ -6945,11 +6957,19 @@ pub fn Database(comptime config: Config) type {
 
         /// Parses and binds `original` again with `member` as its target
         /// (the statement keeps naming the root). Returns the bound source.
-        noinline fn bindFamily(self: *Self, original: []const u8, mode: ParseMode, member: usize, snap: Snapshot, bound: *B.Bound) Error![]const u8 {
+        noinline fn bindFamily(self: *Self, original: []const u8, mode: ParseMode, member: usize, snap: Snapshot, bound: *B.Bound, through: ?FamilyView) Error![]const u8 {
             const top = try P.parseTopWithOptions(original, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect });
             var statement_copy = top.command;
-            const expanded = try expandRelations(self, &self.workspace, original, snap, &statement_copy, self.session.role, &self.session);
-            const source = try self.secureTarget(&statement_copy, expanded, original, snap);
+            var text = original;
+            if (through) |view| {
+                // The rewritten text reuses one region (the previous
+                // member's statement has finished with it).
+                self.workspace.query.top_cells = view.top_cells;
+                var role: ?u32 = null;
+                text = try self.rewriteViewTarget(view.slot, original, &statement_copy, view.view, snap, &role);
+            }
+            const expanded = try expandRelations(self, &self.workspace, text, snap, &statement_copy, self.session.role, &self.session);
+            const source = try self.secureTarget(&statement_copy, expanded, text, snap);
             var context = self.bindContext(source, mode, snap);
             context.stored_source_start = original.len;
             context.family_target = member;
@@ -6958,15 +6978,20 @@ pub fn Database(comptime config: Config) type {
                 .update, .delete, .merge => {},
                 else => return error.UnsupportedStatement,
             }
+            if (through != null and self.workspace.view_check_count != 0) try self.bindViewChecks(&context, bound);
             return source;
         }
+
+        /// UPDATE / DELETE through an automatically updatable view whose
+        /// base relation is an inheritance parent or partitioned table.
+        const FamilyView = struct { view: usize, slot: u16, top_cells: usize, owner: u32 };
 
         /// MERGE into an inheritance parent or a partitioned table: every
         /// leaf member is bound as the target in turn and runs its MATCHED
         /// and NOT MATCHED BY SOURCE actions; then the root, bound as the
         /// target, inserts (routed) the source rows no member matched.
         /// Privileges, rules and statement triggers are the root's.
-        noinline fn familyMerge(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
+        noinline fn familyMerge(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode, through: ?FamilyView) Error!void {
             var members: [config.tables]usize = undefined;
             const count = self.familyMembers(root, snap, &members);
             self.family_root = root;
@@ -6974,11 +6999,12 @@ pub fn Database(comptime config: Config) type {
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
-            _ = try self.bindFamily(original, mode, root, snap, &bound);
+            _ = try self.bindFamily(original, mode, root, snap, &bound, through);
             // RETURNING through a family: each member's list is bound in
             // its own numbering, so every leaf must number its columns as
             // the root does (0A000 otherwise).
             const returns = bound.merge.returning.count != 0;
+            if (returns and through != null) return error.UnsupportedStatement;
             // The result's columns as the root binding names them.
             var out: Returned = .{};
             if (returns) {
@@ -6991,7 +7017,12 @@ pub fn Database(comptime config: Config) type {
                 @memcpy(out.typmods[0..out.count], list.typmods[0..out.count]);
             }
             if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
-            try self.checkPrivileges(&bound, snap);
+            if (through) |view| {
+                const role = self.session.role;
+                defer self.session.role = role;
+                self.session.role = view.owner;
+                try self.checkPrivileges(&bound, snap);
+            } else try self.checkPrivileges(&bound, snap);
             self.workspace.security_check = ast.none;
             try self.lockTable(slot, root, .row_exclusive);
             if (self.anyRule(root, snap)) return self.mergeRules(root);
@@ -7023,7 +7054,7 @@ pub fn Database(comptime config: Config) type {
             var position: usize = 0;
             if (kinds[1] or kinds[2]) for (members[0..count]) |member| {
                 if (self.tables[member].relkind == 'p') continue;
-                const source = try self.bindFamily(original, mode, member, snap, &bound);
+                const source = try self.bindFamily(original, mode, member, snap, &bound, through);
                 try self.secureNewRows(&bound, source, snap);
                 try self.lockTable(slot, member, .row_exclusive);
                 try self.ssiRead(slot, member);
@@ -7031,7 +7062,7 @@ pub fn Database(comptime config: Config) type {
                 _ = try self.mergePass(slot, source, &bound.merge, snap, .matched, &position);
             };
             if (kinds[0]) {
-                const source = try self.bindFamily(original, mode, root, snap, &bound);
+                const source = try self.bindFamily(original, mode, root, snap, &bound, through);
                 try self.secureNewRows(&bound, source, snap);
                 try self.lockSources(slot);
                 _ = try self.mergePass(slot, source, &bound.merge, snap, .inserts, &position);
@@ -7056,7 +7087,7 @@ pub fn Database(comptime config: Config) type {
         /// member's, and RETURNING evaluates the root's list over every
         /// member row the statement wrote. An UPDATE whose new row leaves
         /// its partition moves it (moveRow).
-        noinline fn familyMutation(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode) Error!void {
+        noinline fn familyMutation(self: *Self, slot: u16, original: []const u8, root: usize, snap: Snapshot, result: *Result, mode: ParseMode, through: ?FamilyView) Error!void {
             var members: [config.tables]usize = undefined;
             const count = self.familyMembers(root, snap, &members);
             // PostgreSQL applies only the root's rules to the statement.
@@ -7066,13 +7097,19 @@ pub fn Database(comptime config: Config) type {
             const ddl_mark = self.ddl.len;
             defer self.ddl.len = ddl_mark;
             var bound: B.Bound = undefined;
-            _ = try self.bindFamily(original, mode, root, snap, &bound);
+            _ = try self.bindFamily(original, mode, root, snap, &bound, through);
             const is_update = bound == .update;
             const returning = if (is_update) bound.update.returning.count else bound.delete.returning.count;
             // UPDATE OF triggers read the SET list as the root numbers it.
             const root_assigned: [config.columns]u16 = if (is_update) bound.update.values else @splat(ast.none);
             if (self.txs[slot].read_only) try readOnlyCheck(&bound, &self.workspace.plans);
-            try self.checkPrivileges(&bound, snap);
+            if (through) |view| {
+                // The view's owner needs the privileges on the base relation.
+                const role = self.session.role;
+                defer self.session.role = role;
+                self.session.role = view.owner;
+                try self.checkPrivileges(&bound, snap);
+            } else try self.checkPrivileges(&bound, snap);
             self.workspace.security_check = ast.none;
             const event: u8 = if (is_update) routine_catalog.tg_update else routine_catalog.tg_delete;
             const command: CommandTag = if (is_update) .update else .delete;
@@ -7085,7 +7122,7 @@ pub fn Database(comptime config: Config) type {
             var affected: usize = 0;
             for (members[0..count]) |member| {
                 if (self.tables[member].relkind == 'p') continue;
-                const source = try self.bindFamily(original, mode, member, snap, &bound);
+                const source = try self.bindFamily(original, mode, member, snap, &bound, through);
                 try self.secureNewRows(&bound, source, snap);
                 try self.lockTable(slot, member, .row_exclusive);
                 try self.ssiRead(slot, member);
@@ -7101,7 +7138,7 @@ pub fn Database(comptime config: Config) type {
             try self.cascadedStatements(snap, null);
             self.outcome = .{ .affected = affected, .command = command };
             if (returning == 0) return;
-            const source = try self.bindFamily(original, mode, root, snap, &bound);
+            const source = try self.bindFamily(original, mode, root, snap, &bound, through);
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
@@ -45425,7 +45462,9 @@ pub fn Database(comptime config: Config) type {
                         update.schema = shape.item.schema;
                         update.table = shape.item.name;
                         update.alias = shape.item.alias;
-                        update.only = update.only or shape.item.only;
+                        // The base's inheritance is the definition's (ONLY
+                        // on the view itself does not reach it).
+                        update.only = shape.item.only;
                     },
                     .delete => |*delete| {
                         names[0] = delete.alias orelse delete.table;
@@ -45436,7 +45475,7 @@ pub fn Database(comptime config: Config) type {
                         delete.schema = shape.item.schema;
                         delete.table = shape.item.name;
                         delete.alias = shape.item.alias;
-                        delete.only = delete.only or shape.item.only;
+                        delete.only = shape.item.only;
                     },
                     .merge => |*merge| {
                         names[0] = merge.table.alias orelse merge.table.name;
@@ -45444,6 +45483,7 @@ pub fn Database(comptime config: Config) type {
                         try self.rewriteMergeTarget(current, view, &shape, names[0..name_count], merge, snap);
                         merge.target_where = try self.andWhere(shape.where, merge.target_where);
                         merge.table = .{ .schema = shape.item.schema, .name = shape.item.name, .alias = shape.item.alias };
+                        merge.only = shape.item.only;
                     },
                     else => return error.UnsupportedStatement,
                 }
