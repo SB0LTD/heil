@@ -45366,7 +45366,14 @@ pub fn Database(comptime config: Config) type {
                 }
                 action = first orelse .merge_delete;
             }
-            self.view_lenient = rewritten.* == .merge;
+            // UPDATE ... FROM / DELETE ... USING: other relations' columns
+            // stay as written, the view's read its base (qualified).
+            const joined = switch (rewritten.*) {
+                .update => |*update| update.from != ast.none,
+                .delete => |*delete| delete.using != ast.none,
+                else => false,
+            };
+            self.view_lenient = rewritten.* == .merge or joined;
             defer self.view_lenient = false;
             var view = first_view;
             var depth: usize = 0;
@@ -45455,6 +45462,8 @@ pub fn Database(comptime config: Config) type {
                     .update => |*update| {
                         names[0] = update.alias orelse update.table;
                         name_count = 1;
+                        if (joined) self.view_qualifier = shape.item.alias orelse shape.item.name;
+                        defer self.view_qualifier = null;
                         for (self.workspace.pool().assignmentsMut(update.assignments)) |*item| {
                             item.column = try self.viewTargetColumn(current, view, &shape, item.column, .update);
                             try self.substituteView(current, view, &shape, names[0..name_count], item.value);
@@ -45472,6 +45481,8 @@ pub fn Database(comptime config: Config) type {
                     .delete => |*delete| {
                         names[0] = delete.alias orelse delete.table;
                         name_count = 1;
+                        if (joined) self.view_qualifier = shape.item.alias orelse shape.item.name;
+                        defer self.view_qualifier = null;
                         try self.substituteView(current, view, &shape, names[0..name_count], delete.where);
                         delete.where = try self.andWhere(shape.where, delete.where);
                         try self.rewriteReturning(&text, view, &shape, names[0..name_count], &delete.returning);
