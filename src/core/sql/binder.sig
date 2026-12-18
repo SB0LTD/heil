@@ -560,11 +560,109 @@ pub fn Binder(comptime config: types.Config) type {
             if (with == none) return null;
             if (context.plans == null) return error.UnsupportedStatement;
             const q = &context.pool.queries[with];
-            for (q.ctes[0..q.cte_count]) |*cte| {
-                if (cte.dml != .none) return if (cte.dml_nested) topLevelDml(context, cte) else error.UnsupportedStatement;
-                try bindCte(context, q, cte, null, env);
-            }
+            try bindWithList(context, q, null, env, true);
             return env;
+        }
+
+        /// transformWithClause: a plain WITH list binds in the order
+        /// written, the entries not yet bound noted for the 42P01 detail
+        /// (p_future_ctes); a WITH RECURSIVE list binds in dependency
+        /// order (makeDependencyGraph / TopologicalSort), so an entry may
+        /// read a later one.
+        fn bindWithList(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, local: *CteEnv, dml_refused: bool) Error!void {
+            var order: [config.ctes]u8 = undefined;
+            for (0..q.cte_count) |position| order[position] = @intCast(position);
+            if (q.recursive and q.cte_count > 1) try recursiveOrder(context, q, &order);
+            for (order[0..q.cte_count], 0..) |at, position| {
+                const cte = &q.ctes[at];
+                // WITH ... INSERT / UPDATE / DELETE: no data-modifying entry.
+                if (dml_refused and cte.dml != .none) return if (cte.dml_nested) topLevelDml(context, cte) else error.UnsupportedStatement;
+                if (!q.recursive) local.pending = q.ctes[position..q.cte_count];
+                try bindCte(context, q, cte, parent, local);
+            }
+            local.pending = &.{};
+        }
+
+        /// The source span of a WITH entry's parenthesized body: from the
+        /// `(` after its AS to the matching `)` (the whole rest of the
+        /// statement when that cannot be read).
+        fn cteBodySpan(context: *const Context, cte: *const Ast.Cte) [2]usize {
+            const source = context.source;
+            const from = identEnd(cte.name);
+            var span = [2]usize{ from, source.len };
+            if (from == 0 or from >= source.len) return span;
+            var tokens: lexer.Tokenizer = .{ .source = source, .position = from, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            var after_as = false;
+            var open = false;
+            while (true) {
+                const token = tokens.next() catch return span;
+                if (token.kind == .end) return span;
+                if (token.kind == .word and depth == 0 and token.isWord("as")) after_as = true;
+                if (token.kind != .symbol) continue;
+                if (token.symbol == .lparen) {
+                    if (depth == 0 and after_as and !open) {
+                        open = true;
+                        span[0] = token.start;
+                    }
+                    depth += 1;
+                } else if (token.symbol == .rparen) {
+                    if (depth == 0) return span;
+                    depth -= 1;
+                    if (depth == 0 and open) {
+                        span[1] = token.end;
+                        return span;
+                    }
+                }
+            }
+        }
+
+        /// makeDependencyGraph and TopologicalSort over a WITH RECURSIVE
+        /// list: entry i depends on entry j when an unqualified FROM name
+        /// inside i's body names j; entries bind with no forward
+        /// dependency left (a cycle between different entries is 0A000,
+        /// at the entry where the sort stops). Duplicate names keep the
+        /// written order (bindCte reports them).
+        noinline fn recursiveOrder(context: *const Context, q: *const Ast.Select, order: *[config.ctes]u8) Error!void {
+            const count = q.cte_count;
+            var names: [config.ctes]V.Name = undefined;
+            for (q.ctes[0..count], 0..) |*cte, index| {
+                names[index] = toName(context, cte.name);
+                for (names[0..index]) |*earlier| if (types.same(earlier.slice(), names[index].slice())) return;
+            }
+            var spans: [config.ctes][2]usize = undefined;
+            for (q.ctes[0..count], 0..) |*cte, index| spans[index] = cteBodySpan(context, cte);
+            var depends: [config.ctes][config.ctes]bool = @splat(@splat(false));
+            for (context.pool.queries[0..context.pool.query_len]) |*block| {
+                for (block.items[0..block.item_count]) |*item| {
+                    if (item.schema != null or item.query != none or item.function != none or item.name.len == 0) continue;
+                    const start = item.name.span.start;
+                    const owner = for (spans[0..count], 0..) |span, index| {
+                        if (start >= span[0] and start < span[1]) break index;
+                    } else continue;
+                    const wanted = toName(context, item.name);
+                    for (names[0..count], 0..) |*name, index| {
+                        if (index != owner and types.same(name.slice(), wanted.slice())) depends[owner][index] = true;
+                    }
+                }
+            }
+            // TopologicalSort: items[i] swaps with the first later item
+            // that has no dependency left.
+            var items: [config.ctes]u8 = undefined;
+            for (0..count) |index| items[index] = @intCast(index);
+            for (0..count) |i| {
+                const free = for (i..count) |j| {
+                    const item = items[j];
+                    var blocked = false;
+                    for (0..count) |other| blocked = blocked or depends[item][other];
+                    if (!blocked) break j;
+                } else return failAt(context, error.UnsupportedStatement, identStart(q.ctes[items[i]].name)).message("mutual recursion between WITH items is not implemented", .{}).raise();
+                const chosen = items[free];
+                items[free] = items[i];
+                items[i] = chosen;
+                for (items[i + 1 .. count]) |later| depends[later][chosen] = false;
+            }
+            order.* = items;
         }
 
         /// ON CONFLICT on the primary key (the only unique index). DO UPDATE
@@ -1369,6 +1467,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// The scope enclosing the block holding this WITH list: the
             /// queries' outer references count their levels from it.
             outer_scope: ?*const Scope = null,
+            /// A plain WITH list's entries not yet visible, the one binding
+            /// first (p_future_ctes).
+            pending: []const Ast.Cte = &.{},
         };
 
         const Scope = struct {
@@ -2538,6 +2639,25 @@ pub fn Binder(comptime config: types.Config) type {
                 return builder.message("relation \"{s}.{s}\" does not exist", .{ schema_name.slice(), relation.slice() }).raise();
             }
             return builder.message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
+        }
+
+        /// isFutureCTE: a plain WITH list entry of this or an enclosing
+        /// level that is not visible yet names `name`.
+        fn futureCte(context: *const Context, env: ?*const CteEnv, name: ast.Ident) bool {
+            const wanted = toName(context, name);
+            var current = env;
+            while (current) |e| : (current = e.parent) {
+                for (e.pending) |*cte| if (types.same(toName(context, cte.name).slice(), wanted.slice())) return true;
+            }
+            return false;
+        }
+
+        /// parserOpenTable's 42P01 for a forward reference to a WITH entry.
+        noinline fn futureCteMissing(context: *const Context, name: ast.Ident) Error {
+            const relation = toName(context, name);
+            return failAt(context, error.TableNotFound, identStart(name)).message("relation \"{s}\" does not exist", .{relation.slice()})
+                .detail("There is a WITH item named \"{s}\", but it cannot be referenced from this part of the query.", .{relation.slice()})
+                .hint("Use WITH RECURSIVE, or re-order the WITH items to remove forward references.", .{}).raise();
         }
 
         /// errorMissingColumn (parse_relation.c): the message, and a HINT
@@ -16769,7 +16889,7 @@ pub fn Binder(comptime config: types.Config) type {
             var local: CteEnv = .{ .parent = env, .outer_scope = parent };
             var visible = env;
             if (q.cte_count != 0) {
-                for (q.ctes[0..q.cte_count]) |*cte| try bindCte(context, q, cte, parent, &local);
+                try bindWithList(context, q, parent, &local, false);
                 visible = &local;
             }
             const id = blk: {
@@ -20698,7 +20818,11 @@ pub fn Binder(comptime config: types.Config) type {
                     rel.name = literalName(@tagName(view));
                     source.view = view;
                 } else {
-                    const found = try resolveRelation(context, item.schema, item.name);
+                    const found = lookupRelation(context, item.schema, item.name) catch |err| {
+                        if (err != error.TableNotFound) return err;
+                        if (item.schema == null and futureCte(context, env, item.name)) return futureCteMissing(context, item.name);
+                        return relationMissing(context, item.schema, item.name);
+                    };
                     if (found.kind == 'S') {
                         if (context.dialect != .postgres) return error.TableNotFound;
                         rel.view = .sequence_state;
