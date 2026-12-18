@@ -758,17 +758,18 @@ fn schemaDependencies() !void {
     try statementFails(stale_creator, "CREATE TABLE old_space.stranded (id INT)", error.UndefinedSchema);
     db.abort(stale_creator);
 
-    // An in-namespace foreign-key rewrite can move a child to a slot
-    // outside the original cascade. Refuse this unsupported shape before
-    // publishing an orphan, and roll the tentative drops back atomically.
+    // An in-namespace foreign key: DROP SCHEMA ... CASCADE drops the
+    // referencing table before the one it references (r7 security lane),
+    // so no rewritten child is left outside the cascade as an orphan.
     try run("CREATE SCHEMA fk_space");
     try run("CREATE TABLE fk_space.father (id INT PRIMARY KEY)");
     try run("CREATE TABLE fk_space.child (id INT REFERENCES fk_space.father(id))");
     const fk_rows = "SELECT COUNT(*) FROM pg_class WHERE relname IN ('father','child')";
-    try rejects("DROP SCHEMA fk_space CASCADE", error.UnsupportedStatement, fk_rows, "2");
     try run("INSERT INTO fk_space.father VALUES (7)");
     try run("INSERT INTO fk_space.child VALUES (7)");
     try fails("INSERT INTO fk_space.child VALUES (8)", error.ForeignKeyViolation);
+    try run("DROP SCHEMA fk_space CASCADE");
+    try expect(fk_rows, "0");
     try sameState();
 }
 
