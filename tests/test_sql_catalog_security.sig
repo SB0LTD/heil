@@ -2448,7 +2448,9 @@ fn objectIdentities() !void {
     try expect("SELECT * FROM pg_identify_object('pg_type'::regclass, 'int4[]'::regtype, 0)", "type|pg_catalog|_int4|integer[]");
     try expect("SELECT * FROM pg_identify_object('pg_authid'::regclass, 'oi_role'::regrole, 0)", "role|NULL|oi_role|oi_role");
     try expect("SELECT * FROM pg_identify_object_as_address('pg_proc'::regclass, 'oi_s.oi_f'::regproc, 0)", "function|{oi_s,oi_f}|{integer,pg_catalog.text}");
-    try expect("SELECT * FROM pg_identify_object('pg_class'::regclass, 0, 0)", "NULL|NULL|NULL|NULL");
+    // An undefined object keeps its class's type (getObjectTypeDescription
+    // with missing_ok; r7 security lane), the other fields NULL.
+    try expect("SELECT * FROM pg_identify_object('pg_class'::regclass, 0, 0)", "relation|NULL|NULL|NULL");
     try expect("SELECT pg_get_object_address('table', '{oi_s,oi_t}', '{}') = ROW('pg_class'::regclass::oid, 'oi_s.oi_t'::regclass::oid, 0)", "t");
     try expect("SELECT objsubid FROM pg_get_object_address('table column', '{oi_s,oi_t,b}', '{}')", "2");
     // Round trips through the address of each kind.
