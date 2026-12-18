@@ -27838,7 +27838,14 @@ pub fn Binder(comptime config: types.Config) type {
         /// FROM binds any relation kind here: CopyFrom refuses the ones it
         /// cannot fill once the copy stream is open (Database.copyStart).
         pub fn bindCopy(context: *const Context, copy: *const Ast.Copy, with_defaults: bool) Error!Copy {
-            const index = try resolveQualified(context, copy.table.schema, copy.table.name);
+            const index = resolveQualified(context, copy.table.schema, copy.table.name) catch |err| {
+                // DoCopy opens its relation with table_openrv, outside
+                // parse analysis: the 42P01 carries no cursor position.
+                if (err == error.TableNotFound) if (context.report) |report| {
+                    if (report.active and report.err == err) report.position = 0;
+                };
+                return err;
+            };
             const entry = &context.tables[index];
             if (copy.direction == .to) try copyToRelation(context, entry);
             if (entry.primary_column) |key| if (copy.direction == .from and entry.columns[key].default_kind == .mysql_auto_increment)
