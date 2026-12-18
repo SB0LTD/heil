@@ -23572,7 +23572,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // constraint name of its own (42710; round 6 ddl).
                     if (context.family_target == null and definition.not_null) if (definition.not_null_name) |ident| {
                         const given = toName(context, ident);
-                        if (constraintNameUsed(out, given.slice()))
+                        if (alterConstraintNameUsed(out, given.slice()))
                             return fail(context, error.DuplicateObject).message("constraint \"{s}\" for relation \"{s}\" already exists", .{ given.slice(), out.name.slice() }).raise();
                     };
                     if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
@@ -25190,7 +25190,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// ConstraintNameIsUsed over a table being altered: its constraints,
         /// its primary key and its columns' NOT NULL constraints.
-        fn constraintNameUsed(out: *const AlterTable, name: []const u8) bool {
+        fn alterConstraintNameUsed(out: *const AlterTable, name: []const u8) bool {
             for (out.constraints[0..out.constraint_count]) |*constraint| if (types.same(constraint.name.slice(), name)) return true;
             for (out.columns[0..out.count]) |*column| {
                 if (column.not_null and types.same(notNullName(out.name, column).slice(), name)) return true;
