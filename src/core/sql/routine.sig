@@ -5299,7 +5299,10 @@ pub fn Routines(comptime config: types.Config) type {
                         if (mode == .run) {
                             // Re-raise: the caught error keeps its description.
                             const err = self.handling orelse return error.Syntax;
-                            if (self.diag) |diag| self.host.routineRaise(diag);
+                            if (self.diag) |diag| {
+                                self.host.routineRaise(diag);
+                                self.host.routineContextRethrow(err, diag);
+                            }
                             return err;
                         }
                         return .normal;

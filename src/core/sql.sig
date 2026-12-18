@@ -37367,6 +37367,9 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn cursorStepIn(scroll: bool, position: usize, total: usize, direction: ast.FetchDirection, count: i64, all: bool) Error!Sess.Move {
+            // DoPortalFetch: ABSOLUTE -n (LAST) runs to the end and backs
+            // up, a backward scan whatever the cursor's position.
+            if (!scroll and direction == .absolute and count < 0) return error.ObjectNotInPrerequisiteState;
             const step: Sess.Move = switch (direction) {
                 .absolute => Sess.absoluteMove(total, count),
                 .relative => Sess.relativePosition(position, total, count),
@@ -41580,6 +41583,19 @@ pub fn Database(comptime config: Config) type {
                 self.context_overflow = true;
                 break :blk 0;
             };
+        }
+
+        /// RAISE without parameters re-throws the caught error with the
+        /// context it had where it was raised (ReThrowError keeps the
+        /// error's saved context; no frame adds to it again).
+        pub fn routineContextRethrow(self: *Self, err: Error, diag: *const R.Diagnostics) void {
+            self.context_captured = true;
+            self.context_error = err;
+            self.context_overflow = diag.context_overflow;
+            const context = diag.context.slice();
+            const length = @min(context.len, self.context_bytes.len);
+            @memcpy(self.context_bytes[0..length], context[0..length]);
+            self.context_bytes_len = length;
         }
 
         /// PG_CONTEXT: the context now.
