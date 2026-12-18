@@ -19161,7 +19161,16 @@ pub fn Database(comptime config: Config) type {
                 for (table.columns[0..table.column_count], 0..) |*definition, index| {
                     if (types.same(definition.name.slice(), name.slice())) found = index;
                 }
-                wanted[found orelse return error.ColumnNotFound] |= column.privileges;
+                // A system column (tableoid, ctid, ...) is named as
+                // PostgreSQL's attribute lookup finds it; RamSQL keeps no
+                // grant for it, as its reads need none.
+                if (found == null) {
+                    const system_column = for ([_][]const u8{ "tableoid", "cmax", "xmax", "cmin", "xmin", "ctid" }) |known| {
+                        if (types.same(known, name.slice())) break true;
+                    } else false;
+                    if (system_column) continue;
+                }
+                wanted[found orelse return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), table.name.slice() }).raise()] |= column.privileges;
             }
             try self.loadColumnRows(oid, latest);
             for (0..table.column_count) |column| {
