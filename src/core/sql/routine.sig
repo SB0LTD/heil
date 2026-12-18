@@ -3803,7 +3803,8 @@ pub fn Routines(comptime config: types.Config) type {
                     }
                     try self.cursor.expectSymbol(.semicolon);
                     if (not_null and initial == null) return error.NullValueNotAllowed;
-                    if (constant and initial == null) return error.Syntax;
+                    // A CONSTANT without a default stays NULL (pl_gram.y
+                    // asks a default only of NOT NULL).
                     const index = try self.frame.declare(name.slice(), typed.spec.ty, typed.spec.typmod);
                     self.frame.variables.items[index].domain = typed.domain;
                     self.frame.constant[index] = constant;
@@ -4383,7 +4384,7 @@ pub fn Routines(comptime config: types.Config) type {
                     const next = try c.peek();
                     const follows = (next.kind == .symbol and next.symbol == .lparen) or (next.kind == .word and types.keyword(next.raw(self.source), "loop"));
                     if (!follows) return null;
-                    if (self.frame.cursor_decl[index] == 0) return error.Syntax;
+                    if (self.frame.cursor_decl[index] == 0) return self.syntaxFailureAt("cursor FOR loop must use a bound cursor variable", c.current.start);
                     return index;
                 }
 
@@ -4502,7 +4503,7 @@ pub fn Routines(comptime config: types.Config) type {
                     try c.expect("loop");
                     const body = c.*;
                     const spec = try self.cursorSpec(self.frame.cursor_decl[variable] - 1);
-                    try checkActuals(&spec, &actuals);
+                    try self.checkActuals(&spec, &actuals, variable);
                     const saved = self.frame.variables.count;
                     defer self.frame.variables.count = saved;
                     var signal: Signal = .normal;
@@ -4668,16 +4669,24 @@ pub fn Routines(comptime config: types.Config) type {
                     present: bool = false,
                     spans: [config.routine_args]Span = undefined,
                     names: [config.routine_args]Name = undefined,
+                    /// Where each argument starts (its name when named), and
+                    /// the `,` or `)` after it.
+                    starts: [config.routine_args]usize = undefined,
+                    ends: [config.routine_args]usize = undefined,
+                    /// The `(`.
+                    open_at: usize = 0,
                     count: usize = 0,
                 };
 
                 fn cursorActuals(self: *Self, out: *CursorActuals) Error!void {
                     const c = &self.cursor;
+                    out.open_at = c.current.start;
                     if (!try c.takeSymbol(.lparen)) return;
                     out.present = true;
                     while (true) {
                         if (out.count == out.spans.len) return error.ColumnCapacity;
                         out.names[out.count] = .{};
+                        out.starts[out.count] = c.current.start;
                         if (try namedAhead(c)) {
                             out.names[out.count] = try c.identifier();
                             // `:=` or `=>` (two adjacent symbols).
@@ -4686,6 +4695,7 @@ pub fn Routines(comptime config: types.Config) type {
                         }
                         const span = try self.expression(.{ .comma = true, .semicolon = false, .rparen = true });
                         out.spans[out.count] = span;
+                        out.ends[out.count] = c.current.start;
                         out.count += 1;
                         if (!try c.takeSymbol(.comma)) break;
                     }
@@ -4694,18 +4704,28 @@ pub fn Routines(comptime config: types.Config) type {
 
                 /// 42601 as PostgreSQL's read_cursor_args: arguments for a
                 /// cursor without them, none (or too few / many) for one
-                /// with them, a name given twice or not an argument.
-                fn checkActuals(spec: *const CursorSpec, actuals: *const CursorActuals) Error!void {
+                /// with them, a name given twice or not an argument, each
+                /// with its message and position.
+                fn checkActuals(self: *Self, spec: *const CursorSpec, actuals: *const CursorActuals, variable: usize) Error!void {
+                    const cursor_name = self.frame.variables.items[variable].name.slice();
+                    var text: [256]u8 = undefined;
                     if (spec.arg_count == 0) {
-                        if (actuals.present) return error.Syntax;
+                        if (actuals.present) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "cursor \"{s}\" has no arguments", .{cursor_name}) catch "syntax error", actuals.open_at);
                         return;
                     }
-                    if (!actuals.present or actuals.count != spec.arg_count) return error.Syntax;
+                    if (!actuals.present) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "cursor \"{s}\" has arguments", .{cursor_name}) catch "syntax error", actuals.open_at);
                     var seen: u64 = 0;
                     for (0..actuals.count) |index| {
-                        const position = try actualPosition(spec, actuals, index);
-                        if (seen & (@as(u64, 1) << @intCast(position)) != 0) return error.Syntax;
+                        const position = actualPosition(spec, actuals, index) catch
+                            return self.syntaxFailureAt(std.fmt.bufPrint(&text, "cursor \"{s}\" has no argument named \"{s}\"", .{ cursor_name, actuals.names[index].slice() }) catch "syntax error", actuals.starts[index]);
+                        if (position >= spec.arg_count or seen & (@as(u64, 1) << @intCast(position)) != 0) {
+                            if (position >= spec.arg_count) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "too many arguments for cursor \"{s}\"", .{cursor_name}) catch "syntax error", actuals.ends[index - 1]);
+                            return self.syntaxFailureAt(std.fmt.bufPrint(&text, "value for parameter \"{s}\" of cursor \"{s}\" specified more than once", .{ spec.args[position].name.slice(), cursor_name }) catch "syntax error", actuals.starts[index]);
+                        }
                         seen |= @as(u64, 1) << @intCast(position);
+                        const last = index + 1 == actuals.count;
+                        if (last and index + 1 != spec.arg_count) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "not enough arguments for cursor \"{s}\"", .{cursor_name}) catch "syntax error", actuals.ends[index]);
+                        if (!last and index + 1 == spec.arg_count) return self.syntaxFailureAt(std.fmt.bufPrint(&text, "too many arguments for cursor \"{s}\"", .{cursor_name}) catch "syntax error", actuals.ends[index]);
                     }
                 }
 
@@ -4779,7 +4799,7 @@ pub fn Routines(comptime config: types.Config) type {
                         try self.cursorActuals(&actuals);
                         try c.expectSymbol(.semicolon);
                         const spec = try self.cursorSpec(decl - 1);
-                        try checkActuals(&spec, &actuals);
+                        try self.checkActuals(&spec, &actuals, variable);
                         if (mode == .check) for (actuals.spans[0..actuals.count]) |span| {
                             _ = try self.evaluate(span, .check, null);
                         };
@@ -4831,9 +4851,15 @@ pub fn Routines(comptime config: types.Config) type {
                 }
 
                 /// The portal name an OPEN uses: the variable's value, else
-                /// null (a new unnamed portal).
+                /// null (a new unnamed portal), which the variable then
+                /// names (exec_check_assignable: 22005 for a CONSTANT).
                 fn givenPortal(self: *Self, variable: usize, out: *V.Text) Error!?[]const u8 {
                     const value = self.frame.cells[variable];
+                    if (value != .text and self.frame.constant[variable]) {
+                        var text: [128]u8 = undefined;
+                        const message = std.fmt.bufPrint(&text, "variable \"{s}\" is declared CONSTANT", .{self.frame.variables.items[variable].name.slice()}) catch "variable is declared CONSTANT";
+                        return self.raiseFailure(error.ErrorInAssignment, "22005", message);
+                    }
                     if (value != .text) return null;
                     out.* = value.text;
                     return out.slice();
@@ -5190,6 +5216,15 @@ pub fn Routines(comptime config: types.Config) type {
                     return error.Syntax;
                 }
 
+                /// A compile error (42601) at body offset `at` (pl_gram.y's
+                /// parser_errposition).
+                noinline fn syntaxFailureAt(self: *Self, message: []const u8, at: usize) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = error.Syntax, .state = "42601".* };
+                    setText(&diag.message, message);
+                    self.host.routineRaiseAt(&diag, if (self.body_at != 0) self.body_at - 1 + at else null);
+                    return error.Syntax;
+                }
+
                 /// A RETURN statement's compile error (pl_gram.y) at body
                 /// offset `at`: 42601 or 42804, the set-returning one with
                 /// its hint.
@@ -5314,8 +5349,11 @@ pub fn Routines(comptime config: types.Config) type {
                         try c.advance();
                         if (mode == .run) {
                             // Re-raise: the caught error keeps its description.
-                            const err = self.handling orelse return error.Syntax;
-                            if (self.diag) |diag| self.host.routineRaise(diag);
+                            const err = self.handling orelse return self.raiseFailure(stateError("0Z002"), "0Z002", "RAISE without parameters cannot be used outside an exception handler");
+                            if (self.diag) |diag| {
+                                self.host.routineRaise(diag);
+                                self.host.routineContextRethrow(err, diag);
+                            }
                             return err;
                         }
                         return .normal;
@@ -5361,6 +5399,9 @@ pub fn Routines(comptime config: types.Config) type {
                         has_message = true;
                         format_given = true;
                         if (describe) {
+                            // A notice's text may pass a value's inline
+                            // bytes (PG_CONTEXT of nested calls): format
+                            // keeps it in the session's value region.
                             try self.format(buffer[0..len], spans[0..given], &diag.message, level != null);
                         } else for (spans[0..given]) |span| {
                             _ = try self.evaluate(span, mode, null);
@@ -5382,6 +5423,11 @@ pub fn Routines(comptime config: types.Config) type {
                         diag.state = conditions[found].state[0..5].*;
                         has_errcode = true;
                     }
+                    // exec_stmt_raise: each option once, the format string
+                    // counting as MESSAGE and the condition as ERRCODE.
+                    var seen_message = format_given;
+                    var seen_errcode = has_errcode;
+                    var seen_fields: u8 = 0;
                     if (try c.take("using")) while (true) {
                         const option = try c.anyIdentifier();
                         if (!try c.takeSymbol(.eq)) {
@@ -5407,17 +5453,32 @@ pub fn Routines(comptime config: types.Config) type {
                                     diag.state = conditions[found].state[0..5].*;
                                 }
                             } else _ = try self.evaluate(span, mode, null);
+                            if (describe and seen_errcode) return self.raiseFailure(error.Syntax, "42601", "RAISE option already specified: ERRCODE");
+                            seen_errcode = true;
                             has_errcode = true;
                         } else {
                             const field: ?*V.Text = if (types.same(o, "message")) &diag.message else if (types.same(o, "detail")) &diag.detail else if (types.same(o, "hint")) &diag.hint else if (types.same(o, "column")) &diag.column else if (types.same(o, "constraint")) &diag.constraint else if (types.same(o, "datatype")) &diag.datatype else if (types.same(o, "table")) &diag.table else if (types.same(o, "schema")) &diag.schema else null;
                             const out = field orelse return error.UnsupportedStatement;
-                            // MESSAGE beside a format string is 42601.
-                            if (types.same(o, "message") and format_given) return error.Syntax;
                             if (describe) {
                                 const text_column: V.Column = .{ .data_type = .text };
                                 const value = try self.evaluate(span, mode, &text_column);
                                 // A NULL option is 22004 in PostgreSQL.
                                 if (value != .text) return error.NullValueNotAllowed;
+                                // An option given twice (MESSAGE beside a
+                                // format string too) is 42601 when it runs.
+                                const names = [_][]const u8{ "detail", "hint", "column", "constraint", "datatype", "table", "schema" };
+                                const labels = [_][]const u8{ "DETAIL", "HINT", "COLUMN", "CONSTRAINT", "DATATYPE", "TABLE", "SCHEMA" };
+                                if (types.same(o, "message")) {
+                                    if (seen_message) return self.raiseFailure(error.Syntax, "42601", "RAISE option already specified: MESSAGE");
+                                    seen_message = true;
+                                } else for (names, labels, 0..) |name, option_label, bit| if (types.same(o, name)) {
+                                    if (seen_fields & (@as(u8, 1) << @intCast(bit)) != 0) {
+                                        var text: [64]u8 = undefined;
+                                        const message = std.fmt.bufPrint(&text, "RAISE option already specified: {s}", .{option_label}) catch unreachable;
+                                        return self.raiseFailure(error.Syntax, "42601", message);
+                                    }
+                                    seen_fields |= @as(u8, 1) << @intCast(bit);
+                                };
                                 out.* = value.text;
                             } else _ = try self.evaluate(span, mode, null);
                             if (types.same(o, "message")) has_message = true;
@@ -5573,6 +5634,14 @@ pub fn Routines(comptime config: types.Config) type {
 
                 /// STRICT INTO with no row (P0002) or several (P0003): the
                 /// statement form adds exec_stmt_execsql's HINT, EXECUTE none.
+                /// A RAISE statement's own run-time error (exec_stmt_raise).
+                noinline fn raiseFailure(self: *Self, err: Error, state: *const [5]u8, message: []const u8) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = err, .state = state.* };
+                    setText(&diag.message, message);
+                    self.host.routineRaise(&diag);
+                    return err;
+                }
+
                 noinline fn strictFailure(self: *Self, err: Error, hint: bool, params: StrictParams) Error {
                     var diag: Diagnostics = .{ .active = true, .err = err, .state = if (err == error.NoDataFound) "P0002".* else "P0003".* };
                     setText(&diag.message, if (err == error.NoDataFound) "query returned no rows" else "query returned more than one row");
@@ -5655,7 +5724,20 @@ pub fn Routines(comptime config: types.Config) type {
                         const value = text[at..value_end];
                         if (types.same(word, "print_strict_params")) {
                             if (types.same(value, "on")) self.print_strict = true else if (types.same(value, "off")) self.print_strict = false else return word_at - 1;
-                        } else if (!types.same(word, "variable_conflict") and !types.same(word, "option")) return word_at - 1;
+                        } else if (types.same(word, "variable_conflict")) {
+                            // error (the default), use_variable or use_column.
+                            const variables = &self.frame.variables;
+                            if (types.same(value, "error")) {
+                                variables.conflict_error = true;
+                                variables.conflict_variable = false;
+                            } else if (types.same(value, "use_variable")) {
+                                variables.conflict_error = false;
+                                variables.conflict_variable = true;
+                            } else if (types.same(value, "use_column")) {
+                                variables.conflict_error = false;
+                                variables.conflict_variable = false;
+                            } else return word_at - 1;
+                        } else if (!types.same(word, "option")) return word_at - 1;
                         at = value_end;
                     }
                 }

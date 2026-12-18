@@ -33,6 +33,7 @@
 //! Recursion follows the parsed path and the
 //! document's nesting (both bounded) and polls the execution control at
 //! every step.
+const std = @import("std");
 const types = @import("types.sig");
 const numeric = @import("numeric.sig");
 const jsonb = @import("jsonb.sig");
@@ -161,6 +162,19 @@ fn keyword(text: []const u8, word: []const u8) bool {
 
 /// A jsonpath input error as PostgreSQL reports it: the message and the
 /// scanner's yytext (`text[start..end]`, or the end of input).
+/// jspIsMutable's SQL/JSON datatype status of an item.
+pub const DatetimeStatus = enum { non_datetime, unknown, zoned, non_zoned };
+
+/// A PASSING variable and the datetime status of its type.
+pub const MutableVar = struct { name: []const u8, status: DatetimeStatus };
+
+const MutableContext = struct {
+    vars: []const MutableVar,
+    current: DatetimeStatus = .non_datetime,
+    lax: bool,
+    mutable: bool = false,
+};
+
 pub const Failure = struct {
     pub const Message = enum { syntax, trailing_junk, invalid_numeric, last_outside, current_at_root, flag, xquery_flag, empty, unterminated_string, unexpected_backslash, invalid_unicode, invalid_hex, unsupported_unicode, unexpected_comment_end, surrogate_high, surrogate_low };
     message: Message = .syntax,
@@ -290,6 +304,86 @@ pub fn Path(comptime node_capacity: usize, comptime data_capacity: usize) type {
 
         pub fn bytes(self: *const Self, node: *const Node) []const u8 {
             return self.data[node.data..][0..node.len];
+        }
+
+        /// jspIsMutable: whether the path's result depends on the session
+        /// time zone (a datetime conversion, or a comparison of datetime
+        /// values whose zone status differs or is unknown). `vars`: the
+        /// PASSING variables' datetime status.
+        pub fn isMutable(self: *const Self, vars: []const MutableVar) bool {
+            var cxt: MutableContext = .{ .vars = vars, .lax = self.lax };
+            _ = self.mutableWalk(self.root, &cxt, 0);
+            return cxt.mutable;
+        }
+
+        fn mutableWalk(self: *const Self, start: u16, cxt: *MutableContext, depth: usize) DatetimeStatus {
+            var status: DatetimeStatus = .non_datetime;
+            if (depth > max_depth * 4) {
+                cxt.mutable = true;
+                return status;
+            }
+            var id = start;
+            while (id != none and id < self.len and !cxt.mutable) : (id = self.nodes[id].next) {
+                const n = &self.nodes[id];
+                switch (n.kind) {
+                    .root, .null_value, .true_value, .false_value, .number, .string => {},
+                    .current => status = cxt.current,
+                    .filter => {
+                        const previous = cxt.current;
+                        cxt.current = status;
+                        _ = self.mutableWalk(n.a, cxt, depth + 1);
+                        cxt.current = previous;
+                    },
+                    .variable => {
+                        status = .non_datetime;
+                        const name = self.bytes(n);
+                        for (cxt.vars) |variable| if (std.mem.eql(u8, variable.name, name)) {
+                            status = variable.status;
+                            break;
+                        };
+                    },
+                    .eq, .ne, .lt, .le, .gt, .ge => {
+                        const left = self.mutableWalk(n.a, cxt, depth + 1);
+                        const right = self.mutableWalk(n.b, cxt, depth + 1);
+                        if (left != .non_datetime and right != .non_datetime and (left == .unknown or right == .unknown or left != right)) cxt.mutable = true;
+                    },
+                    .not_op, .is_unknown, .exists, .plus, .minus, .like_regex => _ = self.mutableWalk(n.a, cxt, depth + 1),
+                    .and_op, .or_op, .add, .sub, .mul, .div, .mod, .starts_with => {
+                        _ = self.mutableWalk(n.a, cxt, depth + 1);
+                        _ = self.mutableWalk(n.b, cxt, depth + 1);
+                    },
+                    .index_array => {
+                        var subscript = n.a;
+                        while (subscript != none and subscript < self.len) : (subscript = self.nodes[subscript].sibling) {
+                            const range = &self.nodes[subscript];
+                            if (range.b != none) _ = self.mutableWalk(range.b, cxt, depth + 1);
+                            _ = self.mutableWalk(range.a, cxt, depth + 1);
+                        }
+                        if (!cxt.lax) status = .non_datetime;
+                    },
+                    .any_array => if (!cxt.lax) {
+                        status = .non_datetime;
+                    },
+                    .any => if (n.first > 0) {
+                        status = .non_datetime;
+                    },
+                    .method => switch (n.method) {
+                        .datetime => if (n.a != none and n.a < self.len) {
+                            const template = &self.nodes[n.a];
+                            status = if (template.kind != .string) .non_datetime else if (formats.templateHasZone(self.bytes(template))) .zoned else .non_zoned;
+                        } else {
+                            status = .unknown;
+                        },
+                        .time, .date, .timestamp, .time_tz, .timestamp_tz => {
+                            status = .non_zoned;
+                            cxt.mutable = true;
+                        },
+                        else => status = .non_datetime,
+                    },
+                    .key, .any_key, .subscript, .last => status = .non_datetime,
+                }
+            }
+            return status;
         }
 
         fn add(self: *Self, node: Node) Error!u16 {
@@ -1434,11 +1528,16 @@ pub fn Engine(comptime config: types.Config) type {
 
         pub const Tri = enum { false_value, true_value, unknown };
 
+        /// A PASSING variable of a date / time type and its value.
+        pub const TypedVar = struct { name: []const u8, dt: Datetime };
+
         pub const Context = struct {
             path: *const P,
             root: Item,
             current: Item,
             vars: ?[]const u8 = null,
+            /// PASSING date / time values: datetime items, not strings.
+            typed_vars: []const TypedVar = &.{},
             lax: bool = true,
             ignore_structural: bool = true,
             /// executeJsonPath without a result list (lax exists): the
@@ -1663,6 +1762,8 @@ pub fn Engine(comptime config: types.Config) type {
                 },
                 .current => return next(ctx, node, ctx.current, sink),
                 .variable => {
+                    const scratch_at = ctx.scratch.len;
+                    defer ctx.scratch.len = scratch_at;
                     const found = try variable(ctx, node);
                     const saved = .{ ctx.base_bytes, ctx.base_at, ctx.base_id };
                     ctx.base_bytes = ctx.vars.?;
@@ -1722,7 +1823,18 @@ pub fn Engine(comptime config: types.Config) type {
             const name = ctx.path.bytes(node);
             const object = ctx.vars orelse return fail(ctx, error.UndefinedObject, "could not find jsonpath variable \"{s}\"", .{name});
             var members = jsonb.Members.init(object, 0);
-            while (members.next()) |member| if (types.same(member.key, name)) return .{ .bytes = object, .at = member.value };
+            while (members.next()) |member| if (types.same(member.key, name)) {
+                // A date / time value passed in is a datetime item
+                // (JsonItemFromDatum, its zone 0), shown as XSD text.
+                for (ctx.typed_vars) |typed| if (types.same(typed.name, name)) {
+                    var buffer: [64]u8 = undefined;
+                    const shown = temporal.formatXsd(@intFromEnum(typed.dt.kind.?), typed.dt.value, typed.dt.tz, &buffer);
+                    var out = try stringItem(ctx, shown);
+                    out.dt = typed.dt;
+                    return out;
+                };
+                return .{ .bytes = object, .at = member.value };
+            };
             return fail(ctx, error.UndefinedObject, "could not find jsonpath variable \"{s}\"", .{name});
         }
 

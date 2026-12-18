@@ -3866,6 +3866,9 @@ pub fn Parser(comptime config: types.Config) type {
             }
             if (array) {
                 if (ast.regKind(spec.typmod) != .none) return error.UnsupportedStatement;
+                // int2vector[] / oidvector[]: arrays of the vectors' text
+                // forms, marked by the vector's typmod.
+                if (spec.typmod == ast.int2vector_typmod or spec.typmod == ast.oidvector_typmod) spec.ty = types.arrayType(.text).?;
                 if (!types.isArray(spec.ty)) spec.ty = types.arrayType(spec.ty) orelse return if (spec.ty == .void) error.UndefinedObject else error.Syntax;
             }
             return spec;
@@ -7820,6 +7823,9 @@ pub fn Parser(comptime config: types.Config) type {
         fn functionCall(self: *Self, name: ast.Ident) Error!u16 {
             const from_call = self.from_call;
             self.from_call = false;
+            // JSON_TABLE (a col_name_keyword) is no function name: only a
+            // FROM item (syntax error at its `(`).
+            if (!from_call and self.tokens.dialect == .postgres and !name.quoted and types.keyword(name.span.slice(self.source), "json_table")) return error.Syntax;
             try self.expectSymbol(.lparen);
             // Volatile sequence functions run on the general engine, which
             // evaluates every projection exactly once per row.
@@ -8300,7 +8306,11 @@ pub fn Parser(comptime config: types.Config) type {
                     column.star = true;
                     column.cast_type = .unknown;
                 }
-                _ = try self.jsonFormat();
+                // JSON_VALUE refuses FORMAT JSON here (the binder raises it
+                // at the FORMAT keyword, `text.start`; `text.len` 1).
+                const format = try self.jsonFormatInfo();
+                if (format.encoding == .unsupported or format.encoding == .unrecognized) return error.Syntax;
+                if (format.present and which == 1) column.text = .{ .start = format.format_at, .end = format.format_at, .len = 1 };
             }
             if (which == 1) {
                 // JSON_VALUE has no wrapper or quotes clauses.
@@ -8989,7 +8999,7 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.overlapsTail(row);
                     }
                     try self.expectSymbol(.rparen);
-                    return self.fieldTail(try self.subscriptTail(inner));
+                    return self.fieldTailFrom(try self.subscriptTail(inner), token.start);
                 },
                 .end => return error.Syntax,
                 .word, .quoted_word => {},
@@ -9365,6 +9375,12 @@ pub fn Parser(comptime config: types.Config) type {
         /// `(base).name` and `(base).*` field selection (B11 wave 5,
         /// composite lane), repeated and mixed with subscripts.
         fn fieldTail(self: *Self, base: u16) Error!u16 {
+            return self.fieldTailFrom(base, 0);
+        }
+
+        /// The same; `start`: the offset of the parenthesized base's `(`
+        /// (a missing field's error position; 0: none).
+        fn fieldTailFrom(self: *Self, base: u16, start: usize) Error!u16 {
             var current = base;
             while (self.mode == .standard and self.tokens.dialect == .postgres and self.isSymbol(.dot)) {
                 try self.advance();
@@ -9375,7 +9391,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 // A field name is any label (attr_name: ColLabel).
                 const name = try self.label();
-                const node = try self.pool.add(.{ .kind = .field_select, .a = current, .name = name });
+                const node = try self.pool.add(.{ .kind = .field_select, .a = current, .name = name, .text = .{ .start = @intCast(start), .end = @intCast(start), .len = 0 } });
                 try self.pool.raise(node, current);
                 current = try self.subscriptTail(node);
             }

@@ -2824,6 +2824,10 @@ pub fn Database(comptime config: Config) type {
                         return error.UnsupportedStatement;
                     // CoerceToDomain checks through the database's domain hook.
                     if (node.domain_cast) return error.UnsupportedStatement;
+                    // So do JSON_VALUE / JSON_QUERY / JSON_TABLE results of a
+                    // domain (RETURNING it, ON EMPTY / ON ERROR coerced to it).
+                    if (node.kind == .function and node.nominal != 0 and
+                        (node.func == .json_query_function or node.func == .json_table_column)) return error.UnsupportedStatement;
                     switch(node.func) {
                         // User type names, role names, deparsed expressions,
                         // privileges and ACLs: the serialized catalog hook.
@@ -3892,7 +3896,9 @@ pub fn Database(comptime config: Config) type {
         context_captured: bool = false,
         context_error: Error = error.RaiseException,
         context_overflow: bool = false,
-        context_bytes: [config.text_bytes]u8 = undefined,
+        /// Its text: the outermost statement's stack buffer
+        /// (statementWithContext; empty between statements).
+        context_bytes: []u8 = &.{},
         context_bytes_len: usize = 0,
         /// Windows of the firing triggers with transition tables (B11
         /// wave 5), innermost last.
@@ -5963,6 +5969,7 @@ pub fn Database(comptime config: Config) type {
         }
 
         pub fn statement(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            if (self.context_bytes.len == 0) return self.statementWithContext(slot, source, result, options);
             // A refusal an earlier or nested statement recorded words no
             // later one (limitFailure).
             self.workspace.query.limit = .none;
@@ -6098,6 +6105,23 @@ pub fn Database(comptime config: Config) type {
                 return pre;
             }
             return null;
+        }
+
+        /// The longest error context (CONTEXT, PG_EXCEPTION_CONTEXT) kept.
+        const context_text_bytes = 2048;
+
+        /// The outermost statement keeps the error context text on its
+        /// own stack, not in the Database: nested statements, routines
+        /// and their handlers all run inside it.
+        noinline fn statementWithContext(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
+            var context_storage: [context_text_bytes]u8 = undefined;
+            self.context_bytes = &context_storage;
+            self.context_bytes_len = 0;
+            defer {
+                self.context_bytes = &.{};
+                self.context_bytes_len = 0;
+            }
+            return self.statement(slot, source, result, options);
         }
 
         fn statementBody(self: *Self, slot: u16, source: []const u8, result: *Result, options: StatementOptions) Error!void {
@@ -6281,6 +6305,7 @@ pub fn Database(comptime config: Config) type {
             // Messages lane: positions name the client's statement only.
             self.messageStorage();
             self.messages.positions = self.nested_depth == 0 and self.routine_depth == 0;
+            self.messages.nested_base = @intFromPtr(source.ptr);
             self.routine_path_len = self.routinePath(snap, &self.routine_path_items);
             const catalog_rank = self.routineCatalogRank(snap);
             self.relation_path_len = self.relationPath(snap, &self.relation_path_items);
@@ -26002,7 +26027,8 @@ pub fn Database(comptime config: Config) type {
         fn postgresRoutineName(ptr: *anyopaque, oid: u32, out: []u8) Error!?usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             var namespace: u32 = catalog_module.catalog_namespace;
-            const name = catalog_module.builtinRoutineName(oid) orelse blk: {
+            const builtin = catalog_module.builtinRoutineName(oid);
+            const name = builtin orelse blk: {
                 const index = self.objects.routineByOid(oid, self.seq_snap) orelse return null;
                 const routine = &self.objects.routines[index];
                 namespace = routine.namespace;
@@ -26010,7 +26036,9 @@ pub fn Database(comptime config: Config) type {
             };
             var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             const visible = self.routineByName(null, name) catch null;
-            if (visible == null or visible.? != oid) {
+            // A built-in function is qualified only when a routine of its
+            // name hides it.
+            if (if (builtin != null) visible != null and visible.? != oid else visible == null or visible.? != oid) {
                 writer.ident(self.namespaceName(namespace));
                 writer.add(".");
             }
@@ -27670,8 +27698,9 @@ pub fn Database(comptime config: Config) type {
                 } else .{ .oid = 0, .receive = 0, .send = 0, .output = 0, .alignment = 'i' },
             };
             if (kind == 'd') io.byval = io.byval and length > 0;
-            row[cells.len..][0..11].* = .{ intCell(io.receive), intCell(io.send), intCell(io.output), intCell(io.modin), intCell(io.modout), intCell(io.analyze),
-                .{ .pg_internal_char = io.alignment }, boolCell(io.byval), intCell(0), intCell(io.subscript), boolCell(io.preferred) };
+            // regproc columns: their functions' names on output.
+            row[cells.len..][0..11].* = .{ .{ .regproc = io.receive }, .{ .regproc = io.send }, .{ .regproc = io.output }, .{ .regproc = io.modin }, .{ .regproc = io.modout }, .{ .regproc = io.analyze },
+                .{ .pg_internal_char = io.alignment }, boolCell(io.byval), intCell(0), .{ .regproc = io.subscript }, boolCell(io.preferred) };
             return sink.add(&row);
         }
 
@@ -38314,6 +38343,9 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn cursorStepIn(scroll: bool, position: usize, total: usize, direction: ast.FetchDirection, count: i64, all: bool) Error!Sess.Move {
+            // DoPortalFetch: ABSOLUTE -n (LAST) runs to the end and backs
+            // up, a backward scan whatever the cursor's position.
+            if (!scroll and direction == .absolute and count < 0) return error.ObjectNotInPrerequisiteState;
             const step: Sess.Move = switch (direction) {
                 .absolute => Sess.absoluteMove(total, count),
                 .relative => Sess.relativePosition(position, total, count),
@@ -39504,10 +39536,16 @@ pub fn Database(comptime config: Config) type {
             out.context_overflow = false;
             if (self.context_captured and self.context_error == err) {
                 out.context_overflow = self.context_overflow;
-                const length = @min(self.context_bytes_len, config.text_bytes);
-                @memcpy(out.context.bytes[0..length], self.context_bytes[0..length]);
-                out.context.len = length;
-                if (self.context_bytes_len > config.text_bytes) out.context_overflow = true;
+                const length = @min(self.context_bytes_len, self.context_bytes.len);
+                const text = self.context_bytes[0..length];
+                if (length <= config.text_bytes) {
+                    @memcpy(out.context.bytes[0..length], text);
+                    out.context.len = length;
+                } else if (self.longText(text)) |long| {
+                    // Longer than a cell: in the statement's value region
+                    // (GET STACKED DIAGNOSTICS reads it from there).
+                    out.context = long;
+                } else out.context_overflow = true;
             }
             self.context_captured = false;
         }
@@ -39849,7 +39887,18 @@ pub fn Database(comptime config: Config) type {
                 const outcome = self.outcome;
                 if (staging) |out| {
                     const returned = &outcome.returning;
-                    if (returned.count == 0) return error.UnsupportedStatement;
+                    // SPI's must_return_tuples (RETURN QUERY): 42601 "%s
+                    // query does not return tuples" (a SELECT without a
+                    // result is SELECT INTO).
+                    if (returned.count == 0) {
+                        const word = std.mem.trimStart(u8, text, " \t\r\n(");
+                        var length: usize = 0;
+                        while (length < word.len and std.ascii.isAlphabetic(word[length])) length += 1;
+                        var upper: [16]u8 = undefined;
+                        const tag: []const u8 = if (length == 0 or length > upper.len) "" else if (types.same(word[0..length], "select")) "SELECT INTO" else std.ascii.upperString(&upper, word[0..length]);
+                        if (tag.len == 0) return error.UnsupportedStatement;
+                        return self.raiseWith(error.Syntax).message("{s} query does not return tuples", .{tag}).raise();
+                    }
                     var tys: [config.columns]types.Type = undefined;
                     for (0..returned.count) |column| tys[column] = types.typeOfData(returned.types[column]);
                     try self.stageRows(.{ .returned = .{ .base = returned.base, .rows = returned.rows } }, returned.count, tys[0..returned.count], out);
@@ -40146,7 +40195,8 @@ pub fn Database(comptime config: Config) type {
         fn columnOfOid(self: *const Self, oid: u32, typmod: i32) V.Column {
             const typed = self.signatureType(oid, typmod) orelse return .{ .data_type = types.typeFromOid(oid) orelse .text, .typmod = typmod };
             if (typed.ty == .record) return .{ .data_type = .record, .typmod = typed.typmod, .domain = typed.domain };
-            const data = if (typed.kind == .builtin) types.typeFromOid(oid) orelse .text else types.dataTypeOf(typed.ty);
+            // A user range type resolves as a built-in kind (its value type).
+            const data = if (typed.kind == .builtin) types.typeFromOid(oid) orelse types.dataTypeOf(typed.ty) else types.dataTypeOf(typed.ty);
             return .{ .data_type = data, .typmod = typed.typmod, .domain = typed.domain };
         }
 
@@ -42540,10 +42590,36 @@ pub fn Database(comptime config: Config) type {
             self.context_captured = true;
             self.context_error = err;
             self.context_overflow = false;
-            self.context_bytes_len = self.renderContext(&self.context_bytes) orelse blk: {
+            const internal = self.internalQuery(err);
+            self.context_bytes_len = self.renderContextFrom(self.context_bytes, self.context_len - @intFromBool(internal)) orelse blk: {
                 self.context_overflow = true;
                 break :blk 0;
             };
+        }
+
+        /// RAISE without parameters re-throws the caught error with the
+        /// context it had where it was raised (ReThrowError keeps the
+        /// error's saved context; no frame adds to it again).
+        pub fn routineContextRethrow(self: *Self, err: Error, diag: *const R.Diagnostics) void {
+            self.context_captured = true;
+            self.context_error = err;
+            self.context_overflow = diag.context_overflow;
+            const context = diag.context.slice();
+            const length = @min(context.len, self.context_bytes.len);
+            @memcpy(self.context_bytes[0..length], context[0..length]);
+            self.context_bytes_len = length;
+        }
+
+        /// `text` copied into the statement's value region, as a long text
+        /// value; null without bound value memory or room.
+        fn longText(self: *Self, text: []const u8) ?V.Text {
+            if (self.session.max_value_bytes == 0 or text.len > self.session.max_value_bytes) return null;
+            const region = self.session.value_bytes orelse return null;
+            const room = region.available();
+            if (text.len > room.len) return null;
+            @memcpy(room[0..text.len], text);
+            region.used += text.len;
+            return V.Text.fromValueBytes(room[0..text.len]);
         }
 
         /// PG_CONTEXT: the context now.
@@ -42566,8 +42642,46 @@ pub fn Database(comptime config: Config) type {
         /// The context lines, innermost first, as PostgreSQL's error context
         /// callbacks write them; null when they do not fit `out`.
         fn renderContext(self: *const Self, out: []u8) ?usize {
+            return self.renderContextFrom(out, self.context_len);
+        }
+
+        /// _SPI_error_callback: an error with a position in the innermost
+        /// routine statement or PL/pgSQL expression reports that position
+        /// and text as its internal position and query (QUERY); a
+        /// statement's own CONTEXT line is then dropped. Whether it was.
+        fn internalQuery(self: *Self, err: Error) bool {
+            const report = &self.messages;
+            if (!report.describes(err) or report.nested_position == 0 or report.position != 0 or self.context_len == 0) return false;
+            const at = report.nested_base + report.nested_position - 1;
+            const item = &self.context_items[self.context_len - 1];
+            var query: []const u8 = undefined;
+            var from_statement = false;
+            switch (item.kind) {
+                .statement => {
+                    query = item.source;
+                    from_statement = true;
+                },
+                .plpgsql => {
+                    const current = item.current orelse return false;
+                    if (current.outside or current.expr_end <= current.expr_start) return false;
+                    const end = @min(current.expr_end, item.source.len);
+                    query = std.mem.trim(u8, item.source[@min(current.expr_start, end)..end], " \t\r\n");
+                },
+                else => return false,
+            }
+            const base = @intFromPtr(query.ptr);
+            if (at < base or at >= base + query.len) return false;
+            var characters: usize = 1;
+            for (query[0 .. at - base]) |byte| characters += @intFromBool(byte & 0xc0 != 0x80);
+            report.put(.internal_query, query);
+            report.internal_position = @intCast(@min(characters, std.math.maxInt(u32)));
+            return from_statement;
+        }
+
+        /// The context lines of the innermost `len` items.
+        fn renderContextFrom(self: *const Self, out: []u8, len: usize) ?usize {
             var writer: ContextWriter = .{ .out = out };
-            var index = self.context_len;
+            var index = len;
             while (index != 0) {
                 index -= 1;
                 const item = &self.context_items[index];

@@ -111,11 +111,12 @@ pub fn XmlEval(comptime config: types.Config, comptime E: type) type {
 
         /// XPath's document (xpath_internal, XmlTableSetDocument): a well
         /// formed document whose namespaces resolve, else 2200M.
+        /// Its failure is xml_ereport's "could not parse XML document".
         fn document(ctx: *const E.Context, s: Scratch, text: []const u8) Error!tree.Tree {
-            if (!xml.validDocument(text)) return error.InvalidXmlDocument;
+            if (!xml.validDocument(text)) return raise(ctx, error.InvalidXmlDocument, "could not parse XML document", .{});
             var parsed: tree.Tree = .{ .source = text, .nodes = try s.take(tree.Node, nodeCapacity(text)), .text = try s.take(u8, text.len + 64), .control = ctx.session.control };
             try tree.parse(&parsed, .{});
-            if (parsed.namespace_error) return error.InvalidXmlDocument;
+            if (parsed.namespace_error) return raise(ctx, error.InvalidXmlDocument, "could not parse XML document", .{});
             return parsed;
         }
 

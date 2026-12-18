@@ -38,6 +38,7 @@ const record_module = @import("record.sig");
 const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
+const jsonpath = @import("jsonpath.sig");
 const polymorphic = @import("polymorphic.sig");
 const aggregate_def = @import("aggregate_def.sig");
 const FB = @import("functions_builtin.sig");
@@ -1346,6 +1347,8 @@ pub fn Binder(comptime config: types.Config) type {
             /// PL/pgSQL (variable_conflict = error): a name that is both a
             /// column and a variable is 42702. SQL routines prefer the column.
             conflict_error: bool = false,
+            /// `#variable_conflict use_variable`: the variable wins.
+            conflict_variable: bool = false,
             /// Trigger NEW / OLD: the rowtype of this table (null: none).
             record_table: ?*const S.Table = null,
             /// `routine.parameter` qualifies a parameter (SQL functions).
@@ -3106,12 +3109,30 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn convertListTyped(context: *const Context, head: u16, target: ast.Type, typmod: i32) Error!u16 {
+            return convertListMode(context, head, target, typmod, .implicit);
+        }
+
+        /// The typmod int2vector / oidvector members share, when every
+        /// member of the list is one of them (one kind): an ARRAY of them
+        /// is an int2vector[] / oidvector[], not a two-dimensional array.
+        fn vectorElements(context: *const Context, head: u16) ?i32 {
+            var common: i32 = 0;
+            var item = head;
+            while (item != none) : (item = context.node(item).next) {
+                const typmod = outputTypmod(context, item);
+                if (!types.isArray(context.node(item).ty) or !vectorTypmod(typmod) or (common != 0 and common != typmod)) return null;
+                common = typmod;
+            }
+            return if (common != 0) common else null;
+        }
+
+        fn convertListMode(context: *const Context, head: u16, target: ast.Type, typmod: i32, mode: value.Context) Error!u16 {
             var first = head;
             var previous: u16 = none;
             var item = head;
             while (item != none) {
                 const next = context.node(item).next;
-                const converted = try convert(context, item, target, typmod, .implicit);
+                const converted = try convert(context, item, target, typmod, mode);
                 if (converted != item) {
                     context.node(converted).next = next;
                     context.node(item).next = none;
@@ -3602,6 +3623,8 @@ pub fn Binder(comptime config: types.Config) type {
             n.typmod = -1;
             // unnest(composite[]): the composite type (records lane).
             if (unnest and n.ty == .record) n.typmod = context.node(n.b).typmod;
+            // unnest(int2vector[] / oidvector[]): the vectors.
+            if (unnest and n.ty == .text and vectorTypmod(context.node(n.b).typmod)) n.typmod = context.node(n.b).typmod;
             n.constant = false;
             seen.* +|= 1;
             return true;
@@ -6828,7 +6851,7 @@ pub fn Binder(comptime config: types.Config) type {
                         else if (argument.ty == .unknown) 705 else if (argument.ty == .record) types.recordTypeOid(argument.typmod) else if (types.recordArray(argument.ty)) row_types.recordArrayTypeOid(argument.typmod) else if (types.enumType(argument.ty) and outputTypmod(context, n.b) > 0)
                             // An enum (or its array) type (domains lane).
                             @as(i64, outputTypmod(context, n.b)) + @intFromBool(argument.ty != .enum_value)
-                        else if (argument.typmod == ast.int2vector_typmod and types.isArray(argument.ty)) 22 else if (argument.typmod == ast.oidvector_typmod and types.isArray(argument.ty)) 30 else if (argument.typmod == ast.pg_node_tree_typmod and argument.ty == .text) 194 else types.typeOid(types.dataTypeOf(argument.ty)),
+                        else if (vectorTypmod(argument.typmod) and argument.ty == comptime types.arrayType(.text).?) @as(i64, if (argument.typmod == ast.oidvector_typmod) 1013 else 1006) else if (vectorTypmod(argument.typmod) and argument.ty == .text) @as(i64, if (argument.typmod == ast.oidvector_typmod) 30 else 22) else if (argument.typmod == ast.int2vector_typmod and types.isArray(argument.ty)) 22 else if (argument.typmod == ast.oidvector_typmod and types.isArray(argument.ty)) 30 else if (argument.typmod == ast.pg_node_tree_typmod and argument.ty == .text) 194 else types.typeOid(types.dataTypeOf(argument.ty)),
                     };
                     // A domain value's type is the domain (S071; columns
                     // too, domains lane).
@@ -7642,6 +7665,15 @@ pub fn Binder(comptime config: types.Config) type {
                     // ARRAY[...]: the common type of the elements (untyped
                     // ones are text), or of the sub-arrays (multi-dimensional).
                     if (count == 0) return fail(context, error.IndeterminateDatatype).message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
+                    // int2vector / oidvector elements are scalars: an
+                    // int2vector[] / oidvector[] (their text forms).
+                    if (vectorElements(context, n.b)) |vector| {
+                        n.b = try convertListMode(context, n.b, .text, -1, .explicit);
+                        n.ty = types.arrayType(.text).?;
+                        n.typmod = vector;
+                        n.constant = listConstant(context, n.b);
+                        return;
+                    }
                     var common: ast.Type = .unknown;
                     var nested = false;
                     var item = n.b;
@@ -8954,9 +8986,15 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return true;
             const n = context.node(id);
             switch (n.kind) {
-                // A user routine counts when declared IMMUTABLE
-                // (contain_mutable_functions reads provolatile).
-                .function => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n)) return false,
+                .function => switch (n.func) {
+                    // contain_mutable_functions: a JsonExpr is as mutable as
+                    // its path (jspIsMutable) and its operands.
+                    .json_query_function => if (jsonPathMutable(context, n)) return false,
+                    .json_table_passing, .json_table_column => {},
+                    // A user routine counts when declared IMMUTABLE
+                    // (contain_mutable_functions reads provolatile).
+                    else => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n)) return false,
+                },
                 .text_literal => if (n.ty == .regproc) return false,
                 .cast => {
                     const from = context.node(n.a).ty; const to = n.cast_type;
@@ -8989,6 +9027,34 @@ pub fn Binder(comptime config: types.Config) type {
             var item = n.b;
             while (item != none) : (item = context.node(item).next) if (!immutableExpression(context, item, allow_aggregates)) return false;
             return true;
+        }
+
+        /// A JSON_EXISTS / JSON_VALUE / JSON_QUERY path that is no
+        /// constant, or whose datetime handling depends on the time zone
+        /// (jspIsMutable over the PASSING variables' types).
+        noinline fn jsonPathMutable(context: *const Context, n: *const ast.Node) bool {
+            if (n.c == none) return true;
+            var path_node = context.node(context.node(n.c).a);
+            if (path_node.kind == .cast) path_node = context.node(path_node.a);
+            if (path_node.kind != .text_literal) return true;
+            const text = E.literalText(context.source, path_node.text);
+            var vars: [config.routine_args]jsonpath.MutableVar = undefined;
+            var names: [config.routine_args]V.Name = undefined;
+            var count: usize = 0;
+            var entry = n.b;
+            while (entry != none and count < vars.len) : (entry = context.node(entry).next) {
+                const passing = context.node(entry);
+                names[count] = toName(context, passing.name);
+                vars[count] = .{ .name = names[count].slice(), .status = switch (passing.ty) {
+                    .date, .time, .timestamp => .non_zoned,
+                    .timetz, .timestamptz => .zoned,
+                    else => .non_datetime,
+                } };
+                count += 1;
+            }
+            var path: jsonpath.Path(config.jsonpath_nodes, @max(config.text_bytes, 4096)) = .{};
+            path.parse(text.slice(), null) catch return true;
+            return path.isMutable(vars[0..count]);
         }
 
         fn generatedConstant(context: *const Context, id: u16) bool {
@@ -14040,9 +14106,13 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// format_type's name of a value type: a composite type's own name.
         fn valueTypeName(context: *const Context, ty: ast.Type, typmod: i32) []const u8 {
-            if (ty == .record and typmod > 0) if (compositeCatalog(context)) |user_types| {
-                if (user_types.byOid(.composite_type, @intCast(typmod), context.snapshot)) |index| return user_types.items[index].name.slice();
-            };
+            if (ty == .record and typmod > 0) {
+                // A table's row type is named by the table.
+                if (row_types.relationOfRowType(@intCast(typmod))) |relation| if (findTableOid(context, relation)) |slot| return context.tables[slot].name.slice();
+                if (compositeCatalog(context)) |user_types| {
+                    if (user_types.byOid(.composite_type, @intCast(typmod), context.snapshot)) |index| return user_types.items[index].name.slice();
+                }
+            }
             return typeDisplayName(ty);
         }
 
@@ -14749,14 +14819,27 @@ pub fn Binder(comptime config: types.Config) type {
                         const saved = n.*;
                         context.node(saved.a).next = none;
                         n.* = .{ .kind = .function, .name = saved.name, .b = saved.a, .next = saved.next };
-                        if (typeExpr(context, scope, id)) |_| return else |err| {
+                        // The call alone: its column projection would be
+                        // this field selection again.
+                        if (typeExprKind(context, scope, id)) |_| return deriveCollation(context, id) else |err| {
                             context.node(id).* = saved;
                             if (err != error.UndefinedFunction) return err;
                             if (context.report) |report| if (report.active) report.reset();
                         }
                     }
-                    // unknown_attribute: an anonymous record names no type.
-                    if (base.typmod <= 0 and !(base.kind == .row_constructor and base.star)) return fail(context, error.ColumnNotFound).message("could not identify column \"{s}\" in record data type", .{toName(context, n.name).slice()}).raise();
+                    // unknown_attribute, at the selection's base.
+                    const at = n.text.start;
+                    const placed = at != 0 and (context.stored_source_start == 0 or at < context.stored_source_start);
+                    const name = toName(context, n.name);
+                    // An anonymous record names no type.
+                    if (base.typmod <= 0 and !(base.kind == .row_constructor and base.star)) {
+                        const builder = fail(context, error.ColumnNotFound).message("could not identify column \"{s}\" in record data type", .{name.slice()});
+                        return (if (placed) builder.position(at) else builder).raise();
+                    }
+                    if (base.typmod > 0) {
+                        const builder = fail(context, error.ColumnNotFound).message("column \"{s}\" not found in data type {s}", .{ name.slice(), valueTypeName(context, base.ty, base.typmod) });
+                        return (if (placed) builder.position(at) else builder).raise();
+                    }
                     return error.ColumnNotFound;
                 };
             n.integer = @intCast(field.index);
@@ -16345,8 +16428,10 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             };
             const index = variables.find(wanted.slice()) orelse return false;
-            if (columnVisible(context, scope, wanted.slice())) {
-                if (variables.conflict_error) return error.AmbiguousColumn;
+            if (!variables.conflict_variable and columnVisible(context, scope, wanted.slice())) {
+                // plpgsql_post_column_ref (42702).
+                if (variables.conflict_error) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()})
+                    .detail("It could refer to either a PL/pgSQL variable or a table column.", .{}).raise();
                 return false;
             }
             const item = &variables.items[index];
@@ -16942,7 +17027,16 @@ pub fn Binder(comptime config: types.Config) type {
                 .scalar_subquery => {
                     if (n.func == .array_subquery) {
                         if (plan.tys[0] == .unknown) try castColumn(context, plan_id, 0, .text);
-                        n.ty = if (types.isArray(plan.tys[0])) plan.tys[0] else types.arrayType(plan.tys[0]) orelse return if (plan.tys[0] == .record) error.UnsupportedStatement else error.UndefinedObject;
+                        // ARRAY(SELECT int2vector ...): an int2vector[]
+                        // (vectors are scalars here, as in PostgreSQL).
+                        const vector = plan.typmods[0];
+                        if (types.isArray(plan.tys[0]) and vectorTypmod(vector)) {
+                            try castColumnMode(context, plan_id, 0, .text, .explicit);
+                            n.ty = types.arrayType(.text).?;
+                            n.typmod = vector;
+                        } else {
+                            n.ty = if (types.isArray(plan.tys[0])) plan.tys[0] else types.arrayType(plan.tys[0]) orelse return if (plan.tys[0] == .record) error.UnsupportedStatement else error.UndefinedObject;
+                        }
                     } else {
                         const field: usize = if (n.boolean) n.column else 0;
                         if (plan.tys[field] == .unknown and n.boolean) try castColumn(context, plan_id, field, .text);
@@ -17099,18 +17193,22 @@ pub fn Binder(comptime config: types.Config) type {
         /// Casts output column `column` of a plan (both branches of a set
         /// operation) to `target`.
         fn castColumn(context: *const Context, plan_id: u16, column: usize, target: ast.Type) Error!void {
+            return castColumnMode(context, plan_id, column, target, .implicit);
+        }
+
+        fn castColumnMode(context: *const Context, plan_id: u16, column: usize, target: ast.Type, mode: value.Context) Error!void {
             const p = &plansOf(context).items[plan_id];
             if (p.tys[column] == target) return;
             if (p.set_op != .none) {
-                try castColumn(context, p.left, column, target);
-                try castColumn(context, p.right, column, target);
+                try castColumnMode(context, p.left, column, target, mode);
+                try castColumnMode(context, p.right, column, target, mode);
             } else {
                 const id = p.targets[column];
                 const ty = context.node(id).ty;
                 if (ty == .unknown) {
                     try coerce(context, id, target);
                 } else if (!(value.integral(ty) and value.integral(target))) {
-                    p.targets[column] = try convert(context, id, target, -1, .implicit);
+                    p.targets[column] = try convert(context, id, target, -1, mode);
                 }
             }
             p.tys[column] = target;
@@ -19326,7 +19424,7 @@ pub fn Binder(comptime config: types.Config) type {
                 const spec = ast.JsonTableColumn.decode(n.integer);
                 const B = ast.JsonTableColumn.Behavior;
                 // A domain-typed column (its value type, the domain checked).
-                if (n.star and spec.kind != .ordinality) try bindJsonReturningUserType(context, n);
+                if (n.star and spec.kind != .ordinality) try bindJsonReturningUserType(context, n, true);
                 switch (spec.kind) {
                     .ordinality => {
                         if (ordinality_found) return fail(context, error.Syntax).message("only one FOR ORDINALITY column is allowed", .{}).position(identStart(n.name)).raise();
@@ -19340,7 +19438,8 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                     },
                     .regular => {
-                        const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or n.cast_type == .json or n.cast_type == .jsonb;
+                        const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or n.cast_type == .json or n.cast_type == .jsonb or
+                            (n.cast_type == .record and n.typmod > 0);
                         for ([_]B{ spec.on_empty, spec.on_error }, 0..) |behavior, at| switch (behavior) {
                             .unspecified, .null_value, .error_value, .default_value => {},
                             .empty_array, .empty_object => if (!formatted) return invalidJsonBehavior(context, at == 1, n.name, .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
@@ -19355,9 +19454,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 const ty: ast.Type = if (spec.kind == .ordinality) .int4 else n.cast_type;
                 const typmod: i32 = if (spec.kind == .ordinality) -1 else n.typmod;
-                for ([_]*u16{ &n.b, &n.c }) |slot| if (slot.* != none) {
-                    try typeExpr(context, inner, slot.*);
-                    slot.* = try convert(context, slot.*, ty, typmod, .assignment);
+                for ([_]*u16{ &n.b, &n.c }, [_]u32{ spec.on_empty_at, spec.on_error_at }) |slot, at| if (slot.* != none) {
+                    try jsonBehaviorDefault(context, inner, slot, ty, typmod, at);
                 };
                 try roomColumns(context, p, count.* + 1);
                 p.names[count.*] = name;
@@ -19672,7 +19770,12 @@ pub fn Binder(comptime config: types.Config) type {
             const column = context.node(n.c);
             try typeExpr(context, scope, column.a);
             try coerce(context, column.a, .jsonpath);
-            if (context.node(column.a).ty != .jsonpath and !value.stringType(context.node(column.a).ty)) return error.UndefinedFunction;
+            const path_ty = context.node(column.a).ty;
+            if (path_ty != .jsonpath and !value.stringType(path_ty)) {
+                // transformJsonValueExpr's 42804 at the path.
+                const builder = fail(context, error.TypeMismatch).message("JSON path expression must be of type jsonpath, not of type {s}", .{valueTypeName(context, path_ty, context.node(column.a).typmod)});
+                return (if (expressionStart(context, column.a)) |at| builder.position(at) else builder).raise();
+            }
             const spec = ast.JsonTableColumn.decode(column.integer);
             const B = ast.JsonTableColumn.Behavior;
             const function_name: []const u8 = switch (n.integer) {
@@ -19680,6 +19783,7 @@ pub fn Binder(comptime config: types.Config) type {
                 1 => "JSON_VALUE()",
                 else => "JSON_QUERY()",
             };
+            if (column.text.len == 1) return fail(context, error.Syntax).message("cannot specify FORMAT JSON in RETURNING clause of {s}", .{function_name}).position(column.text.start).raise();
             if (spec.kind == .exists) {
                 if (spec.on_empty != .unspecified) return error.Syntax;
                 switch (spec.on_error) {
@@ -19694,12 +19798,11 @@ pub fn Binder(comptime config: types.Config) type {
                 };
                 if (spec.wrapper != .unspecified and spec.wrapper != .without and spec.quotes == .omit) return quotesWithWrapper(context, n.name);
             }
-            if (column.star) try bindJsonReturningUserType(context, column);
+            if (column.star) try bindJsonReturningUserType(context, column, n.integer == 2);
             const ty = column.cast_type;
             const typmod = column.typmod;
-            for ([_]*u16{ &column.b, &column.c }) |slot| if (slot.* != none) {
-                try typeExpr(context, scope, slot.*);
-                slot.* = try convert(context, slot.*, ty, typmod, .assignment);
+            for ([_]*u16{ &column.b, &column.c }, [_]u32{ spec.on_empty_at, spec.on_error_at }) |slot, at| if (slot.* != none) {
+                try jsonBehaviorDefault(context, scope, slot, ty, typmod, at);
             };
             n.ty = ty;
             n.typmod = typmod;
@@ -19707,23 +19810,104 @@ pub fn Binder(comptime config: types.Config) type {
             n.constant = false;
         }
 
+        /// A DEFAULT ON EMPTY / ON ERROR expression (transformJsonBehavior):
+        /// a constant, function or operator expression (through casts)
+        /// without column references, coerced to the RETURNING type by an
+        /// explicit cast (an assignment cast for string and bit string
+        /// types). `at`: the DEFAULT keyword's offset.
+        fn jsonBehaviorDefault(context: *const Context, scope: *const Scope, slot: *u16, ty: ast.Type, typmod: i32, at: u32) Error!void {
+            const id = slot.*;
+            try typeExpr(context, scope, id);
+            // exprLocation: the expression after DEFAULT.
+            var start: usize = at + "DEFAULT".len;
+            while (start < context.source.len and std.ascii.isWhitespace(context.source[start])) start += 1;
+            const placed = at != 0 and start < context.source.len and (context.stored_source_start == 0 or start < context.stored_source_start);
+            if (!validJsonDefault(context, id)) {
+                const builder = fail(context, error.TypeMismatch).message("can only specify a constant, non-aggregate function, or operator expression for DEFAULT", .{});
+                return (if (placed) builder.position(start) else builder).raise();
+            }
+            if (referencesColumn(context, id, 0)) {
+                const builder = fail(context, error.TypeMismatch).message("DEFAULT expression must not contain column references", .{});
+                return (if (placed) builder.position(start) else builder).raise();
+            }
+            const from = context.node(id).ty;
+            const by_assignment = value.characterType(ty) or value.bitType(ty);
+            // A jsonb value coerces at run time (json_populate_type).
+            if (from == .jsonb and ty != .jsonb and ty != .json) return;
+            if (from == .unknown or from == .jsonb or from == ty) {
+                slot.* = try convert(context, id, ty, typmod, .assignment);
+                return;
+            }
+            if (!value.castable(from, ty, if (by_assignment) .assignment else .explicit)) {
+                var from_buffer: [64]u8 = undefined;
+                var to_buffer: [64]u8 = undefined;
+                const to_name = typeNameText(ty, &to_buffer);
+                const builder = fail(context, error.CannotCoerce).message("cannot cast behavior expression of type {s} to {s}", .{ typeNameText(from, &from_buffer), to_name })
+                    .hint("You will need to explicitly cast the expression to type {s}.", .{to_name});
+                return (if (placed) builder.position(start) else builder).raise();
+            }
+            slot.* = try convert(context, id, ty, typmod, if (by_assignment) .assignment else .explicit);
+        }
+
+        /// ValidJsonBehaviorDefaultExpr: a constant, function call or
+        /// operator, alone or under casts.
+        fn validJsonDefault(context: *const Context, id: u16) bool {
+            const n = context.node(id);
+            return switch (n.kind) {
+                .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .param, .unary, .binary, .like, .at_zone => true,
+                .function => n.func != .window_call,
+                .cast => validJsonDefault(context, n.a),
+                else => false,
+            };
+        }
+
+        /// contain_var_clause: whether the expression reads a column.
+        fn referencesColumn(context: *const Context, id: u16, depth: usize) bool {
+            if (id == none or depth > 64) return false;
+            const n = context.node(id);
+            if (n.kind == .column) return true;
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return false;
+            if (referencesColumn(context, n.a, depth + 1) or referencesColumn(context, n.c, depth + 1)) return true;
+            if (!listOwner(n.kind)) return referencesColumn(context, n.b, depth + 1);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (referencesColumn(context, item, depth + 1)) return true;
+            return false;
+        }
+
         /// JSON_VALUE / JSON_QUERY ... RETURNING a user type
         /// (transformJsonOutput): a domain is its value type with the
         /// domain as `nominal` (results and ON EMPTY / ON ERROR values are
         /// coerced to it); pseudo-types are 0A000.
-        fn bindJsonReturningUserType(context: *const Context, column: *ast.Node) Error!void {
+        /// `populated`: JSON_QUERY and JSON_TABLE columns, which read a
+        /// composite type through json_populate_type.
+        fn bindJsonReturningUserType(context: *const Context, column: *ast.Node, populated: bool) Error!void {
             const name = toName(context, column.qualifier);
             for ([_][]const u8{ "record", "anyarray", "anyelement", "anynonarray", "anyenum", "anyrange", "anymultirange", "anycompatible", "anycompatiblearray", "anycompatiblenonarray", "anycompatiblerange", "anycompatiblemultirange", "void", "trigger", "event_trigger", "internal", "cstring", "language_handler", "fdw_handler", "table_am_handler", "index_am_handler", "tsm_handler", "unknown" }) |pseudo| {
                 if (types.same(name.slice(), pseudo)) return fail(context, error.UnsupportedStatement).message("returning pseudo-types is not supported in SQL/JSON functions", .{}).raise();
             }
             const index = (try userTypeLookup(context, column.qualifier, .{}, .domain, true)) orelse {
+                if (populated) if (try userTypeLookup(context, column.qualifier, .{}, .composite_type, true)) |composite| {
+                    // A composite type: record with the type's OID.
+                    column.cast_type = .record;
+                    column.typmod = @intCast(compositeCatalog(context).?.items[composite].oid);
+                    return;
+                };
+                // A table's row type.
+                if (populated) {
+                    const found: ?usize = resolveTable(context, column.qualifier) catch null;
+                    if (found) |slot| if (row_types.hasRowType(context.tables[slot].relkind)) {
+                        column.cast_type = .record;
+                        column.typmod = @intCast(row_types.rowTypeOf(context.tables[slot].oid));
+                        return;
+                    };
+                }
                 if (try userTypeLookup(context, column.qualifier, .{}, .enum_type, false) != null or
                     try userTypeLookup(context, column.qualifier, .{}, .composite_type, false) != null) return error.UnsupportedStatement;
                 return fail(context, error.UndefinedObject).message("type \"{s}\" does not exist", .{name.slice()}).raise();
             };
             const object = &compositeCatalog(context).?.items[index];
             const info = object.domain;
-            if (info.version == 1 or info.base == .record or info.base == .unknown) return error.UnsupportedStatement;
+            if (info.version == 1 or info.base == .unknown or (info.base == .record and (!populated or info.typmod <= 0))) return error.UnsupportedStatement;
             column.cast_type = info.base;
             column.typmod = info.typmod;
             column.nominal = object.oid;

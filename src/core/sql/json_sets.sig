@@ -600,8 +600,24 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
         }
 
         fn expectedArray(ctx: *const E.Context, key: []const u8) Error {
-            if (ctx.session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("expected JSON array", .{}).hint("See the value of key \"{s}\".", .{key});
+            if (ctx.session.report) |report| {
+                const builder = report.begin(error.InvalidTextRepresentation).message("expected JSON array", .{});
+                // json_populate_type names no key.
+                if (key.len != 0) _ = builder.hint("See the value of key \"{s}\".", .{key});
+            }
             return error.InvalidTextRepresentation;
+        }
+
+        /// json_populate_type of a JSONB value (JSON_QUERY / JSON_TABLE
+        /// RETURNING an array or composite type): an array needs a JSON
+        /// array, a composite a JSON object; other types read the value's
+        /// text as populate_record_field does.
+        pub fn populateType(ctx: *const E.Context, bytes: []const u8, at: usize, ty: ast.Type, typmod: i32) Error!V.Cell {
+            const tag: jsonb.Tag = @enumFromInt(bytes[at]);
+            if (tag == .null_value) return .null_value;
+            if (types.isArray(ty) and tag != .array) return expectedArray(ctx, "");
+            if (ty == .record and typmod > 0 and tag == .string) return describe(ctx, error.InvalidParameterValue, "cannot call populate_composite on {s}", .{"a scalar"});
+            return convertBinary(ctx, bytes, at, ty, typmod, "");
         }
 
         /// populate_record_field over a JSONB value.
@@ -698,7 +714,8 @@ pub fn Rows(comptime config: types.Config, comptime E: type) type {
                     const written = std.fmt.bufPrint(indices[len..], "[{d}]", .{size}) catch break;
                     len += written.len;
                 }
-                _ = report.begin(error.InvalidTextRepresentation).message("expected JSON array", .{}).hint("See the array element {s} of key \"{s}\".", .{ indices[0..len], key });
+                const builder = report.begin(error.InvalidTextRepresentation).message("expected JSON array", .{});
+                if (key.len != 0) _ = builder.hint("See the array element {s} of key \"{s}\".", .{ indices[0..len], key }) else _ = builder.hint("See the array element {s}.", .{indices[0..len]});
             }
             return error.InvalidTextRepresentation;
         }

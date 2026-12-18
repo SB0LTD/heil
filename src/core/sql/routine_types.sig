@@ -49,6 +49,13 @@ pub fn resolve(items: anytype, oid: u32, typmod: i32) ?ValueType {
         // A user base (or shell) type (round 4, ddl lane): its
         // representation's value type with the type's OID as typmod.
         if (find(items, .base_type, oid) != null) return .{ .kind = .base_type, .ty = baseValueOf(items, oid), .typmod = @intCast(oid) };
+        // A user range or multirange type (or an array of one): its value
+        // type with the range type's OID as typmod, as a column of it.
+        if (userRange(items, oid)) |typed| return typed;
+        if (oid > first_oid) if (userRange(items, oid - 1)) |typed| {
+            const array = types.arrayType(typed.ty) orelse return null;
+            return .{ .ty = array, .typmod = typed.typmod };
+        };
         if (oid > first_oid) {
             if (find(items, .domain, oid - 1)) |index| {
                 const info = &items[index].domain;
@@ -63,6 +70,22 @@ pub fn resolve(items: anytype, oid: u32, typmod: i32) ?ValueType {
     const typed = types.oidType(oid, typmod) orelse return null;
     const user = typed.ty == .record and oid >= first_oid;
     return .{ .kind = if (user) .composite else .builtin, .ty = typed.ty, .typmod = typed.typmod };
+}
+
+/// The value type of user range or multirange type `oid` (typmod: the
+/// range type's OID); null for any other OID.
+fn userRange(items: anytype, oid: u32) ?ValueType {
+    var range_oid = oid;
+    var multi = false;
+    if (find(items, .multirange_type, oid)) |index| {
+        range_oid = items[index].multirangeRange();
+        multi = true;
+    }
+    const index = find(items, .range_type, range_oid) orelse return null;
+    const value = items[index].rangeInfo().value;
+    const position = types.userRangeIndex(value) orelse return null;
+    const data = types.userRangeData(types.user_range_subtypes[position], multi) orelse return null;
+    return .{ .ty = types.typeOfData(data), .typmod = @intCast(range_oid) };
 }
 
 /// The value type of base type `oid` (a shell type's: text). Its shell
