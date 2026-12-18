@@ -4009,8 +4009,14 @@ pub fn Routines(comptime config: types.Config) type {
                 fn rowRecord(self: *Self, place: Target, capture: *const Capture) Error!V.Cell {
                     const item = &self.frame.variables.items[place.index];
                     if (item.typmod > 0) return self.host.compositeOfColumns(item.typmod, capture.cells[0..capture.count], capture.tys[0..capture.count]);
+                    // A wide row (pg_event_trigger_dropped_objects' twelve
+                    // columns) outgrows a cell into the session's value
+                    // region, as ownLong keeps a long value.
+                    const Io = value_module.Io(config);
+                    const session = self.host.routineSession();
                     var out: V.Text = .{};
-                    var builder = try V.Records.Builder.begin(&out, types.record_oid);
+                    var builder = try Io.recordBuilder(&out, types.record_oid, session);
+                    errdefer builder.discard();
                     const shape = try self.shapeOf(place.index);
                     for (0..capture.count) |column| {
                         const ty: types.Type = if (capture.tys[column] == .unknown) .text else capture.tys[column];
@@ -4027,6 +4033,7 @@ pub fn Routines(comptime config: types.Config) type {
                         try builder.append(types.dataTypeOf(ty), -1, &capture.cells[column]);
                         try shapeAppend(shape, capture.names[column].slice(), types.typeOid(types.dataTypeOf(ty)), -1);
                     }
+                    try Io.finishRecord(&builder, session);
                     return .{ .record = out };
                 }
 
