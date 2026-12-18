@@ -157,6 +157,9 @@ pub fn Routines(comptime config: types.Config) type {
             leakproof: bool = false,
             /// The body is SQL-standard (RETURN / BEGIN ATOMIC).
             sql_body: bool = false,
+            /// Its form (Routine.sql_form): 1 RETURN, 2 BEGIN ATOMIC, 3
+            /// BEGIN ATOMIC whose last statement is a RETURN.
+            sql_form: u8 = 0,
             /// WINDOW (prokind 'w'): only a CREATE OR REPLACE over a
             /// function of another kind is answered (its 42809).
             window: bool = false,
@@ -1574,10 +1577,12 @@ pub fn Routines(comptime config: types.Config) type {
                 @memcpy(out.body.bytes[0..7], "SELECT ");
                 @memcpy(out.body.bytes[7..][0..expression.len], expression);
                 out.body.len = expression.len + 7;
+                out.sql_form = 1;
                 return;
             }
             try cursor.expect("begin");
             try cursor.expect("atomic");
+            out.sql_form = 2;
             const begin = cursor.start();
             var end = begin;
             var depth: usize = 0;
@@ -1633,9 +1638,11 @@ pub fn Routines(comptime config: types.Config) type {
                 for (starts[0..count], stops[0..count]) |first, stop| {
                     var text = std.mem.trim(u8, cursor.source[first..stop], " \t\r\n");
                     var prefix: []const u8 = "";
+                    out.sql_form = 2;
                     if (text.len > 6 and std.ascii.eqlIgnoreCase(text[0..6], "return") and std.ascii.isWhitespace(text[6])) {
                         prefix = "SELECT ";
                         text = std.mem.trim(u8, text[6..], " \t\r\n");
+                        out.sql_form = 3;
                     }
                     const separator: []const u8 = if (length == 0) "" else "\n";
                     if (length + separator.len + prefix.len + text.len + 1 > out.body.bytes.len) return error.TextCapacity;

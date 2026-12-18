@@ -23398,9 +23398,15 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn functionCatalogText(self: *const Self, kind: value_module.CatalogText, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
-            // All supported SQL-language bodies use quoted source text;
-            // none has a SQL-standard BEGIN ATOMIC expression tree.
-            if (kind == .function_sqlbody) return null;
+            // pg_get_function_sqlbody: a RETURN / BEGIN ATOMIC body.
+            if (kind == .function_sqlbody) {
+                for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
+                    if (!routine.live or routine.oid != oid or !routine.stamp.visible(snap)) continue;
+                    if (routine.sql_form == 0) return null;
+                    return self.routineSqlBody(routine, out);
+                }
+                return null;
+            }
             var args: []const u32 = &.{};
             var names: []const Name = &.{};
             var result: u32 = 0;
@@ -23509,6 +23515,15 @@ pub fn Database(comptime config: Config) type {
                         writer.literal(entry[eq + 1 ..]);
                         writer.add("\n");
                     }
+                    // print_function_sqlbody for a RETURN / BEGIN ATOMIC body.
+                    if (routine.sql_form != 0 and !writer.shortened) {
+                        if (try self.routineSqlBody(routine, out[writer.len..])) |length| {
+                            writer.len += length;
+                            writer.add("\n");
+                            if (writer.shortened) return error.TextCapacity;
+                            return writer.len;
+                        }
+                    }
                     writer.add("AS ");
                     const source_text = routine.body.slice();
                     const tag = if (procedure) "$procedure" else "$function";
@@ -23529,6 +23544,70 @@ pub fn Database(comptime config: Config) type {
             }
             if (writer.shortened) return error.TextCapacity;
             return writer.len;
+        }
+
+        /// print_function_sqlbody: a RETURN body as `RETURN expr`, a BEGIN
+        /// ATOMIC body with each statement on its own line (PRETTYFLAG_INDENT,
+        /// start indent 1) and `;` after it. Parameters print by name. Null
+        /// when a statement is outside the deparser's subset (the caller
+        /// keeps the source text).
+        fn routineSqlBody(self: *const Self, routine: *const RC.Routine, out: []u8) Error!?usize {
+            const scope = self.writerScope();
+            const pool = scope.pool;
+            const mark = markPool(pool);
+            defer resetPool(pool, mark);
+            const env = deparseEnv(&scope);
+            var names: [config.routine_args][]const u8 = undefined;
+            for (0..routine.arg_count) |index| names[index] = routine.arg_names[index].slice();
+            const function: RU.Function = .{ .name = routine.name.slice(), .arg_names = names[0..routine.arg_count], .arg_types = routine.arg_oids[0..routine.arg_count] };
+            const source = routine.body.slice();
+            var text: ruleutils_module.Out = .{ .buf = out };
+            if (routine.sql_form == 1) {
+                const root = P.parseQueryAt(source, 0, source.len, pool) catch return null;
+                RU.functionStatement(&env, pool, source, root, &function, true, false, &text) catch |err| {
+                    if (err == error.TextCapacity) return err;
+                    return null;
+                };
+                return text.len;
+            }
+            try text.add("BEGIN ATOMIC\n");
+            // The statements end at each `;` outside parentheses.
+            var ends: [64]usize = undefined;
+            var count: usize = 0;
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize) };
+            var depth: usize = 0;
+            var pending = false;
+            while (true) {
+                const token = tokens.next() catch return null;
+                if (token.kind == .end) break;
+                if (token.kind == .symbol and token.symbol == .lparen) depth += 1;
+                if (token.kind == .symbol and token.symbol == .rparen and depth > 0) depth -= 1;
+                if (token.kind == .symbol and token.symbol == .semicolon and depth == 0) {
+                    if (!pending) continue;
+                    if (count == ends.len) return null;
+                    ends[count] = token.start;
+                    count += 1;
+                    pending = false;
+                } else pending = true;
+            }
+            if (pending) {
+                if (count == ends.len) return null;
+                ends[count] = source.len;
+                count += 1;
+            }
+            var start: usize = 0;
+            for (ends[0..count], 0..) |end, index| {
+                const root = P.parseQueryAt(source, start, end, pool) catch return null;
+                const is_return = routine.sql_form == 3 and index + 1 == count;
+                RU.functionStatement(&env, pool, source, root, &function, is_return, true, &text) catch |err| {
+                    if (err == error.TextCapacity) return err;
+                    return null;
+                };
+                try text.add(";\n");
+                start = end + 1;
+            }
+            try text.add("END");
+            return text.len;
         }
 
         /// print_function_arguments of an aggregate (round 2): `*` is not
@@ -39735,7 +39814,7 @@ pub fn Database(comptime config: Config) type {
             // neither arguments nor results are rounded or truncated. A
             // RETURNS SETOF table keeps its columns' (the row type's).
             const keep = definition.rowtype;
-            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
+            item.* = .{ .name = definition.name, .kind = if (definition.procedure) 'p' else 'f', .language = definition.language, .volatility = definition.volatility, .strict = definition.strict, .leakproof = definition.leakproof, .sql_form = definition.sql_form, .return_oid = definition.return_oid, .return_typmod = if (keep) definition.return_typmod else signatureTypmod(definition.return_typmod), .body = definition.body, .retset = definition.retset, .security_definer = definition.security_definer, .rowtype = definition.rowtype };
             var plain = true;
             for (definition.args[0..definition.arg_count], 0..) |arg, position| {
                 item.param_modes[position] = arg.mode;

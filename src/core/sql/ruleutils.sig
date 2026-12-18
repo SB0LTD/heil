@@ -322,6 +322,12 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// them in CREATE VIEW), not to columns added since.
         view_root: u16 = none,
         view_names: ?*const ResultNames = null,
+        /// A SQL-standard function body's routine: names no column
+        /// resolves and `$n` are its parameters (sql_fn_post_column_ref).
+        function: ?*const Function = null,
+        /// The statement is a RETURN (Query.isReturn): RETURN for SELECT,
+        /// and its target has no name to show.
+        is_return: bool = false,
 
         /// A missing link (none, or past the pool) reads as a NULL constant
         /// node instead of indexing out of the pool: a deparse of a tree
@@ -979,6 +985,10 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         break :blk scratch.slice();
                     },
                 },
+                .param => if (n.name.len != 0) blk: {
+                    scratch.* = self.ident(n.name);
+                    break :blk scratch.slice();
+                } else "?column?",
                 .case_expr => "case",
                 .coalesce => "coalesce",
                 .nullif => "nullif",
@@ -1029,6 +1039,17 @@ pub fn Ruleutils(comptime config: types.Config) type {
         }
 
         const ColumnRef = struct { rte: u8 = 0, level: u8 = 0, column: u16 = 0, oid: u32 = 0, typmod: i32 = -1 };
+
+        /// sql_fn_resolve_param_name: `name` or `function.name` names
+        /// parameter N (0-based).
+        fn functionParameter(self: *const Self, qualifier: ?[]const u8, wanted: []const u8) ?usize {
+            const function = self.function orelse return null;
+            if (qualifier) |name| if (!types.same(name, function.name)) return null;
+            for (function.arg_names, 0..) |name, position| {
+                if (name.len != 0 and types.same(name, wanted)) return position;
+            }
+            return null;
+        }
 
         // ---- analysis ------------------------------------------------------
 
@@ -1119,6 +1140,11 @@ pub fn Ruleutils(comptime config: types.Config) type {
             switch (n.kind) {
                 .null_literal, .text_literal => try setType(n, R.UNKNOWN, -1),
                 .bool_literal => try setType(n, R.BOOL, -1),
+                .param => {
+                    const function = self.function orelse return error.UnsupportedStatement;
+                    if (n.integer < 1 or n.integer > function.arg_types.len) return error.UnsupportedStatement;
+                    try setType(n, function.arg_types[@intCast(n.integer - 1)], -1);
+                },
                 .int_literal => try setType(n, if (n.integer >= -2147483648 and n.integer <= 2147483647) R.INT4 else R.INT8, -1),
                 .decimal_literal => try setType(n, R.NUMERIC, -1),
                 .column => {
@@ -1128,7 +1154,13 @@ pub fn Ruleutils(comptime config: types.Config) type {
                     const qualifier = if (n.qualifier.len != 0) self.ident(n.qualifier) else null;
                     var ref: ColumnRef = .{};
                     const wanted = self.ident(n.name);
-                    if (!try self.lookupColumn(scope, if (qualifier) |q| q.slice() else null, wanted.slice(), 0, &ref)) return error.ColumnNotFound;
+                    if (!try self.lookupColumn(scope, if (qualifier) |q| q.slice() else null, wanted.slice(), 0, &ref)) {
+                        // A table column wins over a parameter of the same name.
+                        const position = self.functionParameter(if (qualifier) |q| q.slice() else null, wanted.slice()) orelse return error.ColumnNotFound;
+                        n.kind = .param;
+                        n.integer = @intCast(position + 1);
+                        return setType(n, self.function.?.arg_types[position], -1);
+                    }
                     n.relation = ref.rte;
                     n.level = ref.level;
                     n.column = ref.column;
@@ -1702,6 +1734,27 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 return &self.rules.pool.nodes[id];
             }
 
+            /// get_parameter: a named parameter of the function body, as
+            /// `function.name` when any query level has a range table.
+            fn parameter(self: *Printer, n: *const ast.Node) Error!void {
+                if (self.rules.function) |function| if (n.integer >= 1 and n.integer <= function.arg_names.len) {
+                    const name = function.arg_names[@intCast(n.integer - 1)];
+                    if (name.len != 0) {
+                        var level = self.scope;
+                        const qualify = while (level) |scope| : (level = scope.parent) {
+                            if (scope.count != 0) break true;
+                        } else false;
+                        if (qualify) {
+                            try self.quote(function.name);
+                            try self.add(".");
+                        }
+                        return self.quote(name);
+                    }
+                };
+                try self.add("$");
+                try self.out.number(n.integer);
+            }
+
             fn isImplicit(n: *const ast.Node) bool {
                 return n.kind == .cast and n.distinct;
             }
@@ -1711,7 +1764,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 const n = self.node(id);
                 const p = self.node(parent);
                 switch (n.kind) {
-                    .column, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
+                    .column, .param, .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal => return true,
                     .function => return n.func != .array_any,
                     .coalesce, .nullif, .case_expr => return true,
                     .scalar_subquery => {},
@@ -1821,6 +1874,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         var attname: Name = .{};
                         try self.variable(n, &attname);
                     },
+                    .param => try self.parameter(n),
                     .unary => if (n.boolean) {
                         try self.constant(id, 0);
                     } else {
@@ -2356,7 +2410,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (result_names) |names| if (!self.simpleValues(index, names)) return self.valuesSelect(printer, index, names);
                 return self.valuesText(printer, index);
             }
-            try printer.add("SELECT");
+            try printer.add(if (self.is_return) "RETURN" else "SELECT");
             if (block.distinct) try printer.add(" DISTINCT");
             try self.targetList(printer, block, scope, result_names, col_names_visible);
             try self.fromClause(printer, block, scope);
@@ -2475,7 +2529,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 if (n.kind == .column) break :blk attname.?;
                 break :blk self.figureColname(id, &name_buffer);
             };
-            if (colname.len != 0 and (attname == null or !std.mem.eql(u8, attname.?, colname))) {
+            if (!self.is_return and colname.len != 0 and (attname == null or !std.mem.eql(u8, attname.?, colname))) {
                 try printer.add(" AS ");
                 try printer.quote(colname);
             }
@@ -2775,6 +2829,25 @@ pub fn Ruleutils(comptime config: types.Config) type {
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags };
             try self.printQuery(&printer, index, null, false, result_names, true, 0);
             try out.byte(';');
+        }
+
+        /// print_function_sqlbody's routine: name and input parameters.
+        pub const Function = struct {
+            name: []const u8,
+            arg_names: []const []const u8,
+            arg_types: []const u32,
+        };
+
+        /// One statement of a SQL-standard function body (the SELECT
+        /// block `index`): get_query_def with colNamesVisible false, as
+        /// RETURN when `is_return`; `atomic`: inside BEGIN ATOMIC
+        /// (PRETTYFLAG_INDENT, start indent 1), else no pretty flags.
+        pub fn functionStatement(env: *const Env, pool: *Ast.Pool, source: []const u8, index: u16, function: *const Function, is_return: bool, atomic: bool, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source, .function = function, .is_return = is_return };
+            try self.query(index, null, false);
+            const flags: Flags = if (atomic) .{} else .{ .indent = false };
+            var printer: Printer = .{ .rules = &self, .out = out, .flags = flags };
+            try self.printQuery(&printer, index, null, false, null, false, if (atomic) 1 else 0);
         }
 
         /// A view's output column names (its tuple descriptor).
