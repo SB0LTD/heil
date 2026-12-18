@@ -14,6 +14,7 @@ const geometry = @import("geometry.sig");
 const geo_ops = @import("geo_ops.sig");
 const multirange = @import("multirange.sig");
 const xml_publish = @import("xml_publish.sig");
+const xml_decl = @import("xml.sig");
 const temporal = @import("temporal.sig");
 const lexer = @import("lexer.sig");
 const Error = types.Error;
@@ -307,13 +308,54 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     return any;
                 },
                 .xmlconcat => {
+                    // xmlconcat: each value's declaration is dropped; one is
+                    // printed for their common version and standalone
+                    // (print_xml_decl) in front of the values.
                     var any = false;
+                    const start = out.len;
+                    var global_standalone: i8 = 1;
+                    var version_buffer: [64]u8 = undefined;
+                    var version_len: ?usize = null;
+                    var version_no_value = false;
                     var item = n.b;
                     while (item != none) : (item = node(ctx, item).next) {
                         const cell = try heldEval(ctx, item, result, evaluating);
                         if (cell == .null_value) continue;
                         any = true;
-                        try out.add(cell.xml.slice());
+                        const text = cell.xml.slice();
+                        const declared = xml_decl.declaration(text) orelse xml_decl.Declaration{};
+                        const standalone: i8 = if (declared.standalone) |yes| @intFromBool(yes) else -1;
+                        if (standalone == 0 and global_standalone == 1) global_standalone = 0;
+                        if (standalone < 0) global_standalone = -1;
+                        if (declared.version_len == 0) {
+                            version_no_value = true;
+                        } else {
+                            const version = text[declared.version_start..][0..declared.version_len];
+                            if (version_len) |len| {
+                                if (!std.mem.eql(u8, version_buffer[0..len], version)) version_no_value = true;
+                            } else {
+                                if (version.len > version_buffer.len) return error.TextCapacity;
+                                @memcpy(version_buffer[0..version.len], version);
+                                version_len = version.len;
+                            }
+                        }
+                        try out.add(text[declared.len..]);
+                    }
+                    const version: ?[]const u8 = if (!version_no_value and version_len != null) version_buffer[0..version_len.?] else null;
+                    if ((version != null and !std.mem.eql(u8, version.?, "1.0")) or global_standalone != -1) {
+                        var header_buffer: [128]u8 = undefined;
+                        var header: P.Out = .{ .bytes = &header_buffer };
+                        try header.add("<?xml version=\"");
+                        try header.add(version orelse "1.0");
+                        try header.byte('"');
+                        if (global_standalone == 1) try header.add(" standalone=\"yes\"");
+                        if (global_standalone == 0) try header.add(" standalone=\"no\"");
+                        try header.add("?>");
+                        const length = header.len;
+                        const body_end = out.len;
+                        try out.add(header_buffer[0..length]);
+                        std.mem.copyBackwards(u8, out.bytes[start + length .. body_end + length], out.bytes[start..body_end]);
+                        @memcpy(out.bytes[start..][0..length], header_buffer[0..length]);
                     }
                     return any;
                 },
@@ -338,12 +380,15 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                         cell = try heldEval(ctx, content_id, result, evaluating);
                         if (cell == .null_value) {
                             // The target is still checked (2200T).
-                            if (types.keyword(target, "xml")) return error.InvalidXmlProcessingInstruction;
+                            if (types.keyword(target, "xml")) return invalidPi(ctx, true);
                             return false;
                         }
                         content = cell.text.slice();
                     }
-                    try P.processingInstruction(target, content, out);
+                    P.processingInstruction(target, content, out) catch |err| {
+                        if (err == error.InvalidXmlProcessingInstruction) return invalidPi(ctx, types.keyword(target, "xml"));
+                        return err;
+                    };
                     return true;
                 },
                 .xmlroot => {
@@ -358,6 +403,8 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                     const standalone: ?bool = switch ((n.integer >> 1) & 3) {
                         1 => true,
                         2 => false,
+                        // STANDALONE omitted keeps the original's (xmlroot).
+                        0 => if (xml_decl.declaration(cell.xml.slice())) |declared| declared.standalone else null,
                         else => null,
                     };
                     try P.root(cell.xml.slice(), version, standalone, out);
@@ -365,6 +412,19 @@ pub fn TypesExt(comptime config: types.Config, comptime E: type) type {
                 },
                 else => return error.UnsupportedStatement,
             }
+        }
+
+        /// xmlpi's 2200T with its DETAIL (the target named xml, or "?>"
+        /// in the content).
+        noinline fn invalidPi(ctx: *const E.Context, target_xml: bool) Error {
+            const err = error.InvalidXmlProcessingInstruction;
+            if (ctx.session.report) |report| {
+                const builder = report.begin(err).message("invalid XML processing instruction", .{});
+                if (target_xml) {
+                    _ = builder.detail("XML processing instruction target name cannot be \"xml\".", .{});
+                } else _ = builder.detail("XML processing instruction cannot contain \"?>\".", .{});
+            }
+            return err;
         }
 
         /// XMLAGG: the concatenation of the non-NULL inputs.

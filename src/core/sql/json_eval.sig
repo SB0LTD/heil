@@ -841,7 +841,10 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
             // RETURNING bytea: the UTF8 text's bytes.
             if (n.ty == .bytea) return .{ .bytea = cell.text };
             // RETURNING varchar(n) / char(n): an over-long result is 22001.
-            return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod);
+            return Io.applyTypmod(try Io.cast(cell, .text, n.ty, -1, session), n.ty, n.typmod) catch |err| {
+                if (session.report) |report| if (!report.describes(err)) messages.describeTypmod(report, err, n.ty, n.typmod, 0);
+                return err;
+            };
         }
 
         /// An argument of a constructor, evaluated with the output so far
@@ -897,12 +900,24 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
                     var keys: [64][2]usize = undefined;
                     var key_count: usize = 0;
                     var first = true;
+                    var key_index: usize = 0;
                     var item = n.b;
                     while (item != none) {
                         const key_id = item;
                         const value_id = node(ctx, key_id).next;
                         const key = try heldEval(ctx, key_id, result, evaluating);
-                        if (key == .null_value) return error.NullValueNotAllowed;
+                        if (key == .null_value) {
+                            // json_build_object_worker / jsonb's (JSON_OBJECT).
+                            if (session.report) |r| {
+                                if (jsonb_result) {
+                                    _ = r.begin(error.InvalidParameterValue).message("argument {d}: key must not be null", .{key_index * 2 + 1});
+                                    return error.InvalidParameterValue;
+                                }
+                                _ = r.begin(error.NullValueNotAllowed).message("null value not allowed for object key", .{});
+                            }
+                            return error.NullValueNotAllowed;
+                        }
+                        key_index += 1;
                         const value_cell = try heldEval(ctx, value_id, result, evaluating);
                         item = node(ctx, value_id).next;
                         const key_ty = node(ctx, key_id).ty;
@@ -1090,9 +1105,23 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
         /// An ON EMPTY / ON ERROR behavior's value coerced to the target
         /// type and domain.
         fn coercedBehavior(state: *TableState, default_id: u16, kind: ast.JsonTableColumn.Behavior, on_error: bool, raw: bool, target: Target) Error!V.Cell {
-            const cell = behavior(state, default_id, kind, target.ty, target.typmod) catch |err| return coercionFailure(state.ctx, err, kind, on_error, raw);
+            const produced = behavior(state, default_id, kind, target.ty, target.typmod) catch |err| return coercionFailure(state.ctx, err, kind, on_error, raw);
+            const cell = if (kind == .default_value) try defaultTypmod(state.ctx, produced, target) else produced;
             value.checkDomain(state.ctx.session, target.domain, &cell) catch |err| return coercionFailure(state.ctx, err, kind, on_error, raw);
             return cell;
+        }
+
+        /// A DEFAULT value coerced to the target typmod (transformJsonBehavior
+        /// coerces it even when the base type matches): an over-long or
+        /// overflowing value is the length coercion's own error, raised as
+        /// is (it is part of the DEFAULT expression, not the ON EMPTY / ON
+        /// ERROR coercion).
+        fn defaultTypmod(ctx: *const E.Context, cell: V.Cell, target: Target) Error!V.Cell {
+            if (target.typmod < 0 or cell == .null_value) return cell;
+            return Io.applyTypmod(cell, target.ty, target.typmod) catch |err| {
+                if (ctx.session.report) |report| if (!report.describes(err)) messages.describeTypmod(report, err, target.ty, target.typmod, if (cell == .bits) cell.bits.len else 0);
+                return err;
+            };
         }
 
         noinline fn coercionFailure(ctx: *const E.Context, err: Error, kind: ast.JsonTableColumn.Behavior, on_error: bool, raw: bool) Error {
@@ -1130,7 +1159,9 @@ pub fn JsonEval(comptime config: types.Config, comptime E: type) type {
 
         fn booleanValue(truth: bool, ty: types.Type, typmod: i32, session: *const value.Session) Error!V.Cell {
             if (ty == .boolean) return .{ .boolean = truth };
-            if (value.integral(ty)) return .{ .integer = @intFromBool(truth) };
+            // bool has a cast to int4 only; int2 / int8 read "true" /
+            // "false" by I/O conversion and fail (coerceJsonExprOutput).
+            if (ty == .int4) return .{ .integer = @intFromBool(truth) };
             return convertText(if (truth) "true" else "false", ty, typmod, session);
         }
 

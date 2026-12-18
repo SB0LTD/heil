@@ -1955,7 +1955,8 @@ pub fn Io(comptime config: types.Config) type {
                     if (session.xml_document) {
                         if (!xml.validDocument(input)) return xmlInputFailure(session, error.InvalidXmlDocument, input);
                     } else if (!xml.validContent(input)) return xmlInputFailure(session, error.InvalidXmlContent, input);
-                    break :blk .{ .xml = (try textCell(input)).text };
+                    // A document longer than a cell is out of line (value-heap lane).
+                    break :blk .{ .xml = try textIn(input, session) };
                 },
                 // jsonpath_in: the canonical text of the parsed path (B11).
                 .pg_snapshot, .txid_snapshot => .{ .text = try snapshotIn(input, session) },

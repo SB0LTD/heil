@@ -5,12 +5,14 @@
 //! declaration); XMLPARSE(DOCUMENT) needs a document (an optional XML
 //! declaration, comments, PIs and a DOCTYPE, then exactly one root
 //! element). Invalid content is 2200N and an invalid document 2200M.
-//! Only the five predefined entities and character references are known;
+//! The five predefined entities, character references and entities the
+//! internal subset declares are known (any, beside an external subset);
 //! elements nest at most 256 deep (libxml2's default limit).
 //!
 //! xml_out drops an XML declaration that says nothing beyond version 1.0
 //! (and its following newline), as print_xml_decl does.
 const types = @import("types.sig");
+const std = @import("std");
 
 pub const max_depth: usize = 256;
 
@@ -29,6 +31,13 @@ pub const Declaration = struct {
 const Parser = struct {
     text: []const u8,
     at: usize = 0,
+    /// The DOCTYPE names an external subset (SYSTEM / PUBLIC): an
+    /// undeclared entity is then no well-formedness error (libxml2 only
+    /// warns, XML 1.0 WFC: Entity Declared).
+    external_dtd: bool = false,
+    /// The internal subset's span (`[` ... `]`), empty when none.
+    subset_start: usize = 0,
+    subset_end: usize = 0,
 
     fn end(self: *const Parser) bool {
         return self.at >= self.text.len;
@@ -97,6 +106,20 @@ const Parser = struct {
         if (self.end() or self.text[self.at] != ';') return false;
         self.at += 1;
         for ([_][]const u8{ "lt", "gt", "amp", "apos", "quot" }) |known| if (types.same(entity, known)) return true;
+        return self.external_dtd or self.declaredEntity(entity);
+    }
+
+    /// `<!ENTITY name` in the internal subset.
+    fn declaredEntity(self: *const Parser, entity: []const u8) bool {
+        const subset = self.text[self.subset_start..self.subset_end];
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, subset, at, "<!ENTITY")) |found| {
+            var probe: Parser = .{ .text = subset, .at = found + 8 };
+            at = found + 8;
+            if (!probe.skipSpace()) continue;
+            const declared = probe.name() orelse continue;
+            if (std.mem.eql(u8, declared, entity)) return true;
+        }
         return false;
     }
 
@@ -243,6 +266,11 @@ const Parser = struct {
         self.at += 9;
         if (!self.skipSpace()) return false;
         _ = self.name() orelse return false;
+        {
+            var probe = self.*;
+            _ = probe.skipSpace();
+            if (probe.startsWith("SYSTEM") or probe.startsWith("PUBLIC")) self.external_dtd = true;
+        }
         var bracket = false;
         while (!self.end()) {
             const c = self.text[self.at];
@@ -252,8 +280,10 @@ const Parser = struct {
                 if (self.end()) return false;
             } else if (c == '[') {
                 bracket = true;
+                self.subset_start = self.at + 1;
             } else if (c == ']') {
                 bracket = false;
+                self.subset_end = self.at;
             } else if (c == '>' and !bracket) {
                 self.at += 1;
                 return true;
