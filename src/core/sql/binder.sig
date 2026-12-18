@@ -1859,7 +1859,7 @@ pub fn Binder(comptime config: types.Config) type {
         pub const lock_carry_capacity = 2 * config.relations;
         /// `subquery`: the body's own WITH list is binding (a reference
         /// there is inside a subquery).
-        pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed, subquery };
+        pub const RecursionPart = enum(u8) { none, non_recursive, recursive, malformed, subquery, intersect, except };
 
         pub const CteDef = struct {
             name: V.Name = .{},
@@ -16682,6 +16682,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .non_recursive => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
                 .malformed => return fail(context, error.InvalidRecursion).message("recursive query \"{s}\" does not have the form non-recursive-term UNION [ALL] recursive-term", .{name}).raise(),
                 .subquery => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise(),
+                .intersect => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within INTERSECT", .{name}).raise(),
+                .except => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within EXCEPT", .{name}).raise(),
                 .recursive => {},
             }
             if (plans.sublink_depth > def.sublink_base) return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
@@ -17642,11 +17644,42 @@ pub fn Binder(comptime config: types.Config) type {
             if (types.unorderable(ty)) return error.UndefinedFunction;
         }
 
+        /// Marks every WITH RECURSIVE query whose recursive term is binding
+        /// (or already marked) with `part` while a set operation's branch
+        /// binds; returns how many entries `saved` holds.
+        fn markRecursion(plans: anytype, part: ?RecursionPart, saved: *[config.ctes]RecursionPart) usize {
+            const wanted = part orelse return 0;
+            const count = plans.cte_len;
+            for (plans.ctes[0..count], 0..) |*def, index| {
+                saved[index] = def.binding;
+                if (def.binding == .recursive or def.binding == .intersect or def.binding == .except) def.binding = wanted;
+            }
+            return count;
+        }
+
+        fn restoreRecursion(plans: anytype, saved: *const [config.ctes]RecursionPart, count: usize) void {
+            for (plans.ctes[0..count], saved[0..count]) |*def, part| def.binding = part;
+        }
+
         fn bindSetOp(context: *const Context, q: *const Ast.Select, parent: ?*const Scope, env: ?*const CteEnv) Error!u16 {
             const plans = plansOf(context);
             const id = try newPlan(context);
-            const left = try bindPlan(context, q.left, parent, env, true);
-            const right = try bindPlan(context, q.right, parent, env, true);
+            // checkWellFormedSelectStmt: a recursive reference below
+            // INTERSECT ALL, EXCEPT ALL or EXCEPT's right side is 42P19.
+            const left_part: ?RecursionPart = if (q.set_all and q.set_op == .intersect) .intersect else if (q.set_all and q.set_op == .except) .except else null;
+            const right_part: ?RecursionPart = if (q.set_op == .except) .except else left_part;
+            const left = left: {
+                var saved: [config.ctes]RecursionPart = undefined;
+                const marked = markRecursion(plans, left_part, &saved);
+                defer restoreRecursion(plans, &saved, marked);
+                break :left try bindPlan(context, q.left, parent, env, true);
+            };
+            const right = right: {
+                var saved: [config.ctes]RecursionPart = undefined;
+                const marked = markRecursion(plans, right_part, &saved);
+                defer restoreRecursion(plans, &saved, marked);
+                break :right try bindPlan(context, q.right, parent, env, true);
+            };
             const l = &plans.items[left];
             const r = &plans.items[right];
             if (l.count != r.count) return error.Syntax;
