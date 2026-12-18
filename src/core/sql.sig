@@ -23610,12 +23610,12 @@ pub fn Database(comptime config: Config) type {
             const env = deparseEnv(&scope);
             var names: [config.routine_args][]const u8 = undefined;
             for (0..routine.arg_count) |index| names[index] = routine.arg_names[index].slice();
-            const function: RU.Function = .{ .name = routine.name.slice(), .arg_names = names[0..routine.arg_count], .arg_types = routine.arg_oids[0..routine.arg_count] };
+            const body_fn: RU.Function = .{ .name = routine.name.slice(), .arg_names = names[0..routine.arg_count], .arg_types = routine.arg_oids[0..routine.arg_count] };
             const source = routine.body.slice();
             var text: ruleutils_module.Out = .{ .buf = out };
             if (routine.sql_form == 1) {
                 const root = P.parseQueryAt(source, 0, source.len, pool) catch return null;
-                RU.functionStatement(&env, pool, source, root, &function, true, false, &text) catch |err| {
+                RU.functionStatement(&env, pool, source, root, &body_fn, true, false, &text) catch |err| {
                     if (err == error.TextCapacity) return err;
                     return null;
                 };
@@ -23650,7 +23650,7 @@ pub fn Database(comptime config: Config) type {
             for (ends[0..count], 0..) |end, index| {
                 const root = P.parseQueryAt(source, start, end, pool) catch return null;
                 const is_return = routine.sql_form == 3 and index + 1 == count;
-                RU.functionStatement(&env, pool, source, root, &function, is_return, true, &text) catch |err| {
+                RU.functionStatement(&env, pool, source, root, &body_fn, is_return, true, &text) catch |err| {
                     if (err == error.TextCapacity) return err;
                     return null;
                 };
@@ -24347,8 +24347,8 @@ pub fn Database(comptime config: Config) type {
                 const table = &self.tables[relation.slot];
                 for (table.columns[0..table.column_count]) |*column| {
                     if (column.default_kind != .default) continue;
-                    const target = self.defaultSequence(pool, column, snap) orelse continue;
-                    if (target != seq) continue;
+                    const named = self.defaultSequence(pool, column, snap) orelse continue;
+                    if (named != seq) continue;
                     return self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because other objects depend on it", .{seq.name.slice()})
                         .detail("default value for column {s} of table {s} depends on sequence {s}", .{ column.name.slice(), table.name.slice(), seq.name.slice() })
                         .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();

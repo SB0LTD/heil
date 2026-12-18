@@ -324,7 +324,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
         view_names: ?*const ResultNames = null,
         /// A SQL-standard function body's routine: names no column
         /// resolves and `$n` are its parameters (sql_fn_post_column_ref).
-        function: ?*const Function = null,
+        routine: ?*const Function = null,
         /// The statement is a RETURN (Query.isReturn): RETURN for SELECT,
         /// and its target has no name to show.
         is_return: bool = false,
@@ -1043,9 +1043,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// sql_fn_resolve_param_name: `name` or `function.name` names
         /// parameter N (0-based).
         fn functionParameter(self: *const Self, qualifier: ?[]const u8, wanted: []const u8) ?usize {
-            const function = self.function orelse return null;
-            if (qualifier) |name| if (!types.same(name, function.name)) return null;
-            for (function.arg_names, 0..) |name, position| {
+            const body_fn = self.routine orelse return null;
+            if (qualifier) |name| if (!types.same(name, body_fn.name)) return null;
+            for (body_fn.arg_names, 0..) |name, position| {
                 if (name.len != 0 and types.same(name, wanted)) return position;
             }
             return null;
@@ -1141,9 +1141,9 @@ pub fn Ruleutils(comptime config: types.Config) type {
                 .null_literal, .text_literal => try setType(n, R.UNKNOWN, -1),
                 .bool_literal => try setType(n, R.BOOL, -1),
                 .param => {
-                    const function = self.function orelse return error.UnsupportedStatement;
-                    if (n.integer < 1 or n.integer > function.arg_types.len) return error.UnsupportedStatement;
-                    try setType(n, function.arg_types[@intCast(n.integer - 1)], -1);
+                    const body_fn = self.routine orelse return error.UnsupportedStatement;
+                    if (n.integer < 1 or n.integer > body_fn.arg_types.len) return error.UnsupportedStatement;
+                    try setType(n, body_fn.arg_types[@intCast(n.integer - 1)], -1);
                 },
                 .int_literal => try setType(n, if (n.integer >= -2147483648 and n.integer <= 2147483647) R.INT4 else R.INT8, -1),
                 .decimal_literal => try setType(n, R.NUMERIC, -1),
@@ -1159,7 +1159,7 @@ pub fn Ruleutils(comptime config: types.Config) type {
                         const position = self.functionParameter(if (qualifier) |q| q.slice() else null, wanted.slice()) orelse return error.ColumnNotFound;
                         n.kind = .param;
                         n.integer = @intCast(position + 1);
-                        return setType(n, self.function.?.arg_types[position], -1);
+                        return setType(n, self.routine.?.arg_types[position], -1);
                     }
                     n.relation = ref.rte;
                     n.level = ref.level;
@@ -1737,15 +1737,15 @@ pub fn Ruleutils(comptime config: types.Config) type {
             /// get_parameter: a named parameter of the function body, as
             /// `function.name` when any query level has a range table.
             fn parameter(self: *Printer, n: *const ast.Node) Error!void {
-                if (self.rules.function) |function| if (n.integer >= 1 and n.integer <= function.arg_names.len) {
-                    const name = function.arg_names[@intCast(n.integer - 1)];
+                if (self.rules.routine) |body_fn| if (n.integer >= 1 and n.integer <= body_fn.arg_names.len) {
+                    const name = body_fn.arg_names[@intCast(n.integer - 1)];
                     if (name.len != 0) {
                         var level = self.scope;
                         const qualify = while (level) |scope| : (level = scope.parent) {
                             if (scope.count != 0) break true;
                         } else false;
                         if (qualify) {
-                            try self.quote(function.name);
+                            try self.quote(body_fn.name);
                             try self.add(".");
                         }
                         return self.quote(name);
@@ -2842,8 +2842,8 @@ pub fn Ruleutils(comptime config: types.Config) type {
         /// block `index`): get_query_def with colNamesVisible false, as
         /// RETURN when `is_return`; `atomic`: inside BEGIN ATOMIC
         /// (PRETTYFLAG_INDENT, start indent 1), else no pretty flags.
-        pub fn functionStatement(env: *const Env, pool: *Ast.Pool, source: []const u8, index: u16, function: *const Function, is_return: bool, atomic: bool, out: *Out) Error!void {
-            var self: Self = .{ .env = env, .pool = pool, .source = source, .function = function, .is_return = is_return };
+        pub fn functionStatement(env: *const Env, pool: *Ast.Pool, source: []const u8, index: u16, body_fn: *const Function, is_return: bool, atomic: bool, out: *Out) Error!void {
+            var self: Self = .{ .env = env, .pool = pool, .source = source, .routine = body_fn, .is_return = is_return };
             try self.query(index, null, false);
             const flags: Flags = if (atomic) .{} else .{ .indent = false };
             var printer: Printer = .{ .rules = &self, .out = out, .flags = flags };
