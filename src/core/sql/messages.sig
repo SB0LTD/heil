@@ -65,6 +65,11 @@ pub const Report = struct {
     /// Positions name the client's statement only while it is the one
     /// being bound (nested routine statements bind their own text).
     positions: bool = true,
+    /// A position in nested text (byte offset + 1; 0: none) and the
+    /// address of the text being bound: the routine context turns it into
+    /// the internal position and query (_SPI_error_callback).
+    nested_position: u32 = 0,
+    nested_base: usize = 0,
     /// Namespace OID of the `table` field when the raiser could not name
     /// the schema itself (the Database fills `schema` from it).
     namespace: u32 = 0,
@@ -80,6 +85,7 @@ pub const Report = struct {
         self.has_state = false;
         self.position = 0;
         self.internal_position = 0;
+        self.nested_position = 0;
         self.namespace = 0;
         self.used = 0;
         self.spans = @splat(.{});
@@ -163,7 +169,10 @@ pub const Report = struct {
     /// Statement position of `offset` bytes into `source` (the statement
     /// text the engine runs; the codec maps it onto the client's text).
     pub fn at(self: *Report, offset: usize) void {
-        if (!self.positions) return;
+        if (!self.positions) {
+            self.nested_position = @intCast(@min(offset, std.math.maxInt(u32) - 1) + 1);
+            return;
+        }
         self.position = @intCast(@min(offset, std.math.maxInt(u32) - 1) + 1);
     }
 };

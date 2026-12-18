@@ -6234,6 +6234,7 @@ pub fn Database(comptime config: Config) type {
             // Messages lane: positions name the client's statement only.
             self.messageStorage();
             self.messages.positions = self.nested_depth == 0 and self.routine_depth == 0;
+            self.messages.nested_base = @intFromPtr(source.ptr);
             self.routine_path_len = self.routinePath(snap, &self.routine_path_items);
             const catalog_rank = self.routineCatalogRank(snap);
             self.relation_path_len = self.relationPath(snap, &self.relation_path_items);
@@ -41579,7 +41580,8 @@ pub fn Database(comptime config: Config) type {
             self.context_captured = true;
             self.context_error = err;
             self.context_overflow = false;
-            self.context_bytes_len = self.renderContext(&self.context_bytes) orelse blk: {
+            const internal = self.internalQuery(err);
+            self.context_bytes_len = self.renderContextFrom(&self.context_bytes, self.context_len - @intFromBool(internal)) orelse blk: {
                 self.context_overflow = true;
                 break :blk 0;
             };
@@ -41618,8 +41620,46 @@ pub fn Database(comptime config: Config) type {
         /// The context lines, innermost first, as PostgreSQL's error context
         /// callbacks write them; null when they do not fit `out`.
         fn renderContext(self: *const Self, out: []u8) ?usize {
+            return self.renderContextFrom(out, self.context_len);
+        }
+
+        /// _SPI_error_callback: an error with a position in the innermost
+        /// routine statement or PL/pgSQL expression reports that position
+        /// and text as its internal position and query (QUERY); a
+        /// statement's own CONTEXT line is then dropped. Whether it was.
+        fn internalQuery(self: *Self, err: Error) bool {
+            const report = &self.messages;
+            if (!report.describes(err) or report.nested_position == 0 or report.position != 0 or self.context_len == 0) return false;
+            const at = report.nested_base + report.nested_position - 1;
+            const item = &self.context_items[self.context_len - 1];
+            var query: []const u8 = undefined;
+            var statement = false;
+            switch (item.kind) {
+                .statement => {
+                    query = item.source;
+                    statement = true;
+                },
+                .plpgsql => {
+                    const current = item.current orelse return false;
+                    if (current.outside or current.expr_end <= current.expr_start) return false;
+                    const end = @min(current.expr_end, item.source.len);
+                    query = std.mem.trim(u8, item.source[@min(current.expr_start, end)..end], " \t\r\n");
+                },
+                else => return false,
+            }
+            const base = @intFromPtr(query.ptr);
+            if (at < base or at >= base + query.len) return false;
+            var characters: usize = 1;
+            for (query[0 .. at - base]) |byte| characters += @intFromBool(byte & 0xc0 != 0x80);
+            report.put(.internal_query, query);
+            report.internal_position = @intCast(@min(characters, std.math.maxInt(u32)));
+            return statement;
+        }
+
+        /// The context lines of the innermost `len` items.
+        fn renderContextFrom(self: *const Self, out: []u8, len: usize) ?usize {
             var writer: ContextWriter = .{ .out = out };
-            var index = self.context_len;
+            var index = len;
             while (index != 0) {
                 index -= 1;
                 const item = &self.context_items[index];

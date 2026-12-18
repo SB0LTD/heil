@@ -5636,7 +5636,20 @@ pub fn Routines(comptime config: types.Config) type {
                         const value = text[at..value_end];
                         if (types.same(word, "print_strict_params")) {
                             if (types.same(value, "on")) self.print_strict = true else if (types.same(value, "off")) self.print_strict = false else return word_at - 1;
-                        } else if (!types.same(word, "variable_conflict") and !types.same(word, "option")) return word_at - 1;
+                        } else if (types.same(word, "variable_conflict")) {
+                            // error (the default), use_variable or use_column.
+                            const variables = &self.frame.variables;
+                            if (types.same(value, "error")) {
+                                variables.conflict_error = true;
+                                variables.conflict_variable = false;
+                            } else if (types.same(value, "use_variable")) {
+                                variables.conflict_error = false;
+                                variables.conflict_variable = true;
+                            } else if (types.same(value, "use_column")) {
+                                variables.conflict_error = false;
+                                variables.conflict_variable = false;
+                            } else return word_at - 1;
+                        } else if (!types.same(word, "option")) return word_at - 1;
                         at = value_end;
                     }
                 }

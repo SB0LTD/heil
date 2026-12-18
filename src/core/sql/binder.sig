@@ -1199,6 +1199,8 @@ pub fn Binder(comptime config: types.Config) type {
             /// PL/pgSQL (variable_conflict = error): a name that is both a
             /// column and a variable is 42702. SQL routines prefer the column.
             conflict_error: bool = false,
+            /// `#variable_conflict use_variable`: the variable wins.
+            conflict_variable: bool = false,
             /// Trigger NEW / OLD: the rowtype of this table (null: none).
             record_table: ?*const S.Table = null,
             /// `routine.parameter` qualifies a parameter (SQL functions).
@@ -15976,8 +15978,10 @@ pub fn Binder(comptime config: types.Config) type {
                 }
             };
             const index = variables.find(wanted.slice()) orelse return false;
-            if (columnVisible(context, scope, wanted.slice())) {
-                if (variables.conflict_error) return error.AmbiguousColumn;
+            if (!variables.conflict_variable and columnVisible(context, scope, wanted.slice())) {
+                // plpgsql_post_column_ref (42702).
+                if (variables.conflict_error) return failAt(context, error.AmbiguousColumn, identStart(n.name)).message("column reference \"{s}\" is ambiguous", .{wanted.slice()})
+                    .detail("It could refer to either a PL/pgSQL variable or a table column.", .{}).raise();
                 return false;
             }
             const item = &variables.items[index];
