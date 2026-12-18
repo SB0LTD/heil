@@ -10089,6 +10089,8 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn alterLargeObjectDefaults(self: *Self, slot: u16, source: []const u8, change: *const CO.LargeObjectDefaults, snap: Snapshot) Error!void {
+            // SetDefaultACL: large objects live in no schema (0LP01).
+            if (change.schema_count != 0 and !change.grant.routine_defaults) return self.raiseWith(error.InvalidGrantOperation).message("cannot use IN SCHEMA clause when using {s}", .{"GRANT/REVOKE ON LARGE OBJECTS"}).raise();
             // Resolve every scope before changing any template. Namespace
             // deletion and default-ACL publication must serialize together.
             var namespaces: [CO.list_capacity]u32 = undefined;
@@ -10277,7 +10279,7 @@ pub fn Database(comptime config: Config) type {
                 grantees[count] = role;
                 count += 1;
             }
-            if (objtype == 'n' and change.schema_count != 0) return error.InvalidGrantOperation;
+            if (objtype == 'n' and change.schema_count != 0) return self.raiseWith(error.InvalidGrantOperation).message("cannot use IN SCHEMA clause when using {s}", .{"GRANT/REVOKE ON SCHEMAS"}).raise();
             const all = CO.objtypePrivileges(objtype);
             if (grant.privileges & ~all != 0) return error.InvalidGrantOperation;
             const privileges = if (grant.all_privileges) all else grant.privileges;
@@ -16950,8 +16952,8 @@ pub fn Database(comptime config: Config) type {
                         var signature: [2 * type_text_bytes]u8 = undefined;
                         var writer: ContextWriter = .{ .out = &signature };
                         self.writeRoutineSignature(&writer, index);
-                        const noun: []const u8 = if (self.objects.routines[index].kind == 'p') "procedure" else "function";
-                        self.noteCascade("{s} {s}", .{ noun, signature[0..writer.len] });
+                        // getObjectDescription: "function" for a procedure too.
+                        self.noteCascade("function {s}", .{signature[0..writer.len]});
                     },
                     .object => |index| {
                         const o = &self.catalog_objects.items[index];
@@ -19123,8 +19125,12 @@ pub fn Database(comptime config: Config) type {
             self.grantWarning(restricted.warning, name, column);
             var scratch: AclRules.Scratch = .{ .copy = .{ .items = &self.privilege_scratch.copy }, .pending = &self.privilege_scratch.pending };
             for (grantees) |grantee| {
-                try AclRules.mergeGrant(acl, self.privilegeOracle(latest), !revoke, grant.option, if (grant.cascade) .cascade else .restrict,
-                    grantee, restricted.privileges, grantor.role, owner, &scratch);
+                AclRules.mergeGrant(acl, self.privilegeOracle(latest), !revoke, grant.option, if (grant.cascade) .cascade else .restrict,
+                    grantee, restricted.privileges, grantor.role, owner, &scratch) catch |err| {
+                    // recursive_revoke's 2BP01 under RESTRICT.
+                    if (err == error.DependentObjects) return self.raiseWith(err).message("dependent privileges exist", .{}).hint("Use CASCADE to revoke them too.", .{}).raise();
+                    return err;
+                };
             }
         }
 
@@ -44598,8 +44604,8 @@ pub fn Database(comptime config: Config) type {
                     var signature: [2 * type_text_bytes]u8 = undefined;
                     var writer: ContextWriter = .{ .out = &signature };
                     self.writeRoutineSignature(&writer, dependent.index);
-                    const routine = &self.objects.routines[dependent.index];
-                    self.dependentLine(lines, "owner of {s} {s}", .{ if (routine.kind == 'p') "procedure" else "function", signature[0..writer.len] });
+                    // getObjectDescription: "function" for a procedure too.
+                    self.dependentLine(lines, "owner of function {s}", .{signature[0..writer.len]});
                 },
                 .object => {
                     const o = &self.catalog_objects.items[dependent.index];
