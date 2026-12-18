@@ -19952,6 +19952,8 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidColumnReference).message("{s} function has {d} columns available but {d} columns specified", .{ if (call.func == .json_table) "JSON_TABLE" else "XMLTABLE", available, given }).raise();
             }
             const name = toName(context, item.alias orelse item.name);
+            // An aliased join (transformFromClauseItem's JoinExpr check).
+            if (item.join_alias) return fail(context, error.InvalidColumnReference).message("join expression \"{s}\" has {d} columns available but {d} columns specified", .{ name.slice(), available, given }).raise();
             return fail(context, error.InvalidColumnReference).message("table \"{s}\" has {d} columns available but {d} columns specified", .{ name.slice(), available, given }).raise();
         }
 
@@ -21020,6 +21022,11 @@ pub fn Binder(comptime config: types.Config) type {
                 const wanted = toName(context, lock.names[entry]);
                 const strength = lock.name_strength[entry];
                 const found = for (scope.rels[0..scope.rel_count], 0..) |*rel, index| {
+                    // A join's USING alias or a join alias names a join
+                    // (transformLockingClause's RTE_JOIN case, 0A000).
+                    const join_named = (rel.using_alias.len != 0 and types.same(toName(context, rel.using_alias).slice(), wanted.slice())) or
+                        (rel.join_query != none and types.same(rel.name.slice(), wanted.slice()));
+                    if (join_named) return failAt(context, error.UnsupportedStatement, identStart(lock.names[entry])).message("{s} cannot be applied to a join", .{ast.lockWords(strength)}).raise();
                     if (types.same(rel.name.slice(), wanted.slice())) break index;
                 } else null;
                 const index = found orelse return failAt(context, error.TableNotFound, identStart(lock.names[entry])).message("relation \"{s}\" in {s} clause not found in FROM clause", .{ wanted.slice(), ast.lockWords(strength) }).raise();
