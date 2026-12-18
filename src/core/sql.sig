@@ -38925,7 +38925,18 @@ pub fn Database(comptime config: Config) type {
                 const outcome = self.outcome;
                 if (staging) |out| {
                     const returned = &outcome.returning;
-                    if (returned.count == 0) return error.UnsupportedStatement;
+                    // SPI's must_return_tuples (RETURN QUERY): 42601 "%s
+                    // query does not return tuples" (a SELECT without a
+                    // result is SELECT INTO).
+                    if (returned.count == 0) {
+                        const word = std.mem.trimLeft(u8, text, " \t\r\n(");
+                        var length: usize = 0;
+                        while (length < word.len and std.ascii.isAlphabetic(word[length])) length += 1;
+                        var upper: [16]u8 = undefined;
+                        const tag: []const u8 = if (length == 0 or length > upper.len) "" else if (types.same(word[0..length], "select")) "SELECT INTO" else std.ascii.upperString(&upper, word[0..length]);
+                        if (tag.len == 0) return error.UnsupportedStatement;
+                        return self.raiseWith(error.Syntax).message("{s} query does not return tuples", .{tag}).raise();
+                    }
                     var tys: [config.columns]types.Type = undefined;
                     for (0..returned.count) |column| tys[column] = types.typeOfData(returned.types[column]);
                     try self.stageRows(.{ .returned = .{ .base = returned.base, .rows = returned.rows } }, returned.count, tys[0..returned.count], out);
