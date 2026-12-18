@@ -24226,7 +24226,15 @@ pub fn Binder(comptime config: types.Config) type {
                             if (!types.same(constraint.name.slice(), name.slice())) continue;
                             // A CHECK named like an inherited one merges into
                             // it and becomes local (MergeWithExistingConstraint).
-                            if (definition.kind != .check or constraint.kind != .check or !constraint.inherited) return error.DuplicateObject;
+                            if (definition.kind != .check or constraint.kind != .check or !constraint.inherited) {
+                                // index_create's relation name comes first for
+                                // an index-backed constraint over another
+                                // index's name (42P07), else 42710.
+                                const indexed = constraint.kind == .unique or constraint.kind == .primary or constraint.kind == .exclusion;
+                                if (indexed and (definition.kind == .unique or definition.kind == .primary or definition.kind == .exclusion))
+                                    return fail(context, error.TableExists).message("relation \"{s}\" already exists", .{name.slice()}).raise();
+                                return fail(context, error.DuplicateObject).message("constraint \"{s}\" for relation \"{s}\" already exists", .{ name.slice(), out.name.slice() }).raise();
+                            }
                             if (!sameExpressionText(constraint.expression.slice(), definition.expression.slice(context.source)))
                                 return fail(context, error.DuplicateObject).message("constraint \"{s}\" for relation \"{s}\" already exists", .{ name.slice(), out.name.slice() }).raise();
                             if (definition.no_inherit) return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with inherited constraint on relation \"{s}\"", .{ name.slice(), out.name.slice() }).raise();
@@ -25898,7 +25906,7 @@ pub fn Binder(comptime config: types.Config) type {
                 for (definitions[0..position]) |*earlier| if (earlier.name) |other| {
                     if (types.same(toName(context, other).slice(), name.slice())) return error.DuplicateObject;
                 };
-                if (definition.kind != .check and definition.kind != .foreign and (types.same(name.slice(), out.name.slice()) or context.catalog.findIn(out.namespace, name.slice(), context.snapshot) != null)) return error.TableExists;
+                if (definition.kind != .check and definition.kind != .foreign and (types.same(name.slice(), out.name.slice()) or context.catalog.findIn(out.namespace, name.slice(), context.snapshot) != null)) return relationExists(context, name.slice(), false);
             };
             var named: [config.table_constraints]S.Constraint = undefined;
             var named_count: usize = 0;
@@ -27203,6 +27211,20 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (element.opclass) |ident| {
                     const class_name = toName(context, ident);
+                    // ResolveOpClass: a built-in class of another access
+                    // method or type (a user class keeps the default rules).
+                    if (column_index) |found| if (!types.same(class_name.slice(), "oid_ops")) {
+                        const key_type = types.typeOfData(columns[found].data_type);
+                        switch (IC.namedClass(.btree, out.strategy == .hash, class_name.slice(), key_type)) {
+                            .class => {},
+                            .mismatch => {
+                                var buffer: [64]u8 = undefined;
+                                return fail(context, error.TypeMismatch).message("operator class \"{s}\" does not accept data type {s}", .{ class_name.slice(), typeNameText(key_type, &buffer) }).raise();
+                            },
+                            .unknown => if (IC.builtinClassName(class_name.slice()))
+                                return fail(context, error.UndefinedObject).message("operator class \"{s}\" does not exist for access method \"{s}\"", .{ class_name.slice(), method }).raise(),
+                        }
+                    };
                     out.opclasses[position] = partitionOpclass(class_name.slice(), out.strategy == .hash, if (column_index) |found| columns[found].data_type else null);
                 }
             }
@@ -27241,8 +27263,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return false;
             const n = context.node(id);
             switch (n.kind) {
-                .aggregate => return failAt(context, error.GroupingError, start).message("aggregate functions are not allowed in partition key expressions", .{}).raise(),
-                .scalar_subquery, .exists_subquery, .in_subquery => return failAt(context, error.UnsupportedStatement, start).message("cannot use subquery in partition key expression", .{}).raise(),
+                .aggregate => return fail(context, error.GroupingError.message("aggregate functions are not allowed in partition key expressions", .{}).raise(),
+                .scalar_subquery, .exists_subquery, .in_subquery => return fail(context, error.UnsupportedStatement.message("cannot use subquery in partition key expression", .{}).raise(),
                 .column => {
                     if (n.qualifier.len == 0 and systemColumn(toName(context, n.name).slice()))
                         return fail(context, error.InvalidObjectDefinition).message("partition key expressions cannot contain system column references", .{}).raise();
@@ -27250,12 +27272,12 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            if (n.window != none) return failAt(context, error.WindowingError, start).message("window functions are not allowed in partition key expressions", .{}).raise();
+            if (n.window != none) return fail(context, error.WindowingError.message("window functions are not allowed in partition key expressions", .{}).raise();
             // A built-in aggregate parses as a call (bound later).
             if (n.kind == .function and n.name.len != 0 and P.builtinAggregateName(toName(context, n.name).slice()))
-                return failAt(context, error.GroupingError, start).message("aggregate functions are not allowed in partition key expressions", .{}).raise();
+                return fail(context, error.GroupingError.message("aggregate functions are not allowed in partition key expressions", .{}).raise();
             if (n.kind == .function and n.name.len != 0 and setReturningName(toName(context, n.name).slice()))
-                return failAt(context, error.UnsupportedStatement, start).message("set-returning functions are not allowed in partition key expressions", .{}).raise();
+                return fail(context, error.UnsupportedStatement.message("set-returning functions are not allowed in partition key expressions", .{}).raise();
             var reads = try partitionExpressionWalk(context, n.a, start);
             reads = (try partitionExpressionWalk(context, n.c, start)) or reads;
             if (listOwner(n.kind)) {

@@ -203,6 +203,14 @@ const default_names = [_]struct { name: []const u8, oid: u32 }{
 
 pub const Named = union(enum) { class: Opclass, mismatch, unknown };
 
+/// Whether `name` is a built-in operator class of any access method (a
+/// user class cannot take one of these names in pg_catalog's place).
+pub fn builtinClassName(name: []const u8) bool {
+    for (opclass_names[1..]) |known| if (types.same(name, known)) return true;
+    for (default_names) |entry| if (types.same(entry.name, name)) return true;
+    return false;
+}
+
 /// A named operator class under a method for key type `ty`.
 pub fn namedClass(method: Method, hash: bool, name: []const u8, ty: types.Type) Named {
     for (opclass_names[1..], 1..) |known, index| {
