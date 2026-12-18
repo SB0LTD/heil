@@ -26412,8 +26412,8 @@ pub fn Binder(comptime config: types.Config) type {
                 @memcpy(out.extras.query.bytes[0..text.len], text);
             }
             for (plans.items[0..plans.len]) |*item| for (item.sources[0..item.source_count]) |*source| {
-                if (source.sequence) |sequence| if (context.temp_namespace != 0) {
-                    if (context.catalog.sequenceNamespace(sequence, context.snapshot) == context.temp_namespace) out.reads_temporary = true;
+                if (source.sequence) |sequence_slot| if (context.temp_namespace != 0) {
+                    if (context.catalog.sequenceNamespace(sequence_slot, context.snapshot) == context.temp_namespace) out.reads_temporary = true;
                 };
                 const table = source.table orelse continue;
                 const oid = context.tables[table].oid;
