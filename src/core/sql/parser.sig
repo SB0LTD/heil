@@ -3057,6 +3057,11 @@ pub fn Parser(comptime config: types.Config) type {
             if (types.same(name, "regprocedure")) return ast.regprocedure_typmod;
             if (types.same(name, "regrole")) return ast.regrole_typmod;
             if (types.same(name, "regtype")) return ast.regtype_typmod;
+            if (types.same(name, "regoper")) return ast.regoper_typmod;
+            if (types.same(name, "regoperator")) return ast.regoperator_typmod;
+            if (types.same(name, "regcollation")) return ast.regcollation_typmod;
+            if (types.same(name, "regconfig")) return ast.regconfig_typmod;
+            if (types.same(name, "regdictionary")) return ast.regdictionary_typmod;
             return null;
         }
 
@@ -3070,9 +3075,20 @@ pub fn Parser(comptime config: types.Config) type {
         fn catalogTypeAhead(self: *Self) Error!bool {
             if (self.mode != .standard or self.tokens.dialect != .postgres) return false;
             if (try self.catalogQualifierAhead()) return true;
+            if (catalogPlainWord(self.source, self.current)) return true;
             if (self.current.kind != .quoted_word) return false;
             const name = self.current.raw(self.source);
             return catalogRegTypmod(name) != null or types.typeByCatalogName(name) != null;
+        }
+
+        /// Catalog types without a keyword of their own, written bare
+        /// (xid, pg_snapshot, txid_snapshot).
+        fn catalogPlainWord(source: []const u8, token: Token) bool {
+            if (token.kind != .word or token.keyword != .none) return false;
+            const raw = token.raw(source);
+            return types.keyword(raw, "xid") or types.keyword(raw, "pg_snapshot") or types.keyword(raw, "txid_snapshot") or
+                types.keyword(raw, "regoper") or types.keyword(raw, "regoperator") or types.keyword(raw, "regcollation") or
+                types.keyword(raw, "regconfig") or types.keyword(raw, "regdictionary");
         }
 
         fn catalogScalarType(self: *Self, name: []const u8) Error!TypeSpec {
@@ -7362,9 +7378,9 @@ pub fn Parser(comptime config: types.Config) type {
                     }
                 }
                 // Typed literal: DATE '...', TIMESTAMP [WITH TIME ZONE] '...', ...
-                if (typeWord(token)) {
+                if (typeWord(token) or (self.mode == .standard and self.tokens.dialect == .postgres and catalogPlainWord(self.source, token))) {
                     const after = try self.peek();
-                    if (after.kind == .string or multiwordType(token, after)) {
+                    if (after.kind == .string or (typeWord(token) and multiwordType(token, after))) {
                         const target = try self.typeName();
                         if (self.current.kind != .string) return error.Syntax;
                         // CHAR 'x' without a length is unrestricted (gram.y
@@ -7603,7 +7619,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const name = identText(self.source, n.name, &buf) orelse continue;
                 if (types.same(name, "generate_series") or types.same(name, "unnest") or types.same(name, "generate_subscripts") or
                     types.same(name, "regexp_matches") or types.same(name, "regexp_split_to_table") or types.same(name, "jsonb_path_query") or
-                    types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null) return true;
+                    types.same(name, "_pg_expandarray") or types.same(name, "aclexplode") or @import("json_sets.sig").lookup(name) != null or
+                    types.same(name, "pg_snapshot_xip") or types.same(name, "txid_snapshot_xip")) return true;
             }
             return false;
         }

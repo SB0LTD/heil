@@ -461,6 +461,18 @@ fn noticeCapacity() !void {
     try check((try frameCount(long, 'C')) == 1);
 }
 
+/// Releasing an advisory lock the session does not hold: false and
+/// PostgreSQL's WARNING naming the lock mode, one per call.
+fn advisoryUnlockWarnings() !void {
+    try fresh();
+    const bytes = try run(0, "SELECT pg_advisory_unlock(1), pg_advisory_unlock_shared(2)");
+    try check((try frameCount(bytes, 'N')) == 2 and (try frameCount(bytes, 'E')) == 0);
+    try check(std.mem.eql(u8, try responseField(bytes, 'N', 'M'), "you don't own a lock of type ExclusiveLock"));
+    try check(std.mem.eql(u8, try responseField(bytes, 'N', 'V'), "WARNING"));
+    const held = try run(0, "SELECT pg_advisory_lock(3), pg_advisory_unlock(3)");
+    try check((try frameCount(held, 'N')) == 0);
+}
+
 /// The report itself: fields cut at UTF-8 boundaries, appends, positions,
 /// a SQLSTATE override and the cleared state.
 fn reportBounds() !void {
@@ -593,6 +605,7 @@ pub fn main(init: std.process.Init) !void {
     try reportBounds();
     try timers();
     try noticeCapacity();
+    try advisoryUnlockWarnings();
     try extendedPositions();
     try otherDialects();
     var summary: [160]u8 = undefined;

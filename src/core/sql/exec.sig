@@ -1012,6 +1012,7 @@ pub fn Exec(comptime config: types.Config) type {
                 if (p.series == .xml_table) return self.xmlTableRows(p, outer);
                 if (p.series == .partition_ancestors) return self.partitionAncestorRows(p, &ctx);
                 if (p.series == .options_to_table) return self.optionRows(p, &ctx);
+                if (p.series == .event_objects) return self.eventObjectRows(p);
                 if (p.series == .text_search) return self.textSearchRows(p, &ctx);
                 if (p.series == .acl_explode) return self.aclRows(p, &ctx);
                 if (p.series == .unnest) return self.unnestRows(p, &ctx);
@@ -1061,7 +1062,7 @@ pub fn Exec(comptime config: types.Config) type {
                         const zero: V.Cell = .{ .interval = .{} };
                         direction = V.compare(&step, &zero);
                     },
-                    .none, .json_table, .partition_ancestors, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set => unreachable,
+                    .none, .json_table, .partition_ancestors, .options_to_table, .text_search, .acl_explode, .unnest, .routine, .subscripts, .set_function, .xml_table, .transition, .json_set, .event_objects => unreachable,
                 }
                 if (direction == 0) return error.InvalidParameterValue;
                 var current = args[0];
@@ -1189,6 +1190,71 @@ pub fn Exec(comptime config: types.Config) type {
                 if (lookup(ptr, name)) |oid| return oid;
                 // aclitemout writes an unknown role as its OID.
                 return @import("std").fmt.parseInt(u32, name, 10) catch error.UndefinedObject;
+            }
+
+            /// pg_event_trigger_dropped_objects / ddl_commands: the rows
+            /// the session's catalog hook reports for the firing command.
+            noinline fn eventObjectRows(self: *Query, p: *const B.Plan) Error!List {
+                var rows: List = .{ .start = @intCast(self.work.ref_low) };
+                const hook = self.session.sequences orelse return error.UnsupportedStatement;
+                const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+                const which: u32 = @intCast(self.pool.nodes[p.function].integer);
+                var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
+                var index: u32 = 0;
+                while (try text_fn(hook.ptr, .event_object, index, which, 0, &buffer)) |length| : (index += 1) {
+                    try self.session.checkpoint();
+                    if (length < 13) return error.UnsupportedStatement;
+                    const bytes = buffer[0..length];
+                    var parts: [7][]const u8 = @splat("");
+                    var split = @import("std").mem.splitScalar(u8, bytes[13..], 0);
+                    for (&parts) |*part| part.* = split.next() orelse "";
+                    const at = try self.cells(p.width);
+                    const cells_out = self.work.cells[at..][0..p.width];
+                    cells_out[0] = .{ .integer = @import("std").mem.readInt(u32, bytes[0..4], .little) };
+                    cells_out[1] = .{ .integer = @import("std").mem.readInt(u32, bytes[4..8], .little) };
+                    cells_out[2] = .{ .integer = @import("std").mem.readInt(i32, bytes[8..12], .little) };
+                    const flags = bytes[12];
+                    const known = parts[0].len != 0;
+                    if (which == 0) {
+                        cells_out[3] = .{ .boolean = flags & 1 != 0 };
+                        cells_out[4] = .{ .boolean = flags & 2 != 0 };
+                        cells_out[5] = .{ .boolean = flags & 4 != 0 };
+                        cells_out[6] = if (known) try E.textCell(parts[0]) else .null_value;
+                        cells_out[7] = if (parts[1].len != 0) try E.textCell(parts[1]) else .null_value;
+                        cells_out[8] = if (parts[2].len != 0) try E.textCell(parts[2]) else .null_value;
+                        cells_out[9] = if (known) try E.textCell(parts[3]) else .null_value;
+                        cells_out[10] = if (known) try textList(parts[4]) else .null_value;
+                        cells_out[11] = if (known) try textList(parts[5]) else .null_value;
+                    } else {
+                        cells_out[3] = try E.textCell(parts[6]);
+                        cells_out[4] = if (known) try E.textCell(parts[0]) else .null_value;
+                        cells_out[5] = if (parts[1].len != 0) try E.textCell(parts[1]) else .null_value;
+                        cells_out[6] = if (known) try E.textCell(parts[3]) else .null_value;
+                        cells_out[7] = .{ .boolean = false };
+                        cells_out[8] = .null_value;
+                    }
+                    if (p.ordinality) cells_out[p.count - 1] = .{ .integer = @as(i64, rows.count) + 1 };
+                    try self.push(&rows, at);
+                }
+                return self.finish(p, rows);
+            }
+
+            /// A text[] of 0x1f-separated elements (empty: no elements).
+            fn textList(list: []const u8) Error!V.Cell {
+                var count: u32 = 0;
+                if (list.len != 0) count = @intCast(@import("std").mem.count(u8, list, "\x1f") + 1);
+                var shape: array_module.Shape = .{ .element = .text, .ndim = if (count == 0) 0 else 1 };
+                shape.dims[0] = count;
+                var out: V.Text = .{};
+                var writer = try V.Arrays.Writer.begin(&out, &shape);
+                if (count != 0) {
+                    var split = @import("std").mem.splitScalar(u8, list, 0x1f);
+                    while (split.next()) |item| {
+                        const element = try E.textCell(item);
+                        try writer.append(&element);
+                    }
+                }
+                return .{ .array = out };
             }
 
             fn optionRows(self: *Query, p: *const B.Plan, ctx: *const E.Context) Error!List {

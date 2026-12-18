@@ -750,6 +750,9 @@ pub fn Routines(comptime config: types.Config) type {
                     if (try cursor.take("trigger")) {
                         if (out.retset) return error.InvalidFunctionDefinition;
                         out.return_oid = routine_catalog.trigger_oid;
+                    } else if (try cursor.take("event_trigger")) {
+                        if (out.retset) return error.InvalidFunctionDefinition;
+                        out.return_oid = routine_catalog.event_trigger_oid;
                     } else if (try cursor.take("void")) {
                         out.return_oid = routine_catalog.void_oid;
                     } else if (try cursor.take("record")) {
@@ -1687,6 +1690,9 @@ pub fn Routines(comptime config: types.Config) type {
             /// FOUND's variable index.
             found: usize = 0,
             row_count: usize = 0,
+            /// An event trigger function's firing state (Database.EventState):
+            /// pg_event_trigger_dropped_objects and its siblings read it.
+            event: ?*const anyopaque = null,
             eframe: E.Frame = undefined,
 
             pub fn evalFrame(self: *Frame) *const E.Frame {

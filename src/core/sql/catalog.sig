@@ -717,6 +717,9 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     simple_template.init, simple_template.lexize,
     int4range_canonical, int8range_canonical, daterange_canonical,
     .{ .oid = 3778, .name = "pg_tablespace_location", .args = &.{26}, .result = 25, .volatility = 's' },
+    // regproc / regprocedure names of two built-ins (regproc.sql).
+    .{ .oid = 1299, .name = "now", .args = &.{}, .result = 1184, .volatility = 's' },
+    .{ .oid = 1705, .name = "abs", .args = &.{1700}, .result = 1700, .source = "numeric_abs" },
     .{ .oid = 2162, .name = "pg_get_function_arguments", .args = &.{26}, .result = 25, .volatility = 's' },
     .{ .oid = 2165, .name = "pg_get_function_result", .args = &.{26}, .result = 25, .volatility = 's' },
     .{ .oid = 2232, .name = "pg_get_function_identity_arguments", .args = &.{26}, .result = 25, .volatility = 's' },
@@ -864,6 +867,7 @@ const pg_class_columns = [_]ViewColumn{
     col("reltoastrelid", .oid), col("relam", .oid), col("relispopulated", .boolean), col("relpartbound", .text),
     col("reltype", .oid), col("relowner", .oid), col("relpages", .int4), col("reltuples", .float4),
     col("relallvisible", .int4), col("relallfrozen", .int4), col("relfrozenxid", .xid), col("relminmxid", .xid),
+    col("relfilenode", .oid),
     col("relacl", types.arrayType(.aclitem).?), col("reloptions", types.arrayType(.text).?),
 };
 pub const pg_class_acl_column = pg_class_columns.len - 2;
@@ -1419,6 +1423,26 @@ pub fn Catalog(comptime config: types.Config) type {
                 return out[0..name.len];
             }
             return null;
+        }
+
+        /// Relation rows visible to `from` and not to `to` (or, with
+        /// `changed`, whose visible version differs): a command's dropped
+        /// or written relations. Schemas are kind 'n' with their OID as
+        /// the slot.
+        pub fn relationDiff(self: *const Self, from: storage.Snapshot, to: storage.Snapshot, changed: bool, out: *[relation_rows]Found) usize {
+            const relations = self.relationConst(.relations);
+            var row_scratch: SC.VersionRowScratch = undefined;
+            var count: usize = 0;
+            for (0..relations.row_high) |row| {
+                const version = SC.visibleAt(relations, row, from) orelse continue;
+                const other = SC.visibleAt(relations, row, to);
+                if (other != null and !(changed and other.? != version)) continue;
+                const cells = SC.borrowVersionRow(relations, version, &row_scratch);
+                const kind = cells[2].text.bytes[0];
+                out[count] = .{ .kind = kind, .slot = @intCast(if (kind == 'n') cells[0].integer else cells[4].integer) };
+                count += 1;
+            }
+            return count;
         }
 
         /// Every user schema visible to `snap`, in catalog row order.
