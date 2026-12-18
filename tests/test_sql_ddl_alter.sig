@@ -582,6 +582,102 @@ fn dropColumnCascade() !void {
     try run("ALTER TABLE w DROP COLUMN b CASCADE");
     try expect(drop_probes[0], "f;g;p;t;va;w;wv2");
     try sameState(&.{ drop_probes[0], "SELECT * FROM g", "SELECT * FROM f", "SELECT conname FROM pg_constraint WHERE conrelid = 'f'::regclass ORDER BY 1" });
+    // The last column may go: a zero-column table keeps its rows.
+    try run("CREATE TABLE z(a INT)");
+    try run("INSERT INTO z VALUES (1), (2)");
+    try run("ALTER TABLE z DROP COLUMN a");
+    try expect("SELECT count(*) FROM z", "2");
+    try run("ALTER TABLE z ADD COLUMN b INT");
+    try expect("SELECT count(*) FROM z WHERE b IS NULL", "2");
+}
+
+// ---- partitioned index hierarchy (round 7) ----------------------------------
+
+const index_tree = "SELECT inhrelid::regclass::text, inhparent::regclass::text FROM pg_inherits WHERE inhparent <> 'ip'::regclass ORDER BY 1";
+
+fn partitionedIndexes() !void {
+    reset();
+    try run("CREATE TABLE ip(a INT, b INT) PARTITION BY RANGE (a)");
+    try run("CREATE TABLE ip1 PARTITION OF ip FOR VALUES FROM (0) TO (10)");
+    try run("CREATE INDEX ON ip (a)");
+    try expect(index_tree, "ip1_a_idx|ip_a_idx");
+    try expect("SELECT relhassubclass FROM pg_class WHERE relname IN ('ip', 'ip_a_idx', 'ip1_a_idx') ORDER BY relname COLLATE \"C\"", "t;f;t");
+    try expect("SELECT indexdef FROM pg_indexes WHERE indexname = 'ip_a_idx'", "CREATE INDEX ip_a_idx ON ONLY public.ip USING btree (a)");
+    // ON ONLY: invalid until every partition's index is attached.
+    try run("CREATE INDEX ip_b ON ONLY ip (b)");
+    try expect("SELECT indisvalid FROM pg_index WHERE indexrelid = 'ip_b'::regclass", "f");
+    try run("CREATE INDEX ip1_b ON ip1 (b)");
+    try run("CREATE INDEX ip1_c ON ip1 (b) WHERE b > 1");
+    try rejectsSaying("ALTER INDEX ip_b ATTACH PARTITION ip1_c", error.InvalidObjectDefinition, "cannot attach index \"ip1_c\" as a partition of index \"ip_b\"", "The index definitions do not match.", index_tree, "ip1_a_idx|ip_a_idx");
+    try rejectsSaying("ALTER INDEX ip_b ATTACH PARTITION ip", error.WrongObjectType, "\"ip\" is not an index", null, index_tree, "ip1_a_idx|ip_a_idx");
+    try run("ALTER INDEX ip_b ATTACH PARTITION ip1_b");
+    try run("ALTER INDEX ip_b ATTACH PARTITION ip1_b");
+    try expect("SELECT indisvalid FROM pg_index WHERE indexrelid = 'ip_b'::regclass", "t");
+    try rejectsSaying("ALTER INDEX ip_a_idx ATTACH PARTITION ip1_b", error.ObjectNotInPrerequisiteState, "cannot attach index \"ip1_b\" as a partition of index \"ip_a_idx\"", "Another index is already attached for partition \"ip1\".", index_tree, "ip1_a_idx|ip_a_idx;ip1_b|ip_b");
+    try rejectsSaying("DROP INDEX ip1_b", error.DependentObjects, "cannot drop index ip1_b because index ip_b requires it", "You can drop index ip_b instead.", index_tree, "ip1_a_idx|ip_a_idx;ip1_b|ip_b");
+    // An attached table gets the indexes it lacks.
+    try run("CREATE TABLE ip2(a INT, b INT)");
+    try run("ALTER TABLE ip ATTACH PARTITION ip2 FOR VALUES FROM (10) TO (20)");
+    try expect(index_tree, "ip1_a_idx|ip_a_idx;ip1_b|ip_b;ip2_a_idx|ip_a_idx;ip2_b_idx|ip_b");
+    // A partitioned index takes its attached indexes with it.
+    try run("DROP INDEX ip_b");
+    try expect("SELECT relname FROM pg_class WHERE relname LIKE 'ip%' ORDER BY relname COLLATE \"C\"", "ip;ip1;ip1_a_idx;ip1_c;ip2;ip2_a_idx;ip_a_idx");
+    try run("ALTER TABLE ip DETACH PARTITION ip2");
+    try expect(index_tree, "ip1_a_idx|ip_a_idx");
+    try sameState(&.{ index_tree, "SELECT relname FROM pg_class WHERE relname LIKE 'ip%' ORDER BY relname COLLATE \"C\"" });
+}
+
+// ---- several actions with identity / PRIMARY KEY in a family (round 7) -------
+
+fn multiActionKeys() !void {
+    reset();
+    try run("CREATE TABLE ma(f1 int)");
+    try run("ALTER TABLE ma ADD COLUMN f2 int NOT NULL, ALTER COLUMN f2 ADD GENERATED ALWAYS AS IDENTITY");
+    try run("ALTER TABLE ma ADD COLUMN f4 int");
+    try run("ALTER TABLE ma ALTER COLUMN f4 SET NOT NULL, ALTER COLUMN f4 ADD GENERATED ALWAYS AS IDENTITY, ALTER COLUMN f4 SET DATA TYPE bigint");
+    try run("INSERT INTO ma(f1) VALUES (0), (1)");
+    try expect("SELECT f1, f2, f4 FROM ma ORDER BY f1", "0|1|1;1|2|2");
+    try expect("SELECT format_type(s.seqtypid, NULL) FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid WHERE c.relname = 'ma_f4_seq'", "bigint");
+    // A parent's key: its children's key columns become NOT NULL.
+    try run("CREATE TABLE pk_parent(a int, b int)");
+    try run("CREATE TABLE pk_child() INHERITS (pk_parent)");
+    try run("INSERT INTO pk_parent VALUES (1, 1)");
+    try run("ALTER TABLE pk_parent ADD PRIMARY KEY (b)");
+    try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'pk_parent'::regclass AND attname = 'b'", "t");
+    try expect("SELECT attnotnull FROM pg_attribute WHERE attrelid = 'pk_child'::regclass AND attname = 'b'", "t");
+    try rejects("INSERT INTO pk_parent VALUES (2, 1)", error.PrimaryKeyViolation, "SELECT count(*) FROM pk_parent", "1");
+    try sameState(&.{ "SELECT f1, f2, f4 FROM ma ORDER BY f1", "SELECT * FROM pk_parent ORDER BY b" });
+}
+
+// ---- CREATE TABLE odds and ends (round 7) ------------------------------------
+
+fn createTableOdds() !void {
+    reset();
+    try run("CREATE TABLE l1(a int DEFAULT 1, b text)");
+    try run("CREATE TABLE l2(c int, d int)");
+    try run("CREATE TABLE l12(x int, LIKE l1 INCLUDING DEFAULTS, y int, LIKE l2)");
+    try expect("SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'l12'::regclass AND attnum > 0", "x,a,b,y,c,d");
+    try run("INSERT INTO l12(x) VALUES (0)");
+    try expect("SELECT a FROM l12", "1");
+    try run("CREATE SEQUENCE lseq");
+    try rejectsSaying("CREATE TABLE l3(LIKE lseq)", error.WrongObjectType, "relation \"lseq\" is invalid in LIKE clause", "This operation is not supported for sequences.", "SELECT count(*) FROM pg_class WHERE relname = 'l3'", "0");
+    try rejectsSaying("CREATE TABLE l3(i int UNIQUE NOT ENFORCED)", error.Syntax, "misplaced NOT ENFORCED clause", null, "SELECT count(*) FROM pg_class WHERE relname = 'l3'", "0");
+    // Generated columns through inheritance (MergeAttributes).
+    try run("CREATE TABLE gp(a int, b int GENERATED ALWAYS AS (a * 2) STORED)");
+    try run("CREATE TABLE gn(a int, b int)");
+    try rejectsSaying("CREATE TABLE gc(b int GENERATED ALWAYS AS (a * 3) STORED) INHERITS (gn)", error.InvalidColumnDefinition, "child column \"b\" specifies generation expression", "A child table column cannot be generated unless its parent column is.", "SELECT count(*) FROM pg_class WHERE relname = 'gc'", "0");
+    try rejectsSaying("CREATE TABLE gc(b int DEFAULT 10) INHERITS (gp)", error.InvalidColumnDefinition, "column \"b\" inherits from generated column but specifies default", null, "SELECT count(*) FROM pg_class WHERE relname = 'gc'", "0");
+    try rejectsSaying("CREATE TABLE gc(b int GENERATED ALWAYS AS (a * 3) VIRTUAL) INHERITS (gp)", error.InvalidColumnDefinition, "column \"b\" inherits from generated column of different kind", "Parent column is STORED, child column is VIRTUAL.", "SELECT count(*) FROM pg_class WHERE relname = 'gc'", "0");
+    try rejectsSaying("CREATE TABLE gc() INHERITS (gp, gn)", error.TypeMismatch, "inherited column \"b\" has a generation conflict", null, "SELECT count(*) FROM pg_class WHERE relname = 'gc'", "0");
+    try run("CREATE TABLE gc(b int GENERATED ALWAYS AS (a * 3) STORED) INHERITS (gp)");
+    try run("INSERT INTO gc(a) VALUES (5)");
+    try expect("SELECT b FROM gc", "15");
+    try run("CREATE TABLE gx(a int, b int)");
+    try rejectsSaying("ALTER TABLE gx INHERIT gp", error.TypeMismatch, "column \"b\" in child table must be a generated column", null, "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'gx'::regclass", "0");
+    // A constraint's index goes with its constraint.
+    try run("CREATE TABLE ux(a int CONSTRAINT ux_a_key UNIQUE)");
+    try rejectsSaying("DROP INDEX ux_a_key", error.DependentObjects, "cannot drop index ux_a_key because constraint ux_a_key on table ux requires it", "You can drop constraint ux_a_key on table ux instead.", "SELECT count(*) FROM pg_constraint WHERE conname = 'ux_a_key'", "1");
+    try sameState(&.{ "SELECT * FROM l12", "SELECT a, b FROM gc" });
 }
 
 // ---- column options and constraint timing ------------------------------------
@@ -1229,6 +1325,9 @@ pub fn main() !void {
     try alterTypeTransactions();
     try craftedRewrites();
     try dropColumnCascade();
+    try partitionedIndexes();
+    try multiActionKeys();
+    try createTableOdds();
     try columnOptionsAndTiming();
     try schemaElements();
     try constraintsAndCollations();

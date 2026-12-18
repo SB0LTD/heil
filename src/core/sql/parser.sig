@@ -1331,6 +1331,15 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.advance();
                     var out: Ast.AlterTable = .{ .if_exists = try self.ifExists(), .index = true };
                     out.table = try self.qualifiedName();
+                    // ALTER INDEX name ATTACH PARTITION index (round 7).
+                    if (try self.takeRaw("attach")) {
+                        if (!try self.takeRaw("partition")) return error.Syntax;
+                        const child = try self.qualifiedName();
+                        try self.pushAction(&out, .{ .attach_partition = .{ .table = child } });
+                        try self.finish();
+                        dest.* = .{ .alter_table = out };
+                        return;
+                    }
                     if (!try self.takeRaw("rename")) return error.UnsupportedStatement;
                     try self.expectWord("TO");
                     try self.pushAction(&out, .{ .rename_table = try self.identifier() });
@@ -4575,6 +4584,10 @@ pub fn Parser(comptime config: types.Config) type {
                     if (saw_nullable and column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
                     saw_nullable = true;
                     try self.advance();
+                } else if (self.mode == .standard and self.isWord("NOT") and wordIs(self.source, try self.peek(), "enforced")) {
+                    // NOT ENFORCED after a constraint that cannot take it
+                    // (transformConstraintAttrs).
+                    return self.syntaxMessage(at, "misplaced NOT ENFORCED clause", .{});
                 } else if (try self.takeWord("NOT")) {
                     try self.expectWord("NULL");
                     if (saw_nullable and !column.not_null) return self.syntaxMessage(at, "conflicting NULL/NOT NULL declarations for column \"{s}\" of table \"{s}\"", .{ column_name, table_name });
@@ -4731,7 +4744,7 @@ pub fn Parser(comptime config: types.Config) type {
             while (!empty) {
                 if (self.mode == .standard and self.isWord("LIKE")) {
                     try self.advance();
-                    if (out.like != null) return error.UnsupportedStatement;
+                    if (out.like_more != null) return error.UnsupportedStatement;
                     var like: Ast.Like = .{ .table = try self.qualifiedName(), .position = out.columns.len };
                     while (self.rawWord("including") or self.rawWord("excluding")) {
                         const including = try self.takeRaw("including");
@@ -4759,7 +4772,7 @@ pub fn Parser(comptime config: types.Config) type {
                         if (generated) like.generated = including;
                         if (comments) like.comments = including;
                     }
-                    out.like = like;
+                    if (out.like != null) out.like_more = like else out.like = like;
                     if (!try self.takeSymbol(.comma)) break;
                     continue;
                 }
