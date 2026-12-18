@@ -2860,7 +2860,7 @@ pub fn Rows(comptime config: types.Config) type {
                         try self.add(&.{
                             int(o.oid), .null_value, try self.catalogName(), try self.text(o.name.slice()), try self.catalogName(), try self.text(wrapper),
                             if (o.flags & CO.server_type != 0) try self.text(o.usingText()) else .null_value,
-                            if (o.flags & CO.server_version != 0) try self.text(o.checkText()) else .null_value,
+                            if (o.flags & CO.server_version != 0) try self.text(o.serverVersionText()) else .null_value,
                             try self.text(self.roleName(o.owner)),
                         });
                     }
@@ -2876,7 +2876,7 @@ pub fn Rows(comptime config: types.Config) type {
                         try self.add(&.{
                             try self.catalogName(), try self.text(o.name.slice()), try self.catalogName(), try self.text(wrapper),
                             if (o.flags & CO.server_type != 0) try self.text(o.usingText()) else .null_value,
-                            if (o.flags & CO.server_version != 0) try self.text(o.checkText()) else .null_value,
+                            if (o.flags & CO.server_version != 0) try self.text(o.serverVersionText()) else .null_value,
                             try self.text(self.roleName(o.owner)),
                         });
                     }

@@ -1535,11 +1535,43 @@ fn foreignAndPublications() !void {
     try rejects("CREATE FOREIGN DATA WRAPPER tdd_fdw", error.DuplicateObject, servers, "tdd_server;typed");
     try rejects("CREATE SERVER tdd_server FOREIGN DATA WRAPPER tdd_fdw", error.DuplicateObject, servers, "tdd_server;typed");
     try rejects("CREATE SERVER s FOREIGN DATA WRAPPER nosuch", error.UndefinedObject, servers, "tdd_server;typed");
-    try rejects("CREATE SERVER s FOREIGN DATA WRAPPER tdd_fdw OPTIONS (host 'x')", error.UnsupportedStatement, servers, "tdd_server;typed");
-    try rejects("CREATE FOREIGN DATA WRAPPER f HANDLER h", error.UnsupportedStatement, servers, "tdd_server;typed");
+    try rejects("CREATE FOREIGN DATA WRAPPER f HANDLER h", error.UndefinedFunction, servers, "tdd_server;typed");
+    try rejects("CREATE FOREIGN DATA WRAPPER f VALIDATOR bar", error.UndefinedFunction, servers, "tdd_server;typed");
     try rejects("CREATE FOREIGN TABLE ft (id INT) SERVER tdd_server", error.UnsupportedStatement, servers, "tdd_server;typed");
-    try rejects("CREATE USER MAPPING FOR ramsql SERVER tdd_server", error.UnsupportedStatement, servers, "tdd_server;typed");
     try rejects("DROP FOREIGN DATA WRAPPER tdd_fdw", error.DependentObjects, servers, "tdd_server;typed");
+    // Options (round 6): stored in order, checked by
+    // postgresql_fdw_validator, changed by ALTER ... OPTIONS.
+    // The validator allows no wrapper options (42601, "There are no
+    // valid options in this context.").
+    try rejects("CREATE FOREIGN DATA WRAPPER pg_fdw VALIDATOR postgresql_fdw_validator OPTIONS (a '1')", error.Syntax, servers, "tdd_server;typed");
+    try run("CREATE FOREIGN DATA WRAPPER pg_fdw VALIDATOR postgresql_fdw_validator");
+    try rejects("CREATE SERVER s FOREIGN DATA WRAPPER pg_fdw OPTIONS (hots 'x')", error.Syntax, servers, "tdd_server;typed");
+    try rejects("CREATE SERVER s FOREIGN DATA WRAPPER pg_fdw OPTIONS (host 'x', host 'y')", error.DuplicateObject, servers, "tdd_server;typed");
+    try run("CREATE SERVER opt_server VERSION '1' FOREIGN DATA WRAPPER pg_fdw OPTIONS (host 'x', dbname 'd')");
+    try run("ALTER SERVER opt_server VERSION '2' OPTIONS (SET host 'y', DROP dbname, ADD port '5432')");
+    try expect("SELECT srvversion, srvoptions FROM pg_foreign_server WHERE srvname = 'opt_server'", "2|{host=y,port=5432}");
+    try rejects("ALTER SERVER opt_server OPTIONS (DROP nosuch)", error.UndefinedObject, servers, "opt_server;tdd_server;typed");
+    try run("ALTER FOREIGN DATA WRAPPER tdd_fdw OPTIONS (b '2')");
+    try run("ALTER FOREIGN DATA WRAPPER tdd_fdw RENAME TO tdd_fdw2");
+    try run("ALTER FOREIGN DATA WRAPPER tdd_fdw2 RENAME TO tdd_fdw");
+    try run("ALTER SERVER typed RENAME TO typed2");
+    try run("ALTER SERVER typed2 RENAME TO typed");
+    try expect("SELECT fdwname, fdwvalidator, fdwoptions FROM pg_foreign_data_wrapper ORDER BY oid", "tdd_fdw|0|{b=2};plain_fdw|0|NULL;pg_fdw|2316|NULL");
+    try run("CREATE USER MAPPING FOR ramsql SERVER opt_server OPTIONS (user 'u')");
+    try run("CREATE USER MAPPING IF NOT EXISTS FOR ramsql SERVER opt_server");
+    // host is a server option: not valid for a user mapping.
+    try rejects("CREATE USER MAPPING FOR PUBLIC SERVER opt_server OPTIONS (host 'x')", error.Syntax, servers, "opt_server;tdd_server;typed");
+    try run("CREATE USER MAPPING FOR PUBLIC SERVER opt_server");
+    try rejects("CREATE USER MAPPING FOR ramsql SERVER opt_server", error.DuplicateObject, servers, "opt_server;tdd_server;typed");
+    try run("ALTER USER MAPPING FOR ramsql SERVER opt_server OPTIONS (SET user 'v', ADD password 'p')");
+    try expect("SELECT umuser, umoptions FROM pg_user_mapping ORDER BY umuser DESC", "10|{user=v,password=p};0|NULL");
+    try sameState();
+    try rejects("DROP SERVER opt_server", error.DependentObjects, servers, "opt_server;tdd_server;typed");
+    try run("DROP USER MAPPING FOR PUBLIC SERVER opt_server");
+    try run("DROP USER MAPPING IF EXISTS FOR PUBLIC SERVER opt_server");
+    try run("DROP FOREIGN DATA WRAPPER pg_fdw CASCADE");
+    try expect("SELECT COUNT(*) FROM pg_user_mapping", "0");
+    try sameState();
     try rejects("DROP SERVER nosuch", error.UndefinedObject, servers, "tdd_server;typed");
     // Wrappers need a superuser; servers need USAGE on the wrapper.
     try run("CREATE ROLE outsider");
