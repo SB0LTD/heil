@@ -8854,7 +8854,9 @@ pub fn Parser(comptime config: types.Config) type {
                         const query_index = try self.query();
                         try self.expectSymbol(.rparen);
                         self.pool.complex = true;
-                        const sublink = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index });
+                        // Located at its "(" (the SubLink's location), one past
+                        // the offset as an operator's.
+                        const sublink = try self.pool.add(.{ .kind = .scalar_subquery, .integer = query_index, .text = .{ .start = @intCast(token.start + 1), .end = 0, .len = 0 } });
                         // `(SELECT ...)[i]` / `(SELECT ...).f` (select_with_parens
                         // indirection).
                         if (self.isSymbol(.lbracket) or self.isSymbol(.dot)) return self.fieldTail(try self.subscriptTail(sublink));

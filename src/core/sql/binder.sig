@@ -5540,6 +5540,8 @@ pub fn Binder(comptime config: types.Config) type {
                 .unary=>if(frameStart(context,n.a)) |start| start-|1 else null,
                 // An operator expression is located at its operator.
                 .binary=>if(n.text.start!=0 and n.text.end==0) n.text.start-1 else null,
+                // A sub-select is located at its "(".
+                .scalar_subquery=>if(n.text.start!=0 and n.text.end==0) n.text.start-1 else null,
                 else=>null,
             };
         }
@@ -17044,8 +17046,17 @@ pub fn Binder(comptime config: types.Config) type {
                 plans.ctes[id].nested_first = @intCast(nested_first);
                 plans.ctes[id].nested_end = @intCast(plans.cte_len);
                 // parseCheckAggregates: no aggregate in the recursive term.
-                if (plans.ctes[id].term_references != 0 and plans.items[right].agg_count != 0)
-                    return fail(context, error.InvalidRecursion).message("aggregate functions are not allowed in a recursive query's recursive term", .{}).raise();
+                if (plans.ctes[id].term_references != 0 and plans.items[right].agg_count != 0) {
+                    // At the first aggregate call of the term's target list.
+                    const grouped = &plans.items[right];
+                    var at: ?usize = null;
+                    for (grouped.targets[0..grouped.width]) |target| {
+                        at = groupedAggregateStart(context, grouped, target);
+                        if (at != null) break;
+                    }
+                    const builder = if (at) |start| failAt(context, error.InvalidRecursion, start) else fail(context, error.InvalidRecursion);
+                    return builder.message("aggregate functions are not allowed in a recursive query's recursive term", .{}).raise();
+                }
                 plans.ctes[id].extras_pending = false;
                 const r = &plans.items[right];
                 if (r.count != p.count) return error.Syntax;
@@ -17151,6 +17162,24 @@ pub fn Binder(comptime config: types.Config) type {
             plans.ctes[id].plan = plan_id;
             plans.ctes[id].dml = @intCast(k);
             plans.ctes[id].returning = returning.count != 0;
+        }
+
+        /// Where the first aggregate call of a grouped plan's expression
+        /// `id` starts (groupify turned it into a grouped column that keeps
+        /// the call's name), or null.
+        fn groupedAggregateStart(context: *const Context, p: *const Plan, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            if (n.kind == .column and n.relation == group_relation and n.column >= p.key_count and n.name.len != 0) return identStart(n.name);
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery) return null;
+            if (groupedAggregateStart(context, p, n.a)) |found| return found;
+            if (groupedAggregateStart(context, p, n.c)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (groupedAggregateStart(context, p, item)) |found| return found;
+                return null;
+            }
+            return groupedAggregateStart(context, p, n.b);
         }
 
         /// checkWellFormedRecursion's clause checks on a recursive UNION
