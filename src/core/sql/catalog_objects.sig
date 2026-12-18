@@ -192,11 +192,6 @@ pub const Kind = enum(u8) { role = 1, member = 2, acl = 3, relation = 4, policy 
     /// A user mapping (pg_user_mapping row): oid, server (`target`), user
     /// (`grantee`, 0 PUBLIC), umoptions in text (`name=value` entries).
     user_mapping = 140,
-    /// A subscription (pg_subscription row): name, owner, `flags` its
-    /// booleans and streaming / two-phase characters (subscription_*),
-    /// text its conninfo, slot name, synchronous_commit, origin and
-    /// publications (Subscription.decode).
-    subscription = 141,
     _ };
 
 pub fn encodeMember(words: []const u32, out: []u8) usize {

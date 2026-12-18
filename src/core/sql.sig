@@ -20326,12 +20326,13 @@ pub fn Database(comptime config: Config) type {
             };
         }
 
-        fn foreignKind(kind: CO.AlterForeignKind) CO.Kind {
+        /// The catalog kind (subscriptions have no rows yet: null).
+        fn foreignKind(kind: CO.AlterForeignKind) ?CO.Kind {
             return switch (kind) {
                 .fdw => .fdw,
                 .server => .server,
                 .publication => .publication,
-                .subscription => .subscription,
+                .subscription => null,
             };
         }
 
@@ -20346,7 +20347,7 @@ pub fn Database(comptime config: Config) type {
         /// Alter*Owner_internal checks) and the wrapper's and server's own
         /// changes (AlterForeignDataWrapper, AlterForeignServer).
         noinline fn alterForeign(self: *Self, slot: u16, source: []const u8, spec: *const CO.AlterForeign, snap: Snapshot) Error!void {
-            const kind = foreignKind(spec.kind);
+            const kind = foreignKind(spec.kind) orelse return error.UnsupportedStatement;
             const noun = foreignNoun(spec.kind);
             const name = objectName(source, spec.name);
             var latest = snap;
