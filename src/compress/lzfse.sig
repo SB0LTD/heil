@@ -575,9 +575,10 @@ fn decodeLzfseBlock(
 
     // ── Literals: 4 interleaved FSE states, 4 symbols per refill.
     {
-        // The literal stream may start reading inside the block header when
-        // the payload is tiny; that is what the reference decoder does too.
-        const in = try inInit(src, block, lit_end, h.literal_bits);
+        // Like the reference, both bit readers are bounded by the start of
+        // the stream, not of their payload: with a tiny or unpadded payload
+        // the final refills read (and never consume) bytes before it.
+        const in = try inInit(src, 0, lit_end, h.literal_bits);
         var acc = in.accum;
         var nb = in.nbits;
         var p = in.p;
@@ -590,7 +591,7 @@ fn decodeLzfseBlock(
         var i: usize = 0;
         const n: usize = h.n_literals;
         while (i < n) : (i += 4) {
-            try inFlush(sp, block, &acc, &nb, &p);
+            try inFlush(sp, 0, &acc, &nb, &p);
             out[i + 0] = decodeLiteral(&s0, t, &acc, &nb);
             out[i + 1] = decodeLiteral(&s1, t, &acc, &nb);
             out[i + 2] = decodeLiteral(&s2, t, &acc, &nb);
@@ -616,7 +617,7 @@ fn decodeLzfseBlock(
     const d = dst.ptr;
     var left: u32 = h.n_matches;
     while (left > 0) : (left -= 1) {
-        try inFlush(sp, lmd_start, &acc, &nb, &p);
+        try inFlush(sp, 0, &acc, &nb, &p);
         const l: usize = decodeValue(&ls, &sc.l_table, &acc, &nb);
         const m: usize = decodeValue(&ms, &sc.m_table, &acc, &nb);
         const new_d: usize = decodeValue(&ds, &sc.d_table, &acc, &nb);
@@ -1274,6 +1275,35 @@ test "lzfse: bvx1 (uncompressed-header) blocks decode" {
     // A v1 header with an out-of-range state is corrupt.
     lzvn.store2(t_enc[0..].ptr + 44, L_STATES);
     try T.expect(if (decode(&t_out, t_enc[0..q], &t_dscratch)) |_| false else |e| e == error.Corrupt);
+}
+
+test "lzfse: LMD payload without the encoder's 8-byte pad decodes" {
+    // Apple's reference encoder pads the L/M/D payload with 8 leading zero
+    // bytes; other producers need not. Strip the pad from every block of a
+    // multi-block stream: the readers must then refill from the bytes before
+    // the payload (the literal payload) without failing.
+    const v2 = @embedFile("testdata/lines.lzfse");
+    var si: usize = 0;
+    var q: usize = 0;
+    while (load4(v2.ptr + si) == MAGIC_V2) {
+        var h: Header = .{};
+        const hs = try parseV2(v2[si..], &h);
+        const lit_n = h.n_literal_payload_bytes;
+        const lmd_n = h.n_lmd_payload_bytes;
+        for (v2[si + hs + lit_n ..][0..8]) |b| try T.expect(b == 0);
+        @memcpy(t_enc[q..][0 .. hs + lit_n], v2[si..][0 .. hs + lit_n]);
+        const v1_field = load8(v2.ptr + si + 16);
+        const mask: u64 = ((@as(u64, 1) << 20) - 1) << 40;
+        store8(t_enc[q..].ptr + 16, (v1_field & ~mask) | (@as(u64, lmd_n - 8) << 40));
+        @memcpy(t_enc[q + hs + lit_n ..][0 .. lmd_n - 8], v2[si + hs + lit_n + 8 ..][0 .. lmd_n - 8]);
+        q += hs + lit_n + lmd_n - 8;
+        si += hs + lit_n + lmd_n;
+    }
+    @memcpy(t_enc[q..][0..4], "bvx$");
+    q += 4;
+    const n_ref = try decode(&t_in, v2, &t_dscratch);
+    const n = try decode(&t_out, t_enc[0..q], &t_dscratch);
+    try T.expect(n == n_ref and T.eqlBytes(t_out[0..n], t_in[0..n_ref]));
 }
 
 test "lzfse: errors are exact" {
