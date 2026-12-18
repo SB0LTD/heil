@@ -256,6 +256,14 @@ const internal_routines = [_]Internal{
     .{ .symbol = "numeric_ceil", .body = "SELECT ceil($1)" },   .{ .symbol = "dceil", .body = "SELECT ceil($1)" },
     .{ .symbol = "numeric_floor", .body = "SELECT floor($1)" }, .{ .symbol = "dfloor", .body = "SELECT floor($1)" },
     .{ .symbol = "drandom", .body = "SELECT random()" },
+    // float.c / numeric.c transcendental functions (round 7, psqlmisc lane:
+    // psql's \df+ test declares LANGUAGE internal AS 'dsin').
+    .{ .symbol = "dsin", .body = "SELECT sin($1)" },          .{ .symbol = "dcos", .body = "SELECT cos($1)" },
+    .{ .symbol = "dtan", .body = "SELECT tan($1)" },          .{ .symbol = "dasin", .body = "SELECT asin($1)" },
+    .{ .symbol = "dacos", .body = "SELECT acos($1)" },        .{ .symbol = "datan", .body = "SELECT atan($1)" },
+    .{ .symbol = "dexp", .body = "SELECT exp($1)" },          .{ .symbol = "numeric_exp", .body = "SELECT exp($1)" },
+    .{ .symbol = "dlog1", .body = "SELECT ln($1)" },          .{ .symbol = "numeric_ln", .body = "SELECT ln($1)" },
+    .{ .symbol = "dlog10", .body = "SELECT log($1)" },        .{ .symbol = "dcbrt", .body = "SELECT cbrt($1)" },
     .{ .symbol = "i4tod", .body = "SELECT $1::float8" },        .{ .symbol = "int4_numeric", .body = "SELECT $1::numeric" },
     .{ .symbol = "int4_bool", .body = "SELECT $1::boolean" },   .{ .symbol = "bool_int4", .body = "SELECT $1::int4" },
     .{ .symbol = "text_name", .body = "SELECT $1::name" },      .{ .symbol = "name_text", .body = "SELECT $1::text" },

@@ -5461,10 +5461,12 @@ const ParameterFormats = struct {
 };
 
 /// Statements Parse and Describe leave to the session commands' own path
-/// (no parse analysis of parameters).
+/// (no parse analysis of parameters). An empty statement has none to
+/// analyse: exec_parse_message and exec_describe_statement_message accept
+/// it even in an aborted transaction (NoData; psql's \gdesc after `;`).
 fn utilityStatement(source: []const u8) bool {
     const command = trim(source);
-    return word(command, "begin") or word(command, "commit") or word(command, "rollback") or word(command, "end") or
+    return command.len == 0 or word(command, "begin") or word(command, "commit") or word(command, "rollback") or word(command, "end") or
         word(command, "abort") or word(command, "deallocate") or word(command, "start") or word(command, "copy");
 }
 /// `$n`: a dollar-quoted string (`$$x$$`, `$q$x$q$`) is not a parameter.

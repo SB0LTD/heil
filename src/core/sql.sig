@@ -47505,7 +47505,12 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             var top: P.Parsed = undefined;
-            try P.parseTopInto(source, self.workspace.pool(), .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top);
+            P.parseTopInto(source, self.workspace.pool(), .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top) catch |err| {
+                // A Parse message's syntax error is worded as a simple
+                // query's (raw_parser: "at end of input", its position).
+                if (err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode)) self.syntaxFailure(source);
+                return err;
+            };
             const parsed = &top.command;
             var snap: Snapshot = .{ .csn = self.csn };
             if (slot) |owner| if (self.active(owner)) {
