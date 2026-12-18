@@ -1980,7 +1980,7 @@ pub fn Routines(comptime config: types.Config) type {
                         if (cursor.current.kind == .string) {
                             var buffer: [64]u8 = undefined;
                             const len = try cursor.string(&buffer);
-                            if (types.same(buffer[0..len], "any")) {
+                            if (types.keyword(buffer[0..len], "any")) {
                                 out.basetype = .{ .oid = any_oid };
                             } else return error.UnsupportedStatement;
                         } else out.basetype = try aggregateType(cursor, pool);
