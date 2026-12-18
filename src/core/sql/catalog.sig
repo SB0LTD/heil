@@ -93,7 +93,9 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     // lane round 5).
     pg_ts_config_map,
     // User mappings (round 6, catalog lane).
-    pg_user_mapping };
+    pg_user_mapping,
+    // system_views.sql's pg_sequences (round 7).
+    pg_sequences };
 
 /// The server_version the PostgreSQL wire reports (src/db/store.sig) and
 /// version()'s text: PostgreSQL's format with this build's target.
@@ -1210,6 +1212,7 @@ const pg_publication_rel_columns = [_]ViewColumn{
 const pg_publication_namespace_columns = [_]ViewColumn{ col("oid", .oid), col("pnpubid", .oid), col("pnnspid", .oid) };
 const pg_extension_columns = [_]ViewColumn{ col("oid", .oid), col("extname", .name), col("extowner", .oid), col("extnamespace", .oid), col("extrelocatable", .boolean), col("extversion", .text), col("extconfig", oid_array), col("extcondition", text_array) };
 const pg_available_extensions_columns = [_]ViewColumn{ col("name", .name), col("default_version", .text), col("installed_version", .text), col("comment", .text) };
+const pg_sequences_columns = [_]ViewColumn{ col("schemaname", .name), col("sequencename", .name), col("sequenceowner", .name), col("data_type", .regtype), col("start_value", .int8), col("min_value", .int8), col("max_value", .int8), col("increment_by", .int8), col("cycle", .boolean), col("cache_size", .int8), col("last_value", .int8) };
 const pg_tables_columns = [_]ViewColumn{ col("schemaname", .name), col("tablename", .name), col("tableowner", .name), col("tablespace", .name), col("hasindexes", .boolean), col("hasrules", .boolean), col("hastriggers", .boolean), col("rowsecurity", .boolean) };
 
 // Monitoring views (B12 wave 7, ddl-compat): PostgreSQL 18.7's columns.
@@ -1357,6 +1360,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_publication_namespace => &pg_publication_namespace_columns,
         .pg_extension => &pg_extension_columns,
         .pg_tables => &pg_tables_columns,
+        .pg_sequences => &pg_sequences_columns,
         .pg_stat_activity => &pg_stat_activity_columns,
         .pg_locks => &pg_locks_columns,
         .pg_stat_all_tables, .pg_stat_user_tables => &pg_stat_tables_columns,
@@ -1379,7 +1383,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
         .pg_user, .pg_shadow, .pg_group, .pg_aggregate,
-        .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping,
+        .pg_cursors, .pg_prepared_statements, .pg_ts_config_map, .pg_user_mapping, .pg_sequences,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
         .pg_available_extensions };

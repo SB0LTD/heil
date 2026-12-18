@@ -6506,8 +6506,10 @@ pub fn Database(comptime config: Config) type {
                     try self.createSequence(slot, create.namespace, create.name, create.spec, create.ownership.table, @intCast(create.ownership.column), false, snap);
                     break :blk 0;
                 },
-                .drop_sequence => |index| blk: {
+                .drop_sequence => |drop| blk: {
+                    const index = drop.slot;
                     if (self.seqs[index].owner != 0) return self.ownedSequenceDrop(index, snap);
+                    if (!drop.cascade) try self.sequenceDefaultDependents(index, snap);
                     try self.dropSequence(slot, index, snap);
                     break :blk 0;
                 },
@@ -21189,7 +21191,8 @@ pub fn Database(comptime config: Config) type {
                 // was checked at bind time; DROP needs the sequence's or
                 // the schema's owner, ALTER the sequence's.
                 .create_sequence => if (self.dialect != .postgres) return error.InsufficientPrivilege,
-                .drop_sequence => |seq_slot| {
+                .drop_sequence => |drop| {
+                    const seq_slot = drop.slot;
                     if (!self.ownsSequence(seq_slot, snap) and !self.ownsNamespace(self.seqs[seq_slot].namespace, snap)) return self.denied("must be owner of sequence {s}", .{self.seqs[seq_slot].name.slice()});
                 },
                 .alter_sequence => |*alter| if (!self.ownsSequence(alter.slot, snap)) return self.denied("must be owner of sequence {s}", .{self.seqs[alter.slot].name.slice()}),
@@ -23795,6 +23798,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_statistic_ext => try self.objectRowsPgStatisticExt(snapshot, view, sink),
                 .pg_extension => try self.objectRowsPgExtension(snapshot, view, sink),
                 .pg_tables => try self.objectRowsPgTables(snapshot, view, sink),
+                .pg_sequences => try self.objectRowsPgSequences(snapshot, sink),
                 else => {},
             }
         }
@@ -24148,6 +24152,24 @@ pub fn Database(comptime config: Config) type {
         }
 
 
+        /// pg_sequences (system_views.sql): every sequence but other
+        /// sessions' temporary ones; last_value is pg_sequence_last_value
+        /// (NULL before the first nextval or without SELECT / USAGE).
+        noinline fn objectRowsPgSequences(self: *const Self, snapshot: Snapshot, sink: *X.RowSink) Error!void {
+            var relations: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snapshot, &relations);
+            for (relations[0..count]) |found| {
+                if (found.kind != 'S') continue;
+                const seq = &self.seqs[found.slot];
+                if (self.otherTempNamespace(seq.namespace)) continue;
+                const owner_name = self.catalog_objects.roleName(self.sequenceOwner(found.slot, snapshot), snapshot) orelse "";
+                const readable = self.sequencePrivileges(found.slot, self.session.role, snapshot) & (CO.priv_select | CO.priv_usage) != 0;
+                const last: Cell = if (readable and seq.is_called) intCell(seq.last_value) else .null_value;
+                try sink.add(&.{ nameCell(self.namespaceName(seq.namespace)), nameCell(seq.name.slice()), nameCell(owner_name), .{ .regtype = seq.spec.type_oid },
+                    intCell(seq.spec.start), intCell(seq.spec.min), intCell(seq.spec.max), intCell(seq.spec.increment), boolCell(seq.spec.cycle), intCell(seq.spec.cache), last });
+            }
+        }
+
         /// Object text as a cell (54000 TextCapacity past Config.text_bytes).
         fn objectTextCell(bytes: []const u8) Error!Cell {
             if (bytes.len > config.text_bytes) return error.TextCapacity;
@@ -24262,6 +24284,28 @@ pub fn Database(comptime config: Config) type {
                     .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise(),
                 else => error.DependentObjects,
             };
+        }
+
+        /// DROP SEQUENCE without CASCADE of a sequence a column default's
+        /// literal nextval depends on (reportDependentObjects, 2BP01).
+        noinline fn sequenceDefaultDependents(self: *Self, index: usize, snap: Snapshot) Error!void {
+            if (self.dialect != .postgres) return;
+            const seq = &self.seqs[index];
+            var visible: [K.relation_rows]K.Found = undefined;
+            const count = self.catalog.visibleRelations(snap, &visible);
+            const pool: *A.Pool = @constCast(self.workspace.pool());
+            for (visible[0..count]) |relation| {
+                if (relation.kind == 'S') continue;
+                const table = &self.tables[relation.slot];
+                for (table.columns[0..table.column_count]) |*column| {
+                    if (column.default_kind != .default) continue;
+                    const target = self.defaultSequence(pool, column, snap) orelse continue;
+                    if (target != seq) continue;
+                    return self.raiseWith(error.DependentObjects).message("cannot drop sequence {s} because other objects depend on it", .{seq.name.slice()})
+                        .detail("default value for column {s} of table {s} depends on sequence {s}", .{ column.name.slice(), table.name.slice(), seq.name.slice() })
+                        .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                }
+            }
         }
 
         fn createSequence(self: *Self, slot: u16, namespace: u32, name: Name, spec: sequence_module.Spec, owner: u32, owner_column: S.ColumnNumber, serial: bool, snap: Snapshot) Error!void {
@@ -26119,6 +26163,10 @@ pub fn Database(comptime config: Config) type {
                 null;
             const offset = if (separator) |dot| dot + 1 else 0;
             const name = namespaceIdentifier(std.mem.trim(u8, raw[offset..], whitespace)) catch return null;
+            // An unqualified name finds the session's temporary schema first.
+            if (schema == null) if (self.ownTempNamespace() != 0) if (self.catalog.findIn(self.ownTempNamespace(), name.slice(), snapshot)) |found| {
+                return if (found.kind == 'S') &self.seqs[found.slot] else null;
+            };
             const namespace = namespaceFor(&self.catalog, if (schema) |qualifier| qualifier.slice() else null, snapshot) orelse return null;
             const found = self.catalog.findIn(namespace, name.slice(), snapshot) orelse return null;
             return if (found.kind == 'S') &self.seqs[found.slot] else null;
@@ -26577,7 +26625,7 @@ pub fn Database(comptime config: Config) type {
                 .pg_default_acl, .pg_largeobject_metadata, .pg_roles, .pg_authid, .pg_auth_members, .pg_user, .pg_shadow, .pg_group,
                 .pg_db_role_setting, .pg_description, .pg_shdescription,
                 .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel,
-                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping,
+                .pg_publication_namespace, .pg_statistic_ext, .pg_extension, .pg_tables, .pg_user_mapping, .pg_sequences,
                 => self.catalogObjectRows(session_values, snapshot, view, sink),
                 .pg_available_extensions => self.objectRowsAvailableExtensions(snapshot, sink),
                 else => self.fillSchemaViewRows(session_values, snapshot, pool, view, sink),
