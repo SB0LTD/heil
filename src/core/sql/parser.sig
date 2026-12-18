@@ -8892,6 +8892,13 @@ pub fn Parser(comptime config: types.Config) type {
                 return self.pool.add(.{ .kind = .cast, .cast_type = .pg_internal_char, .a = inner, .typmod = -1 });
             }
             if (token.kind == .word) {
+                // VALUES is a col_name_keyword: a column reference (a domain
+                // CHECK's `values > 1`), never a function name.
+                if (token.keyword == .values and self.mode == .standard and !lparenNext(try self.peek())) {
+                    if (token.len > config.name_bytes) return error.NameCapacity;
+                    try self.advance();
+                    return self.pool.add(.{ .kind = .column, .name = .{ .span = .{ .start = token.start, .len = token.len }, .len = token.len } });
+                }
                 if (try self.takeWord("NULL")) return self.pool.add(.{ .kind = .null_literal });
                 if (try self.takeWord("TRUE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = true });
                 if (try self.takeWord("FALSE")) return self.pool.add(.{ .kind = .bool_literal, .boolean = false });

@@ -11055,6 +11055,15 @@ pub fn Binder(comptime config: types.Config) type {
                     if (types.enumType(result)) n.typmod = listTypmod(context, n.b, result);
                     n.ty = result;
                     n.constant = listConstant(context, n.b);
+                    // select_common_type: inputs all of one domain keep it.
+                    if (!mysql) {
+                        var nominal: u32 = context.node(n.b).nominal;
+                        item = n.b;
+                        while (item != none) : (item = context.node(item).next) {
+                            if (context.node(item).nominal != nominal) nominal = 0;
+                        }
+                        n.nominal = nominal;
+                    }
                 },
                 .nullif => {
                     try typeExpr(context, scope, n.a);

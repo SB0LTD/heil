@@ -14501,8 +14501,15 @@ pub fn Database(comptime config: Config) type {
 
         /// Binds a domain DEFAULT expression, assigned to its value type.
         noinline fn domainDefaultNode(self: *Self, text: []const u8, domain: *const CO.Domain, snap: Snapshot) Error!u16 {
+            return self.domainDefaultNodeAt(text, 0, text.len, domain, snap);
+        }
+
+        /// domainDefaultNode of the DEFAULT at source[start..end] (CREATE
+        /// DOMAIN's statement: error positions point into it).
+        noinline fn domainDefaultNodeAt(self: *Self, source: []const u8, start: usize, end: usize, domain: *const CO.Domain, snap: Snapshot) Error!u16 {
             const pool = self.workspace.pool();
-            const id = try P.parseExpression(text, pool);
+            const id = try P.parseExpressionAt(source, start, end, pool);
+            const text = source[0..end];
             var context = self.bindContext(text, .standard, snap);
             context.variables = null;
             const column: V.Column = .{ .data_type = types.dataTypeOf(domain.base), .typmod = domain.typmod };
@@ -14797,7 +14804,8 @@ pub fn Database(comptime config: Config) type {
             if (definition.default != null) {
                 const low = poolMark(pool);
                 defer poolRestore(pool, low);
-                _ = try self.domainDefaultNode(default_text, &object.domain, snap);
+                const span = definition.default.?;
+                _ = try self.domainDefaultNodeAt(source, span.start, span.start + span.len, &object.domain, snap);
             }
             // Constraint names in declaration order: a given name taken by
             // an earlier one is 42710; generated ones avoid every
@@ -14844,6 +14852,41 @@ pub fn Database(comptime config: Config) type {
             return false;
         }
 
+        /// Whether row type `from` has a field of domain `oid` (or of a
+        /// domain over it), directly or in a nested row type.
+        fn rowTypeHoldsDomain(self: *const Self, from: u32, oid: u32, snap: Snapshot) Error!bool {
+            var queue: [32]u32 = undefined;
+            var count: usize = 1;
+            var next: usize = 0;
+            queue[0] = from;
+            while (next < count) : (next += 1) {
+                var fields: row_types.Fields(V.Column) = undefined;
+                if (self.rowTypeTable(queue[next], snap)) |table_slot| {
+                    const table = &self.tables[table_slot];
+                    fields = .ofColumns(table.columns[0..table.column_count]);
+                } else if (self.catalog_objects.byOid(.composite_type, queue[next], snap)) |index| {
+                    fields = .ofBytes(self.catalog_objects.items[index].compositeFields().bytes);
+                } else continue;
+                while (fields.next()) |field| {
+                    var array = false;
+                    if (field.domain != 0 and try self.domainColumnOf(field.domain, oid, snap, &array)) return true;
+                    if (try self.domainColumnOf(field.oid, oid, snap, &array)) return true;
+                    var nested: u32 = if (field.oid == types.record_array_oid and field.typmod > 0) @intCast(field.typmod) else field.oid;
+                    // A domain over a row type leads to the row type.
+                    if (field.domain != 0) if (self.catalog_objects.byOid(.domain, field.domain, snap)) |index| {
+                        const base = &self.catalog_objects.items[index].domain;
+                        if (base.base == .record and base.typmod > 0) nested = @intCast(base.typmod);
+                    };
+                    if (types.typeFromOid(nested) != null) continue;
+                    if (std.mem.indexOfScalar(u32, queue[0..count], nested) != null) continue;
+                    if (count == queue.len) return error.StatementTooComplex;
+                    queue[count] = nested;
+                    count += 1;
+                }
+            }
+            return false;
+        }
+
         /// ALTER DOMAIN ADD / SET NOT NULL / VALIDATE: every stored value of
         /// domain `oid` (in a column of it, of a domain over it, or of an
         /// array of one) must satisfy the new constraint: CHECK `text`
@@ -14860,7 +14903,12 @@ pub fn Database(comptime config: Config) type {
                 if (found.kind == 'S' or found.slot != index) continue;
                 for (table.columns[0..table.column_count]) |*column| {
                     var array = false;
-                    if (try self.domainColumnOf(column.domain, oid, latest, &array) and array) return error.UnsupportedStatement;
+                    const nested = (column.data_type == .record or types.elementData(column.data_type) == .record) and column.typmod > 0 and
+                        try self.rowTypeHoldsDomain(@intCast(column.typmod), oid, latest);
+                    if (nested or (try self.domainColumnOf(column.domain, oid, latest, &array) and array)) {
+                        const domain_name = if (self.catalog_objects.byOid(.domain, oid, latest)) |at| self.catalog_objects.items[at].name.slice() else "";
+                        return self.raiseWith(error.UnsupportedStatement).message("cannot alter type \"{s}\" because column \"{s}.{s}\" uses it", .{ domain_name, table.name.slice(), column.name.slice() }).raise();
+                    }
                 }
             }
             for (self.tables[0..], 0..) |*table, index| {
