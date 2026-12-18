@@ -6987,7 +6987,7 @@ pub fn Parser(comptime config: types.Config) type {
                 const op_at = self.current.start + 1;
                 try self.advance();
                 if (self.hasQuantifier()) {
-                    left = try self.quantified(left, op);
+                    left = try self.quantified(left, op, op_at);
                     left = try self.otherTail(left);
                     left = try self.patternTail(left);
                     continue;
@@ -7004,7 +7004,9 @@ pub fn Parser(comptime config: types.Config) type {
             return self.mode == .standard and (self.isWord("ANY") or self.isWord("SOME") or self.isWord("ALL"));
         }
 
-        fn quantified(self: *Self, left: u16, op: ast.Op) Error!u16 {
+        /// `op_at`: the operator's offset + 1 (0 none), the sublink's
+        /// location (gram.y's @2) for make_scalar_array_op's errors.
+        fn quantified(self: *Self, left: u16, op: ast.Op, op_at: usize) Error!u16 {
             const all = self.isWord("ALL");
             try self.advance();
             try self.expectSymbol(.lparen);
@@ -7017,7 +7019,8 @@ pub fn Parser(comptime config: types.Config) type {
                 const inner = try self.query();
                 try self.expectSymbol(.rparen);
                 self.pool.complex = true;
-                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .a = left, .integer = inner });
+                const at: usize = if (op_at != 0) op_at - 1 else 0;
+                value = try self.pool.add(.{ .kind = .in_subquery, .op = comparison_op, .negated = all, .a = left, .integer = inner, .text = .{ .start = at, .end = at, .len = 0 } });
             } else {
                 const array = try self.expression();
                 try self.expectSymbol(.rparen);
@@ -7291,7 +7294,7 @@ pub fn Parser(comptime config: types.Config) type {
                 if (comparison_op == null and symbol == .at_at and self.hasQuantifier()) {
                     const after = try self.peek();
                     if (after.kind == .symbol and after.symbol == .lparen) {
-                        left = try self.quantified(left, op);
+                        left = try self.quantified(left, op, op_at);
                         runs.mixed = true;
                         continue;
                     }
@@ -7308,7 +7311,7 @@ pub fn Parser(comptime config: types.Config) type {
                 }
                 if (comparison_op) |comparison_operator| {
                     if (self.hasQuantifier()) {
-                        left = try self.quantified(left, comparison_operator);
+                        left = try self.quantified(left, comparison_operator, op_at);
                         runs.mixed = true;
                         continue;
                     }
