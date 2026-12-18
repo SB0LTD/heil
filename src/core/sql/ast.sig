@@ -72,7 +72,10 @@ pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, n
     text_match,
     // record_image_eq ... record_image_ge: *= *<> *< *<= *> *>= (B11 wave
     // 6, records lane).
-    image_eq, image_ne, image_lt, image_le, image_gt, image_ge };
+    image_eq, image_ne, image_lt, image_le, image_gt, image_ge,
+    // A CREATE OPERATOR operator (round 2, routines lane): the node's
+    // `text` spans its name; the binder resolves it to its function.
+    user_operator };
 
 pub const DateAddPart = enum { days, weeks, months, quarters, years };
 
@@ -539,7 +542,10 @@ pub const Agg = enum { none, count, count_star, sum, avg, min, max, bool_and, bo
     xmlagg,
     // ANY_VALUE (T626, wave 5): the first non-null input, any type; a
     // fixed-size transition like min/max, not collecting.
-    any_value };
+    any_value,
+    // A user aggregate (CREATE AGGREGATE, round 2 routines lane):
+    // collecting; its support functions run through the routine hook.
+    user };
 
 /// Aggregates that need their group's whole input (Exec.collectAggregate).
 pub fn collectingAggregate(agg: Agg) bool {

@@ -379,6 +379,63 @@ pub const Symbol = enum {
     star_le,
     star_gt,
     star_ge,
+    /// Any other PostgreSQL operator (scan.l's Op): the token's span is
+    /// its name (round 2, routines lane: CREATE OPERATOR).
+    user_op,
+};
+
+/// scan.l's op_chars.
+pub fn operatorChar(byte: u8) bool {
+    return switch (byte) {
+        '~', '!', '@', '#', '^', '&', '|', '`', '?', '+', '-', '*', '/', '%', '<', '>', '=' => true,
+        else => false,
+    };
+}
+
+/// The length of the operator scan.l reads at `start` ({operator}): the
+/// run of op_chars up to a comment start, without trailing + / - unless
+/// the name holds a character SQL operators never use.
+pub fn operatorLength(source: []const u8, start: usize) usize {
+    var end = start;
+    while (end < source.len and operatorChar(source[end])) : (end += 1) {
+        if (end + 1 < source.len and ((source[end] == '/' and source[end + 1] == '*') or (source[end] == '-' and source[end + 1] == '-'))) break;
+    }
+    var length = end - start;
+    if (length > 1 and (source[start + length - 1] == '+' or source[start + length - 1] == '-')) {
+        const special = for (source[start .. start + length - 1]) |byte| {
+            switch (byte) {
+                '~', '!', '@', '#', '^', '&', '|', '`', '?', '%' => break true,
+                else => {},
+            }
+        } else false;
+        if (!special) {
+            length -= 1;
+            while (length > 1 and (source[start + length - 1] == '+' or source[start + length - 1] == '-')) length -= 1;
+        }
+    }
+    return length;
+}
+
+fn sameBytes(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+/// The operators this tokenizer names (several characters long).
+const named_operators = [_]struct { []const u8, Symbol }{
+    .{ "*=", .star_eq },        .{ "*<>", .star_ne },        .{ "*<", .star_lt },       .{ "*<=", .star_le },
+    .{ "*>", .star_gt },        .{ "*>=", .star_ge },        .{ "?|", .question_pipe }, .{ "?||", .parallel },
+    .{ "?-", .horizontal },     .{ "?-|", .perpendicular },  .{ "?#", .intersects },    .{ "?&", .question_amp },
+    .{ "->", .arrow },          .{ "->>", .arrow_text },     .{ "-|-", .adjacent },     .{ "<->", .distance },
+    .{ "<=", .le },             .{ "<>", .ne },              .{ "<@", .contained },     .{ "<<", .shift_left },
+    .{ "<<=", .within_eq },     .{ "<<|", .strict_below },   .{ "<^", .below },         .{ ">=", .ge },
+    .{ ">^", .above },          .{ ">>", .shift_right },     .{ ">>=", .contains_eq },  .{ "!=", .ne },
+    .{ "!~", .not_regex },      .{ "!~*", .not_regex_icase }, .{ "||", .concat },       .{ "|>>", .strict_above },
+    .{ "|&>", .over_above },    .{ "&&", .overlap },         .{ "&<", .over_left },     .{ "&<|", .over_below },
+    .{ "&>", .over_right },     .{ "~=", .same },            .{ "~*", .regex_icase },   .{ "#>", .path },
+    .{ "#>>", .path_text },     .{ "#-", .hash_minus },      .{ "##", .closest },       .{ "@>", .contains },
+    .{ "@-@", .length },        .{ "@?", .at_question },     .{ "@@", .at_at },
 };
 
 pub const Token = struct {
@@ -771,6 +828,24 @@ pub const Tokenizer = struct {
             if (self.position == start + 1 or value == 0) return error.Syntax;
             if (self.position < source.len and types.letter(source[self.position])) return error.Syntax;
             return .{ .kind = .parameter, .start = start, .end = self.position, .len = self.position - start, .integer = value };
+        }
+        // PostgreSQL reads the longest operator (scan.l): a name this
+        // tokenizer does not know is a user operator. `=>` stays `=` `>`
+        // (named arguments) and one character keeps its own symbol.
+        if (self.dialect == .postgres and operatorChar(byte)) {
+            const length = operatorLength(source, start);
+            const text = source[start .. start + length];
+            if (length > 1 and !sameBytes(text, "=>")) {
+                const symbol: Symbol = for (named_operators) |entry| {
+                    if (sameBytes(entry[0], text)) break entry[1];
+                } else .user_op;
+                self.position += length;
+                return .{ .kind = .symbol, .symbol = symbol, .start = start, .end = self.position, .len = length };
+            }
+            if (byte == '!' or byte == '`') {
+                self.position += 1;
+                return .{ .kind = .symbol, .symbol = .user_op, .start = start, .end = self.position, .len = 1 };
+            }
         }
         const following: u8 = if (start + 1 < source.len) source[start + 1] else 0;
         const third: u8 = if (start + 2 < source.len) source[start + 2] else 0;

@@ -61,6 +61,8 @@ pub const View = enum(u8) { pg_type, pg_namespace, pg_class, pg_attribute, pg_in
     pg_seclabel, pg_shseclabel, pg_seclabels, pg_db_role_setting, pg_amop, pg_amproc, pg_largeobject, pg_largeobject_metadata, sequence_state, pg_parameter_acl,
     // Role views over pg_authid (roles lane, 0.5.0).
     pg_user, pg_shadow, pg_group,
+    // User aggregates (round 2, routines lane).
+    pg_aggregate,
     // The session's open cursors (E121-08, B11 wave 5).
     pg_cursors,
     // The rest of information_schema (B11 wave 5, information_schema.sig).
@@ -218,6 +220,8 @@ const BuiltinCallback = struct {
     outs: []const u32 = &.{},
     /// proargnames: the IN then the OUT parameters' names (empty: none).
     names: []const []const u8 = &.{},
+    /// The last argument is VARIADIC (round 2: ordered_set_transition_multi).
+    variadic: bool = false,
 };
 
 /// Catalog identities of the tokenizer used by the simple configuration.
@@ -743,7 +747,73 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ overlap_callbacks ++ wave7_callbacks;
+} ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks;
+
+/// btree support procedures ALTER OPERATOR FAMILY ... FUNCTION may name
+/// (round 2, routines lane). Catalog rows only: indexes compare with the
+/// store's typed comparator.
+const btree_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 2191, .name = "btint42cmp", .args = &.{ 23, 21 }, .result = 23 },
+    .{ .oid = 5051, .name = "btequalimage", .args = &.{26}, .result = 16 },
+    .{ .oid = 6403, .name = "btint4skipsupport", .args = &.{internal_type_oid}, .result = 2278 },
+};
+
+/// pg_proc rows CREATE OPERATOR may name (round 2, routines lane):
+/// factorial, and the selectivity estimators of RESTRICT (internal, oid,
+/// internal, int4) and JOIN (internal, oid, internal, int2, internal).
+/// The estimators are catalog rows only: no planner runs them.
+const operator_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1376, .name = "factorial", .args = &.{20}, .result = 1700, .source = "numeric_fac" },
+    .{ .oid = 101, .name = "eqsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 102, .name = "neqsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 103, .name = "scalarltsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 104, .name = "scalargtsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 336, .name = "scalarlesel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 337, .name = "scalargesel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 139, .name = "areasel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1300, .name = "positionsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1302, .name = "contsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 3437, .name = "matchingsel", .args = &.{ 2281, 26, 2281, 23 }, .result = 701, .volatility = 's' },
+    .{ .oid = 105, .name = "eqjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 106, .name = "neqjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 107, .name = "scalarltjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 108, .name = "scalargtjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 386, .name = "scalarlejoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 398, .name = "scalargejoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 140, .name = "areajoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1301, .name = "positionjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 1303, .name = "contjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+    .{ .oid = 3438, .name = "matchingjoinsel", .args = &.{ 2281, 26, 2281, 21, 2281 }, .result = 701, .volatility = 's' },
+};
+
+/// pg_proc rows of the aggregate support functions CREATE AGGREGATE may
+/// name (round 2, routines lane; PostgreSQL's OIDs, signatures and
+/// strictness). 2281 is internal, 2276 "any", 2283 anyelement, 2275
+/// cstring. The ones with an SQL-expressible body run through
+/// routine_catalog.internalBody; the internal-state ones are catalog rows.
+const aggregate_support_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1219, .name = "int8inc", .args = &.{20}, .result = 20 },
+    .{ .oid = 2804, .name = "int8inc_any", .args = &.{ 20, 2276 }, .result = 20 },
+    .{ .oid = 1963, .name = "int4_avg_accum", .args = &.{ 1016, 23 }, .result = 1016 },
+    .{ .oid = 1964, .name = "int8_avg", .args = &.{1016}, .result = 1700 },
+    .{ .oid = 222, .name = "float8_accum", .args = &.{ 1022, 701 }, .result = 1022 },
+    .{ .oid = 1830, .name = "float8_avg", .args = &.{1022}, .result = 701 },
+    .{ .oid = 768, .name = "int4larger", .args = &.{ 23, 23 }, .result = 23 },
+    .{ .oid = 769, .name = "int4smaller", .args = &.{ 23, 23 }, .result = 23 },
+    .{ .oid = 1236, .name = "int8larger", .args = &.{ 20, 20 }, .result = 20 },
+    .{ .oid = 1237, .name = "int8smaller", .args = &.{ 20, 20 }, .result = 20 },
+    .{ .oid = 378, .name = "array_append", .args = &.{ 5078, 5077 }, .result = 5078, .strict = false },
+    .{ .oid = 1702, .name = "numeric_out", .args = &.{1700}, .result = 2275 },
+    .{ .oid = 2858, .name = "numeric_avg_accum", .args = &.{ 2281, 1700 }, .result = 2281, .strict = false },
+    .{ .oid = 1837, .name = "numeric_avg", .args = &.{2281}, .result = 1700, .strict = false },
+    .{ .oid = 3337, .name = "numeric_avg_combine", .args = &.{ 2281, 2281 }, .result = 2281, .strict = false },
+    .{ .oid = 2740, .name = "numeric_avg_serialize", .args = &.{2281}, .result = 17 },
+    .{ .oid = 2741, .name = "numeric_avg_deserialize", .args = &.{ 17, 2281 }, .result = 2281 },
+    .{ .oid = 3970, .name = "ordered_set_transition", .args = &.{ 2281, 2276 }, .result = 2281, .strict = false },
+    .{ .oid = 3971, .name = "ordered_set_transition_multi", .args = &.{ 2281, 2276 }, .result = 2281, .strict = false, .variadic = true },
+    .{ .oid = 3973, .name = "percentile_disc_final", .args = &.{ 2281, 701, 2283 }, .result = 2283, .strict = false },
+    .{ .oid = 3987, .name = "rank_final", .args = &.{ 2281, 2276 }, .result = 20, .strict = false, .variadic = true },
+};
 
 /// pg_proc rows of the B11 wave 7 built-ins (functions lane,
 /// functions_builtin.sig): native OIDs, volatility, strictness and C
@@ -952,6 +1022,15 @@ const pg_parameter_acl_columns = [_]ViewColumn{
 const pg_conversion_columns = [_]ViewColumn{
     col("oid", .oid), col("conname", .name), col("connamespace", .oid), col("conowner", .oid),
     col("conforencoding", .int4), col("contoencoding", .int4), col("conproc", .regproc), col("condefault", .boolean),
+};
+/// pg_aggregate (PostgreSQL 18's columns; round 2, routines lane).
+const pg_aggregate_columns = [_]ViewColumn{
+    col("aggfnoid", .regproc), col("aggkind", .pg_internal_char), col("aggnumdirectargs", .int2), col("aggtransfn", .regproc),
+    col("aggfinalfn", .regproc), col("aggcombinefn", .regproc), col("aggserialfn", .regproc), col("aggdeserialfn", .regproc),
+    col("aggmtransfn", .regproc), col("aggminvtransfn", .regproc), col("aggmfinalfn", .regproc), col("aggfinalextra", .boolean),
+    col("aggmfinalextra", .boolean), col("aggfinalmodify", .pg_internal_char), col("aggmfinalmodify", .pg_internal_char), col("aggsortop", .oid),
+    col("aggtranstype", .oid), col("aggtransspace", .int4), col("aggmtranstype", .oid), col("aggmtransspace", .int4),
+    col("agginitval", .text), col("aggminitval", .text),
 };
 const pg_range_columns = [_]ViewColumn{
     col("rngtypid", .oid), col("rngsubtype", .oid), col("rngmultitypid", .oid),
@@ -1162,6 +1241,7 @@ pub fn viewColumns(view: View) []const ViewColumn {
         .pg_parameter_acl => &pg_parameter_acl_columns,
         .pg_conversion => &pg_conversion_columns,
         .pg_range => &pg_range_columns,
+        .pg_aggregate => &pg_aggregate_columns,
         .pg_event_trigger => &pg_event_trigger_columns,
         .pg_partitioned_table => &pg_partitioned_table_columns,
         .pg_subscription => &pg_subscription_columns,
@@ -1223,7 +1303,7 @@ pub fn findView(schema: ?[]const u8, name: []const u8) ?View {
         .pg_tablespace, .pg_foreign_table, .pg_roles, .pg_authid, .pg_auth_members, .pg_policy, .pg_policies, .pg_description, .pg_shdescription, .pg_foreign_data_wrapper, .pg_foreign_server, .pg_publication, .pg_publication_rel, .pg_publication_namespace, .pg_extension, .pg_tables,
         .pg_init_privs, .pg_cast, .pg_transform, .pg_language, .pg_operator, .pg_opclass, .pg_opfamily, .pg_ts_parser, .pg_ts_template, .pg_ts_dict, .pg_ts_config, .pg_default_acl, .pg_conversion, .pg_range, .pg_event_trigger, .pg_partitioned_table, .pg_subscription,
         .pg_seclabel, .pg_shseclabel, .pg_seclabels, .pg_db_role_setting, .pg_amop, .pg_amproc, .pg_largeobject, .pg_largeobject_metadata, .pg_parameter_acl,
-        .pg_user, .pg_shadow, .pg_group,
+        .pg_user, .pg_shadow, .pg_group, .pg_aggregate,
         .pg_cursors,
         .pg_stat_activity, .pg_locks, .pg_stat_all_tables, .pg_stat_user_tables, .pg_statio_all_tables, .pg_statio_user_tables,
         .pg_stat_database, .pg_stat_all_indexes, .pg_stat_user_indexes, .pg_statio_all_indexes, .pg_statio_user_indexes,
@@ -1269,6 +1349,7 @@ pub const bootstrap_relations = [_]struct { view: View, oid: u32 }{
     .{ .view = .pg_parameter_acl, .oid = 6243 },
     .{ .view = .pg_conversion, .oid = 2607 },
     .{ .view = .pg_range, .oid = 3541 },
+    .{ .view = .pg_aggregate, .oid = 2600 },
     .{ .view = .pg_event_trigger, .oid = 3466 },
     .{ .view = .pg_partitioned_table, .oid = 3350 },
     .{ .view = .pg_subscription, .oid = 6100 },

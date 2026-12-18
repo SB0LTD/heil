@@ -782,7 +782,8 @@ fn comments() !void {
     try rejects("COMMENT ON POLICY nosuch ON tdd_a IS 'x'", error.UndefinedObject, count, "8");
     try rejects("COMMENT ON SERVER nosuch IS 'x'", error.UndefinedObject, count, "8");
     try rejects("COMMENT ON INDEX tdd_a_pkey IS 'x'", error.UnsupportedStatement, count, "8");
-    try rejects("COMMENT ON FUNCTION f() IS 'x'", error.UnsupportedStatement, count, "8");
+    // PostgreSQL: function f() does not exist (42883; routines lane).
+    try rejects("COMMENT ON FUNCTION f() IS 'x'", error.UndefinedFunction, count, "8");
     try rejects("COMMENT ON TABLE tdd_a IS 42", error.Syntax, count, "8");
     // Transactional: an aborted COMMENT leaves the old one.
     const tx = try db.begin();

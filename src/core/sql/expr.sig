@@ -8,6 +8,7 @@
 //! int4in/int8in/boolin (22P02 on invalid input). Recursion follows the bound
 //! tree, whose depth the parser limits to Config.expr_depth.
 const types = @import("types.sig");
+const polymorphic = @import("polymorphic.sig");
 const lexer = @import("lexer.sig");
 const interval_text = @import("interval_text.sig");
 const catalog = @import("catalog.sig");
@@ -387,6 +388,7 @@ pub fn Eval(comptime config: types.Config) type {
                 count += 1;
             }
             var out: V.Cell = .null_value;
+            if (n.symmetric) notePolymorphic(&ctx.pool.nodes, hook, n);
             if (n.c != none) {
                 // An inlined SQL body (B11 wave 4): its plan runs as a
                 // correlated scalar subquery over the arguments' frame.
@@ -409,6 +411,21 @@ pub fn Eval(comptime config: types.Config) type {
                 try call(hook.ptr, @intCast(n.integer), &args, count, defaulted, &out);
             } else try hook.call(hook.ptr, @intCast(n.integer), &args, count, &out);
             return out;
+        }
+
+        /// Tells the routine hook the resolved argument types of a
+        /// polymorphic call (Node.symmetric, set by the binder) before it
+        /// runs (round 2, routines lane).
+        pub fn notePolymorphic(nodes: anytype, hook: anytype, n: *const ast.Node) void {
+            const note = hook.polymorphic orelse return;
+            var arg_types: [config.routine_args]polymorphic.Arg = @splat(.{});
+            var count: usize = 0;
+            var item = n.b;
+            while (item != none and count < arg_types.len) : (item = nodes[item].next) {
+                arg_types[count] = polymorphic.known(nodes[item].ty, nodes[item].typmod);
+                count += 1;
+            }
+            note(hook.ptr, @intCast(n.integer), &arg_types, count);
         }
 
         const null_cell: V.Cell = .null_value;
@@ -718,12 +735,16 @@ pub fn Eval(comptime config: types.Config) type {
                     return .{ .integer = oid };
                 },
                 .regtype_out => {
+                    // InvalidOid prints as "-" (regtypeout).
+                    if (first.integer == 0) return textCell("-");
                     const data_type = if (first.integer >= 0 and first.integer <= 0xffffffff) types.typeFromOid(@intCast(first.integer)) else null;
                     if (data_type != null) return formatType(first.integer, null, ctx.session.quote_all_identifiers);
                     if (first.integer >= 0 and first.integer <= 0xffffffff) if (ctx.session.sequences) |hook| if (hook.type_name) |name| {
                         var buffer: [config.text_bytes]u8 = undefined;
                         if (try name(hook.ptr, @intCast(first.integer), &buffer)) |length| return textCell(buffer[0..length]);
                     };
+                    // Catalog and pseudo types (regtypeout's format_type_be).
+                    if (first.integer > 0 and first.integer <= 0xffffffff) if (types.regtypeName(@intCast(first.integer))) |name| return textCell(name);
                     return digitsCell(first.integer);
                 },
                 .regclass_out => {
