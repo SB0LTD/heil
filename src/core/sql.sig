@@ -6371,8 +6371,9 @@ pub fn Database(comptime config: Config) type {
                         if (event == tg.tg_insert and !returns) also_after = view else try self.viewModify(slot, original, parsed, snap, mode, view, true);
                     }
                 }
-                text = try self.rewriteViewTarget(slot, original, &statement_copy, view, snap);
-                view_owner = self.catalog_objects.owner(self.tables[view].oid, snap);
+                var base_role: ?u32 = null;
+                text = try self.rewriteViewTarget(slot, original, &statement_copy, view, snap, &base_role);
+                view_owner = base_role orelse self.session.role;
             }
             // UPDATE / DELETE through an inheritance parent or a partitioned table (ddl-dml, wave 4).
             if (explain == null and view_owner == null) if (try self.familyRoot(&statement_copy, original, mode, snap)) |root| {
@@ -21126,15 +21127,26 @@ pub fn Database(comptime config: Config) type {
                 .truncate => |*truncate| {
                     for (truncate.tables[0..truncate.count]) |table_slot| try self.needTable(table_slot, CO.priv_truncate, snap);
                 },
+                // ExecCheckPermissions over MERGE's target: UPDATE on the
+                // assigned columns, INSERT on the inserted ones, DELETE on
+                // the table, SELECT on the columns it reads (column grants
+                // count, as for UPDATE / INSERT).
                 .merge => |*merge| {
-                    var wanted: u32 = CO.priv_select;
-                    for (merge.whens[0..merge.when_count]) |*when| wanted |= switch (when.action) {
-                        .update => CO.priv_update,
-                        .delete => CO.priv_delete,
-                        .insert => CO.priv_insert,
-                        .nothing => 0,
+                    const width = self.tables[merge.table].column_count;
+                    for (merge.whens[0..merge.when_count]) |*when| switch (when.action) {
+                        .update, .insert => {
+                            var listed: [config.columns]bool = @splat(false);
+                            for (when.values[0..width], 0..) |value_id, column| listed[column] = value_id != ast.none;
+                            try self.needColumns(merge.table, if (when.action == .update) CO.priv_update else CO.priv_insert, &listed, snap);
+                        },
+                        .delete => try self.needTable(merge.table, CO.priv_delete, snap),
+                        // DO NOTHING asks SELECT (on some column).
+                        .nothing => {
+                            const none_listed: [config.columns]bool = @splat(false);
+                            try self.needColumns(merge.table, CO.priv_select, &none_listed, snap);
+                        },
                     };
-                    try self.needTable(merge.table, wanted, snap);
+                    try self.needColumnReads(merge.table, snap);
                 },
                 .drop_table => |table_slot| try self.needOwner(table_slot, snap),
                 .drop_relation => |*drop| try self.needOwner(drop.slot, snap),
@@ -45248,7 +45260,7 @@ pub fn Database(comptime config: Config) type {
         /// of view columns to their expressions, and UPDATE / DELETE keep
         /// only rows of the view (its WHERE). Views over views repeat it.
         /// Returns the statement text the rewritten statement reads.
-        fn rewriteViewTarget(self: *Self, slot: u16, original: []const u8, rewritten: *A.Statement, first_view: usize, snap: Snapshot) Error![]const u8 {
+        fn rewriteViewTarget(self: *Self, slot: u16, original: []const u8, rewritten: *A.Statement, first_view: usize, snap: Snapshot, base_role: *?u32) Error![]const u8 {
             const work = &self.workspace.query;
             const limit = @min(config.expansion_bytes, (work.cells.len - work.top_cells - work.pinned_cells - work.floor_cells) * @sizeOf(Cell) / 2);
             const need = nested_module.cellsFor(Cell, limit);
@@ -45299,12 +45311,20 @@ pub fn Database(comptime config: Config) type {
             // it has the option, and every view's below a CASCADED one.
             var cascade = false;
             self.workspace.view_check_count = 0;
+            // The role a level's relation is checked as: the invoker for
+            // the named view, then each view's owner for the relation it
+            // reads (the invoker's for a security_invoker view), as
+            // PostgreSQL's checkAsUser of the rewritten range table.
+            var checker: ?u32 = null;
             while (true) : (depth += 1) {
                 if (depth == config.tables) return error.StackDepthExceeded;
                 // Every view on the way to the base relation is restricted.
                 try self.restrictedView(view);
-                // Privileges on the view itself belong to the user.
-                if (!self.privilegedRole(snap)) {
+                const invoker = self.session.role;
+                if (checker) |role| self.session.role = role;
+                privileges: {
+                    defer self.session.role = invoker;
+                    if (self.privilegedRole(snap)) break :privileges;
                     if (rewritten.* == .merge) {
                         try self.needTable(view, CO.priv_select, snap);
                         for (rewritten.merge.whens[0..rewritten.merge.when_count]) |*when| switch (when.action) {
@@ -45417,6 +45437,8 @@ pub fn Database(comptime config: Config) type {
                     self.workspace.view_check_alias = shape.item.alias;
                 }
                 const base = try self.viewBase(text.bytes[0..text.len], &shape.item);
+                if (self.tables[view].view_flags & S.view_invoker_on == 0) checker = self.catalog_objects.owner(self.tables[view].oid, snap);
+                base_role.* = checker;
                 if (self.tables[base].relkind != 'v') break;
                 // A view under an INSTEAD OF trigger view is outside the subset.
                 if (rewritten.* == .merge) {
