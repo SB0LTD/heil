@@ -5772,13 +5772,24 @@ pub fn Exec(comptime config: types.Config) type {
                 set_cell: usize,
                 masks: []const u64,
                 plan: *const grouping_order.Order,
+                /// Dimension ROLLUP records (dimensionGroups): the cell
+                /// after `set_cell` is the bucket, whose level gives the
+                /// prefix: a fact bucket the full keys, `bucket_span` the
+                /// subtotal, past it the grand total. Zero: `set_cell`
+                /// holds the set itself.
+                bucket_span: usize = 0,
+                fn setOf(self: *const SetSorter, held: []const V.Cell, at: u32) usize {
+                    if (self.bucket_span == 0) return @intCast(held[at + self.set_cell].integer);
+                    const bucket: usize = @intCast(held[at + self.set_cell + 1].integer);
+                    return if (bucket < self.bucket_span) self.width else if (bucket == self.bucket_span) 1 else 0;
+                }
                 pub fn order(self: *const SetSorter, a: u32, b: u32) Error!i8 {
                     try self.query.session.checkpoint();
                     // A slice: with an internal workspace `cells` is an
                     // array, and a copy would put it on the stack.
                     const held: []const V.Cell = self.query.work.cells[0..];
-                    const sa: usize = @intCast(held[a + self.set_cell].integer);
-                    const sb: usize = @intCast(held[b + self.set_cell].integer);
+                    const sa = self.setOf(held, a);
+                    const sb = self.setOf(held, b);
                     const ca = self.plan.chain[sa];
                     const cb = self.plan.chain[sb];
                     if (ca != cb) return if (ca < cb) -1 else 1;
@@ -5807,6 +5818,10 @@ pub fn Exec(comptime config: types.Config) type {
             /// Sorts grouping-set records into PostgreSQL's output order;
             /// false (records untouched) when the sets exceed its capacity.
             fn sortSetRecords(self: *Query, p: *const B.Plan, masks: []const u64, records: []u32) Error!bool {
+                return self.sortSetRecordsAt(p, masks, records, 0);
+            }
+
+            fn sortSetRecordsAt(self: *Query, p: *const B.Plan, masks: []const u64, records: []u32, bucket_span: usize) Error!bool {
                 var sort_keys: [64]u8 = undefined;
                 var count: usize = 0;
                 for (p.order[0..p.order_count]) |key| {
@@ -5818,7 +5833,7 @@ pub fn Exec(comptime config: types.Config) type {
                 var plan: grouping_order.Order = .{};
                 if (!try grouping_order.plan(masks, sort_keys[0..count], &plan)) return false;
                 const scratch = try self.refs(records.len);
-                const sorter: SetSorter = .{ .query = self, .width = p.key_count, .set_cell = p.key_count + p.agg_count, .masks = masks, .plan = &plan };
+                const sorter: SetSorter = .{ .query = self, .width = p.key_count, .set_cell = p.key_count + p.agg_count, .masks = masks, .plan = &plan, .bucket_span = bucket_span };
                 _ = try sort_module.mergeSort(records, self.work.refs[scratch..][0..records.len], &sorter);
                 return true;
             }
@@ -12298,7 +12313,13 @@ pub fn Exec(comptime config: types.Config) type {
                         try self.appendDimensionGroup(p, &records, input.fact_position, fact_value, record, bucket);
                     }
                 }
-                if(records.count>1) {
+                if(records.count>1) sorted: {
+                    // ROLLUP: PostgreSQL's sorted grouping-sets order, as
+                    // groupingRollup emits it, so ORDER BY ties agree.
+                    if (rollup and p.key_count == 2) {
+                        const masks: [3]u64 = .{ 0, 1, 3 };
+                        if (try self.sortSetRecordsAt(p, masks[0..], self.handles(records), fact_span)) break :sorted;
+                    }
                     const scratch=try self.refs(records.count);const sorter:GroupSorter=.{.query=self,.width=p.key_count};
                     _=try sort_module.mergeSort(self.handles(records),self.work.refs[scratch..][0..records.count],&sorter);
                 }
