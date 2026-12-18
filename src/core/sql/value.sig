@@ -84,6 +84,10 @@ pub const Session = struct {
     row_security: bool = true,
     synchronize_seqscans: bool = true,
     quote_all_identifiers: bool = false,
+    /// standard_conforming_strings off (set by the caller): statements
+    /// read '...' with backslash escapes.
+    nonstandard_strings: bool = false,
+
     /// default_text_search_config as a text_search.Config ordinal (wave 4
     /// text-json; 1 is english).
     text_search_config: u8 = 1,
@@ -180,6 +184,8 @@ pub const DomainHook = struct {
     /// when it has no such label, 55P04 for a label this transaction added
     /// to an older type).
     enum_key: *const fn (ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64,
+    /// The pg_enum OID of an enum value (hashenum); null: unavailable.
+    enum_oid: ?*const fn (ptr: *anyopaque, type_oid: u32, key: u64) Error!u32 = null,
 };
 
 /// A value becoming a value of user type `oid` (a domain or a domain's
@@ -452,6 +458,8 @@ pub fn bitType(ty: Type) bool {
 
 /// pg_cast entries of the B11 types; null when the pair is not one of them.
 fn extendedCast(from: Type, to: Type, context: Context) ?bool {
+    // bytea <-> int2 / int4 / int8 (PostgreSQL 18), explicit.
+    if ((from == .bytea and (to == .int2 or to == .int4 or to == .int8)) or (to == .bytea and (from == .int2 or from == .int4 or from == .int8))) return context == .explicit;
     if (from == .void or to == .void) {
         // void (B11 wave 4): void_in/void_out only, by I/O conversion.
         if (stringType(to)) return context != .implicit;
@@ -925,8 +933,22 @@ pub fn Io(comptime config: types.Config) type {
                     used = try quoteInPlace(buffer, used, inner.len);
                 } else used = try appendFieldText(&item.cell, session, buffer, used);
             }
+            // Fields the type gained after the value was stored print as
+            // NULLs (a table's row type after ADD COLUMN).
+            if (record_module.typeOid(bytes) != types.record_oid) if (compositeLayout(session, record_module.typeOid(bytes))) |layout| {
+                var fields: catalog_objects.CompositeFields = .{ .bytes = layout };
+                var count: usize = 0;
+                while (fields.next()) |_| count += 1;
+                var at = record_module.fieldCount(bytes);
+                while (at < count) : (at += 1) {
+                    if (used == buffer.len) return error.TextCapacity;
+                    buffer[used] = ',';
+                    used += 1;
+                }
+            };
             if (used == buffer.len) return error.TextCapacity;
             buffer[used] = ')';
+
             return buffer[0 .. used + 1];
         }
 
@@ -993,7 +1015,7 @@ pub fn Io(comptime config: types.Config) type {
             try stack_guard.check();
             var at: usize = 0;
             while (at < input.len and record_module.space(input[at])) at += 1;
-            if (at >= input.len or input[at] != '(') return error.InvalidTextRepresentation;
+            if (at >= input.len or input[at] != '(') return malformedRecord(session, input, "Missing left parenthesis.");
             at += 1;
             var out: V.Text = .{};
             var builder = try V.Records.Builder.begin(&out, oid);
@@ -1002,13 +1024,14 @@ pub fn Io(comptime config: types.Config) type {
             while (fields.next()) |field| {
                 if (!first) {
                     // A missing comma: too few columns.
-                    if (at >= input.len or input[at] != ',') return error.InvalidTextRepresentation;
+                    if (at >= input.len) return malformedRecord(session, input, "Unexpected end of input.");
+                    if (input[at] != ',') return malformedRecord(session, input, "Too few columns.");
                     at += 1;
                 }
                 first = false;
                 const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 const data_type = types.dataTypeOf(typed.ty);
-                const scanned = try record_module.scanField(input, &at, scratch);
+                const scanned = record_module.scanField(input, &at, scratch) catch |err| return if (err == error.InvalidTextRepresentation) malformedRecord(session, input, "Unexpected end of input.") else err;
                 const cell: V.Cell = if (scanned.null_value) .null_value else if (typed.ty == .record) blk: {
                     // A nested composite field (records lane).
                     if (level >= V.record_depth) return error.StatementTooComplex;
@@ -1017,11 +1040,18 @@ pub fn Io(comptime config: types.Config) type {
                 } else parse(typed.ty, field.typmod, scratch[0..scanned.len], session) catch |err| return fieldInputFailure(session, err, typed.ty, scratch[0..scanned.len]);
                 try builder.append(data_type, if (typed.ty == .record) typed.typmod else field.typmod, &cell);
             }
-            if (at >= input.len or input[at] != ')') return error.InvalidTextRepresentation;
+            if (at >= input.len) return malformedRecord(session, input, "Unexpected end of input.");
+            if (input[at] != ')') return malformedRecord(session, input, "Too many columns.");
             at += 1;
             while (at < input.len and record_module.space(input[at])) at += 1;
-            if (at != input.len) return error.InvalidTextRepresentation;
+            if (at != input.len) return malformedRecord(session, input, "Junk after right parenthesis.");
             return .{ .record = out };
+        }
+
+        /// record_in's 22P02: malformed record literal: "<input>" + DETAIL.
+        noinline fn malformedRecord(session: *const Session, input: []const u8, detail: []const u8) Error {
+            if (session.report) |report| _ = report.begin(error.InvalidTextRepresentation).message("malformed record literal: \"{s}\"", .{input}).detail("{s}", .{detail});
+            return error.InvalidTextRepresentation;
         }
 
         /// A record field (or range bound) its type's input function
@@ -1263,7 +1293,27 @@ pub fn Io(comptime config: types.Config) type {
             return bytes[0..end];
         }
 
+        /// bytea_int2 / bytea_int4 / bytea_int8: the bytes, most
+        /// significant first, in the integer's width (shorter is zero-
+        /// extended; longer is out of range).
+        noinline fn byteaInteger(bytes: []const u8, to: Type, session: *const Session) Error!V.Cell {
+            const width: usize = if (to == .int2) 2 else if (to == .int4) 4 else 8;
+            if (bytes.len > width) {
+                if (session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("{s} out of range", .{if (to == .int2) "smallint" else if (to == .int4) "integer" else "bigint"});
+                return error.NumericValueOutOfRange;
+            }
+            var word: u64 = 0;
+            for (bytes) |byte| word = (word << 8) | byte;
+            const value: i64 = switch (width) {
+                2 => @as(i16, @bitCast(@as(u16, @truncate(word)))),
+                4 => @as(i32, @bitCast(@as(u32, @truncate(word)))),
+                else => @bitCast(word),
+            };
+            return .{ .integer = value };
+        }
+
         fn textCell(bytes: []const u8) Error!V.Cell {
+
             var text: V.Text = .{};
             try appendBytes(&text, bytes);
             return .{ .text = text };
@@ -1496,7 +1546,115 @@ pub fn Io(comptime config: types.Config) type {
         /// lane): with a statement value region it writes there and
         /// finishArray keeps a result longer than a cell out of line;
         /// without one it is the inline writer (TextCapacity beyond).
+        /// int2vectorin / oidvectorin: whitespace-separated int2 (oid)
+        /// values; a one-dimensional array with lower bound 0 marked as a
+        /// vector. Each token's error is its element input's (int2in /
+        /// oidin) naming the token.
+        noinline fn vectorIn(oid: bool, input: []const u8, session: *const Session) Error!V.Cell {
+            const element_type: Type = if (oid) .oid else .int2;
+            var count: usize = 0;
+            var at: usize = 0;
+            while (true) {
+                while (at < input.len and isVectorSpace(input[at])) at += 1;
+                if (at == input.len) break;
+                const start = at;
+                while (at < input.len and !isVectorSpace(input[at])) at += 1;
+                const token = input[start..at];
+                // oidvectorin reads the digits (uint32in_subr) and goes on
+                // at the first other byte: "01XYZ" is 01 then "XYZ".
+                var end = token.len;
+                if (oid) {
+                    var digits: usize = 0;
+                    if (digits < token.len and (token[digits] == '-' or token[digits] == '+')) digits += 1;
+                    while (digits < token.len and token[digits] >= '0' and token[digits] <= '9') digits += 1;
+                    if (digits > 0 and digits < token.len and token[digits - 1] >= '0' and token[digits - 1] <= '9') end = digits;
+                }
+                var piece = token[0..end];
+                while (true) {
+                    _ = parse(element_type, -1, piece, session) catch |err| {
+                        if (session.report) |report| switch (err) {
+                            error.InvalidTextRepresentation => _ = report.begin(err).message("invalid input syntax for type {s}: \"{s}\"", .{ if (oid) "oid" else "smallint", piece }),
+                            error.NumericValueOutOfRange, error.IntegerOverflow => {
+                                _ = report.begin(error.NumericValueOutOfRange).message("value \"{s}\" is out of range for type {s}", .{ piece, if (oid) "oid" else "smallint" });
+                                return error.NumericValueOutOfRange;
+                            },
+                            else => {},
+                        };
+                        return if (err == error.IntegerOverflow) error.NumericValueOutOfRange else err;
+                    };
+                    count += 1;
+                    if (end == token.len) break;
+                    const rest = token[end..];
+                    piece = rest;
+                    end = token.len;
+                    _ = parse(element_type, -1, rest, session) catch |err| {
+                        if (session.report) |report| if (err == error.InvalidTextRepresentation) {
+                            _ = report.begin(err).message("invalid input syntax for type oid: \"{s}\"", .{rest});
+                        };
+                        return err;
+                    };
+                    count += 1;
+                    break;
+                }
+            }
+            var text: V.Text = .{};
+            var layout: array_module.Shape = .{ .element = types.dataTypeOf(element_type) };
+            if (count != 0) {
+                layout.ndim = 1;
+                layout.dims[0] = @intCast(count);
+                layout.lbounds[0] = 0;
+            }
+            var writer = try V.Arrays.Writer.begin(&text, &layout);
+            at = 0;
+            while (true) {
+                while (at < input.len and isVectorSpace(input[at])) at += 1;
+                if (at == input.len) break;
+                const start = at;
+                while (at < input.len and !isVectorSpace(input[at])) at += 1;
+                const token = input[start..at];
+                var end = token.len;
+                if (oid) {
+                    var digits: usize = 0;
+                    if (digits < token.len and (token[digits] == '-' or token[digits] == '+')) digits += 1;
+                    while (digits < token.len and token[digits] >= '0' and token[digits] <= '9') digits += 1;
+                    if (digits > 0 and digits < token.len) end = digits;
+                }
+                try writer.append(&(try parse(element_type, -1, token[0..end], session)));
+            }
+            try writer.finish(config.text_bytes);
+            array_module.markVector(text.bytes[0..text.len], true);
+            return .{ .array = text };
+        }
+
+        /// An array as an int2vector / oidvector: one dimension without
+        /// NULLs, renumbered from 0 ("array is not a valid oidvector").
+        pub fn toVector(cell: *const V.Cell, oid: bool, session: *const Session) Error!V.Cell {
+            const bytes = cell.array.slice();
+            if (array_module.isVector(bytes)) return cell.*;
+            const shape = V.Arrays.shape(bytes);
+            if (shape.ndim != 1 or shape.has_nulls) {
+                if (session.report) |report| _ = report.begin(error.InvalidParameterValue).message("array is not a valid {s}", .{if (oid) "oidvector" else "int2vector"});
+                return error.InvalidParameterValue;
+            }
+            var text: V.Text = .{};
+            var layout = shape;
+            layout.lbounds[0] = 0;
+            var writer = try V.Arrays.Writer.begin(&text, &layout);
+            var reader = V.Arrays.Reader.init(bytes);
+            var element: V.Cell = undefined;
+            while (reader.next(&element)) try writer.append(&element);
+            try writer.finish(config.text_bytes);
+            array_module.markVector(text.bytes[0..text.len], true);
+            return .{ .array = text };
+        }
+
+        fn isVectorSpace(byte: u8) bool {
+
+            return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r' or byte == '\x0b' or byte == '\x0c';
+        }
+
         pub fn arrayWriter(out: *V.Text, layout: *const array_module.Shape, session: *const Session) Error!V.Arrays.Writer {
+
             return V.Arrays.Writer.beginIn(out, layout, spillRegion(session));
         }
 
@@ -1688,9 +1846,14 @@ pub fn Io(comptime config: types.Config) type {
                     const text = try textIn(out.slice(), session);
                     break :blk if (ty == .tsvector) V.Cell{ .tsvector = text } else V.Cell{ .tsquery = text };
                 },
-                // array_in applies the typmod to every element itself.
-                _ => return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),
+                // int2vectorin / oidvectorin: elements separated by spaces.
+                _ => if (typmod == ast.int2vector_typmod or typmod == ast.oidvector_typmod)
+                    return vectorIn(typmod == ast.oidvector_typmod, input, session)
+                else
+                    // array_in applies the typmod to every element itself.
+                    return ArrayText.parse(types.elementType(ty) orelse return error.UndefinedFunction, typmod, input, session),
             };
+
             return applyTypmodIn(cell, ty, typmod, spillRegion(session));
         }
 
@@ -1985,9 +2148,23 @@ pub fn Io(comptime config: types.Config) type {
             return error.DatetimeFieldOverflow;
         }
 
+        /// float_overflow_error / float_underflow_error (22003).
+        pub noinline fn floatRangeFailure(session: *const Session, underflow: bool) Error {
+            const report = session.report orelse return error.NumericValueOutOfRange;
+            _ = report.begin(error.NumericValueOutOfRange).message("value out of range: {s}", .{if (underflow) "underflow" else "overflow"});
+            return error.NumericValueOutOfRange;
+        }
+
+        /// A float operator's range error: overflow when the raw result is
+        /// infinite, underflow when it is zero (division by zero is kept).
+        noinline fn floatOpFailure(session: *const Session, err: Error, raw: anytype) Error {
+            if (err != error.NumericValueOutOfRange) return err;
+            return floatRangeFailure(session, !float_text.isInf(raw));
+        }
+
         /// int84 / int42 ...: `smallint out of range` and its kin for the
         /// client (messages lane; off the cast's own frame).
-        noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
+        pub noinline fn integerRangeFailure(session: *const Session, err: Error, to: Type) Error {
             const report = session.report orelse return err;
             const text = switch (to) {
                 .int2 => "smallint out of range",
@@ -2107,6 +2284,16 @@ pub fn Io(comptime config: types.Config) type {
                 var buffer: [4]u8 = undefined;
                 return cast(try textCell(try format(&cell, true, session, &buffer)), .text, to, typmod, session);
             }
+            if (cell == .bytea and (to == .int2 or to == .int4 or to == .int8)) return byteaInteger(cell.bytea.slice(), to, session);
+            if (to == .bytea and cell == .integer and (from == .int2 or from == .int4 or from == .int8)) {
+                // int2send / int4send / int8send: big-endian, two's complement.
+                const width: usize = if (from == .int2) 2 else if (from == .int4) 4 else 8;
+                var bytes: [8]u8 = undefined;
+                std.mem.writeInt(u64, &bytes, @bitCast(cell.integer), .big);
+                var text: V.Text = .{};
+                try appendBytes(&text, bytes[8 - width ..]);
+                return .{ .bytea = text };
+            }
             if (cell == .xml and to != .xml) {
                 // xml -> text is binary coercible: the stored text (a wide
                 // SQL/XML result keeps pointing at its bytes).
@@ -2188,20 +2375,20 @@ pub fn Io(comptime config: types.Config) type {
                         const range = integerRange(to);
                         break :blk V.Cell{ .integer = float_text.toInt(value, range.low, range.high) catch return integerRangeFailure(session, if (to == .int2) error.NumericValueOutOfRange else error.IntegerOverflow, to) };
                     },
-                    .text => |*value| try parse(to, -1, value.slice(), session),
+                    .text => |*value| parse(to, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, to, value.slice()),
                     // bittoint4 / bittoint8.
                     .bits => |*value| V.Cell{ .integer = try value.toInteger(if (to == .int4) 32 else 64) },
                     else => return error.CannotCoerce,
                 },
                 .oid, .xid => switch (cell) {
                     .integer => |value| V.Cell{ .integer = if (from == .int4 and value < 0) value + 4294967296 else checkedInteger(value, .oid) catch |err| return integerRangeFailure(session, err, to) },
-                    .text => |*value| try parse(.oid, -1, value.slice(), session),
+.text => |*value| parse(.oid, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, to, value.slice()),
                     else => return error.CannotCoerce,
                 },
                 .boolean => switch (cell) {
                     .integer => |value| V.Cell{ .boolean = value != 0 },
                     .boolean => cell,
-                    .text => |*value| V.Cell{ .boolean = try expr.parseBoolean(value.slice()) },
+                    .text => |*value| parse(.boolean, -1, value.slice(), session) catch |err| return fieldInputFailure(session, err, .boolean, value.slice()),
                     else => return error.CannotCoerce,
                 },
                 .mysql_bigint_unsigned => switch (cell) {
@@ -2229,8 +2416,8 @@ pub fn Io(comptime config: types.Config) type {
                     .float4 => cell,
                     .float8 => |value| blk: {
                         const narrowed: f32 = @floatCast(value);
-                        if (float_text.isInf(narrowed) and !float_text.isInf(value)) return error.NumericValueOutOfRange;
-                        if (narrowed == 0 and value != 0) return error.NumericValueOutOfRange;
+                        if (float_text.isInf(narrowed) and !float_text.isInf(value)) return floatRangeFailure(session, false);
+                        if (narrowed == 0 and value != 0) return floatRangeFailure(session, true);
                         break :blk V.Cell{ .float4 = narrowed };
                     },
                     .text => |*value| try parse(.float4, -1, value.slice(), session),
@@ -2331,7 +2518,10 @@ pub fn Io(comptime config: types.Config) type {
                     .timestamp => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(value) } else @as(V.Cell, .null_value),
                     .timestamptz => |value| if (temporal.finiteTimestamp(value)) V.Cell{ .time = time_of_day.ofTimestamp(temporal.toLocal(&session.zone, value)) } else @as(V.Cell, .null_value),
                     // interval_time: "cannot convert infinite interval to time".
-                    .interval => |value| if (temporal.finiteInterval(value)) V.Cell{ .time = time_of_day.fromInterval(value) } else return error.DatetimeFieldOverflow,
+                    .interval => |value| if (temporal.finiteInterval(value)) V.Cell{ .time = time_of_day.fromInterval(value) } else {
+                        if (session.report) |report| _ = report.begin(error.DatetimeFieldOverflow).message("cannot convert infinite interval to time", .{});
+                        return error.DatetimeFieldOverflow;
+                    },
                     .text => |*value| try parse(.time, -1, value.slice(), session),
                     else => return error.CannotCoerce,
                 },
@@ -2469,14 +2659,21 @@ pub fn Io(comptime config: types.Config) type {
         /// both sides to the operator's type) and the datetime operators.
         pub fn arithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell, result: Type, session: *const Session) Error!V.Cell {
             if (try timeArithmetic(op, left, right, session)) |cell| return cell;
-            if (try moneyArithmetic(op, left, right)) |cell| return cell;
+            if (moneyArithmetic(op, left, right) catch |err| return moneyFailure(session, err)) |cell| return cell;
             if (try lsnArithmetic(op, left, right)) |cell| return cell;
-            if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right);
+            if (left.* == .range and right.* == .range) return rangeArithmetic(op, left, right) catch |err| {
+                // range_union / range_minus: 22000 for a gap.
+                if (err == error.DataException and (op == .add or op == .sub)) if (session.report) |report| {
+                    _ = report.begin(err).message("result of range {s} would not be contiguous", .{if (op == .add) "union" else "difference"});
+                };
+                return err;
+            };
             switch (left.*) {
+
                 .integer => |a| switch (right.*) {
                     .integer => |b| {
-                        const value = try expr.arithmetic(op, .int8, a, b);
-                        return .{ .integer = try checkedInteger(value, result) };
+                        const value = expr.arithmetic(op, .int8, a, b) catch |err| return integerRangeFailure(session, err, if (integral(result)) result else .int8);
+                        return .{ .integer = checkedInteger(value, result) catch |err| return integerRangeFailure(session, err, result) };
                     },
                     .date => |b| return .{ .date = try temporal.datePlusDays(b, a) },
                     else => {},
@@ -2496,20 +2693,20 @@ pub fn Io(comptime config: types.Config) type {
                 .float8 => |a| {
                     const b = right.float8;
                     return .{ .float8 = switch (op) {
-                        .add => try F8.add(a, b),
-                        .sub => try F8.sub(a, b),
-                        .mul => try F8.mul(a, b),
-                        .div => try F8.div(a, b),
+                        .add => F8.add(a, b) catch |err| return floatOpFailure(session, err, a + b),
+                        .sub => F8.sub(a, b) catch |err| return floatOpFailure(session, err, a - b),
+                        .mul => F8.mul(a, b) catch |err| return floatOpFailure(session, err, a * b),
+                        .div => F8.div(a, b) catch |err| return floatOpFailure(session, err, if (b == 0) 0 else a / b),
                         else => return error.UndefinedFunction,
                     } };
                 },
                 .float4 => |a| {
                     const b = right.float4;
                     return .{ .float4 = switch (op) {
-                        .add => try F4.add(a, b),
-                        .sub => try F4.sub(a, b),
-                        .mul => try F4.mul(a, b),
-                        .div => try F4.div(a, b),
+                        .add => F4.add(a, b) catch |err| return floatOpFailure(session, err, a + b),
+                        .sub => F4.sub(a, b) catch |err| return floatOpFailure(session, err, a - b),
+                        .mul => F4.mul(a, b) catch |err| return floatOpFailure(session, err, a * b),
+                        .div => F4.div(a, b) catch |err| return floatOpFailure(session, err, if (b == 0) 0 else a / b),
                         else => return error.UndefinedFunction,
                     } };
                 },
@@ -2620,6 +2817,17 @@ pub fn Io(comptime config: types.Config) type {
 
         /// MONEY operators (cash.c): money +- money, money * / integer or
         /// float8, number * money and money / money (float8).
+        /// cash.c's overflow message (22003).
+        noinline fn moneyFailure(session: *const Session, err: Error) Error {
+            switch (err) {
+                error.NumericValueOutOfRange, error.IntegerOverflow => {
+                    if (session.report) |report| _ = report.begin(error.NumericValueOutOfRange).message("money out of range", .{});
+                    return error.NumericValueOutOfRange;
+                },
+                else => return err,
+            }
+        }
+
         fn moneyArithmetic(op: ast.Op, left: *const V.Cell, right: *const V.Cell) Error!?V.Cell {
             switch (left.*) {
                 .money => |a| switch (right.*) {
@@ -2738,7 +2946,17 @@ pub fn Io(comptime config: types.Config) type {
         /// `x AT TIME ZONE INTERVAL ...` (timestamp_izone, timetz_izone):
         /// the interval is the offset east of UTC; months or days are 22023.
         pub fn atZoneInterval(cell: *const V.Cell, span: temporal.Interval, session: *const Session) Error!V.Cell {
-            if (span.months != 0 or span.days != 0) return error.InvalidParameterValue;
+            if (span.months != 0 or span.days != 0) {
+                // timestamp_izone & co.: 22023 naming the interval.
+                if (session.report) |report| {
+                    var buffer: [128]u8 = undefined;
+                    const text = temporal.formatIntervalStyle(span, session.interval_style, &buffer);
+
+                    _ = report.begin(error.InvalidParameterValue).message("interval time zone \"{s}\" must {s}", .{ text, if (temporal.finiteInterval(span)) "not include months or days" else "be finite" });
+                }
+                return error.InvalidParameterValue;
+            }
+
             const east = @divTrunc(span.us, temporal.usecs_per_second);
             const shift = east * temporal.usecs_per_second;
             return switch (cell.*) {

@@ -2470,6 +2470,12 @@ pub fn Database(comptime config: Config) type {
                 return db.enumLabelText(type_oid, key, out, db.detachedEnumSnapshot(self.snapshot));
             }
 
+            fn readEnumOid(ptr: *anyopaque, type_oid: u32, key: u64) Error!u32 {
+                const self: *Context = @ptrCast(@alignCast(ptr));
+                const db = self.database orelse return error.InvalidParameterValue;
+                return db.enumOidOf(type_oid, key, db.detachedEnumSnapshot(self.snapshot));
+            }
+
             fn readEnumKey(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
                 const self: *Context = @ptrCast(@alignCast(ptr));
                 const db = self.database orelse return error.InvalidParameterValue;
@@ -2509,7 +2515,7 @@ pub fn Database(comptime config: Config) type {
                 if (db.detachedReadsBlocked()) return error.UnsupportedStatement;
                 self.session.sequences=null;
                 self.installComposites();
-                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey};
+                self.domain_hook=.{.ptr=self,.check=&domainUnavailableHook,.default=&domainDefaultUnavailableHook,.enum_label=&readEnumLabel,.enum_key=&readEnumKey,.enum_oid=&readEnumOid};
                 self.session.domains=&self.domain_hook;
                 var parsed:A.Statement=undefined;
                 try P.parseInto(source,&self.workspace.nodes,.{.dialect=self.dialect,.literal_limit=if (self.session.max_value_bytes != 0) db.literalLimit() else 0},&parsed);
@@ -5513,9 +5519,10 @@ pub fn Database(comptime config: Config) type {
         /// fails the batch after checking later statements for syntax errors.
         pub fn preflightPostgresBatch(self: *Self, source: []const u8) Error!usize {
             for (source) |byte| if (byte == 0) return error.Syntax;
-            var statements: PostgresStatements = .{ .source = source };
+            var statements: PostgresStatements = .{ .source = source, .standard_conforming_strings = !self.session.nonstandard_strings };
             var count: usize = 0;
             var unsupported = false;
+
             self.clearMessages();
             while (try statements.next()) |part| {
                 count += 1;
@@ -5677,7 +5684,8 @@ pub fn Database(comptime config: Config) type {
             var top: *P.Parsed = &own_top;
             const outer_pool = self.workspace.override;
             defer self.releasePreparsed(outer_pool);
-            const parse_options: parser_module.Options = .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit() };
+            const parse_options: parser_module.Options = .{ .mode = options.mode, .dialect = self.dialect, .literal_limit = self.literalLimit(), .standard_strings = !self.session.nonstandard_strings };
+            if (!routine and !options.@"resume" and self.session.nonstandard_strings) self.nonstandardStringWarnings(slot, source);
             if (routine) {
                 own_top = .{ .command = .{ .control = .commit } };
             } else if (if (options.@"resume") null else self.takePreparsed(source, parse_options)) |pre| {
@@ -5685,7 +5693,7 @@ pub fn Database(comptime config: Config) type {
                 top = &pre.top;
             } else P.parseTopInto(source, self.workspace.pool(), parse_options, &own_top) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
-                if (err == error.Syntax) self.syntaxFailure(source);
+                if (err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode)) self.syntaxFailure(source);
                 return legacy(options.mode, err);
             };
             const parsed = &top.command;
@@ -10691,11 +10699,16 @@ pub fn Database(comptime config: Config) type {
                 if (column.data_type != .record or column.typmod <= 0) continue;
                 if (try self.rowTypeReaches(@intCast(column.typmod), row_type, snap)) return error.InvalidTableDefinition;
             }
-            var reshaped = alter.count != source.column_count;
-            if (!reshaped) for (alter.columns[0..alter.count], source.columns[0..source.column_count]) |*new, *old| {
+            // Columns appended after the existing ones (ADD COLUMN, whose
+            // default the binder allows only as NULL while the row type is
+            // stored): stored values read the missing trailing fields as
+            // NULL, as heap tuples with fewer attributes do.
+            var reshaped = alter.count < source.column_count;
+            if (!reshaped) for (alter.columns[0..source.column_count], source.columns[0..source.column_count]) |*new, *old| {
                 if (new.data_type != old.data_type or new.typmod != old.typmod) reshaped = true;
             };
             if (reshaped and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) return error.UnsupportedStatement;
+
         }
 
         /// Whether row type `from` is `target` or holds a field that
@@ -11997,6 +12010,19 @@ pub fn Database(comptime config: Config) type {
             return self.enumLabelText(type_oid, key, out, self.enumSnapshot());
         }
 
+        fn enumOidHook(ptr: *anyopaque, type_oid: u32, key: u64) Error!u32 {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            return self.enumOidOf(type_oid, key, self.enumSnapshot());
+        }
+
+        /// The pg_enum OID of the label with sort key `key`.
+        fn enumOidOf(self: *const Self, type_oid: u32, key: u64, snap: Snapshot) Error!u32 {
+            const object = self.enumObject(type_oid, snap) orelse return error.UndefinedObject;
+            var entries = object.enumEntries();
+            while (entries.next()) |entry| if (entry.key == key) return entry.oid;
+            return error.InternalError;
+        }
+
         fn enumKeyHook(ptr: *anyopaque, type_oid: u32, label: []const u8) Error!u64 {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             return self.enumKeyOf(type_oid, label, self.enumSnapshot());
@@ -12526,11 +12552,20 @@ pub fn Database(comptime config: Config) type {
             if (builtin_provider) {
                 const name = locale orelse return error.InvalidObjectDefinition;
                 switch (collation.builtinLocale(name)) {
-                    .invalid => return error.WrongObjectType,
-                    // The builtin provider's Unicode locales (honest gap).
-                    .unsupported => return error.UnsupportedStatement,
+                    .invalid => {
+                        _ = self.messages.begin(error.WrongObjectType).message("invalid locale name \"{s}\" for builtin provider", .{name});
+                        return error.WrongObjectType;
+                    },
+                    .unicode_fast => kind = .unicode_fast,
                     .c => {},
+
+                    .c_utf8 => {
+                        // builtin_validate_locale's canonical spelling.
+                        locale = "C.UTF-8";
+                        kind = .builtin_utf8;
+                    },
                 }
+
                 collate = null;
                 ctype = null;
             } else {
@@ -25114,7 +25149,7 @@ pub fn Database(comptime config: Config) type {
             self.output_hook = .{ .ptr = self, .call = &sequenceCall, .relation_name = &relationName, .relation_display_name = &relationDisplayName, .namespace_name = &postgresNamespaceName, .routine_name = &postgresRoutineName, .type_name = &postgresTypeName, .composite_layout = &compositeLayoutHook, .type_oid = &postgresTypeOid, .procedure_name = &postgresProcedureName, .role_name = &postgresRoleName };
             self.session.sequences = &self.output_hook;
             // Enum labels format after the statement too (domains lane).
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_oid = &enumOidHook };
             self.session.domains = &self.domain_hook;
         }
 
@@ -25140,7 +25175,7 @@ pub fn Database(comptime config: Config) type {
             self.session.prng = &self.sessionState().prng;
             self.routine_hook = .{ .ptr = self, .call = &routineHookCall, .call_defaults = &routineHookDefaults, .prepare = &routineHookPrepare, .rows = &routineHookRows, .transition = &routineHookTransition };
             self.session.routines = &self.routine_hook;
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_oid = &enumOidHook };
             self.session.domains = &self.domain_hook;
             self.domain_depth = 0;
             self.session.routine_frame = null;
@@ -33291,7 +33326,10 @@ pub fn Database(comptime config: Config) type {
                 .window_keys => report.message("a window has more than {d} PARTITION BY or ORDER BY keys, or the windows of the statement more than {d} keys together, or those of one query block more than {d} (the window_keys, window_key_pool and block_window_keys limits, build options)", .{ config.window_keys, config.window_key_pool, config.block_window_keys }),
                 .group_keys => report.message("GROUPING SETS, ROLLUP or CUBE over more than 64 keys (a limit of the engine with no option of its own)", .{}),
                 .grouping_sets => report.message("GROUP BY expands to more than 4096 grouping sets (a limit of the engine with no option of its own)", .{}),
-                .fixed => report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
+                .fixed => if (pool.limit_what.ptr == array_module.dimensions_limit_what.ptr)
+                    report.message("number of array dimensions ({d}) exceeds the maximum allowed ({d})", .{ pool.limit_max, array_module.max_dims })
+                else
+                    report.message("the statement has more than {d} {s} (a limit of the engine with no option of its own)", .{ pool.limit_max, pool.limit_what }),
                 .work_cells => report.message("the statement needs more than the {d} value cells of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.cells.len, held }),
                 .work_refs => report.message("the statement needs more than the {d} row references of the query workspace{s} (the work_rows limit, the --work-rows server option)", .{ work.refs.len, held }),
                 .work_fit => report.message("{s} did not fit the query workspace of {d} value cells and {d} row references (the work_rows limit, the --work-rows server option)", .{ work.fit, work.cells.len, work.refs.len }),
@@ -33331,11 +33369,53 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_identifier => builder.message("unterminated quoted identifier at or near \"{s}\"", .{near}),
                 .unterminated_dollar => builder.message("unterminated dollar-quoted string at or near \"{s}\"", .{near}),
                 .unterminated_comment => builder.message("unterminated /* comment at or near \"{s}\"", .{near}),
+                .numeric_junk => builder.message("trailing junk after numeric literal at or near \"{s}\"", .{near}),
+                .parameter_junk => builder.message("trailing junk after parameter at or near \"{s}\"", .{near}),
+                .invalid_hexadecimal => builder.message("invalid hexadecimal integer at or near \"{s}\"", .{near}),
+                .invalid_octal => builder.message("invalid octal integer at or near \"{s}\"", .{near}),
+                .invalid_binary => builder.message("invalid binary integer at or near \"{s}\"", .{near}),
+                .unicode_escape => builder.message("invalid Unicode escape", .{}).hint("Unicode escapes must be \\XXXX or \\+XXXXXX.", .{}),
+                .unicode_escape_e => out.begin(error.InvalidEscapeSequence).position(pool.syntax_start).message("invalid Unicode escape", .{}).hint("Unicode escapes must be \\uXXXX or \\UXXXXXXXX.", .{}),
+                .surrogate_pair => builder.message("invalid Unicode surrogate pair", .{}),
+                .surrogate_pair_near => builder.message("invalid Unicode surrogate pair at or near \"{s}\"", .{near}),
+                .escape_value => builder.message("invalid Unicode escape value", .{}),
+                .escape_value_near => builder.message("invalid Unicode escape value at or near \"{s}\"", .{near}),
+                .uescape_literal => builder.message("UESCAPE must be followed by a simple string literal at or near \"{s}\"", .{near}),
+                .uescape_character => builder.message("invalid Unicode escape character at or near \"{s}\"", .{near}),
+                .unsafe_unicode => out.begin(error.UnsupportedStatement).position(pool.syntax_start).message("unsafe use of string constant with Unicode escapes", .{})
+                    .detail("String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.", .{}),
                 else => builder.message("syntax error at or near \"{s}\"", .{near}),
             };
         }
 
+        /// standard_conforming_strings off with escape_string_warning on:
+        /// scan.l's WARNING for each '...' holding a backslash, from its
+        /// first escape, at the literal (before the statement runs).
+        noinline fn nonstandardStringWarnings(self: *Self, slot: u16, source: []const u8) void {
+            var setting: [16]u8 = undefined;
+            const length = self.settingText(slot, "escape_string_warning", &setting) catch return;
+            const value = setting[0..length];
+            if (value.len == 0 or value[0] == 'f' or value[0] == 'F' or value[0] == 'n' or value[0] == 'N' or value[0] == '0' or
+                (value.len >= 2 and (value[0] == 'o' or value[0] == 'O') and (value[1] == 'f' or value[1] == 'F'))) return;
+            var tokens: lexer.Tokenizer = .{ .source = source, .text_limit = std.math.maxInt(usize), .dialect = self.dialect, .standard_strings = false };
+            while (true) {
+                const token = tokens.next() catch return;
+                if (token.kind == .end) return;
+                if (token.kind != .string or token.form != .backslash) continue;
+                const literal_body = source[token.start..token.end];
+                const escape = std.mem.indexOfScalar(u8, literal_body, '\\') orelse continue;
+                const after: u8 = if (escape + 1 < literal_body.len) literal_body[escape + 1] else 0;
+                const builder = self.notice(.warning).state("22P06").parseTime().at(token.start - 1);
+                switch (after) {
+                    '\\' => builder.message("nonstandard use of \\\\ in a string literal", .{}).hint("Use the escape string syntax for backslashes, e.g., E'\\\\'.", .{}).send(),
+                    '\'' => builder.message("nonstandard use of \\' in a string literal", .{}).hint("Use '' to write quotes in strings, or use the escape string syntax (E'...').", .{}).send(),
+                    else => builder.message("nonstandard use of escape in a string literal", .{}).hint("Use the escape string syntax for escapes, e.g., E'\\r\\n'.", .{}).send(),
+                }
+            }
+        }
+
         /// scan.l's message for a routine statement (DO, CALL, CREATE
+
         /// FUNCTION, ...) whose text does not scan: an unterminated
         /// dollar-quoted body is 42601 with PostgreSQL's text (B12 wave 7,
         /// RB-35).
@@ -33355,7 +33435,10 @@ pub fn Database(comptime config: Config) type {
                 .unterminated_dollar => .unterminated_dollar,
                 .unterminated_comment => .unterminated_comment,
                 .token => .token,
+                .numeric_junk, .parameter_junk, .invalid_hexadecimal, .invalid_octal, .invalid_binary => .token,
+                .unicode_escape, .unicode_escape_e, .surrogate_pair, .surrogate_pair_near, .escape_value, .escape_value_near, .uescape_literal, .uescape_character, .unsafe_unicode => .token,
                 .none => return,
+
             };
             if (pool.syntax_kind == .token) {
                 // The offending bytes up to the next space (noteSyntax).
@@ -33413,6 +33496,14 @@ pub fn Database(comptime config: Config) type {
             level: messages.Level,
             code: [5]u8 = "00000".*,
             parse_time: bool = false,
+            position: u32 = 0,
+
+            /// The statement position of `offset` (scan.l's warnings).
+            pub fn at(self: NoticeBuilder, offset: usize) NoticeBuilder {
+                var copy = self;
+                copy.position = @intCast(@min(offset, std.math.maxInt(u32) - 1) + 1);
+                return copy;
+            }
 
             /// A notice of the parse (sent before a query's RowDescription).
             pub fn parseTime(self: NoticeBuilder) NoticeBuilder {
@@ -33453,7 +33544,7 @@ pub fn Database(comptime config: Config) type {
                 const record = &self.db.notice_record;
                 var code = self.code;
                 if (self.level == .warning and std.mem.eql(u8, &code, "00000")) code = "01000".*;
-                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context), .parse_time = self.parse_time });
+                self.db.emitNotice(&.{ .level = self.level, .state = code, .message = record.text(.message), .detail = record.text(.detail), .hint = record.text(.hint), .context = record.text(.context), .parse_time = self.parse_time, .position = self.position });
             }
         };
 
@@ -36077,7 +36168,7 @@ pub fn Database(comptime config: Config) type {
         fn describeBody(self: *Self, slot: ?u16, source: []const u8, result: *Result) Error!void {
             self.installRole();
             // Enum labels and domains resolve while binding (domains lane).
-            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook };
+            self.domain_hook = .{ .ptr = self, .check = &domainCheckHook, .default = &domainDefaultHook, .enum_label = &enumLabelHook, .enum_key = &enumKeyHook, .enum_oid = &enumOidHook };
             self.session.domains = &self.domain_hook;
             if (R.classify(source)) |kind| {
                 var routine: R.Statement = undefined;

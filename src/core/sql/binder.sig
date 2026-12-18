@@ -38,6 +38,7 @@ const row_types = @import("row_types.sig");
 const messages = @import("messages.sig");
 const routine_types = @import("routine_types.sig");
 const FB = @import("functions_builtin.sig");
+const FT = @import("functions_types.sig");
 const SD = @import("sequence_data.sig");
 const JS = @import("json_sets.sig");
 const IC = @import("index_catalog.sig");
@@ -2358,7 +2359,7 @@ pub fn Binder(comptime config: types.Config) type {
                     while (start > 0 and source[start - 1] != '$') start -= 1;
                     return if (start > 0) start - 1 else 0;
                 },
-                .escape => return start -| 2,
+                .escape, .hex_bits, .bin_bits => return start -| 2,
                 .unicode => return start -| 3,
                 else => return start -| 1,
             }
@@ -2398,7 +2399,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // Validated now, converted again at evaluation (an interval's
                     // fields, a record[]'s element type, an enum's type from the
                     // node's typmod).
-                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target)) n.typmod else -1, text.slice(), context.session),
+                    else => _ = try Io.parse(target, if (target == .interval or types.recordArray(target) or types.enumType(target) or n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) n.typmod else -1, text.slice(), context.session),
+
                 }
             }
         }
@@ -2664,7 +2666,17 @@ pub fn Binder(comptime config: types.Config) type {
                 n.ty = right;
                 return;
             }
+            if (sub and left == .date and right == .time) {
+                // No date - time operator: time casts implicitly to
+                // interval and date - interval gives a timestamp.
+                n.a = try convert(context, n.a, .timestamp, -1, .implicit);
+                n.b = try convert(context, n.b, .interval, -1, .implicit);
+                n.ty = .timestamp;
+                return;
+
+            }
             if (add and ((left == .date and timeType(right)) or (timeType(left) and right == .date))) {
+
                 n.ty = if (left == .timetz or right == .timetz) .timestamptz else .timestamp;
                 return;
             }
@@ -3521,6 +3533,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .pg_get_sequence_data => &.{"sequence_oid"},
                 .json_strip_nulls => &.{ "target", "strip_in_arrays" },
                 .pg_input_is_valid, .pg_input_error_info => &.{ "value", "type_name" },
+                .parse_ident => &.{ "str", "strict" },
                 else => &.{},
             };
         }
@@ -3569,11 +3582,12 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
             n.integer = @intFromEnum(f);
             n.func = FB.funcOf(FB.volatility(f));
-            var args: [8]u16 = undefined;
+            // FUNC_MAX_ARGS: format() and the variadic built-ins take up to 100.
+            var args: [100]u16 = undefined;
             var count: usize = 0;
             var variadic = false;
             // Named notation: the parameter slot of each named argument.
-            var slots: [8]u16 = undefined;
+            var slots: [100]u16 = undefined;
             const params = builtinParams(f);
             var named_count: usize = 0;
             var item = n.b;
@@ -3605,7 +3619,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (named_count != 0) {
                 // Reorder into parameter order; missing parameters take
                 // their defaults (make_interval 0, random_normal 0 and 1).
-                var ordered: [8]u16 = @splat(none);
+                var ordered: [100]u16 = @splat(none);
                 const positional = count - named_count;
                 for (args[0..positional], 0..) |arg, index| ordered[index] = arg;
                 for (slots[0..named_count], args[positional..count]) |slot, arg| ordered[slot] = arg;
@@ -3840,6 +3854,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // ts_lexize(regdictionary, text): the dictionary by name.
                 .ts_lexize => return builtinSignature(context, n, args[0..count], &[_]T{ .text, .text }, types.arrayType(.text).?),
                 _ => return error.UndefinedFunction,
+                else => if (FT.owns(f)) return typeTypesBuiltin(context, n, args[0..count], f) else return error.UndefinedFunction,
             }
         }
 
@@ -4917,6 +4932,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (n.func == .none and n.window == none) try positionalJsonCall(context, n);
             if (n.func == .none and n.window == none and try jsonOperatorFunction(context, scope, n)) return;
             if (n.func == .none and n.window == none and !n.within_group and n.order == none and namedArguments(context, n)) {
+                if (try variadicConcat(context, scope, n)) return;
                 if (n.distinct or n.c != none or n.star) return error.UndefinedFunction;
                 var count: usize = 0;
                 var item = n.b;
@@ -5022,7 +5038,11 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = listConstant(context, n.b);
                 },
                 .routine, .routine_param => {},
-                .none => return bindRoutineCall(context, n, count),
+                .none => return bindRoutineCall(context, n, count) catch |err| {
+                    if (err == error.UndefinedFunction and try functionStyleCast(context, n, count)) return;
+                    if (err == error.UndefinedFunction and try rangeOperatorFunction(context, n, count)) return;
+                    return err;
+                },
                 .aggregate_input => return,
                 // Bound by bindJsonTable only (B11).
                 .json_table, .json_table_passing, .json_table_column, .json_table_nested, .json_table_path_name => return error.Syntax,
@@ -6174,7 +6194,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_constructor => {
                     // ARRAY[...]: the common type of the elements (untyped
                     // ones are text), or of the sub-arrays (multi-dimensional).
-                    if (count == 0) return error.IndeterminateDatatype;
+                    if (count == 0) return fail(context, error.IndeterminateDatatype).message("cannot determine type of empty array", .{}).hint("Explicitly cast to the desired type, for example ARRAY[]::integer[].", .{}).raise();
                     var common: ast.Type = .unknown;
                     var nested = false;
                     var item = n.b;
@@ -6227,9 +6247,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // Fixed-length geometric "arrays" (B11 wave 4).
                         .point, .line => .float8,
                         .box, .lseg => .point,
-                        else => types.elementType(base_ty) orelse return error.TypeMismatch,
+                        else => types.elementType(base_ty) orelse return fail(context, error.TypeMismatch).message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)}).raise(),
                     };
-                    if (value.geometryType(base_ty) and array_module.Subscripts.decode(n.integer).slice()) return error.UnsupportedStatement;
+                    if ((value.geometryType(base_ty) or base_ty == .name) and array_module.Subscripts.decode(n.integer).slice()) return fail(context, error.UnsupportedStatement).message("slices of fixed-length arrays not implemented", .{}).raise();
                     // Subscripts are int4 by assignment (array subscript
                     // must have type integer: 42804).
                     try convertTail(context, n.b, .int4, .assignment);
@@ -6251,6 +6271,11 @@ pub fn Binder(comptime config: types.Config) type {
                 .array_any => {
                     var left = n.b;
                     var right = context.node(left).next;
+                    if (n.integer & ast.like_any_flag != 0) return typeLikeAny(context, n);
+                    switch (n.op) {
+                        .eq, .ne, .lt, .le, .gt, .ge => {},
+                        else => return quantifiedArithmeticFailure(context, n, right),
+                    }
                     if (context.node(right).ty == .unknown) {
                         const left_ty = context.node(left).ty;
                         try coerce(context, right, types.arrayType(if (left_ty == .unknown) .text else left_ty) orelse return error.UndefinedFunction);
@@ -6389,13 +6414,23 @@ pub fn Binder(comptime config: types.Config) type {
                     const base = n.b;
                     const base_ty = context.node(base).ty;
                     if (base_ty == .jsonb) return typeJsonbAssignment(context, n);
-                    const element = types.elementType(base_ty) orelse return error.TypeMismatch;
                     const layout = array_module.Subscripts.decode(n.integer);
+                    // point[0..1] / box[0..1]: raw_array_subscript_handler.
+                    const fixed = base_ty == .point or base_ty == .box;
+                    if (fixed and layout.slice()) return fail(context, error.UnsupportedStatement).message("slices of fixed-length arrays not implemented", .{}).raise();
+                    const element: ast.Type = if (base_ty == .point) .float8 else if (base_ty == .box) .point else types.elementType(base_ty) orelse return fail(context, error.TypeMismatch).message("cannot subscript type {s} because it does not support subscripting", .{typeDisplayName(base_ty)}).raise();
+
                     const assigned = context.node(base).next;
                     const rest = context.node(assigned).next;
                     context.node(assigned).next = none;
                     const typmod = outputTypmod(context, base);
-                    const converted = try convert(context, assigned, if (layout.slice()) base_ty else element, typmod, .assignment);
+                    const target = if (layout.slice()) base_ty else element;
+                    const from = context.node(assigned).ty;
+                    // transformAssignmentSubscripts' 42804 with the target column.
+                    if (from != .unknown and !value.castable(from, target, .assignment) and n.name.len != 0) {
+                        return failAt(context, error.TypeMismatch, identStart(n.name)).message("subscripted assignment to \"{s}\" requires type {s} but expression is of type {s}", .{ toName(context, n.name).slice(), typeDisplayName(target), typeDisplayName(from) }).hint("You will need to rewrite or cast the expression.", .{}).raise();
+                    }
+                    const converted = try convert(context, assigned, target, typmod, .assignment);
                     context.node(base).next = converted;
                     context.node(converted).next = rest;
                     try convertTail(context, converted, .int4, .assignment);
@@ -6414,6 +6449,35 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 else => unreachable,
             }
+        }
+
+        /// `x LIKE ANY (array)`: text ~~ text over a text[] (an untyped
+        /// literal is text[]); bpchar and name read as text.
+        fn typeLikeAny(context: *const Context, n: *ast.Node) Error!void {
+            var left = n.b;
+            var right = context.node(left).next;
+            context.node(left).next = none;
+            try coerce(context, left, .text);
+            if (context.node(left).ty == .bpchar) left = try convert(context, left, .text, -1, .implicit);
+            if (!value.characterType(context.node(left).ty)) return error.UndefinedFunction;
+            if (context.node(right).ty == .unknown) try coerce(context, right, types.arrayType(.text).?);
+            const element = types.elementType(context.node(right).ty) orelse return quantifiedArithmeticFailure(context, n, right);
+            if (!value.stringType(element)) return error.UndefinedFunction;
+            if (element == .bpchar) right = try convert(context, right, types.arrayType(.text).?, -1, .implicit);
+            context.node(left).next = right;
+            context.node(right).next = none;
+            n.b = left;
+            n.ty = .boolean;
+            n.constant = isConstant(context, left) and isConstant(context, right);
+        }
+
+        /// make_scalar_array_op's refusals of `a + ANY (x)`: a right side
+        /// that is no array, else an operator that does not yield boolean.
+        noinline fn quantifiedArithmeticFailure(context: *const Context, n: *const ast.Node, right: u16) Error {
+            const at: usize = if (n.text.start == 0) 0 else n.text.start - 1;
+            const ty = context.node(right).ty;
+            if (ty != .unknown and types.elementType(ty) == null) return failAt(context, error.WrongObjectType, at).message("op ANY/ALL (array) requires array on right side", .{}).raise();
+            return failAt(context, error.WrongObjectType, at).message("op ANY/ALL (array) requires operator to yield boolean", .{}).raise();
         }
 
         /// UPDATE SET j[...] = v over jsonb (jsonb_subscript_transform): the
@@ -6753,8 +6817,260 @@ pub fn Binder(comptime config: types.Config) type {
             return context.node(item).ty;
         }
 
+        /// The types lane's built-ins (functions_types.sig) by their
+        /// pg_proc signatures: bit and bytea accessors, float specials,
+        /// bool and money support, parse_ident, to_bin / to_oct, crc32 /
+        /// crc32c and the hash functions (the family in `integer` bits 16+).
+        noinline fn typeTypesBuiltin(context: *const Context, n: *ast.Node, args: []u16, f: FB.Fn) Error!void {
+            const T = ast.Type;
+            const first: T = if (args.len != 0) context.node(args[0]).ty else .unknown;
+            const bits = value.bitType(first);
+            switch (f) {
+                .get_bit, .set_bit, .bit_count => {
+                    if (first == .unknown) return error.AmbiguousFunction;
+                    if (!bits and first != .bytea) return error.UndefinedFunction;
+                    const index: T = if (bits) .int4 else .int8;
+                    return switch (f) {
+                        .get_bit => builtinSignature(context, n, args, &[_]T{ first, index }, .int4),
+                        .set_bit => builtinSignature(context, n, args, &[_]T{ first, index, .int4 }, if (bits) .bit else .bytea),
+                        else => builtinSignature(context, n, args, &[_]T{first}, .int8),
+                    };
+                },
+                .get_byte => return builtinSignature(context, n, args, &[_]T{ .bytea, .int4 }, .int4),
+                .set_byte => return builtinSignature(context, n, args, &[_]T{ .bytea, .int4, .int4 }, .bytea),
+                .float4send => return builtinSignature(context, n, args, &[_]T{.float4}, .bytea),
+                .float8send => return builtinSignature(context, n, args, &[_]T{.float8}, .bytea),
+                .erf, .erfc, .gamma, .lgamma => return builtinSignature(context, n, args, &[_]T{.float8}, .float8),
+                .booleq, .boolne, .boollt, .boolgt, .boolle, .boolge => return builtinSignature(context, n, args, &[_]T{ .boolean, .boolean }, .boolean),
+                .cashlarger, .cashsmaller => return builtinSignature(context, n, args, &[_]T{ .money, .money }, .money),
+                .cash_words => return builtinSignature(context, n, args, &[_]T{.money}, .text),
+                .unistr => return builtinSignature(context, n, args, &[_]T{.text}, .text),
+                .unicode_assigned => return builtinSignature(context, n, args, &[_]T{.text}, .boolean),
+                .unicode_version => return builtinSignature(context, n, args, &[_]T{}, .text),
+                .parse_ident => return builtinSignature(context, n, args, if (args.len == 1) &[_]T{.text} else &[_]T{ .text, .boolean }, types.arrayType(.text).?),
+                .to_bin, .to_oct => return builtinSignature(context, n, args, &[_]T{if (first == .int8) .int8 else .int4}, .text),
+                .crc32, .crc32c => return builtinSignature(context, n, args, &[_]T{.bytea}, .int8),
+                .convert_to => return builtinSignature(context, n, args, &[_]T{ .text, .name }, .bytea),
+                .convert_from => return builtinSignature(context, n, args, &[_]T{ .bytea, .name }, .text),
+                .convert_bytes => return builtinSignature(context, n, args, &[_]T{ .bytea, .name, .name }, .bytea),
+                // pg_lsn(numeric); pg_lsn('0/1') stays the type's cast.
+                .pg_lsn_numeric => {
+                    if (args.len == 1 and (first == .numeric or value.integral(first))) return builtinSignature(context, n, args, &[_]T{.numeric}, .pg_lsn);
+                    if (args.len == 1 and try functionStyleCast(context, n, 1)) return;
+                    return error.UndefinedFunction;
+                },
+                .type_hash => {
+                    const spec = FT.hashLookup(toName(context, n.name).slice()) orelse return error.UndefinedFunction;
+                    n.integer |= FT.hashBits(spec);
+                    const param: T = FT.hashParameter(spec.kind) orelse switch (spec.kind) {
+                        .array => if (types.isArray(first)) first else return error.UndefinedFunction,
+                        .record => if (first == .record or types.pseudoRecord(first)) first else return error.UndefinedFunction,
+                        .range => if (types.isRange(first)) first else return error.UndefinedFunction,
+                        .multirange => if (multirange_module.rangeOf(types.dataTypeOf(first)) != null) first else return error.UndefinedFunction,
+                        .enumeration => if (types.enumType(first) and !types.isArray(first)) first else return error.UndefinedFunction,
+                        else => unreachable,
+                    };
+                    if (spec.extended) return builtinSignature(context, n, args, &[_]T{ param, .int8 }, .int8);
+                    return builtinSignature(context, n, args, &[_]T{param}, .int4);
+                },
+                else => return error.UndefinedFunction,
+            }
+        }
+
+        /// concat / concat_ws (VARIADIC "any") called with VARIADIC array:
+        /// the array's elements are the trailing arguments (`integer` 1
+        /// marks it for functions_eval.concat). Whether `n` was one.
+        noinline fn variadicConcat(context: *const Context, scope: *const Scope, n: *ast.Node) Error!bool {
+            const func = functionName(context, n);
+            if (func != .concat and func != .concat_ws) return false;
+            if (n.distinct or n.c != none or n.star or n.qualifier.len != 0) return false;
+            var previous: u16 = none;
+            var item = n.b;
+            var count: usize = 0;
+            while (item != none) : (item = context.node(item).next) {
+                const wrapper = context.node(item);
+                if (wrapper.kind == .named_argument) {
+                    if (wrapper.integer != 1 or wrapper.name.len != 0 or wrapper.next != none) return false;
+                    // Unwrap the VARIADIC argument in place of its wrapper.
+                    const inner = wrapper.a;
+                    context.node(inner).next = none;
+                    if (previous == none) n.b = inner else context.node(previous).next = inner;
+                    try typeExpr(context, scope, inner);
+                    if (context.node(inner).ty == .unknown) try coerce(context, inner, types.arrayType(.text).?);
+                    if (!types.isArray(context.node(inner).ty)) {
+                        if (leftmostStart(context, inner)) |at| return failAt(context, error.TypeMismatch, at).message("VARIADIC argument must be an array", .{}).raise();
+                        return variadicNotArray(context);
+                    }
+                    count += 1;
+                    break;
+                }
+                try typeExpr(context, scope, item);
+                previous = item;
+                count += 1;
+            }
+            n.func = func;
+            try typeStringFunction(context, n, count);
+            n.integer = 1;
+            return true;
+        }
+
+        /// `typename(x)` with no function of that name: func_get_detail's
+        /// FUNCDETAIL_COERCION, an explicit cast to the type named by its
+        /// pg_type name (float8(int8), int4(numeric), text(x)). The call
+        /// keeps its name, so its column is still named after it.
+        /// The functions behind the range operators, called by name
+        /// (range_contains(r, r) is r @> r, range_minus is r - r, ...):
+        /// the operator, under the call's name.
+        noinline fn rangeOperatorFunction(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            if (count != 2 or n.qualifier.len != 0 or n.distinct or n.star or n.window != none) return false;
+            const name = toName(context, n.name);
+            const Alias = struct { name: []const u8, op: ast.Op };
+            const aliases = [_]Alias{
+                .{ .name = "range_contains", .op = .contains },      .{ .name = "range_contains_elem", .op = .contains },
+                .{ .name = "range_contained_by", .op = .contained }, .{ .name = "elem_contained_by_range", .op = .contained },
+                .{ .name = "range_adjacent", .op = .adjacent },      .{ .name = "range_overlaps", .op = .overlap },
+                .{ .name = "range_before", .op = .shift_left },      .{ .name = "range_after", .op = .shift_right },
+                .{ .name = "range_overleft", .op = .over_left },     .{ .name = "range_overright", .op = .over_right },
+                .{ .name = "range_union", .op = .add },              .{ .name = "range_minus", .op = .sub },
+                .{ .name = "range_intersect", .op = .mul },
+            };
+            const op = for (aliases) |alias| {
+                if (types.same(name.slice(), alias.name)) break alias.op;
+            } else return false;
+            const first = n.b;
+            const second = context.node(first).next;
+            if (!types.isRange(context.node(first).ty) and !types.isRange(context.node(second).ty)) return false;
+            if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+            context.node(first).next = none;
+            const binary = try context.pool.add(.{ .kind = .binary, .op = op, .a = first, .b = second });
+            try rangeOperator(context, context.node(binary));
+            const bound = context.node(binary);
+            bound.constant = isConstant(context, bound.a) and isConstant(context, bound.b);
+            try context.pool.raise(binary, bound.a);
+            try context.pool.raise(binary, bound.b);
+            n.integer = @intFromEnum(FB.Fn.type_cast);
+            n.func = .builtin_immutable;
+            finishBuiltin(context, n, &.{binary}, bound.ty, true);
+            n.typmod = -1;
+            return true;
+        }
+
+        noinline fn functionStyleCast(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+
+            if (count != 1 or n.distinct or n.star or n.c != none or n.window != none) return false;
+            if (n.qualifier.len != 0 and !types.same(toName(context, n.qualifier).slice(), "pg_catalog")) return false;
+            const arg = n.b;
+            if (context.node(arg).kind == .named_argument) return false;
+            const data = types.typeByCatalogName(toName(context, n.name).slice()) orelse return false;
+            const target = types.typeOfData(data);
+            if (types.isArray(target) or target == .record or target == .unknown) return false;
+            const from = context.node(arg).ty;
+            if (from != .unknown and !value.castable(from, target, .explicit)) return false;
+            if (context.report) |report| if (report.active and report.err == error.UndefinedFunction) report.reset();
+            const converted = if (from == target) arg else try convert(context, arg, target, -1, .explicit);
+            // The call becomes the identity built-in over the cast value.
+            n.integer = @intFromEnum(FB.Fn.type_cast);
+            n.func = .builtin_immutable;
+            finishBuiltin(context, n, &.{converted}, target, true);
+            n.typmod = -1;
+            return true;
+        }
+
+        /// The bit string and bytea overloads of the string functions
+        /// (varbit.c, varlena.c): length, octet_length, bit_length,
+        /// substring, position, overlay, reverse and the trims. Whether
+        /// the call was one.
+        noinline fn typesStringOverload(context: *const Context, n: *ast.Node, count: usize) Error!bool {
+            const T = ast.Type;
+            if (count == 0 or count > 4) return false;
+            const first = argumentType(context, n, 0);
+            const bits = value.bitType(first);
+            if (!bits and first != .bytea) return false;
+            const B: T = if (bits) .varbit else .bytea;
+            var args: [4]u16 = undefined;
+            var item = n.b;
+            for (0..count) |index| {
+                args[index] = item;
+                item = context.node(item).next;
+            }
+            const second: T = if (count >= 2) context.node(args[1]).ty else .unknown;
+            const same = second == .unknown or (if (bits) value.bitType(second) else second == .bytea);
+            const f: FB.Fn, const params: []const T, const result: T = switch (n.func) {
+                .char_length => if (count == 1) .{ .varbit_length, &[_]T{B}, .int4 } else return false,
+                .octet_length => if (count == 1) .{ .varbit_octet_length, &[_]T{B}, .int4 } else return false,
+                .bit_length => if (count == 1) .{ .varbit_bit_length, &[_]T{B}, .int4 } else return false,
+                .substring => switch (count) {
+                    2 => .{ if (bits) .varbit_substring else .bytea_substring, &[_]T{ B, .int4 }, if (bits) .bit else .bytea },
+                    3 => .{ if (bits) .varbit_substring else .bytea_substring, &[_]T{ B, .int4, .int4 }, if (bits) .bit else .bytea },
+                    else => return false,
+                },
+                .strpos => if (count == 2 and same) .{ if (bits) .varbit_position else .bytea_position, &[_]T{ B, B }, .int4 } else return false,
+                .overlay => if (!same) return false else switch (count) {
+                    3 => .{ if (bits) .varbit_overlay else .bytea_overlay, &[_]T{ B, B, .int4 }, if (bits) .bit else .bytea },
+                    4 => .{ if (bits) .varbit_overlay else .bytea_overlay, &[_]T{ B, B, .int4, .int4 }, if (bits) .bit else .bytea },
+                    else => return false,
+                },
+                .reverse => if (count == 1 and !bits) .{ .bytea_reverse, &[_]T{.bytea}, .bytea } else return false,
+                .btrim, .ltrim, .rtrim => if (count == 2 and !bits and same) .{ switch (n.func) {
+                    .btrim => .bytea_btrim,
+                    .ltrim => .bytea_ltrim,
+                    else => .bytea_rtrim,
+                }, &[_]T{ .bytea, .bytea }, .bytea } else return false,
+                else => return false,
+            };
+            n.integer = @intFromEnum(f);
+            n.func = FB.funcOf(FB.volatility(f));
+            try builtinSignature(context, n, args[0..count], params, result);
+            return true;
+        }
+
+        /// The bit / bit varying operators (varbit.c) as their
+        /// functions_types built-ins: & | # over equal-length strings, the
+        /// shifts by an integer, ~ and || (bit varying). Whether `n` was one.
+        noinline fn bitOperator(context: *const Context, n: *ast.Node) Error!bool {
+            const T = ast.Type;
+            const unary = n.kind == .unary;
+            const left = context.node(n.a).ty;
+            const right: T = if (unary) .unknown else context.node(n.b).ty;
+            const left_bits = value.bitType(left);
+            const right_bits = !unary and value.bitType(right);
+            if (!left_bits and !right_bits) return false;
+            if (!unary and !(left_bits or left == .unknown)) return false;
+            var args = [2]u16{ n.a, if (unary) none else n.b };
+            const common: T = if (left_bits and right_bits and left == right) left else if (left_bits and !right_bits) left else if (right_bits and !left_bits) right else .varbit;
+            const f: FB.Fn, const params: []const T, const result: T = switch (n.op) {
+                .bit_not => .{ .varbit_not, &[_]T{left}, left },
+                .shift_left, .shift_right => blk: {
+                    if (!left_bits) return false;
+                    if (right != .unknown and right != .int2 and right != .int4) return error.UndefinedFunction;
+                    break :blk .{ if (n.op == .shift_left) .varbit_shift_left else .varbit_shift_right, &[_]T{ left, .int4 }, left };
+                },
+                .bit_and, .bit_or, .bit_xor => blk: {
+                    if (!(right_bits or right == .unknown)) return error.UndefinedFunction;
+                    break :blk .{ switch (n.op) {
+                        .bit_and => .varbit_and,
+                        .bit_or => .varbit_or,
+                        else => .varbit_xor,
+                    }, &[_]T{ common, common }, common };
+                },
+                .concat => blk: {
+                    if (!(right_bits or right == .unknown)) return false;
+                    break :blk .{ .varbit_concat, &[_]T{ .varbit, .varbit }, .varbit };
+                },
+                else => return false,
+            };
+            n.kind = .function;
+            n.a = none;
+            n.name = .{};
+            n.integer = @intFromEnum(f);
+            n.func = FB.funcOf(FB.volatility(f));
+            try builtinSignature(context, n, args[0..if (unary) 1 else 2], params, result);
+            return true;
+        }
+
         /// PostgreSQL string functions (pg_proc signatures over text/int4).
         fn typeStringFunction(context: *const Context, n: *ast.Node, count: usize) Error!void {
+            if (try typesStringOverload(context, n, count)) return;
             const T = ast.Type;
             switch (n.func) {
                 .lower, .upper, .initcap, .casefold, .reverse, .quote_ident => try bindSignature(context, n, &[_]T{.text}, .text, true),
@@ -7267,6 +7583,7 @@ pub fn Binder(comptime config: types.Config) type {
             for (assignments) |*item| {
                 const column = try assignedColumn(context, scope, entry, item);
                 if (values[column] != none) return multipleAssignments(context, entry, column);
+                if (scope.rel_count > 1) try bindTargetBase(context, scope, item);
                 const assigned = try assignedValue(context, entry, column, item);
                 if (context.node(assigned).kind == .default_value) {
                     values[column] = assigned;
@@ -7281,7 +7598,29 @@ pub fn Binder(comptime config: types.Config) type {
             }
         }
 
+        /// ON CONFLICT DO UPDATE SET c[...] / c.f = v: the container `c` is
+        /// the target's column, not a name looked up beside EXCLUDED (it is
+        /// bound in the target relation alone, before the value).
+        fn bindTargetBase(context: *const Context, scope: *const Scope, item: *const Ast.Assignment) Error!void {
+            var base = if (item.indirection != none) item.indirection else item.value;
+            while (true) {
+                const n = context.node(base);
+                if (n.kind == .function and n.func == .array_set) {
+                    base = n.b;
+                } else if (item.indirection != none and isIndirectStep(n)) {
+                    base = indirectInner(context, base);
+                } else break;
+            }
+            const leaf = context.node(base);
+            if (leaf.kind != .column or leaf.name.len == 0 or leaf.qualifier.len != 0) return;
+            var target = scope.*;
+            target.rel_count = 1;
+            try resolveColumn(context, &target, leaf);
+            leaf.name = .{};
+        }
+
         /// The conflict arbiter must be the primary key (42P10 otherwise; a
+
         /// missing named constraint is 42704; DO UPDATE needs a target).
         fn bindConflict(context: *const Context, index: usize, entry: *const S.Table, table_alias: ?ast.Ident, conflict: *const Ast.OnConflict, out: *Conflict) Error!void {
             if (conflict.constraint) |ident| {
@@ -7470,7 +7809,52 @@ pub fn Binder(comptime config: types.Config) type {
             return context.pool.add(.{ .kind = .row_constructor, .b = head });
         }
 
+        fn patternOp(op: ast.Op) bool {
+            return op == .pattern_lt or op == .pattern_le or op == .pattern_ge or op == .pattern_gt;
+        }
+
+        /// text_pattern_ops ~<~ ~<=~ ~>=~ ~>~ (text_pattern_lt, ...;
+        /// bpchar_pattern_lt, ...): two character strings, untyped ones as
+        /// text, ordered bytewise whatever the collation.
+        fn patternOperator(context: *const Context, n: *ast.Node) Error!void {
+            try coerce(context, n.a, .text);
+            try coerce(context, n.b, .text);
+            if (!value.characterType(context.node(n.a).ty) or !value.characterType(context.node(n.b).ty)) return error.UndefinedFunction;
+
+            n.ty = .boolean;
+            n.constant = isConstant(context, n.a) and isConstant(context, n.b);
+        }
+
+        /// ROW(...) LIKE ROW(...) (~~, ~~*, !~~, !~~*) is a row comparison
+        /// with an operator outside every btree family
+        /// (make_row_comparison_op): the column operators must exist, and
+        /// then it cannot be interpreted.
+        noinline fn rowPatternMatch(context: *const Context, scope: *const Scope, n: *ast.Node) Error!void {
+            if (n.c != none) return error.Syntax;
+            try bindRowFields(context, scope, n.a);
+            try bindRowFields(context, scope, n.b);
+            var left = context.node(n.a).b;
+            var right = context.node(n.b).b;
+            var count: usize = 0;
+            while (left != none and right != none) : ({
+                left = context.node(left).next;
+                right = context.node(right).next;
+            }) {
+                count += 1;
+                try coerce(context, left, .text);
+                try coerce(context, right, .text);
+                if (!value.characterType(context.node(left).ty) or !value.stringType(context.node(right).ty)) return error.UndefinedFunction;
+            }
+            if (left != none or right != none) return fail(context, error.Syntax).message("unequal number of entries in row expressions", .{}).raise();
+            if (count == 0) return fail(context, error.UnsupportedStatement).message("cannot compare rows of zero length", .{}).raise();
+            const name: []const u8 = if (n.insensitive) (if (n.negated) "!~~*" else "~~*") else if (n.negated) "!~~" else "~~";
+            const builder = if (n.text.start > 0) failAt(context, error.UndefinedFunction, n.text.start - 1) else fail(context, error.UndefinedFunction);
+            return builder.message("could not determine interpretation of row comparison operator {s}", .{name})
+                .hint("Row comparison operators must be associated with btree operator families.", .{}).raise();
+        }
+
         fn bindRowCompare(context: *const Context, scope: *const Scope, id: u16) Error!void {
+
             const n = context.node(id);
             if (context.node(n.a).kind == .row_constructor and context.node(n.b).kind == .scalar_subquery and context.node(n.b).func != .array_subquery) {
                 // Only the ordering and equality operators take a row
@@ -7479,16 +7863,17 @@ pub fn Binder(comptime config: types.Config) type {
                 n.b = try rowSubquery(context, scope, n.b);
             }
             if (context.node(n.a).kind != .row_constructor or context.node(n.b).kind != .row_constructor) return error.UndefinedFunction;
-            switch (n.op) { .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct => {}, else => return error.UndefinedFunction }
+            switch (n.op) { .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct, .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => {}, else => return error.UndefinedFunction }
             try bindRowFields(context, scope, n.a);
             try bindRowFields(context, scope, n.b);
             var left = context.node(n.a).b;
             var right = context.node(n.b).b;
             var l = left; var r = right;
             while (l != none and r != none) { l = context.node(l).next; r = context.node(r).next; }
-            if (l != none or r != none) return error.Syntax;
+            if (l != none or r != none) return fail(context, error.Syntax).message("unequal number of entries in row expressions", .{}).raise();
             if (left == none) {
-                if (n.op != .is_distinct and n.op != .is_not_distinct) return error.UnsupportedStatement;
+                if (n.op != .is_distinct and n.op != .is_not_distinct) return fail(context, error.UnsupportedStatement).message("cannot compare rows of zero length", .{}).raise();
+
                 n.* = .{ .kind = .bool_literal, .boolean = n.op == .is_not_distinct, .ty = .boolean, .constant = true, .next = n.next, .name = n.name };
                 return;
             }
@@ -7501,7 +7886,7 @@ pub fn Binder(comptime config: types.Config) type {
                 if (context.node(left).ty == .json or context.node(right).ty == .json) return error.UndefinedFunction;
                 const pair = try context.pool.add(.{ .kind = .binary, .op = n.op, .a = left, .b = right, .ty = .boolean });
                 const key = context.node(pair);
-                try comparable(context, &key.a, &key.b);
+                if (patternOp(n.op)) try patternOperator(context, key) else try comparable(context, &key.a, &key.b);
                 key.constant = isConstant(context, key.a) and isConstant(context, key.b);
                 try context.pool.raise(pair, key.a);
                 try context.pool.raise(pair, key.b);
@@ -7912,7 +8297,16 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .binary => {
                     const symbol = operatorSymbol(n.op) orelse return err;
+                    if (n.op == .add and context.node(n.a).ty == .time and context.node(n.b).ty == .time) {
+                        // time + interval, date + time and interval + time
+                        // all take (time, time) through time -> interval
+                        // (oper_select_candidate: 42725).
+                        const ambiguous = if (n.text.start != 0 and n.text.end == 0) failAt(context, error.AmbiguousFunction, n.text.start - 1) else fail(context, error.AmbiguousFunction);
+                        return ambiguous.message("operator is not unique: time without time zone + time without time zone", .{})
+                            .hint("Could not choose a best candidate operator. You might need to add explicit type casts.", .{}).raise();
+                    }
                     const builder = if (n.text.start != 0 and n.text.end == 0) failAt(context, err, n.text.start - 1) else fail(context, err);
+
                     _ = builder.message("operator does not exist: {s} {s} {s}", .{ typeDisplayName(context.node(n.a).ty), symbol, typeDisplayName(context.node(n.b).ty) })
                         .hint("No operator matches the given name and argument types. You might need to add explicit type casts.", .{});
                 },
@@ -8273,6 +8667,7 @@ pub fn Binder(comptime config: types.Config) type {
                     if (ty == .unknown) return error.AmbiguousFunction;
                     if (try extUnary(context, n)) return;
                     if (try geometryUnary(context, n)) return;
+                    if (n.op == .bit_not and try bitOperator(context, n)) return;
                     if (n.op != .neg and n.op != .pos and n.op != .bit_not) return error.UndefinedFunction;
                     if (!value.numericCategory(ty) and ty != .interval) return error.UndefinedFunction;
                     if (n.op == .bit_not and !value.integral(ty)) return error.UndefinedFunction;
@@ -8284,7 +8679,9 @@ pub fn Binder(comptime config: types.Config) type {
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
                     n.constant = isConstant(context, n.a) and isConstant(context, n.b);
+                    if (patternOp(n.op)) return patternOperator(context, n);
                     if (try trigramOperator(context, n)) return;
+
                     if (try tsqueryOperator(context, n)) return;
                     if (try extOperator(context, n)) return;
                     if (try geometryOperator(context, n)) return;
@@ -8307,6 +8704,7 @@ pub fn Binder(comptime config: types.Config) type {
                             try textMatchOperator(context, n);
                         } else try jsonOperatorCall(context, n, .jsonb_path_match_op),
                         .concat => {
+                            if (try bitOperator(context, n)) return;
                             const left_ty = context.node(n.a).ty;
                             const right_ty = context.node(n.b).ty;
                             // tsvector || tsvector (wave 4 text-json).
@@ -8352,8 +8750,8 @@ pub fn Binder(comptime config: types.Config) type {
                         .within_eq, .contains_eq => try networkOperator(context, n),
                         .over_left, .over_right, .adjacent => try rangeOperator(context, n),
                         .arrow, .arrow_text, .path, .path_text, .exists => try jsonOperator(context, n),
-                        .shift_left, .shift_right => if (types.isRange(context.node(n.a).ty) or types.isRange(context.node(n.b).ty)) try rangeOperator(context, n) else if (networkType(context.node(n.a).ty) or networkType(context.node(n.b).ty)) try networkOperator(context, n) else try bitwiseType(context, n),
-                        .bit_and, .bit_or, .bit_xor => try bitwiseType(context, n),
+                        .shift_left, .shift_right => if (try bitOperator(context, n)) {} else if (types.isRange(context.node(n.a).ty) or types.isRange(context.node(n.b).ty)) try rangeOperator(context, n) else if (networkType(context.node(n.a).ty) or networkType(context.node(n.b).ty)) try networkOperator(context, n) else try bitwiseType(context, n),
+                        .bit_and, .bit_or, .bit_xor => if (!try bitOperator(context, n)) try bitwiseType(context, n),
                         .regex_match => try regexOperator(context, n),
                         .text_match => try textMatchOperator(context, n),
                         // record_image_* over two records (records lane).
@@ -8364,6 +8762,7 @@ pub fn Binder(comptime config: types.Config) type {
                             try comparableRecords(context, &n.a, &n.b);
                             n.ty = .boolean;
                         },
+                        .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => try patternOperator(context, n),
                         // Geometric only (geometryOperator above).
                         .below, .above, .strict_below, .strict_above, .over_below, .over_above, .intersects, .horizontal, .perpendicular, .parallel, .closest, .length => return error.UndefinedFunction,
                         .neg, .pos, .bit_not => unreachable,
@@ -8454,6 +8853,14 @@ pub fn Binder(comptime config: types.Config) type {
                         n.a = try convert(context, n.a, result, typmod, .implicit);
                         n.b = try convertListTyped(context, n.b, result, typmod);
                     } else {
+                        if (result == .record and context.node(n.a).ty == .record and context.node(n.a).typmod > 0) {
+                            // A composite value IN (ROW(...), ...): record_eq's
+                            // column checks against each row constructor.
+                            item = n.b;
+                            while (item != none) : (item = context.node(item).next) {
+                                if (context.node(item).kind == .row_constructor and context.node(item).typmod <= 0) try sameFieldTypes(context, item, @intCast(context.node(n.a).typmod), true);
+                            }
+                        }
                         n.a = try convert(context, n.a, result, -1, .implicit);
                         n.b = try convertList(context, n.b, result);
                     }
@@ -8461,6 +8868,7 @@ pub fn Binder(comptime config: types.Config) type {
                     n.constant = isConstant(context, n.a) and listConstant(context, n.b);
                 },
                 .like => {
+                    if (context.node(n.a).kind == .row_constructor and context.node(n.b).kind == .row_constructor) return rowPatternMatch(context, scope, n);
                     try typeExpr(context, scope, n.a);
                     try typeExpr(context, scope, n.b);
                     try coerce(context, n.a, .text);
@@ -8640,9 +9048,19 @@ pub fn Binder(comptime config: types.Config) type {
                         intervalLiteralTypmod(context.node(n.a), target, n.typmod);
                         // An untyped literal is read as the enum's label.
                         if (types.enumType(target)) context.node(n.a).typmod = n.typmod;
+                        // int2vector / oidvector literals read with the vector input.
+                        if (n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod) context.node(n.a).typmod = n.typmod;
+
                         try coerce(context, n.a, target);
-                    } else if (!value.castable(from, target, .explicit)) return error.CannotCoerce;
+                    } else if (!value.castable(from, target, .explicit)) {
+                        // find_coercion_pathway found none (42846).
+                        if (from == .record or types.enumType(from) or target == .record or types.enumType(target)) return error.CannotCoerce;
+                        var from_buffer: [64]u8 = undefined;
+                        var to_buffer: [64]u8 = undefined;
+                        return fail(context, error.CannotCoerce).message("cannot cast type {s} to {s}", .{ typeNameText(from, &from_buffer), typeNameText(target, &to_buffer) }).raise();
+                    }
                     // Typmods are validated at bind time (eval applies them).
+
                     if (n.typmod >= 0 and context.node(n.a).kind == .text_literal and !E.longLiteral(context.node(n.a).text)) {
                         const text = E.literalText(context.source, context.node(n.a).text);
                         _ = try Io.parseCast(target, n.typmod, text.slice(), context.session);
@@ -9550,6 +9968,11 @@ pub fn Binder(comptime config: types.Config) type {
                 .cast => blk: {
                     if (n.flat_record_cast and context.node(n.a).kind == .row_constructor)
                         break :blk .{ .name = "row", .strength = 2 };
+                    // B'...' and X'...' are constants (A_Const), not casts.
+                    if (n.cast_type == .bit and context.node(n.a).kind == .text_literal) switch (context.node(n.a).text.form) {
+                        .bin_bits, .hex_bits => break :blk .{ .name = "?column?", .strength = 0 },
+                        else => {},
+                    };
                     const inner = figure(context, n.a, buffer);
                     if (inner.strength > 1) break :blk inner;
                     if (n.domain_cast or n.enum_cast or n.range_cast or n.flat_record_cast or ((n.cast_type == .record or types.recordArray(n.cast_type)) and n.name.len != 0)) {
@@ -10633,6 +11056,16 @@ pub fn Binder(comptime config: types.Config) type {
                     if (!found and types.same(field.name, wanted.slice())) {
                         item = assigned;
                         found = true;
+                        // transformAssignmentIndirection's 42804 for a field.
+                        const from = context.node(assigned).ty;
+                        const target: struct { ty: ast.Type, typmod: i32 } = if (types.oidType(field.oid, field.typmod)) |typed| .{ .ty = typed.ty, .typmod = typed.typmod } else .{ .ty = .record, .typmod = @intCast(field.oid) };
+                        if (from != .unknown and from != .record and (target.ty == .record or !value.castable(from, target.ty, .assignment))) {
+                            const leaf = context.node(base);
+                            const builder = if (leaf.kind == .column and leaf.name.len != 0) failAt(context, error.TypeMismatch, identStart(leaf.name)) else fail(context, error.TypeMismatch);
+                            return builder.message("subfield \"{s}\" is of type {s} but expression is of type {s}", .{ field.name, valueTypeName(context, target.ty, target.typmod), typeDisplayName(from) }).hint("You will need to rewrite or cast the expression.", .{}).raise();
+                        }
+
+
                     } else {
                         const copy = if (!container_used) container else try cloneTree(context, container);
                         container_used = true;
@@ -10759,6 +11192,14 @@ pub fn Binder(comptime config: types.Config) type {
 
         fn compositeCatalog(context: *const Context) ?*const catalog_objects.Objects(config) {
             return context.composite_types orelse context.user_type_catalog;
+        }
+
+        /// format_type's name of a value type: a composite type's own name.
+        fn valueTypeName(context: *const Context, ty: ast.Type, typmod: i32) []const u8 {
+            if (ty == .record and typmod > 0) if (compositeCatalog(context)) |user_types| {
+                if (user_types.byOid(.composite_type, @intCast(typmod), context.snapshot)) |index| return user_types.items[index].name.slice();
+            };
+            return typeDisplayName(ty);
         }
 
         /// The fields of composite type `oid` (catalog_objects layout).
@@ -11120,8 +11561,8 @@ pub fn Binder(comptime config: types.Config) type {
             if (left.typmod > 0 and right.typmod > 0) return sameLayouts(context, @intCast(left.typmod), @intCast(right.typmod));
             // A row constructor beside a composite value keeps its own
             // field types: record_eq needs the same column types (42804).
-            if (left.typmod > 0 and right.kind == .row_constructor) return sameFieldTypes(context, b.*, @intCast(left.typmod));
-            if (right.typmod > 0 and left.kind == .row_constructor) return sameFieldTypes(context, a.*, @intCast(right.typmod));
+            if (left.typmod > 0 and right.kind == .row_constructor) return sameFieldTypes(context, b.*, @intCast(left.typmod), true);
+            if (right.typmod > 0 and left.kind == .row_constructor) return sameFieldTypes(context, a.*, @intCast(right.typmod), false);
             if (left.kind == .row_constructor) try anonymousFields(context, a.*);
             if (right.kind == .row_constructor) try anonymousFields(context, b.*);
         }
@@ -11212,28 +11653,50 @@ pub fn Binder(comptime config: types.Config) type {
         fn sameLayouts(context: *const Context, left: u32, right: u32) Error!void {
             var a = rowFields(context, left) orelse return error.UndefinedObject;
             var b = rowFields(context, right) orelse return error.UndefinedObject;
+            var column: usize = 0;
             while (a.next()) |x| {
-                const y = b.next() orelse return error.TypeMismatch;
-                if (x.oid != y.oid) return error.TypeMismatch;
+                column += 1;
+                const y = b.next() orelse return recordColumnCount(context);
+                if (x.oid != y.oid) return dissimilarColumns(context, fieldTypeName(x.oid, x.typmod), fieldTypeName(y.oid, y.typmod), column);
             }
-            if (b.next() != null) return error.TypeMismatch;
+            if (b.next() != null) return recordColumnCount(context);
+        }
+
+        fn fieldTypeName(oid: u32, typmod: i32) []const u8 {
+            const typed = types.oidType(oid, typmod) orelse return "record";
+            return typeDisplayName(typed.ty);
+        }
+
+        /// record_cmp / record_eq: "cannot compare dissimilar column types".
+        noinline fn dissimilarColumns(context: *const Context, left: []const u8, right: []const u8, column: usize) Error {
+            return fail(context, error.TypeMismatch).message("cannot compare dissimilar column types {s} and {s} at record column {d}", .{ left, right, column }).raise();
+        }
+
+        noinline fn recordColumnCount(context: *const Context) Error {
+            return fail(context, error.TypeMismatch).message("cannot compare record types with different numbers of columns", .{}).raise();
         }
 
         /// A row constructor compared with composite type `oid`: its fields
         /// must have the field types (record_eq's 42804 otherwise; an
         /// untyped field is `unknown`). The row then takes the type.
-        fn sameFieldTypes(context: *const Context, id: u16, oid: u32) Error!void {
+        fn sameFieldTypes(context: *const Context, id: u16, oid: u32, composite_left: bool) Error!void {
             var fields = rowFields(context, oid) orelse return error.UndefinedObject;
             const row = context.node(id);
             var item = row.b;
+            var column: usize = 0;
             while (fields.next()) |field| {
-                if (item == none) return error.TypeMismatch;
+                column += 1;
+                if (item == none) return recordColumnCount(context);
                 const field_type = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                 const value_type = context.node(item).ty;
-                if (value_type != field_type.ty and !(value.integral(value_type) and value_type == field_type.ty)) return error.TypeMismatch;
+                if (value_type != field_type.ty and !(value.integral(value_type) and value_type == field_type.ty)) {
+                    const named = typeDisplayName(field_type.ty);
+                    const given = typeDisplayName(value_type);
+                    return if (composite_left) dissimilarColumns(context, named, given, column) else dissimilarColumns(context, given, named, column);
+                }
                 item = context.node(item).next;
             }
-            if (item != none) return error.TypeMismatch;
+            if (item != none) return recordColumnCount(context);
             return coerceRowTo(context, id, oid, .implicit);
         }
 
@@ -13328,8 +13791,10 @@ pub fn Binder(comptime config: types.Config) type {
             const width = q.count;
             var targets: [config.columns]ast.Type = @splat(.unknown);
             var typmods: [config.columns]i32 = @splat(-1);
+            var enum_seen: [config.columns]bool = @splat(false);
             var row = q.values;
             var first = true;
+
             while (row != none) : (row = context.node(row).next) {
                 var item = context.node(row).b;
                 var column: usize = 0;
@@ -13338,7 +13803,13 @@ pub fn Binder(comptime config: types.Config) type {
                     const ty = context.node(item).ty;
                     try unifyInto(&targets[column], ty);
                     const typmod = outputTypmod(context, item);
-                    if (first) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
+                    if (types.enumType(ty)) {
+                        // An enum column's type is its typed rows' (an
+                        // untyped row reads as a label of it).
+                        if (!enum_seen[column]) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
+                        enum_seen[column] = true;
+
+                    } else if (types.enumType(targets[column]) and ty == .unknown) {} else if (first) typmods[column] = typmod else if (typmods[column] != typmod) typmods[column] = -1;
                     column += 1;
                 }
                 first = false;
@@ -13361,10 +13832,13 @@ pub fn Binder(comptime config: types.Config) type {
                     const target = targets[column];
                     const ty = context.node(item).ty;
                     var converted = item;
-                    if (ty == .unknown) {
+                    if (ty == .unknown and types.enumType(target) and typmods[column] > 0) {
+                        converted = try convert(context, item, target, typmods[column], .implicit);
+                    } else if (ty == .unknown) {
                         try coerce(context, item, target);
                         typmods[column] = -1;
                     } else if (ty != target) {
+
                         typmods[column] = -1;
                         if (!(value.integral(ty) and value.integral(target))) converted = try convert(context, item, target, -1, .implicit);
                     }
@@ -13958,7 +14432,7 @@ pub fn Binder(comptime config: types.Config) type {
             // No btree or hash operator classes (could not identify an
             // ordering/equality operator: 42883).
             // (tsvector and tsquery have them: B11 wave 7, U-30.)
-            if (ty == .point or ty == .box or ty == .xml or ty == .jsonpath or ty == .refcursor) return error.UndefinedFunction;
+            if (ty == .point or ty == .box or ty == .xml or ty == .jsonpath or ty == .refcursor or ty == .xid) return error.UndefinedFunction;
             if (types.unorderable(ty)) return error.UndefinedFunction;
         }
 
@@ -18039,8 +18513,27 @@ pub fn Binder(comptime config: types.Config) type {
             return out;
         }
 
+        /// "cannot alter table ... because column ... uses its row type"
+        /// (0A000) when a visible table's column stores `table`'s row type
+        /// (or an array of it).
+        noinline fn rowTypeNotUsed(context: *const Context, table: anytype) Error!void {
+            const row_type = row_types.rowTypeOf(table.oid);
+            var slots: [K.relation_rows]usize = undefined;
+            const count = visibleTables(context, &slots);
+            for (slots[0..count]) |slot| {
+                const user = &context.tables[slot];
+                if (user.relkind != 'r' and user.relkind != 'm' and user.relkind != 'p' and user.relkind != 't') continue;
+                for (user.columns[0..user.column_count]) |*column| {
+                    const record = column.data_type == .record or types.elementData(column.data_type) == .record;
+                    if (!record or column.typmod != @as(i32, @intCast(row_type))) continue;
+                    return fail(context, error.UnsupportedStatement).message("cannot alter table \"{s}\" because column \"{s}.{s}\" uses its row type", .{ table.name.slice(), user.name.slice(), column.name.slice() }).raise();
+                }
+            }
+        }
+
         /// A visible table that inherits from (or is a partition of) `oid`.
         fn hasChildren(context: *const Context, oid: u32) bool {
+
             var slots: [K.relation_rows]usize = undefined;
             const count = visibleTables(context, &slots);
             for (slots[0..count]) |slot| if (S.inheritsFrom(&context.tables[slot], oid)) return true;
@@ -18648,8 +19141,14 @@ pub fn Binder(comptime config: types.Config) type {
                     if (column.default_kind == .default) {
                         const id = try bindExpressionText(context, &column, null, -1);
                         if (volatileDefault(context, id)) return error.UnsupportedStatement;
+                        // A default (not a NULL constant) gives the rows a
+                        // new value: forbidden while a column stores this
+                        // table's row type (find_composite_type_dependencies).
+                        if (!knownNull(context, id) and row_types.hasRowType(context.tables[found.slot].relkind))
+                            try rowTypeNotUsed(context, &context.tables[found.slot]);
                         out.fills[out.count] = id;
                     }
+
                     column.not_null_no_inherit = column.not_null and definition.not_null_no_inherit;
                     if (context.family_target != null and column.not_null) {
                         // A member's copy: inherited only, named like the

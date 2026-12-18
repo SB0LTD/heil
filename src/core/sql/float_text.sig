@@ -336,7 +336,8 @@ pub fn ArithmeticOf(comptime T: type) type {
         }
 
         pub fn div(a: T, b: T) Error!T {
-            if (b == 0) return error.DivisionByZero;
+            // float4_div / float8_div: NaN divided by zero is NaN.
+            if (b == 0 and a == a) return error.DivisionByZero;
             const result = a / b;
             if (isInf(result) and !isInf(a)) return error.NumericValueOutOfRange;
             if (result == 0 and a != 0 and !isInf(b)) return error.NumericValueOutOfRange;

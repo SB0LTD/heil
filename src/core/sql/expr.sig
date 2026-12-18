@@ -227,7 +227,7 @@ pub fn likeEscape(text: []const u8, pattern: []const u8, escape: []const u8, ins
 
 /// `ascii`: ILIKE under the C ctype of a "C", "POSIX" or ucs_basic
 /// collation (B11 wave 6): lower() leaves non-ASCII characters alone.
-fn likeMatch(text: []const u8, pattern: []const u8, escape: []const u8, insensitive: bool, ascii: bool, control: ?*types.ExecutionControl) Error!bool {
+pub fn likeMatch(text: []const u8, pattern: []const u8, escape: []const u8, insensitive: bool, ascii: bool, control: ?*types.ExecutionControl) Error!bool {
     var t: usize = 0;
     var p: usize = 0;
     var star_p: ?usize = null;
@@ -1268,7 +1268,55 @@ pub fn Eval(comptime config: types.Config) type {
             return n.kind == .null_literal or (n.kind == .cast and nullConstant(ctx, n.a));
         }
 
+        /// text_pattern_cmp / bpchar_pattern_cmp: bytes in order, then the
+        /// shorter first (a bpchar without its trailing blanks).
+        fn patternOrder(a: *const V.Cell, a_ty: ast.Type, b: *const V.Cell, b_ty: ast.Type) i8 {
+            const x = patternBytes(a, a_ty);
+            const y = patternBytes(b, b_ty);
+            const common = @min(x.len, y.len);
+            for (x[0..common], y[0..common]) |p, q| if (p != q) return if (p < q) -1 else 1;
+            return if (x.len < y.len) -1 else if (x.len > y.len) 1 else 0;
+        }
+
+        fn patternBytes(cell: *const V.Cell, ty: ast.Type) []const u8 {
+            var bytes: []const u8 = switch (cell.*) {
+                .text => |*text| text.slice(),
+                .bpchar => |*text| text.slice(),
+                else => "",
+            };
+            if (ty == .bpchar or cell.* == .bpchar) {
+
+                while (bytes.len > 0 and bytes[bytes.len - 1] == ' ') bytes = bytes[0 .. bytes.len - 1];
+            }
+            return bytes;
+        }
+
+        fn patternHolds(op: ast.Op, order: i8) bool {
+            return switch (op) {
+                .pattern_lt => order < 0,
+                .pattern_le => order <= 0,
+                .pattern_gt => order > 0,
+                else => order >= 0,
+            };
+        }
+
+        /// record_eq / record_cmp over a column type without the operator.
+
+        noinline fn recordOperators(ctx: *const Context, op: ast.Op, a: []const u8, b: []const u8) Error!void {
+            const equality = op == .eq or op == .ne or op == .is_distinct or op == .is_not_distinct;
+            const missing = V.Records.missingOperator(a, b, equality) orelse return;
+            if (ctx.session.report) |report| {
+                const name = types.sqlTypeName(missing);
+                if (equality)
+                    _ = report.begin(error.UndefinedFunction).message("could not identify an equality operator for type {s}", .{name})
+                else
+                    _ = report.begin(error.UndefinedFunction).message("could not identify a comparison function for type {s}", .{name});
+            }
+            return error.UndefinedFunction;
+        }
+
         fn rowTruth(ctx: *const Context, n: *const ast.Node) Error!?bool {
+
             if (n.a != none) return null; // Strict comparison to a NULL record.
             var unknown = false;
             var item = n.b;
@@ -1298,11 +1346,16 @@ pub fn Eval(comptime config: types.Config) type {
                         const order = V.compare(left, right);
                         if (order != 0) return if (n.op == .lt or n.op == .le) order < 0 else order > 0;
                     },
+                    .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => {
+                        if (left.* == .null_value or right.* == .null_value) return null;
+                        const order = patternOrder(left, node(ctx, pair.a).ty, right, node(ctx, pair.b).ty);
+                        if (order != 0) return patternHolds(n.op, order);
+                    },
                     else => unreachable,
                 }
             }
             if (unknown) return null;
-            return switch (n.op) { .eq, .le, .ge, .is_not_distinct => true, .ne, .lt, .gt, .is_distinct => false, else => unreachable };
+            return switch (n.op) { .eq, .le, .ge, .is_not_distinct, .pattern_le, .pattern_ge => true, .ne, .lt, .gt, .is_distinct, .pattern_lt, .pattern_gt => false, else => unreachable };
         }
 
         /// Evaluates a boolean-typed expression to TRUE, FALSE or NULL.
@@ -1372,6 +1425,12 @@ pub fn Eval(comptime config: types.Config) type {
                 },
                 .binary => {
                     switch (n.op) {
+                        .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => {
+                            const left = try eval(ctx, n.a);
+                            const right = try eval(ctx, n.b);
+                            if (left == .null_value or right == .null_value) return null;
+                            return patternHolds(n.op, patternOrder(&left, node(ctx, n.a).ty, &right, node(ctx, n.b).ty));
+                        },
                         // record_image_* (records lane): binary images.
                         .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => {
                             const left = try eval(ctx, n.a);
@@ -1407,7 +1466,7 @@ pub fn Eval(comptime config: types.Config) type {
                         if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
                         // bpchar ~ text reads the padded value (bpcharregexeq).
                         const bytes = if (subject == .bpchar) subject.bpchar.slice() else subject.text.slice();
-                        return try regexMatch(ctx, bytes, pattern.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c }) != n.negated;
+                        return try regexMatch(ctx, bytes, pattern.text.slice(), .{ .icase = n.insensitive, .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
                     }
                     if (n.op == .eq or n.op == .ne or n.op == .lt or n.op == .le or n.op == .gt or n.op == .ge or n.op == .is_distinct or n.op == .is_not_distinct) {
                         // Column operands compare in place, without a cell copy.
@@ -1420,8 +1479,12 @@ pub fn Eval(comptime config: types.Config) type {
                         if (n.input_ctype == .indeterminate and left.* != .null_value and right.* != .null_value) return error.IndeterminateCollation;
                         // record_eq / record_cmp check the column counts and
                         // types of two record values (42804; records lane).
-                        if (left.* == .record and right.* == .record) try V.Records.comparable(left.record.slice(), right.record.slice());
+                        if (left.* == .record and right.* == .record) {
+                            try V.Records.comparable(left.record.slice(), right.record.slice());
+                            try recordOperators(ctx, n.op, left.record.slice(), right.record.slice());
+                        }
                         return compareOp(n.op, left, right);
+
                     }
                     if (n.op == .contains or n.op == .contained or n.op == .exists or n.op == .overlap or n.op == .over_left or n.op == .over_right or n.op == .adjacent or n.op == .within_eq or n.op == .contains_eq or n.op == .same or
                         ((n.op == .shift_left or n.op == .shift_right) and n.ty == .boolean))
@@ -1493,11 +1556,11 @@ pub fn Eval(comptime config: types.Config) type {
                     if (n.op == .regex_match) {
                         // SIMILAR TO: textregexeq(value, similar_to_escape(pattern, escape)).
                         var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                        const re = try regex.similarToRegex(pattern.text.slice(), if (n.c == none) null else escape.text.slice(), &converted);
+                        const re = try regex.similarToRegexReported(pattern.text.slice(), if (n.c == none) null else escape.text.slice(), &converted, ctx.session.report);
                         if (value == .null_value) return null;
                         if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
                         const subject = if (value == .bpchar) value.bpchar.slice() else value.text.slice();
-                        return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c }) != n.negated;
+                        return try regexMatch(ctx, subject, re, .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }) != n.negated;
                     }
                     const escape_text: []const u8 = if (n.c == none) "\\" else escape.text.slice();
                     try validateLikeEscape(escape_text);
@@ -1617,7 +1680,7 @@ pub fn Eval(comptime config: types.Config) type {
         /// every text position of the simulation is a checkpoint.
         fn regexMatch(ctx: *const Context, subject: []const u8, pattern: []const u8, flags: regex.Flags) Error!bool {
             var program: regex.Matcher(config.regex_states, config.text_bytes) = .{};
-            try program.compile(pattern, flags, config.expr_depth);
+            try program.compileReported(pattern, flags, config.expr_depth, ctx.session.report);
             return program.search(subject, ctx.session.control);
         }
 
@@ -1715,7 +1778,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const right = try evalRef(ctx, n.b, &right_value);
                     if (left.* == .null_value or right.* == .null_value) return .null_value;
                     if (left.* == .integer and right.* == .integer and value_module.integral(n.ty))
-                        return .{ .integer = try arithmetic(n.op, n.ty, left.integer, right.integer) };
+                        return .{ .integer = arithmetic(n.op, n.ty, left.integer, right.integer) catch |err| return integerFailure(ctx, err, n.ty) };
                     if (n.ty == .interval and (n.op == .mul or n.op == .div)) {
                         const span = if (left.* == .interval) left.interval else right.interval;
                         const factor = if (left.* == .interval) right.float8 else left.float8;
@@ -1725,10 +1788,17 @@ pub fn Eval(comptime config: types.Config) type {
 
         }
 
+        /// int2/int4/int8 arithmetic overflow: `smallint out of range`
+        /// and its kin (division by zero keeps its own message).
+        noinline fn integerFailure(ctx: *const Context, err: Error, ty: ast.Type) Error {
+            if (err != error.IntegerOverflow and err != error.NumericValueOutOfRange) return err;
+            return Io.integerRangeFailure(ctx.session, err, ty);
+        }
+
         fn evalBinaryGeneral(ctx: *const Context, n: *const ast.Node, id: u16) Error!V.Cell {
             switch (n.op) {
                 .eq, .ne, .lt, .le, .gt, .ge, .is_distinct, .is_not_distinct, .contains, .contained, .exists, .overlap, .over_left, .over_right, .adjacent, .within_eq, .contains_eq, .same, .regex_match, .text_match => return boolCell(try truth(ctx, id)),
-                .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge => return boolCell(try truth(ctx, id)),
+                .image_eq, .image_ne, .image_lt, .image_le, .image_gt, .image_ge, .pattern_lt, .pattern_le, .pattern_ge, .pattern_gt => return boolCell(try truth(ctx, id)),
                 .distance => {
                     const left = try eval(ctx, n.a);
                     const right = try eval(ctx, n.b);
@@ -2179,8 +2249,8 @@ pub fn Eval(comptime config: types.Config) type {
                         .sqrt=>blk:{if(argument.float8<0) return negativeRoot(ctx, error.InvalidArgumentForPowerFunction);break :blk @sqrt(argument.float8);},
                         .abs=>@abs(argument.float8),.ceil=>@ceil(argument.float8),.floor=>@floor(argument.float8),.trunc=>@trunc(argument.float8),
                         .sign=>if(argument.float8>0) @as(f64,1) else if(argument.float8<0) -1 else 0,else=>unreachable}};
-                    if(argument.integer==(-0x7fffffffffffffff-1)) return error.IntegerOverflow;
-                    return .{.integer=try checkRange(if(argument.integer<0) -argument.integer else argument.integer,n.ty)};
+                    if(argument.integer==(-0x7fffffffffffffff-1)) return integerFailure(ctx, error.IntegerOverflow, n.ty);
+                    return .{.integer=checkRange(if(argument.integer<0) -argument.integer else argument.integer,n.ty) catch |err| return integerFailure(ctx, err, n.ty)};
                 },
                 .round => {
                     const argument = try eval(ctx, n.b);
@@ -2248,8 +2318,8 @@ pub fn Eval(comptime config: types.Config) type {
                     const options = if (options_id != none) try eval(ctx, options_id) else V.Cell{ .text = .{} };
                     if (subject == .null_value or pattern == .null_value or options == .null_value) return .null_value;
                     if (n.input_ctype == .indeterminate) return error.IndeterminateCollation;
-                    const parsed = try regex.parseOptions(options.text.slice(), .{ .ascii = n.input_ctype == .c });
-                    if (parsed.global) return error.InvalidParameterValue;
+                    const parsed = try regex.parseOptionsReported(options.text.slice(), .{ .ascii = n.input_ctype == .c, .unicode = n.input_ctype == .unicode_fast }, "regexp_like()", ctx.session.report);
+
                     return .{ .boolean = try regexMatch(ctx, subject.text.slice(), pattern.text.slice(), parsed.flags) };
                 },
                 .similar_to_escape => {
@@ -2258,7 +2328,7 @@ pub fn Eval(comptime config: types.Config) type {
                     const escape = if (escape_id != none) try eval(ctx, escape_id) else V.Cell.null_value;
                     if (pattern == .null_value or (escape_id != none and escape == .null_value)) return .null_value;
                     var converted: [3 * config.text_bytes + 23]u8 = undefined;
-                    return textCell(try regex.similarToRegex(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted));
+                    return textCell(try regex.similarToRegexReported(pattern.text.slice(), if (escape_id == none) null else escape.text.slice(), &converted, ctx.session.report));
                 },
                 .pg_typeof => {
                     // The argument is evaluated (its errors surface); its
@@ -2477,11 +2547,28 @@ pub fn Eval(comptime config: types.Config) type {
                 .bool_literal => .{ .boolean = n.boolean },
                 .int_literal => .{ .integer = n.integer },
                 .column => columnRef(ctx, n).*,
-                .binary => evalBinary(ctx, n, id),
-                .function => evalCallable(ctx, n),
-                else => evalCompound(ctx, n, id),
+                .binary => if (temporalResult(n.ty)) evalBinary(ctx, n, id) catch |err| temporalRange(ctx, n, err) else evalBinary(ctx, n, id),
+                .function => if (temporalResult(n.ty)) evalCallable(ctx, n) catch |err| temporalRange(ctx, n, err) else evalCallable(ctx, n),
+                else => if (temporalResult(n.ty)) evalCompound(ctx, n, id) catch |err| temporalRange(ctx, n, err) else evalCompound(ctx, n, id),
             };
         }
+
+        fn temporalResult(ty: ast.Type) bool {
+            return ty == .interval or ty == .timestamp or ty == .timestamptz;
+        }
+
+        /// A temporal result past its type's range when nothing described
+        /// it (22008): timestamp.c's "interval out of range" / "timestamp
+        /// out of range", date2timestamp's "date out of range for timestamp".
+        noinline fn temporalRange(ctx: *const Context, n: *const ast.Node, err: Error) Error {
+            if (err != error.DatetimeFieldOverflow) return err;
+            const report = ctx.session.report orelse return err;
+            if (report.describes(err)) return err;
+            const from_date = n.kind == .cast and n.a != none and node(ctx, n.a).ty == .date;
+            _ = report.begin(err).message("{s}", .{if (n.ty == .interval) "interval out of range" else if (from_date) "date out of range for timestamp" else "timestamp out of range"});
+            return err;
+        }
+
 
         /// A long chain of binary operators (ast.Func.chain): its runs in
         /// order, each starting from the value of the one before. A loop,
@@ -2733,7 +2820,11 @@ pub fn Eval(comptime config: types.Config) type {
                     const base = try eval(ctx, n.a);
                     if (base == .null_value) return .null_value;
                     if (base != .record) return error.TypeMismatch;
-                    const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse return error.ColumnNotFound;
+                    // A field added to the type after the value was stored
+                    // (ADD COLUMN on a table's row type) reads as NULL.
+                    const field = V.Records.field(base.record.slice(), @intCast(n.integer)) orelse
+                        return if (n.integer >= @import("record.sig").fieldCount(base.record.slice())) .null_value else error.ColumnNotFound;
+
                     return field.cell;
                 },
                 .row_compare, .row_in => return boolCell(try truth(ctx, id)),
@@ -2745,6 +2836,7 @@ pub fn Eval(comptime config: types.Config) type {
                     if (value == .null_value) return .null_value;
                     if (n.op == .pos) return value;
                     if (n.op == .bit_not) return .{ .integer = try checkRange(~value.integer, n.ty) };
+                    if (value == .integer) return Io.negate(&value, n.ty) catch |err| return integerFailure(ctx, err, n.ty);
                     return Io.negate(&value, n.ty);
                 },
                 .binary => unreachable,
@@ -2816,8 +2908,13 @@ pub fn Eval(comptime config: types.Config) type {
                     var converted = try cast(value, node(ctx, n.a).ty, n.cast_type, n.typmod, ctx.session);
                     // int2vector / oidvector to an array (B11 wave 6).
                     const source_typmod = node(ctx, n.a).typmod;
-                    if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
+                    const to_vector = n.typmod == ast.int2vector_typmod or n.typmod == ast.oidvector_typmod;
+                    if (to_vector and converted == .array) {
+                        // An array becoming an int2vector / oidvector.
+                        if (source_typmod != n.typmod) converted = try Io.toVector(&converted, n.typmod == ast.oidvector_typmod, ctx.session);
+                    } else if ((source_typmod == ast.int2vector_typmod or source_typmod == ast.oidvector_typmod) and converted == .array and !converted.array.indirect())
                         @import("array.sig").markVector(&converted.array.bytes, false);
+
                     if (n.domain_cast) try coerceToDomain(ctx, n, &converted);
                     return converted;
                 },

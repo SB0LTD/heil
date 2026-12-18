@@ -12,6 +12,7 @@
 //! initcap (unicode_case.sig); ASCII maps as asc_toupper does.
 const types = @import("types.sig");
 const unicode_case = @import("unicode_case.sig");
+const full_case = @import("unicode_full_case.sig");
 const Error = types.Error;
 
 pub const Control = ?*types.ExecutionControl;
@@ -239,7 +240,131 @@ pub fn mapCaseCtype(text: []const u8, mode: Case, c_ctype: bool, out: *Out, cont
     }
 }
 
+/// lower / upper / initcap / casefold under the builtin provider
+/// (unicode_case.c's convert_case over Unicode 16 tables): C.UTF-8
+/// (pg_c_utf8, `full` false) uses the simple mappings, initcap upper-cases
+/// the first character of a word and words are runs of letters and the
+/// ASCII digits (POSIX-compatible classes); PG_UNICODE_FAST (`full`) uses
+/// the full mappings of SpecialCasing.txt (without its language-sensitive
+/// entries) and CaseFolding.txt, title-cases the first character of a
+/// word, counts every Nd digit as a word character, and lowers capital
+/// sigma to final sigma where the Final_Sigma condition holds.
+pub fn mapCaseUnicode(text: []const u8, mode: Case, fold: bool, full: bool, out: *Out, control: Control) Error!void {
+    const Kind = enum { lower, upper, title, fold };
+    var bounds: WordBounds = .{ .text = text, .posix = !full };
+    const titling = mode == .initcap and !fold;
+    var boundary: usize = if (titling) bounds.next() else 0;
+    var at: usize = 0;
+    while (at < text.len) {
+        const character = decodeAt(text, at);
+        for (0..character.width) |_| try tick(control);
+        if (!character.valid) {
+            try out.append(text[at..][0..character.width]);
+            at += character.width;
+            continue;
+        }
+        const cp = character.cp;
+        var kind: Kind = if (fold) .fold else switch (mode) {
+            .lower => .lower,
+            .upper => .upper,
+            .initcap => .lower,
+        };
+        if (titling and at == boundary) {
+            kind = if (full) .title else .upper;
+            boundary = bounds.next();
+        }
+        if (cp < 0x80) {
+            const byte: u8 = @intCast(cp);
+            try out.byte(if (kind == .upper or kind == .title) asciiUpper(byte) else asciiLower(byte));
+            at += character.width;
+            continue;
+        }
+        if (full) if (full_case.special(cp)) |entry| {
+            if (!entry.final_sigma or finalSigma(text, at)) {
+                const seq = switch (kind) {
+                    .lower => &entry.lower,
+                    .upper => &entry.upper,
+                    .title => &entry.title,
+                    .fold => &entry.fold,
+                };
+                for (seq.cps[0..seq.len]) |item| try encodeTo(item, out);
+                at += character.width;
+                continue;
+            }
+        };
+        try encodeTo(full_case.mapped(switch (kind) {
+            .lower => &full_case.lower_runs,
+            .upper => &full_case.upper_runs,
+            .title => &full_case.title_runs,
+            .fold => &full_case.fold_runs,
+        }, cp), out);
+        at += character.width;
+    }
+}
+
+/// lower / upper / initcap / casefold under pg_c_utf8 (simple mappings).
+pub fn mapCaseBuiltin(text: []const u8, mode: Case, fold: bool, out: *Out, control: Control) Error!void {
+    return mapCaseUnicode(text, mode, fold, false, out, control);
+}
+
+/// initcap's word boundaries under the builtin provider (initcap_wbnext):
+/// every offset where a run of alphanumeric characters starts or ends.
+const WordBounds = struct {
+    text: []const u8,
+    posix: bool,
+    offset: usize = 0,
+    started: bool = false,
+    previous: bool = false,
+
+    fn next(self: *WordBounds) usize {
+        while (self.offset < self.text.len) {
+            const character = decodeAt(self.text, self.offset);
+            const alnum = character.valid and unicodeAlnum(character.cp, self.posix);
+            if (!self.started or alnum != self.previous) {
+                const start = self.offset;
+                self.started = true;
+                self.offset += character.width;
+                self.previous = alnum;
+                return start;
+            }
+            self.offset += character.width;
+        }
+        return self.text.len;
+    }
+};
+
+/// pg_u_isalnum: Alphabetic, or a digit (POSIX-compatible: 0-9 only;
+/// otherwise every Nd character).
+fn unicodeAlnum(cp: u32, posix: bool) bool {
+    if (full_case.inRanges(&full_case.alphabetic, cp)) return true;
+    if (posix) return cp >= '0' and cp <= '9';
+    return full_case.inRanges(&full_case.decimal_digit, cp);
+}
+
+/// The Final_Sigma condition at `offset`: a cased letter before it and
+/// none after it, case-ignorable characters skipped (unicode_case.c).
+fn finalSigma(text: []const u8, offset: usize) bool {
+    var i = offset;
+    const preceded = while (i > 0) {
+        i -= 1;
+        if (text[i] & 0xc0 == 0x80) continue;
+        const cp = decodeAt(text, i).cp;
+        if (full_case.inRanges(&full_case.case_ignorable, cp)) continue;
+        break full_case.inRanges(&full_case.cased, cp);
+    } else false;
+    if (!preceded) return false;
+    var j = offset + decodeAt(text, offset).width;
+    while (j < text.len) {
+        const character = decodeAt(text, j);
+        j += character.width;
+        if (full_case.inRanges(&full_case.case_ignorable, character.cp)) continue;
+        return !full_case.inRanges(&full_case.cased, character.cp);
+    }
+    return true;
+}
+
 /// text_substring: characters [start, start+count) intersected with
+
 /// [1, end]; a negative count is 22011; no count runs to the end.
 pub fn substring(text: []const u8, start: i64, count: ?i64, control: Control) Error![]const u8 {
     const first = @max(start, 1);

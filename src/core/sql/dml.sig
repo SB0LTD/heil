@@ -48,7 +48,11 @@ pub fn Dml(comptime config: types.Config) type {
                 },
                 else => {},
             }
-            cell = Io.applyTypmodIn(cell, types.typeOfData(column.data_type), column.typmod, Io.spillRegion(session)) catch |err| return storeFailure(session, column, err);
+            cell = Io.applyTypmodIn(cell, types.typeOfData(column.data_type), column.typmod, Io.spillRegion(session)) catch |err| {
+                // bit(n) / bit varying(n): bit_in's length messages.
+                if (cell == .bits) if (session.report) |report| messages.describeTypmod(report, err, types.typeOfData(column.data_type), column.typmod, cell.bits.len);
+                return storeFailure(session, column, err);
+            };
             // Without bound value memory a long value is TextCapacity here, as before.
             (if (out_of_line and session.max_value_bytes != 0) V.validateValue(column, &cell) else V.validate(column, &cell)) catch |err| return storeFailure(session, column, err);
             // A domain column's value passes the domain's constraints
@@ -61,9 +65,12 @@ pub fn Dml(comptime config: types.Config) type {
         /// a stored value: PostgreSQL's 22001 and 22003 messages.
         noinline fn storeFailure(session: *const value.Session, column: *const V.Column, err: Error) Error {
             const report = session.report orelse return err;
+            if (report.describes(err)) return err;
             switch (err) {
-                error.StringDataRightTruncation => switch (column.data_type) {
+                // An array column's typmod is its element's (char(5)[]).
+                error.StringDataRightTruncation => switch (types.elementData(column.data_type) orelse column.data_type) {
                     .varchar => _ = report.begin(err).message("value too long for type character varying({d})", .{column.typmod - 4}),
+
                     .bpchar => _ = report.begin(err).message("value too long for type character({d})", .{column.typmod - 4}),
                     else => {},
                 },

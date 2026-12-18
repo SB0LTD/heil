@@ -46,6 +46,10 @@ pub const TypeName = types.Type;
 
 /// `arrow` ->, `arrow_text` ->>, `path` #>, `path_text` #>>, `contains` @>,
 /// `contained` <@, `exists` ?.
+/// array_any's `integer` for `x [NOT] [I]LIKE ANY|ALL (array)`.
+pub const like_any_flag: i64 = 1;
+pub const not_like_any_flag: i64 = 2;
+
 pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, neg, pos, arrow, arrow_text, path, path_text, contains, contained, exists, is_distinct, is_not_distinct,
     // Integer bitwise operators (B11): & | # << >> and prefix ~.
     bit_and, bit_or, bit_xor, shift_left, shift_right, bit_not,
@@ -72,7 +76,10 @@ pub const Op = enum { add, sub, mul, div, mod, concat, eq, ne, lt, le, gt, ge, n
     text_match,
     // record_image_eq ... record_image_ge: *= *<> *< *<= *> *>= (B11 wave
     // 6, records lane).
-    image_eq, image_ne, image_lt, image_le, image_gt, image_ge };
+    image_eq, image_ne, image_lt, image_le, image_gt, image_ge,
+    // text_pattern_ops ~<~ ~<=~ ~>=~ ~>~: bytewise text order (types lane).
+    pattern_lt, pattern_le, pattern_ge, pattern_gt };
+
 
 pub const DateAddPart = enum { days, weeks, months, quarters, years };
 
@@ -834,7 +841,11 @@ pub const domain_constraints: usize = 16;
 pub fn Ast(comptime config: types.Config) type {
     return struct {
         /// What a syntax error was found at (scan.l / gram.y messages).
-        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment };
+        pub const SyntaxKind = enum(u8) { none, token, end_of_input, unterminated_string, unterminated_identifier, unterminated_dollar, unterminated_comment, numeric_junk, parameter_junk, invalid_hexadecimal, invalid_octal, invalid_binary,
+            unicode_escape, unicode_escape_e, surrogate_pair, surrogate_pair_near, escape_value, escape_value_near, uescape_literal, uescape_character,
+            // U&'...' with standard_conforming_strings off (0A000).
+            unsafe_unicode };
+
 
         /// Operands a chain of AND, of OR, or of binary operators of one
         /// precedence may have and still parse as the left-deep tree it
