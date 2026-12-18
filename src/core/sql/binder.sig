@@ -18957,7 +18957,8 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                     },
                     .regular => {
-                        const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or n.cast_type == .json or n.cast_type == .jsonb;
+                        const formatted = spec.format_json or spec.wrapper != .unspecified or spec.quotes != .unspecified or n.cast_type == .json or n.cast_type == .jsonb or
+                            (n.cast_type == .record and n.typmod > 0);
                         for ([_]B{ spec.on_empty, spec.on_error }, 0..) |behavior, at| switch (behavior) {
                             .unspecified, .null_value, .error_value, .default_value => {},
                             .empty_array, .empty_object => if (!formatted) return invalidJsonBehavior(context, at == 1, n.name, .scalar, "", if (at == 1) spec.on_error_at else spec.on_empty_at),
@@ -18972,9 +18973,8 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 const ty: ast.Type = if (spec.kind == .ordinality) .int4 else n.cast_type;
                 const typmod: i32 = if (spec.kind == .ordinality) -1 else n.typmod;
-                for ([_]*u16{ &n.b, &n.c }) |slot| if (slot.* != none) {
-                    try typeExpr(context, inner, slot.*);
-                    slot.* = try convert(context, slot.*, ty, typmod, .assignment);
+                for ([_]*u16{ &n.b, &n.c }, [_]u32{ spec.on_empty_at, spec.on_error_at }) |slot, at| if (slot.* != none) {
+                    try jsonBehaviorDefault(context, inner, slot, ty, typmod, at);
                 };
                 try roomColumns(context, p, count.* + 1);
                 p.names[count.*] = name;
@@ -19315,14 +19315,75 @@ pub fn Binder(comptime config: types.Config) type {
             if (column.star) try bindJsonReturningUserType(context, column, n.integer == 2);
             const ty = column.cast_type;
             const typmod = column.typmod;
-            for ([_]*u16{ &column.b, &column.c }) |slot| if (slot.* != none) {
-                try typeExpr(context, scope, slot.*);
-                slot.* = try convert(context, slot.*, ty, typmod, .assignment);
+            for ([_]*u16{ &column.b, &column.c }, [_]u32{ spec.on_empty_at, spec.on_error_at }) |slot, at| if (slot.* != none) {
+                try jsonBehaviorDefault(context, scope, slot, ty, typmod, at);
             };
             n.ty = ty;
             n.typmod = typmod;
             n.nominal = column.nominal;
             n.constant = false;
+        }
+
+        /// A DEFAULT ON EMPTY / ON ERROR expression (transformJsonBehavior):
+        /// a constant, function or operator expression (through casts)
+        /// without column references, coerced to the RETURNING type by an
+        /// explicit cast (an assignment cast for string and bit string
+        /// types). `at`: the DEFAULT keyword's offset.
+        fn jsonBehaviorDefault(context: *const Context, scope: *const Scope, slot: *u16, ty: ast.Type, typmod: i32, at: u32) Error!void {
+            const id = slot.*;
+            try typeExpr(context, scope, id);
+            // exprLocation: the expression after DEFAULT.
+            var start: usize = at + "DEFAULT".len;
+            while (start < context.source.len and std.ascii.isWhitespace(context.source[start])) start += 1;
+            const placed = at != 0 and start < context.source.len and (context.stored_source_start == 0 or start < context.stored_source_start);
+            if (!validJsonDefault(context, id)) {
+                const builder = fail(context, error.TypeMismatch).message("can only specify a constant, non-aggregate function, or operator expression for DEFAULT", .{});
+                return (if (placed) builder.position(start) else builder).raise();
+            }
+            if (referencesColumn(context, id, 0)) {
+                const builder = fail(context, error.TypeMismatch).message("DEFAULT expression must not contain column references", .{});
+                return (if (placed) builder.position(start) else builder).raise();
+            }
+            const from = context.node(id).ty;
+            const assignment = value.characterType(ty) or value.bitType(ty);
+            if (from == .unknown or from == .jsonb or from == ty) {
+                slot.* = try convert(context, id, ty, typmod, .assignment);
+                return;
+            }
+            if (!value.castable(from, ty, if (assignment) .assignment else .explicit)) {
+                var from_buffer: [64]u8 = undefined;
+                var to_buffer: [64]u8 = undefined;
+                const to_name = typeNameText(ty, &to_buffer);
+                const builder = fail(context, error.CannotCoerce).message("cannot cast behavior expression of type {s} to {s}", .{ typeNameText(from, &from_buffer), to_name })
+                    .hint("You will need to explicitly cast the expression to type {s}.", .{to_name});
+                return (if (placed) builder.position(start) else builder).raise();
+            }
+            slot.* = try convert(context, id, ty, typmod, if (assignment) .assignment else .explicit);
+        }
+
+        /// ValidJsonBehaviorDefaultExpr: a constant, function call or
+        /// operator, alone or under casts.
+        fn validJsonDefault(context: *const Context, id: u16) bool {
+            const n = context.node(id);
+            return switch (n.kind) {
+                .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .param, .unary, .binary, .like, .at_zone => true,
+                .function => n.func != .window_call,
+                .cast => validJsonDefault(context, n.a),
+                else => false,
+            };
+        }
+
+        /// contain_var_clause: whether the expression reads a column.
+        fn referencesColumn(context: *const Context, id: u16, depth: usize) bool {
+            if (id == none or depth > 64) return false;
+            const n = context.node(id);
+            if (n.kind == .column) return true;
+            if (n.kind == .scalar_subquery or n.kind == .exists_subquery or n.kind == .in_subquery) return false;
+            if (referencesColumn(context, n.a, depth + 1) or referencesColumn(context, n.c, depth + 1)) return true;
+            if (!listOwner(n.kind)) return referencesColumn(context, n.b, depth + 1);
+            var item = n.b;
+            while (item != none) : (item = context.node(item).next) if (referencesColumn(context, item, depth + 1)) return true;
+            return false;
         }
 
         /// JSON_VALUE / JSON_QUERY ... RETURNING a user type
