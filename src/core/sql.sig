@@ -23389,6 +23389,13 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// The operator whose implementation function is `oid` (the
+        /// pg_proc rows procOperatorRows lists).
+        fn operatorFunction(oid: u32) ?*const operator_catalog.Operator {
+            for (&operator_catalog.functions) |*op| if (op.function_oid == oid) return op;
+            return null;
+        }
+
         fn functionCatalogText(self: *const Self, kind: value_module.CatalogText, oid: u32, snap: Snapshot, out: []u8) Error!?usize {
             // All supported SQL-language bodies use quoted source text;
             // none has a SQL-standard BEGIN ATOMIC expression tree.
@@ -23399,14 +23406,24 @@ pub fn Database(comptime config: Config) type {
             // A built-in's OUT parameters and parameter names (pg_proc).
             var outs: []const u32 = &.{};
             var parameter_names: []const []const u8 = &.{};
+            var operator_args: [2]u32 = undefined;
+            var retset = false;
             for (catalog_module.builtin_callbacks) |callback| {
                 if (callback.oid != oid) continue;
                 if (kind == .function_definition) return null;
                 args = callback.args;
                 result = callback.result;
+                retset = callback.retset;
                 outs = callback.outs;
                 parameter_names = callback.names;
                 break;
+            } else if (operatorFunction(oid)) |op| {
+                // An operator's implementation function (int4pl ...): its
+                // pg_proc row lists the operator's operand types.
+                if (kind == .function_definition) return null;
+                operator_args = .{ op.left, op.right };
+                args = if (op.left == 0) operator_args[1..2] else operator_args[0..2];
+                result = op.result;
             } else for (self.objects.routines[0..self.objects.routines_end]) |*routine| {
                 if (!routine.live or routine.oid != oid or !routine.stamp.visible(snap)) continue;
                 if (kind == .function_result and routine.kind == 'p') return null;
@@ -23414,6 +23431,7 @@ pub fn Database(comptime config: Config) type {
             } else return null;
             var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             if (kind == .function_result) {
+                if (retset) writer.add("SETOF ");
                 writer.add(try functionTypeName(result));
             } else {
                 for (args, 0..) |argument, index| {
@@ -47006,20 +47024,20 @@ pub fn Database(comptime config: Config) type {
                 else .null_value;
                 const base = [13]Cell{
                     intCell(callback.oid), nameCell(callback.name), intCell(catalog_module.catalog_namespace),
-                    .{ .pg_internal_char = 'f' }, intCell(callback.language), .{ .pg_internal_char = callback.volatility },
+                    .{ .pg_internal_char = callback.kind }, intCell(callback.language), .{ .pg_internal_char = callback.volatility },
                     boolCell(callback.strict), intCell(@intCast(callback.args.len)), intCell(callback.result), nameCell(argtypes.slice()),
                     nameCell(callback.source orelse callback.name), intCell(CO.bootstrap_role), acl,
                 };
                 if (callback.outs.len != 0 or callback.names.len != 0) {
-                    try procCallbackParameterRow(sink, &base, callback.args, callback.outs, callback.names);
-                } else try procRow(sink, &base);
+                    try procCallbackParameterRow(sink, &base, callback.args, callback.outs, callback.names, callback.retset);
+                } else try procRowWith(sink, &base, callback.retset, false, .null_value, null);
             }
         }
 
         /// A built-in's row with OUT parameters or parameter names
         /// (pg_get_sequence_data): proallargtypes and proargmodes list the
         /// IN then the OUT parameters, proargnames their names.
-        noinline fn procCallbackParameterRow(sink: *X.RowSink, base: *const [13]Cell, ins: []const u32, outs: []const u32, names: []const []const u8) Error!void {
+        noinline fn procCallbackParameterRow(sink: *X.RowSink, base: *const [13]Cell, ins: []const u32, outs: []const u32, names: []const []const u8, retset: bool) Error!void {
             // Built-in signatures are short (comptime rows, not client data).
             const total = ins.len + outs.len;
             if (total > 8 or names.len > total) return error.ColumnCapacity;
@@ -47041,7 +47059,7 @@ pub fn Database(comptime config: Config) type {
                 parameters.modes = try arrayCell(.pg_internal_char, mode_cells[0..total], &modes);
             }
             if (names.len != 0) parameters.names = try arrayCell(.text, name_cells[0..total], &names_text);
-            return procRowParameters(sink, base, false, false, .null_value, &parameters, 0, false);
+            return procRowParameters(sink, base, retset, false, .null_value, &parameters, 0, false);
         }
 
         /// pg_proc rows of installed extensions' functions (B11 wave 7,

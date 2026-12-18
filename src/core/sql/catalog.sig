@@ -232,6 +232,10 @@ const BuiltinCallback = struct {
     names: []const []const u8 = &.{},
     /// The last argument is VARIADIC (round 2: ordered_set_transition_multi).
     variadic: bool = false,
+    /// pg_proc.prokind ('a': an aggregate, prosrc aggregate_dummy).
+    kind: u8 = 'f',
+    /// pg_proc.proretset (RETURNS SETOF).
+    retset: bool = false,
 };
 
 /// Catalog identities of the tokenizer used by the simple configuration.
@@ -762,7 +766,32 @@ pub const builtin_callbacks = [_]BuiltinCallback{
     .{ .oid = 3459, .name = "lo_get", .args = &.{ 26, 20, 23 }, .result = 17, .volatility = 'v', .source = "be_lo_get_fragment" },
     .{ .oid = 6177, .name = "date_bin", .args = &.{ 1186, 1114, 1114 }, .result = 1114, .source = "timestamp_bin" },
     .{ .oid = 6178, .name = "date_bin", .args = &.{ 1186, 1184, 1184 }, .result = 1184, .source = "timestamptz_bin" },
-} ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks;
+} ++ psql_described_callbacks ++ overlap_callbacks ++ wave7_callbacks ++ aggregate_support_callbacks ++ operator_support_callbacks ++ btree_support_callbacks;
+
+/// pg_proc rows of built-ins psql's \df describes (round 7, psqlmisc
+/// lane; PostgreSQL 18.7's OIDs, signatures and prosrc). Catalog rows:
+/// calls bind through the binder's own tables.
+const psql_described_callbacks = [_]BuiltinCallback{
+    .{ .oid = 1347, .name = "exp", .args = &.{701}, .result = 701, .source = "dexp" },
+    .{ .oid = 1732, .name = "exp", .args = &.{1700}, .result = 1700, .source = "numeric_exp" },
+    .{ .oid = 1733, .name = "numeric_exp", .args = &.{1700}, .result = 1700 },
+    .{ .oid = 1344, .name = "sqrt", .args = &.{701}, .result = 701, .source = "dsqrt" },
+    .{ .oid = 1730, .name = "sqrt", .args = &.{1700}, .result = 1700, .source = "numeric_sqrt" },
+    .{ .oid = 1731, .name = "numeric_sqrt", .args = &.{1700}, .result = 1700 },
+    .{ .oid = 1035, .name = "aclinsert", .args = &.{ 1034, 1033 }, .result = 1034 },
+    .{ .oid = 1036, .name = "aclremove", .args = &.{ 1034, 1033 }, .result = 1034 },
+    .{ .oid = 1037, .name = "aclcontains", .args = &.{ 1034, 1033 }, .result = 16 },
+    .{ .oid = 1689, .name = "aclexplode", .args = &.{1034}, .outs = &.{ 26, 26, 25, 16 }, .names = &.{ "acl", "grantor", "grantee", "privilege_type", "is_grantable" }, .result = 2249, .volatility = 's', .retset = true },
+    .{ .oid = 2250, .name = "has_database_privilege", .args = &.{ 19, 25, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_name_name" },
+    .{ .oid = 2251, .name = "has_database_privilege", .args = &.{ 19, 26, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_name_id" },
+    .{ .oid = 2252, .name = "has_database_privilege", .args = &.{ 26, 25, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_id_name" },
+    .{ .oid = 2253, .name = "has_database_privilege", .args = &.{ 26, 26, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_id_id" },
+    .{ .oid = 2254, .name = "has_database_privilege", .args = &.{ 25, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_name" },
+    .{ .oid = 2255, .name = "has_database_privilege", .args = &.{ 26, 25 }, .result = 16, .volatility = 's', .source = "has_database_privilege_id" },
+    .{ .oid = 2236, .name = "bit_and", .args = &.{21}, .result = 21, .strict = false, .kind = 'a', .source = "aggregate_dummy" },
+    .{ .oid = 2237, .name = "bit_or", .args = &.{21}, .result = 21, .strict = false, .kind = 'a', .source = "aggregate_dummy" },
+    .{ .oid = 6164, .name = "bit_xor", .args = &.{21}, .result = 21, .strict = false, .kind = 'a', .source = "aggregate_dummy" },
+};
 
 /// btree support procedures ALTER OPERATOR FAMILY ... FUNCTION may name
 /// (round 2, routines lane). Catalog rows only: indexes compare with the
