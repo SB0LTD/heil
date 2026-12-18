@@ -1092,6 +1092,9 @@ pub fn Binder(comptime config: types.Config) type {
             /// statement's ON CONFLICT and RETURNING expressions (every
             /// tableScope sees them).
             dml_ctes: ?*const CteEnv = null,
+            /// INSERT ... ON CONFLICT DO UPDATE: RETURNING cannot see the
+            /// EXCLUDED entry (errorMissingRTE's "invalid reference").
+            excluded_hidden: bool = false,
             /// An INSERT / UPDATE / DELETE target may be a view (B11 wave 4:
             /// its INSTEAD OF triggers run the statement over its columns).
             view_target: bool = false,
@@ -9274,7 +9277,10 @@ pub fn Binder(comptime config: types.Config) type {
         /// The conflict arbiter must be the primary key (42P10 otherwise; a
 
         /// missing named constraint is 42704; DO UPDATE needs a target).
-        fn bindConflict(context: *const Context, index: usize, entry: *const S.Table, table_alias: ?ast.Ident, conflict: *const Ast.OnConflict, out: *Conflict) Error!void {
+        /// `unmatched`: no unique index matches the inference specification;
+        /// the planner reports it (infer_arbiter_indexes), after the SET,
+        /// WHERE and RETURNING clauses are analyzed.
+        fn bindConflict(context: *const Context, index: usize, entry: *const S.Table, table_alias: ?ast.Ident, conflict: *const Ast.OnConflict, out: *Conflict, unmatched: *bool) Error!void {
             if (conflict.constraint) |ident| {
                 const wanted = toName(context, ident);
                 out.arbiter = blk: {
@@ -9309,7 +9315,11 @@ pub fn Binder(comptime config: types.Config) type {
                     const scope = tableScope(context, index);
                     for (context.pool.nodeListOf(conflict.expressions)) |id| try typeExpr(context, &scope, id);
                     out.arbiter = inferExpressionArbiter(context, index, entry, &used, context.pool.nodeListOf(conflict.expressions)) catch |err|
-                        return if (err == error.InvalidColumnReference) noArbiter(context) else err;
+                        blk: {
+                            if (err != error.InvalidColumnReference) return err;
+                            unmatched.* = true;
+                            break :blk .any;
+                        };
                 } else {
                     // The inference WHERE (B11 wave 7): bound over the table.
                     if (conflict.index_where != none) {
@@ -9318,10 +9328,14 @@ pub fn Binder(comptime config: types.Config) type {
                         try booleanArgument(context, conflict.index_where);
                     }
                     out.arbiter = inferArbiter(context, index, entry, &used, conflict.index_where) catch |err|
-                        return if (err == error.InvalidColumnReference) noArbiter(context) else err;
+                        blk: {
+                            if (err != error.InvalidColumnReference) return err;
+                            unmatched.* = true;
+                            break :blk .any;
+                        };
                 }
             } else if (conflict.action == .update) {
-                return fail(context, error.Syntax).message("ON CONFLICT DO UPDATE requires inference specification or constraint name", .{}).hint("For example, ON CONFLICT (column_name).", .{}).raise();
+                return (if (conflict.at != 0) failAt(context, error.Syntax, conflict.at) else fail(context, error.Syntax)).message("ON CONFLICT DO UPDATE requires inference specification or constraint name", .{}).hint("For example, ON CONFLICT (column_name).", .{}).raise();
             } else {
                 out.arbiter = .any;
             }
@@ -13320,6 +13334,10 @@ pub fn Binder(comptime config: types.Config) type {
                 for (statement.rels[1..statement.rel_count], returning_sources..) |rel, at| scope.rels[at] = rel;
                 scope.rel_count = returning_sources + items;
             };
+            if (mutation == .insert and context.excluded_hidden and scope.rel_count < config.relations) {
+                scope.rels[scope.rel_count] = .{ .table = index, .name = literalName("excluded"), .privilege_exempt = true };
+                scope.hidden_end = scope.rel_count + 1;
+            }
             scope.clause = .returning;
             for (context.pool.returningOf(list.targets)) |*target| {
                 var deleted = false;
@@ -22755,13 +22773,16 @@ pub fn Binder(comptime config: types.Config) type {
                     const needed = insertedDefaults(context, out);
                     try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                     try bindChecks(context, index, entry, &out.checks);
+                    var unmatched = false;
                     if (insert.conflict) |*conflict| {
                         // A partitioned table's arbiter maps to the routed
                         // partition's key (Database.partitionArbiter).
-                        try bindConflict(&with_context, index, entry, insert.alias, conflict, &out.conflict);
+                        try bindConflict(&with_context, index, entry, insert.alias, conflict, &out.conflict, &unmatched);
                     }
                     if (insert.returning.output and insert.conflict != null) return error.UnsupportedStatement;
+                    if (insert.conflict) |*conflict| with_context.excluded_hidden = conflict.action == .update;
                     out.returning = try bindReturning(&with_context, index, &insert.returning, insert.alias, .insert, null);
+                    if (unmatched) return noArbiter(context);
                     return;
                 },
                 .select => {

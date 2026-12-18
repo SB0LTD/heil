@@ -5113,9 +5113,10 @@ pub fn Parser(comptime config: types.Config) type {
                     if (self.mode != .standard or !try self.takeSymbol(.comma)) break;
                 }
             }
+            const on_at = self.tokenStart();
             if (self.mode == .standard and try self.takeWord("ON")) {
                 try self.expectWord("CONFLICT");
-                var conflict: Ast.OnConflict = .{};
+                var conflict: Ast.OnConflict = .{ .at = @intCast(on_at) };
                 if (try self.takeSymbol(.lparen)) {
                     while (true) {
                         if (conflict.columns.len + conflict.expressions.len == config.columns) return self.over(.columns, error.ColumnCapacity);
@@ -5127,7 +5128,15 @@ pub fn Parser(comptime config: types.Config) type {
                             try self.pool.pushNodeList(&conflict.expressions, try self.expression());
                         } else {
                             try self.pool.pushName(&conflict.columns, try self.identifier(), 0);
+                            // `column COLLATE name`: the element's collation.
+                            if (try self.takeWord("COLLATE")) _ = try self.qualifiedName();
                         }
+                        // An operator class (`fruit text_pattern_ops`).
+                        // PostgreSQL's inference only narrows the matching
+                        // unique indexes by collation and operator class;
+                        // both are read and every index keyed on the
+                        // elements stays a candidate.
+                        if (self.current.kind == .word and !self.isSymbol(.comma) and !self.isSymbol(.rparen)) _ = try self.qualifiedName();
                         if (!try self.takeSymbol(.comma)) break;
                     }
                     try self.expectSymbol(.rparen);
