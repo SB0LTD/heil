@@ -701,78 +701,6 @@ pub fn Explain(comptime config: types.Config) type {
             }
         }
 
-        /// Whether a restriction `column op constant` on the partition key
-        /// excludes partition `slot` (plan-time pruning).
-        fn pruned(self: *const Self, js: *const JoinState, r: u8, slot: usize, root: usize) bool {
-            const parent = &self.tables[root];
-            if (parent.relkind != 'p' or parent.partition.strategy == .none) return false;
-            const key: u16 = singleKeyColumn(&parent.partition) orelse return false;
-            const part = &self.tables[self.topMember(slot, root)].partition;
-            for (js.restrict[0..js.restrict_count]) |*rs| {
-                if (rs.rel != r) continue;
-                const n = self.nd(rs.ref.node);
-                if (n.kind != .binary) continue;
-                var op = n.op;
-                var column = n.a;
-                var value = n.b;
-                if (self.baseColumn(rs.ref.plan, column) == null) {
-                    column = n.b;
-                    value = n.a;
-                    op = switch (op) {
-                        .lt => .gt,
-                        .le => .ge,
-                        .gt => .lt,
-                        .ge => .le,
-                        else => op,
-                    };
-                }
-                const c = self.baseColumn(rs.ref.plan, column) orelse continue;
-                if (c.rel != r or c.column != key) continue;
-                const v = self.constInt(value) orelse continue;
-                switch (part.bound) {
-                    .range => {
-                        const bounds = rangeInts(part);
-                        const lo = bounds.lo;
-                        const hi = bounds.hi;
-                        switch (op) {
-                            .eq => {
-                                if (lo != null and v < lo.?) return true;
-                                if (hi != null and v >= hi.?) return true;
-                            },
-                            .lt => if (lo != null and lo.? >= v) return true,
-                            .le => if (lo != null and lo.? > v) return true,
-                            .gt => if (hi != null and hi.? <= v +| 1) return true,
-                            .ge => if (hi != null and hi.? <= v) return true,
-                            else => {},
-                        }
-                    },
-                    .list => if (op == .eq) {
-                        var found = false;
-                        var datums: [S.partition_values]V.Cell = undefined;
-                        const listed = part.values(&datums);
-                        for (datums[0..listed]) |*cell| {
-                            if (cellInt(cell)) |x| {
-                                if (x == v) found = true;
-                            } else found = true;
-                        }
-                        if (!found) return true;
-                    },
-                    else => {},
-                }
-            }
-            return false;
-        }
-
-        fn constInt(self: *const Self, root: u16) ?i64 {
-            if (root == none) return null;
-            const n = self.nd(root);
-            return switch (n.kind) {
-                .int_literal => n.integer,
-                .cast => self.constInt(n.a),
-                else => null,
-            };
-        }
-
         /// The appendrel's members: pruned, sized, their indexes matched.
         fn finishFamily(self: *Self, js: *JoinState, r: u8) Error!void {
             const rel = &js.planner.rels[r];
@@ -793,7 +721,8 @@ pub fn Explain(comptime config: types.Config) type {
                 if (top != fm.slot) single_level = false;
                 const part = &self.tables[fm.slot].partition;
                 scheme = scheme *% 31 +% @as(u32, @intFromEnum(part.bound)) *% 7 +% @as(u32, @truncate(@as(u64, @bitCast(self.boundKey(fm.slot)))));
-                if (self.pruned(js, r, fm.slot, fm.root)) continue;
+                // The expansion holds only the partitions the executor
+                // scans (Database.pruneFamily): every member here is read.
                 const ti = self.tableInfo(fm.slot);
                 const table = &self.tables[fm.slot];
                 var width: f64 = 0;
