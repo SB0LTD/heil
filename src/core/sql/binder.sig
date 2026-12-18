@@ -8589,7 +8589,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (row_table == null and source_owner == -1) try defaultExpressionWalk(context, &sub, id, std.mem.indexOf(u8, context.source, sub.source));
             const scope: Scope = if (row_table) |table| tableScope(&sub, table) else .{};
             typeExpr(&sub, &scope, id) catch |err| return shiftedPosition(context, err, base);
-            const assigned = try assignment(&sub, id, column);
+            const assigned = assignment(&sub, id, column) catch |err| return shiftedPosition(context, err, base);
             if (row_table) |table| {
                 generatedReferences(&sub, assigned, table) catch |err| return shiftedPosition(context, err, base);
                 try simplifyGenerated(&sub, assigned);
@@ -8652,9 +8652,16 @@ pub fn Binder(comptime config: types.Config) type {
         /// An error raised while binding an expression text of its own:
         /// its position moves to where the text starts in the statement.
         fn shiftedPosition(context: *const Context, err: Error, base: ?usize) Error {
-            const start = base orelse return err;
             const report = context.report orelse return err;
-            if (report.describes(err) and report.position != 0) report.position += @intCast(start);
+            if (!report.describes(err) or report.position == 0) return err;
+            // A definition text not found in the statement (ALTER TABLE's
+            // AddRelationNewConstraints runs without the query string):
+            // its own offsets name no place in the statement.
+            const start = base orelse {
+                report.position = 0;
+                return err;
+            };
+            report.position += @intCast(start);
             return err;
         }
 
@@ -8977,8 +8984,10 @@ pub fn Binder(comptime config: types.Config) type {
             const id = try P.parseExpression(text, context.pool);
             try generatedSubqueries(&sub, id);
             const scope = tableScope(&sub, table);
-            try typeExpr(&sub, &scope, id);
-            try booleanArgument(&sub, id);
+            // A stored CHECK text: its offsets name no place in the
+            // statement.
+            typeExpr(&sub, &scope, id) catch |err| return shiftedPosition(context, err, null);
+            booleanArgument(&sub, id) catch |err| return shiftedPosition(context, err, null);
             markStoredSources(&sub, id, -1);
             return id;
         }
@@ -9196,7 +9205,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// SET STATISTICS / STORAGE / COMPRESSION (ddl-alter): PostgreSQL's
         /// checks; nothing is stored.
-        fn checkColumnOption(context: *const Context, columns: []const V.Column, option: anytype) Error!void {
+        fn checkColumnOption(context: *const Context, table: []const u8, columns: []const V.Column, option: anytype) Error!void {
             const wanted = toName(context, option.column);
             for (columns) |*column| {
                 if (!types.same(column.name.slice(), wanted.slice())) continue;
@@ -9210,7 +9219,16 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 return;
             }
-            return error.ColumnNotFound;
+            return missingAttribute(context, table, wanted.slice());
+        }
+
+        /// ATExecSetStatistics / ATExecSetStorage ...: a system column is
+        /// 0A000, any other missing name 42703.
+        fn missingAttribute(context: *const Context, table: []const u8, name: []const u8) Error {
+            for ([_][]const u8{ "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid" }) |system| {
+                if (types.same(name, system)) return fail(context, error.UnsupportedStatement).message("cannot alter system column \"{s}\"", .{name}).raise();
+            }
+            return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name, table }).raise();
         }
 
         /// The name of a column's NOT NULL constraint (PostgreSQL 18).
@@ -23128,7 +23146,7 @@ pub fn Binder(comptime config: types.Config) type {
             return true;
         }
 
-        fn checkLegacyAttributeColumns(context: *const Context, alter: *const Ast.AlterTable, columns: []const V.Column) Error!void {
+        fn checkLegacyAttributeColumns(context: *const Context, alter: *const Ast.AlterTable, table: []const u8, columns: []const V.Column) Error!void {
             actions: for (context.pool.actionsOf(alter.actions)) |*action| {
                 const name = switch (action.*) {
                     .legacy_attribute_options => |ident| toName(context, ident),
@@ -23136,10 +23154,7 @@ pub fn Binder(comptime config: types.Config) type {
                     else => continue,
                 };
                 for (columns) |*column| if (types.same(column.name.slice(), name.slice())) continue :actions;
-                for ([_][]const u8{ "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid" }) |system| {
-                    if (types.same(name.slice(), system)) return error.UnsupportedStatement;
-                }
-                return error.ColumnNotFound;
+                return missingAttribute(context, table, name.slice());
             }
         }
 
@@ -23224,7 +23239,16 @@ pub fn Binder(comptime config: types.Config) type {
                 const scope = tableScope(&sub, index);
                 break :blk try columnNode(&sub, &scope, 0, origin);
             };
-            const converted = try assignment(&sub, id, &target);
+            // ATPrepAlterColumnType: no assignment cast to the new type
+            // (42804, without a position).
+            const converted = assignment(&sub, id, &target) catch |err| {
+                if (err != error.TypeMismatch and err != error.CannotCoerce) return err;
+                const type_name = valueTypeName(context, types.typeOfData(target.data_type), target.typmod);
+                if (change.using.len != 0) return fail(context, error.TypeMismatch).message("result of USING clause for column \"{s}\" cannot be cast automatically to type {s}", .{ column_name, type_name })
+                    .hint("You might need to add an explicit cast.", .{}).raise();
+                return fail(context, error.TypeMismatch).message("column \"{s}\" cannot be cast automatically to type {s}", .{ column_name, type_name })
+                    .hint("You might need to specify \"USING {s}::{s}\".", .{ column_name, type_name }).raise();
+            };
             // A parent recurses into every descendant (the engine binds the
             // statement for each); ONLY is "type of inherited column must be
             // changed in child tables too" (42P16).
@@ -23235,8 +23259,12 @@ pub fn Binder(comptime config: types.Config) type {
             }
             out.rewrites[position] = converted;
             out.rewrite_spans[position] = span;
-            // The default must still be assignable (42804).
-            if (target.default_kind == .default) _ = try bindExpressionText(context, &target, null, -1);
+            // The default must still be assignable (ATExecAlterColumnType,
+            // 42804).
+            if (target.default_kind == .default) _ = bindExpressionText(context, &target, null, -1) catch |err| {
+                if (err != error.TypeMismatch and err != error.CannotCoerce) return err;
+                return fail(context, error.TypeMismatch).message("default for column \"{s}\" cannot be cast automatically to type {s}", .{ column_name, typeDisplayName(types.typeOfData(target.data_type)) }).raise();
+            };
             column.* = target;
             out.check_not_null[position] = target.not_null;
             // Constraints over the column are checked again.
@@ -23310,7 +23338,11 @@ pub fn Binder(comptime config: types.Config) type {
                     }
                 }
                 const other = dependent orelse break;
-                if (!cascade) return error.DependentObjects;
+                // reportDependentObjects: a generated column over it.
+                if (!cascade) return fail(context, error.DependentObjects).message("cannot drop column {s} of table {s} because other objects depend on it", .{ dropped.slice(), out.name.slice() })
+                    .detail("column {s} of table {s} depends on column {s} of table {s}", .{ out.columns[other].name.slice(), out.name.slice(), dropped.slice(), out.name.slice() })
+                    .hint("Use DROP ... CASCADE to drop the dependent objects too.", .{}).raise();
+                skipNotice(context, "00000", "drop cascades to column {s} of table {s}", .{ out.columns[other].name.slice(), out.name.slice() });
                 try dropAlterColumn(context, entry, out, other, cascade);
                 position = alterColumn(out, dropped.slice()) orelse return error.ColumnNotFound;
             }
@@ -23674,9 +23706,9 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 const entry = &context.tables[index];
                 const validation: ?Error = blk: {
-                    checkLegacyAttributeColumns(context, alter, entry.columns[0..entry.column_count]) catch |err| break :blk err;
+                    checkLegacyAttributeColumns(context, alter, entry.name.slice(), entry.columns[0..entry.column_count]) catch |err| break :blk err;
                     for (context.pool.actionsOf(alter.actions)) |*action| if (action.* == .column_option) {
-                        checkColumnOption(context, entry.columns[0..entry.column_count], &action.column_option) catch |err| break :blk err;
+                        checkColumnOption(context, entry.name.slice(), entry.columns[0..entry.column_count], &action.column_option) catch |err| break :blk err;
                     };
                     break :blk null;
                 };
@@ -23925,6 +23957,10 @@ pub fn Binder(comptime config: types.Config) type {
                         // the family the column leaves.
                         if (!out.columns[at].inherited or outsideParentHasColumn(context, entry, context.tables[found.slot].oid, name.slice())) continue;
                     }
+                    // ATExecDropColumn: a system column's attnum is <= 0
+                    // (0A000, IF EXISTS or not).
+                    for ([_][]const u8{ "ctid", "xmin", "xmax", "cmin", "cmax", "tableoid" }) |system| if (types.same(name.slice(), system))
+                        return fail(context, error.UnsupportedStatement).message("cannot drop system column \"{s}\"", .{name.slice()}).raise();
                     const position = alterColumn(out, name.slice()) orelse {
                         if (drop.if_exists) {
                             skipNotice(context, "00000", "column \"{s}\" of relation \"{s}\" does not exist, skipping", .{ name.slice(), out.name.slice() });
@@ -24152,7 +24188,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // INHERIT not-null constraint (55000; round 6 ddl).
                         for (context.pool.namesOf(definition.columns)) |ident| {
                             const key = toName(context, ident);
-                            const at = alterColumn(out, key.slice()) orelse continue;
+                            // The key's NOT NULL is added first (42703).
+                            const at = alterColumn(out, key.slice()) orelse
+                                return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ key.slice(), out.name.slice() }).raise();
                             const column = &out.columns[at];
                             if (!column.not_null or !column.not_null_no_inherit) continue;
                             return fail(context, error.ObjectNotInPrerequisiteState).message("cannot create primary key on column \"{s}\"", .{column.name.slice()})
@@ -24425,7 +24463,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // ddl-alter (wave 5): ALTER COLUMN TYPE, column storage
                 // options and ALTER CONSTRAINT [NOT] DEFERRABLE.
                 .alter_type => |*change| try bindAlterType(context, entry, index, out, change, alter),
-                .column_option => |*option| try checkColumnOption(context, out.columns[0..out.count], option),
+                .column_option => |*option| try checkColumnOption(context, out.name.slice(), out.columns[0..out.count], option),
                 .alter_deferrable => |*timing| {
                     // PostgreSQL 18 changes the timing of foreign keys only
                     // (42809); 42704 when the table has no such constraint.
@@ -24535,7 +24573,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.constraints[at].name = to;
                 },
             };
-            if (has_legacy_options) try checkLegacyAttributeColumns(context, alter, out.columns[0..out.count]);
+            if (has_legacy_options) try checkLegacyAttributeColumns(context, alter, out.name.slice(), out.columns[0..out.count]);
             if (context.family_target == null) try bindSettings(context, alter, entry, out);
             return;
         }
