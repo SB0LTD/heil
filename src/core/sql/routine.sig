@@ -2799,6 +2799,9 @@ pub fn Routines(comptime config: types.Config) type {
             kind: []const u8 = "statement block",
             /// DECLARE initialization of the block at `start`.
             during: bool = false,
+            /// No statement runs (err_stmt NULL: the end of the body was
+            /// reached); the context names the function only.
+            outside: bool = false,
             /// The expression being evaluated (an assignment's text runs
             /// from its target).
             expr_start: usize = 0,
@@ -3248,6 +3251,9 @@ pub fn Routines(comptime config: types.Config) type {
                 /// 1 + the body's offset in the CREATE statement (0: none),
                 /// for compile-time positions.
                 body_at: usize = 0,
+                /// The body line of a compile error that PostgreSQL reports
+                /// with plpgsql_compile_error_callback's CONTEXT (0: none).
+                compile_line: usize = 0,
 
                 /// Validates (`check`) or runs the routine body.
                 pub fn execute(self: *Self, mode: Mode) Error!void {
@@ -3273,8 +3279,10 @@ pub fn Routines(comptime config: types.Config) type {
                     }
                     if (self.returned) return;
                     switch (self.purpose) {
-                        .trigger => return error.FunctionExecutedNoReturn,
-                        .function => if (!self.void_result) return error.FunctionExecutedNoReturn,
+                        .trigger, .function => if (self.purpose == .trigger or !self.void_result) {
+                            self.current.outside = true;
+                            return error.FunctionExecutedNoReturn;
+                        },
                         else => {},
                     }
                 }
@@ -5050,14 +5058,21 @@ pub fn Routines(comptime config: types.Config) type {
                     if (c.is("next")) return self.returnNext(mode);
                     if (c.is("query")) return self.returnQuery(mode);
                     if (c.symbol(.semicolon)) {
+                        const semicolon_at = c.current.start;
                         try c.advance();
-                        if (self.purpose == .function and !self.voidResult()) return error.Syntax;
+                        // read_sql_expression's yyerror at the `;`.
+                        if (self.purpose == .function and !self.voidResult()) return self.returnClauseFailure(error.Syntax, "missing expression at or near \";\"", semicolon_at);
                         if (self.purpose == .trigger) return error.Syntax;
                         if (mode == .run) self.returned = true;
                         return if (mode == .run) .returned else .normal;
                     }
-                    if (self.purpose == .procedure or self.purpose == .do_block) return error.Syntax;
-                    if (self.purpose == .function and self.voidResult()) return error.TypeMismatch;
+                    // make_return_stmt: a parameter where none is allowed,
+                    // at the token after RETURN.
+                    if (self.purpose == .procedure) return self.returnClauseFailure(error.Syntax, "RETURN cannot have a parameter in a procedure", c.current.start);
+                    if (self.purpose == .do_block or (self.purpose == .function and self.voidResult())) {
+                        const message: []const u8 = if (self.retset) "RETURN cannot have a parameter in function returning set" else if (self.output_count != 0) "RETURN cannot have a parameter in function with OUT parameters" else "RETURN cannot have a parameter in function returning void";
+                        return self.returnClauseFailure(error.TypeMismatch, message, c.current.start);
+                    }
                     if (self.purpose == .trigger) {
                         // RETURN NEW / OLD / NULL.
                         var probe = c.*;
@@ -5081,6 +5096,28 @@ pub fn Routines(comptime config: types.Config) type {
                     self.result = try self.resultValue(span);
                     self.returned = true;
                     return .returned;
+                }
+
+                /// A compile error (42601) without a position: the host adds
+                /// "compilation of PL/pgSQL function ... near line N" for the
+                /// body line of offset `at`.
+                noinline fn compileFailure(self: *Self, message: []const u8, at: usize) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = error.Syntax, .state = "42601".* };
+                    setText(&diag.message, message);
+                    self.host.routineRaise(&diag);
+                    self.compile_line = 1 + std.mem.count(u8, self.source[0..@min(at, self.source.len)], "\n");
+                    return error.Syntax;
+                }
+
+                /// A RETURN statement's compile error (pl_gram.y) at body
+                /// offset `at`: 42601 or 42804, the set-returning one with
+                /// its hint.
+                noinline fn returnClauseFailure(self: *Self, err: Error, message: []const u8, at: usize) Error {
+                    var diag: Diagnostics = .{ .active = true, .err = err, .state = if (err == error.Syntax) "42601".* else "42804".* };
+                    setText(&diag.message, message);
+                    if (err == error.TypeMismatch and self.retset) setText(&diag.hint, "Use RETURN NEXT or RETURN QUERY.");
+                    self.host.routineRaiseAt(&diag, if (self.body_at != 0) self.body_at - 1 + at else null);
+                    return err;
                 }
 
                 /// Whether the block at the cursor (after BEGIN) has an
@@ -5237,7 +5274,8 @@ pub fn Routines(comptime config: types.Config) type {
                             if (given < spans.len) spans[given] = span;
                             given += 1;
                         }
-                        if (given != placeholders) return error.Syntax;
+                        // check_raise_parameters (42601).
+                        if (given != placeholders) return self.compileFailure(if (given > placeholders) "too many parameters specified for RAISE" else "too few parameters specified for RAISE", c.current.start);
                         if (given > spans.len) return error.ColumnCapacity;
                         has_message = true;
                         format_given = true;

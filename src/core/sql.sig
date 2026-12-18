@@ -37650,11 +37650,12 @@ pub fn Database(comptime config: Config) type {
             if (at) |offset| _ = self.amendFailure(diag.err).position(offset);
         }
 
-        /// A compile-time WARNING of a routine body (notices carry no
-        /// statement position here, so `at` is not sent).
+        /// A compile-time WARNING of a routine body, at its statement
+        /// position (plpgsql_yyerror's LINE for shadowed variables).
         pub fn routineNoticeAt(self: *Self, level: messages.Level, diag: *const R.Diagnostics, at: ?usize) void {
-            _ = at;
-            self.notice(level).field(.message, diag.message.slice()).state(&diag.state).send();
+            var builder = self.notice(level).field(.message, diag.message.slice()).state(&diag.state);
+            if (at) |offset| builder = builder.at(offset);
+            builder.send();
         }
 
         /// RAISE DEBUG / LOG / INFO / NOTICE / WARNING: a notice with the
@@ -39157,7 +39158,14 @@ pub fn Database(comptime config: Config) type {
                 var interpreter: Interp = .{ .host = self, .source = definition.body.slice(), .frame = &frame, .purpose = purpose, .void_result = definition.return_oid == tg.void_oid or event or definition.out_count != 0 or definition.retset, .retset = definition.retset };
                 interpreter.output_count = definition.out_count;
                 interpreter.body_at = body_at;
-                return interpreter.execute(.check);
+                return interpreter.execute(.check) catch |err| {
+                    if (interpreter.compile_line != 0 and self.messages.describes(err)) {
+                        var line: [config.name_bytes + 80]u8 = undefined;
+                        const context = std.fmt.bufPrint(&line, "compilation of PL/pgSQL function \"{s}\" near line {d}", .{ definition.name.slice(), interpreter.compile_line }) catch "";
+                        _ = self.amendFailure(err).field(.context, context);
+                    }
+                    return err;
+                };
             }
             return self.validateSql(definition, &frame, snap);
         }
@@ -40720,6 +40728,7 @@ pub fn Database(comptime config: Config) type {
                         writer.add("PL/pgSQL function ");
                         if (item.routine) |routine| self.writeRoutineSignature(&writer, routine) else writer.add("inline_code_block");
                         const current = item.current.?;
+                        if (current.outside) continue;
                         writer.add(" line ");
                         var line: usize = 1;
                         for (item.source[0..@min(current.start, item.source.len)]) |byte| line += @intFromBool(byte == '\n');
