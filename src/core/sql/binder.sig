@@ -12357,6 +12357,20 @@ pub fn Binder(comptime config: types.Config) type {
             return context.temp_namespace;
         }
 
+        /// A DML target: a user table; a system catalog is the table its
+        /// view stands for, whose rows nobody here may change (42501, as
+        /// pg_class_aclcheck refuses them to a non-superuser).
+        fn resolveTarget(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error!usize {
+            const found = lookupRelation(context, schema, name) catch |err| {
+                if (err != error.TableNotFound) return err;
+                if (viewOf(context, schema, name)) |view| if (catalog.bootstrapRelationOid(view) != null)
+                    return fail(context, error.InsufficientPrivilege).message("permission denied for table {s}", .{@tagName(view)}).raise();
+                return relationMissing(context, schema, name);
+            };
+            if (found.kind == 'S') return error.TableNotFound;
+            return found.slot;
+        }
+
         /// A user table, optionally schema-qualified.
         pub fn resolveQualified(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error!usize {
             const found = try resolveRelation(context, schema, name);
@@ -22412,7 +22426,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .insert => {
                     const insert = &statement.insert;
                     try notTransition(context, insert.schema, insert.table);
-                    const index = try modifyingTable(context, try resolveQualified(context, insert.schema, insert.table), true);
+                    const index = try modifyingTable(context, try resolveTarget(context, insert.schema, insert.table), true);
                     const entry = &context.tables[index];
                     var mapping: [config.columns]usize = @splat(0);
                     var mapped: [config.columns]bool = @splat(false);
@@ -22549,7 +22563,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const update = &statement.update;
                     try notTransition(context, update.schema, update.table);
                     const family = context.family_target != null;
-                    const index = try modifyingTable(context, context.family_target orelse try resolveQualified(context, update.schema, update.table), family);
+                    const index = try modifyingTable(context, context.family_target orelse try resolveTarget(context, update.schema, update.table), family);
                     const entry = &context.tables[index];
                     var scope = tableScope(context, index);
                     // A family member keeps the name the statement used.
@@ -22604,7 +22618,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const delete = &statement.delete;
                     try notTransition(context, delete.schema, delete.table);
                     const family = context.family_target != null;
-                    const index = try modifyingTable(context, context.family_target orelse try resolveQualified(context, delete.schema, delete.table), family);
+                    const index = try modifyingTable(context, context.family_target orelse try resolveTarget(context, delete.schema, delete.table), family);
                     var scope = tableScope(context, index);
                     if (family) scope.rels[0].name = toName(context, delete.table);
                     if (delete.alias) |alias| {
@@ -26732,7 +26746,7 @@ pub fn Binder(comptime config: types.Config) type {
             // Through a family (Database.familyMerge) each member, and the
             // root for the inserts, is bound as the target in turn.
             const family = context.family_target != null;
-            const named = context.family_target orelse try resolveQualified(context, merge.table.schema, merge.table.name);
+            const named = context.family_target orelse try resolveTarget(context, merge.table.schema, merge.table.name);
             // CheckValidResultRel (42809).
             if (context.tables[named].relkind == 'm') return fail(context, error.WrongObjectType).message("cannot execute MERGE on relation \"{s}\"", .{context.tables[named].name.slice()})
                 .detail("This operation is not supported for materialized views.", .{}).raise();
