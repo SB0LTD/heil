@@ -20229,9 +20229,12 @@ pub fn Exec(comptime config: types.Config) type {
                 }
             };
             if (items.len > 1) {
+                // The same qsort as the materialized SELECT (PostgreSQL's
+                // Sort node), so a streamed cursor's rows with equal keys
+                // come out in the order a materialized one gives them.
+                _ = scratch;
                 const sorter: Sorter = .{ .ctx = &ctx, .table = table, .query = query, .row_scratch = &row_scratch };
-                const stable: StableSorter = .{ .base = &sorter };
-                _ = try sort_module.mergeSort(items, scratch, &stable);
+                try sort_module.pgSort(items, &sorter);
             }
             // Slots, not versions: the scan's pinned snapshot keeps every
             // listed slot's visible version, and slots never move under an
