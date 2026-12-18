@@ -35806,6 +35806,11 @@ pub fn Database(comptime config: Config) type {
                 if (flag) return self.raiseWith(error.UnsupportedStatement).message("tables declared WITH OIDS are not supported", .{}).raise();
                 return;
             }
+            // find_option's placeholder: a dotted name that is no valid
+            // custom variable name (42602).
+            if (settingKind(name) == null and !callerSetting(name) and std.mem.indexOfScalar(u8, name, '.') != null and !validCustomName(name))
+                return self.raiseWith(error.InvalidName).message("invalid configuration parameter name \"{s}\"", .{name})
+                    .detail("Custom parameter names must be two or more simple identifiers separated by dots.", .{}).raise();
             self.setSettingRaw(slot, local, name, kind, value) catch |err| return self.settingFailure(err, name, value);
         }
 
