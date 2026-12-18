@@ -1064,6 +1064,10 @@ pub fn Binder(comptime config: types.Config) type {
             /// Binding a data-modifying WITH entry (B11): plans of the
             /// enclosing statement stay in place.
             nested_dml: bool = false,
+            /// `WITH ... INSERT ... VALUES`: the WITH queries visible to the
+            /// statement's ON CONFLICT and RETURNING expressions (every
+            /// tableScope sees them).
+            dml_ctes: ?*const CteEnv = null,
             /// An INSERT / UPDATE / DELETE target may be a view (B11 wave 4:
             /// its INSTEAD OF triggers run the statement over its columns).
             view_target: bool = false,
@@ -13191,7 +13195,7 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         fn tableScope(context: *const Context, index: usize) Scope {
-            var out: Scope = .{ .rel_count = 1 };
+            var out: Scope = .{ .rel_count = 1, .ctes = context.dml_ctes };
             // tableoid: the table's own OID.
             out.rels[0] = .{ .table = index, .name = context.tables[index].name, .namespace = context.tables[index].namespace, .catalog_oid = context.tables[index].oid };
             return out;
@@ -22650,13 +22654,19 @@ pub fn Binder(comptime config: types.Config) type {
                     const needed = insertedDefaults(context, out);
                     try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                     try bindChecks(context, index, entry, &out.checks);
+                    // `WITH ... INSERT ... VALUES`: the WITH queries bind
+                    // after the rows (a VALUES row's plans start the list) and
+                    // are visible to ON CONFLICT and RETURNING.
+                    var with_env: CteEnv = .{};
+                    var with_context = context.*;
+                    if (insert.with != none and context.plans != null) with_context.dml_ctes = try bindDmlWith(context, insert.with, &with_env);
                     if (insert.conflict) |*conflict| {
                         // A partitioned table's arbiter maps to the routed
                         // partition's key (Database.partitionArbiter).
-                        try bindConflict(context, index, entry, insert.alias, conflict, &out.conflict);
+                        try bindConflict(&with_context, index, entry, insert.alias, conflict, &out.conflict);
                     }
                     if (insert.returning.output and insert.conflict != null) return error.UnsupportedStatement;
-                    out.returning = try bindReturning(context, index, &insert.returning, insert.alias, .insert, null);
+                    out.returning = try bindReturning(&with_context, index, &insert.returning, insert.alias, .insert, null);
                     return;
                 },
                 .select => {
