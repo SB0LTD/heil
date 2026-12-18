@@ -2954,7 +2954,14 @@ pub fn Io(comptime config: types.Config) type {
                 .interval => |a| switch (right.*) {
                     .time => |b| return .{ .time = time_of_day.plus(b, a, false) },
                     .timetz => |b| return .{ .timetz = .{ .us = time_of_day.plus(b.us, a, false), .zone = b.zone } },
-                    .interval => |b| return .{ .interval = if (op == .sub) try temporal.subIntervals(a, b) else try temporal.addIntervals(a, b) },
+                    // interval_pl / interval_mi (sum and avg too): "interval out
+                    // of range" (22008).
+                    .interval => |b| return .{ .interval = (if (op == .sub) temporal.subIntervals(a, b) else temporal.addIntervals(a, b)) catch |err| {
+                        if (err == error.DatetimeFieldOverflow) if (session.report) |report| {
+                            _ = report.begin(err).message("interval out of range", .{});
+                        };
+                        return err;
+                    } },
                     .timestamp => |b| return .{ .timestamp = try temporal.timestampPlus(b, a) },
                     .timestamptz => |b| return .{ .timestamptz = try temporal.timestamptzPlus(b, a, &session.zone) },
                     else => {},
