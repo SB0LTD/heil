@@ -114,6 +114,8 @@ pub const Fn = enum(u8) {
     pg_settings_get_flags,
     // pg_describe_object(oid, oid, integer) -> text (objectaddress.c).
     pg_describe_object,
+    // pg_get_acl(classid, objid, objsubid) -> aclitem[] (acl.c, PG 18).
+    pg_get_acl,
     // Object identities (objectaddress.c): records.
     pg_identify_object, pg_identify_object_as_address, pg_get_object_address,
     // table_rewrite event trigger state (event_trigger.c).
@@ -205,6 +207,7 @@ const entries = [_]Entry{
     .{ .name = "xid8cmp", .f = .xid8cmp },
     .{ .name = "pg_settings_get_flags", .f = .pg_settings_get_flags },
     .{ .name = "pg_describe_object", .f = .pg_describe_object },
+    .{ .name = "pg_get_acl", .f = .pg_get_acl },
     .{ .name = "pg_identify_object", .f = .pg_identify_object },
     .{ .name = "pg_identify_object_as_address", .f = .pg_identify_object_as_address },
     .{ .name = "pg_get_object_address", .f = .pg_get_object_address },
@@ -255,7 +258,7 @@ pub fn volatility(f: Fn) u8 {
         .pg_statistics_obj_is_visible, .pg_collation_is_visible, .pg_char_to_encoding, .pg_basetype => 's',
         .pg_current_snapshot, .txid_current_snapshot => 's',
         .pg_xact_status, .txid_status => 'v',
-        .pg_settings_get_flags, .pg_describe_object, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
+        .pg_settings_get_flags, .pg_describe_object, .pg_get_acl, .pg_identify_object, .pg_identify_object_as_address, .pg_get_object_address, .pg_event_trigger_table_rewrite_oid, .pg_event_trigger_table_rewrite_reason => 's',
         else => 'i',
     };
 }
@@ -800,6 +803,21 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return E.textCell(buffer[0..length]);
         }
 
+        /// pg_get_acl(classid, objid, objsubid): the object's stored ACL
+        /// (a column's for objsubid > 0 of a relation), NULL for an object
+        /// without one or none at all.
+        fn objectAcl(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            var cells: [3]V.Cell = undefined;
+            const args = try arguments(ctx, n, &cells);
+            if (args.any_null or args.count != 3) return .null_value;
+            const hook = ctx.session.sequences orelse return error.UnsupportedStatement;
+            const text_fn = hook.catalog_text orelse return error.UnsupportedStatement;
+            if (cells[0].integer < 0 or cells[0].integer > 0xffffffff or cells[1].integer < 0 or cells[1].integer > 0xffffffff) return .null_value;
+            var buffer: [@max(config.text_bytes, 2048)]u8 = undefined;
+            const length = (try text_fn(hook.ptr, .object_acl, @intCast(cells[1].integer), @intCast(cells[0].integer), @intCast(std.math.clamp(cells[2].integer, -0x80000000, 0x7fffffff)), &buffer)) orelse return .null_value;
+            return .{ .array = try Io.textIn(buffer[0..length], ctx.session) };
+        }
+
         /// pg_identify_object(_as_address)(classid, objid, objsubid): the
         /// catalog's identity fields (type, schema, name, identity; or
         /// type, object_names, object_args) as a record; NULL fields for an
@@ -1209,6 +1227,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .pg_settings_get_flags => return settingsFlags(ctx, n),
                 .pg_basetype => return baseType(ctx, n),
                 .pg_describe_object => return describeObject(ctx, n),
+                .pg_get_acl => return objectAcl(ctx, n),
                 .pg_identify_object => return identifyObject(ctx, n, false),
                 .pg_identify_object_as_address => return identifyObject(ctx, n, true),
                 .pg_get_object_address => return objectAddress(ctx, n),

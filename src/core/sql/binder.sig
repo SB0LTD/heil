@@ -4219,6 +4219,7 @@ pub fn Binder(comptime config: types.Config) type {
                 .booland_statefunc, .boolor_statefunc => return builtinSignature(context, n, args[0..count], &[_]T{ .boolean, .boolean }, .boolean),
                 .pg_settings_get_flags => return builtinSignature(context, n, args[0..count], &[_]T{.text}, types.arrayType(.text).?),
                 .pg_describe_object => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .text),
+                .pg_get_acl => return builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, types.arrayType(.aclitem).?),
                 .pg_identify_object, .pg_identify_object_as_address => {
                     try builtinSignature(context, n, args[0..count], &[_]T{ .oid, .oid, .int4 }, .record);
                     n.typmod = -1;

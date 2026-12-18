@@ -21753,6 +21753,31 @@ pub fn Database(comptime config: Config) type {
             return letters[0..used];
         }
 
+        /// pg_get_acl (PostgreSQL 18): the aclitem[] value bytes of a
+        /// relation's relacl (a column's attacl for objsubid > 0) into
+        /// `out`; null when the ACL is NULL or there is no such object.
+        noinline fn objectAclBytes(self: *const Self, classid: u32, object: u32, sub: i32, snap: Snapshot, out: []u8) Error!?usize {
+            if (classid != CO.class_relation or sub < 0) return null;
+            var region: types.ValueBytes = .{ .bytes = out };
+            const cell: Cell = if (self.visibleTableSlot(object, snap)) |slot| blk: {
+                if (sub == 0) break :blk try self.relationAcl(object, snap, &region);
+                if (sub > self.tables[slot].column_count) return null;
+                break :blk try self.columnAcl(object, @intCast(sub - 1), snap, &region);
+            } else blk: {
+                for (&self.seqs, 0..) |*seq, slot| {
+                    if (!seq.live or seq.oid != object or seq.dead_csn != 0) continue;
+                    if (sub != 0) return null;
+                    break :blk try self.aclCell(.sequence_acl, seq.oid, self.sequenceOwner(slot, snap), snap, &region);
+                }
+                return null;
+            };
+            if (cell != .array) return null;
+            const bytes = cell.array.slice();
+            if (bytes.len > out.len) return error.TextCapacity;
+            if (bytes.ptr != out.ptr) std.mem.copyForwards(u8, out[0..bytes.len], bytes);
+            return bytes.len;
+        }
+
         fn namespaceAcl(self: *const Self, oid: u32, owner: u32, snapshot: Snapshot, values: ?*types.ValueBytes) Error!Cell {
             return self.aclCell(.schema_acl, oid, owner, snapshot, values);
         }
@@ -22494,6 +22519,7 @@ pub fn Database(comptime config: Config) type {
                 .object_address => return self.objectAddress(object, snap, out),
                 .event_object => return self.eventObject(classoid, object, out),
                 .event_rewrite => return self.eventRewrite(classoid, out),
+                .object_acl => return self.objectAclBytes(classoid, object, sub, snap, out),
             };
             if (text.len > out.len) return error.TextCapacity;
             @memcpy(out[0..text.len], text);
