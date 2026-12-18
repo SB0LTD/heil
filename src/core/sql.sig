@@ -1893,6 +1893,9 @@ pub fn Database(comptime config: Config) type {
             // view's owner (the invoker for security_invoker), the role a
             // policy expression is applied for.
             var block_roles: [types.queryBlocks(config)]u32 = undefined;
+            // Blocks a FOR UPDATE / SHARE reaches through a view
+            // (markQueryForLocking): their relations need UPDATE too.
+            var locked_blocks: std.StaticBitSet(types.queryBlocks(config)) = .empty;
             var length: usize = 0;
             // REFRESH MATERIALIZED VIEW reads the stored query the same way.
             if (bound_statement.* == .refresh_view) {
@@ -1979,6 +1982,14 @@ pub fn Database(comptime config: Config) type {
                     };
                     // Items the statement names (not view or expansion texts).
                     const item_privileged = if (own) privileged else item_role == 0 or item_role == CO.bootstrap_role or db.catalog_objects.superuser(item_role, snap);
+                    // A locked relation asks UPDATE as well, on the table or
+                    // some column (ACL_SELECT_FOR_UPDATE), a view's too.
+                    const locked = (block < locked_blocks.capacity() and locked_blocks.isSet(block)) or lockCovers(text, &q.lock, item);
+                    if (locked and !item_privileged and executes_query and found.kind != 'S') {
+                        const locked_table = &tables[found.slot];
+                        if (!db.catalog_objects.tablePrivileges(item_role, locked_table.oid, CO.priv_update, snap) and
+                            !db.catalog_objects.anyColumnGrant(item_role, locked_table.oid, locked_table.column_count, CO.priv_update, snap)) return db.relationDenied(found.slot);
+                    }
                     // A view definition is checked when it is used.
                     if (!item_privileged and executes_query) {
                         const first_secured = pool.query_len;
@@ -2039,6 +2050,7 @@ pub fn Database(comptime config: Config) type {
                     const first = pool.query_len;
                     const text_start = @max(length, source.len);
                     item.query = try appendQuery(workspace, &length, source, view.query.slice());
+                    if (locked and item.query < locked_blocks.capacity()) locked_blocks.set(item.query);
                     if (temp_namespace != 0 and view.namespace == temp_namespace) {
                         if (workspace.temp_view_count == workspace.temp_view_text.len) return error.WorkspaceCapacity;
                         workspace.temp_view_text[workspace.temp_view_count] = .{ text_start, length };
@@ -2088,6 +2100,16 @@ pub fn Database(comptime config: Config) type {
             }
             if (workspace.inline_count != 0) workspace.inline_source_len = length;
             return workspace.expansion[0..length];
+        }
+
+        /// Whether a block's locking clauses reach FROM item `item`: a
+        /// clause without OF, or OF naming the item's reference name.
+        fn lockCovers(text: []const u8, lock: *const ast.Locking, item: *const A.FromItem) bool {
+            if (lock.clauses == 0) return false;
+            if (lock.all_strength != .none) return true;
+            const reference = identName(text, item.alias orelse item.name);
+            for (lock.names[0..lock.name_count]) |name| if (types.same(identName(text, name).slice(), reference.slice())) return true;
+            return false;
         }
 
         /// An unqualified name in a stored view text: public, or in a
