@@ -8188,7 +8188,11 @@ pub fn Parser(comptime config: types.Config) type {
                     column.star = true;
                     column.cast_type = .unknown;
                 }
-                _ = try self.jsonFormat();
+                // JSON_VALUE refuses FORMAT JSON here (the binder raises it
+                // at the FORMAT keyword, `text.start`; `text.len` 1).
+                const format = try self.jsonFormatInfo();
+                if (format.encoding == .unsupported or format.encoding == .unrecognized) return error.Syntax;
+                if (format.present and which == 1) column.text = .{ .start = format.format_at, .end = format.format_at, .len = 1 };
             }
             if (which == 1) {
                 // JSON_VALUE has no wrapper or quotes clauses.

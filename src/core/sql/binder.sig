@@ -19297,6 +19297,7 @@ pub fn Binder(comptime config: types.Config) type {
                 1 => "JSON_VALUE()",
                 else => "JSON_QUERY()",
             };
+            if (column.text.len == 1) return fail(context, error.Syntax).message("cannot specify FORMAT JSON in RETURNING clause of {s}", .{function_name}).position(column.text.start).raise();
             if (spec.kind == .exists) {
                 if (spec.on_empty != .unspecified) return error.Syntax;
                 switch (spec.on_error) {
