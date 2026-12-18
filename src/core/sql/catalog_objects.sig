@@ -464,9 +464,16 @@ pub fn appendEnumEntry(output: []u8, used: *usize, entry: EnumLabel) Error!void 
     used.* += length;
 }
 
-pub const CompositeField = struct { name: []const u8, oid: u32, typmod: i32 };
+/// One attribute of a composite type. `oid` / `typmod` are the stored value
+/// type; `domain` (0: none) the attribute's domain type when it has one
+/// (atttypid a domain: populate_record and ROW coercions check its NOT NULL
+/// and CHECK constraints). A domain attribute is encoded as a prefix entry
+/// (a zero length byte, then the domain OID) before its ordinary entry, so
+/// layouts without domains keep their bytes.
+pub const CompositeField = struct { name: []const u8, oid: u32, typmod: i32, domain: u32 = 0 };
 
 const composite_field_header = 1 + @sizeOf(u32) + @sizeOf(i32);
+pub const composite_domain_prefix = 1 + @sizeOf(u32);
 
 fn fieldWord(raw: []const u8) u32 {
     var value: u32 = 0;
@@ -479,12 +486,18 @@ pub const CompositeFields = struct {
 
     pub fn next(self: *CompositeFields) ?CompositeField {
         if (self.bytes.len == 0) return null;
+        var domain: u32 = 0;
+        if (self.bytes[0] == 0) {
+            domain = fieldWord(self.bytes[1..]);
+            self.bytes = self.bytes[composite_domain_prefix..];
+        }
         const name_len: usize = self.bytes[0];
         const payload = self.bytes[1 + name_len ..];
         const field: CompositeField = .{
             .name = self.bytes[1..][0..name_len],
             .oid = fieldWord(payload),
             .typmod = @bitCast(fieldWord(payload[4..])),
+            .domain = domain,
         };
         self.bytes = payload[8..];
         return field;
@@ -499,15 +512,22 @@ pub fn appendCompositeField(output: []u8, used: *usize, field: CompositeField) E
     for (field.name) |byte| if (byte == 0) return error.InvalidName;
     var earlier: CompositeFields = .{ .bytes = output[0..used.*] };
     while (earlier.next()) |prior| if (types.same(prior.name, field.name)) return error.DuplicateColumn;
-    const length = name_len + composite_field_header;
+    const prefix: usize = if (field.domain != 0) composite_domain_prefix else 0;
+    const length = prefix + name_len + composite_field_header;
     if (length > output.len - used.*) return error.TextCapacity;
-    const encoded = output[used.*..][0..length];
+    if (prefix != 0) {
+        const head = output[used.*..][0..prefix];
+        head[0] = 0;
+        for (0..4) |byte| head[1 + byte] = @truncate(field.domain >> @intCast(byte * 8));
+        used.* += prefix;
+    }
+    const encoded = output[used.*..][0 .. length - prefix];
     encoded[0] = @intCast(name_len);
     @memcpy(encoded[1..][0..name_len], field.name);
     for ([_]u32{ field.oid, @bitCast(field.typmod) }, 0..) |word, index| {
         for (0..4) |byte| encoded[1 + name_len + index * 4 + byte] = @truncate(word >> @intCast(byte * 8));
     }
-    used.* += length;
+    used.* += length - prefix;
 }
 
 /// Freeze exact decoded label bytes into one caller-owned catalog payload.
@@ -4018,9 +4038,17 @@ pub fn Objects(comptime config: types.Config) type {
             var fields: CompositeFields = .{ .bytes = bytes };
             var count: usize = 0;
             while (fields.bytes.len != 0) {
-                const name_len: usize = fields.bytes[0];
+                // A domain attribute's prefix entry: a user domain OID.
+                var prefix: usize = 0;
+                if (fields.bytes[0] == 0) {
+                    if (fields.bytes.len < composite_domain_prefix + 1) return error.InvalidChangeRecord;
+                    const domain = fieldWord(fields.bytes[1..]);
+                    if (domain < first_oid or domain > 0x7fffffff) return error.InvalidChangeRecord;
+                    prefix = composite_domain_prefix;
+                }
+                const name_len: usize = fields.bytes[prefix];
                 if (name_len == 0 or name_len > config.name_bytes or name_len > config.text_bytes or
-                    name_len + composite_field_header > fields.bytes.len) return error.InvalidChangeRecord;
+                    prefix + name_len + composite_field_header > fields.bytes.len) return error.InvalidChangeRecord;
                 const offset = bytes.len - fields.bytes.len;
                 const field = fields.next().?;
                 // A composite field (records lane): an allocated type OID,

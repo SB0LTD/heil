@@ -35,6 +35,9 @@ const uuid_ossp = @import("ext_uuid_ossp.sig");
 const pg_trgm = @import("ext_pg_trgm.sig");
 const text_search_rank = @import("text_search_rank.sig");
 const text_search = @import("text_search.sig");
+const text_search_headline = @import("text_search_headline.sig");
+const text_search_rewrite = @import("text_search_rewrite.sig");
+const messages = @import("messages.sig");
 const sequence_data = @import("sequence_data.sig");
 const Error = types.Error;
 const none = ast.none;
@@ -69,11 +72,22 @@ pub const Fn = enum(u8) {
     getdatabaseencoding,
     // json_strip_nulls(json [, boolean]) (json lane).
     json_strip_nulls,
+    // pg_column_size("any") -> int4 (jsontext lane): the datum's bytes.
+    pg_column_size,
+    // ts_headline([regconfig,] text | json | jsonb, tsquery [, text])
+    // (jsontext lane; text_search_headline.sig).
+    ts_headline,
+    // ts_rewrite(tsquery, tsquery, tsquery) and ts_rewrite(tsquery, text)
+    // (jsontext lane; text_search_rewrite.sig).
+    ts_rewrite,
     _,
 };
 
 /// `integer` bit 8: the last argument is a VARIADIC array.
 pub const variadic_flag: i64 = 0x100;
+/// `integer` bit 12 of ts_headline: no configuration argument (the
+/// session's default_text_search_config).
+pub const default_config_flag: i64 = 0x1000;
 
 const Entry = struct { name: []const u8, f: Fn };
 const entries = [_]Entry{
@@ -108,6 +122,9 @@ const entries = [_]Entry{
     .{ .name = "json_object", .f = .json_object },         .{ .name = "jsonb_object", .f = .jsonb_object },
     .{ .name = "getdatabaseencoding", .f = .getdatabaseencoding },
     .{ .name = "json_strip_nulls", .f = .json_strip_nulls },
+    .{ .name = "pg_column_size", .f = .pg_column_size },
+    .{ .name = "ts_headline", .f = .ts_headline },
+    .{ .name = "ts_rewrite", .f = .ts_rewrite },
 };
 
 /// The built-in of an (unqualified or pg_catalog-qualified) call name.
@@ -130,7 +147,8 @@ pub fn volatility(f: Fn) u8 {
         .gen_random_bytes, .gen_salt, .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v4, .set_limit => 'v',
         .show_limit, .similarity_op => 's',
         .pg_get_sequence_data => 'v',
-        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding => 's',
+        .pg_input_is_valid, .pg_input_error_info, .getdatabaseencoding, .pg_column_size => 's',
+        .ts_rewrite => 'v',
         else => 'i',
     };
 }
@@ -686,6 +704,33 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             return .{ .count = count, .any_null = any_null };
         }
 
+        /// pg_column_size: a fixed-length type's typlen; a varlena's
+        /// payload plus its header (1 byte below 127 bytes of payload,
+        /// the short form PostgreSQL stores, else 4). Our binary encodings
+        /// of json, jsonb, arrays and records stand in for PostgreSQL's.
+        fn columnSize(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const arg = node(ctx, n.b);
+            const cell = try E.eval(ctx, n.b);
+            if (cell == .null_value) return .null_value;
+            const info = types.typeInfo(types.dataTypeOf(arg.ty));
+            if (info.len > 0) return .{ .integer = info.len };
+            var payload: usize = 0;
+            switch (cell) {
+                .text => |*v| payload = v.slice().len,
+                .bpchar => |*v| payload = v.slice().len,
+                .bytea => |*v| payload = v.slice().len,
+                .jsonb => |*v| payload = v.slice().len,
+                .array => |*v| payload = v.slice().len,
+                .record => |*v| payload = v.slice().len,
+                else => {
+                    var buffer: [Io.format_bytes]u8 = undefined;
+                    payload = (try Io.format(&cell, false, ctx.session, &buffer)).len;
+                },
+            }
+            if (info.len == -2) payload += 1;
+            return .{ .integer = @intCast(payload + @as(usize, if (payload + 1 <= 127) 1 else 4)) };
+        }
+
         pub noinline fn call(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             // A strict call with a syntactic NULL argument (binder).
             if (n.planned_null) return .null_value;
@@ -703,6 +748,9 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
                 .json_object, .jsonb_object => return jsonObject(ctx, n, f == .jsonb_object),
                 .getdatabaseencoding => return E.textCell("UTF8"),
                 .json_strip_nulls => return stripNulls(ctx, n),
+                .pg_column_size => return columnSize(ctx, n),
+                .ts_headline => return headlineCall(ctx, n),
+                .ts_rewrite => return rewriteCall(ctx, n),
                 .digest, .hmac, .gen_random_bytes, .crypt, .gen_salt, .uuid_nil, .uuid_ns_dns, .uuid_ns_url, .uuid_ns_oid, .uuid_ns_x500,
                 .uuid_generate_v1, .uuid_generate_v1mc, .uuid_generate_v3, .uuid_generate_v4, .uuid_generate_v5 => return extensionCall(ctx, n, f),
                 .similarity, .show_trgm, .show_limit, .set_limit, .similarity_op, .similarity_dist => return trigramCall(ctx, n, f),
@@ -1121,7 +1169,7 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
             const as_text = f == .jsonb_extract_path_text or f == .json_extract_path_text;
             if (f == .json_extract_path or f == .json_extract_path_text) {
                 var out: J.Buffer = .{};
-                if (!try J.extractJsonSteps(document.text.slice(), steps[0..count], as_text, &out, ctx.session.control)) return .null_value;
+                if (!(J.extractJsonSteps(document.text.slice(), steps[0..count], as_text, &out, ctx.session.control) catch |err| return Io.jsonOperandFailure(ctx.session, err, document.text.slice()))) return .null_value;
                 return E.textCell(out.bytes[0..out.len]);
             }
             const bytes = document.jsonb.slice();
@@ -1687,6 +1735,131 @@ pub fn Eval(comptime config: types.Config, comptime E: type) type {
 
         /// websearch_to_tsquery([config,] text): one argument uses
         /// default_text_search_config.
+        /// ts_headline (wparser.c ts_headline_byid_opt and its json /
+        /// jsonb forms): the options parse (and fail) before the document
+        /// is read; a json or jsonb document keeps its shape with every
+        /// string value replaced by its headline.
+        noinline fn headlineCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            const H = text_search_headline.Headline(TS);
+            var cells: [4]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            const default_config = n.integer & default_config_flag != 0;
+            const first: usize = if (default_config) 0 else 1;
+            const ts_config: TS.Configuration = if (default_config)
+                (if (ctx.session.text_search_config == 0) .simple else .english)
+            else
+                try TS.configByName(cells[0].text.slice());
+            var doc_id = n.b;
+            for (0..first) |_| doc_id = node(ctx, doc_id).next;
+            const doc_type = node(ctx, doc_id).ty;
+            var query: TS.Query = .{};
+            try TS.readQuery(cells[first + 1].tsquery.slice(), &query, .as_is);
+            var option_bytes: [TS.text_capacity]u8 = undefined;
+            const options = if (evaluated.count > first + 2)
+                try text_search_headline.parseOptions(cells[first + 2].text.slice(), &option_bytes, ctx.session.report)
+            else
+                text_search_headline.Options{};
+            var prs: H.Parsed = undefined;
+            const control = ctx.session.control;
+            if (doc_type == .jsonb or doc_type == .json) {
+                var unescaped: [TS.text_capacity]u8 = undefined;
+                var scratch: [2 * TS.text_capacity]u8 = undefined;
+                var run: H.Run = .{ .prs = &prs, .query = &query, .config = ts_config, .options = options, .control = control, .unescaped = &unescaped, .scratch = &scratch };
+                if (doc_type == .jsonb) {
+                    var claim: Io.TopClaim = .{};
+                    defer claim.release();
+                    var out: J.Buffer = .{ .wide = claim.take(ctx.session, 2) };
+                    try H.jsonb(J, &run, cells[first].jsonb.slice(), 0, &out);
+                    const bytes = out.written();
+                    if (bytes.len <= config.text_bytes) {
+                        var text: V.Text = .{ .len = bytes.len };
+                        @memcpy(text.bytes[0..bytes.len], bytes);
+                        return .{ .jsonb = text };
+                    }
+                    return .{ .jsonb = try Io.textIn(bytes, ctx.session) };
+                }
+                var result: Io.Growing = undefined;
+                result.init(ctx.session);
+                H.jsonText(&run, cells[first].text.slice(), &result.out) catch |err| return result.failure(err);
+                return .{ .text = try result.finish(ctx.session) };
+            }
+            var result: Io.Growing = undefined;
+            result.init(ctx.session);
+            H.headline(&prs, textOf(&cells[first]), &query, ts_config, options, &result.out, control) catch |err| return result.failure(err);
+            return .{ .text = try result.finish(ctx.session) };
+        }
+
+        /// ts_rewrite (tsquery_rewrite.c): the 3-argument form substitutes
+        /// one target; the query form runs its text as a nested read-only
+        /// statement and substitutes every row's (target, substitute)
+        /// pair in turn, re-preparing the tree after each.
+        noinline fn rewriteCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
+            const TS = Io.TextSearch;
+            const RW = text_search_rewrite.Rewrite(TS);
+            var cells: [3]V.Cell = undefined;
+            const evaluated = try arguments(ctx, n, &cells);
+            if (evaluated.any_null) return .null_value;
+            var query: TS.Query = .{};
+            try TS.readQuery(cells[0].tsquery.slice(), &query, .as_is);
+            if (query.root == null) return cells[0];
+            var t: RW.Tree = .{ .control = ctx.session.control };
+            var root: ?u16 = (try RW.fromQuery(&t, &query)).?;
+            try RW.prepare(&t, root.?);
+            if (evaluated.count == 3) {
+                var target: TS.Query = .{};
+                try TS.readQuery(cells[1].tsquery.slice(), &target, .as_is);
+                if (target.root == null) return cells[0];
+                const ex = (try RW.fromQuery(&t, &target)).?;
+                try RW.prepare(&t, ex);
+                var replacement: TS.Query = .{};
+                try TS.readQuery(cells[2].tsquery.slice(), &replacement, .as_is);
+                const subs = try RW.fromQuery(&t, &replacement);
+                root = try RW.substitute(&t, root.?, ex, subs, false);
+            } else {
+                const sequences = ctx.session.sequences orelse return error.UnsupportedStatement;
+                const hook = sequences.xml_query orelse return error.UnsupportedStatement;
+                const Sink = struct {
+                    tree: *RW.Tree,
+                    root: ?u16,
+                    report: ?*messages.Report,
+
+                    fn columns(raw: *anyopaque, count: usize, _: *const anyopaque, tys: [*]const types.Type, _: [*]const i32) Error!void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        if (count != 2 or tys[0] != .tsquery or tys[1] != .tsquery) {
+                            if (self.report) |r| _ = r.begin(error.InvalidParameterValue).message("ts_rewrite query must return two tsquery columns", .{});
+                            return error.InvalidParameterValue;
+                        }
+                    }
+
+                    fn row(raw: *anyopaque, cells_raw: *const anyopaque) Error!void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        const current = self.root orelse return;
+                        const row_cells: [*]const V.Cell = @ptrCast(@alignCast(cells_raw));
+                        if (row_cells[0] == .null_value or row_cells[1] == .null_value) return;
+                        var target: TS.Query = .{};
+                        try TS.readQuery(row_cells[0].tsquery.slice(), &target, .as_is);
+                        if (target.root == null) return;
+                        const ex = (try RW.fromQuery(self.tree, &target)).?;
+                        try RW.prepare(self.tree, ex);
+                        var replacement: TS.Query = .{};
+                        try TS.readQuery(row_cells[1].tsquery.slice(), &replacement, .as_is);
+                        const subs = try RW.fromQuery(self.tree, &replacement);
+                        self.root = try RW.substitute(self.tree, current, ex, subs, true);
+                    }
+                };
+                var sink: Sink = .{ .tree = &t, .root = root, .report = ctx.session.report };
+                try hook(sequences.ptr, cells[1].text.slice(), &.{ .context = &sink, .columns = &Sink.columns, .row = &Sink.row });
+                root = sink.root;
+            }
+            var result: TS.Query = .{};
+            try RW.toQuery(&t, root, &result);
+            var out: TS.Out = .{};
+            try TS.writeQuery(&result, &out);
+            return .{ .tsquery = try Io.textIn(out.slice(), ctx.session) };
+        }
+
         noinline fn webSearchCall(ctx: *const E.Context, n: *const ast.Node) Error!V.Cell {
             const TS = Io.TextSearch;
             var cells: [2]V.Cell = undefined;

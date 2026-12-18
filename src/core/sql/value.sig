@@ -1928,6 +1928,13 @@ pub fn Io(comptime config: types.Config) type {
             return value;
         }
 
+        /// A json (text) operand a function or operator parses with
+        /// de-escaping (pg_parse_json with need_escapes): the error json_in
+        /// would report for it, with escapes checked.
+        pub fn jsonOperandFailure(session: *const Session, err: Error, input: []const u8) Error {
+            return jsonInputFailure(session, err, input, true);
+        }
+
         /// json_in / jsonb_in's 22P02 (json_errsave_error): one message
         /// for both types, with the lexer's detail where it is known.
         noinline fn jsonInputFailure(session: *const Session, err: Error, input: []const u8, escapes: bool) Error {
