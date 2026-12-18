@@ -43481,9 +43481,22 @@ pub fn Database(comptime config: Config) type {
 
         /// One action statement with NEW / OLD of a row of `table_index`,
         /// run as a nested statement under a volatile snapshot.
-        fn ruleStatement(self: *Self, table_index: usize, new: ?*E.Row, old: ?*E.Row, text: []const u8, capture: ?*R.Capture) Error!usize {
+        fn ruleStatement(self: *Self, table_index: usize, new: ?*E.Row, old: ?*E.Row, text: []const u8, capture: ?*R.Capture, snap: Snapshot) Error!usize {
             try self.enterRoutine();
             defer self.routine_depth -= 1;
+            // setRuleCheckAsUser: a rule action's relations are checked
+            // as the owner of the rule's relation, not the invoker.
+            const saved_definer = self.routine_definer;
+            const owner = self.catalog_objects.owner(self.tables[table_index].oid, snap);
+            const switched = owner != self.session.role;
+            if (switched) {
+                self.routine_definer = owner;
+                self.installRole();
+            }
+            defer if (switched) {
+                self.routine_definer = saved_definer;
+                self.installRole();
+            };
             self.routine_nested += 1;
             defer self.routine_nested -= 1;
             const saved_volatility = self.routine_volatility;
@@ -43541,7 +43554,7 @@ pub fn Database(comptime config: Config) type {
                     // statement's RETURNING (one row per action run).
                     var capture: R.Capture = .{};
                     const returns = returning != null and rule.instead and rule.where.len == 0 and ruleTextReturns(text);
-                    const rows = try self.ruleStatement(table_index, new, old, text, if (returns) &capture else null);
+                    const rows = try self.ruleStatement(table_index, new, old, text, if (returns) &capture else null, snap);
                     if (returns and capture.rows != 0 and capture.count != 0) {
                         const out = returning.?;
                         var row: E.Row = @splat(.null_value);
@@ -43647,7 +43660,7 @@ pub fn Database(comptime config: Config) type {
                     const text = action[span.start..span.end];
                     if (!types.keyword(R.firstWordOf(text), "notify")) continue;
                     try self.session.checkpoint();
-                    _ = try self.ruleStatement(table_index, null, null, text, null);
+                    _ = try self.ruleStatement(table_index, null, null, text, null, snap);
                 }
             }
         }
