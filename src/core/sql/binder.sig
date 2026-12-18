@@ -9000,6 +9000,15 @@ pub fn Binder(comptime config: types.Config) type {
             sub.source = text;
             const id = try P.parseExpression(text, context.pool);
             try generatedSubqueries(&sub, id);
+            // transformColumnRef (EXPR_KIND_CHECK_CONSTRAINT): a system
+            // column other than tableoid, at the reference when the text
+            // stands in the statement.
+            if (checkSystemColumn(&sub, id, &context.tables[table])) |at| {
+                const n = sub.node(at);
+                const err = failAt(&sub, error.InvalidColumnReference, identStart(if (n.qualifier.len != 0) n.qualifier else n.name))
+                    .message("system column \"{s}\" reference in check constraint is invalid", .{toName(&sub, n.name).slice()}).raise();
+                return shiftedPosition(context, err, parenthesizedPlace(context.source, text));
+            }
             const scope = tableScope(&sub, table);
             // A stored CHECK text: its offsets name no place in the
             // statement.
@@ -9007,6 +9016,27 @@ pub fn Binder(comptime config: types.Config) type {
             booleanArgument(&sub, id) catch |err| return shiftedPosition(context, err, null);
             markStoredSources(&sub, id, -1);
             return id;
+        }
+
+        /// The first reference to a system column (not tableoid, not
+        /// shadowed by a user column) in a CHECK expression.
+        fn checkSystemColumn(sub: *const Context, id: u16, entry: anytype) ?u16 {
+            if (id == none) return null;
+            const n = sub.node(id);
+            if (n.kind == .column and !n.star and n.name.len != 0) {
+                const name = toName(sub, n.name);
+                var user_column = false;
+                for (entry.columns[0..entry.column_count]) |*column| user_column = user_column or types.same(column.name.slice(), name.slice());
+                if (!user_column) for ([_][]const u8{ "ctid", "xmin", "cmin", "xmax", "cmax" }) |system| {
+                    if (types.same(name.slice(), system)) return id;
+                };
+            }
+            if (checkSystemColumn(sub, n.a, entry)) |found| return found;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = sub.node(item).next) if (checkSystemColumn(sub, item, entry)) |found| return found;
+            } else if (checkSystemColumn(sub, n.b, entry)) |found| return found;
+            return checkSystemColumn(sub, n.c, entry);
         }
 
         /// A row-security policy expression over table `table`'s row: bound
@@ -23236,7 +23266,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (target.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // An identity column stays an integer (22023).
             switch (column.default_kind) {
-                .identity_always, .identity_by_default => if (!integerColumn(target.data_type)) return error.InvalidParameterValue,
+                .identity_always, .identity_by_default => if (!integerColumn(target.data_type)) return fail(context, error.InvalidParameterValue).message("identity column type must be smallint, integer, or bigint", .{}).raise(),
                 else => {},
             }
             // The conversion, bound over the old row.
@@ -25780,6 +25810,24 @@ pub fn Binder(comptime config: types.Config) type {
             return bits;
         }
 
+        /// Whether the tree names the table itself as a value (a
+        /// whole-row Var: an unqualified name that is no column).
+        fn wholeRowReference(context: *const Context, id: u16, table: []const u8, columns: []const V.Column) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .column and !n.star and n.qualifier.len == 0) {
+                const name = toName(context, n.name);
+                if (types.same(name.slice(), table) and definitionColumn(columns, name.slice()) == null) return true;
+            }
+            if (wholeRowReference(context, n.a, table, columns) or wholeRowReference(context, n.c, table, columns)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (wholeRowReference(context, item, table, columns)) return true;
+                return false;
+            }
+            return wholeRowReference(context, n.b, table, columns);
+        }
+
         fn referencedColumns(context: *const Context, id: u16, columns: []const V.Column, seen: *[config.columns]bool) void {
             if (id == none) return;
             const n = context.node(id);
@@ -27184,6 +27232,8 @@ pub fn Binder(comptime config: types.Config) type {
                 } else {
                     var seen: [config.columns]bool = @splat(false);
                     referencedColumns(context, element.node, columns, &seen);
+                    // A whole-row reference reads every column.
+                    if (wholeRowReference(context, element.node, toName(context, create.name).slice(), columns)) @memset(seen[0..columns.len], true);
                     for (seen, 0..) |hit, at| if (hit and at < columns.len and columns[at].default_kind == .generated)
                         return failAt(context, error.InvalidObjectDefinition, element.start).message("cannot use generated column in partition key", .{}).detail("Column \"{s}\" is a generated column.", .{columns[at].name.slice()}).raise();
                     try partitionExpressionShape(context, element.node, element.start);

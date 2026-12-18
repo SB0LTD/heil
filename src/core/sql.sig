@@ -13681,6 +13681,9 @@ pub fn Database(comptime config: Config) type {
             if ((reshaped or rewrite) and self.rowTypeColumnUsed(slot, row_type, std.math.maxInt(usize))) {
                 if (rewrite) if (self.rowTypeColumnUser(slot, row_type)) |user| {
                     const table = &self.tables[user.table];
+                    // A view's dependency is its _RETURN rule's (pg_depend).
+                    if (table.relkind == 'v')
+                        return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because rule _RETURN on view {s} uses its row type", .{ source.name.slice(), table.name.slice() }).raise();
                     return self.raiseWith(error.UnsupportedStatement).message("cannot alter table \"{s}\" because column \"{s}.{s}\" uses its row type", .{ source.name.slice(), table.name.slice(), table.columns[user.column].name.slice() }).raise();
                 };
                 return error.UnsupportedStatement;
