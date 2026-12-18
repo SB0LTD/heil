@@ -1981,6 +1981,19 @@ pub fn Database(comptime config: Config) type {
                     const item_privileged = if (own) privileged else item_role == 0 or item_role == CO.bootstrap_role or db.catalog_objects.superuser(item_role, snap);
                     // A view definition is checked when it is used.
                     if (!item_privileged and executes_query) {
+                        // A table reached again through its own policies is
+                        // 42P17 as the rewriter finds it, before any
+                        // privilege check (fireRIRrules, then the executor).
+                        if (found.kind != 'S' and policy_parents[block] != ast.none) {
+                            const oid = tables[found.slot].oid;
+                            var ancestor: u16 = @intCast(block);
+                            while (ancestor != ast.none) : (ancestor = policy_parents[ancestor]) {
+                                if (policy_origins[ancestor] != oid) continue;
+                                if (!db.catalog_objects.rowSecurity(item_role, oid, snap)) break;
+                                if (session.report) |report| _ = report.begin(error.InvalidObjectDefinition).message("infinite recursion detected in policy for relation \"{s}\"", .{tables[found.slot].name.slice()});
+                                return error.InvalidObjectDefinition;
+                            }
+                        }
                         const first_secured = pool.query_len;
                         const secured = try secureItem(db, workspace, &length, source, item_role, session.row_security, found, item.only, own, snap);
                         if (secured != ast.none) {
