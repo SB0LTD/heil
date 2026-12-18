@@ -17254,6 +17254,12 @@ pub fn Binder(comptime config: types.Config) type {
                         };
                     }
                     if (common == .unknown) common = .text;
+                    // get_sort_group_operators: the mark type needs an
+                    // equality operator too (42883).
+                    switch (common) {
+                        .json, .point, .box, .xml => return fail(context, error.UndefinedFunction).message("could not identify an equality operator for type {s}", .{typeDisplayName(common)}).raise(),
+                        else => {},
+                    }
                     for (marks) |mark| if (context.node(mark).ty == .unknown) try coerce(context, mark, common);
                     for (marks, 0..) |mark, index| {
                         const typed = if (context.node(mark).ty != common and !(value.integral(context.node(mark).ty) and value.integral(common))) try convert(context, mark, common, -1, .implicit) else mark;
