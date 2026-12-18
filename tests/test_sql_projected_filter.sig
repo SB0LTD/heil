@@ -13,12 +13,14 @@ var db:DB=.{};var scalar:Scalar=.{};
 var cells:[256*8]DB.Cell=undefined;var scalar_cells:[256*8]Scalar.Cell=undefined;
 var result:DB.Result=.{};var other:Scalar.Result=.{};
 var assertions:usize=0;
-fn check(ok:bool) !void {assertions+=1;if(!ok) return error.ProjectedFilterContract;}
+var current:[]const u8="";
+fn check(ok:bool) !void {assertions+=1;if(!ok) {std.debug.print("projected filter assertion {d} ({s})\n",.{assertions,current});return error.ProjectedFilterContract;}}
 fn both(source:[]const u8) !void {try db.execute(source,&result);try scalar.execute(source,&other);}
 fn same(source:[]const u8,expected:usize) !void {
     var a:sql.ExecutionControl=.{};var b:sql.ExecutionControl=.{};
     db.session.control=&a;scalar.session.control=&b;
     defer {db.session.control=null;scalar.session.control=null;}
+    current=source;
     try both(source);
     try check(result.row_count==expected and other.row_count==expected);
     try check(a.used==b.used);

@@ -671,8 +671,9 @@ fn uniqueExpressions() !void {
     try valid(&with, "ux");
     try valid(&replica, "ux");
     try agreeIndexed("SELECT id FROM ux WHERE lower(email) = 'same@x'", true);
-    // An expression outside the key-program subset cannot be checked.
-    try rejects(&with, "CREATE UNIQUE INDEX ux_len ON ux (length(email))", error.UnsupportedStatement);
+    // length() is checked now: the rows' duplicate lengths ('b@x', 'd@x')
+    // fail the build as PostgreSQL's (23505, "could not create unique index").
+    try rejects(&with, "CREATE UNIQUE INDEX ux_len ON ux (length(email))", error.PrimaryKeyViolation);
 }
 
 /// Names of unnamed expression indexes (PostgreSQL ChooseIndexColumnNames)
