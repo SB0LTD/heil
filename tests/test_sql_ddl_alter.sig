@@ -648,6 +648,37 @@ fn multiActionKeys() !void {
     try sameState(&.{ "SELECT f1, f2, f4 FROM ma ORDER BY f1", "SELECT * FROM pk_parent ORDER BY b" });
 }
 
+// ---- CREATE TABLE odds and ends (round 7) ------------------------------------
+
+fn createTableOdds() !void {
+    reset();
+    try run("CREATE TABLE l1(a int DEFAULT 1, b text)");
+    try run("CREATE TABLE l2(c int, d int)");
+    try run("CREATE TABLE l12(x int, LIKE l1 INCLUDING DEFAULTS, y int, LIKE l2)");
+    try expect("SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'l12'::regclass AND attnum > 0", "x,a,b,y,c,d");
+    try run("INSERT INTO l12(x) VALUES (0)");
+    try expect("SELECT a FROM l12", "1");
+    try run("CREATE SEQUENCE lseq");
+    try rejectsSaying("CREATE TABLE l3(LIKE lseq)", error.WrongObjectType, "relation \"lseq\" is invalid in LIKE clause", "This operation is not supported for sequences.", "SELECT count(*) FROM pg_class WHERE relname = 'l3'", "0");
+    try rejectsSaying("CREATE TABLE l3(i int UNIQUE NOT ENFORCED)", error.Syntax, "misplaced NOT ENFORCED clause", null, "SELECT count(*) FROM pg_class WHERE relname = 'l3'", "0");
+    // Generated columns through inheritance (MergeAttributes).
+    try run("CREATE TABLE gp(a int, b int GENERATED ALWAYS AS (a * 2) STORED)");
+    try run("CREATE TABLE gn(a int, b int)");
+    try rejectsSaying("CREATE TABLE gc(b int GENERATED ALWAYS AS (a * 3) STORED) INHERITS (gn)", error.InvalidColumnDefinition, "child column \"b\" specifies generation expression", "A child table column cannot be generated unless its parent column is.", "SELECT count(*) FROM pg_class WHERE relname = 'gc'", "0");
+    try rejectsSaying("CREATE TABLE gc(b int DEFAULT 10) INHERITS (gp)", error.InvalidColumnDefinition, "column \"b\" inherits from generated column but specifies default", null, "SELECT count(*) FROM pg_class WHERE relname = 'gc'", "0");
+    try rejectsSaying("CREATE TABLE gc(b int GENERATED ALWAYS AS (a * 3) VIRTUAL) INHERITS (gp)", error.InvalidColumnDefinition, "column \"b\" inherits from generated column of different kind", "Parent column is STORED, child column is VIRTUAL.", "SELECT count(*) FROM pg_class WHERE relname = 'gc'", "0");
+    try rejectsSaying("CREATE TABLE gc() INHERITS (gp, gn)", error.TypeMismatch, "inherited column \"b\" has a generation conflict", null, "SELECT count(*) FROM pg_class WHERE relname = 'gc'", "0");
+    try run("CREATE TABLE gc(b int GENERATED ALWAYS AS (a * 3) STORED) INHERITS (gp)");
+    try run("INSERT INTO gc(a) VALUES (5)");
+    try expect("SELECT b FROM gc", "15");
+    try run("CREATE TABLE gx(a int, b int)");
+    try rejectsSaying("ALTER TABLE gx INHERIT gp", error.TypeMismatch, "column \"b\" in child table must be a generated column", null, "SELECT count(*) FROM pg_inherits WHERE inhrelid = 'gx'::regclass", "0");
+    // A constraint's index goes with its constraint.
+    try run("CREATE TABLE ux(a int CONSTRAINT ux_a_key UNIQUE)");
+    try rejectsSaying("DROP INDEX ux_a_key", error.DependentObjects, "cannot drop index ux_a_key because constraint ux_a_key on table ux requires it", "You can drop constraint ux_a_key on table ux instead.", "SELECT count(*) FROM pg_constraint WHERE conname = 'ux_a_key'", "1");
+    try sameState(&.{ "SELECT * FROM l12", "SELECT a, b FROM gc" });
+}
+
 // ---- column options and constraint timing ------------------------------------
 
 fn columnOptionsAndTiming() !void {
@@ -1295,6 +1326,7 @@ pub fn main() !void {
     try dropColumnCascade();
     try partitionedIndexes();
     try multiActionKeys();
+    try createTableOdds();
     try columnOptionsAndTiming();
     try schemaElements();
     try constraintsAndCollations();

@@ -22399,7 +22399,25 @@ pub fn Binder(comptime config: types.Config) type {
                         }
                         out.columns[index] = column;
                     }
-                    if (create.like) |*like| try bindLike(context, like, out);
+                    if (create.like) |*like| {
+                        const before = out.count;
+                        try bindLike(context, like, out);
+                        // A second LIKE: its place counts the first's columns;
+                        // one source's comments are copied.
+                        if (create.like_more) |*more| {
+                            var second = more.*;
+                            second.position += out.count - before;
+                            const kept = .{ out.like_comments_from, out.like_index_first, out.like_index_count, out.like_indexes };
+                            if (second.comments and kept[0] != 0) return error.UnsupportedStatement;
+                            try bindLike(context, &second, out);
+                            if (!second.comments) {
+                                out.like_comments_from = kept[0];
+                                out.like_index_first = kept[1];
+                                out.like_index_count = kept[2];
+                                out.like_indexes = kept[3];
+                            }
+                        }
+                    }
                     if (create.inherits != null) try bindInherits(context, create, out);
                     try bindNotNullElements(context, create, out);
                     try bindTableConstraints(context, create.constraints[0..create.constraint_count], &createDraft(out), false);
@@ -25112,7 +25130,7 @@ pub fn Binder(comptime config: types.Config) type {
 
         /// What a local column named like an inherited column keeps when
         /// it merges into the inherited one (not the whole column).
-        const InheritedLocal = struct { not_null: bool, primary_key: bool, default_kind: @FieldType(V.Column, "default_kind"), expression: @FieldType(V.Column, "expression"), data_type: types.DataType, typmod: i32, collation: u32, not_null_no_inherit: bool, not_null_name: V.Name, local_position: u16 };
+        const InheritedLocal = struct { not_null: bool, primary_key: bool, default_kind: @FieldType(V.Column, "default_kind"), expression: @FieldType(V.Column, "expression"), data_type: types.DataType, typmod: i32, collation: u32, not_null_no_inherit: bool, not_null_name: V.Name, local_position: u16, virtual: bool = false };
         /// The first definition of one inherited column: parent position
         /// in the INHERITS list and the parent's column.
         const InheritedSource = struct { parent: u8, column: u16 };
@@ -25278,7 +25296,7 @@ pub fn Binder(comptime config: types.Config) type {
                     switch (column.default_kind) {
                         // MergeChildAttribute: a local identity column takes
                         // the inherited position with its own sequence.
-                        .none, .default, .identity_always, .identity_by_default => {},
+                        .none, .default, .identity_always, .identity_by_default, .generated => {},
                         else => return error.UnsupportedStatement,
                     }
                     for (out.sequences[0..out.sequence_count], 0..) |seq, seq_at| if (seq.column == index) {
@@ -25286,7 +25304,7 @@ pub fn Binder(comptime config: types.Config) type {
                         merged_sequence[seq_at] = @intCast(at);
                     };
                     merged[at] = .{ .not_null = column.not_null, .primary_key = column.primary_key, .default_kind = column.default_kind, .expression = column.expression, .data_type = column.data_type, .typmod = column.typmod, .collation = column.collation,
-                        .not_null_no_inherit = column.not_null_no_inherit, .not_null_name = column.not_null_name, .local_position = @intCast(index) };
+                        .not_null_no_inherit = column.not_null_no_inherit, .not_null_name = column.not_null_name, .local_position = @intCast(index), .virtual = column.virtual };
                     merged_order[merged_count] = @intCast(at);
                     merged_count += 1;
                     continue;
@@ -25350,7 +25368,12 @@ pub fn Binder(comptime config: types.Config) type {
                             target.expression = column.expression;
                         } else if (!sameExpressionText(target.expression.slice(), column.expression.slice())) conflict[at] = true;
                     }
-                    if ((column.default_kind == .generated) != (target.default_kind == .generated)) return error.UnsupportedStatement;
+                    // MergeInheritedAttribute: generated (and its kind) alike;
+                    // different expressions need the child's own.
+                    const generated = column.default_kind == .generated;
+                    if (generated != (target.default_kind == .generated) or (generated and column.virtual != target.virtual))
+                        return fail(context, error.TypeMismatch).message("inherited column \"{s}\" has a generation conflict", .{column.name.slice()}).raise();
+                    if (generated and !sameExpressionText(target.expression.slice(), column.expression.slice())) conflict[at] = true;
                 }
             }
             // Local definitions merge into the inherited columns.
@@ -25378,6 +25401,24 @@ pub fn Binder(comptime config: types.Config) type {
                 column.not_null = column.not_null or own.not_null;
                 column.primary_key = own.primary_key;
                 if (own.collation != 0) column.collation = own.collation;
+                // MergeChildAttribute: generated if and only if the parent
+                // column is, of its kind; the child's expression wins.
+                if (column.default_kind == .generated) {
+                    if (own.default_kind == .default)
+                        return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column but specifies default", .{column.name.slice()}).raise();
+                    if (own.default_kind == .identity_always or own.default_kind == .identity_by_default)
+                        return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column but specifies identity", .{column.name.slice()}).raise();
+                } else if (own.default_kind == .generated) {
+                    return fail(context, error.InvalidColumnDefinition).message("child column \"{s}\" specifies generation expression", .{column.name.slice()})
+                        .hint("A child table column cannot be generated unless its parent column is.", .{}).raise();
+                }
+                if (column.default_kind == .generated and own.default_kind == .generated) {
+                    if (column.virtual != own.virtual)
+                        return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits from generated column of different kind", .{column.name.slice()})
+                            .detail("Parent column is {s}, child column is {s}.", .{ if (column.virtual) "VIRTUAL" else "STORED", if (own.virtual) "VIRTUAL" else "STORED" }).raise();
+                    column.expression = own.expression;
+                    conflict[at] = false;
+                }
                 // A local DEFAULT replaces the inherited ones.
                 if (own.default_kind == .default) {
                     column.default_kind = .default;
@@ -25396,9 +25437,13 @@ pub fn Binder(comptime config: types.Config) type {
                     conflict[at] = false;
                 }
             }
-            for (conflict[0..source_count], 0..) |bad, at| if (bad)
+            for (conflict[0..source_count], 0..) |bad, at| if (bad) {
+                if (out.columns[at].default_kind == .generated)
+                    return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits conflicting generation expressions", .{out.columns[at].name.slice()})
+                        .hint("To resolve the conflict, specify a generation expression explicitly.", .{}).raise();
                 return fail(context, error.InvalidColumnDefinition).message("column \"{s}\" inherits conflicting default values", .{out.columns[at].name.slice()})
                     .hint("To resolve the conflict, specify a default explicitly.", .{}).raise();
+            };
             // Inheritable CHECK constraints of every parent, by name.
             for (parents) |slot| {
                 const parent = &context.tables[slot];
@@ -25693,6 +25738,14 @@ pub fn Binder(comptime config: types.Config) type {
                         if (own.not_null_no_inherit)
                             return fail(context, error.InvalidObjectDefinition).message("constraint \"{s}\" conflicts with non-inherited constraint on child table \"{s}\"", .{ notNullName(entry.name, own).slice(), entry.name.slice() }).raise();
                     }
+                    // MergeAttributesIntoExisting: generated if and only if
+                    // the parent column is, of the same kind.
+                    const parent_generated = column.default_kind == .generated;
+                    const own_generated = own.default_kind == .generated;
+                    if (parent_generated and !own_generated) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table must be a generated column", .{column.name.slice()}).raise();
+                    if (own_generated and !parent_generated) return fail(context, error.TypeMismatch).message("column \"{s}\" in child table must not be a generated column", .{column.name.slice()}).raise();
+                    if (parent_generated and column.virtual != own.virtual) return fail(context, error.TypeMismatch).message("column \"{s}\" inherits from generated column of different kind", .{column.name.slice()})
+                        .detail("Parent column is {s}, child column is {s}.", .{ if (column.virtual) "VIRTUAL" else "STORED", if (own.virtual) "VIRTUAL" else "STORED" }).raise();
                 }
                 for (parent.constraints[0..parent.constraint_count]) |*constraint| {
                     if (constraint.kind != .check or constraint.no_inherit) continue;
@@ -27023,7 +27076,15 @@ pub fn Binder(comptime config: types.Config) type {
         /// primary key, UNIQUE constraints and indexes under new names
         /// (INDEXES). Foreign keys are never copied.
         fn bindLike(context: *const Context, like: *const Ast.Like, out: *Create) Error!void {
-            const source_index = try resolveQualified(context, like.table.schema, like.table.name);
+            // transformTableLikeClause: tables, views, materialized views,
+            // composite types, foreign and partitioned tables (42809).
+            const named = try resolveRelation(context, like.table.schema, like.table.name);
+            if (named.kind == 'S') {
+                const at = if (like.table.schema) |schema| identStart(schema) else identStart(like.table.name);
+                return failAt(context, error.WrongObjectType, at).message("relation \"{s}\" is invalid in LIKE clause", .{toName(context, like.table.name).slice()})
+                    .detail("This operation is not supported for sequences.", .{}).raise();
+            }
+            const source_index = named.slot;
             const source = &context.tables[source_index];
             // transformTableLikeClause: SELECT on the source.
             if (context.column_reads) |reads| reads.noteAll(source_index, source.column_count);

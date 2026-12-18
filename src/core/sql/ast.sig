@@ -1635,6 +1635,8 @@ pub fn Ast(comptime config: types.Config) type {
             /// relation of the session's pg_temp_N schema.
             temporary: bool = false,
             like: ?Like = null,
+            /// A second LIKE clause (round 7, ddl lane).
+            like_more: ?Like = null,
             /// INHERITS (first parent, more_inherits...).
             inherits: ?TableRef = null,
             more_inherits: [inherit_more]TableRef = undefined,
