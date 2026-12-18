@@ -5714,7 +5714,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if(rangeOffsetType(range_key)==null) {
                     const at=frameStart(context,if(spec.start.offset!=none) spec.start.offset else spec.end.offset);
                     const builder=if(at) |start| failAt(context,error.UndefinedFunction,start) else fail(context,error.UndefinedFunction);
-                    return builder.message("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {s}",.{typeDisplayName(range_key)}).raise();
+                    // The sort opclass's input type (rangeopcintype): varchar sorts as text.
+                    const opcintype:ast.Type=if(range_key==.varchar) .text else range_key;
+                    return builder.message("RANGE with offset PRECEDING/FOLLOWING is not supported for column type {s}",.{typeDisplayName(opcintype)}).raise();
                 }
             }
             if(!spec.bounds_typed) {try typeFrameOffset(context,scope,spec,&spec.start,range_key);try typeFrameOffset(context,scope,spec,&spec.end,range_key);}
