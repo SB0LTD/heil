@@ -18519,13 +18519,13 @@ pub fn Database(comptime config: Config) type {
                         .detail("Only roles with the ADMIN option on role \"{s}\" may {s} this role.", .{ group_name, if (revoke) "revoke" else "grant" }).raise();
                 };
                 // pg_database_owner's only member is the database owner (0A000).
-                if (!revoke and group == CO.role_pg_database_owner) return error.UnsupportedStatement;
+                if (!revoke and group == CO.role_pg_database_owner) return self.raiseWith(error.UnsupportedStatement).message("role \"{s}\" cannot have explicit members", .{"pg_database_owner"}).raise();
             }
             var member_count: usize = 0;
             for (grant.grantees[0..grant.grantee_count]) |grantee| {
                 if (grantee.kind == .public) return error.UndefinedObject;
                 const member = try self.objectRole(source, grantee, latest);
-                if (!revoke and member == CO.role_pg_database_owner) return error.UnsupportedStatement;
+                if (!revoke and member == CO.role_pg_database_owner) return self.raiseWith(error.UnsupportedStatement).message("role \"{s}\" cannot be a member of any role", .{"pg_database_owner"}).raise();
                 if (std.mem.indexOfScalar(u32, members[0..member_count], member) != null) continue;
                 members[member_count] = member;
                 member_count += 1;
