@@ -945,6 +945,9 @@ pub fn Ast(comptime config: types.Config) type {
             unsafe_unicode,
             /// gram.y / parse analysis raised its own 42601 text (`parse_message`).
             message,
+            /// The same for a 42P17 (InvalidObjectDefinition) raised while
+            /// parsing (DefineDomain's NO INHERIT refusals).
+            definition_message,
             /// gram.y's oper_argtypes `(type)`: "missing argument" and its hint.
             missing_argument };
 

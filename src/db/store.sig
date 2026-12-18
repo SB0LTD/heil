@@ -774,6 +774,7 @@ pub fn Store(comptime Raw: type) type {
     const ExecutionControl = if (has_control) Raw.ExecutionControl else struct {};
     const ExecutionError = if (@hasDecl(Raw, "SqlError")) Raw.SqlError else anyerror;
     const has_engine_session = @hasDecl(Raw, "SessionState");
+    const has_chain_modes = @hasDecl(Raw, "ChainModes");
     const EngineSession = if (has_engine_session) Raw.SessionState else struct {};
     // Lazy transaction blocks (round 3): BEGIN's modes, the isolation level
     // type and one bit per table the block has read.
@@ -1330,6 +1331,9 @@ pub fn Store(comptime Raw: type) type {
             postgres_version: PostgresVersion = .pg18,
             failed: bool = false,
             autocommit: bool = true,
+            /// The characteristics COMMIT / ROLLBACK AND CHAIN began the
+            /// open block with (null: the session defaults).
+            chain_modes: if (has_chain_modes) ?Raw.ChainModes else ?void = null,
             /// Transaction slot (explicit block or a parked implicit statement).
             tx: ?u16 = null,
             in_transaction: bool = false,
@@ -1566,7 +1570,15 @@ pub fn Store(comptime Raw: type) type {
             /// statements (PREPARE's namespace, pg_prepared_statements).
             pub fn registerStatement(self: *Connection, name: []const u8, source: []const u8, oids: []const u32) !void {
                 if (comptime !has_engine_session or !@hasDecl(EngineSession, "registerProtocolStatement")) return;
-                try self.engine_session.registerProtocolStatement(name, source, oids, self.store.wallNow());
+                // The wire session keeps its own statements (up to its own
+                // limit, what Bind and Execute use): one the engine's
+                // catalog has no room for (Config.prepared_statements /
+                // prepared_text_bytes / prepared_bytes) still runs, it is
+                // only left out of pg_prepared_statements and EXECUTE.
+                self.engine_session.registerProtocolStatement(name, source, oids, self.store.wallNow()) catch |err| switch (err) {
+                    error.SessionCapacity => {},
+                    else => return err,
+                };
             }
 
             /// Close (or replacement) of a named protocol statement.
@@ -2138,6 +2150,7 @@ pub fn Store(comptime Raw: type) type {
                 self.tx_start = self.settings;
                 self.base = self.settings;
                 self.saved_len = 0;
+                if (comptime has_chain_modes) self.chain_modes = null;
             }
 
             fn endTransaction(self: *Connection, committed: bool) void {
@@ -3043,11 +3056,12 @@ pub fn Store(comptime Raw: type) type {
                         if (!explicit) return self.described(error.NoActiveTransaction, "{s} AND CHAIN can only be used in transaction blocks", .{if (command == .commit_chain) "COMMIT" else "ROLLBACK"});
                         if (comptime !has_engine_session) return error.UnsupportedStatement;
                         const failed = self.failed;
-                        const modes = self.db().chainCharacteristics(self.tx.?, failed);
+                        const modes = self.db().chainCharacteristics(self.tx.?, failed, if (comptime has_chain_modes) self.chain_modes else null);
                         const committing = command == .commit_chain;
                         if (committing) try self.commitTransactionWith(result) else try self.rollbackTransaction();
                         try self.beginTransaction();
                         if (modes) |chained| try self.db().beginModes(self.tx.?, chained);
+                        if (comptime has_chain_modes) self.chain_modes = modes;
                         result.clear(0);
                         result.command = if (committing and !failed) .commit else .rollback;
                     },

@@ -2742,7 +2742,7 @@ pub fn Database(comptime config: Config) type {
             /// capacity refusal.
             fn failed(self: *Context, err: Error, result_rows: usize) Error {
                 self.messageStorage();
-                const scanned = err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.nodes.syntax_kind == .unsafe_unicode);
+                const scanned = err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.nodes.syntax_kind == .unsafe_unicode) or (err == error.InvalidObjectDefinition and self.workspace.nodes.syntax_kind == .definition_message);
                 if (scanned and !self.messages.describes(err)) Self.describeSyntax(&self.messages, &self.workspace.nodes, self.source);
                 if (self.database) |db| Self.describeCondition(&self.messages, db, err);
                 Self.describeLimit(&self.messages, &self.workspace.nodes, &self.workspace.query, err, result_rows, if (self.session.control) |budget| budget.max_work else 0);
@@ -6241,7 +6241,8 @@ pub fn Database(comptime config: Config) type {
                 count += 1;
                 self.parsePostgresEnvelope(part.slice(source)) catch |err| {
                     const unsafe_unicode = err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode;
-                    if (err == error.Syntax or err == error.InvalidEscapeSequence or unsafe_unicode) {
+                    const definition = err == error.InvalidObjectDefinition and self.workspace.pool().syntax_kind == .definition_message;
+                    if (err == error.Syntax or err == error.InvalidEscapeSequence or unsafe_unicode or definition) {
                         // Positions count from the start of the whole Query.
                         self.syntaxFailure(part.slice(source));
                         if (self.messages.position != 0) self.messages.position += @intCast(part.start);
@@ -6484,7 +6485,7 @@ pub fn Database(comptime config: Config) type {
                 top = &pre.top;
             } else P.parseTopInto(source, self.workspace.pool(), parse_options, &own_top) catch |err| {
                 if (options.@"resume") self.dropStatement(slot);
-                if (err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode)) self.syntaxFailure(source);
+                if (err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode) or (err == error.InvalidObjectDefinition and self.workspace.pool().syntax_kind == .definition_message)) self.syntaxFailure(source);
                 return legacy(options.mode, err);
             };
             const parsed = &top.command;
@@ -25874,11 +25875,16 @@ pub fn Database(comptime config: Config) type {
             var path: [routine_path_capacity]u32 = undefined;
             var count: usize = 0;
             if (name.schema) |schema| {
-                path[0] = namespaceFor(&self.catalog, schema.slice(), snap) orelse {
+                if (namespaceFor(&self.catalog, schema.slice(), snap)) |namespace| {
+                    path[0] = namespace;
+                    count = 1;
+                } else {
                     if (!strict) return null;
-                    return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema.slice()}).raise();
-                };
-                count = 1;
+                    // regconfigin looks the name up with missing_ok (an
+                    // unknown schema is the configuration's 42704);
+                    // regdictionaryin does not (3F000).
+                    if (!configuration) return self.raiseWith(error.UndefinedSchema).message("schema \"{s}\" does not exist", .{schema.slice()}).raise();
+                }
             } else count = self.routinePath(snap, &path);
             const catalog_visible = if (name.schema) |schema| types.same(schema.slice(), "pg_catalog") else true;
             if (catalog_visible) {
@@ -37273,13 +37279,22 @@ pub fn Database(comptime config: Config) type {
             return self.applyModes(slot, modes, false);
         }
 
+        /// The characteristics a chained transaction began with (the
+        /// embedder keeps them for chainCharacteristics).
+        pub const ChainModes = ast.Characteristics;
+
         /// The characteristics COMMIT / ROLLBACK AND CHAIN carries into the
         /// next transaction (T261): the ending transaction's isolation level,
-        /// READ ONLY and DEFERRABLE, failed or not (CommitTransactionCommand
-        /// saves them before the abort cleans up, TBLOCK_ABORT_END).
-        pub fn chainCharacteristics(self: *const Self, slot: u16, failed: bool) ?ast.Characteristics {
-            _ = failed;
+        /// READ ONLY and DEFERRABLE (CommitTransactionCommand saves them
+        /// before it aborts a block failed inside a savepoint,
+        /// TBLOCK_ABORT_PENDING). A failure outside any savepoint already
+        /// ran AbortTransaction, whose AtEOXact_GUC undid what BEGIN ... /
+        /// SET TRANSACTION set: the next one takes what this one began with
+        /// (`started`: a chain's restored characteristics, which no GUC
+        /// stack holds, TBLOCK_ABORT_END; null: the session defaults).
+        pub fn chainCharacteristics(self: *const Self, slot: u16, failed: bool, started: ?ast.Characteristics) ?ast.Characteristics {
             const tx = &self.txs[slot];
+            if (failed and tx.userSavepoints() == 0) return started;
             const isolation: ast.Isolation = switch (tx.isolation) {
                 .read_committed => .read_committed,
                 .repeatable_read => .repeatable_read,
@@ -38546,7 +38561,8 @@ pub fn Database(comptime config: Config) type {
             if (locking and declare.hold) return self.raiseWith(error.UnsupportedStatement).message("DECLARE CURSOR WITH HOLD ... FOR UPDATE is not supported", .{}).detail("Holdable cursors must be READ ONLY.", .{}).raise();
             // Without SCROLL / NO SCROLL a cursor scrolls when its plan can
             // run backward (ExecSupportsBackwardScan): a scan of one
-            // relation, not a join, an aggregate or a FROM-less Result.
+            // relation or function, not a join, an aggregate or a FROM-less
+            // Result.
             const default_scroll = switch (inner) {
                 .select => |query| self.workspace.pool().queries[query].from != null,
                 // A general query block scanning one relation with only
@@ -38645,13 +38661,35 @@ pub fn Database(comptime config: Config) type {
 
         fn backwardScannable(pool: *const A.Pool, query: u16) bool {
             const q = &pool.queries[query];
-            if (q.from == null or q.item_count > 1 or q.set_op != .none or q.cte_count != 0 or q.values != ast.none) return false;
+            // A table, or a function in FROM (a FunctionScan reads its
+            // tuplestore either way).
+            const scan = q.from != null or (q.item_count == 1 and q.items[0].function != ast.none and !q.items[0].lateral);
+            if (!scan or q.item_count > 1 or q.set_op != .none or q.cte_count != 0 or q.values != ast.none) return false;
             if (q.group_count != 0 or q.grouping_sets != ast.none or q.having != ast.none or q.distinct or q.window_defs != ast.none) return false;
             for (q.targets[0..q.count]) |item| {
                 if (item.star) continue;
-                if (pool.nodes[item.expr].kind != .column) return false;
+                if (!scrollSafeTarget(pool, item.expr, 0)) return false;
             }
             return true;
+        }
+
+        /// A target the scan node itself projects (ExecSupportsBackwardScan
+        /// judges plan nodes, not expressions): columns, constants,
+        /// operators, casts and conditionals. A function call may return a
+        /// set (ProjectSet does not run backward) and a sublink is a
+        /// SubPlan: those keep the cursor forward-only.
+        fn scrollSafeTarget(pool: *const A.Pool, id: u16, depth: usize) bool {
+            if (id == ast.none) return true;
+            if (depth > 64) return false;
+            const node = &pool.nodes[id];
+            switch (node.kind) {
+                .null_literal, .bool_literal, .int_literal, .text_literal, .decimal_literal, .column, .param,
+                .unary, .binary, .and_op, .or_op, .not_op, .test_op, .between, .in_list, .like, .case_expr, .when_arm,
+                .coalesce, .nullif, .cast => {},
+                else => return false,
+            }
+            return scrollSafeTarget(pool, node.a, depth + 1) and scrollSafeTarget(pool, node.b, depth + 1) and
+                scrollSafeTarget(pool, node.c, depth + 1) and scrollSafeTarget(pool, node.next, depth + 1);
         }
 
         /// The rows a FETCH / MOVE step covers from the cursor's position
@@ -39905,7 +39943,7 @@ pub fn Database(comptime config: Config) type {
             // at each COMMIT in a procedure); a failing one fails the COMMIT
             // and rolls that transaction back with the statement.
             if (commit and self.deferredTriggersPending(slot)) _ = try self.routineStatement(frame, "SET CONSTRAINTS ALL IMMEDIATE", null);
-            const modes = if (chain) self.chainCharacteristics(slot, false) else null;
+            const modes = if (chain) self.chainCharacteristics(slot, false, null) else null;
             if (self.call_object_horizon == null) self.call_object_horizon = if (self.txs[slot].running_snap) |snap| snap.csn else self.csn;
             self.txs[slot].running_snap = null;
             // A FOR loop's portal outlives the transaction (PostgreSQL
@@ -42133,10 +42171,12 @@ pub fn Database(comptime config: Config) type {
             var params: [config.routine_args]RC.Param = undefined;
             var ambiguous = false;
             var function = false;
+            var user_named = false;
             for (self.objects.routines[0..self.objects.routines_end], 0..) |*routine, index| {
                 if (!routine.live or !routine.stamp.visible(snap)) continue;
                 if (!types.same(routine.name.slice(), name)) continue;
                 if (self.routineHidden(index, path[0..path_len], snap)) continue;
+                user_named = true;
                 // CALL fills OUT parameters too (PostgreSQL 14+).
                 const count = RC.callParams(routine, routine.kind == 'p', &params);
                 RC.resolveParams(params[0..count], &self.catalog_objects.items);
@@ -42153,9 +42193,12 @@ pub fn Database(comptime config: Config) type {
             }
             const chosen = best orelse {
                 // A built-in function or aggregate of that name is no
-                // procedure either.
+                // procedure either. The built-ins' argument lists are not
+                // known here: beside a routine of the user's of that name
+                // (CALL pi(bigint) with pi(int) and the built-in pi()),
+                // func_get_detail matches neither (42883).
                 const catalog_named = !call.has_schema or types.same(call.schema.slice(), "pg_catalog");
-                if (!function and catalog_named) function = binder_module.builtinFunction(name) != .none or builtinAggregateName(name) or
+                if (!function and catalog_named and !user_named) function = binder_module.builtinFunction(name) != .none or builtinAggregateName(name) or
                     @import("sql/functions_builtin.sig").lookup(name) != null;
                 return self.callMissing(source, call, args[0..call.arg_count], function);
             };
@@ -45664,6 +45707,10 @@ pub fn Database(comptime config: Config) type {
                     _ = out.begin(error.Syntax).message("COPY (SELECT INTO) is not supported", .{});
                     return;
                 },
+                .definition_message => {
+                    _ = out.begin(error.InvalidObjectDefinition).position(pool.syntax_start).message("{s}", .{pool.parse_message[0..pool.parse_message_len]});
+                    return;
+                },
                 else => {},
             }
             const plain = pool.syntax_kind == .message and !pool.parse_message_positioned;
@@ -48947,7 +48994,7 @@ pub fn Database(comptime config: Config) type {
             P.parseTopInto(source, self.workspace.pool(), .{ .dialect = self.dialect, .literal_limit = self.literalLimit() }, &top) catch |err| {
                 // A Parse message's syntax error is worded as a simple
                 // query's (raw_parser: "at end of input", its position).
-                if (err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode)) self.syntaxFailure(source);
+                if (err == error.Syntax or err == error.InvalidEscapeSequence or (err == error.UnsupportedStatement and self.workspace.pool().syntax_kind == .unsafe_unicode) or (err == error.InvalidObjectDefinition and self.workspace.pool().syntax_kind == .definition_message)) self.syntaxFailure(source);
                 return err;
             };
             const parsed = &top.command;

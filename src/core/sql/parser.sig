@@ -599,6 +599,19 @@ pub fn Parser(comptime config: types.Config) type {
             return error.Syntax;
         }
 
+        /// syntaxMessage's 42P17 counterpart (InvalidObjectDefinition).
+        fn definitionMessage(self: *Self, at: usize, comptime format: []const u8, args: anytype) Error {
+            const pool = self.pool;
+            var writer: std.Io.Writer = .fixed(&pool.parse_message);
+            writer.print(format, args) catch {};
+            pool.parse_message_len = @intCast(writer.end);
+            pool.syntax_kind = .definition_message;
+            pool.syntax_start = at;
+            pool.syntax_end = at;
+            pool.parse_message_positioned = true;
+            return error.InvalidObjectDefinition;
+        }
+
         /// syntaxMessage without a statement position (parse analysis
         /// raising it where PostgreSQL has no location).
         fn plainSyntaxMessage(self: *Self, comptime format: []const u8, args: anytype) Error {
@@ -1129,9 +1142,9 @@ pub fn Parser(comptime config: types.Config) type {
                     try self.expectWord("NULL");
                     constraint.kind = .not_null;
                     if (null_defined and !not_null) return self.syntaxMessage(constraint_at, "conflicting NULL/NOT NULL constraints", .{});
-                    if (null_defined and not_null) return self.syntaxMessage(constraint_at, "redundant NOT NULL constraint definition", .{});
+                    if (null_defined and not_null) return self.definitionMessage(constraint_at, "redundant NOT NULL constraint definition", .{});
                     if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
-                        return self.syntaxMessage(constraint_at, "not-null constraints for domains cannot be marked NO INHERIT", .{});
+                        return self.definitionMessage(constraint_at, "not-null constraints for domains cannot be marked NO INHERIT", .{});
                     null_defined = true;
                     not_null = true;
                 } else if (try self.takeWord("NULL")) {
@@ -1145,7 +1158,7 @@ pub fn Parser(comptime config: types.Config) type {
                     constraint.expression = try self.storedSpan(first);
                     try self.expectSymbol(.rparen);
                     if (self.isWord("NO") and wordIs(self.source, try self.peek(), "inherit"))
-                        return self.syntaxMessage(constraint_at, "check constraints for domains cannot be marked NO INHERIT", .{});
+                        return self.definitionMessage(constraint_at, "check constraints for domains cannot be marked NO INHERIT", .{});
                     // DEFERRABLE / INITIALLY ...: at the attribute.
                     if (self.rawWord("deferrable") or self.rawWord("initially") or (self.isWord("NOT") and wordIs(self.source, try self.peek(), "deferrable")))
                         return self.syntaxMessage(self.tokenStart(), "specifying constraint deferrability not supported for domains", .{});
