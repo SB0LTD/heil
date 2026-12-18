@@ -481,6 +481,18 @@ const StopList = struct {
     count: usize = 0,
 
     fn read(self: *StopList, catalog: *const Catalog, name: []const u8, file: *File) Error!void {
+        // $sharedir/tsearch_data/english.stop ships with every PostgreSQL
+        // installation: its words are built in (snowball_english.stop_words,
+        // the same file), so no file source is needed for it.
+        if (std.mem.eql(u8, name, "english")) {
+            for (snowball_english.stop_words) |word| {
+                if (self.count == max_stop_words) return capacityError(catalog.report, "stop-word list");
+                self.words[self.count] = self.pool.add(word) catch return capacityError(catalog.report, "stop-word list");
+                self.count += 1;
+            }
+            sortStrs(&self.pool, self.words[0..self.count]);
+            return;
+        }
         const text = try catalog.read(catalog.ptr, name, "stop", .stop_words, &file.bytes);
         var lines: Lines = .{ .text = text };
         var buffer: [512]u8 = undefined;

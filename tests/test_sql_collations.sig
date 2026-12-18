@@ -948,7 +948,8 @@ const ddl_object_steps = [_]Step{
     .{ .sql = "CREATE TEXT SEARCH DICTIONARY td1 (template = simple, stopwords = english)", .want = "" },
     .{ .sql = "CREATE TEXT SEARCH DICTIONARY td1 (template = simple)", .want = "!PrimaryKeyViolation" },
     .{ .sql = "CREATE TEXT SEARCH DICTIONARY td2 (stopwords = english)", .want = "!InvalidParameterValue" },
-    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td2 (template = ispell)", .want = "!UndefinedObject" },
+    // The ispell template exists now: dispell_init's 22023 "missing AffFile parameter".
+    .{ .sql = "CREATE TEXT SEARCH DICTIONARY td2 (template = ispell)", .want = "!InvalidParameterValue" },
     .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc1 (copy = english)", .want = "" },
     .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc2 (parser = default)", .want = "" },
     .{ .sql = "CREATE TEXT SEARCH CONFIGURATION tc3 (parser = default, copy = english)", .want = "!Syntax" },
