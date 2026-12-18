@@ -8771,7 +8771,9 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return true;
             const n = context.node(id);
             switch (n.kind) {
-                .function => if (!ast.immutableFunction(n.func)) return false,
+                // A user routine counts when declared IMMUTABLE
+                // (contain_mutable_functions reads provolatile).
+                .function => if (!ast.immutableFunction(n.func) and !immutableRoutine(context, n)) return false,
                 .text_literal => if (n.ty == .regproc) return false,
                 .cast => {
                     const from = context.node(n.a).ty; const to = n.cast_type;
