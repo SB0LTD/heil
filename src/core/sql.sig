@@ -6725,9 +6725,9 @@ pub fn Database(comptime config: Config) type {
                 return;
             }
             switch (bound.*) {
-                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap),
-                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap),
-                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap),
+                .insert => |*insert| if (insert.returning.count != 0) try self.returnRows(slot, source, &insert.returning, insert.table, insert.plan == ast.none, result.cells.len, snap, null),
+                .update => |*update| if (update.returning.count != 0) try self.returnRows(slot, source, &update.returning, update.table, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }),
+                .delete => |*delete| if (delete.returning.count != 0) try self.returnRows(slot, source, &delete.returning, delete.table, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }),
                 .merge => |*merge| if (merge.returning.count != 0) {
                     var returned: Returned = .{ .count = merge.returning.count, .rows = self.merge_rows, .base = self.merge_base };
                     @memcpy(returned.names[0..returned.count], merge.returning.names[0..returned.count]);
@@ -6750,7 +6750,7 @@ pub fn Database(comptime config: Config) type {
             const schema: ?ast.Ident, const name: ast.Ident = switch (statement_copy.*) {
                 .update => |*update| if (update.only) return null else .{ update.schema, update.table },
                 .delete => |*delete| if (delete.only) return null else .{ delete.schema, delete.table },
-                .merge => |*merge| .{ merge.table.schema, merge.table.name },
+                .merge => |*merge| if (merge.only) return null else .{ merge.table.schema, merge.table.name },
                 else => return null,
             };
             const context = self.bindContext(original, mode, snap);
@@ -7075,8 +7075,8 @@ pub fn Database(comptime config: Config) type {
             self.family_returning = command;
             defer self.family_returning = .none;
             switch (bound) {
-                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap),
-                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap),
+                .update => |*update| try self.returnRows(slot, source, &update.returning, root, true, result.cells.len, snap, .{ .root = update.from, .offsets = &update.offsets, .where = update.where }),
+                .delete => |*delete| try self.returnRows(slot, source, &delete.returning, root, true, result.cells.len, snap, .{ .root = delete.using, .offsets = &delete.offsets, .where = delete.where }),
                 else => return error.UnsupportedStatement,
             }
         }
@@ -8043,12 +8043,15 @@ pub fn Database(comptime config: Config) type {
             return out;
         }
 
+        /// UPDATE FROM / DELETE USING items RETURNING reads (B.returning_sources).
+        const ReturningSources = struct { root: u16, offsets: *const [config.relations]u16, where: u16 };
+
         /// RETURNING: one row per write (new for INSERT/UPDATE, old for
         /// DELETE). T-SQL OUTPUT carries an image selector per result column.
         /// The statement's write slice survives a park, so a resumed
         /// statement emits every row exactly once. Every value is computed
         /// into the workspace first; a failure leaves the result untouched.
-        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_cells: usize, snap: Snapshot) Error!void {
+        fn returnRows(self: *Self, slot: u16, source: []const u8, list: *const B.Returning, table_index: usize, fresh: bool, result_cells: usize, snap: Snapshot, sources: ?ReturningSources) Error!void {
             const cid = snap.cid;
             const tx = &self.txs[slot];
             // The statement's own writes (a routine's statement starts
@@ -8066,7 +8069,16 @@ pub fn Database(comptime config: Config) type {
             // Subqueries in RETURNING (B11 wave 5) read the statement
             // snapshot: the rows the statement wrote are invisible to them.
             var queries: X.StatementQueries = .{};
-            if (!list.output and self.returningQueries(list)) {
+            // FROM / USING items: the statement's joined rows again, under
+            // its snapshot (its own writes stay invisible), to find each
+            // written row's matching source row as WHERE chose it.
+            var joined: ?Joined = null;
+            if (comptime config.relations >= B.returning_sources) if (sources) |items| if (!list.output and items.root != ast.none) {
+                if (fresh) X.resetWork(work);
+                joined = try self.joinedRows(source, items.root, items.offsets, snap);
+                self.statementQueries(&queries, source, snap, false, &ctx);
+            };
+            if (joined != null) {} else if (!list.output and self.returningQueries(list)) {
                 self.statementQueries(&queries, source, snap, fresh, &ctx);
             } else if (fresh) X.resetWork(work);
             const width = list.count;
@@ -8116,6 +8128,7 @@ pub fn Database(comptime config: Config) type {
                             }
                         }
                     };
+                    if (joined) |join| try self.returningSourceRow(&ctx, join, sources.?.where);
                     for (list.targets[0..width], 0..) |id, column| work.cells[base + row * width + column] = try E.eval(&ctx, id);
                 }
                 row += 1;
@@ -8125,6 +8138,29 @@ pub fn Database(comptime config: Config) type {
             @memcpy(returned.types[0..width], list.types[0..width]);
             @memcpy(returned.typmods[0..width], list.typmods[0..width]);
             self.outcome.returning = returned;
+        }
+
+        /// RETURNING's FROM / USING items: the first joined row WHERE keeps
+        /// for the write's old row (keepJoined's choice), else NULLs.
+        fn returningSourceRow(self: *Self, ctx: *E.Context, join: Joined, where: u16) Error!void {
+            const first = B.returning_sources;
+            const items = config.relations -| first;
+            const image = ctx.row;
+            var images: [first - 1]?[*]const Cell = undefined;
+            @memcpy(&images, ctx.tuple[1..first]);
+            const old = images[0] orelse image;
+            var found: ?[*]const Cell = null;
+            for (0..join.list.count) |index| {
+                const row = X.rowAt(&self.workspace.query, join.list, index);
+                for (1..items + 1) |relation| ctx.tuple[relation] = row + join.offsets[relation];
+                if (try X.keep(ctx, where, old)) {
+                    found = row;
+                    break;
+                }
+            }
+            ctx.row = image;
+            @memcpy(ctx.tuple[1..first], &images);
+            for (1..items + 1) |relation| ctx.tuple[first - 1 + relation] = if (found) |row| row + join.offsets[relation] else null;
         }
 
         /// RETURNING's images of a member row (returningImages) in the

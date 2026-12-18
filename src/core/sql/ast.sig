@@ -1783,6 +1783,9 @@ pub fn Ast(comptime config: types.Config) type {
             /// RETURNING (PostgreSQL 17/18): the target's, the sources',
             /// OLD / NEW and merge_action().
             returning: Returning = .{},
+            /// MERGE INTO ONLY: the named table alone, not its inheritance
+            /// children.
+            only: bool = false,
         };
 
         /// REFRESH MATERIALIZED VIEW name [WITH [NO] DATA]; `query` is the

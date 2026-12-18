@@ -13038,8 +13038,11 @@ pub fn Binder(comptime config: types.Config) type {
         }
 
         /// RETURNING over the target table's row (`*`, `t.*`, expressions);
-        /// `alias` (INSERT ... AS alias) replaces the table name.
-        fn bindReturning(context: *const Context, index: usize, list: *const Ast.Returning, table_alias: ?ast.Ident, mutation: types.CommandTag) Error!Returning {
+        /// `alias` (INSERT ... AS alias) replaces the table name. `sources`:
+        /// the statement scope of UPDATE FROM / DELETE USING, whose items
+        /// RETURNING reads as relations returning_sources.. (the joined row
+        /// that matched the written row; `*` lists them after the target).
+        fn bindReturning(context: *const Context, index: usize, list: *const Ast.Returning, table_alias: ?ast.Ident, mutation: types.CommandTag, sources: ?*const Scope) Error!Returning {
             var out: Returning = .{ .output = list.output };
             if (list.targets.len == 0) return out;
             var scope = tableScope(context, index);
@@ -13051,6 +13054,15 @@ pub fn Binder(comptime config: types.Config) type {
             const entry = &context.tables[index];
             if (list.output and (context.dialect != .tds or context.nested_dml or entry.relkind != 'r')) return error.UnsupportedStatement;
             if (!list.output) try returningImages(context, list, &scope, index);
+            if (sources) |statement| if (!list.output and statement.rel_count > 1) {
+                if (comptime config.relations < returning_sources) return error.UnsupportedStatement;
+                const items = statement.rel_count - 1;
+                if (returning_sources + items > config.relations) return over(context, .relations, error.StatementTooComplex);
+                // Slots OLD / NEW leave unused keep their numbers.
+                for (scope.rel_count..returning_sources) |unused| scope.rels[unused] = .{ .table = index, .name = .{}, .qualified_only = true };
+                for (statement.rels[1..statement.rel_count], returning_sources..) |rel, at| scope.rels[at] = rel;
+                scope.rel_count = returning_sources + items;
+            };
             scope.clause = .returning;
             for (context.pool.returningOf(list.targets)) |*target| {
                 var deleted = false;
@@ -13081,6 +13093,10 @@ pub fn Binder(comptime config: types.Config) type {
                             if (types.same(qualifier.slice(), rel.name.slice())) break @intCast(at);
                         } else return missingRelationEntry(context, &scope, qualifier.slice(), identStart(qualifier_ident));
                     }
+                    if (relation >= returning_sources) {
+                        try returningSourceColumns(context, &scope, &out, relation);
+                        continue;
+                    }
                     if (context.column_reads) |reads| reads.noteAll(index, entry.column_count);
                     for (entry.columns[0..entry.column_count], 0..) |*column, position| {
                         if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
@@ -13093,6 +13109,9 @@ pub fn Binder(comptime config: types.Config) type {
                             out.non_null_columns.set(out.count);
                         out.count += 1;
                     }
+                    // `*` goes on with the FROM / USING items (PostgreSQL's
+                    // namespace order).
+                    if (target.expr == none) for (returning_sources..@max(scope.rel_count, returning_sources)) |source| try returningSourceColumns(context, &scope, &out, source);
                     continue;
                 }
                 if (!list.output and recordStar(context, target.expr)) {
@@ -13122,6 +13141,26 @@ pub fn Binder(comptime config: types.Config) type {
                 out.count += 1;
             }
             return out;
+        }
+
+        /// The first relation of RETURNING's FROM / USING items (after the
+        /// target and its OLD / NEW images).
+        pub const returning_sources: usize = 3;
+
+        /// RETURNING `item.*` / `*` columns of FROM / USING item `relation`.
+        fn returningSourceColumns(context: *const Context, scope: *const Scope, out: *Returning, relation: usize) Error!void {
+            const rel = &scope.rels[relation];
+            for (0..relationWidth(context, rel)) |column| {
+                const column_name = relationColumnName(context, rel, column);
+                if (column_name.len != 0 and column_name[0] == 0) continue;
+                if (out.count == config.columns) return over(context, .columns, error.ColumnCapacity);
+                const id = try columnNode(context, scope, relation, column);
+                out.targets[out.count] = id;
+                out.names[out.count] = literalName(column_name);
+                out.types[out.count] = types.dataTypeOf(context.node(id).ty);
+                out.typmods[out.count] = outputTypmod(context, id);
+                out.count += 1;
+            }
         }
 
         /// RETURNING's OLD and NEW (PostgreSQL 18): relations 1 and 2 of the
@@ -13452,6 +13491,44 @@ pub fn Binder(comptime config: types.Config) type {
                     item = next;
                 }
             }
+        }
+
+        /// INSERT ... VALUES of one row holding a set-returning call (and
+        /// no DEFAULT): the row as the select list of a FROM-less query
+        /// block, bound as INSERT ... SELECT. Null for every other VALUES.
+        fn singleRowSets(context: *const Context, insert: *const Ast.Insert) Error!?u16 {
+            if (insert.row_count != 1 or insert.rows == none) return null;
+            var any = false;
+            var item = context.node(insert.rows).b;
+            while (item != none) : (item = context.node(item).next) {
+                if (context.node(item).kind == .default_value) return null;
+                any = any or setReturningIn(context, item);
+            }
+            if (!any) return null;
+            const block = try context.pool.newQuery();
+            item = context.node(insert.rows).b;
+            while (item != none) {
+                const next = context.node(item).next;
+                context.node(item).next = none;
+                try context.pool.pushTarget(&context.pool.queries[block], .{ .expr = item });
+                item = next;
+            }
+            return block;
+        }
+
+        /// A set-returning built-in called in expression `id` (sublinks
+        /// are blocks of their own).
+        fn setReturningIn(context: *const Context, id: u16) bool {
+            if (id == none) return false;
+            const n = context.node(id);
+            if (n.kind == .function and n.name.len != 0 and n.window == none and setReturningName(toName(context, n.name).slice())) return true;
+            if (setReturningIn(context, n.a) or setReturningIn(context, n.c)) return true;
+            if (listOwner(n.kind)) {
+                var item = n.b;
+                while (item != none) : (item = context.node(item).next) if (setReturningIn(context, item)) return true;
+                return false;
+            }
+            return setReturningIn(context, n.b);
         }
 
         /// INSERT ... SELECT: untyped output literals take the target column
@@ -15462,6 +15539,7 @@ pub fn Binder(comptime config: types.Config) type {
                         if (column == plan.count) return error.InvalidFunctionDefinition;
                         const typed = types.oidType(field.oid, field.typmod) orelse return error.UnsupportedStatement;
                         try inlineColumn(context, plan_id, column, typed.ty, typed.typmod);
+                        if (typed.ty != .record and !types.enumType(typed.ty)) try inlineFieldTypmod(context, plan_id, column, typed.ty, typed.typmod);
                     }
                     if (column != plan.count) return error.InvalidFunctionDefinition;
                 }
@@ -15512,6 +15590,21 @@ pub fn Binder(comptime config: types.Config) type {
                 plan.targets[column] = try convert(context, plan.targets[column], target, -1, .assignment);
                 plan.tys[column] = target;
             } else try castColumn(context, plan_id, column, target);
+        }
+
+        /// coerce_fn_result_column: an inlined composite result's field
+        /// keeps its declared typmod (numeric(35,6) rounds the body's value).
+        fn inlineFieldTypmod(context: *const Context, plan_id: u16, column: usize, target: ast.Type, typmod: i32) Error!void {
+            const plan = &plansOf(context).items[plan_id];
+            if (plan.set_op == .none and typmod >= 0 and plan.typmods[column] != typmod and plan.tys[column] == target) {
+                const id = plan.targets[column];
+                const cast_id = try context.pool.add(.{ .kind = .cast, .cast_type = target, .typmod = typmod, .a = id, .ty = target, .implicit_coercion = true });
+                context.node(cast_id).constant = isConstant(context, id);
+                castCollation(context, cast_id, id);
+                try context.pool.raise(cast_id, id);
+                plan.targets[column] = cast_id;
+                plan.typmods[column] = typmod;
+            }
         }
 
         fn namedArguments(context: *const Context, n: *const ast.Node) bool {
@@ -16196,9 +16289,17 @@ pub fn Binder(comptime config: types.Config) type {
                 count += 1;
                 if (count > record_module.max_fields) return overList(context, "fields in one row value", record_module.max_fields, error.ColumnCapacity);
             }
+            // A row of no columns cannot tell a NULL-extended item by its
+            // fields: its tableoid reference does (evalRecord).
+            var presence: u16 = none;
+            if (count == 0) {
+                presence = try context.pool.add(.{ .kind = .column });
+                bindColumn(context, scope, context.node(presence), owner, level, index, table_oid_column);
+                try context.pool.raise(id, presence);
+            }
             const node = context.node(id);
             node.kind = .row_constructor;
-            node.a = none;
+            node.a = presence;
             node.b = head;
             node.star = true;
             node.ty = .record;
@@ -16442,21 +16543,24 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             const def = &plans.ctes[cte];
             const name = def.name.slice();
+            // At the reference (the RangeVar's location); the malformed
+            // query's error is placed at the WITH entry by bindCte.
+            const at = identStart(q.items[index].name);
             switch (def.binding) {
                 .none => return,
-                .non_recursive => return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
+                .non_recursive => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within its non-recursive term", .{name}).raise(),
                 .malformed => return fail(context, error.InvalidRecursion).message("recursive query \"{s}\" does not have the form non-recursive-term UNION [ALL] recursive-term", .{name}).raise(),
-                .subquery => return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise(),
+                .subquery => return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise(),
                 .recursive => {},
             }
-            if (plans.sublink_depth > def.sublink_base) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
+            if (plans.sublink_depth > def.sublink_base) return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within a subquery", .{name}).raise();
             def.term_references += 1;
-            if (def.term_references > 1) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear more than once", .{name}).raise();
+            if (def.term_references > 1) return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear more than once", .{name}).raise();
             // The nullable side of an outer join: this item LEFT / FULL
             // joined, or a later item RIGHT / FULL joined to it.
             var nullable = q.items[index].join == .left or q.items[index].join == .full;
             for (q.items[index + 1 .. q.item_count]) |*later| nullable = nullable or later.join == .right or later.join == .full;
-            if (nullable) return fail(context, error.InvalidRecursion).message("recursive reference to query \"{s}\" must not appear within an outer join", .{name}).raise();
+            if (nullable) return failAt(context, error.InvalidRecursion, at).message("recursive reference to query \"{s}\" must not appear within an outer join", .{name}).raise();
         }
 
         /// How many levels the block of `scope` lies below the block holding
@@ -16846,7 +16950,13 @@ pub fn Binder(comptime config: types.Config) type {
                     self_env.count += 1;
                     plans.ctes[id].binding = .malformed;
                 }
-                const plan_id = try bindPlan(context, cte.query, parent, if (malformed) &self_env else local, false);
+                const plan_id = bindPlan(context, cte.query, parent, if (malformed) &self_env else local, false) catch |err| {
+                    // checkWellFormedRecursion reports at the WITH entry.
+                    if (malformed and err == error.InvalidRecursion) if (context.report) |report| {
+                        if (report.describes(err) and report.position == 0) report.at(identStart(cte.name));
+                    };
+                    return err;
+                };
                 plans.ctes[id].binding = .none;
                 try applyAliases(context, plan_id, cte);
                 plans.ctes[id].plan = plan_id;
@@ -19521,7 +19631,7 @@ pub fn Binder(comptime config: types.Config) type {
                     p.tys[column] = typed.ty;
                     p.typmods[column] = typed.typmod;
                     // One column takes the alias's name, else its parameter's or the function's.
-                    p.names[column] = if (columns == 1 and item.alias != null) toName(context, item.alias.?) else if (routine.out_count != 0 and routine.out_names[column].len != 0) routine.out_names[column] else if (columns == 1) name else literalName("column");
+                    p.names[column] = if (columns == 1 and item.alias != null) toName(context, item.alias.?) else if (routine.out_count != 0 and routine.out_names[column].len != 0) routine.out_names[column] else if (columns == 1) name else try valuesName(column + 1);
                 }
                 p.count = columns;
             }
@@ -19615,7 +19725,11 @@ pub fn Binder(comptime config: types.Config) type {
             const plans = plansOf(context);
             if (rel.plan == none or rel.cte != no_cte) {
                 const wrapper = try wrapRelation(context, rel, source.*);
-                rel.* = .{ .name = rel.name, .plan = wrapper, .catalog_oid = rel.catalog_oid };
+                // A table keeps its row type: aliases rename the item's
+                // columns, not the type's fields (row_to_json(i) of
+                // `int8_tbl i(x, y)` names q1, q2).
+                const row_type = relationRowType(context, rel);
+                rel.* = .{ .name = rel.name, .plan = wrapper, .catalog_oid = rel.catalog_oid, .row_type = if (row_type > 0) @intCast(row_type) else 0 };
                 source.* = .{ .join = source.join, .plan = wrapper, .group_end = source.group_end };
             }
             const p = &plans.items[rel.plan];
@@ -22157,7 +22271,14 @@ pub fn Binder(comptime config: types.Config) type {
                     const out = &bound.insert;
                     for (0..count) |position| out.mapping[position] = @intCast(mapping[position]);
                     switch (insert.source) {
-                        .values => try bindValues(context, entry, out, insert.overriding, context.pool.namesOf(insert.columns), &targets),
+                        .values => if (try singleRowSets(context, insert)) |block| {
+                            // transformInsertStmt: a single VALUES row is a
+                            // target list, where set-returning calls run
+                            // (EXPR_KIND_VALUES_SINGLE).
+                            out.rows = none;
+                            out.row_count = 0;
+                            try bindInsertQuery(context, entry, block, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets);
+                        } else try bindValues(context, entry, out, insert.overriding, context.pool.namesOf(insert.columns), &targets),
                         .query => try bindInsertQuery(context, entry, insert.query, out, insert.overriding, insert.explicit_columns, context.pool.namesOf(insert.columns), &targets),
                         .default_values => if (insert.explicit_columns) return error.Syntax,
                     }
@@ -22170,7 +22291,7 @@ pub fn Binder(comptime config: types.Config) type {
                         try bindConflict(context, index, entry, insert.alias, conflict, &out.conflict);
                     }
                     if (insert.returning.output and insert.conflict != null) return error.UnsupportedStatement;
-                    out.returning = try bindReturning(context, index, &insert.returning, insert.alias, .insert);
+                    out.returning = try bindReturning(context, index, &insert.returning, insert.alias, .insert, null);
                     return;
                 },
                 .select => {
@@ -22279,7 +22400,7 @@ pub fn Binder(comptime config: types.Config) type {
                     try bindDefaults(context, index, entry, &needed, &out.defaults, &out.generated);
                     try bindChecks(context, index, entry, &out.checks);
                     if (update.returning.output and out.from != none) return error.UnsupportedStatement;
-                    out.returning = try bindReturning(context, index, &update.returning, if (family) update.alias orelse update.table else update.alias, .update);
+                    out.returning = try bindReturning(context, index, &update.returning, if (family) update.alias orelse update.table else update.alias, .update, &scope);
                     return;
                 },
                 .delete => {
@@ -22302,7 +22423,7 @@ pub fn Binder(comptime config: types.Config) type {
                     out.where = try withSecurity(context, &scope, try bindWhere(context, &scope, delete.where), delete.security);
                     out.current_of = delete.current_of;
                     if (delete.returning.output and out.using != none) return error.UnsupportedStatement;
-                    out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete);
+                    out.returning = try bindReturning(context, index, &delete.returning, if (family) delete.alias orelse delete.table else delete.alias, .delete, &scope);
                     if (out.using == none) out.key = primaryKey(context, &context.tables[index], out.where);
                     if (out.key == none and out.current_of == null) out.index = planIndex(context, index, out.where);
                     return;
