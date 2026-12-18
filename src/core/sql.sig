@@ -25256,7 +25256,8 @@ pub fn Database(comptime config: Config) type {
         fn postgresRoutineName(ptr: *anyopaque, oid: u32, out: []u8) Error!?usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             var namespace: u32 = catalog_module.catalog_namespace;
-            const name = catalog_module.builtinRoutineName(oid) orelse blk: {
+            const builtin = catalog_module.builtinRoutineName(oid);
+            const name = builtin orelse blk: {
                 const index = self.objects.routineByOid(oid, self.seq_snap) orelse return null;
                 const routine = &self.objects.routines[index];
                 namespace = routine.namespace;
@@ -25264,7 +25265,9 @@ pub fn Database(comptime config: Config) type {
             };
             var writer: CatalogTextWriter = .{ .out = out, .quote_all = self.session.quote_all_identifiers };
             const visible = self.routineByName(null, name) catch null;
-            if (visible == null or visible.? != oid) {
+            // A built-in function is qualified only when a routine of its
+            // name hides it.
+            if (if (builtin != null) visible != null and visible.? != oid else visible == null or visible.? != oid) {
                 writer.ident(self.namespaceName(namespace));
                 writer.add(".");
             }
@@ -26911,8 +26914,9 @@ pub fn Database(comptime config: Config) type {
                 } else .{ .oid = 0, .receive = 0, .send = 0, .output = 0, .alignment = 'i' },
             };
             if (kind == 'd') io.byval = io.byval and length > 0;
-            row[cells.len..][0..11].* = .{ intCell(io.receive), intCell(io.send), intCell(io.output), intCell(io.modin), intCell(io.modout), intCell(io.analyze),
-                .{ .pg_internal_char = io.alignment }, boolCell(io.byval), intCell(0), intCell(io.subscript), boolCell(io.preferred) };
+            // regproc columns: their functions' names on output.
+            row[cells.len..][0..11].* = .{ .{ .regproc = io.receive }, .{ .regproc = io.send }, .{ .regproc = io.output }, .{ .regproc = io.modin }, .{ .regproc = io.modout }, .{ .regproc = io.analyze },
+                .{ .pg_internal_char = io.alignment }, boolCell(io.byval), intCell(0), .{ .regproc = io.subscript }, boolCell(io.preferred) };
             return sink.add(&row);
         }
 
