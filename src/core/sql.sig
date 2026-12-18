@@ -39041,8 +39041,20 @@ pub fn Database(comptime config: Config) type {
                 return 0;
             }
             var parsed = try P.parse(text, self.workspace.pool(), .standard);
-            // Transaction control inside a routine statement (0A000).
-            if (parsed == .control) return error.UnsupportedStatement;
+            // SET [LOCAL] runs in a volatile routine (the routine's own SET
+            // clauses restore at exit); other transaction control is 0A000.
+            if (parsed == .control) switch (parsed.control) {
+                .set => |set| {
+                    if (read_only) return error.UnsupportedStatement;
+                    var name: ControlText = .{};
+                    try settingName(text, set.name, &name);
+                    var value: ControlText = .{};
+                    const value_kind = try settingValue(text, set.value, &value);
+                    try self.setSetting(slot, set.local, name.slice(), value_kind, value.slice());
+                    return 0;
+                },
+                else => return error.UnsupportedStatement,
+            };
             if (read_only) switch (parsed) {
                 .select, .query => {},
                 else => return error.UnsupportedStatement,
