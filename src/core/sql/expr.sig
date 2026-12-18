@@ -2671,7 +2671,11 @@ pub fn Eval(comptime config: types.Config) type {
                     // Not strict: the argument is evaluated, then its type
                     // must have collations (42804); no collation is NULL.
                     _ = try eval(ctx, n.b);
-                    if (n.integer < 0) return error.TypeMismatch;
+                    if (n.integer < 0) {
+                        const ty = ctx.pool.nodes[n.b].ty;
+                        if (ctx.session.report) |report| _ = report.begin(error.TypeMismatch).message("collations are not supported by type {s}", .{types.sqlTypeName(types.dataTypeOf(ty))});
+                        return error.TypeMismatch;
+                    }
                     if (n.integer == 0) return .null_value;
                     var buffer: [2 * 64 + 4 + 2 * 64]u8 = undefined;
                     const hook = ctx.session.engine orelse return error.UnsupportedStatement;
