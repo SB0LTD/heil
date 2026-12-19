@@ -2368,16 +2368,19 @@ pub fn Ruleutils(comptime config: types.Config) type {
         fn sortExpression(self: *const Self, printer: *Printer, block: *const Ast.Select, key: u16) Error!void {
             const sort_expr = if (try self.targetReference(block, key)) |index| block.targets[index].expr else key;
             const n = self.node(sort_expr);
-            switch (n.kind) {
-                .column => {
-                    var attname: Name = .{};
-                    return printer.variable(n, &attname);
-                },
-                .int_literal, .decimal_literal, .text_literal, .bool_literal, .null_literal => {
-                    try printer.constant(sort_expr, 1);
-                    return;
-                },
-                else => {},
+            // A COLLATE clause makes it a CollateExpr (printed in parens).
+            if (!n.collate_clause) {
+                switch (n.kind) {
+                    .column => {
+                        var attname: Name = .{};
+                        return printer.variable(n, &attname);
+                    },
+                    .int_literal, .decimal_literal, .text_literal, .bool_literal, .null_literal => {
+                        try printer.constant(sort_expr, 1);
+                        return;
+                    },
+                    else => {},
+                }
             }
             const paren = printer.flags.paren or n.kind == .function;
             if (paren) try printer.out.byte('(');
