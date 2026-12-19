@@ -10249,11 +10249,10 @@ pub fn Database(comptime config: Config) type {
             if (tx.prepared or tx.pin != null or tx.copy_table != null) return error.ObjectNotInPrerequisiteState;
             if (request.writes() and (tx.read_only or !writes_allowed)) {
                 if (!tx.read_only) return error.ReadOnlyTransaction;
-                // PreventCommandIfReadOnly names the function (the request
-                // does not tell lo_creat from lo_create, or the 64-bit
-                // lo_truncate from the 32-bit one).
+                // PreventCommandIfReadOnly names the function.
                 const name: []const u8 = switch (request) {
-                    .create => "lo_create()", .unlink => "lo_unlink()", .write => "lowrite()", .truncate => "lo_truncate()",
+                    .create => |args| if (args.creat) "lo_creat()" else "lo_create()", .unlink => "lo_unlink()", .write => "lowrite()",
+                    .truncate => |args| if (args.wide) "lo_truncate64()" else "lo_truncate()",
                     .from_bytes => "lo_from_bytea()", .put => "lo_put()", else => "statement",
                 };
                 return self.raiseWith(error.ReadOnlyTransaction).message("cannot execute {s} in a read-only transaction", .{name}).raise();
@@ -10305,7 +10304,7 @@ pub fn Database(comptime config: Config) type {
             var current = visible;
             current.csn = self.csn;
             switch (request) {
-                .create => |oid| return .{ .oid = try largeObjectCall(self, true, oid) },
+                .create => |args| return .{ .oid = try largeObjectCall(self, true, args.oid) },
                 .unlink => |oid| return .{ .int4 = @intCast(try largeObjectCall(self, false, oid)) },
                 .open => |args| {
                     const write = args.mode & large_object_command.inv_write != 0;
