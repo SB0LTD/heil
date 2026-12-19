@@ -32801,13 +32801,27 @@ pub fn Database(comptime config: Config) type {
             // An expression key's text is not kept: no DETAIL then.
             var plain = true;
             for (columns) |column| plain = plain and column < table.column_count;
-            if (plain) {
+            if (plain and self.keyDescribable(table, columns)) {
                 self.messages.put(.detail, "Key ");
                 self.appendKey(table, columns, cells, columns);
                 self.messages.append(.detail, " already exists.");
             }
             _ = self.amendFailure(error.PrimaryKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(name);
             return error.PrimaryKeyViolation;
+        }
+
+        /// BuildIndexValueDescription's and ri_ReportViolation's check: a
+        /// key's values are shown only when row security does not apply to
+        /// the current user and it may SELECT the table or every key column.
+        fn keyDescribable(self: *const Self, table: *const S.Table, columns: []const S.ColumnNumber) bool {
+            const role = self.session.role;
+            const snap = self.seq_snap;
+            if (self.catalog_objects.rowSecurity(role, table.oid, snap)) return false;
+            if (self.catalog_objects.tablePrivileges(role, table.oid, CO.priv_select, snap)) return true;
+            for (columns) |column| {
+                if (self.catalog_objects.columnPrivilegeMask(role, table.oid, column, snap) & CO.priv_select == 0) return false;
+            }
+            return true;
         }
 
         /// _bt_load's 23505 building a unique index over existing rows:
@@ -32875,9 +32889,11 @@ pub fn Database(comptime config: Config) type {
         noinline fn foreignKeyViolation(self: *Self, table: *const S.Table, constraint: *const S.Constraint, cells: *const E.Row, snap: Snapshot) Error {
             const parent_name: []const u8 = if (self.visibleTableSlot(constraint.ref_oid, snap)) |index| self.tables[index].name.slice() else "";
             _ = self.raiseWith(error.ForeignKeyViolation).message("insert or update on table \"{s}\" violates foreign key constraint \"{s}\"", .{ table.name.slice(), constraint.name.slice() });
-            self.messages.put(.detail, "Key ");
-            self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
-            self.messages.appendPrint(.detail, " is not present in table \"{s}\".", .{parent_name});
+            if (self.keyDescribable(table, constraint.keyColumns())) {
+                self.messages.put(.detail, "Key ");
+                self.appendKey(table, constraint.keyColumns(), cells, constraint.keyColumns());
+                self.messages.appendPrint(.detail, " is not present in table \"{s}\".", .{parent_name});
+            } else self.messages.print(.detail, "Key is not present in table \"{s}\".", .{parent_name});
             _ = self.amendFailure(error.ForeignKeyViolation).schema(self.namespaceName(table.namespace)).table(table.name.slice()).constraint(constraint.name.slice());
             return error.ForeignKeyViolation;
         }
@@ -32904,9 +32920,11 @@ pub fn Database(comptime config: Config) type {
             }
             _ = self.raiseWith(err).message("update or delete on table \"{s}\" violates {s}foreign key constraint \"{s}\" on table \"{s}\"", .{
                 parent.name.slice(), if (restrict) "RESTRICT setting of " else "", constraint.name.slice(), child.name.slice() });
-            self.messages.put(.detail, "Key ");
-            self.appendKey(parent, constraint.refColumns(), old, constraint.refColumns());
-            self.messages.appendPrint(.detail, " is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
+            if (self.keyDescribable(parent, constraint.refColumns())) {
+                self.messages.put(.detail, "Key ");
+                self.appendKey(parent, constraint.refColumns(), old, constraint.refColumns());
+                self.messages.appendPrint(.detail, " is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
+            } else self.messages.print(.detail, "Key is {s}referenced from table \"{s}\".", .{ if (restrict) "" else "still ", child.name.slice() });
             _ = self.amendFailure(err).schema(self.namespaceName(child.namespace)).table(child.name.slice()).constraint(constraint.name.slice());
             return err;
         }
