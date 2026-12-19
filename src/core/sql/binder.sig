@@ -24010,12 +24010,12 @@ pub fn Binder(comptime config: types.Config) type {
             // ATPrepAlterColumnType's order, each at the column (def->location):
             // USING on a generated column (42611), then inherited, then
             // partition key columns (42P16).
-            const at = identStart(change.column);
+            const column_at = identStart(change.column);
             if (out.columns[position].default_kind == .generated and change.using.len != 0)
-                return failAt(context, error.InvalidColumnDefinition, at).message("cannot specify USING when altering type of generated column", .{})
+                return failAt(context, error.InvalidColumnDefinition, column_at).message("cannot specify USING when altering type of generated column", .{})
                     .detail("Column \"{s}\" is a generated column.", .{column_name}).raise();
             if (context.family_target == null and entry.parent != 0 and inheritedColumn(context, entry, origin))
-                return failAt(context, error.InvalidTableDefinition, at).message("cannot alter inherited column \"{s}\"", .{column_name}).raise();
+                return failAt(context, error.InvalidTableDefinition, column_at).message("cannot alter inherited column \"{s}\"", .{column_name}).raise();
             // A member that also inherits the column from outside the
             // altered family (ATPrepAlterColumnType's attinhcount check).
             if (context.family_target != null) {
@@ -24024,7 +24024,7 @@ pub fn Binder(comptime config: types.Config) type {
                     return fail(context, error.InvalidTableDefinition).message("cannot alter inherited column \"{s}\" of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
             }
             if (entry.relkind == 'p' and partitionKeyUses(context, entry, origin))
-                return failAt(context, error.InvalidTableDefinition, at).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
+                return failAt(context, error.InvalidTableDefinition, column_at).message("cannot alter column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ column_name, entry.name.slice() }).raise();
             const column = &out.columns[position];
             if (column.data_type == .mysql_bigint_unsigned) return error.UnsupportedStatement;
             // "cannot alter type of a column used by a generated column" (0A000).
@@ -24994,9 +24994,9 @@ pub fn Binder(comptime config: types.Config) type {
                         // ONLY: a direct child keeps the column as locally
                         // defined (attislocal); deeper members are untouched.
                         if (alter.only) {
-                            var parents: [1 + S.more_parent_capacity]u32 = undefined;
-                            for (S.parentsOf(entry, &parents)) |oid| {
-                                if (oid == context.tables[found.slot].oid) out.columns[at].inherited = false;
+                            var only_parents: [1 + S.more_parent_capacity]u32 = undefined;
+                            for (S.parentsOf(entry, &only_parents)) |parent_oid| {
+                                if (parent_oid == context.tables[found.slot].oid) out.columns[at].inherited = false;
                             }
                             continue;
                         }
