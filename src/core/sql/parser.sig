@@ -8997,6 +8997,9 @@ pub fn Parser(comptime config: types.Config) type {
                         if (self.isSymbol(.lbracket) or self.isSymbol(.dot)) return self.fieldTail(try self.subscriptTail(sublink));
                         return sublink;
                     }
+                    // exprLocation of the parenthesized expression: its
+                    // first token (a missing field's error position).
+                    const inner_start = self.current.start;
                     const inner = try self.expression();
                     if (self.mode == .standard and try self.takeSymbol(.comma)) {
                         const row = try self.pool.add(.{ .kind = .row_constructor, .b = inner });
@@ -9012,7 +9015,7 @@ pub fn Parser(comptime config: types.Config) type {
                         return self.overlapsTail(row);
                     }
                     try self.expectSymbol(.rparen);
-                    return self.fieldTailFrom(try self.subscriptTail(inner), token.start);
+                    return self.fieldTailFrom(try self.subscriptTail(inner), inner_start);
                 },
                 .end => return error.Syntax,
                 .word, .quoted_word => {},
@@ -9391,8 +9394,8 @@ pub fn Parser(comptime config: types.Config) type {
             return self.fieldTailFrom(base, 0);
         }
 
-        /// The same; `start`: the offset of the parenthesized base's `(`
-        /// (a missing field's error position; 0: none).
+        /// The same; `start`: the offset of the parenthesized base's first
+        /// token (a missing field's error position; 0: none).
         fn fieldTailFrom(self: *Self, base: u16, start: usize) Error!u16 {
             var current = base;
             while (self.mode == .standard and self.tokens.dialect == .postgres and self.isSymbol(.dot)) {
