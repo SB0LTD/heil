@@ -15444,7 +15444,7 @@ pub fn Database(comptime config: Config) type {
             defer poolRestore(pool, mark);
             const parsed = P.parseDomainAt(source, create.body.start, create.body.start + create.body.len, pool) catch |err| {
                 // gram.y / DefineDomain's 42601 messages (tableddl lane).
-                if (err == error.Syntax) self.syntaxFailure(source);
+                if (err == error.Syntax or (err == error.InvalidObjectDefinition and pool.syntax_kind == .definition_message)) self.syntaxFailure(source);
                 return err;
             };
             const definition = &parsed;

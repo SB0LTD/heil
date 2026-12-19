@@ -169,6 +169,10 @@ fn createDomain() !void {
     try rejects("CREATE DOMAIN bad9 AS INT CONSTRAINT c1 CHECK (VALUE > 0) CONSTRAINT c1 CHECK (VALUE > 1)", error.DuplicateObject);
     try rejects("CREATE DOMAIN bad10 AS INT COLLATE \"C\"", error.TypeMismatch);
     try rejects("CREATE DOMAIN bad11 AS INT CHECK (VALUE > 0) NO INHERIT", error.InvalidObjectDefinition);
+    // DefineDomain's own text reaches the client (domain.out), not a generic 42P17.
+    try check(db.messages.describes(error.InvalidObjectDefinition) and std.mem.eql(u8, db.messages.text(.message), "check constraints for domains cannot be marked NO INHERIT"));
+    try rejects("CREATE DOMAIN bad11 AS INT NOT NULL NO INHERIT", error.InvalidObjectDefinition);
+    try check(db.messages.describes(error.InvalidObjectDefinition) and std.mem.eql(u8, db.messages.text(.message), "not-null constraints for domains cannot be marked NO INHERIT"));
     try rejects("CREATE DOMAIN bad12 AS record", error.TypeMismatch);
     try rejects("CREATE DOMAIN bad13 AS INT UNIQUE", error.Syntax);
     try rejects("CREATE DOMAIN pos AS INT", error.DuplicateObject);
