@@ -1663,10 +1663,24 @@ pub fn Exec(comptime config: types.Config) type {
                         const target = self.query.work.cells[at..][0..self.columns];
                         @memset(target, .null_value);
                         if (values[0] == .record) {
-                            var reader = V.Records.Reader.init(values[0].record.slice());
+                            const bytes = values[0].record.slice();
+                            var reader = V.Records.Reader.init(bytes);
                             var field: V.Records.Field = .{};
                             var index: usize = 0;
-                            while (index < target.len and reader.next(&field)) : (index += 1) target[index] = field.cell;
+                            // An anonymous record (a record function's row
+                            // under a column definition list) has the
+                            // listed shape: its fields convert to the
+                            // listed types.
+                            const anonymous = V.Records.typeOf(bytes) == 2249;
+                            if (anonymous and V.Records.count(bytes) != target.len) return error.TypeMismatch;
+                            while (index < target.len and reader.next(&field)) : (index += 1) {
+                                const from = types.typeOfData(field.data_type);
+                                const to = self.plan.tys[index];
+                                target[index] = if (anonymous and field.cell != .null_value and from != to)
+                                    try E.cast(field.cell, from, to, self.plan.typmods[index], self.query.session)
+                                else
+                                    field.cell;
+                            }
                         } else if (values[0] != .null_value) return error.TypeMismatch;
                     } else @memcpy(self.query.work.cells[at..][0..self.columns], values[0..self.columns]);
                     if (self.plan.ordinality) self.query.work.cells[at + self.columns] = .{ .integer = @as(i64, self.list.count) + 1 };

@@ -20173,7 +20173,7 @@ pub fn Binder(comptime config: types.Config) type {
                     // A domain or enum result too (its typmod and type;
                     // domain-routines lane).
                     const scalar_user = if (routineValueType(context, routine.return_oid, routine.return_typmod)) |typed| typed.scalarUser() else false;
-                    if (routine.retset or routine.out_count != 0 or call.c != none or compositeOid(context, routine.return_oid) or scalar_user) return bindRoutineFrom(context, id, item, routine, name);
+                    if (routine.retset or routine.out_count != 0 or call.c != none or compositeOid(context, routine.return_oid) or scalar_user or routine.return_oid == routine_catalog.record_oid) return bindRoutineFrom(context, id, item, routine, name);
                 }
             }
             const p = &plans.items[id];
@@ -20407,7 +20407,10 @@ pub fn Binder(comptime config: types.Config) type {
                 // The column definition list is the result row (an
                 // inlined body converted to it; bindInlineBody).
                 if (item.column_aliases == none or !context.node(item.column_aliases).boolean) return coldefsRequired(context, context.node(item.function).name);
-                if (context.node(item.function).c == none) return error.UnsupportedStatement;
+                // Not inlined (a volatile or polymorphic body): the routine
+                // hook gives one anonymous record per row, taken apart into
+                // the listed columns.
+                if (context.node(item.function).c == none) p.split_record = true;
                 var alias = item.column_aliases;
                 var column: usize = 0;
                 while (alias != none) : ({

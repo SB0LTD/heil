@@ -42980,7 +42980,7 @@ pub fn Database(comptime config: Config) type {
         /// column values, each converted by assignment to its field's type
         /// (a different column count is 42P13 / 42804).
         pub fn compositeOfColumns(self: *Self, oid: i32, cells: []const V.Cell, tys: []const types.Type) Error!V.Cell {
-            if (oid <= 0) return error.UnsupportedStatement;
+            if (oid <= 0) return anonymousRecordOf(cells, tys);
             const layout = value_module.compositeLayout(&self.session, @intCast(oid)) orelse return error.UndefinedObject;
             var fields: CO.CompositeFields = .{ .bytes = layout };
             var out: V.Text = .{};
@@ -42993,6 +42993,17 @@ pub fn Database(comptime config: Config) type {
                 try builder.append(types.dataTypeOf(typed.ty), typed.typmod, &value);
             }
             if (position != cells.len) return error.InvalidFunctionDefinition;
+            return .{ .record = out };
+        }
+
+        /// A SQL function returning an anonymous record (RETURNS record or
+        /// SETOF record): its final query's row, one field per column, of
+        /// the query's own column types (the caller's column definition
+        /// list takes it apart; ExecMakeTableFunctionResult).
+        fn anonymousRecordOf(cells: []const V.Cell, tys: []const types.Type) Error!V.Cell {
+            var out: V.Text = .{};
+            var builder = try V.Records.Builder.begin(&out, routine_catalog.record_oid);
+            for (cells, tys) |cell, ty| try builder.append(types.dataTypeOf(if (ty == .unknown) .text else ty), -1, &cell);
             return .{ .record = out };
         }
 
@@ -47246,7 +47257,7 @@ pub fn Database(comptime config: Config) type {
             if (!staged.done) return error.UnsupportedStatement;
             // A set of a composite type from one column per field (B11 wave
             // 6, records lane): each row becomes a record.
-            if (columns.len == 1 and columns[0].data_type == .record and columns[0].typmod > 0 and (staged.width != 1 or staged.tys[0] != .record))
+            if (columns.len == 1 and columns[0].data_type == .record and (staged.width != 1 or staged.tys[0] != .record))
                 return self.emitStagedRecords(&staged, sink, &columns[0]);
             if (staged.width != columns.len) return error.TypeMismatch;
             for (columns, staged.tys[0..staged.width], 0..) |column, from, position| {
@@ -47588,7 +47599,7 @@ pub fn Database(comptime config: Config) type {
             };
             var row: [config.columns]V.Cell = @splat(.null_value);
             // A composite result from one column per field (records lane).
-            if (capture.rows != 0 and columns.len == 1 and columns[0].data_type == .record and columns[0].typmod > 0 and (capture.count != 1 or capture.tys[0] != .record)) {
+            if (capture.rows != 0 and columns.len == 1 and columns[0].data_type == .record and (capture.count != 1 or capture.tys[0] != .record)) {
                 row[0] = self.compositeOfColumns(columns[0].typmod, capture.cells[0..capture.count], capture.tys[0..capture.count]) catch |err|
                     return if (err == error.InvalidFunctionDefinition) error.TypeMismatch else err;
                 return sink.call(sink.ptr, &row);
