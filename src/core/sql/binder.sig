@@ -13297,6 +13297,17 @@ pub fn Binder(comptime config: types.Config) type {
             return (if (at) |offset| builder.position(offset) else builder).raise();
         }
 
+        /// exprLocation through casts and operators (an OpExpr is located
+        /// at its leftmost argument when that comes first).
+        fn operandStart(context: *const Context, id: u16) ?usize {
+            if (id == none) return null;
+            const n = context.node(id);
+            return switch (n.kind) {
+                .cast, .binary => operandStart(context, n.a),
+                else => leftmostStart(context, id),
+            };
+        }
+
         fn leftmostStart(context: *const Context, id: u16) ?usize {
             if (id == none) return null;
             const n = context.node(id);
@@ -19808,7 +19819,7 @@ pub fn Binder(comptime config: types.Config) type {
             if (path_ty != .jsonpath and !value.stringType(path_ty)) {
                 // transformJsonValueExpr's 42804 at the path.
                 const builder = fail(context, error.TypeMismatch).message("JSON path expression must be of type jsonpath, not of type {s}", .{valueTypeName(context, path_ty, context.node(column.a).typmod)});
-                return (if (expressionStart(context, column.a)) |at| builder.position(at) else builder).raise();
+                return (if (expressionStart(context, column.a) orelse operandStart(context, column.a)) |at| builder.position(at) else builder).raise();
             }
             const spec = ast.JsonTableColumn.decode(column.integer);
             const B = ast.JsonTableColumn.Behavior;
