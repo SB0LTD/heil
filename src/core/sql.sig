@@ -12707,7 +12707,7 @@ pub fn Database(comptime config: Config) type {
                     .drop => {
                         const position = found orelse {
                             if (action.if_exists) {
-                                try self.notice(.notice).message("column \"{s}\" of relation \"{s}\" does not exist, skipping", .{ name.slice(), object.name.slice() }).send();
+                                self.notice(.notice).message("column \"{s}\" of relation \"{s}\" does not exist, skipping", .{ name.slice(), object.name.slice() }).send();
                                 continue;
                             }
                             return self.raiseWith(error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ name.slice(), object.name.slice() }).raise();

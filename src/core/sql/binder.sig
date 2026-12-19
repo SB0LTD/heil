@@ -24423,7 +24423,7 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     continue;
                 }
-                var value = true;
+                var enabled = true;
                 if (option.has_value) {
                     var known = false;
                     inline for (.{ "true", "on", "yes", "1", "t", "y" }) |word| if (types.keyword(text, word)) {
@@ -24431,7 +24431,7 @@ pub fn Binder(comptime config: types.Config) type {
                     };
                     inline for (.{ "false", "off", "no", "0", "f", "n" }) |word| if (types.keyword(text, word)) {
                         known = true;
-                        value = false;
+                        enabled = false;
                     };
                     if (!known and out.bad == 0) {
                         out.bad = 2;
@@ -24439,7 +24439,7 @@ pub fn Binder(comptime config: types.Config) type {
                         out.bad_value = option.value;
                     }
                 }
-                if (which == 2) out.barrier = value else out.invoker = value;
+                if (which == 2) out.barrier = enabled else out.invoker = enabled;
             }
             return out;
         }
