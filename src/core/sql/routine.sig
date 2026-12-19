@@ -4602,7 +4602,7 @@ pub fn Routines(comptime config: types.Config) type {
 
                 // ---- bound cursors ------------------------------------------
 
-                const CursorArg = struct { name: Name = .{}, ty: types.Type = .unknown, typmod: i32 = -1 };
+                const CursorArg = struct { name: Name = .{}, ty: types.Type = .unknown, typmod: i32 = -1, at: usize = 0 };
 
                 /// A bound cursor's declaration: `[NO] SCROLL CURSOR [(name
                 /// type, ...)] FOR | IS query ;`.
@@ -4630,10 +4630,11 @@ pub fn Routines(comptime config: types.Config) type {
                     if (try c.takeSymbol(.lparen)) {
                         while (true) {
                             if (spec.arg_count == spec.args.len) return error.ColumnCapacity;
+                            const arg_at = c.start();
                             const arg = try c.identifier();
                             const typed = try self.host.routineType(self.source, c.start());
                             c.* = try Cursor.init(self.source, typed.end);
-                            spec.args[spec.arg_count] = .{ .name = arg, .ty = typed.spec.ty, .typmod = typed.spec.typmod };
+                            spec.args[spec.arg_count] = .{ .name = arg, .ty = typed.spec.ty, .typmod = typed.spec.typmod, .at = arg_at };
                             spec.arg_count += 1;
                             if (!try c.takeSymbol(.comma)) break;
                         }
@@ -4664,6 +4665,8 @@ pub fn Routines(comptime config: types.Config) type {
                         // The query sees the arguments as variables.
                         const saved = self.frame.variables.count;
                         defer self.frame.variables.count = saved;
+                        // decl_cursor_arg's decl_varname: shadowed_variables.
+                        for (spec.args[0..spec.arg_count]) |arg| try self.shadowCheck(arg.name.slice(), arg.at);
                         for (spec.args[0..spec.arg_count]) |arg| _ = try self.frame.declare(arg.name.slice(), arg.ty, arg.typmod);
                         try self.host.routineCheckStatement(self.source[spec.query.start..spec.query.end]);
                     }
