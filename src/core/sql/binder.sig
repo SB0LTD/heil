@@ -10635,6 +10635,14 @@ pub fn Binder(comptime config: types.Config) type {
             return builder.raise();
         }
 
+        /// Where to look for a node's COLLATE keyword: its first token, in
+        /// the client's statement only (stored text is appended after it).
+        fn collateFrom(context: *const Context, id: u16) ?usize {
+            const start = frameStart(context, id) orelse return null;
+            if (context.stored_source_start != 0 and start >= context.stored_source_start) return null;
+            return start;
+        }
+
         fn collateKeyword(source: []const u8, from: usize) ?usize {
             return keywordAfter(source, from, "collate");
         }
@@ -10742,7 +10750,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A chain and its carries take the collation of a run (typeChain).
             if (n.kind == .function and (n.func == .chain or n.func == .chain_carry)) return;
             if (n.collate_clause) {
-                if (!collation.collatable(n.ty)) return notCollatable(context, n.ty, null);
+                if (!collation.collatable(n.ty)) return notCollatable(context, n.ty, collateFrom(context, id));
                 switch (n.collation_state) {
                     .pending => {
                         n.collation = try resolveCollationName(context, n.collation);
@@ -10765,7 +10773,11 @@ pub fn Binder(comptime config: types.Config) type {
                     if (node.collation_state == .explicit and into.state == .explicit and node.collation != into.oid) {
                         const first = collation.nameOfOid(into.oid);
                         const second = collation.nameOfOid(node.collation);
-                        if (first.len != 0 and second.len != 0) return fail(c, error.CollationMismatch).message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
+                        if (first.len != 0 and second.len != 0) {
+                            // At the second COLLATE clause (its location).
+                            const builder = if (collateFrom(c, child)) |start| (if (collateKeyword(c.source, start)) |at| failAt(c, error.CollationMismatch, at) else fail(c, error.CollationMismatch)) else fail(c, error.CollationMismatch);
+                            return builder.message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
+                        }
                     }
                     try into.add(node.collation, node.collation_state);
                 }
