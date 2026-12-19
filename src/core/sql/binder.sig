@@ -24742,7 +24742,12 @@ pub fn Binder(comptime config: types.Config) type {
                         return fail(context, error.InvalidTableDefinition).message("cannot drop column \"{s}\" because it is part of the partition key of relation \"{s}\"", .{ name.slice(), entry.name.slice() }).raise();
                     if (entry.parent != 0 and inheritedColumn(context, entry, position)) return fail(context, error.InvalidTableDefinition).message("cannot drop inherited column \"{s}\"", .{name.slice()}).raise();
                     if (!hasChildren(context, entry.oid)) continue;
-                    if (alter.only) return error.UnsupportedStatement;
+                    // ATExecDropColumn: ONLY on a partitioned table with
+                    // partitions (42P16); on an inheritance parent the
+                    // children keep the column as their own.
+                    if (alter.only and entry.relkind == 'p')
+                        return fail(context, error.InvalidTableDefinition).message("cannot drop column from only the partitioned table when partitions exist", .{})
+                            .hint("Do not specify the ONLY keyword.", .{}).raise();
                     out.family_type = true;
                 },
                 .add_column, .rename_column => {
@@ -24964,6 +24969,15 @@ pub fn Binder(comptime config: types.Config) type {
                     const name = toName(context, drop.name);
                     if (context.family_target != null) {
                         const at = alterColumn(out, name.slice()) orelse continue;
+                        // ONLY: a direct child keeps the column as locally
+                        // defined (attislocal); deeper members are untouched.
+                        if (alter.only) {
+                            var parents: [1 + S.more_parent_capacity]u32 = undefined;
+                            for (S.parentsOf(entry, &parents)) |oid| {
+                                if (oid == context.tables[found.slot].oid) out.columns[at].inherited = false;
+                            }
+                            continue;
+                        }
                         // Kept when local or also given by a parent outside
                         // the family the column leaves.
                         if (!out.columns[at].inherited or outsideParentHasColumn(context, entry, context.tables[found.slot].oid, name.slice())) continue;
