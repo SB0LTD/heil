@@ -13264,6 +13264,25 @@ pub fn Binder(comptime config: types.Config) type {
             }).hint("Cast the output of the non-recursive term to the correct type.", .{}).raise();
         }
 
+        /// analyzeCTE's collation rule: the union of the terms must keep the
+        /// non-recursive term's collation (42P21, at its column).
+        fn recursiveColumnCollation(context: *const Context, l: *const Plan, r: *const Plan, column: usize, name: []const u8) Error!void {
+            const left = branchCollation(context, l, column);
+            if (left.state != .implicit and left.state != .explicit) return;
+            var merged = left;
+            const right = branchCollation(context, r, column);
+            // Two explicit collations are the set operation's own error.
+            merged.add(right.oid, right.state) catch return;
+            if (merged.state != .implicit and merged.state != .explicit) return;
+            if (merged.oid == left.oid) return;
+            const first = collation.nameOfOid(left.oid);
+            const second = collation.nameOfOid(merged.oid);
+            if (first.len == 0 or second.len == 0) return error.CollationMismatch;
+            const located = if (leftmostStart(context, l.targets[column])) |offset| failAt(context, error.CollationMismatch, offset) else fail(context, error.CollationMismatch);
+            return located.message("recursive query \"{s}\" column {d} has collation \"{s}\" in non-recursive term but collation \"{s}\" overall", .{ name, column + 1, first, second })
+                .hint("Use the COLLATE clause to set the collation of the non-recursive term.", .{}).raise();
+        }
+
         /// The source offset of an expression's leftmost column (exprLocation
         /// of a column or a cast of one), if any.
         /// exprLocation of a subscript: a literal's or a column's start.
@@ -17560,6 +17579,7 @@ pub fn Binder(comptime config: types.Config) type {
                     const rt = r.tys[column];
                     const lt = p.tys[column];
                     if (plans.ctes[id].referenced) try recursiveColumnType(context, l, r, column, plans.ctes[id].name.slice());
+                    if (plans.ctes[id].referenced and rt == lt and collation.collatable(lt)) try recursiveColumnCollation(context, l, r, column, plans.ctes[id].name.slice());
                     if (rt == lt or (value.integral(rt) and value.integral(lt))) continue;
                     if (rt != .unknown and !value.castable(rt, lt, .implicit)) return error.TypeMismatch;
                     try castColumn(context, right, column, lt);
