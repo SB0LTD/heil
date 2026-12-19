@@ -9519,6 +9519,11 @@ pub fn Binder(comptime config: types.Config) type {
         /// SET STATISTICS / STORAGE / COMPRESSION (ddl-alter): PostgreSQL's
         /// checks; nothing is stored.
         fn checkColumnOption(context: *const Context, table: []const u8, columns: []const V.Column, option: anytype) Error!void {
+            // A column by number is an index's (ATExecSetStatistics, 0A000).
+            if (option.option == .index_statistics) {
+                _ = try indexColumnNumber(context, option.column);
+                return fail(context, error.UnsupportedStatement).message("cannot refer to non-index column by number", .{}).raise();
+            }
             const wanted = toName(context, option.column);
             for (columns) |*column| {
                 if (!types.same(column.name.slice(), wanted.slice())) continue;
@@ -9528,7 +9533,7 @@ pub fn Binder(comptime config: types.Config) type {
                     .statistics => if (option.value < -1) return error.InvalidParameterValue,
                     // Fixed-length types "can only have storage PLAIN" (42804).
                     .storage_external, .storage_extended, .storage_main => if (!varlenaColumn(column.data_type)) return error.TypeMismatch,
-                    .storage_plain, .storage_default, .compression_pglz, .compression_lz4, .compression_default => {},
+                    .storage_plain, .storage_default, .compression_pglz, .compression_lz4, .compression_default, .index_statistics => {},
                 }
                 return;
             }
@@ -24362,6 +24367,39 @@ pub fn Binder(comptime config: types.Config) type {
             return null;
         }
 
+        /// ALTER INDEX ... ALTER [COLUMN] n SET STATISTICS (gram.y's
+        /// range check, then ATExecSetStatistics): only an expression
+        /// column takes a target, which this engine does not store.
+        fn bindIndexStatistics(context: *const Context, namespace: u32, name: []const u8, option: anytype, bound: *Bound) Error!bool {
+            const number = try indexColumnNumber(context, option.column);
+            const at = secondaryIndexNamed(context, namespace, name) orelse return false;
+            if (option.value < -1) return fail(context, error.InvalidParameterValue).message("statistics target {d} is too low", .{option.value}).raise();
+            const entry = &context.tables[at.slot];
+            const index = &entry.indexes[at.position];
+            const position: usize = @intCast(number - 1);
+            if (position >= @as(usize, index.key_count) + index.include_count)
+                return fail(context, error.ColumnNotFound).message("column number {d} of relation \"{s}\" does not exist", .{ number, name }).raise();
+            if (position >= index.key_count) {
+                const column = index.includes[position - index.key_count];
+                return fail(context, error.UnsupportedStatement).message("cannot alter statistics on included column \"{s}\" of index \"{s}\"", .{ entry.columns[column].name.slice(), name }).raise();
+            }
+            const key = index.keys[position];
+            if (key != S.expression_key)
+                return fail(context, error.UnsupportedStatement).message("cannot alter statistics on non-expression column \"{s}\" of index \"{s}\"", .{ entry.columns[key].name.slice(), name })
+                    .hint("Alter statistics on table column instead.", .{}).raise();
+            bound.* = .{ .noop = .alter_table };
+            return true;
+        }
+
+        /// gram.y's ALTER [COLUMN] Iconst: 1 to 32767 (22023, at the number).
+        fn indexColumnNumber(context: *const Context, ident: ast.Ident) Error!i64 {
+            const text = ident.span.slice(context.source);
+            const number = std.fmt.parseInt(i64, text, 10) catch std.math.maxInt(i64);
+            if (number <= 0 or number > 32767)
+                return failAt(context, error.InvalidParameterValue, ident.span.start).message("column number must be in range from 1 to {d}", .{@as(i64, 32767)}).raise();
+            return number;
+        }
+
         /// ALTER INDEX parent ATTACH PARTITION child (round 7, ddl lane;
         /// ATExecAttachPartitionIdx): both indexes are resolved here, the
         /// engine checks and records the attachment. An ALTER TABLE naming
@@ -24452,6 +24490,9 @@ pub fn Binder(comptime config: types.Config) type {
                 if (alter.actions.len == 1 and context.family_target == null) switch (context.pool.actionsOf(alter.actions)[0]) {
                     .rename_table => |ident| if (try bindIndexRename(context, namespace, wanted.slice(), toName(context, ident), bound)) return,
                     .attach_partition => |attach| if (try bindIndexAttach(context, alter, namespace, wanted.slice(), attach.table, bound)) return,
+                    .column_option => |*option| if (option.option == .index_statistics) {
+                        if (try bindIndexStatistics(context, namespace, wanted.slice(), option, bound)) return;
+                    },
                     .detach_partition => if (secondaryIndexNamed(context, namespace, wanted.slice())) |at| {
                         return fail(context, error.WrongObjectType).message("ALTER action DETACH PARTITION cannot be performed on relation \"{s}\"", .{wanted.slice()})
                             .detail("This operation is not supported for {s}.", .{if (context.tables[at.slot].relkind == 'p') "partitioned indexes" else "indexes"}).raise();

@@ -21887,6 +21887,18 @@ pub fn Database(comptime config: Config) type {
             }
         }
 
+        /// ALTER INDEX ... RENAME TO (RangeVarCallbackForAlterRelation):
+        /// "must be owner of index" names the index the statement renames.
+        fn needRenamedIndexOwner(self: *const Self, alter: anytype, snap: Snapshot) Error!void {
+            const table = &self.tables[alter.table];
+            if (alter.extras.index_count != table.index_count) return;
+            if (self.catalog_objects.ownsTable(self.session.role, table.oid, snap)) return;
+            for (table.indexes[0..table.index_count], alter.extras.indexes[0..alter.extras.index_count]) |*index, *other| {
+                if (index.oid != 0 and index.oid == other.oid and !std.mem.eql(u8, index.name.slice(), other.name.slice()))
+                    return self.denied("must be owner of index {s}", .{index.name.slice()});
+            }
+        }
+
         fn needOwner(self: *const Self, table_slot: usize, snap: Snapshot) Error!void {
             if (!self.catalog_objects.ownsTable(self.session.role, self.tables[table_slot].oid, snap)) {
                 const table = &self.tables[table_slot];
@@ -22074,6 +22086,7 @@ pub fn Database(comptime config: Config) type {
                 .drop_relation => |*drop| try self.needOwner(drop.slot, snap),
                 .alter_table => |alter| {
                     if (alter.command == .drop_index) try self.needIndexOwner(alter, snap);
+                    if (alter.command == .alter_table) try self.needRenamedIndexOwner(alter, snap);
                     try self.needOwner(alter.table, snap);
                     const table = &self.tables[alter.table];
                     // A new composite column, or one changing type, needs
