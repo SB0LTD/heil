@@ -25360,7 +25360,12 @@ pub fn Database(comptime config: Config) type {
             seq.creator = slot;
             tx.push(.{ .kind = .drop_sequence, .table = @intCast(index) }) catch unreachable;
             var changes: [K.max_changes]K.Change = undefined;
-            const count = self.catalog.dropSequence(index, snap, tx.ref(slot), snap.cid, 0, &changes);
+            // The rows are marked as this transaction sees them now: a
+            // sequence created earlier in the same statement (ALTER TABLE
+            // ... ADD GENERATED ..., DROP IDENTITY) has rows the statement
+            // snapshot does not see, and a slot freed with live rows could
+            // never take another sequence.
+            const count = self.catalog.dropSequence(index, self.ownWritesSnapshot(slot, snap), tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
             try self.dropObjectsOf(slot, seq.oid, snap);
         }
@@ -25462,7 +25467,12 @@ pub fn Database(comptime config: Config) type {
             seq.creator = slot;
             tx.push(.{ .kind = .alter_sequence, .table = @intCast(fresh_slot), .old = @intCast(index) }) catch unreachable;
             var changes: [K.max_changes]K.Change = undefined;
-            var count = self.catalog.dropSequence(index, snap, tx.ref(slot), snap.cid, 0, &changes);
+            // The old slot's rows as this transaction sees them now: an
+            // identity sequence created by this same statement (ALTER TABLE
+            // ... ADD GENERATED ..., SET INCREMENT) is invisible to the
+            // statement snapshot, and its rows left live would keep the
+            // slot from every later sequence once the slot is reclaimed.
+            var count = self.catalog.dropSequence(index, self.ownWritesSnapshot(slot, snap), tx.ref(slot), snap.cid, 0, &changes);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_delete, .table = @intFromEnum(change.relation), .old = change.version }) catch unreachable;
             count = self.catalog.createSequence(fresh_slot, copy, tx.ref(slot), snap.cid, 0, self.horizon(), &changes) catch |err| return self.sequenceCatalogFull(err);
             for (changes[0..count]) |change| tx.push(.{ .kind = .catalog_insert, .table = @intFromEnum(change.relation), .new = change.version }) catch unreachable;
