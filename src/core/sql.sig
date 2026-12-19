@@ -8083,12 +8083,16 @@ pub fn Database(comptime config: Config) type {
                     if (options.analyze) observation = try X.observeQuery(self.tables[0..], source, self.workspace.pool(),
                         &self.workspace.plans, root, snap, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
-                // EXPLAIN of INSERT / UPDATE / DELETE / MERGE without ANALYZE
-                // plans the statement (bound and checked above) and runs
-                // nothing; the target's RowExclusiveLock as PostgreSQL takes.
+                // EXPLAIN of INSERT / UPDATE / DELETE / MERGE plans the
+                // statement (bound and checked above) under the target's
+                // RowExclusiveLock; ANALYZE runs it as PostgreSQL does (its
+                // rows change, its triggers fire) and reports the rows it
+                // processed.
                 .insert, .update, .delete, .merge => {
-                    if (options.analyze) return error.UnsupportedStatement;
-                    try self.lockTable(slot, dmlExplainTable(bound), .row_exclusive);
+                    if (options.analyze) {
+                        try self.runBoundMutation(slot, source, @constCast(bound), snap, result);
+                        observation.rows = self.outcome.affected;
+                    } else try self.lockTable(slot, dmlExplainTable(bound), .row_exclusive);
                 },
                 else => return error.UnsupportedStatement,
             }
