@@ -39609,6 +39609,17 @@ pub fn Database(comptime config: Config) type {
         /// routineEvaluate that also reports the expression's type (EXECUTE
         /// ... USING, B11 wave 5).
         pub fn routineEvaluateTyped(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
+            return self.routineEvaluateAs(frame, source, start, end, goal, ty, false);
+        }
+
+        /// RAISE's arguments: as routineEvaluateTyped, but a reg-typed
+        /// value (`TG_RELID::regclass`) is its output function's text, the
+        /// object's name, as exec_stmt_raise prints each argument.
+        pub fn routineEvaluateOutput(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, ty: *types.Type) Error!V.Cell {
+            return self.routineEvaluateAs(frame, source, start, end, null, ty, true);
+        }
+
+        fn routineEvaluateAs(self: *Self, frame: *R.Frame, source: []const u8, start: usize, end: usize, goal: ?*const V.Column, ty: ?*types.Type, output: bool) Error!V.Cell {
             const pool = self.workspace.pool();
             const mark = poolMark(pool);
             defer poolRestore(pool, mark);
@@ -39631,7 +39642,7 @@ pub fn Database(comptime config: Config) type {
                 poolRestore(pool, mark);
                 return self.routineQueryValue(frame, source[start..end], goal, ty);
             }
-            return self.routineValue(frame, source, id, mark.len, goal, ty);
+            return self.routineValueAs(frame, source, id, mark.len, goal, ty, output);
         }
 
         /// `SELECT expr` as a statement of the routine: its one value,
@@ -39665,6 +39676,10 @@ pub fn Database(comptime config: Config) type {
         }
 
         fn routineValue(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type) Error!V.Cell {
+            return self.routineValueAs(frame, source, id, low, goal, ty, false);
+        }
+
+        fn routineValueAs(self: *Self, frame: *R.Frame, source: []const u8, id: u16, low: usize, goal: ?*const V.Column, ty: ?*types.Type, output: bool) Error!V.Cell {
             // A volatile routine's expression sees every earlier change of
             // its transaction (PostgreSQL: CommandCounterIncrement and a new
             // snapshot per evaluation); STABLE / IMMUTABLE keep the caller's.
@@ -39676,7 +39691,16 @@ pub fn Database(comptime config: Config) type {
             var context = self.bindContext(source, .standard, self.routine_snap);
             context.plans = null;
             context.variables = &frame.variables;
-            const bound = try B.bindRoutineExpression(&context, id, goal);
+            var bound = try B.bindRoutineExpression(&context, id, goal);
+            if (output) {
+                const pool = self.workspace.pool();
+                const reg = pool.nodes[bound].reg;
+                if (pool.nodes[bound].ty == .oid and reg != .none) {
+                    const out_id = try pool.add(.{ .kind = .function, .func = ast.regOutFunc(reg), .integer = @intFromEnum(reg), .b = bound, .ty = .text, .typmod = -1 });
+                    try pool.raise(out_id, bound);
+                    bound = out_id;
+                }
+            }
             if (ty) |out| out.* = self.workspace.pool().nodes[bound].ty;
             var ctx = self.evalContext(source);
             ctx.frame = frame.evalFrame();
