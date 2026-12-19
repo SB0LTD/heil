@@ -5635,7 +5635,8 @@ pub fn Binder(comptime config: types.Config) type {
                 },
                 .regr_count => .int8,
                 .corr, .covar_pop, .covar_samp, .regr_sxx, .regr_syy, .regr_sxy, .regr_avgx, .regr_avgy, .regr_slope, .regr_intercept, .regr_r2 => .float8,
-                .bit_and, .bit_or, .bit_xor => if (value.integral(arg_ty)) arg_ty else return error.UndefinedFunction,
+                // bit_and(bit) / bit_or(varbit) ...: bitand over bit strings.
+                .bit_and, .bit_or, .bit_xor => if (value.integral(arg_ty) or arg_ty == .bit or arg_ty == .varbit) arg_ty else return error.UndefinedFunction,
                 // Collection / ordered-set aggregates type elsewhere; as
                 // window functions they are not provided (0A000).
                 .array_agg, .string_agg, .json_agg, .jsonb_agg, .json_object_agg, .jsonb_object_agg,

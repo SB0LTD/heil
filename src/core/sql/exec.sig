@@ -14931,7 +14931,23 @@ pub fn Exec(comptime config: types.Config) type {
                     },
                     .bool_and => acc.flag = (acc.flag orelse true) and input.boolean,
                     .bool_or => acc.flag = (acc.flag orelse false) or input.boolean,
-                    .bit_and, .bit_or, .bit_xor => {
+                    // Bit strings (bit_and(bit)): bitand / bitor / bitxor,
+                    // 22026 for strings of different sizes.
+                    .bit_and, .bit_or, .bit_xor => if (input.* == .bits) {
+                        if (acc.flag == null) {
+                            acc.value = input.*;
+                            acc.flag = true;
+                        } else {
+                            const into = &acc.value.bits;
+                            if (into.len != input.bits.len) return error.StringDataLengthMismatch;
+                            const used = (into.len + 7) / 8;
+                            for (into.bytes[0..used], input.bits.bytes[0..used]) |*x, y| x.* = switch (agg.kind) {
+                                .bit_and => x.* & y,
+                                .bit_or => x.* | y,
+                                else => x.* ^ y,
+                            };
+                        }
+                    } else {
                         if (acc.flag == null) {
                             acc.integer = input.integer;
                             acc.flag = true;
@@ -15037,7 +15053,7 @@ pub fn Exec(comptime config: types.Config) type {
                 switch (agg.kind) {
                     .count, .count_star, .regr_count => return .{ .integer = acc.count },
                     .bool_and, .bool_or => return if (acc.flag) |flag| .{ .boolean = flag } else .null_value,
-                    .bit_and, .bit_or, .bit_xor => return if (acc.flag != null) .{ .integer = acc.integer } else .null_value,
+                    .bit_and, .bit_or, .bit_xor => return if (acc.flag == null) .null_value else if (acc.value == .bits) acc.value else .{ .integer = acc.integer },
                     .stddev_pop, .stddev_samp, .var_pop, .var_samp => {
                         const kind: aggregate_stats.Variance = switch (agg.kind) {
                             .stddev_pop => .stddev_pop,
