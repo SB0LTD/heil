@@ -413,6 +413,15 @@ pub fn Parser(comptime config: types.Config) type {
                 if (!try self.takeWord("FOR")) return error.Syntax;
                 if (!(self.isWord("SELECT") or self.isWord("WITH") or self.isWord("VALUES") or self.isWord("TABLE"))) return error.Syntax;
             }
+            // EXPLAIN EXECUTE name [(args)] (ExplainExecuteQuery): the
+            // prepared query's plan, its parameters the arguments' values.
+            if (self.rawWord("execute")) {
+                if (explain.json) return error.UnsupportedStatement;
+                try self.statementInto(&dest.command);
+                if (!(dest.command == .session and dest.command.session == .execute)) return error.UnsupportedStatement;
+                dest.explain = explain;
+                return;
+            }
             if (!self.queryWord() and !(self.isSymbol(.lparen) and try self.parenthesizedQuery(false))) return error.UnsupportedStatement;
             try self.statementInto(&dest.command);
             const root = switch (dest.command) {

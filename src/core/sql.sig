@@ -6685,6 +6685,7 @@ pub fn Database(comptime config: Config) type {
             }
             try self.session.checkpoint();
             if (explain != null and self.dialect != .postgres) return error.UnsupportedStatement;
+            if (explain) |options| if (parsed.* == .session and parsed.session == .execute) return self.explainPrepared(slot, original, &parsed.session.execute, snap, result, mode, options);
             switch (parsed.*) {
                 .control => |command| return self.runControl(slot, original, command, snap, result),
                 .session => |*command| return self.runSession(slot, original, command, snap, result, mode),
@@ -39253,6 +39254,33 @@ pub fn Database(comptime config: Config) type {
             }
             self.body(slot, text, &inner, snap, result, .{ .mode = mode }) catch |err| {
                 // A position into the prepared text is not one into EXECUTE.
+                self.messages.position = 0;
+                return err;
+            };
+        }
+
+        /// EXPLAIN EXECUTE (ExplainExecuteQuery): the prepared query is
+        /// explained (with ANALYZE, run) as EXPLAIN of its text would be,
+        /// its parameters the arguments' values. EXPLAIN of anything but a
+        /// query is not supported here, as at the top level.
+        fn explainPrepared(self: *Self, slot: u16, source: []const u8, command: anytype, snap: Snapshot, result: *Result, mode: ParseMode, options: P.Explain) Error!void {
+            const state = self.sessionState();
+            var params: B.Parameters = .{};
+            const prepared = try self.preparedArguments(source, command.name, command.args, command.count, snap, mode, &params);
+            const text = state.preparedSource(prepared);
+            var inner: A.Statement = undefined;
+            try P.parseInto(text, self.workspace.pool(), .{ .mode = mode, .dialect = self.dialect }, &inner);
+            switch (inner) {
+                .select, .query => {},
+                else => return error.UnsupportedStatement,
+            }
+            self.active_params = &params;
+            self.session.params = @ptrCast(&self.param_values);
+            defer {
+                self.active_params = null;
+                self.session.params = null;
+            }
+            self.body(slot, text, &inner, snap, result, .{ .mode = mode, .explain = options }) catch |err| {
                 self.messages.position = 0;
                 return err;
             };
