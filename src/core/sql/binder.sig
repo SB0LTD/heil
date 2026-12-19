@@ -9523,7 +9523,7 @@ pub fn Binder(comptime config: types.Config) type {
             // A target itself named excluded (no alias) makes the name
             // `excluded` ambiguous (scanNameSpaceForRefname, 42P09).
             if (table_alias == null and types.same(entry.name.slice(), "excluded")) {
-                for (context.pool.assignmentsOf(conflict.assignments)) |*assignment| try excludedReference(context, assignment.value);
+                for (context.pool.assignmentsOf(conflict.assignments)) |*item| try excludedReference(context, item.value);
                 try excludedReference(context, conflict.where);
             }
             scope.rels[1] = .{ .table = index, .name = literalName("excluded"), .privilege_exempt = true };
