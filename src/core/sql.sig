@@ -6719,8 +6719,8 @@ pub fn Database(comptime config: Config) type {
             // (under their stronger lock) and, as PostgreSQL, never run
             // inside a transaction block (25001).
             switch (parsed.*) {
-                .create_index => |*create| if (create.concurrently and !self.statement_outside_block) return error.ActiveSqlTransaction,
-                .drop_index => |*drop| if (drop.concurrently and !self.statement_outside_block) return error.ActiveSqlTransaction,
+                .create_index => |*create| if (create.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("CREATE INDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise(),
+                .drop_index => |*drop| if (drop.concurrently and !self.statement_outside_block) return self.raiseWith(error.ActiveSqlTransaction).message("DROP INDEX CONCURRENTLY cannot run inside a transaction block", .{}).raise(),
                 else => {},
             }
             var statement_copy: A.Statement = undefined;
