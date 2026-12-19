@@ -14006,11 +14006,15 @@ pub fn Database(comptime config: Config) type {
             try self.dropObjectsOf(slot, own_oid, snap);
         }
 
-        /// getObjectDescription of a user operator: `operator name(left,right)`.
+        /// getObjectDescription of a user operator: `operator name(left,right)`,
+        /// the name schema-qualified when its schema is not on the search
+        /// path (format_operator).
         fn operatorDescription(self: *const Self, o: *const O.Object, out: []u8) []const u8 {
             var writer: std.Io.Writer = .fixed(out);
             var buffer: [type_text_bytes]u8 = undefined;
-            writer.print("operator {s}(", .{o.name.slice()}) catch {};
+            writer.writeAll("operator ") catch {};
+            if (!self.namespaceOnPath(o.target)) writer.print("{s}.", .{self.namespaceName(o.target)}) catch {};
+            writer.print("{s}(", .{o.name.slice()}) catch {};
             writer.writeAll(if (o.grantee == 0) "NONE" else self.aggregateTypeName(o.grantee, &buffer)) catch {};
             writer.print(",{s})", .{self.aggregateTypeName(@bitCast(o.sub), &buffer)}) catch {};
             return out[0..writer.end];
@@ -14043,6 +14047,8 @@ pub fn Database(comptime config: Config) type {
             const found = (try self.operatorWithArgs(&alter.signature, false, latest)).?;
             var name_buffer: [2 * config.name_bytes + 2]u8 = undefined;
             const index = found.index orelse {
+                // AlterOperator parses the options before its owner check.
+                if (alter.action == .options) try self.alterOperatorBadOption(alter);
                 if (!self.privilegedRole(snap)) return self.denied("must be owner of operator {s}", .{operatorNameText(&alter.signature.op, &name_buffer)});
                 return error.UnsupportedStatement;
             };
@@ -14084,11 +14090,14 @@ pub fn Database(comptime config: Config) type {
 
         /// AlterOperator: SET (RESTRICT, JOIN, COMMUTATOR, NEGATOR, MERGES,
         /// HASHES).
+        fn alterOperatorBadOption(self: *Self, alter: *const R.AlterOperator) Error!void {
+            if (alter.bad.len == 0) return;
+            if (alter.bad_fixed) return self.raiseWith(error.Syntax).message("operator attribute \"{s}\" cannot be changed", .{alter.bad.slice()}).raise();
+            return self.raiseWith(error.Syntax).message("operator attribute \"{s}\" not recognized", .{alter.bad.slice()}).raise();
+        }
+
         fn alterOperatorOptions(self: *Self, slot: u16, index: usize, alter: *const R.AlterOperator, latest: Snapshot, snap: Snapshot) Error!void {
-            if (alter.bad.len != 0) {
-                if (alter.bad_fixed) return self.raiseWith(error.Syntax).message("operator attribute \"{s}\" cannot be changed", .{alter.bad.slice()}).raise();
-                return self.raiseWith(error.Syntax).message("operator attribute \"{s}\" not recognized", .{alter.bad.slice()}).raise();
-            }
+            try self.alterOperatorBadOption(alter);
             const current = self.catalog_objects.items[index];
             const name = current.name.slice();
             const left = current.grantee;
@@ -23459,6 +23468,11 @@ pub fn Database(comptime config: Config) type {
                     writer.add("role ");
                     writer.add(self.catalog_objects.roleName(oid, snap) orelse return null);
                 },
+                CO.class_operator => {
+                    const index = self.catalog_objects.byOid(.operator, oid, snap) orelse return null;
+                    var described: [3 * config.name_bytes + 2 * type_text_bytes]u8 = undefined;
+                    writer.add(self.operatorDescription(&self.catalog_objects.items[index], &described));
+                },
                 CO.class_large_object => {
                     // getObjectDescription(missing_ok): NULL for none.
                     const key: O.Object = .{ .kind = .large_object, .target = oid };
@@ -25846,11 +25860,18 @@ pub fn Database(comptime config: Config) type {
                 if (!strict) return null;
                 return self.raiseWith(error.ProgramLimitExceeded).message("too many arguments", .{}).hint("Provide two argument types for operator.", .{}).state("54023").raise();
             }
-            if (name.schema == null or types.same(name.schema.?.slice(), "pg_catalog")) {
-                for (operator_catalog.operators) |op| {
-                    if (std.mem.eql(u8, op.name, name.name.slice()) and op.left == args[0] and op.right == args[1]) return op.oid;
-                }
+            // OpernameGetOprid: pg_catalog's, then the named schema or the
+            // search path (user operators; shells too).
+            var op_name: R.OperatorName = .{ .name = name.name };
+            if (name.schema) |schema| {
+                op_name.has_schema = true;
+                op_name.schema = schema;
             }
+            const found = self.operatorLookup(&op_name, args[0], args[1], self.seq_snap) catch |err| {
+                if (!strict and err == error.UndefinedSchema) return null;
+                return err;
+            };
+            if (found) |target| return target.oid;
             if (!strict) return null;
             return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{text}).raise();
         }
@@ -27611,7 +27632,31 @@ pub fn Database(comptime config: Config) type {
                     if (index != 0) try dependencyRow(sink, constraint_class, item.oid, relation, index, 0, 'n');
                 }
             }
+            // makeOperatorDependencies: the namespace, the argument and
+            // result types and the functions, except pinned (built-in)
+            // objects; commutator and negator are not dependencies.
+            for (&self.catalog_objects.items) |*object| {
+                if (object.kind != .operator or !O.visible(object, snapshot)) continue;
+                const info = operatorInfo(object);
+                const operator_class = CO.class_operator;
+                if (object.target == catalog_module.public_namespace or object.target >= first_unpinned_oid)
+                    try dependencyRow(sink, operator_class, object.oid, namespace, object.target, 0, 'n');
+                // eliminate_duplicate_dependencies: one row per object.
+                const type_oids = [_]u32{ object.grantee, @bitCast(object.sub), object.flags };
+                for (type_oids, 0..) |type_oid, at| {
+                    if (type_oid < first_unpinned_oid or std.mem.indexOfScalar(u32, type_oids[0..at], type_oid) != null) continue;
+                    try dependencyRow(sink, operator_class, object.oid, CO.class_type, type_oid, 0, 'n');
+                }
+                const functions = [_]u32{ info.code, info.restrict, info.join };
+                for (functions, 0..) |function, at| {
+                    if (function < first_unpinned_oid or std.mem.indexOfScalar(u32, functions[0..at], function) != null) continue;
+                    try dependencyRow(sink, operator_class, object.oid, CO.class_proc, function, 0, 'n');
+                }
+            }
         }
+
+        /// FirstUnpinnedObjectId: objects below it are pinned (no pg_depend rows).
+        const first_unpinned_oid: u32 = 12000;
 
         fn sequenceRows(ptr: *anyopaque, slot: usize, sink: *X.RowSink) Error!void {
             const self: *const Self = @ptrCast(@alignCast(ptr));
