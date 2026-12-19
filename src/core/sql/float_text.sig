@@ -183,12 +183,12 @@ fn onMidpoint(comptime T: type, value: T, digits: []const u8, exponent: i32) boo
     const upper: u128 = 2 * @as(u128, significand) + 1;
     if (twos == binary - 1 and odd == upper) return true;
     if (fraction == 0 and biased > 1) {
-        const lower: u128 = 4 * @as(u128, significand) - 1;
-        return twos == binary - 2 and odd == lower;
+        const below: u128 = 4 * @as(u128, significand) - 1;
+        return twos == binary - 2 and odd == below;
     }
     if (significand == 0) return false;
-    const lower: u128 = 2 * @as(u128, significand) - 1;
-    return twos == binary - 1 and odd == lower;
+    const below: u128 = 2 * @as(u128, significand) - 1;
+    return twos == binary - 1 and odd == below;
 }
 
 fn readsBack(comptime T: type, value: T, digits: []const u8, exponent: i32) bool {

@@ -25870,7 +25870,7 @@ pub fn Database(comptime config: Config) type {
                 if (!strict and err == error.UndefinedSchema) return null;
                 return err;
             };
-            if (found) |target| return target.oid;
+            if (found) |operator| return operator.oid;
             if (!strict) return null;
             return self.raiseWith(error.UndefinedFunction).message("operator does not exist: {s}", .{text}).raise();
         }
@@ -27735,11 +27735,6 @@ pub fn Database(comptime config: Config) type {
             if (try self.fixedSchemaViewRows(session_values, snapshot, view, sink)) return;
             var relations: [K.relation_rows]K.Found = undefined;
             const count = self.catalog.visibleRelations(snapshot, &relations);
-            // The system catalogs' own pg_class rows (bootstrap OIDs).
-            if (view == .pg_class) for (catalog_module.bootstrap_relations) |relation| {
-                if (relation.view == .pg_database and self.catalog.databases == null) continue;
-                try classRow(sink, relation.oid, @tagName(relation.view), catalog_module.catalog_namespace, 'r', catalog_module.viewColumns(relation.view).len, .{});
-            };
             if (view == .pg_class or view == .pg_attribute) try self.compositeCatalogRows(view, snapshot, sink);
             switch (view) {
                 .pg_depend => return self.dependencyRows(session_values, snapshot, pool, relations[0..count], sink),
