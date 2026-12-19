@@ -10775,7 +10775,7 @@ pub fn Binder(comptime config: types.Config) type {
                         const second = collation.nameOfOid(node.collation);
                         if (first.len != 0 and second.len != 0) {
                             // At the second COLLATE clause (its location).
-                            const builder = if (collateFrom(c, child)) |start| (if (collateKeyword(c.source, start)) |at| failAt(c, error.CollationMismatch, at) else fail(c, error.CollationMismatch)) else fail(c, error.CollationMismatch);
+                            const builder = if (if (node.collate_clause) collateFrom(c, child) else null) |start| (if (collateKeyword(c.source, start)) |at| failAt(c, error.CollationMismatch, at) else fail(c, error.CollationMismatch)) else fail(c, error.CollationMismatch);
                             return builder.message("collation mismatch between explicit collations \"{s}\" and \"{s}\"", .{ first, second }).raise();
                         }
                     }
