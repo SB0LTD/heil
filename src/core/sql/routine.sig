@@ -2876,6 +2876,10 @@ pub fn Routines(comptime config: types.Config) type {
             /// No statement runs (err_stmt NULL: the end of the body was
             /// reached); the context names the function only.
             outside: bool = false,
+            /// The RETURN value is being cast to the function's result type
+            /// (err_stmt NULL, err_text "while casting return value to
+            /// function's return type").
+            casting: bool = false,
             /// The expression being evaluated (an assignment's text runs
             /// from its target).
             expr_start: usize = 0,
@@ -4187,7 +4191,11 @@ pub fn Routines(comptime config: types.Config) type {
                     self.noteExpression(span, false);
                     var from: types.Type = .unknown;
                     const value = try self.host.routineEvaluateTyped(self.frame, self.source, span.start, span.end, null, &from);
-                    return self.ownLong(try D.storeValue(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession()));
+                    // plpgsql_exec_function casts the result after the body.
+                    self.current.casting = true;
+                    const stored = try D.storeValue(column, try self.castValue(value, from, to, column.typmod), self.host.routineSession());
+                    self.current.casting = false;
+                    return self.ownLong(stored);
                 }
 
                 fn assignment(self: *Self, mode: Mode) Error!Signal {

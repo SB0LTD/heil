@@ -43104,6 +43104,10 @@ pub fn Database(comptime config: Config) type {
                         writer.add("PL/pgSQL function ");
                         if (item.routine) |routine| self.writeRoutineSignature(&writer, routine) else writer.add("inline_code_block");
                         const current = item.current.?;
+                        if (current.casting) {
+                            writer.add(" while casting return value to function's return type");
+                            continue;
+                        }
                         if (current.outside) continue;
                         writer.add(" line ");
                         var line: usize = 1;
