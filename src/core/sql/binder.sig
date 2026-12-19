@@ -23990,11 +23990,17 @@ pub fn Binder(comptime config: types.Config) type {
         /// again over the rewritten rows; views using it are 0A000 (engine).
         fn bindAlterType(context: *const Context, entry: *const S.Table, index: usize, out: *AlterTable, change: anytype, alter: *const Ast.AlterTable) Error!void {
             if (context.dialect != .postgres) return error.UnsupportedStatement;
-            const position = alterColumn(out, toName(context, change.column).slice()) orelse return error.ColumnNotFound;
+            const wanted = toName(context, change.column);
+            // ATPrepAlterColumnType: a system column is 0A000 (at the
+            // column), any other missing one 42703.
+            const position = alterColumn(out, wanted.slice()) orelse {
+                if (systemColumnName(wanted.slice())) return failAt(context, error.UnsupportedStatement, identStart(change.column)).message("cannot alter system column \"{s}\"", .{wanted.slice()}).raise();
+                return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ wanted.slice(), out.name.slice() }).raise();
+            };
             const origin = out.sources[position];
             // A column added by this statement: PostgreSQL resolves ALTER
             // TYPE before ADD COLUMN runs, so it does not exist yet (42703).
-            if (origin == S.added_column) return error.ColumnNotFound;
+            if (origin == S.added_column) return fail(context, error.ColumnNotFound).message("column \"{s}\" of relation \"{s}\" does not exist", .{ wanted.slice(), out.name.slice() }).raise();
             // "cannot alter type of column twice" (0A000).
             if (out.rewrites[position] != none) return error.UnsupportedStatement;
             // Inheritance (wave 6 planner): "cannot alter inherited column"
@@ -24080,7 +24086,7 @@ pub fn Binder(comptime config: types.Config) type {
             // statement for each); ONLY is "type of inherited column must be
             // changed in child tables too" (42P16).
             if (context.family_target == null and hasChildren(context, entry.oid)) {
-                if (alter.only) return error.InvalidTableDefinition;
+                if (alter.only) return fail(context, error.InvalidTableDefinition).message("type of inherited column \"{s}\" must be changed in child tables too", .{column_name}).raise();
                 for (context.pool.actionsOf(alter.actions)) |*action| if (action.* != .alter_type and action.* != .add_column and action.* != .rename_column) return error.UnsupportedStatement;
                 out.family_type = true;
             }
@@ -24108,7 +24114,8 @@ pub fn Binder(comptime config: types.Config) type {
                     // "foreign key constraint cannot be implemented" (42804).
                     const parent_index = if (constraint.ref_oid == entry.oid) index else (visibleOid(context, constraint.ref_oid) orelse continue);
                     const parent_column = if (constraint.ref_oid == entry.oid) out.columns[referenced] else context.tables[parent_index].columns[referenced];
-                    if (V.cellTag(parent_column.data_type) != V.cellTag(target.data_type)) return error.TypeMismatch;
+                    if (V.cellTag(parent_column.data_type) != V.cellTag(target.data_type))
+                        return foreignKeyTypes(context, constraint.name.slice(), target.name.slice(), parent_column.name.slice(), target.data_type, parent_column.data_type);
                 };
                 if (uses and !constraint.not_enforced and !constraint.not_valid) out.check_constraint[at] = true;
             }
@@ -24121,10 +24128,19 @@ pub fn Binder(comptime config: types.Config) type {
                 for (other.constraints[0..other.constraint_count]) |*constraint| {
                     if (constraint.kind != .foreign or constraint.ref_oid != entry.oid) continue;
                     for (constraint.keyColumns(), constraint.refColumns()) |key, referenced| {
-                        if (referenced == origin and V.cellTag(other.columns[key].data_type) != V.cellTag(target.data_type)) return error.TypeMismatch;
+                        if (referenced == origin and V.cellTag(other.columns[key].data_type) != V.cellTag(target.data_type))
+                            return foreignKeyTypes(context, constraint.name.slice(), other.columns[key].name.slice(), target.name.slice(), other.columns[key].data_type, target.data_type);
                     }
                 }
             }
+        }
+
+        /// ATAddForeignKeyConstraint: key columns without an equality
+        /// operator between their types (42804).
+        fn foreignKeyTypes(context: *const Context, name: []const u8, referencing: []const u8, referenced: []const u8, referencing_type: types.DataType, referenced_type: types.DataType) Error {
+            return fail(context, error.TypeMismatch).message("foreign key constraint \"{s}\" cannot be implemented", .{name})
+                .detail("Key columns \"{s}\" of the referencing table and \"{s}\" of the referenced table are of incompatible types: {s} and {s}.", .{
+                referencing, referenced, typeDisplayName(types.typeOfData(referencing_type)), typeDisplayName(types.typeOfData(referenced_type)) }).raise();
         }
 
         /// Whether column `column` of child table `entry` comes from its
@@ -24753,6 +24769,12 @@ pub fn Binder(comptime config: types.Config) type {
                 .add_column, .rename_column => {
                     // PostgreSQL: "cannot add column to a partition" (42809),
                     // "cannot rename inherited column" (42P16).
+                    // renameatt_internal: ONLY on a table with children
+                    // comes before the inherited check (42P16).
+                    if (action.* == .rename_column and alter.only and hasChildren(context, entry.oid)) {
+                        const from = toName(context, action.rename_column.from);
+                        return fail(context, error.InvalidTableDefinition).message("inherited column \"{s}\" must be renamed in child tables too", .{from.slice()}).raise();
+                    }
                     if (entry.parent != 0) {
                         const partition = entry.partition.bound != .none;
                         if (action.* == .add_column and partition) return fail(context, error.WrongObjectType).message("cannot add column to a partition", .{}).raise();
