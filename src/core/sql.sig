@@ -31431,29 +31431,24 @@ pub fn Database(comptime config: Config) type {
         /// Acquire AccessExclusive on every target before writing. One
         /// truncate entry per table covers all latest rows. Commit stamps
         /// those marks, and abort or ROLLBACK TO clears them.
-        /// heap_truncate_check_FKs: a table outside the list with a foreign
-        /// key to a listed one (the lowest OID first, then the first listed
-        /// table it references) is 0A000 with PostgreSQL's DETAIL and HINT.
+        /// heap_truncate_check_FKs: the listed tables in order, each with
+        /// the tables referencing it (heap_truncate_find_FKs, lowest OID
+        /// first); the first one outside the list is 0A000 with
+        /// PostgreSQL's DETAIL and HINT.
         fn truncateForeignKeys(self: *Self, truncate: *const B.Truncate, relations: []const K.Found) Error!void {
-            var culprit: ?usize = null;
-            for (relations) |found| {
-                if (found.kind == 'S') continue;
-                const other = &self.tables[found.slot];
-                if (culprit) |known| if (self.tables[known].oid < other.oid) continue;
-                var listed = false;
-                for (truncate.tables[0..truncate.count]) |index| listed = listed or index == found.slot;
-                if (listed) continue;
-                for (truncate.tables[0..truncate.count]) |index| {
-                    if (self.truncateReferences(other, index, relations)) {
-                        culprit = found.slot;
-                        break;
-                    }
-                }
-            }
-            const referencing = culprit orelse return;
-            const other = &self.tables[referencing];
             for (truncate.tables[0..truncate.count]) |index| {
-                if (!self.truncateReferences(other, index, relations)) continue;
+                var culprit: ?usize = null;
+                for (relations) |found| {
+                    if (found.kind == 'S') continue;
+                    const other = &self.tables[found.slot];
+                    if (culprit) |known| if (self.tables[known].oid < other.oid) continue;
+                    var listed = false;
+                    for (truncate.tables[0..truncate.count]) |member| listed = listed or member == found.slot;
+                    if (listed) continue;
+                    if (self.truncateReferences(other, index, relations)) culprit = found.slot;
+                }
+                const referencing = culprit orelse continue;
+                const other = &self.tables[referencing];
                 return self.raiseWith(error.UnsupportedStatement).message("cannot truncate a table referenced in a foreign key constraint", .{})
                     .detail("Table \"{s}\" references \"{s}\".", .{ other.name.slice(), self.tables[index].name.slice() })
                     .hint("Truncate table \"{s}\" at the same time, or use TRUNCATE ... CASCADE.", .{other.name.slice()}).raise();
