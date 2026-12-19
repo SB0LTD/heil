@@ -26968,8 +26968,12 @@ pub fn Database(comptime config: Config) type {
             if (kind == .lastval) {
                 if (session.last == 0 or !(LiveOids{ .db = self }).has(session.last))
                     return self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
-                // SELECT or USAGE on the sequence (privileges lane).
-                const last = try self.sequenceByOid(session.last);
+                // SELECT or USAGE on the sequence (privileges lane). One
+                // dropped since the last nextval is not defined either.
+                const last = self.sequenceByOid(session.last) catch |err| {
+                    if (err == error.TableNotFound) return self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
+                    return err;
+                };
                 if (self.sequencePrivileges(last, self.session.role, self.seq_snap) & (CO.priv_select | CO.priv_usage) == 0) return self.denied("permission denied for sequence {s}", .{self.seqs[last].name.slice()});
                 return session.currval(session.last) orelse
                     self.raiseWith(error.SequenceNotReady).message("lastval is not yet defined in this session", .{}).raise();
@@ -26978,7 +26982,11 @@ pub fn Database(comptime config: Config) type {
                 if (err == error.TableNotFound and called) return self.regclassMissing(name);
                 return err;
             };
-            const index = if (kind == .identity) try self.identitySequence(oid, @intCast(amount)) else if (oid != 0) try self.sequenceByOid(oid) else try self.sequenceByName(name);
+            // A name no relation has: regclassin's 42P01 naming it.
+            const index = if (kind == .identity) try self.identitySequence(oid, @intCast(amount)) else if (oid != 0) try self.sequenceByOid(oid) else try self.sequenceByOid(@intCast(self.regclassOid(name, true) catch |err| {
+                if (err == error.TableNotFound) return self.regclassMissing(name);
+                return err;
+            }));
             const seq = &self.seqs[index];
             // nextval: USAGE or UPDATE; currval: SELECT or USAGE; setval:
             // UPDATE. Identity columns need none (privileges lane).
