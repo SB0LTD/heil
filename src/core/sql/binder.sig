@@ -9743,7 +9743,8 @@ pub fn Binder(comptime config: types.Config) type {
             while (l != none and r != none) { l = context.node(l).next; r = context.node(r).next; }
             if (l != none or r != none) return fail(context, error.Syntax).message("unequal number of entries in row expressions", .{}).raise();
             if (left == none) {
-                if (n.op != .is_distinct and n.op != .is_not_distinct) return fail(context, error.UnsupportedStatement).message("cannot compare rows of zero length", .{}).raise();
+                // make_row_comparison_op: at the operator.
+                if (n.op != .is_distinct and n.op != .is_not_distinct) return (if (n.text.start > 0) failAt(context, error.UnsupportedStatement, n.text.start - 1) else fail(context, error.UnsupportedStatement)).message("cannot compare rows of zero length", .{}).raise();
 
                 n.* = .{ .kind = .bool_literal, .boolean = n.op == .is_not_distinct, .ty = .boolean, .constant = true, .next = n.next, .name = n.name };
                 return;
@@ -14183,7 +14184,15 @@ pub fn Binder(comptime config: types.Config) type {
             const layout = (try rowLayout(context, oid, &buffer)) orelse return error.UndefinedObject;
             if (E.longLiteral(context.node(id).text)) return error.TextCapacity;
             const text = E.literalText(context.source, context.node(id).text);
-            _ = try Io.parseRecord(text.slice(), oid, layout, context.session);
+            _ = Io.parseRecord(text.slice(), oid, layout, context.session) catch |err| {
+                // Located at the literal, as coerce_type's errposition
+                // callback places the input function's errors.
+                if (context.report) |report| if (report.active and report.err == err) {
+                    const quote = quotedStart(context.source, context.node(id).text);
+                    if (context.stored_source_start == 0 or quote < context.stored_source_start) report.at(quote);
+                };
+                return err;
+            };
         }
 
         /// The row type of the table or view named `name` in `namespace`.
