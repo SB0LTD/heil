@@ -2693,6 +2693,26 @@ pub fn Binder(comptime config: types.Config) type {
             return builder.message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
         }
 
+        /// As relationMissing, without a position (table_openrv: ATTACH /
+        /// DETACH PARTITION's and ALTER INDEX ATTACH's partition).
+        noinline fn relationMissingPlain(context: *const Context, schema: ?ast.Ident, name: ast.Ident) Error {
+            const relation = toName(context, name);
+            const builder = fail(context, error.TableNotFound);
+            if (schema) |qualifier| {
+                const schema_name = toName(context, qualifier);
+                return builder.message("relation \"{s}.{s}\" does not exist", .{ schema_name.slice(), relation.slice() }).raise();
+            }
+            return builder.message("relation \"{s}\" does not exist", .{relation.slice()}).raise();
+        }
+
+        /// A partition ATTACH / DETACH names (table_openrv: no position).
+        fn partitionNamed(context: *const Context, reference: Ast.TableRef) Error!usize {
+            return resolveQualified(context, reference.schema, reference.name) catch |err| {
+                if (err == error.TableNotFound) return relationMissingPlain(context, reference.schema, reference.name);
+                return err;
+            };
+        }
+
         /// isFutureCTE: a plain WITH list entry of this or an enclosing
         /// level that is not visible yet names `name`.
         fn futureCte(context: *const Context, env: ?*const CteEnv, name: ast.Ident) bool {
@@ -22850,8 +22870,10 @@ pub fn Binder(comptime config: types.Config) type {
                     const table_name = toName(context, create.name);
                     const postgres_acl = context.dialect == .postgres and context.namespace_create != null;
                     const namespace = try creationNamespace(context, create.schema, create.temporary, !postgres_acl);
-                    // System namespaces are not writable here.
-                    if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
+                    // System namespaces are not writable here (heap_create's
+                    // 42501 for pg_catalog and pg_toast).
+                    if (namespace == catalog.catalog_namespace or namespace == catalog.toast_namespace) return systemCatalogCreate(context, namespace, table_name.slice());
+                    if (namespace == catalog.information_namespace) return error.UnsupportedStatement;
                     // ON COMMIT belongs to temporary tables (42P16, F531).
                     if (create.on_commit != null and (context.temp_namespace == 0 or namespace != context.temp_namespace)) return fail(context, error.InvalidTableDefinition).message("ON COMMIT can only be used on temporary tables", .{}).raise();
                     const plain = plainTableDefinition(context.pool, create);
@@ -24422,7 +24444,7 @@ pub fn Binder(comptime config: types.Config) type {
                 // RangeVarCallbackForAttachIndex: "is not an index" (42809).
                 if (context.catalog.findIn(child_namespace, child_name.slice(), context.snapshot) != null)
                     return fail(context, error.WrongObjectType).message("\"{s}\" is not an index", .{child_name.slice()}).raise();
-                return relationMissing(context, child_ref.schema, child_ref.name);
+                return relationMissingPlain(context, child_ref.schema, child_ref.name);
             };
             const out = (try ddlSlot(context)).alter();
             bound.* = .{ .alter_table = out };
@@ -26170,7 +26192,7 @@ pub fn Binder(comptime config: types.Config) type {
             const parent = &context.tables[parent_index];
             if (parent.relkind != 'p') return fail(context, error.WrongObjectType).message("ALTER action ATTACH PARTITION cannot be performed on relation \"{s}\"", .{parent.name.slice()})
                 .detail("This operation is not supported for tables.", .{}).raise();
-            const index = try resolveQualified(context, reference.schema, reference.name);
+            const index = try partitionNamed(context, reference);
             const entry = &context.tables[index];
             if (entry.relkind != 'r' and entry.relkind != 'p') return error.WrongObjectType;
             // Already a partition, an inheritance child or parent (42809).
@@ -26269,13 +26291,13 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 if (present) continue;
                 if (out.constraint_count == config.table_constraints) return over(context, .table_constraints, error.ColumnCapacity);
-                if (constraint.kind == .primary) for (out.constraints[0..out.constraint_count]) |*own| if (own.kind == .primary) return error.InvalidTableDefinition;
+                if (constraint.kind == .primary) for (out.constraints[0..out.constraint_count]) |*own| if (own.kind == .primary) return multiplePrimaryKeys(context, out.name.slice());
                 var copy = constraint.*;
                 copy.oid = 0;
                 if (constraint.kind == .primary) {
                     copy.name = objectName(out.name.slice(), "", "pkey");
                     if (copy.column_count == 1) {
-                        for (out.columns[0..out.count]) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                        for (out.columns[0..out.count]) |*column| if (column.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                         out.columns[copy.columns[0]].primary_key = true;
                     }
                 } else {
@@ -26660,7 +26682,7 @@ pub fn Binder(comptime config: types.Config) type {
                 return fail(context, error.WrongObjectType).message("ALTER action {s} cannot be performed on relation \"{s}\"", .{ action, parent.name.slice() })
                     .detail("This operation is not supported for tables.", .{}).raise();
             }
-            const index = try resolveQualified(context, reference.schema, reference.name);
+            const index = try partitionNamed(context, reference);
             const entry = &context.tables[index];
             if (entry.parent != parent.oid or entry.partition.bound == .none) return fail(context, error.TableNotFound).message("relation \"{s}\" is not a partition of relation \"{s}\"", .{ entry.name.slice(), parent.name.slice() }).raise();
             if (detach.finalize) return fail(context, error.ObjectNotInPrerequisiteState).message("cannot complete detaching partition \"{s}\"", .{entry.name.slice()})
@@ -26989,6 +27011,18 @@ pub fn Binder(comptime config: types.Config) type {
             out.extras.index_count -= 1;
         }
 
+        /// heap_create without allow_system_table_mods (42501).
+        fn systemCatalogCreate(context: *const Context, namespace: u32, name: []const u8) Error {
+            const schema: []const u8 = if (namespace == catalog.toast_namespace) "pg_toast" else "pg_catalog";
+            return fail(context, error.InsufficientPrivilege).message("permission denied to create \"{s}.{s}\"", .{ schema, name })
+                .detail("System catalog modifications are currently disallowed.", .{}).raise();
+        }
+
+        /// transformIndexConstraint / index_check_primary_key (42P16).
+        fn multiplePrimaryKeys(context: *const Context, table: []const u8) Error {
+            return fail(context, error.InvalidTableDefinition).message("multiple primary keys for table \"{s}\" are not allowed", .{table}).raise();
+        }
+
         fn bindTableConstraints(context: *const Context, definitions: []const Ast.ConstraintDef, out: *const TableDraft, retain_single_primary: bool) Error!void {
             const columns = out.columns;
             for (definitions) |*definition| if (definition.usingIndex(context.pool) != null)
@@ -27092,14 +27126,14 @@ pub fn Binder(comptime config: types.Config) type {
                             // A DEFERRABLE key stays a scanned constraint
                             // (storage scannedUnique), checked at statement
                             // end or COMMIT; the key index cannot defer.
-                            for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                            for (columns) |*column| if (column.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                         } else if (entry.period != 0) {
-                            for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                            for (columns) |*column| if (column.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                         } else if (entry.column_count == 1) {
-                            for (columns, 0..) |*column, index| if (column.primary_key and index != entry.columns[0]) return error.InvalidTableDefinition;
+                            for (columns, 0..) |*column, index| if (column.primary_key and index != entry.columns[0]) return multiplePrimaryKeys(context, out.name.slice());
                             out.columns[entry.columns[0]].primary_key = true;
                             if (definition.name == null and !retain_single_primary and entry.expression.len == 0) continue;
-                        } else for (columns) |*column| if (column.primary_key) return error.InvalidTableDefinition;
+                        } else for (columns) |*column| if (column.primary_key) return multiplePrimaryKeys(context, out.name.slice());
                     },
                 }
                 if (definition.name) |ident| {
@@ -27494,7 +27528,8 @@ pub fn Binder(comptime config: types.Config) type {
         fn bindCreateView(context: *const Context, create: *const Ast.CreateView, bound: *Bound) Error!void {
             const name = toName(context, create.name.name);
             const namespace = try creationNamespace(context, create.name.schema, create.temporary, true);
-            if (namespace == catalog.catalog_namespace or namespace == catalog.information_namespace or namespace == catalog.toast_namespace) return error.UnsupportedStatement;
+            if (namespace == catalog.catalog_namespace or namespace == catalog.toast_namespace) return systemCatalogCreate(context, namespace, name.slice());
+            if (namespace == catalog.information_namespace) return error.UnsupportedStatement;
             const tag: types.CommandTag = if (create.materialized) .create_materialized_view else .create_view;
             const existing_view = context.catalog.findIn(namespace, name.slice(), context.snapshot);
             if (relationNameTaken(context, namespace, name.slice())) {
@@ -27547,7 +27582,8 @@ pub fn Binder(comptime config: types.Config) type {
                 // "could not determine which collation to use for view
                 // column" (42P22, B11 wave 6).
                 column.collation = try outputColumnCollation(context, plan, index);
-                for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
+                for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice()))
+                    return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
                 out.columns[index] = column;
             }
             const text = create.text.slice(context.source);
@@ -27734,7 +27770,8 @@ pub fn Binder(comptime config: types.Config) type {
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);
                 // "no collation was derived for column" (42P22, B11 wave 6).
                 column.collation = try outputColumnCollation(context, plan, index);
-                for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
+                for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice()))
+                    return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{column.name.slice()}).raise();
                 out.columns[index] = column;
             }
             if (create.with_data) out.plan = root;
@@ -27804,7 +27841,7 @@ pub fn Binder(comptime config: types.Config) type {
                 }
                 for (out.columns[0..out.count + shift], 0..) |*other, other_index| {
                     if (other_index >= at and other_index < at + shift) continue;
-                    if (types.same(other.name.slice(), copy.name.slice())) return error.DuplicateColumn;
+                    if (types.same(other.name.slice(), copy.name.slice())) return fail(context, error.DuplicateColumn).message("column \"{s}\" specified more than once", .{copy.name.slice()}).raise();
                 }
                 out.columns[at + index] = copy;
             }
