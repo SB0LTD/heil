@@ -116,6 +116,8 @@ pub fn build(ctx: *sig_build.Build_Context) !void {
     _ = try addContract(ctx, test_sql, "contract-sql-base-snapshot", "tests/test_sql_base_snapshot.sig", &.{importEntry("sql", "src/core/sql.sig")});
     // More than 255 sequences: 16-bit write-set slots, replay and base images.
     _ = try addContract(ctx, test_sql, "contract-sql-sequences-wide", "tests/test_sql_sequences_wide.sig", &.{importEntry("sql", "src/core/sql.sig")});
+    // Sequence slots are reclaimed: thousands of create / alter / drop cycles in 16 slots.
+    _ = try addContract(ctx, test_sql, "contract-sql-sequence-slots", "tests/test_sql_sequence_slots.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-full-image", "tests/test_sql_full_image.sig", &.{importEntry("sql", "src/core/sql.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-two-phase", "tests/test_sql_two_phase.sig", &.{importEntry("sql", "src/core/sql.sig"), importEntry("db_store", "src/db/store.sig")});
     _ = try addContract(ctx, test_sql, "contract-sql-expr", "tests/test_sql_expr.sig", &.{importEntry("sql", "src/core/sql.sig")});
