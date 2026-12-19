@@ -30003,6 +30003,44 @@ pub fn Database(comptime config: Config) type {
             return null;
         }
 
+        /// check_rel_can_be_partition for an index: a partitioned table's
+        /// index (partitioned index) or one attached to another.
+        fn indexInPartitionTree(self: *const Self, oid: u32, snap: Snapshot) ?bool {
+            const owner = self.indexOwner(oid, snap) orelse return null;
+            const table = &self.tables[owner.slot];
+            if (table.relkind == 'p') return true;
+            return self.indexParent(oid, snap) != null;
+        }
+
+        /// pg_partition_tree over a partitioned index: the indexes attached
+        /// below it (index_inherits), breadth first in OID order; a leaf is
+        /// an index of a table that is not partitioned.
+        fn indexPartitionTree(self: *const Self, oid: u32, out: []value_module.PartitionTreeRow) Error!usize {
+            const snapshot = self.seq_snap;
+            const member = self.indexInPartitionTree(oid, snapshot) orelse return 0;
+            if (!member) return 0;
+            if (out.len == 0) return error.TableCapacity;
+            const owner = self.indexOwner(oid, snapshot).?;
+            out[0] = .{ .relid = oid, .parent = self.indexParent(oid, snapshot) orelse 0, .leaf = self.tables[owner.slot].relkind != 'p', .level = 0 };
+            var count: usize = 1;
+            var at: usize = 0;
+            while (at < count) : (at += 1) {
+                const parent = out[at];
+                if (parent.leaf) continue;
+                const start = count;
+                for (&self.catalog_objects.items) |*o| {
+                    if (o.kind != .index_inherits or o.grantee != parent.relid or !O.visible(o, snapshot)) continue;
+                    const child = self.indexOwner(o.target, snapshot) orelse continue;
+                    if (count == out.len) return error.TableCapacity;
+                    var place = count;
+                    while (place > start and out[place - 1].relid > o.target) : (place -= 1) out[place] = out[place - 1];
+                    out[place] = .{ .relid = o.target, .parent = parent.relid, .leaf = self.tables[child.slot].relkind != 'p', .level = parent.level + 1 };
+                    count += 1;
+                }
+            }
+            return count;
+        }
+
         /// pg_partition_tree (partfuncs.c): the relation and every
         /// partition below it, breadth first with each parent's partitions
         /// in OID order; none for a relation that is neither partitioned
@@ -30010,7 +30048,7 @@ pub fn Database(comptime config: Config) type {
         fn postgresPartitionTree(ptr: *anyopaque, oid: u32, out: []value_module.PartitionTreeRow) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
-            const root = self.visibleTableSlot(oid, snapshot) orelse return 0;
+            const root = self.visibleTableSlot(oid, snapshot) orelse return self.indexPartitionTree(oid, out);
             const first = &self.tables[root];
             if (first.relkind != 'p' and first.partition.bound == .none) return 0;
             if (out.len == 0) return error.TableCapacity;
@@ -30438,7 +30476,19 @@ pub fn Database(comptime config: Config) type {
         fn postgresPartitionAncestors(ptr: *anyopaque, oid: u32, out: []u32) Error!usize {
             const self: *const Self = @ptrCast(@alignCast(ptr));
             const snapshot = self.seq_snap;
-            var slot = self.visibleTableSlot(oid, snapshot) orelse return 0;
+            var slot = self.visibleTableSlot(oid, snapshot) orelse {
+                // An index: itself, then the indexes it is attached to.
+                const member = self.indexInPartitionTree(oid, snapshot) orelse return 0;
+                if (!member) return 0;
+                var depth: usize = 0;
+                var current: u32 = oid;
+                while (true) {
+                    if (depth == out.len) return error.InvalidChangeRecord;
+                    out[depth] = current;
+                    depth += 1;
+                    current = self.indexParent(current, snapshot) orelse return depth;
+                }
+            };
             const first = &self.tables[slot];
             if (first.relkind != 'p' and first.partition.bound == .none) return 0;
             var count: usize = 0;
