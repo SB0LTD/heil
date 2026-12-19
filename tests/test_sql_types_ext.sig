@@ -41,6 +41,7 @@ fn exec(source: []const u8) !void {
 }
 
 var shown_buffer: [8192]u8 = undefined;
+const tie_order = @import("sql_tie_order.sig");
 
 /// The rows of `target`, columns joined by '|' and rows by ';' (NULL as NULL).
 fn render(target: *const DB.Result) ![]const u8 {
@@ -69,6 +70,18 @@ fn render(target: *const DB.Result) ![]const u8 {
 fn rows(source: []const u8, expected: []const u8) !void {
     try exec(source);
     try shown(source, expected);
+}
+
+/// `rows` for an ORDER BY whose first `keys` columns are its keys and
+/// tie: PostgreSQL promises the keys in order and the same rows, not the
+/// order of rows with equal keys (sql_tie_order). `expected` is
+/// PostgreSQL 18's own output.
+fn tiedRows(source: []const u8, keys: usize, expected: []const u8) !void {
+    try exec(source);
+    const got = try render(&result);
+    const ok = tie_order.sameKeyed(got, expected, keys, false, false);
+    if (!ok) std.debug.print("{s}\n  got:      {s}\n  expected: {s}\n", .{ source, got, expected });
+    try check(ok);
 }
 
 fn shown(source: []const u8, expected: []const u8) !void {
@@ -517,7 +530,8 @@ fn arrays() !void {
     try rows("SELECT id, array_agg(a) OVER (ORDER BY id ROWS 1 PRECEDING) FROM t WHERE id IN (1, 5) AND id < 5 ORDER BY id", "1|{{1,2,3}}");
     try rejects("SELECT id, array_agg(id ORDER BY id DESC) OVER (PARTITION BY g) FROM t", error.UnsupportedStatement);
     try rejects("SELECT id, array_agg(DISTINCT g) OVER () FROM t", error.UnsupportedStatement);
-    try rows("SELECT g, v, array_agg(id), GROUPING(g, v) FROM t GROUP BY GROUPING SETS ((g), (v), ()) ORDER BY g NULLS LAST, v NULLS LAST", "1|NULL|{1,2}|1;2|NULL|{3,4}|1;3|NULL|{5}|1;NULL|w|{4}|2;NULL|x|{1}|2;NULL|y|{2}|2;NULL|z|{5}|2;NULL|NULL|{3}|2;NULL|NULL|{1,2,3,4,5}|3");
+    // The () group and the v = NULL group tie on (g, v).
+    try tiedRows("SELECT g, v, array_agg(id), GROUPING(g, v) FROM t GROUP BY GROUPING SETS ((g), (v), ()) ORDER BY g NULLS LAST, v NULLS LAST", 2, "1|NULL|{1,2}|1;2|NULL|{3,4}|1;3|NULL|{5}|1;NULL|w|{4}|2;NULL|x|{1}|2;NULL|y|{2}|2;NULL|z|{5}|2;NULL|NULL|{3}|2;NULL|NULL|{1,2,3,4,5}|3");
     try rows("SELECT g, array_agg(id ORDER BY id), string_agg(v, ',' ORDER BY v), COUNT(DISTINCT v) FROM t GROUP BY ROLLUP(g) ORDER BY g NULLS LAST", "1|{1,2}|x,y|2;2|{3,4}|w|1;3|{5}|z|1;NULL|{1,2,3,4,5}|w,x,y,z|4");
     try rows("SELECT g, string_agg(v, ';' ORDER BY id) FROM t GROUP BY CUBE(g) HAVING COUNT(*) > 1 ORDER BY 1 NULLS LAST", "1|x;y;2|w;NULL|x;y;w;z");
     try rows("SELECT array_agg(id) FROM t WHERE false GROUP BY GROUPING SETS ((), (g))", "NULL");
