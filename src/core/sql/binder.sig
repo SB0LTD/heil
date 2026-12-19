@@ -17401,7 +17401,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try orderableType(p.tys[index]);
                 // A column whose rows' collations conflict has none: sorting
                 // it is 42P22 (B11 wave 6).
-                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
+                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return indeterminateComparison(context);
                 // A repeated column sorts nothing more: the list stays
                 // within the plan's columns however long ORDER BY is.
                 try usingOperator(context, key, p.tys[index]);
@@ -18183,9 +18183,16 @@ pub fn Binder(comptime config: types.Config) type {
                 // 42P21 except for UNION ALL, whose column has none.
                 if (collation.collatable(target)) {
                     var merged = branchCollation(context, l, column);
+                    const left_side = merged;
                     const right_side = branchCollation(context, r, column);
                     try merged.add(right_side.oid, right_side.state);
-                    if (merged.state == .conflict and !(q.set_op == .@"union" and q.set_all)) return error.CollationMismatch;
+                    if (merged.state == .conflict and !(q.set_op == .@"union" and q.set_all)) {
+                        // select_common_collation(lcolnode, rcolnode): the
+                        // right branch's column is location2.
+                        const at: ?usize = if (r.set_op == .none and r.values == none and r.function == none and column < r.count and r.targets[column] != none) leftmostStart(context, r.targets[column]) else null;
+                        if (left_side.state == .implicit and right_side.state == .implicit) return implicitMismatch(context, .{ .first = left_side.oid, .second = right_side.oid, .at = at });
+                        return error.CollationMismatch;
+                    }
                     p.collations[column] = switch (merged.state) {
                         .conflict => collation.none_oid,
                         .implicit, .explicit => merged.oid,
@@ -18213,7 +18220,7 @@ pub fn Binder(comptime config: types.Config) type {
                 try orderableType(p.tys[index]);
                 // A UNION ALL column whose branches' collations conflict has
                 // none: sorting it is 42P22 (B11 wave 6).
-                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return error.IndeterminateCollation;
+                if (collation.collatable(p.tys[index]) and p.collations[index] == collation.none_oid) return indeterminateComparison(context);
                 // A repeated column sorts nothing more: the list stays
                 // within the plan's columns however long ORDER BY is.
                 try usingOperator(context, key, p.tys[index]);
@@ -19096,8 +19103,81 @@ pub fn Binder(comptime config: types.Config) type {
             if (id == none) return;
             const n = context.node(id);
             if (!collation.collatable(n.ty)) return;
-            if (n.collation_state == .conflict) return error.CollationMismatch;
+            if (n.collation_state == .conflict) return implicitMismatch(context, collationConflict(context, id));
             if (n.collation_state == .none and n.collation == collation.no_collation) return error.IndeterminateCollation;
+        }
+
+        /// merge_collation_state's record of a conflict of implicit
+        /// collations: the collation first met, the one that clashed with
+        /// it (collation2) and that input's location (location2).
+        const CollationConflict = struct { first: u32 = collation.none_oid, second: u32 = collation.none_oid, at: ?usize = null };
+
+        /// The conflict behind node `id` (state conflict), found as
+        /// assign_collations_walker met it: its collatable inputs merge in
+        /// order and a conflicted input passes its own conflict up.
+        fn collationConflict(context: *const Context, id: u16) CollationConflict {
+            var depth: usize = 0;
+            var current = id;
+            while (depth < 64) : (depth += 1) {
+                const n = context.node(current);
+                var children: [3]u16 = .{ n.a, n.b, n.c };
+                var oid: u32 = collation.none_oid;
+                var state: collation.State = .none;
+                var descend: u16 = none;
+                search: for (&children) |*first_child| {
+                    var child = first_child.*;
+                    var hops: usize = 0;
+                    while (child != none and hops < 4096) : (hops += 1) {
+                        const input = context.node(child);
+                        // Only argument lists chain through `next`.
+                        const follow = first_child == &children[1] and (n.kind == .function or n.kind == .coalesce or n.kind == .in_list);
+                        if (collation.collatable(input.ty)) switch (input.collation_state) {
+                            .conflict => if (state != .explicit) {
+                                descend = child;
+                                break :search;
+                            },
+                            .implicit => if (state == .none) {
+                                oid = input.collation;
+                                state = .implicit;
+                            } else if (state == .implicit and input.collation != oid) {
+                                if (oid == collation.default_oid) {
+                                    oid = input.collation;
+                                } else if (input.collation != collation.default_oid) {
+                                    return .{ .first = oid, .second = input.collation, .at = leftmostStart(context, child) };
+                                }
+                            },
+                            .explicit => {
+                                oid = input.collation;
+                                state = .explicit;
+                            },
+                            else => {},
+                        };
+                        if (!follow) break;
+                        child = input.next;
+                    }
+                }
+                if (descend == none) return .{};
+                current = descend;
+            }
+            return .{};
+        }
+
+        /// varstr_cmp without a collation (42P22): PostgreSQL raises it when
+        /// the sort compares two strings.
+        fn indeterminateComparison(context: *const Context) Error {
+            return fail(context, error.IndeterminateCollation).message("could not determine which collation to use for string comparison", .{})
+                .hint("Use the COLLATE clause to set the collation explicitly.", .{}).raise();
+        }
+
+        /// 42P21 for conflicting implicit collations, as parse_collate.c
+        /// words it (names, location2 and the hint when they are known).
+        fn implicitMismatch(context: *const Context, conflict: CollationConflict) Error {
+            const first = collation.nameOfOid(conflict.first);
+            const second = collation.nameOfOid(conflict.second);
+            if (first.len == 0 or second.len == 0) return error.CollationMismatch;
+            const builder = if (conflict.at) |offset| failAt(context, error.CollationMismatch, offset) else fail(context, error.CollationMismatch);
+            return builder.message("collation mismatch between implicit collations \"{s}\" and \"{s}\"", .{ first, second })
+                .hint("You can choose the collation by applying the COLLATE clause to one or both expressions.", .{}).raise();
         }
 
         /// JOIN ... USING (columns): records merged columns and returns the
@@ -27505,7 +27585,11 @@ pub fn Binder(comptime config: types.Config) type {
                 if (index < create.columns.len) column.name = toName(context, context.pool.namesOf(create.columns)[index]);
                 // "could not determine which collation to use for view
                 // column" (42P22, B11 wave 6).
-                column.collation = try outputColumnCollation(context, plan, index);
+                column.collation = outputColumnCollation(context, plan, index) catch |err| {
+                    if (err != error.IndeterminateCollation) return err;
+                    return fail(context, err).message("could not determine which collation to use for view column \"{s}\"", .{column.name.slice()})
+                        .hint("Use the COLLATE clause to set the collation explicitly.", .{}).raise();
+                };
                 for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
                 out.columns[index] = column;
             }
@@ -27692,7 +27776,12 @@ pub fn Binder(comptime config: types.Config) type {
                 var column: V.Column = .{ .name = plan.names[index], .data_type = dataType(plan.tys[index]), .typmod = typmod };
                 if (index < create.as_columns.len) column.name = toName(context, context.pool.namesOf(create.as_columns)[index]);
                 // "no collation was derived for column" (42P22, B11 wave 6).
-                column.collation = try outputColumnCollation(context, plan, index);
+                column.collation = outputColumnCollation(context, plan, index) catch |err| {
+                    if (err != error.IndeterminateCollation) return err;
+                    var type_buffer: [64]u8 = undefined;
+                    return fail(context, err).message("no collation was derived for column \"{s}\" with collatable type {s}", .{ column.name.slice(), typeNameText(plan.tys[index], &type_buffer) })
+                        .hint("Use the COLLATE clause to set the collation explicitly.", .{}).raise();
+                };
                 for (out.columns[0..index]) |*previous| if (types.same(previous.name.slice(), column.name.slice())) return error.DuplicateColumn;
                 out.columns[index] = column;
             }
