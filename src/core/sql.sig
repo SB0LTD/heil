@@ -8083,6 +8083,13 @@ pub fn Database(comptime config: Config) type {
                     if (options.analyze) observation = try X.observeQuery(self.tables[0..], source, self.workspace.pool(),
                         &self.workspace.plans, root, snap, &self.session, &self.workspace.query, self.txs[slot].write_len == 0);
                 },
+                // EXPLAIN of INSERT / UPDATE / DELETE / MERGE without ANALYZE
+                // plans the statement (bound and checked above) and runs
+                // nothing; the target's RowExclusiveLock as PostgreSQL takes.
+                .insert, .update, .delete, .merge => {
+                    if (options.analyze) return error.UnsupportedStatement;
+                    try self.lockTable(slot, dmlExplainTable(bound), .row_exclusive);
+                },
                 else => return error.UnsupportedStatement,
             }
             const finished = if (self.session.clock) |clock| clock() else null;
@@ -8097,6 +8104,7 @@ pub fn Database(comptime config: Config) type {
             var lines: ExplainLines = .{ .result = result, .costs = options.costs };
             switch (bound.*) {
                 .select => |*select| try self.explainSelect(select, &lines),
+                .insert, .update, .delete, .merge => try self.explainModify(bound, &lines),
                 .query => |root| {
                     // PostgreSQL's plan choice (explain_plan.sig); a statement
                     // beyond its capacity keeps the syntactic plan.
@@ -8132,6 +8140,39 @@ pub fn Database(comptime config: Config) type {
                 }
             }
             self.outcome = .{ .command = .explain, .noop = true };
+        }
+
+        fn dmlExplainTable(bound: *const B.Bound) usize {
+            return switch (bound.*) {
+                .insert => |*insert| insert.table,
+                .update => |*update| update.table,
+                .delete => |*delete| delete.table,
+                .merge => |*merge| merge.table,
+                else => unreachable,
+            };
+        }
+
+        /// The plan of a data-modifying statement as the engine runs it: one
+        /// ModifyTable node on the target ("Insert on t", PostgreSQL's
+        /// node names) with an INSERT's ON CONFLICT action.
+        fn explainModify(self: *Self, bound: *const B.Bound, lines: *ExplainLines) Error!void {
+            const table = &self.tables[dmlExplainTable(bound)];
+            const verb = switch (bound.*) {
+                .insert => "Insert on ",
+                .update => "Update on ",
+                .delete => "Delete on ",
+                else => "Merge on ",
+            };
+            var buffer: [16 + config.name_bytes]u8 = undefined;
+            var writer: CatalogTextWriter = .{ .out = &buffer };
+            writer.add(verb);
+            writer.add(table.name.slice());
+            try lines.line(0, false, writer.slice(), liveRows(table), 0);
+            if (bound.* == .insert) switch (bound.insert.conflict.action) {
+                .none => {},
+                .nothing => try lines.property(0, "Conflict Resolution: NOTHING"),
+                .update => try lines.property(0, "Conflict Resolution: UPDATE"),
+            };
         }
 
         const EP = explain_plan_module.Explain(config);
